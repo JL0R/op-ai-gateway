@@ -58,7 +58,9 @@ func writePrivate(path, content string) error {
 // program that is not there is mirror.prefill_tool_missing. A failure's
 // stdout and stderr are logged at debug level, each redacted and bounded
 // (boundedOutput): some tools (mvn, micromamba --json) report their errors
-// on stdout. Arguments are never logged but the call (toolCall).
+// on stdout. Every occurrence of the run's token is redacted, whatever its
+// spelling (redactToken). Arguments are never logged but the call
+// (toolCall).
 func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path, dir string, args, toolEnv []string) (stdout []byte, code string) {
 	callCtx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
 	defer cancel()
@@ -66,7 +68,7 @@ func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path, dir str
 	if err == nil {
 		return out, ""
 	}
-	runID, index, call := env.run.RunID, env.entry, toolCall(args)
+	runID, index, call, tok := env.run.RunID, env.entry, toolCall(args), runToken(env.base)
 	switch {
 	case ctx.Err() != nil:
 		r.log.Debug("mirror: prefill tool stopped, the run was cancelled", "run", runID, "entry", index, "tool", tool)
@@ -77,9 +79,9 @@ func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path, dir str
 	case errors.Is(callCtx.Err(), context.DeadlineExceeded):
 		r.log.Warn("mirror: prefill tool timed out", "run", runID, "entry", index, "tool", tool, "call", call, "timeout", r.opts.Timeout)
 	default:
-		r.log.Warn("mirror: prefill tool failed", "run", runID, "entry", index, "tool", tool, "call", call, "error", redact(err.Error()))
+		r.log.Warn("mirror: prefill tool failed", "run", runID, "entry", index, "tool", tool, "call", call, "error", redactToken(err.Error(), tok))
 	}
-	r.log.Debug("mirror: prefill tool output", "run", runID, "entry", index, "tool", tool, "call", call, "stdout", boundedOutput(out), "stderr", boundedOutput(stderr))
+	r.log.Debug("mirror: prefill tool output", "run", runID, "entry", index, "tool", tool, "call", call, "stdout", boundedOutput(out, tok), "stderr", boundedOutput(stderr, tok))
 	return nil, codeResolveFailed
 }
 

@@ -29,9 +29,14 @@ type condaCall struct {
 	treeMode  os.FileMode
 	condarc   npmFile
 	pkgsFresh bool // the entry's package cache did not exist yet
+	dir       string
+	// leftover are the package caches and prefixes of earlier entries
+	// still in the tree during the call (pkgs-*, env-*).
+	leftover []string
 }
 
-// fakeMicromamba plays micromamba: per spec (the last argument) it prints
+// fakeMicromamba plays micromamba: per spec (the last argument) it fills
+// the entry's package cache (as libmamba's repodata cache does), prints
 // out[spec] (with BASE/ replaced by the endpoint base), appends
 // records[spec] to the endpoint's records and fails with err[spec].
 type fakeMicromamba struct {
@@ -44,15 +49,17 @@ type fakeMicromamba struct {
 	fetched []mirror.FetchRecord
 }
 
-func (f *fakeMicromamba) run(_ context.Context, _, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeMicromamba) run(_ context.Context, dir, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := condaCall{name: name, args: slices.Clone(args), env: slices.Clone(env)}
+	c := condaCall{name: name, args: slices.Clone(args), env: slices.Clone(env), dir: dir}
+	pkgs := ""
 	for _, kv := range env {
 		if home, ok := strings.CutPrefix(kv, "HOME="); ok {
 			c.tree = home
 		}
-		if pkgs, ok := strings.CutPrefix(kv, "CONDA_PKGS_DIRS="); ok {
+		if p, ok := strings.CutPrefix(kv, "CONDA_PKGS_DIRS="); ok {
+			pkgs = p
 			_, err := os.Stat(pkgs)
 			c.pkgsFresh = errors.Is(err, os.ErrNotExist)
 		}
@@ -61,6 +68,18 @@ func (f *fakeMicromamba) run(_ context.Context, _, name string, args, env []stri
 		c.treeMode = fi.Mode()
 	}
 	c.condarc = readNPMFile(filepath.Join(c.tree, "condarc"))
+	if entries, err := os.ReadDir(c.tree); err == nil {
+		for _, de := range entries {
+			if n := de.Name(); strings.HasPrefix(n, "pkgs-") || strings.HasPrefix(n, "env-") {
+				c.leftover = append(c.leftover, n)
+			}
+		}
+	}
+	if pkgs != "" {
+		if err := os.MkdirAll(filepath.Join(pkgs, "cache"), 0o700); err == nil {
+			_ = os.WriteFile(filepath.Join(pkgs, "cache", "repodata.json"), []byte("{}"), 0o600)
+		}
+	}
 	f.calls = append(f.calls, c)
 	spec := args[len(args)-1]
 	f.fetched = append(f.fetched, f.records[spec]...)
@@ -241,6 +260,12 @@ func TestCondaEntryPrivateTree(t *testing.T) {
 				if !call.pkgsFresh {
 					t.Errorf("entry %s: the package cache existed before the call", idx)
 				}
+				if len(call.leftover) != 0 {
+					t.Errorf("entry %s: an earlier entry's package cache or prefix is still there: %v", idx, call.leftover)
+				}
+				if call.dir != tree {
+					t.Errorf("entry %s: working directory %q, want the tree %q", idx, call.dir, tree)
+				}
 				if rc := call.condarc; rc.err != nil || rc.content != wantRC || rc.mode.Perm() != 0o600 {
 					t.Errorf("condarc = %q mode %v (%v), want %q mode 0600", rc.content, rc.mode, rc.err, wantRC)
 				}
@@ -252,6 +277,30 @@ func TestCondaEntryPrivateTree(t *testing.T) {
 				t.Errorf("left behind %v", left)
 			}
 		})
+	}
+}
+
+// TestCondaEntryRemovesPackageCacheAfterFailure: a failed entry's package
+// cache (libmamba's repodata cache, several hundred MB for conda-forge) is
+// removed right after its call too, not only when the run ends.
+func TestCondaEntryRemovesPackageCacheAfterFailure(t *testing.T) {
+	e := newRouted(t)
+	f := &fakeMicromamba{
+		out: map[string]string{"numpy": `{"success":true}`},
+		err: map[string]error{"nosuchpkg": exitError(t, 1)},
+	}
+	r := newCondaRunner(t, f, nil)
+	res, _ := runConda(r, condaPrefillRun(nil, "nosuchpkg", "numpy"), e, f)
+	wantCode(t, res, 0, "mirror.prefill_resolve_failed")
+	if got := entryOf(t, res, 1); got.State != "ok" {
+		t.Fatalf("entry 1 %+v", got)
+	}
+	calls := f.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("calls %+v", calls)
+	}
+	if len(calls[1].leftover) != 0 {
+		t.Errorf("the failed entry's package cache or prefix outlived its call: %v", calls[1].leftover)
 	}
 }
 

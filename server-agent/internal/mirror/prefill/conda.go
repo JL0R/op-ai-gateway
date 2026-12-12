@@ -57,6 +57,16 @@ func (c *condaRun) remove() {
 	}
 }
 
+// removeEntry deletes the package cache and prefix of the entry at index
+// once its call is over, whatever its outcome: libmamba keeps its repodata
+// cache (the decompressed repodata and its .solv, several hundred MB for
+// conda-forge) in the package cache, and the package fetches go through the
+// endpoint, never through that cache, so nothing of it is needed later.
+func (c *condaRun) removeEntry(index int) {
+	_ = os.RemoveAll(filepath.Join(c.tree, "pkgs-"+strconv.Itoa(index)))
+	_ = os.RemoveAll(filepath.Join(c.tree, "env-"+strconv.Itoa(index)))
+}
+
 // isSource reports whether name is one of the run's conda sources.
 func (c *condaRun) isSource(name string) bool {
 	for _, s := range c.sources {
@@ -68,7 +78,8 @@ func (c *condaRun) isSource(name string) bool {
 }
 
 // condaEntry resolves one conda entry by a micromamba dry run in a fresh
-// package cache (so its FETCH list is complete) and fetches every package
+// package cache (so its FETCH list is complete; removed right after the
+// call) with the tree as working directory, and fetches every package
 // it names through the endpoint, returning its error code ("" = ok). Every
 // fetch is tried; the entry fails with the first failure's code.
 func (r *Runner) condaEntry(ctx context.Context, env *entryEnv, e transfer.MirrorPrefillEntry) string {
@@ -85,7 +96,8 @@ func (r *Runner) condaEntry(ctx context.Context, env *entryEnv, e transfer.Mirro
 		return c.code
 	}
 	mark := len(env.records())
-	out, code := r.runTool(ctx, env, "micromamba", r.opts.Micromamba, "", condaArgs(c.tree, e.Index, tgt.subdir, e.Spec), condaEnv(c.tree, e.Index, tgt))
+	out, code := r.runTool(ctx, env, "micromamba", r.opts.Micromamba, c.tree, condaArgs(c.tree, e.Index, tgt.subdir, e.Spec), condaEnv(c.tree, e.Index, tgt))
+	c.removeEntry(e.Index)
 	env.addRecords(mark, c.isSource)
 	if !env.fileDone() {
 		return "" // over the report bound: the run ends

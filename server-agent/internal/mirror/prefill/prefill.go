@@ -698,9 +698,9 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 		case ctx.Err() == nil && errors.Is(uvCtx.Err(), context.DeadlineExceeded):
 			r.log.Warn("mirror: prefill resolver timed out", "run", p.runID, "entry", e.Index, "timeout", r.opts.Timeout)
 		default:
-			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redact(err.Error()))
+			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redactToken(err.Error(), runToken(p.base)))
 		}
-		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr))
+		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr, runToken(p.base)))
 		return nil, codeResolveFailed
 	}
 	return parsePins(out), ""
@@ -946,10 +946,37 @@ func redact(s string) string {
 	return listFileRe.ReplaceAllString(tokenRe.ReplaceAllString(s, "/r/<redacted>/"), "_r_<redacted>_")
 }
 
-// boundedOutput is a tool's output for the log: redacted first (so a cut
-// cannot leave part of a token unmatched), then at most stderrLogBytes.
-func boundedOutput(out []byte) string {
-	s := redact(string(out))
+// runToken is the run token of an internal endpoint base: the path segment
+// after /r/ ("" = none, or base nil).
+func runToken(base *url.URL) string {
+	if base == nil {
+		return ""
+	}
+	_, rest, ok := strings.Cut(base.Path, "/r/")
+	if !ok {
+		return ""
+	}
+	tok, _, _ := strings.Cut(rest, "/")
+	return tok
+}
+
+// redactToken is redact plus every occurrence of token itself, in any
+// letter case: a tool may print the endpoint base without its trailing
+// slash, URL-encoded or upper-cased, which redact's patterns miss, and the
+// runner knows the exact token ("" = redact only).
+func redactToken(s, token string) string {
+	s = redact(s)
+	if token == "" {
+		return s
+	}
+	return regexp.MustCompile("(?i)"+regexp.QuoteMeta(token)).ReplaceAllLiteralString(s, "<redacted>")
+}
+
+// boundedOutput is a tool's output for the log: redacted first, the run's
+// token (redactToken) included (so a cut cannot leave part of a token
+// unmatched), then at most stderrLogBytes.
+func boundedOutput(out []byte, token string) string {
+	s := redactToken(string(out), token)
 	if len(s) > stderrLogBytes {
 		s = s[:stderrLogBytes]
 	}

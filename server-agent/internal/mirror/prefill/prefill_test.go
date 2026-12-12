@@ -540,6 +540,14 @@ func TestPrefillResolveFailed(t *testing.T) {
 	if strings.Contains(out, token) {
 		t.Errorf("the run token reached the log:\n%s", out)
 	}
+	// uv's stderr is redacted by the exact token too, in any spelling.
+	uv3 := &fakeUV{stderr: tokenSpellings(), err: errors.New("exit status 2 " + strings.ToUpper(token))}
+	r3 := newRunner(uv3)
+	logs3 := logBuffer(r3)
+	run(t, r3, newRun(pypiEntry(0, "s")), e.base())
+	if got := logs3.String(); strings.Contains(strings.ToLower(got), strings.ToLower(token)) || !strings.Contains(got, "<redacted>") {
+		t.Errorf("uv's output not redacted by the token:\n%s", got)
+	}
 	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "pypi/simple/ failed") && !strings.Contains(line, "level=DEBUG") {
 			t.Errorf("stderr logged above debug: %s", line)

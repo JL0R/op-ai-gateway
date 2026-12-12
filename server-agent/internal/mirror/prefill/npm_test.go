@@ -39,6 +39,7 @@ type npmCall struct {
 	prefix    string
 	prefMode  os.FileMode
 	files     map[string]npmFile // npmrc, npmrc-global, package.json
+	dir       string
 }
 
 // fakeNPM plays npm: per spec (the last argument) it writes lock[spec]
@@ -65,10 +66,10 @@ func readNPMFile(path string) npmFile {
 	return f
 }
 
-func (f *fakeNPM) run(_ context.Context, _, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeNPM) run(_ context.Context, dir, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := npmCall{name: name, args: slices.Clone(args), env: slices.Clone(env), files: map[string]npmFile{}}
+	c := npmCall{name: name, args: slices.Clone(args), env: slices.Clone(env), files: map[string]npmFile{}, dir: dir}
 	for _, kv := range env {
 		if home, ok := strings.CutPrefix(kv, "HOME="); ok {
 			c.tree = home
@@ -218,6 +219,9 @@ func TestNPMEntryPrivateTree(t *testing.T) {
 		prefix := tree + "/e" + []string{"0", "1"}[i]
 		if c.name != npmTool {
 			t.Errorf("program %q", c.name)
+		}
+		if c.dir != tree {
+			t.Errorf("working directory %q, want the tree %q", c.dir, tree)
 		}
 		wantArgs := []string{"install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", prefix, spec}
 		if !slices.Equal(c.args, wantArgs) {
@@ -401,6 +405,37 @@ func TestRunToolDeadline(t *testing.T) {
 	}
 	if strings.Contains(got, token) || strings.Contains(got, "--prefix") {
 		t.Errorf("log carries the token or the argv:\n%s", got)
+	}
+}
+
+// tokenSpellings writes the run token in spellings the patterns of redact
+// do not know: a base without its trailing slash, URL-encoded, in upper
+// case and on its own.
+func tokenSpellings() string {
+	return "GET http://127.0.0.1:1/r/" + token + "\n" +
+		"url=http%3A%2F%2F127.0.0.1%3A1%2Fr%2F" + token + "%2Fnpmjs%2Fx\n" +
+		"TOKEN " + strings.ToUpper(token) + "\n" +
+		"bare:" + token + "."
+}
+
+// TestRunToolRedactsRunTokenAnySpelling: a failed tool call's error and
+// output are logged with every occurrence of the run's token replaced, in
+// whatever spelling or position it appears.
+func TestRunToolRedactsRunTokenAnySpelling(t *testing.T) {
+	r := New(Options{Timeout: time.Minute, Run: func(context.Context, string, string, []string, []string, []byte) ([]byte, []byte, error) {
+		return []byte(tokenSpellings()), []byte(tokenSpellings()), errors.New("exit status 1 for " + token)
+	}})
+	logs := logBuffer(r)
+	env := &entryEnv{run: transfer.MirrorPrefillRun{RunID: "run-t"}, entry: 0, base: endpointBase("http://127.0.0.1:1/r/" + token + "/")}
+	if _, code := r.runTool(context.Background(), env, "npm", npmTool, "", []string{"install"}, nil); code != "mirror.prefill_resolve_failed" {
+		t.Fatalf("code %q", code)
+	}
+	got := logs.String()
+	if strings.Contains(strings.ToLower(got), strings.ToLower(token)) {
+		t.Errorf("the run token reached the log:\n%s", got)
+	}
+	if !strings.Contains(got, "bare:<redacted>.") || !strings.Contains(got, "stderr=") || !strings.Contains(got, "stdout=") {
+		t.Errorf("log lacks the redacted output:\n%s", got)
 	}
 }
 

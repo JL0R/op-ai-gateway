@@ -65,9 +65,10 @@ func (n *npmRun) remove() {
 	}
 }
 
-// npmEntry resolves one npm entry's lockfile and fetches its tarballs and
-// abbreviated packuments, returning its error code ("" = ok). Every fetch
-// is tried; the entry fails with the first failure's code.
+// npmEntry resolves one npm entry's lockfile (npm running with the tree as
+// working directory) and fetches its tarballs and abbreviated packuments,
+// returning its error code ("" = ok). Every fetch is tried; the entry
+// fails with the first failure's code.
 func (r *Runner) npmEntry(ctx context.Context, env *entryEnv, e transfer.MirrorPrefillEntry) string {
 	src, code := r.npmRefusal(env, e)
 	if code != "" {
@@ -87,7 +88,7 @@ func (r *Runner) npmEntry(ctx context.Context, env *entryEnv, e transfer.MirrorP
 		return codeResolveFailed
 	}
 	mark := len(env.records())
-	_, code = r.runTool(ctx, env, "npm", r.opts.NPM, "", npmArgs(prefix, e.Spec), n.env)
+	_, code = r.runTool(ctx, env, "npm", r.opts.NPM, n.tree, npmArgs(prefix, e.Spec), n.env)
 	env.addRecords(mark, func(source string) bool { return source == n.src })
 	if !env.fileDone() {
 		return "" // over the report bound: the run ends

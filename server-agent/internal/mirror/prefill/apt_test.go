@@ -475,7 +475,7 @@ func TestAptLogRedactsListFiles(t *testing.T) {
 	}
 	// A token cut by the output bound is not left half-visible.
 	long := strings.Repeat("x", stderrLogBytes-20) + "_r_" + aptToken + "_ubuntu_dists_noble_InRelease"
-	if got := boundedOutput([]byte(long)); strings.Contains(got, aptToken[:16]) {
+	if got := boundedOutput([]byte(long), ""); strings.Contains(got, aptToken[:16]) {
 		t.Fatalf("bounded output %q", got)
 	}
 }
