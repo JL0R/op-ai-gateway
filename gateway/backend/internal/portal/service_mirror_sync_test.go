@@ -6,6 +6,7 @@ package portal
 import (
 	"encoding/json"
 	"fmt"
+	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
 	"testing"
@@ -65,33 +66,119 @@ func TestRecordMirrorSyncResults(t *testing.T) {
 	}
 }
 
-// Invalid results are dropped alone; the valid ones of the same report stay.
-func TestRecordMirrorSyncResultsValidates(t *testing.T) {
-	m, _, _ := syncRowsFixture(t)
-	started := m.e.now
-	good := syncResult("pypi", m.both.ID, "done", started)
-	mut := func(f func(*AgentMirrorSyncResult)) AgentMirrorSyncResult {
-		r := syncResult("pypi", m.st2.ID, "done", started)
-		f(&r)
-		return r
+// One row per validation rule: each must fail if its rule were removed. The
+// stored records are asserted, not the rows (the row filter hides more).
+func TestValidMirrorSyncResult(t *testing.T) {
+	started := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	ok := syncResult("pypi", "srv_b", "done", started)
+	if !validMirrorSyncResult(ok) {
+		t.Fatal("the base result must be valid")
 	}
-	bad := map[string]AgentMirrorSyncResult{
-		"source":      mut(func(r *AgentMirrorSyncResult) { r.Source = "Bad Name" }),
-		"peer empty":  mut(func(r *AgentMirrorSyncResult) { r.PeerServerID = "" }),
-		"peer long":   mut(func(r *AgentMirrorSyncResult) { r.PeerServerID = strings.Repeat("p", 65) }),
-		"peer binary": mut(func(r *AgentMirrorSyncResult) { r.PeerServerID = "srv\x00x" }),
-		"state":       mut(func(r *AgentMirrorSyncResult) { r.State = "stuck" }),
-		"code":        mut(func(r *AgentMirrorSyncResult) { r.Code = "Mirror.X" }),
-		"negative":    mut(func(r *AgentMirrorSyncResult) { r.Failed = -1 }),
-		"negbytes":    mut(func(r *AgentMirrorSyncResult) { r.PulledBytes = -1 }),
-		"started":     mut(func(r *AgentMirrorSyncResult) { r.StartedAt = time.Time{} }),
+	bad := map[string]func(*AgentMirrorSyncResult){
+		"source name":    func(r *AgentMirrorSyncResult) { r.Source = "Bad Name" },
+		"source empty":   func(r *AgentMirrorSyncResult) { r.Source = "" },
+		"peer empty":     func(r *AgentMirrorSyncResult) { r.PeerServerID = "" },
+		"peer long":      func(r *AgentMirrorSyncResult) { r.PeerServerID = strings.Repeat("p", MaxMirrorSyncPeerIDLen+1) },
+		"peer control":   func(r *AgentMirrorSyncResult) { r.PeerServerID = "srv\x00x" },
+		"peer space":     func(r *AgentMirrorSyncResult) { r.PeerServerID = "srv x" },
+		"peer non-ascii": func(r *AgentMirrorSyncResult) { r.PeerServerID = "srv\u00e4" },
+		"state":          func(r *AgentMirrorSyncResult) { r.State = "stuck" },
+		"state empty":    func(r *AgentMirrorSyncResult) { r.State = "" },
+		"code":           func(r *AgentMirrorSyncResult) { r.Code = "Mirror.X" },
+		"code long":      func(r *AgentMirrorSyncResult) { r.Code = strings.Repeat("c", 65) },
+		"listed":         func(r *AgentMirrorSyncResult) { r.Listed = -1 },
+		"pulled":         func(r *AgentMirrorSyncResult) { r.Pulled = -1 },
+		"skipped":        func(r *AgentMirrorSyncResult) { r.Skipped = -1 },
+		"failed":         func(r *AgentMirrorSyncResult) { r.Failed = -1 },
+		"pulled bytes":   func(r *AgentMirrorSyncResult) { r.PulledBytes = -1 },
+		"started":        func(r *AgentMirrorSyncResult) { r.StartedAt = time.Time{} },
 	}
-	for name, r := range bad {
-		m.svc.recordMirrorSyncResults(m.st.ID, []AgentMirrorSyncResult{r, good})
-		rows := syncRowsOf(t, m, allServersView(syncNames(m)))
-		if len(rows) != 1 || rows[0].PeerServerID != m.both.ID {
-			t.Fatalf("%s: rows = %+v, want only the valid result", name, rows)
+	for name, mutate := range bad {
+		r := ok
+		mutate(&r)
+		if validMirrorSyncResult(r) {
+			t.Errorf("%s: accepted %+v", name, r)
 		}
+	}
+	for _, state := range []string{"running", "done", "partial", "failed"} {
+		r := ok
+		r.State, r.Code = state, "mirror.peer_failed"
+		if !validMirrorSyncResult(r) {
+			t.Errorf("state %s rejected", state)
+		}
+	}
+	r := ok
+	r.PeerServerID = strings.Repeat("p", MaxMirrorSyncPeerIDLen)
+	if !validMirrorSyncResult(r) {
+		t.Error("a peer id at the bound must be valid")
+	}
+}
+
+// An invalid result is not stored; the valid ones of its report are.
+func TestRecordMirrorSyncResultsStoresOnlyValid(t *testing.T) {
+	m, _, _ := syncRowsFixture(t)
+	good := syncResult("pypi", m.both.ID, "done", m.e.now)
+	bad := syncResult("Bad Name", m.st2.ID, "done", m.e.now)
+	m.svc.recordMirrorSyncResults(m.st.ID, []AgentMirrorSyncResult{bad, good})
+	recs := m.svc.mirrorSyncRecordsOf(m.st.ID)
+	if _, ok := recs[mirrorSyncKey("pypi", m.both.ID)]; !ok || len(recs) != 1 {
+		t.Fatalf("records = %+v, want only the valid one", recs)
+	}
+}
+
+// A non-system storage viewer who cannot see a peer gets its row with a blank
+// id and name through StorageMirror itself (the view is the caller's).
+func TestStorageMirrorSyncRowsHiddenPeerEndToEnd(t *testing.T) {
+	m, _, _ := syncRowsFixture(t)
+	m.features[m.st2.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+	m.svc.recordMirrorSyncResults(m.st.ID, []AgentMirrorSyncResult{
+		syncResult("pypi", m.both.ID, "done", m.e.now), syncResult("pypi", m.st2.ID, "failed", m.e.now),
+	})
+	vis, err := m.svc.StorageVisibleServerIDs(m.e.ctx, m.stCM)
+	if err != nil || !vis[m.st.ID] || vis[m.st2.ID] {
+		t.Fatalf("fixture: stCM must see st but not st2: %v, %v", vis, err)
+	}
+	dto, err := m.svc.StorageMirror(m.e.ctx, m.stCM, m.st.ID)
+	if err != nil || len(dto.Sync) != 2 {
+		t.Fatalf("stCM view = %+v, %v", dto.Sync, err)
+	}
+	for _, r := range dto.Sync {
+		if r.State == "failed" && (r.PeerServerID != "" || r.PeerName != "") {
+			t.Fatalf("hidden peer leaked: %+v", r)
+		}
+		if r.State == "done" && vis[m.both.ID] != (r.PeerServerID == m.both.ID) {
+			t.Fatalf("visible peer row = %+v (visible %v)", r, vis[m.both.ID])
+		}
+	}
+	sys, err := m.svc.StorageMirror(m.e.ctx, m.system, m.st.ID)
+	if err != nil || sys.Sync[0].PeerName == "" || sys.Sync[1].PeerName == "" {
+		t.Fatalf("system view = %+v, %v", sys.Sync, err)
+	}
+}
+
+// Hidden peers sort after the visible ones, by started_at then state, never
+// by their own id or name.
+func TestStorageMirrorSyncHiddenRowOrder(t *testing.T) {
+	m, _, pypi := syncRowsFixture(t)
+	mustCreateAIServer(t, m.e, routing.AIServer{ID: "srv_aaa", Name: "aaa", Roles: []string{routing.ServerRoleStorage}})
+	m.features["srv_aaa"] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+	m.serve(t, "srv_aaa", true, StorageMirrorSourceRequest{SourceID: pypi.ID})
+	t0 := m.e.now
+	// started_at order is the reverse of the id order; both is visible.
+	m.svc.recordMirrorSyncResults(m.st.ID, []AgentMirrorSyncResult{
+		syncResult("pypi", m.st2.ID, "done", t0.Add(3*time.Second)),
+		syncResult("pypi", "srv_aaa", "done", t0.Add(1*time.Second)),
+		syncResult("pypi", m.both.ID, "done", t0.Add(9*time.Second)),
+	})
+	names := syncNames(m)
+	names["srv_aaa"] = "aaa"
+	view := mirrorServerView{names: names, visible: func(id string) bool { return id == m.both.ID }}
+	rows := syncRowsOf(t, m, view)
+	if len(rows) != 3 || rows[0].PeerServerID != m.both.ID || rows[1].PeerServerID != "" || rows[2].PeerServerID != "" {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if !rows[1].StartedAt.Equal(t0.Add(time.Second)) || !rows[2].StartedAt.Equal(t0.Add(3*time.Second)) {
+		t.Fatalf("hidden rows not ordered by started_at: %+v", rows[1:])
 	}
 }
 

@@ -15,12 +15,16 @@ import (
 // Sync results: what a storage server reports about its sync passes (source
 // against peer). They live in memory only, like the cache listings: a gateway
 // restart forgets them and the agent's next report brings the current ones.
+// The records of a deleted reporting server stay until a restart (at most 64
+// of them; they are never shown, as no server reads them).
+
+// MaxMirrorSyncPeerIDLen bounds a sync result's peer server id and code in
+// bytes; the gateway package bounds the report with it, too.
+const MaxMirrorSyncPeerIDLen = 64
 
 const (
 	// maxMirrorSyncRecords bounds the records kept per server.
 	maxMirrorSyncRecords = 64
-	// maxMirrorSyncPeerIDLen bounds a peer server id (and a code).
-	maxMirrorSyncPeerIDLen = 64
 	// mirrorSyncStaleAfter is how long a running row may go without a
 	// report before it is dropped from the view: twice the agent's report
 	// linger (60 s), so a pass whose agent stopped reporting does not stay
@@ -41,7 +45,7 @@ type mirrorSyncRecord struct {
 func mirrorSyncKey(source, peer string) string { return source + "\x00" + peer }
 
 // validMirrorSyncResult applies the field rules of a sync result: a valid
-// source name, a non-empty printable ASCII peer id of at most 64 bytes, a
+// source name, a non-empty peer id of at most MaxMirrorSyncPeerIDLen bytes in printable ASCII without space (0x21..0x7e), a
 // known state, non-negative counts, a code of the wire form and a start time.
 func validMirrorSyncResult(r AgentMirrorSyncResult) bool {
 	switch r.State {
@@ -55,7 +59,7 @@ func validMirrorSyncResult(r AgentMirrorSyncResult) bool {
 	if r.Listed < 0 || r.Pulled < 0 || r.Skipped < 0 || r.Failed < 0 || r.PulledBytes < 0 {
 		return false
 	}
-	if r.PeerServerID == "" || len(r.PeerServerID) > maxMirrorSyncPeerIDLen {
+	if r.PeerServerID == "" || len(r.PeerServerID) > MaxMirrorSyncPeerIDLen {
 		return false
 	}
 	return !strings.ContainsFunc(r.PeerServerID, func(c rune) bool { return c < 0x21 || c > 0x7e })
@@ -144,7 +148,7 @@ func (s *Service) currentSyncPeers(serverID, sourceID string, st mirrorState, vi
 
 // storageMirrorSyncRows are the sync rows of serverID: for each source it
 // serves with sync on (in the settings' order), the records of its current
-// sync peers (currentSyncPeers), by peer name then id. A running row not
+// sync peers (currentSyncPeers), by compareMirrorSyncRows. A running row not
 // refreshed within mirrorSyncStaleAfter is left out. A peer the view does not
 // show gets a blank id and name. Never nil.
 func (s *Service) storageMirrorSyncRows(serverID string, st mirrorState, set routing.StorageMirrorSettings, view mirrorServerView) []StorageMirrorSyncDTO {
@@ -165,23 +169,36 @@ func (s *Service) storageMirrorSyncRows(serverID string, st mirrorState, set rou
 // syncRowsOfSource is the rows of one source with sync on: its current peers
 // that have a fresh record, by peer name then id.
 func (s *Service) syncRowsOfSource(serverID string, src routing.MirrorSource, st mirrorState, recs map[string]mirrorSyncRecord, now time.Time, view mirrorServerView) []StorageMirrorSyncDTO {
-	var ids []string
+	var rows []StorageMirrorSyncDTO
 	for id := range s.currentSyncPeers(serverID, src.ID, st, view) {
 		if rec, ok := recs[mirrorSyncKey(src.Name, id)]; ok && !mirrorSyncStale(rec, now) {
-			ids = append(ids, id)
+			rows = append(rows, mirrorSyncRow(rec, view))
 		}
 	}
-	slices.SortFunc(ids, func(a, b string) int {
-		if c := cmp.Compare(view.names[a], view.names[b]); c != 0 {
+	slices.SortFunc(rows, compareMirrorSyncRows)
+	return rows
+}
+
+// compareMirrorSyncRows orders the rows of one source: the peers the caller
+// sees first, by name then id; the hidden ones after them, by values that do
+// not derive from the hidden identity (a hidden peer's name or id must not
+// leak through the order).
+func compareMirrorSyncRows(a, b StorageMirrorSyncDTO) int {
+	av, bv := a.PeerServerID != "", b.PeerServerID != ""
+	if av != bv {
+		if av {
+			return -1
+		}
+		return 1
+	}
+	if av {
+		if c := cmp.Compare(a.PeerName, b.PeerName); c != 0 {
 			return c
 		}
-		return strings.Compare(a, b)
-	})
-	rows := make([]StorageMirrorSyncDTO, 0, len(ids))
-	for _, id := range ids {
-		rows = append(rows, mirrorSyncRow(recs[mirrorSyncKey(src.Name, id)], view))
+		return strings.Compare(a.PeerServerID, b.PeerServerID)
 	}
-	return rows
+	return cmp.Or(a.StartedAt.Compare(b.StartedAt), strings.Compare(a.State, b.State), a.ReceivedAt.Compare(b.ReceivedAt),
+		cmp.Compare(a.Listed, b.Listed), cmp.Compare(a.Pulled, b.Pulled), cmp.Compare(a.Failed, b.Failed), strings.Compare(a.Code, b.Code))
 }
 
 // mirrorSyncStale reports a running record that has not been refreshed for

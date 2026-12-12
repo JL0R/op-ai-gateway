@@ -55,11 +55,10 @@ const (
 	maxTransferReportMirrorLists       = 2
 	maxTransferReportMirrorListEntries = 200
 	maxTransferReportMirrorListKey     = 1024
-	// maxTransferReportMirrorSync bounds the sync results of a report;
-	// maxTransferReportMirrorSyncID a result's peer id and code (the field
+	// maxTransferReportMirrorSync bounds the sync results of a report (a
+	// result's peer id and code: portal.MaxMirrorSyncPeerIDLen; the field
 	// rules are the portal's, recordMirrorSyncResults).
-	maxTransferReportMirrorSync   = 64
-	maxTransferReportMirrorSyncID = 64
+	maxTransferReportMirrorSync = 64
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -247,7 +246,7 @@ func boundMirrorSync(serverID string, m *portal.AgentMirrorReport) {
 		return
 	}
 	m.Sync = slices.DeleteFunc(m.Sync, func(r portal.AgentMirrorSyncResult) bool {
-		return len(r.PeerServerID) > maxTransferReportMirrorSyncID || len(r.Code) > maxTransferReportMirrorSyncID
+		return len(r.PeerServerID) > portal.MaxMirrorSyncPeerIDLen || len(r.Code) > portal.MaxMirrorSyncPeerIDLen
 	})
 }
 
