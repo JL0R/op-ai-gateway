@@ -181,7 +181,7 @@ func TestCondaEntryPrivateTree(t *testing.T) {
 			pin:       "pinned_packages:\n  - \"python 3.12.*\"\n",
 			overrides: []string{"CONDA_OVERRIDE_CUDA=12.4", "CONDA_OVERRIDE_GLIBC=2.28"},
 		},
-		"nothing set": {target: map[string]string{}, subdir: "linux-64"},
+		"nothing set": {target: map[string]string{}, subdir: "linux-64", overrides: []string{"CONDA_OVERRIDE_CUDA="}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newRouted(t)
@@ -278,8 +278,8 @@ func TestCondaEntryFetchesPackages(t *testing.T) {
 	})
 	// Progress after the dry run and after each of the three fetches, then
 	// the entry's own report.
-	if len(progress) < 5 {
-		t.Errorf("progress reports %d, want one per fetch", len(progress))
+	if len(progress) != 5 {
+		t.Errorf("progress reports %d, want 5 (dry run, three fetches, entry)", len(progress))
 	}
 
 	// A package two entries of a run share is fetched once per run.
@@ -408,29 +408,5 @@ func TestCondaEntryCodes(t *testing.T) {
 	wantCode(t, res, 0, "mirror.prefill_not_found")
 	if got, want := e.requests(), []string{numpyPkg, tzdataPkg, pythonPkg}; !slices.Equal(got, want) {
 		t.Errorf("requests %q, want %q", got, want)
-	}
-}
-
-// TestCondaDryRunOverBound: a dry run's output over the bound fails the
-// entry with nothing fetched.
-func TestCondaDryRunOverBound(t *testing.T) {
-	old := maxDryRunBytes
-	t.Cleanup(func() { maxDryRunBytes = old })
-	e := newRouted(t)
-	serveConda(e)
-	f := &fakeMicromamba{out: map[string]string{"numpy": demoDryRun}}
-	r := newCondaRunner(t, f, nil)
-	f.base = e.base()
-	size := len(strings.ReplaceAll(demoDryRun, "BASE/", e.base()))
-	maxDryRunBytes = size - 1
-	res, _ := runConda(r, condaPrefillRun(nil, "numpy"), e, f)
-	wantCode(t, res, 0, "mirror.prefill_resolve_failed")
-	if got := e.requests(); len(got) != 0 {
-		t.Errorf("requests %q, want none", got)
-	}
-	maxDryRunBytes = size
-	res, _ = runConda(r, condaPrefillRun(nil, "numpy"), e, f)
-	if got := entryOf(t, res, 0); got.State != "ok" {
-		t.Errorf("at the bound: entry %+v", got)
 	}
 }

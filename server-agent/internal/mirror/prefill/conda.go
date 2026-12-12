@@ -16,13 +16,11 @@ import (
 	"strings"
 )
 
-// condaSystemPath is micromamba's PATH: it runs no other program a solve
-// needs, so the system directories suffice.
+// condaSystemPath is micromamba's PATH: the system directories only, so
+// nothing from the agent's own PATH is found. Without CONDA_OVERRIDE_CUDA,
+// libmamba's virtual package detection would run nvidia-smi from it;
+// condaEnv always sets that override.
 const condaSystemPath = "/usr/local/bin:/usr/bin:/bin"
-
-// maxDryRunBytes bounds micromamba's dry-run output (64 MiB); a var so a
-// test can lower it.
-var maxDryRunBytes = 64 << 20
 
 // condaSource is a conda source of the run: its name and the channel it
 // serves.
@@ -200,8 +198,13 @@ func condaArgs(tree string, index int, subdir, spec string) []string {
 
 // condaEnv is micromamba's whole environment for the entry at index: the
 // tree as home and root prefix, a package cache of the entry's own (fresh,
-// so the dry run fetches every package) and the target's virtual package
-// overrides when set.
+// so the dry run fetches every package) and the target's virtual packages.
+// The prefill runs on the storage server, not the target, so the host's
+// GPU must not shape the solve: CONDA_OVERRIDE_CUDA is always set, empty
+// when the target names no conda_cuda (no __cuda: CPU builds; a profile
+// that wants CUDA builds sets conda_cuda). CONDA_OVERRIDE_GLIBC is set only
+// when the target names conda_glibc; else libmamba's own value applies
+// (the host's glibc).
 func condaEnv(tree string, index int, t condaTarget) []string {
 	env := []string{
 		"PATH=" + condaSystemPath,
@@ -211,9 +214,7 @@ func condaEnv(tree string, index int, t condaTarget) []string {
 		"CONDA_PKGS_DIRS=" + filepath.Join(tree, "pkgs-"+strconv.Itoa(index)),
 		"MAMBA_NO_BANNER=1",
 	}
-	if t.cuda != "" {
-		env = append(env, "CONDA_OVERRIDE_CUDA="+t.cuda)
-	}
+	env = append(env, "CONDA_OVERRIDE_CUDA="+t.cuda)
 	if t.glibc != "" {
 		env = append(env, "CONDA_OVERRIDE_GLIBC="+t.glibc)
 	}
@@ -242,14 +243,13 @@ type condaAction struct {
 // condaPackages reads a dry run's output and returns its packages: every
 // FETCH entry and every LINK entry carrying a URL, deduplicated by URL in
 // that order. A URL that is no package of a conda source of the run on the
-// endpoint fails the entry.
+// endpoint fails the entry. The output is bounded by the tool runner
+// (execRun keeps at most maxToolStdout, 16 MiB, and fails a call past it),
+// far above a dry run's JSON.
 func (r *Runner) condaPackages(env *entryEnv, out []byte) ([]condaPackage, string) {
 	runID, index := env.run.RunID, env.entry
 	var dr condaDryRun
 	switch {
-	case len(out) > maxDryRunBytes:
-		r.log.Warn("mirror: conda prefill dry run output is too large", "run", runID, "entry", index)
-		return nil, codeResolveFailed
 	case json.Unmarshal(out, &dr) != nil:
 		r.log.Warn("mirror: conda prefill could not read the dry run output", "run", runID, "entry", index)
 		return nil, codeResolveFailed
