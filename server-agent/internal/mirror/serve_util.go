@@ -49,6 +49,9 @@ const (
 	HeaderBase         = "X-OP-Mirror-Base"
 	// HeaderKey carries the store key a peer request asks for.
 	HeaderKey = "X-OP-Mirror-Key"
+	// HeaderContentTypeCopy carries the stored content type of a blob a sync
+	// peer copies; the answer's own Content-Type is application/octet-stream.
+	HeaderContentTypeCopy = "X-OP-Mirror-Content-Type"
 )
 
 // Error codes of mirror answers. They are fixed per code; the message never

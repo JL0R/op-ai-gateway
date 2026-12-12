@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -366,6 +367,48 @@ func TestListenerMountsMirror(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatal("a plaintext request reached the mirror on the TLS listener")
+	}
+}
+
+// TestListenerMountsMirrorSync: Options.Mirror also gets /v1/mirror-sync/,
+// with the full request path.
+func TestListenerMountsMirrorSync(t *testing.T) {
+	var paths []string
+	var mu sync.Mutex
+	mirror := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusTeapot)
+	})
+	s, err := New(Options{
+		ModelsDir:  t.TempDir(),
+		ListenHost: "127.0.0.1",
+		LeafLoaded: func() bool { return false },
+		Mirror:     mirror,
+		freeSpace:  func(string) (uint64, error) { return 1 << 40, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/v1/mirror-sync/x/index", "/v1/mirror/x/y"} {
+		resp, err := http.Get("http://" + s.listenAddr() + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTeapot {
+			t.Fatalf("%s: %d", p, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != 2 || paths[0] != "/v1/mirror-sync/x/index" || paths[1] != "/v1/mirror/x/y" {
+		t.Fatalf("mirror saw %q", paths)
 	}
 }
 

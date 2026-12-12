@@ -3,7 +3,9 @@
 
 // Package serve is the storage side of the mirror: it serves the sources the
 // transfer document assigns to this server on the storage listener
-// (/v1/mirror/<source>/..., read keys checked in auth.go), runs prefill runs
+// (/v1/mirror/<source>/..., read keys checked in auth.go) and, to other
+// storage servers, the sync index and blob routes of its sync sources
+// (/v1/mirror-sync/<source>/..., syncserve.go), runs prefill runs
 // against a per-run internal endpoint (internal.go), takes fills from peer
 // mirror servers (fills.go, over the peer clients of peer.go) and performs
 // cache deletes (deletes.go). It is a transfer.Consumer.
@@ -47,6 +49,10 @@ const (
 	codeIOFailed           = "mirror.io_failed"
 	codePrefillToolMissing = "mirror.prefill_tool_missing"
 	codeConfigInvalid      = "mirror.config_invalid"
+	codeSyncForbidden      = "mirror.sync_forbidden"
+	codeSyncOff            = "mirror.sync_off"
+	codeNotHeld            = "mirror.not_held"
+	codeBadRequest         = "mirror.bad_request"
 )
 
 // Key kinds of a MirrorKeyGrant.
@@ -160,6 +166,10 @@ var _ transfer.Consumer = (*Service)(nil)
 // config is the served state derived from one document.
 type config struct {
 	sources map[string]*served
+	// syncOn names the served sources whose document spec has Sync. It is
+	// taken from the document on every Apply, not from a reused served.spec
+	// (sameSpec ignores Sync).
+	syncOn  map[string]bool
 	keys    []keyGrant
 	peerKey string
 }
@@ -253,16 +263,18 @@ func (s *Service) Apply(doc transfer.Document) {
 }
 
 // buildConfigLocked derives the served state from m, reusing the handlers of
-// unchanged sources. Called with s.mu held.
+// unchanged sources; each served source's sync toggle comes from its spec in
+// m. Called with s.mu held.
 func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 	prev := s.cfg.Load()
-	c := &config{sources: map[string]*served{}, peerKey: m.PeerKey, keys: parseKeys(m.Keys)}
+	c := &config{sources: map[string]*served{}, syncOn: map[string]bool{}, peerKey: m.PeerKey, keys: parseKeys(m.Keys)}
 	for _, spec := range m.Sources {
 		if _, dup := c.sources[spec.Name]; dup {
 			continue
 		}
 		if old := prev.sources[spec.Name]; old != nil && sameSpec(old.spec, spec) {
 			c.sources[spec.Name] = old
+			c.syncOn[spec.Name] = spec.Sync
 			continue
 		}
 		a := s.adapters[spec.Type]
@@ -286,6 +298,7 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 			onDemand: a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginOnDemand}),
 			prefill:  a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginPrefill}),
 		}
+		c.syncOn[spec.Name] = spec.Sync
 	}
 	return c
 }
