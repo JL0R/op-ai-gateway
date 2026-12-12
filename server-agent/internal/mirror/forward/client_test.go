@@ -1460,7 +1460,7 @@ func TestSetupReadsV4State(t *testing.T) {
 	c := newTestClient(t, Options{Port: port, SetupStatePath: statePath})
 	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
 	writeState(t, statePath, `{"version":4,"port":`+p+`,"npm":"npmjs"}`)
-	if row := setupRow(c.Caps(), TargetNative); row.State == setupUnknown || row.State != setupCurrent {
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
 		t.Fatalf("v4 state: %+v, want current", row)
 	}
 	writeState(t, statePath, `{"version":5,"port":`+p+`}`)

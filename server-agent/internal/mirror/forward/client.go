@@ -566,15 +566,15 @@ func (c *Client) writeNative() sample.MirrorConfigStatus {
 // name (nil: none, the file is removed). Called with c.mu held.
 func (c *Client) contentLocked(name string) []byte {
 	switch name {
-	case "pip.conf":
+	case clientcfg.FilePipConf:
 		return c.pipConf
-	case "uv.toml":
+	case clientcfg.FileUVToml:
 		return c.uvToml
-	case ".condarc":
+	case clientcfg.FileCondarc:
 		return c.condarc
-	case ".npmrc":
+	case clientcfg.FileNpmrc:
 		return c.npmrc
-	case "settings.xml":
+	case clientcfg.FileMavenSettings:
 		return c.m2Settings
 	}
 	return nil

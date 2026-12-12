@@ -341,19 +341,31 @@ func MavenSettings(p Profile) []byte {
 `)
 }
 
-// UserFile is one user-level client config file: Name as reports carry it,
-// Path below the user's home.
+// The user-level client config file names (UserFile.Name), as reports carry
+// them. Consumers that map a name to its content switch on these constants,
+// so a rename cannot leave a name unmatched (which would remove the file
+// instead of writing it).
+const (
+	FilePipConf       = "pip.conf"
+	FileUVToml        = "uv.toml"
+	FileCondarc       = ".condarc"
+	FileNpmrc         = ".npmrc"
+	FileMavenSettings = "settings.xml"
+)
+
+// UserFile is one user-level client config file: Name as reports carry it
+// (one of the File* constants), Path below the user's home.
 type UserFile struct{ Name, Path string }
 
 // UserFiles are all user-level client config files below home, the one table
 // the writers, the cleanup and the status share.
 func UserFiles(home string) []UserFile {
 	return []UserFile{
-		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf")},
-		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml")},
-		{".condarc", filepath.Join(home, ".condarc")},
-		{".npmrc", filepath.Join(home, ".npmrc")},
-		{"settings.xml", filepath.Join(home, ".m2", "settings.xml")},
+		{FilePipConf, filepath.Join(home, ".config", "pip", "pip.conf")},
+		{FileUVToml, filepath.Join(home, ".config", "uv", "uv.toml")},
+		{FileCondarc, filepath.Join(home, ".condarc")},
+		{FileNpmrc, filepath.Join(home, ".npmrc")},
+		{FileMavenSettings, filepath.Join(home, ".m2", "settings.xml")},
 	}
 }
 

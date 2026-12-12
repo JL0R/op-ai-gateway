@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"op-ai-server-agent/internal/install"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/pkgfmt"
 )
 
@@ -190,15 +191,15 @@ type mirrorConfigHeader struct {
 // an absent content or an unknown name).
 func (h mirrorConfigHeader) content(name string) string {
 	switch name {
-	case "pip.conf":
+	case clientcfg.FilePipConf:
 		return h.PipConf
-	case "uv.toml":
+	case clientcfg.FileUVToml:
 		return h.UVToml
-	case ".condarc":
+	case clientcfg.FileCondarc:
 		return h.Condarc
-	case ".npmrc":
+	case clientcfg.FileNpmrc:
 		return h.Npmrc
-	case "settings.xml":
+	case clientcfg.FileMavenSettings:
 		return h.M2Settings
 	}
 	return ""

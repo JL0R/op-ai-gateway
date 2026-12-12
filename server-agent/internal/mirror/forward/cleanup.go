@@ -20,10 +20,11 @@ import (
 // It removes the native user-level client config files below home
 // (clientcfg.UserFiles: pip.conf, uv.toml, .condarc, .npmrc,
 // .m2/settings.xml; "" = none, as on Windows) at once, by marker
-// (clientcfg.RemoveManaged: a user's file stays), then runs a removal pass over the WSL distros every minute: a
-// running distro whose helper lists mirror_config gets mirror-config
-// {"remove":true}; one whose helper lacks it never got mirror files. A
-// stopped distro is never started; it is addressed at a pass after it runs.
+// (clientcfg.RemoveManaged: a user's file stays), then runs a removal pass
+// over the WSL distros every minute: a running distro whose helper lists
+// mirror_config gets mirror-config {"remove":true}; one whose helper lacks
+// it never got mirror files. A stopped distro is never started; it is
+// addressed at a pass after it runs.
 // Cleanup returns when every distro was handled or ctx ends. The mirror
 // environment needs no cleanup: without a client there is none.
 func Cleanup(ctx context.Context, home string, wsl []HelperCaller) {

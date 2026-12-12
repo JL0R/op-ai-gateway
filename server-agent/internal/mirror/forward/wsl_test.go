@@ -95,3 +95,36 @@ func TestWSLOldHelperGetsOldShape(t *testing.T) {
 		t.Fatalf("setup after an npm change = %+v, want current", row)
 	}
 }
+
+// TestWSLNewHelperPerFileHeaderWithPyPI: with pypi and package sources, a
+// helper listing mirror_conda_npm_maven gets all five contents; with pypi
+// only, pip_conf and uv_toml alone (the absent three remove the agent's
+// files there).
+func TestWSLNewHelperPerFileHeaderWithPyPI(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	h := &fakeHelper{distro: "Ubuntu", running: true, features: pkgFeatures, files: writtenFiles()}
+	c := newTestClient(t, Options{Port: port, WSL: []HelperCaller{h}})
+	ep := st.endpoint(t, "s1")
+	c.Apply(docWith(pkgSection(ep, "npmjs", true)))
+	c.wslPass(context.Background())
+
+	profile := testProfile(port)
+	profile.Conda = []clientcfg.CondaChannel{{Source: "cf", Channel: "conda-forge"}}
+	profile.NPM, profile.Maven = "npmjs", "maven-central"
+	all := mirrorConfigHeader{
+		PipConf: string(clientcfg.PipConf(profile)), UVToml: string(clientcfg.UVToml(profile)),
+		Condarc: string(clientcfg.Condarc(profile)), Npmrc: string(clientcfg.Npmrc(profile)),
+		M2Settings: string(clientcfg.MavenSettings(profile)),
+	}
+	if _, cfgs := h.calls(); len(cfgs) != 1 || cfgs[0] != all {
+		t.Fatalf("headers = %+v, want all five contents", cfgs)
+	}
+
+	c.Apply(docWith(testSection(ep)))
+	c.wslPass(context.Background())
+	pyOnly := mirrorConfigHeader{PipConf: string(clientcfg.PipConf(testProfile(port))), UVToml: string(clientcfg.UVToml(testProfile(port)))}
+	if _, cfgs := h.calls(); len(cfgs) != 2 || cfgs[1] != pyOnly {
+		t.Fatalf("headers = %+v, want pip_conf and uv_toml alone", cfgs)
+	}
+}
