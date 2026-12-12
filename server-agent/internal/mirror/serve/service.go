@@ -180,12 +180,15 @@ var _ transfer.Consumer = (*Service)(nil)
 // config is the served state derived from one document.
 type config struct {
 	sources map[string]*served
-	// syncOn names the served sources whose document spec has Sync. It is
-	// taken from the document on every Apply, not from a reused served.spec
-	// (sameSpec ignores Sync).
-	syncOn  map[string]bool
-	keys    []keyGrant
-	peerKey string
+	// syncOn names the served sources whose document spec has Sync, and
+	// syncSpecs are those specs in document order (the sync worker's pairs
+	// come from their SyncPeers). Both are taken from the document on every
+	// Apply, not from a reused served.spec (sameSpec ignores Sync and
+	// SyncPeers).
+	syncOn    map[string]bool
+	syncSpecs []transfer.MirrorSourceSpec
+	keys      []keyGrant
+	peerKey   string
 }
 
 // served is one source this server serves, with its adapter handlers for
@@ -277,7 +280,7 @@ func (s *Service) Apply(doc transfer.Document) {
 	s.retention.Store(&store.Retention{Mode: m.Retention.Mode, MaxBytes: m.Retention.MaxBytes})
 	c := s.buildConfigLocked(m)
 	s.cfg.Store(c)
-	s.applySyncLocked(m, c)
+	s.applySyncLocked(c)
 	s.applyPrefillLocked(m.Prefill)
 	s.applyFillsLocked(m.Fills)
 	s.applyDeletesLocked(m.CacheDeletes, m.CacheEntryDeletes)
@@ -295,8 +298,7 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 			continue
 		}
 		if old := prev.sources[spec.Name]; old != nil && sameSpec(old.spec, spec) {
-			c.sources[spec.Name] = old
-			c.syncOn[spec.Name] = spec.Sync
+			c.serve(spec, old)
 			continue
 		}
 		a := s.adapters[spec.Type]
@@ -315,14 +317,23 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 			BaseURLField:    a.BaseURLField(),
 			AllowUnverified: a.Type().Unverified,
 		}
-		c.sources[spec.Name] = &served{
+		c.serve(spec, &served{
 			spec: spec, src: src, adapter: a,
 			onDemand: a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginOnDemand}),
 			prefill:  a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginPrefill}),
-		}
-		c.syncOn[spec.Name] = spec.Sync
+		})
 	}
 	return c
+}
+
+// serve takes sv as the served source of spec, the document spec of its
+// name that is served, with the spec's sync toggle and sync peers.
+func (c *config) serve(spec transfer.MirrorSourceSpec, sv *served) {
+	c.sources[spec.Name] = sv
+	c.syncOn[spec.Name] = spec.Sync
+	if spec.Sync {
+		c.syncSpecs = append(c.syncSpecs, spec)
+	}
 }
 
 func sameSpec(a, b transfer.MirrorSourceSpec) bool {
@@ -342,7 +353,11 @@ func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lists, syncs := s.lists.list(), s.syncReportLocked(s.opts.Now())
-	budget := max(transfer.MaxPrefillReportBytes-transfer.EncodedLen(lists)-transfer.EncodedLen(syncs), 0)
+	budget := transfer.MaxPrefillReportBytes - transfer.EncodedLen(lists)
+	if len(syncs) > 0 {
+		budget -= transfer.EncodedLen(syncs)
+	}
+	budget = max(budget, 0)
 	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list(), budget), s.fills.list(), s.deletes.list()
 	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 && len(syncs) == 0 {
 		return transfer.Report{}

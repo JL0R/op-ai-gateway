@@ -23,14 +23,15 @@ import (
 
 // fastSync is short worker tuning: the first pass 50 ms after a pair
 // appears, no jitter (a 1 ns range draws 0), partial passes 20 ms apart, an
-// hour between full passes, terminal results lingering 100 ms.
+// hour between full passes. Terminal results linger a minute, so a test
+// polling for one never misses it (only the linger test shortens it).
 func fastSync(o *Options) {
 	o.sync.initialDelay = 50 * time.Millisecond
 	o.sync.initialJitter = time.Nanosecond
 	o.sync.interval = time.Hour
 	o.sync.intervalJitter = time.Nanosecond
 	o.sync.partialDelay = 20 * time.Millisecond
-	o.sync.reportLinger = 100 * time.Millisecond
+	o.sync.reportLinger = time.Minute
 }
 
 // withSync is fastSync followed by mod.
@@ -112,7 +113,7 @@ func entriesN(n int) []syncEntry {
 
 func TestSyncWorkerFirstPassAfterInitialDelay(t *testing.T) {
 	peer := newSyncPeer(t, entriesN(2)...)
-	e := newPuller(t, fastSync)
+	e := newPuller(t, withSync(func(o *Options) { o.sync.reportLinger = 100 * time.Millisecond }))
 	applied := time.Now()
 	e.s.Apply(docOf(pullerSection(peer.endpoint(t))))
 	res := waitSyncState(t, e.s, "pypi", "peer-1", stateIs(stateDone))
@@ -210,8 +211,7 @@ func TestSyncWorkerSequential(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		serveSyncEntry(w, se)
 	})
-	// Both results stay in the report until the test reads them.
-	e := newPuller(t, withSync(func(o *Options) { o.sync.reportLinger = time.Minute }))
+	e := newPuller(t, fastSync)
 	m := pullerSection(peer.endpoint(t))
 	other := pypiSpec("other")
 	other.Sync = true
@@ -263,14 +263,20 @@ func TestSyncWorkerOtherPairsContinue(t *testing.T) {
 			}))
 			start := time.Now()
 			e.s.Apply(docOf(pullerSection(c.peerA(t), endpointOf(t, b.srv, "peer-b", false))))
-			res := waitSyncState(t, e.s, "pypi", "peer-b", stateIs(stateDone))
+			var a, res transfer.MirrorSyncResult
+			var ok bool
+			waitReport(t, e.s, func(m *transfer.MirrorReport) bool {
+				a, ok = syncOf(m, "pypi", "peer-a")
+				var bOK bool
+				res, bOK = syncOf(m, "pypi", "peer-b")
+				return bOK && res.State == stateDone
+			})
 			if res.Pulled != 2 {
 				t.Fatalf("peer B pass %+v", res)
 			}
 			if d := time.Since(start); d > 5*time.Second {
 				t.Fatalf("peer B waited %v", d)
 			}
-			a, ok := syncOf(e.s.Report().Mirror, "pypi", "peer-a")
 			if !ok || a.State == stateDone && a.Failed == 0 {
 				t.Fatalf("peer A result %+v (%v)", a, ok)
 			}
@@ -556,5 +562,60 @@ func TestSyncWorkerFailureCapKeepsCursor(t *testing.T) {
 	})
 	if afters, _ := peer.requests(); len(afters) < 2 || afters[0] != "" || afters[1] != entries[15].key {
 		t.Fatalf("index afters %q", afters)
+	}
+}
+
+// TestSyncWorkerCloseDuringBlockedPass: Close returns promptly while a pass
+// waits on a hanging blob, and the blob request is cancelled.
+func TestSyncWorkerCloseDuringBlockedPass(t *testing.T) {
+	peer := newSyncPeer(t, entriesN(1)...)
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	peer.set(nil, func(_ http.ResponseWriter, r *http.Request, _ syncEntry) {
+		close(started)
+		<-r.Context().Done()
+		close(cancelled)
+	})
+	e := newPuller(t, fastSync)
+	e.s.Apply(docOf(pullerSection(peer.endpoint(t))))
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pass never asked for the blob")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- e.s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return while a pass was blocked")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the blob request was not cancelled")
+	}
+}
+
+// TestSyncPairsFromServedSpec: with two specs of one name, the pairs come
+// from the spec that is served (its sync toggle and peers), never from an
+// earlier spec of that name that is not.
+func TestSyncPairsFromServedSpec(t *testing.T) {
+	e := newPuller(t, nil) // production delays: no pass starts
+	p := transfer.MirrorEndpoint{ServerID: "peer-p", Host: "p.example.com", Port: 9000}
+	q := transfer.MirrorEndpoint{ServerID: "peer-q", Host: "q.example.com", Port: 9000}
+	m := pullerSection()
+	m.Sources = []transfer.MirrorSourceSpec{
+		{Name: "pypi", Type: "unsupported", Sync: true, SyncPeers: []transfer.MirrorEndpoint{p}},
+		m.Sources[0],
+	}
+	m.Sources[1].SyncPeers = []transfer.MirrorEndpoint{q}
+	e.s.Apply(docOf(m))
+	e.s.mu.Lock()
+	defer e.s.mu.Unlock()
+	if len(e.s.syncs) != 1 || e.s.syncs[syncPair{source: "pypi", peer: q}.id()] == nil {
+		t.Fatalf("pairs %v, want only pypi from peer-q", e.s.syncs)
 	}
 }

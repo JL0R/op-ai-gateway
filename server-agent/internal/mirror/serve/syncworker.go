@@ -42,21 +42,13 @@ type syncRun struct {
 	start  passStart
 }
 
-// desiredSyncPairs lists the pairs m asks for: per served source with sync
-// on in m (the first spec of a name, as buildConfigLocked takes it), each
-// sync peer with a server id, a host and a port in 1..65535, once per
-// server id, in document order; at most maxSyncPairs, dropped counting the
-// rest.
-func desiredSyncPairs(m transfer.MirrorServeSection, c *config) (pairs []syncPair, dropped int) {
-	seen := map[string]bool{}
-	for _, spec := range m.Sources {
-		if seen[spec.Name] {
-			continue
-		}
-		seen[spec.Name] = true
-		if !c.syncOn[spec.Name] {
-			continue
-		}
+// desiredSyncPairs lists the pairs c's document asks for: per served source
+// with sync on (c.syncSpecs: the served spec of each name, as
+// buildConfigLocked took it), each sync peer with a server id, a host and a
+// port in 1..65535, once per server id, in document order; at most
+// maxSyncPairs, dropped counting the rest.
+func desiredSyncPairs(c *config) (pairs []syncPair, dropped int) {
+	for _, spec := range c.syncSpecs {
 		for _, p := range sourcePeers(spec) {
 			if len(pairs) == maxSyncPairs {
 				dropped++
@@ -90,14 +82,14 @@ func jitter(d time.Duration) time.Duration {
 	return rand.N(d)
 }
 
-// applySyncLocked adopts the pairs of m (served as c): a new pair, or one
+// applySyncLocked adopts the pairs of c's document: a new pair, or one
 // whose endpoint changed, is due after the initial delay and its jitter
 // with an empty cursor (a running pass of it cancelled); a pair that left
 // is cancelled and forgotten with its result; unchanged pairs keep their
 // schedule. It wakes the worker. Called by Apply with s.mu held, after
 // s.cfg.Store(c).
-func (s *Service) applySyncLocked(m transfer.MirrorServeSection, c *config) {
-	pairs, dropped := desiredSyncPairs(m, c)
+func (s *Service) applySyncLocked(c *config) {
+	pairs, dropped := desiredSyncPairs(c)
 	if dropped > 0 {
 		s.log.Warn("mirror: sync pairs over the cap not scheduled", "max", maxSyncPairs, "dropped", dropped)
 	}
@@ -171,7 +163,7 @@ func (s *Service) takeDueSync() (run *syncRun, wait time.Duration, ok bool) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	st.cancel = cancel
 	st.result = &transfer.MirrorSyncResult{Source: st.pair.source, PeerServerID: st.pair.peer.ServerID, State: stateRunning, StartedAt: now}
-	start := passStart{cursor: st.cursor}
+	start := passStart{cursor: st.cursor, startedAt: now}
 	if st.cuts >= maxPullCuts {
 		start.skip = st.cutKey
 	}

@@ -129,8 +129,12 @@ type syncPass struct {
 // passStart is where a pass starts: after cursor ("" = the start), counting
 // skip, a key whose pulls were cut in maxPullCuts passes of the pair in a
 // row, as failed instead of pulling it again (a trickling peer must not pin
-// the pair's cursor; the next pass from the start retries it).
-type passStart struct{ cursor, skip string }
+// the pair's cursor; the next pass from the start retries it). startedAt is
+// the result's StartedAt (zero: Options.Now when the pass starts).
+type passStart struct {
+	cursor, skip string
+	startedAt    time.Time
+}
 
 // passEnd is how a pass ended: its terminal result, the cursor the next
 // pass continues from ("" = the start) and, for a pass ended partial by a
@@ -157,9 +161,12 @@ type passEnd struct {
 // (mirror.space_exhausted) or leave less than syncDiskFloor free on the
 // volume (mirror.sync_disk_low).
 func (s *Service) runSyncPass(ctx context.Context, pair syncPair, start passStart, progress func(transfer.MirrorSyncResult)) passEnd {
+	if start.startedAt.IsZero() {
+		start.startedAt = s.opts.Now()
+	}
 	p := &syncPass{
 		s: s, ctx: ctx, pair: pair, tune: s.opts.sync, progress: progress,
-		res:    transfer.MirrorSyncResult{Source: pair.source, PeerServerID: pair.peer.ServerID, State: stateRunning, StartedAt: s.opts.Now()},
+		res:    transfer.MirrorSyncResult{Source: pair.source, PeerServerID: pair.peer.ServerID, State: stateRunning, StartedAt: start.startedAt},
 		cursor: start.cursor, skip: start.skip, started: time.Now(),
 	}
 	return p.finish(p.run())
