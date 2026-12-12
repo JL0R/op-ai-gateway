@@ -1787,3 +1787,92 @@ func TestSetupUnreadableOCIConfigFollowsDocument(t *testing.T) {
 		t.Fatalf("oci routes = %+v", dto.OCIRoutes)
 	}
 }
+
+// pkgSetupSources are pypi (primary), conda sources cf (conda-forge) and a
+// (main), npmjs and maven-central, for the package setup command tests.
+func pkgSetupSources(t *testing.T) map[string]routing.MirrorSource {
+	t.Helper()
+	out := map[string]routing.MirrorSource{}
+	for _, s := range []routing.MirrorSource{
+		setupSource(t, "p", "pypi", "pypi", map[string]string{"index_url": "https://pypi.org/simple"}),
+		setupSource(t, "cf", "cf", "conda", condaForgeConfig("conda-forge")),
+		setupSource(t, "a", "a", "conda", condaForgeConfig("main")),
+		setupSource(t, "cf2", "cf2", "conda", condaForgeConfig("conda-forge")),
+		setupSource(t, "bad", "bad", "conda", map[string]string{"channel": "-x"}),
+		setupSource(t, "n", "npmjs", "npm", map[string]string{"base_url": "https://registry.npmjs.org/"}),
+		setupSource(t, "n2", "npm2", "npm", map[string]string{"base_url": "https://npm.example.com/"}),
+		setupSource(t, "m", "maven-central", "maven", map[string]string{"base_url": "https://repo.maven.apache.org/maven2/"}),
+	} {
+		out[s.ID] = s
+	}
+	return out
+}
+
+func profileOf(links ...routing.MirrorProfileSource) routing.MirrorProfile {
+	return routing.MirrorProfile{Sources: links}
+}
+
+var pkgSetupFlags = []string{"hf", "no-pypi", "apt", "oci", "docker", "conda", "npm", "maven"}
+
+// TestSetupCommandsPackageTools: pypi, conda, npm and maven in one command.
+func TestSetupCommandsPackageTools(t *testing.T) {
+	prof := profileOf(routing.MirrorProfileSource{SourceID: "p", Primary: true}, routing.MirrorProfileSource{SourceID: "cf"},
+		routing.MirrorProfileSource{SourceID: "n"}, routing.MirrorProfileSource{SourceID: "m"})
+	got := oneSetupCommand(t, "all flags", testSetupCommands(prof, pkgSetupSources(t), setupClient(0, pkgSetupFlags...), false, false))
+	want := "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi --conda cf=conda-forge --npm npmjs --maven maven-central"
+	if got.Command != want {
+		t.Fatalf("command = %q, want %q", got.Command, want)
+	}
+	old := oneSetupCommand(t, "old binary", testSetupCommands(prof, pkgSetupSources(t), setupClient(0, "hf", "no-pypi"), false, false))
+	if old.Command != "sudo /opt/a mirror-setup --port 7480 --system-tools --pypi pypi" {
+		t.Fatalf("old binary command = %q", old.Command)
+	}
+}
+
+// TestSetupCommandsPackageOnly: a profile with only npm needs the npm and
+// no-pypi flags.
+func TestSetupCommandsPackageOnly(t *testing.T) {
+	prof := profileOf(routing.MirrorProfileSource{SourceID: "n", Primary: true})
+	got := oneSetupCommand(t, "npm only", testSetupCommands(prof, pkgSetupSources(t), setupClient(0, pkgSetupFlags...), false, false))
+	if got.Command != "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --npm npmjs" {
+		t.Fatalf("command = %q", got.Command)
+	}
+	for what, flags := range map[string][]string{"no npm flag": {"hf", "no-pypi", "conda", "maven"}, "no no-pypi flag": {"npm"}} {
+		if cmds := testSetupCommands(prof, pkgSetupSources(t), setupClient(0, flags...), false, false); len(cmds) != 0 {
+			t.Errorf("%s: commands %#v, want none", what, cmds)
+		}
+	}
+}
+
+// TestSetupCommandsCondaOrder: --conda lists the sources in profile order,
+// the first per source and per channel, a source without a valid channel
+// skipped, as the agent's Profile.CondaChannels; npm and maven take the
+// primary source, else the first.
+func TestSetupCommandsCondaOrder(t *testing.T) {
+	sources := pkgSetupSources(t)
+	prof := profileOf(
+		routing.MirrorProfileSource{SourceID: "a"}, routing.MirrorProfileSource{SourceID: "bad"},
+		routing.MirrorProfileSource{SourceID: "cf"}, routing.MirrorProfileSource{SourceID: "a"}, // duplicate source
+		routing.MirrorProfileSource{SourceID: "cf2"}, // duplicate channel
+		routing.MirrorProfileSource{SourceID: "n"}, routing.MirrorProfileSource{SourceID: "n2", Primary: true},
+	)
+	got := oneSetupCommand(t, "order", testSetupCommands(prof, sources, setupClient(0, pkgSetupFlags...), false, false))
+	want := "sudo /opt/a mirror-setup --port 7480 --system-tools --no-pypi --conda a=main,cf=conda-forge --npm npm2"
+	if got.Command != want {
+		t.Fatalf("command = %q, want %q", got.Command, want)
+	}
+	prof = profileOf(routing.MirrorProfileSource{SourceID: "n"}, routing.MirrorProfileSource{SourceID: "n2"})
+	if _, npm, _ := mirrorPackageSources(prof, sources, decodedConfigs(sources)); npm != "npmjs" {
+		t.Fatalf("npm without a primary = %q, want the first", npm)
+	}
+	many := map[string]routing.MirrorSource{}
+	var links []routing.MirrorProfileSource
+	for i := range 20 {
+		id := "c" + strconv.Itoa(i)
+		many[id] = setupSource(t, id, id, "conda", map[string]string{"channel": "ch" + strconv.Itoa(i)})
+		links = append(links, routing.MirrorProfileSource{SourceID: id})
+	}
+	if conda, _, _ := mirrorPackageSources(profileOf(links...), many, decodedConfigs(many)); len(conda) != maxMirrorSetupListSources {
+		t.Fatalf("conda sources = %d, want %d", len(conda), maxMirrorSetupListSources)
+	}
+}

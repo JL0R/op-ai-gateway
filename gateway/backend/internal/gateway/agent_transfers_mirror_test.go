@@ -397,7 +397,7 @@ func TestDiskKindStorageMirrorAccepted(t *testing.T) {
 	}
 }
 
-// TestValidMirrorClientSetupFlags: a setup row's flags are at most 8 tokens
+// TestValidMirrorClientSetupFlags: a setup row's flags are at most 16 tokens
 // of 1..32 bytes of [a-z0-9-] (the portal turns them into command-line
 // flags); a row breaking that is dropped.
 func TestValidMirrorClientSetupFlags(t *testing.T) {

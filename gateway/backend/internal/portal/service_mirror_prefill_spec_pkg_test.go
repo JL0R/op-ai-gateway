@@ -168,6 +168,9 @@ func TestPkgPrefillEntries(t *testing.T) {
 		t.Fatalf("valid entries refused: %v", err)
 	}
 	want := []string{"pytorch 2.5.* *cuda*", "@types/node@>=20 <23", "org.slf4j:slf4j-api:2.0.16"}
+	if len(dto.Prefill) != len(want) {
+		t.Fatalf("stored %d entries, want %d", len(dto.Prefill), len(want))
+	}
 	for i, e := range dto.Prefill {
 		if e.Spec != want[i] {
 			t.Errorf("entry %d stored as %q, want %q", i, e.Spec, want[i])
@@ -307,6 +310,17 @@ func TestClientSectionCondaChannel(t *testing.T) {
 	for _, name := range []string{"npmjs", "central"} {
 		if r := got[name]; r.PortOffset != nil || r.Config != nil {
 			t.Fatalf("%s route = %+v", name, r)
+		}
+	}
+	// Without mirror_oci_ports the conda route carries no config.
+	m.features[m.ai.ID] = []string{AgentFeatureMirrorClient}
+	doc = m.doc(t, m.ai.ID)
+	if doc.Mirror == nil {
+		t.Fatal("no client section without mirror_oci_ports")
+	}
+	for _, r := range doc.Mirror.Sources {
+		if r.Name == "conda-forge" && r.Config != nil {
+			t.Fatalf("conda route without mirror_oci_ports carries config %v", r.Config)
 		}
 	}
 }
