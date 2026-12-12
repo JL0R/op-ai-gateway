@@ -716,7 +716,7 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 // reads then.
 func (c *Cache) lookMeta(r metaRequest) (heldMeta, bool) {
 	if r.stream {
-		e, ok := c.st.Lookup(r.src.Name, r.key)
+		e, ok := c.lookupMeta(r.src.Name, r.key)
 		return heldMeta{entry: e, ok: ok, lazy: ok}, ok && c.Fresh(e, r.ttl) && !c.refetchMeta
 	}
 	e, body, ok := c.storedMeta(r.src.Name, r.key)
@@ -776,7 +776,7 @@ func (c *Cache) joinMetaFlight(ctx context.Context, r metaRequest, attempt int, 
 	if mf == nil && attempt == 0 {
 		// Look again (outside the lock) before fetching anew.
 		c.mu.Unlock()
-		if e, ok := c.st.Lookup(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
+		if e, ok := c.lookupMeta(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
 			return nil, true
 		}
 		c.mu.Lock()
@@ -890,9 +890,21 @@ func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool
 	return e, true
 }
 
-// storedMeta reads the stored document of key, if any.
-func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+// lookupMeta returns the stored document of key, if any. Metadata is never
+// synced: an entry of origin sync (an artifact a sync pass stored under the
+// key) is no document and reads as absent, so it is never served as one;
+// the next fetched document replaces it (putMeta).
+func (c *Cache) lookupMeta(source, key string) (store.Entry, bool) {
 	e, ok := c.st.Lookup(source, key)
+	if !ok || e.Origin == store.OriginSync {
+		return store.Entry{}, false
+	}
+	return e, true
+}
+
+// storedMeta reads the stored document of key, if any (lookupMeta).
+func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+	e, ok := c.lookupMeta(source, key)
 	if !ok {
 		return store.Entry{}, nil, false
 	}
@@ -1039,8 +1051,15 @@ func (c *Cache) runTransform(transform func([]byte, *http.Response) ([]byte, map
 	return transform(raw, resp)
 }
 
-// putMeta stores body as the KindMeta entry of key.
+// putMeta stores body as the KindMeta entry of key. A synced entry under
+// the key (no document, see lookupMeta) is removed first: the store keeps
+// an artifact over a later commit, which would answer with it.
 func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	if old, ok := c.st.Lookup(source, key); ok && old.Origin == store.OriginSync {
+		if _, _, err := c.st.Remove(source, key); err != nil {
+			return store.Entry{}, err
+		}
+	}
 	w, err := c.st.Begin(source, key, store.KindMeta)
 	if err != nil {
 		return store.Entry{}, err

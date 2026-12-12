@@ -16,6 +16,8 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,6 +47,9 @@ const (
 	maxSyncContentType = 255
 	// maxSyncCodeBody bounds what a pass reads of a refusal for its code.
 	maxSyncCodeBody = 4 << 10
+	// maxSyncEntrySize bounds a listed entry's size; a larger one makes
+	// the page malformed.
+	maxSyncEntrySize = 1 << 40
 	// maxSyncPeerCodeName bounds the name of a peer's code after "mirror.".
 	maxSyncPeerCodeName = 48
 )
@@ -60,10 +65,14 @@ type syncTuning struct {
 	// reportLinger keeps a pair's terminal result in the report;
 	// idleTimeout ends an index or blob body that sends nothing for so long.
 	reportLinger, idleTimeout time.Duration
-	// pageDeadline bounds one index page, request and body; passBound ends
-	// a pass partial once it ran so long (checked between entries);
+	// pageDeadline bounds one index page, request and body, and a refusal
+	// body; passBound ends a pass partial once it ran so long (checked
+	// between entries; a pull running past it is cut, see pullGuard);
 	// freeSpaceTimeout bounds one Options.FreeSpace call.
 	pageDeadline, passBound, freeSpaceTimeout time.Duration
+	// pullMinRate (bytes per second) keeps a pull running past the pass
+	// bound only while it is at least this fast.
+	pullMinRate int
 }
 
 func (t syncTuning) withDefaults() syncTuning {
@@ -80,6 +89,7 @@ func (t syncTuning) withDefaults() syncTuning {
 	orDefault(&t.pageDeadline, 2*time.Minute)
 	orDefault(&t.passBound, 10*time.Minute)
 	orDefault(&t.freeSpaceTimeout, 5*time.Second)
+	orDefault(&t.pullMinRate, 64<<10)
 	return t
 }
 
@@ -107,12 +117,16 @@ type syncPass struct {
 	res      transfer.MirrorSyncResult
 	cursor   string    // the last key handled
 	started  time.Time // monotonic, for passBound
+	// pullCut: the last pull was cut by its pullGuard (past the pass bound
+	// and below pullMinRate); the pass ends partial before that entry.
+	pullCut bool
 }
 
 // runSyncPass runs one pass of pair from cursor ("" = the start) and returns
-// its terminal result and the cursor to continue from: non-empty only for a
-// partial pass and for one ended by the failure cap (the next pass goes on
-// past the failing keys). progress gets the running result after every
+// its terminal result and the cursor to continue from: only for a partial
+// pass and for one ended by the failure cap (the next pass goes on past the
+// failing keys); else "". A pull cut by its pullGuard ends the pass partial
+// at the last completed key (the entry is retried). progress gets the running result after every
 // entry. A cancelled ctx ends the pass at once (the writer aborted); the
 // caller drops its result.
 //
@@ -168,6 +182,10 @@ func (p *syncPass) handlePage(page syncIndexPage) (state, code string, ended boo
 			return statePartial, "", true
 		}
 		code, end := p.handle(en)
+		if end && p.pullCut {
+			p.res.Listed-- // the next pass lists it again
+			return statePartial, "", true
+		}
 		if end {
 			return stateFailed, code, true
 		}
@@ -246,15 +264,15 @@ func (p *syncPass) fetchPage(after string) (syncIndexPage, string) {
 
 // validSyncPage checks a page asked after after: at most syncPageLimit
 // entries, keys valid (1..maxSyncKeyBytes, ValidKeyText), strictly
-// ascending and after after, SHA-256 64 lower hex, sizes not negative, and
-// next either "" or the last key.
+// ascending and after after, SHA-256 64 lower hex, sizes 0..maxSyncEntrySize,
+// and next either "" or the last key.
 func validSyncPage(page syncIndexPage, after string) bool {
 	if len(page.Entries) > syncPageLimit {
 		return false
 	}
 	prev := after
 	for _, e := range page.Entries {
-		if e.Key <= prev || !validSyncKey(e.Key) || !validSyncSHA256(e.SHA256) || e.Size < 0 {
+		if e.Key <= prev || !validSyncKey(e.Key) || !validSyncSHA256(e.SHA256) || e.Size < 0 || e.Size > maxSyncEntrySize {
 			return false
 		}
 		prev = e.Key
@@ -314,19 +332,28 @@ func (p *syncPass) roomFor(size int64) string {
 	if p.s.opts.FreeSpace == nil {
 		return ""
 	}
-	free, err := p.s.freeSpace(p.tune.freeSpaceTimeout)
+	free, err := p.s.freeSpace(p.ctx, p.tune.freeSpaceTimeout)
 	if err != nil || free < syncDiskFloor || free-syncDiskFloor < uint64(size) {
 		return codeSyncDiskLow
 	}
 	return ""
 }
 
-// errFreeSpaceTimeout: Options.FreeSpace did not answer in time.
-var errFreeSpaceTimeout = errors.New("mirror serve: free space not known in time")
+// errFreeSpaceTimeout: Options.FreeSpace did not answer in time;
+// errFreeSpaceBusy: an earlier call still runs.
+var (
+	errFreeSpaceTimeout = errors.New("mirror serve: free space not known in time")
+	errFreeSpaceBusy    = errors.New("mirror serve: free space probe still running")
+)
 
-// freeSpace calls Options.FreeSpace, giving up after timeout (a hung volume
-// must not hold the pass; the call itself is left to finish).
-func (s *Service) freeSpace(timeout time.Duration) (uint64, error) {
+// freeSpace calls Options.FreeSpace, giving up after timeout or when ctx
+// ends (a hung volume must not hold the pass). The call itself is left to
+// finish; until it does no other call starts and freeSpace answers
+// errFreeSpaceBusy, so a volume that hangs for good costs one goroutine.
+func (s *Service) freeSpace(ctx context.Context, timeout time.Duration) (uint64, error) {
+	if !s.freeProbe.CompareAndSwap(false, true) {
+		return 0, errFreeSpaceBusy
+	}
 	type result struct {
 		free uint64
 		err  error
@@ -334,6 +361,7 @@ func (s *Service) freeSpace(timeout time.Duration) (uint64, error) {
 	ch := make(chan result, 1)
 	go func() {
 		free, err := s.opts.FreeSpace()
+		s.freeProbe.Store(false) // before the send: a caller that got the answer may probe again
 		ch <- result{free, err}
 	}()
 	t := time.NewTimer(timeout)
@@ -343,33 +371,138 @@ func (s *Service) freeSpace(timeout time.Duration) (uint64, error) {
 		return r.free, r.err
 	case <-t.C:
 		return 0, errFreeSpaceTimeout
+	case <-ctx.Done():
+		return 0, ctx.Err()
 	}
 }
 
-// pull asks the peer for en's content. A 404 mirror.not_held (gone since the
-// listing) is skipped; any other refusal ends the pass with the peer's code.
+// pull asks the peer for en's content under a pullGuard. A 404
+// mirror.not_held (gone since the listing) is skipped; any other refusal
+// (its body read within pageDeadline) ends the pass with the peer's code.
 // An answer whose stated SHA-256 or length is not the listed one fails the
-// entry, its body unread.
+// entry, its body unread. A pull the guard cuts sets pullCut.
 func (p *syncPass) pull(en syncIndexEntry) (code string, end bool) {
-	resp, code := p.get(p.ctx, "blob", url.Values{"key": {en.Key}})
+	g := p.newPullGuard()
+	defer g.stop()
+	code, end = p.pullGuarded(g, en)
+	if end && g.cut.Load() && p.ctx.Err() == nil {
+		p.pullCut = true
+	}
+	return code, end
+}
+
+func (p *syncPass) pullGuarded(g *pullGuard, en syncIndexEntry) (code string, end bool) {
+	resp, code := p.get(g.ctx, "blob", url.Values{"key": {en.Key}})
 	if code != "" {
 		return code, true
 	}
-	body := mirror.NewIdleBody(p.ctx, resp.Body, p.tune.idleTimeout)
-	defer body.Close()
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		if c := peerCode(body); c != codeNotHeld {
-			return c, true
+	if resp.StatusCode != http.StatusOK {
+		c := p.refusalCode(g.ctx, resp)
+		if resp.StatusCode == http.StatusNotFound && c == codeNotHeld {
+			p.res.Skipped++
+			return "", false
 		}
-		p.res.Skipped++
-		return "", false
-	case resp.StatusCode != http.StatusOK:
-		return peerCode(body), true
-	case resp.Header.Get(mirror.HeaderSHA256) != en.SHA256 || resp.ContentLength != en.Size:
+		return c, true
+	}
+	body := mirror.NewIdleBody(g.ctx, resp.Body, p.tune.idleTimeout)
+	defer body.Close()
+	if resp.Header.Get(mirror.HeaderSHA256) != en.SHA256 || resp.ContentLength != en.Size {
 		return p.entryFailed(en, codeIntegrityFailed)
 	}
-	return p.store(en, resp.Header, body)
+	return p.store(en, resp.Header, &countingReader{r: body, n: &g.received})
+}
+
+// refusalCode reads a refusal's code (peerCode) within pageDeadline.
+func (p *syncPass) refusalCode(ctx context.Context, resp *http.Response) string {
+	rctx, cancel := context.WithTimeout(ctx, p.tune.pageDeadline)
+	defer cancel()
+	body := mirror.NewIdleBody(rctx, resp.Body, p.tune.idleTimeout)
+	defer body.Close()
+	return peerCode(body)
+}
+
+// pullGuard bounds one pull in time. Its context is cut once the pull is
+// past both the pass's bound (started + passBound) and its own allowance,
+// pageDeadline plus the time its received bytes take at pullMinRate: a
+// trickling body cannot hold the pass, while a pull keeping up the minimum
+// rate may run past the pass bound (a large artifact is never cut for its
+// size alone). The idle reader still ends a body that stops.
+type pullGuard struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	passEnd  time.Time
+	start    time.Time
+	grace    time.Duration
+	minRate  float64
+	received atomic.Int64
+	cut      atomic.Bool
+
+	mu    sync.Mutex
+	done  bool
+	timer *time.Timer
+}
+
+func (p *syncPass) newPullGuard() *pullGuard {
+	ctx, cancel := context.WithCancel(p.ctx)
+	g := &pullGuard{
+		ctx: ctx, cancel: cancel,
+		passEnd: p.started.Add(p.tune.passBound), start: time.Now(),
+		grace: p.tune.pageDeadline, minRate: float64(p.tune.pullMinRate),
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.timer = time.AfterFunc(time.Until(g.deadline()), g.check)
+	return g
+}
+
+// maxPullAllowance caps the rate allowance (no overflow of a Duration).
+const maxPullAllowance = 1e6 * float64(time.Hour)
+
+// deadline is when the pull is cut unless more bytes arrive.
+func (g *pullGuard) deadline() time.Time {
+	allowance := min(float64(g.received.Load())/g.minRate*float64(time.Second), maxPullAllowance)
+	d := g.start.Add(g.grace + time.Duration(allowance))
+	if g.passEnd.After(d) {
+		return g.passEnd
+	}
+	return d
+}
+
+// check cuts the pull when its deadline passed, else re-arms for the
+// deadline its received bytes give now.
+func (g *pullGuard) check() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.done {
+		return
+	}
+	d := time.Until(g.deadline())
+	if d <= 0 {
+		g.cut.Store(true)
+		g.cancel()
+		return
+	}
+	g.timer.Reset(d)
+}
+
+func (g *pullGuard) stop() {
+	g.mu.Lock()
+	g.done = true
+	g.timer.Stop()
+	g.mu.Unlock()
+	g.cancel()
+}
+
+// countingReader adds the bytes read from r to n.
+type countingReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 // entryFailed counts a failed entry; the pass goes on (up to its cap).

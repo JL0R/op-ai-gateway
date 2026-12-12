@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
@@ -163,6 +164,21 @@ func (e *svcEnv) pass(peer transfer.MirrorEndpoint, cursor string) (transfer.Mir
 func (p *syncPeer) endpoint(t *testing.T) transfer.MirrorEndpoint {
 	t.Helper()
 	return endpointOf(t, p.srv, "peer-1", false)
+}
+
+// commitEntry commits data under key into "pypi" on demand. It reports an
+// error instead of failing a test, so a server goroutine may call it.
+func commitEntry(st *store.Store, key string, kind store.Kind, data string) error {
+	w, err := st.Begin("pypi", key, kind)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte(data)); err != nil {
+		w.Abort()
+		return err
+	}
+	_, err = w.Commit(nil, store.OriginOnDemand, "")
+	return err
 }
 
 // tmpEmpty fails t when the store's temp directory holds a file.
@@ -328,6 +344,8 @@ func TestSyncPassMalformedIndex(t *testing.T) {
 		{"63-hex sha", "", rawPage([]syncIndexEntry{{Key: "files/a", SHA256: sha[:63], Size: 1}}, "")},
 		{"upper-case sha", "", rawPage([]syncIndexEntry{{Key: "files/a", SHA256: strings.ToUpper(sha), Size: 1}}, "")},
 		{"negative size", "", rawPage([]syncIndexEntry{{Key: "files/a", SHA256: sha, Size: -1}}, "")},
+		{"size over 1 TiB", "", rawPage([]syncIndexEntry{{Key: "files/a", SHA256: sha, Size: maxSyncEntrySize + 1}}, "")},
+		{"largest int64 size", "", rawPage([]syncIndexEntry{{Key: "files/a", SHA256: sha, Size: math.MaxInt64}}, "")},
 		{"control character in a key", "", rawPage([]syncIndexEntry{en("files/a\x01")}, "")},
 		{"key over 1024 bytes", "", rawPage([]syncIndexEntry{en(strings.Repeat("k", 1025))}, "")},
 		{"next not the last key", "", rawPage([]syncIndexEntry{en("files/a"), en("files/b")}, "files/a")},
@@ -392,7 +410,9 @@ func TestSyncPassStoreFullNeverEvicts(t *testing.T) {
 			e := newPuller(t, nil)
 			e.s.Apply(docOf(retentionSection(mode, 100)))
 			peer.set(nil, func(w http.ResponseWriter, _ *http.Request, se syncEntry) {
-				putEntry(t, e.s.st, "files/big.whl", store.KindArtifact, store.OriginOnDemand, big, false)
+				if err := commitEntry(e.s.st, "files/big.whl", store.KindArtifact, big); err != nil {
+					t.Error(err)
+				}
 				serveSyncEntry(w, se)
 			})
 			res, _, _ := e.pass(peer.endpoint(t), "")
@@ -414,20 +434,13 @@ func TestSyncPassStoreFullNeverEvicts(t *testing.T) {
 func TestSyncPassDiskFloor(t *testing.T) {
 	var free atomic.Uint64
 	var freeErr atomic.Bool
-	block := make(chan struct{})
-	var blocking atomic.Bool
-	t.Cleanup(func() { close(block) })
 	e := newPuller(t, func(o *Options) {
 		o.FreeSpace = func() (uint64, error) {
-			if blocking.Load() {
-				<-block
-			}
 			if freeErr.Load() {
 				return 0, errors.New("statfs failed")
 			}
 			return free.Load(), nil
 		}
-		o.sync.freeSpaceTimeout = 50 * time.Millisecond
 	})
 	peer := newSyncPeer(t, syncEntry{key: "files/x.whl", data: strings.Repeat("x", 20)})
 
@@ -438,14 +451,6 @@ func TestSyncPassDiskFloor(t *testing.T) {
 	res, _, _ = e.pass(peer.endpoint(t), "")
 	wantPass(t, res, stateFailed, codeSyncDiskLow)
 	freeErr.Store(false)
-	blocking.Store(true)
-	start := time.Now()
-	res, _, _ = e.pass(peer.endpoint(t), "")
-	wantPass(t, res, stateFailed, codeSyncDiskLow)
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("a hung FreeSpace held the pass for %v", d)
-	}
-	blocking.Store(false)
 	if _, blobs := peer.requests(); len(blobs) != 0 {
 		t.Fatalf("%d blob requests below the floor", len(blobs))
 	}
@@ -455,6 +460,74 @@ func TestSyncPassDiskFloor(t *testing.T) {
 	wantPass(t, res, stateDone, "")
 	if res.Pulled != 1 {
 		t.Fatalf("pass %+v", res)
+	}
+}
+
+// TestSyncPassFreeSpaceHung: a FreeSpace call that does not answer counts as
+// mirror.sync_disk_low after its timeout; while it still runs no second call
+// starts (a probe still running is disk low too); a cancelled pass does not
+// wait for it.
+func TestSyncPassFreeSpaceHung(t *testing.T) {
+	var calls atomic.Int32
+	var gate atomic.Pointer[chan struct{}]
+	first, second := make(chan struct{}), make(chan struct{})
+	var closeFirst, closeSecond sync.Once
+	t.Cleanup(func() {
+		closeFirst.Do(func() { close(first) })
+		closeSecond.Do(func() { close(second) })
+	})
+	gate.Store(&first)
+	e := newPuller(t, func(o *Options) {
+		o.FreeSpace = func() (uint64, error) {
+			calls.Add(1)
+			<-*gate.Load()
+			return 1 << 40, nil
+		}
+		o.sync.freeSpaceTimeout = 50 * time.Millisecond
+	})
+	peer := newSyncPeer(t, syncEntry{key: "files/x.whl", data: "x"}, syncEntry{key: "files/y.whl", data: "y"})
+
+	res, _, _ := e.pass(peer.endpoint(t), "")
+	wantPass(t, res, stateFailed, codeSyncDiskLow)
+	start := time.Now()
+	res, _, _ = e.pass(peer.endpoint(t), "")
+	wantPass(t, res, stateFailed, codeSyncDiskLow)
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d FreeSpace calls while the first still runs, want 1", n)
+	}
+	if d := time.Since(start); d > 40*time.Millisecond {
+		t.Logf("second pass took %v", d)
+	}
+
+	// The probe ends: the next pass asks again and pulls.
+	gate.Store(&second)
+	closeFirst.Do(func() { close(first) })
+	deadline := time.Now().Add(5 * time.Second)
+	for e.s.freeProbe.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the probe did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	closeSecond.Do(func() { close(second) })
+	res, _, _ = e.pass(peer.endpoint(t), "")
+	wantPass(t, res, stateDone, "")
+	if res.Pulled != 2 || calls.Load() != 3 {
+		t.Fatalf("pass %+v after %d calls", res, calls.Load())
+	}
+
+	// A cancelled pass returns while FreeSpace hangs.
+	third := make(chan struct{})
+	defer close(third)
+	gate.Store(&third)
+	e.s.opts.sync.freeSpaceTimeout = time.Minute
+	other := newSyncPeer(t, syncEntry{key: "files/z.whl", data: "z"})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start = time.Now()
+	e.s.runSyncPass(ctx, syncPair{source: "pypi", peer: other.endpoint(t)}, "", func(transfer.MirrorSyncResult) {})
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("a cancelled pass waited %v for FreeSpace", d)
 	}
 }
 
@@ -747,7 +820,9 @@ func TestSyncPassRefusedCommitSkipped(t *testing.T) {
 	e := newPuller(t, nil)
 	peer.set(nil, func(w http.ResponseWriter, _ *http.Request, se syncEntry) {
 		// An on-demand fetch stores the key while the pass pulls it.
-		putEntry(t, e.s.st, se.key, store.KindMeta, store.OriginOnDemand, "local", false)
+		if err := commitEntry(e.s.st, se.key, store.KindMeta, "local"); err != nil {
+			t.Error(err)
+		}
 		serveSyncEntry(w, se)
 	})
 	res, _, _ := e.pass(peer.endpoint(t), "")
@@ -868,5 +943,156 @@ func TestSyncPairID(t *testing.T) {
 	c := syncPair{source: "pyp", peer: transfer.MirrorEndpoint{ServerID: "isrv-1"}}
 	if a.id() != b.id() || a.id() == c.id() || a.id() != "pypi\x00srv-1" {
 		t.Fatalf("ids %q %q %q", a.id(), b.id(), c.id())
+	}
+}
+
+// trickle answers se with its headers, then one byte every 10 ms until the
+// body is sent or the request ends.
+func trickle(w http.ResponseWriter, r *http.Request, status int, body string, h map[string]string) {
+	for k, v := range h {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(status)
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	for i := range len(body) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+		_, _ = w.Write([]byte{body[i]})
+		_ = rc.Flush()
+	}
+}
+
+// TestSyncPassTricklingBlob: a blob that keeps sending, too slowly to ever
+// trip the idle timeout, is cut once the pass is past its bound: the pass
+// ends partial with the cursor at the last completed key, nothing stored.
+func TestSyncPassTricklingBlob(t *testing.T) {
+	one := syncEntry{key: "files/1.whl", data: "first"}
+	two := syncEntry{key: "files/2.whl", data: strings.Repeat("2", 4096)}
+	peer := newSyncPeer(t, one, two)
+	peer.set(nil, func(w http.ResponseWriter, r *http.Request, se syncEntry) {
+		if se.key == one.key {
+			serveSyncEntry(w, se)
+			return
+		}
+		trickle(w, r, http.StatusOK, se.data, map[string]string{
+			"Content-Length": strconv.Itoa(len(se.data)), mirror.HeaderSHA256: hexSum([]byte(se.data)),
+		})
+	})
+	e := newPuller(t, func(o *Options) {
+		o.sync.passBound = 300 * time.Millisecond
+		o.sync.pageDeadline = 100 * time.Millisecond
+	})
+	start := time.Now()
+	res, next, _ := e.pass(peer.endpoint(t), "")
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("the trickling blob held the pass for %v", d)
+	}
+	wantPass(t, res, statePartial, "")
+	if res.Pulled != 1 || res.Listed != 1 || next != one.key {
+		t.Fatalf("pass %+v cursor %q", res, next)
+	}
+	if _, ok := e.s.st.Lookup("pypi", two.key); ok {
+		t.Fatal("the cut blob was stored")
+	}
+	tmpEmpty(t, e)
+}
+
+// TestSyncPassSteadyBlobOutlivesBound: a pull that keeps up the minimum
+// rate runs past the pass bound and its grace.
+func TestSyncPassSteadyBlobOutlivesBound(t *testing.T) {
+	big := syncEntry{key: "files/big.whl", data: strings.Repeat("b", 32<<10)}
+	peer := newSyncPeer(t, big)
+	peer.set(nil, func(w http.ResponseWriter, r *http.Request, se syncEntry) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(se.data)))
+		w.Header().Set(mirror.HeaderSHA256, hexSum([]byte(se.data)))
+		rc := http.NewResponseController(w)
+		for i := 0; i < len(se.data); i += 1 << 10 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte(se.data[i : i+1<<10]))
+			_ = rc.Flush()
+		}
+	})
+	e := newPuller(t, func(o *Options) {
+		o.sync.passBound = time.Millisecond
+		o.sync.pageDeadline = 50 * time.Millisecond
+		o.sync.pullMinRate = 16 << 10
+	})
+	res, _, _ := e.pass(peer.endpoint(t), "")
+	wantPass(t, res, stateDone, "")
+	if res.Pulled != 1 || res.PulledBytes != int64(len(big.data)) {
+		t.Fatalf("pass %+v", res)
+	}
+}
+
+// TestSyncPassTricklingRefusal: a refusal body is read within the page
+// deadline; one that does not arrive in time is no code.
+func TestSyncPassTricklingRefusal(t *testing.T) {
+	peer := newSyncPeer(t, syncEntry{key: "files/a.whl", data: "a"})
+	peer.set(nil, func(w http.ResponseWriter, r *http.Request, _ syncEntry) {
+		trickle(w, r, http.StatusNotFound, `{"code":"mirror.not_held"}`, nil)
+	})
+	e := newPuller(t, func(o *Options) { o.sync.pageDeadline = 100 * time.Millisecond })
+	start := time.Now()
+	res, _, _ := e.pass(peer.endpoint(t), "")
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("the trickling refusal held the pass for %v", d)
+	}
+	wantPass(t, res, stateFailed, codePeerFailed)
+}
+
+func TestValidSyncPageSizeBound(t *testing.T) {
+	sha := hexSum([]byte("x"))
+	if !validSyncPage(syncIndexPage{Entries: []syncIndexEntry{{Key: "a", SHA256: sha, Size: maxSyncEntrySize}}}, "") {
+		t.Fatal("a 1 TiB entry was refused")
+	}
+	if maxSyncEntrySize != 1<<40 {
+		t.Fatalf("maxSyncEntrySize = %d", maxSyncEntrySize)
+	}
+}
+
+// TestSyncedEntryNotServedAsMetadata: a peer listing a metadata key (a
+// pypi project page) as an artifact gets it stored as a synced artifact,
+// but the adapter never serves it as the page: offline it is a miss, online
+// the upstream page is fetched, replaces it and then answers fresh.
+func TestSyncedEntryNotServedAsMetadata(t *testing.T) {
+	peer := newSyncPeer(t, syncEntry{key: "simple/demo/", data: "planted page"})
+	for _, internet := range []bool{false, true} {
+		e := newSvc(t, func(o *Options) { o.AllowInternet = internet })
+		e.s.log = slog.New(slog.DiscardHandler)
+		m := pullerSection()
+		m.Internet = internet
+		e.s.Apply(docOf(m))
+		res, _, _ := e.pass(peer.endpoint(t), "")
+		wantPass(t, res, stateDone, "")
+		if res.Pulled != 1 {
+			t.Fatalf("internet %v: pass %+v", internet, res)
+		}
+		a := e.get(t, "pypi/simple/demo/", aiKey)
+		if bytes.Contains(a.body, []byte("planted")) {
+			t.Fatalf("internet %v: the synced entry was served as the page: %d %q", internet, a.status, a.body)
+		}
+		if !internet {
+			if a.status == http.StatusOK {
+				t.Fatalf("offline: %d %q, want a miss", a.status, a.body)
+			}
+			continue
+		}
+		if a.status != http.StatusOK || e.up.count("pypi.example.com/simple/demo/") != 1 {
+			t.Fatalf("online: %d %q, %d upstream page requests", a.status, a.body, e.up.count("pypi.example.com/simple/demo/"))
+		}
+		if l, _ := e.s.st.Lookup("pypi", "simple/demo/"); l.Kind != store.KindMeta || l.Origin != store.OriginOnDemand {
+			t.Fatalf("online: stored %+v", l)
+		}
+		if a := e.get(t, "pypi/simple/demo/", aiKey); a.status != http.StatusOK || e.up.count("pypi.example.com/simple/demo/") != 1 {
+			t.Fatalf("fresh hit: %d, %d upstream page requests", a.status, e.up.count("pypi.example.com/simple/demo/"))
+		}
 	}
 }

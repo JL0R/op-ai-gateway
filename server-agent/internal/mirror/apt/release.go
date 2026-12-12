@@ -328,7 +328,7 @@ func freshestRelease(suite string, lookup func(key string) (store.Entry, bool)) 
 // suiteRelease returns the suite's release: the fresher held one of
 // InRelease and Release, else the InRelease (then the Release) fetched now.
 func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, error) {
-	if key, e, ok := freshestRelease(suite, h.env.Held); ok {
+	if key, e, ok := freshestRelease(suite, h.env.HeldMeta); ok {
 		return h.parsedRelease(ctx, key, e)
 	}
 	rel, err := h.loadRelease(ctx, releaseKeyName(suite, nameInRelease))
@@ -339,9 +339,9 @@ func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, err
 }
 
 // localRelease returns the suite's parsed release as the local store holds
-// it (Env.LocalEntry), nil when none is stored or it cannot be read.
+// it (Env.LocalMeta), nil when none is stored or it cannot be read.
 func (h *handler) localRelease(ctx context.Context, suite string) *release {
-	key, e, ok := freshestRelease(suite, h.env.LocalEntry)
+	key, e, ok := freshestRelease(suite, h.env.LocalMeta)
 	if !ok {
 		return nil
 	}

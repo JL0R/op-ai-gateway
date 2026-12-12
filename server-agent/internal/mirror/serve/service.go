@@ -150,6 +150,9 @@ type Service struct {
 	// fetcher and the store without the service lock.
 	docInternet atomic.Bool
 	retention   atomic.Pointer[store.Retention]
+	// freeProbe: an Options.FreeSpace call is still running (at most one
+	// at a time).
+	freeProbe atomic.Bool
 	// cfg is what the listener serves; replaced whole by Apply.
 	cfg atomic.Pointer[config]
 
