@@ -1812,8 +1812,8 @@ func TestMetaStreamOverBound(t *testing.T) {
 	})
 	src := testSource()
 	_, err := metaEnv(e.cache, src).MetaStream(context.Background(), "big.json", "https://hub.example/big.json", nil, time.Minute)
-	if !errors.Is(err, ErrUpstream) {
-		t.Fatalf("err = %v, want ErrUpstream", err)
+	if !errors.Is(err, ErrUpstream) || !errors.Is(err, ErrMetaTooLarge) {
+		t.Fatalf("err = %v, want ErrMetaTooLarge (an ErrUpstream)", err)
 	}
 	if _, ok := e.st.Lookup(src.Name, "big.json"); ok {
 		t.Fatal("an over-bound document was stored")

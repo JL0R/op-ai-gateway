@@ -432,7 +432,7 @@ func TestPackumentFormsByAccept(t *testing.T) {
 		t.Fatalf("full answer is not the full form: %s", f.body)
 	}
 	for _, x := range []answer{a, f} {
-		if x.header.Get("Cache-Control") != "public, max-age=300" || x.header.Get("Vary") != "Accept" {
+		if x.header.Get("Cache-Control") != "public, max-age=300" || x.header.Get("Vary") != "Accept, X-OP-Mirror-Base" {
 			t.Fatalf("cache headers %v", x.header)
 		}
 	}

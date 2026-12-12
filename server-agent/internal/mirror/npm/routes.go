@@ -104,7 +104,9 @@ func (h *handler) serveSpecial(w http.ResponseWriter, r *http.Request, p string)
 // form when corgi, else the full one, with its tarball URLs below the
 // client-visible base. An abbreviated form that cannot be fetched while the
 // full form is held is answered with the full form. X-OP-Mirror-Key names
-// the served key on the abbreviated form and whenever it is not p.
+// the served key on the abbreviated form and whenever it is not p. The
+// answer is cacheable for 5 minutes and varies by Accept and
+// X-OP-Mirror-Base.
 func (h *handler) servePackument(w http.ResponseWriter, r *http.Request, p, name string, corgi bool) {
 	body, servedCorgi, err := h.packumentAnswer(r.Context(), name, corgi)
 	if err != nil {
@@ -118,7 +120,9 @@ func (h *handler) servePackument(w http.ResponseWriter, r *http.Request, p, name
 	hd := w.Header()
 	hd.Set("Content-Type", ctype)
 	hd.Set("Cache-Control", "public, max-age=300")
-	hd.Set("Vary", "Accept")
+	// The form follows Accept and the tarball URLs X-OP-Mirror-Base, so a
+	// shared cache must key the answer on both.
+	hd.Set("Vary", "Accept, "+mirror.HeaderBase)
 	if servedCorgi || key != p {
 		hd.Set(mirror.HeaderKey, key)
 	}

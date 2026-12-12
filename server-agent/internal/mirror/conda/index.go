@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // errNotListed: the held repodata of the subdir does not list the package
@@ -45,6 +47,12 @@ var maxValueBytes int64 = 4 << 20
 // testHookRead, when set (tests), runs before a build reads the stored
 // repodata. A test that sets it must not run in parallel.
 var testHookRead func()
+
+// testHookMetaStream, when set (tests), answers heldRepodata's upstream
+// variant requests in place of env.MetaStream, so a test can make one
+// variant fail as an over-bound document does. A test that sets it must not
+// run in parallel.
+var testHookMetaStream func(env mirror.Env, ctx context.Context, key, upstream string, h http.Header, ttl time.Duration) (mirror.Stream, error)
 
 // indexVariants are the repodata documents an index is built from, in the
 // order they are looked for (never current_repodata.json, which lists only
@@ -182,7 +190,10 @@ func (h *handler) lookup(ctx context.Context, subdir, fn string) (string, error)
 // heldRepodata returns the key, upstream URL and entry of the first held
 // repodata variant of subdir (Env.LocalEntry, so a fill's refetch handler
 // reads what the store holds); none held, the first variant MetaStream
-// gets, each asked only after the previous one's upstream 404 (or 410).
+// gets, each asked only after the previous one's upstream 404 (or 410) or
+// its refusal as over the metadata bound (mirror.ErrMetaTooLarge: a plain
+// repodata.json too large to hold whose .bz2 fits). Any other failure ends
+// the search with its error.
 func (h *handler) heldRepodata(ctx context.Context, subdir string) (key, upstream string, e store.Entry, err error) {
 	prefix := h.channel + "/" + subdir + "/"
 	for _, v := range indexVariants {
@@ -190,10 +201,14 @@ func (h *handler) heldRepodata(ctx context.Context, subdir string) (key, upstrea
 			return prefix + v, h.base + subdir + "/" + v, e, nil
 		}
 	}
+	metaStream := mirror.Env.MetaStream
+	if testHookMetaStream != nil {
+		metaStream = testHookMetaStream
+	}
 	for _, v := range indexVariants {
 		key, upstream = prefix+v, h.base+subdir+"/"+v
-		s, err := h.env.MetaStream(ctx, key, upstream, nil, repodataTTL)
-		if isNotFound(err) {
+		s, err := metaStream(h.env, ctx, key, upstream, nil, repodataTTL)
+		if isNotFound(err) || errors.Is(err, mirror.ErrMetaTooLarge) {
 			continue
 		}
 		if err != nil {

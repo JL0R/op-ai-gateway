@@ -24,6 +24,12 @@ import (
 // Adapters answer it with their native 404 plus X-OP-Mirror: miss-offline.
 var ErrMissOffline = errors.New("mirror: not stored and internet access is off")
 
+// ErrMetaTooLarge: an upstream metadata document is larger than the
+// metadata bound (maxMetaBytes); nothing is stored. It is an ErrUpstream, so
+// it maps as one; an adapter with several variants of one document (conda's
+// repodata) tells it apart to try the next variant.
+var ErrMetaTooLarge = fmt.Errorf("%w: metadata larger than the bound", ErrUpstream)
+
 // maxMetaBytes bounds a metadata document read into memory. It is a variable
 // only so a test can lower it; such a test must not run in parallel (a
 // flight of another test would read it unsynchronized).
@@ -932,7 +938,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 		return store.Entry{}, nil, fmt.Errorf("%w: %w", ErrUpstream, err)
 	}
 	if len(raw) > maxMetaBytes {
-		return store.Entry{}, nil, fmt.Errorf("%w: metadata larger than %d bytes", ErrUpstream, maxMetaBytes)
+		return store.Entry{}, nil, fmt.Errorf("%w (%d bytes)", ErrMetaTooLarge, maxMetaBytes)
 	}
 	meta := map[string]string{}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {

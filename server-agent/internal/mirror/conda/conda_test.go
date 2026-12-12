@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -720,6 +721,50 @@ func TestCondaPlainRepodataOverBound(t *testing.T) {
 	wantCode(t, e.get(p), http.StatusBadGateway, "mirror.upstream_failed")
 	if e.stored(p) {
 		t.Fatal("refused repodata stored")
+	}
+}
+
+// TestCondaOverBoundVariantTriesNext: a channel without .zst whose plain
+// repodata is over the metadata bound (mirror.ErrMetaTooLarge, made here by
+// the hook: package mirror tests the bound itself) still serves packages
+// from its .bz2, as after a not-found; any other upstream failure of a
+// variant still ends the search. It sets testHookMetaStream, so it must not
+// run in parallel.
+func TestCondaOverBoundVariantTriesNext(t *testing.T) {
+	const (
+		zst   = "conda-forge/linux-64/repodata.json.zst"
+		plain = "conda-forge/linux-64/repodata.json"
+		bz2   = "conda-forge/linux-64/repodata.json.bz2"
+	)
+	for name, c := range map[string]struct {
+		plainErr   error
+		wantStatus int
+	}{
+		"over the bound": {plainErr: fmt.Errorf("%w (test)", mirror.ErrMetaTooLarge), wantStatus: http.StatusOK},
+		"other failure":  {plainErr: fmt.Errorf("%w: connection reset (test)", mirror.ErrUpstream), wantStatus: http.StatusBadGateway},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newCondaEnv(t, maxIndexEntries)
+			e.up.set(zst, nil)
+			testHookMetaStream = func(env mirror.Env, ctx context.Context, key, upstream string, h http.Header, ttl time.Duration) (mirror.Stream, error) {
+				if key == plain {
+					return nil, c.plainErr
+				}
+				return env.MetaStream(ctx, key, upstream, h, ttl)
+			}
+			t.Cleanup(func() { testHookMetaStream = nil })
+			a := e.get("conda-forge/linux-64/" + numpyFile)
+			wantStatus(t, a, c.wantStatus)
+			if c.wantStatus != http.StatusOK {
+				if e.stored(bz2) {
+					t.Fatal("the .bz2 was asked after a failure that is not over the bound")
+				}
+				return
+			}
+			if !bytes.Equal(a.body, numpyBody) || !e.stored(bz2) || e.stored(plain) {
+				t.Fatalf("body %q, bz2 stored %v, plain stored %v", a.body, e.stored(bz2), e.stored(plain))
+			}
+		})
 	}
 }
 
