@@ -17,7 +17,10 @@ import (
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/apt"
+	"op-ai-server-agent/internal/mirror/conda"
 	"op-ai-server-agent/internal/mirror/files"
+	"op-ai-server-agent/internal/mirror/maven"
+	"op-ai-server-agent/internal/mirror/npm"
 	"op-ai-server-agent/internal/mirror/oci"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/store"
@@ -1279,6 +1282,42 @@ func TestToolUsableAptGet(t *testing.T) {
 		})
 		if got, ok := e.s.Caps().Tools["apt-get"]; !ok || got != c.want {
 			t.Errorf("%s: Tools = %v, want apt-get %v", c.name, e.s.Caps().Tools, c.want)
+		}
+	}
+}
+
+// TestToolUsableNPMMvnMicromamba: npm, mvn and micromamba are usable when
+// their configured paths are absolute regular files, on any host.
+func TestToolUsableNPMMvnMicromamba(t *testing.T) {
+	dir := t.TempDir()
+	tools := map[string]string{}
+	for _, name := range []string{"npm", "mvn", "micromamba"} {
+		tools[name] = filepath.Join(dir, name)
+		if err := os.WriteFile(tools[name], []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missing := t.TempDir()
+	for _, c := range []struct {
+		name string
+		dir  string
+		want bool
+	}{
+		{"usable", dir, true},
+		{"missing", missing, false},
+	} {
+		e := newSvc(t, func(o *Options) {
+			o.Adapters = []mirror.Adapter{npm.New(), maven.New(), conda.New()}
+			o.ToolNPM = filepath.Join(c.dir, "npm")
+			o.ToolMvn = filepath.Join(c.dir, "mvn")
+			o.ToolMicromamba = filepath.Join(c.dir, "micromamba")
+			o.DebianFamily = func() bool { return false }
+		})
+		got := e.s.Caps().Tools
+		for _, tool := range []string{"npm", "mvn", "micromamba"} {
+			if v, ok := got[tool]; !ok || v != c.want {
+				t.Errorf("%s: Tools = %v, want %s %v", c.name, got, tool, c.want)
+			}
 		}
 	}
 }

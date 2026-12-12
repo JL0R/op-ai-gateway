@@ -607,7 +607,7 @@ func TestPrefillUnsupportedType(t *testing.T) {
 	e := newEndpoint(t)
 	uv := &fakeUV{out: map[string]string{}}
 	res, _ := run(t, newRunner(uv), newRun(
-		transfer.MirrorPrefillEntry{Index: 0, Type: "npm", Spec: "left-pad"},
+		transfer.MirrorPrefillEntry{Index: 0, Type: "cargo", Spec: "left-pad"},
 		pypiEntry(1, "s"),
 	), e.base())
 	want := transfer.MirrorPrefillEntryResult{Index: 0, State: "failed", Code: "mirror.prefill_type_unsupported", Message: "prefill does not support this source type"}

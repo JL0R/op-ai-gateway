@@ -36,26 +36,32 @@ import (
 const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 
 // newMirrorService builds the storage-side mirror (mirror_dir): the pypi,
-// files, huggingface, apt, oci, npm, maven and conda adapters, the prefill runner
-// with the operator's uv and apt-get (apt-get counts only on a
-// Debian-family host, both sides asking the one os-release check), and peer
-// TLS that verifies another storage listener against the agent's live trust
-// roots (the service keeps one config per server name, so it must follow a
-// CA rotation by itself). The effective internet switch is combined with the
-// document's flag inside the service.
+// files, huggingface, apt, oci, npm, maven and conda adapters, the prefill
+// runner with the operator's uv, apt-get, npm, mvn and micromamba (apt-get
+// counts only on a Debian-family host, both sides asking the one os-release
+// check), and peer TLS that verifies another storage listener against the
+// agent's live trust roots (the service keeps one config per server name,
+// so it must follow a CA rotation by itself). The effective internet switch
+// is combined with the document's flag inside the service.
 func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, error) {
 	return serve.New(serve.Options{
-		Dir:           cfg.MirrorDir,
-		AllowInternet: cfg.MirrorAllowInternet,
-		LocalMax:      cfg.MirrorMaxBytes,
-		ToolUV:        cfg.MirrorToolUV,
-		ToolAptGet:    cfg.MirrorToolAptGet,
-		DebianFamily:  mirror.DebianFamily,
-		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New(), oci.New(), npm.New(), maven.New(), conda.New()},
-		PeerTLS:       roots.LiveClientTLSConfig,
+		Dir:            cfg.MirrorDir,
+		AllowInternet:  cfg.MirrorAllowInternet,
+		LocalMax:       cfg.MirrorMaxBytes,
+		ToolUV:         cfg.MirrorToolUV,
+		ToolAptGet:     cfg.MirrorToolAptGet,
+		ToolNPM:        cfg.MirrorToolNPM,
+		ToolMvn:        cfg.MirrorToolMvn,
+		ToolMicromamba: cfg.MirrorToolMicromamba,
+		DebianFamily:   mirror.DebianFamily,
+		Adapters:       []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New(), oci.New(), npm.New(), maven.New(), conda.New()},
+		PeerTLS:        roots.LiveClientTLSConfig,
 		Prefill: prefill.New(prefill.Options{
 			UV:           cfg.MirrorToolUV,
 			AptGet:       cfg.MirrorToolAptGet,
+			NPM:          cfg.MirrorToolNPM,
+			Mvn:          cfg.MirrorToolMvn,
+			Micromamba:   cfg.MirrorToolMicromamba,
 			DebianFamily: mirror.DebianFamily,
 		}),
 	})

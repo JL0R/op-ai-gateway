@@ -5,7 +5,6 @@ package prefill
 
 import (
 	"context"
-	"errors"
 	"op-ai-server-agent/internal/mirror/apt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/transfer"
@@ -96,12 +95,12 @@ func (r *Runner) aptEntry(ctx context.Context, env *entryEnv, e transfer.MirrorP
 	a := env.apt
 	if !a.started {
 		a.started = true
-		a.code = r.aptPrepare(ctx, env, e.Index)
+		a.code = r.aptPrepare(ctx, env)
 	}
 	if a.code != "" || a.over {
 		return a.code
 	}
-	return r.aptGet(ctx, env, e.Index, "-q", "install", "--download-only", "-y", e.Spec)
+	return r.aptGet(ctx, env, "-q", "install", "--download-only", "-y", e.Spec)
 }
 
 // aptRefusal is the code of an apt entry that cannot run at all ("" = it
@@ -125,7 +124,7 @@ func (r *Runner) aptRefusal(run transfer.MirrorPrefillRun, e transfer.MirrorPref
 
 // aptPrepare writes the run's tree and runs "apt-get update" in it,
 // returning the code every apt entry of the run then fails with.
-func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv, index int) string {
+func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv) string {
 	runID := env.run.RunID
 	if env.base == nil {
 		r.log.Warn("mirror: apt prefill cannot run: the internal endpoint URL is not usable", "run", runID)
@@ -136,7 +135,7 @@ func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv, index int) strin
 		r.log.Warn("mirror: apt prefill cannot run", "run", runID, "reason", reason)
 		return codeResolveFailed
 	}
-	tree, err := os.MkdirTemp(r.opts.TempDir, "op-mirror-apt-")
+	tree, err := newTree(r.opts.TempDir, "op-mirror-apt-")
 	if err != nil {
 		r.log.Warn("mirror: apt prefill could not create its directory", "run", runID, "error", err)
 		return codeResolveFailed
@@ -148,7 +147,7 @@ func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv, index int) strin
 	}
 	env.apt.sources = names
 	env.apt.env = []string{"APT_CONFIG=" + tree + "/apt.conf", "PATH=" + aptPath, "LC_ALL=C", "HOME=" + tree}
-	return r.aptGet(ctx, env, index, "-q", "update")
+	return r.aptGet(ctx, env, "-q", "update")
 }
 
 // aptSourcesList checks the run's apt target and sources and returns the
@@ -249,61 +248,33 @@ func aptConf(tree, arch string, root bool) string {
 }
 
 // writeAptTree writes the tree's directories (0700), apt.conf, sources.list
-// and an empty dpkg status (0600). A tree path apt.conf cannot quote is
-// refused.
+// and an empty dpkg status (0600). newTree has refused a tree path apt.conf
+// cannot quote.
 func writeAptTree(tree, conf, list string) error {
-	if strings.ContainsAny(tree, "\"\\\r\n") {
-		return errors.New("prefill: the temporary directory's path cannot be written to apt.conf")
-	}
 	for _, d := range aptTreeDirs {
 		if err := os.MkdirAll(filepath.Join(tree, d), 0o700); err != nil {
 			return err
 		}
 	}
 	for name, content := range map[string]string{"apt.conf": conf, "etc/sources.list": list, "state/status": ""} {
-		if err := os.WriteFile(filepath.Join(tree, name), []byte(content), 0o600); err != nil {
+		if err := writePrivate(filepath.Join(tree, name), content); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// aptGet runs apt-get with args in the run's tree, bounded by
-// Options.Timeout; then reports the endpoint's new records of the run's apt
-// sources and publishes progress. It returns the call's error code ("" =
-// ok, or the run is over its report bound and ends: over is set).
-func (r *Runner) aptGet(ctx context.Context, env *entryEnv, index int, args ...string) string {
+// aptGet runs apt-get with args in the run's tree (runTool); then reports
+// the endpoint's new records of the run's apt sources and publishes
+// progress. It returns the call's error code ("" = ok, or the run is over
+// its report bound and ends: over is set).
+func (r *Runner) aptGet(ctx context.Context, env *entryEnv, args ...string) string {
 	mark := len(env.records())
-	callCtx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
-	defer cancel()
-	_, stderr, err := r.opts.Run(callCtx, r.opts.AptGet, args, env.apt.env, nil)
-	if recs := env.records(); len(recs) > mark {
-		for _, rec := range recs[mark:] {
-			if env.apt.sources[rec.Source] {
-				env.arts.add(rec.Source, rec.Holder, rec.Key)
-			}
-		}
-	}
+	_, code := r.runTool(ctx, env, "apt-get", r.opts.AptGet, args, env.apt.env)
+	env.addRecords(mark, func(source string) bool { return env.apt.sources[source] })
 	if !env.fileDone() {
 		env.apt.over = true
 		return ""
 	}
-	if err == nil {
-		return ""
-	}
-	runID, call := env.run.RunID, args[1]
-	switch {
-	case ctx.Err() != nil:
-		r.log.Debug("mirror: prefill apt-get stopped, the run was cancelled", "run", runID, "entry", index)
-		return codeResolveFailed
-	case toolNotFound(err):
-		r.log.Warn("mirror: prefill tool apt-get not found", "run", runID, "entry", index)
-		return codeToolMissing
-	case errors.Is(callCtx.Err(), context.DeadlineExceeded):
-		r.log.Warn("mirror: prefill apt-get timed out", "run", runID, "entry", index, "call", call, "timeout", r.opts.Timeout)
-	default:
-		r.log.Warn("mirror: prefill apt-get failed", "run", runID, "entry", index, "call", call, "error", redact(err.Error()))
-	}
-	r.log.Debug("mirror: prefill apt-get stderr", "run", runID, "entry", index, "call", call, "stderr", boundedOutput(stderr))
-	return codeResolveFailed
+	return code
 }
