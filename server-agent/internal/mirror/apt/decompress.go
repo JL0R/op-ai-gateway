@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"op-ai-server-agent/internal/mirror"
 	"strings"
 
 	"github.com/ulikunitz/xz"
@@ -47,31 +48,5 @@ func decompress(name string, r io.Reader, limit int64) (io.Reader, error) {
 	default:
 		out = r
 	}
-	return &limitedReader{r: out, left: limit}, nil
-}
-
-// limitedReader reads at most left bytes from r, then fails with
-// errTooLarge if r has more (io.LimitReader would end silently, and a
-// truncated file must not parse as a complete one).
-type limitedReader struct {
-	r    io.Reader
-	left int64
-}
-
-func (l *limitedReader) Read(p []byte) (int, error) {
-	if l.left <= 0 {
-		var one [1]byte
-		if n, err := l.r.Read(one[:]); n > 0 {
-			return 0, errTooLarge
-		} else if err != nil {
-			return 0, err
-		}
-		return 0, nil
-	}
-	if int64(len(p)) > l.left {
-		p = p[:l.left]
-	}
-	n, err := l.r.Read(p)
-	l.left -= int64(n)
-	return n, err
+	return mirror.BoundedReader(out, limit, errTooLarge), nil
 }

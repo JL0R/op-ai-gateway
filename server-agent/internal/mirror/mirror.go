@@ -169,6 +169,36 @@ func (e Env) Stored(key string) (store.Entry, bool) {
 	return e.Cache.st.Lookup(e.Source.Name, key)
 }
 
+// LocalEntry is the local entry of key: Held (which touches it for
+// retention), else Stored. On the main cache both agree; on a fill's peer
+// cache that refetches metadata Held is always false, and Stored lets an
+// adapter still read what the fill already wrote.
+func (e Env) LocalEntry(key string) (store.Entry, bool) {
+	if ent, ok := e.Held(key); ok {
+		return ent, true
+	}
+	return e.Stored(key)
+}
+
+// MetaStream is Meta without a transform whose answer is a stream of the
+// stored blob: the fresh path opens the blob without reading it; a refresh
+// (single flight, If-None-Match from the stored etag, stale copy on failure,
+// ErrMissOffline on a miss offline) commits as Meta does and each waiter
+// then opens the committed blob. The caller closes the stream. A fetched
+// document is bounded as Meta's are (ErrUpstream beyond it, nothing
+// stored). Not for adapters with a transform.
+func (e Env) MetaStream(ctx context.Context, key, upstreamURL string, h http.Header, ttl time.Duration) (Stream, error) {
+	return e.Cache.metaStream(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, staleOK: true, stream: true, origin: e.Origin})
+}
+
+// HeldArtifact opens the stored KindArtifact entry of key when it is
+// verified (not unverified), touching it for retention and recording the
+// env's origin as a hit does; false otherwise (nothing stored, a meta entry,
+// an unverified entry). Every cache, peer caches too.
+func (e Env) HeldArtifact(key string) (Stream, bool) {
+	return e.Cache.heldArtifact(e.Source.Name, key, e.Origin)
+}
+
 // maxBaseLen bounds a base URL taken from a request header.
 const maxBaseLen = 512
 

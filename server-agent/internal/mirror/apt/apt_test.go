@@ -574,7 +574,7 @@ func TestAptIndexHashMismatch(t *testing.T) {
 func TestAptPoolVerifiedAgainstPackages(t *testing.T) {
 	e := newAptEnv(t, true)
 	wantStatus(t, e.get(xzPath), http.StatusOK)
-	if n := e.a.st.pools.parsed.Load(); n != 1 {
+	if n := e.a.st.poolsParsed.Load(); n != 1 {
 		t.Fatalf("Packages files parsed after the index %d, want 1 (the hook)", n)
 	}
 	e.up.set(helloPath, []byte("hello-deb-v2"))
@@ -591,7 +591,7 @@ func TestAptPoolVerifiedAgainstPackages(t *testing.T) {
 	if !bytes.Equal(a.body, helloDeb) || !e.stored(helloPath) {
 		t.Fatalf("pool file: body %q, stored %v", a.body, e.stored(helloPath))
 	}
-	if n := e.a.st.pools.parsed.Load(); n != 1 {
+	if n := e.a.st.poolsParsed.Load(); n != 1 {
 		t.Fatalf("Packages files parsed %d, want 1 (cached)", n)
 	}
 }
@@ -903,17 +903,17 @@ func TestReleaseListsKeepNoStaleList(t *testing.T) {
 func TestReleaseCacheBound(t *testing.T) {
 	st := newState(maxCachedPackages)
 	for i := range maxCachedReleases + 1 {
-		st.releases.put("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha", &release{})
+		st.releases.Put("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha", &release{})
 	}
-	if _, ok := st.releases.get("ubuntu", "dists/s000/InRelease", "sha"); ok {
+	if _, ok := st.releases.Get("ubuntu", "dists/s000/InRelease", "sha"); ok {
 		t.Error("the least recently used release was kept past the bound")
 	}
 	for _, i := range []int{1, maxCachedReleases} {
-		if _, ok := st.releases.get("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha"); !ok {
+		if _, ok := st.releases.Get("ubuntu", fmt.Sprintf("dists/s%03d/InRelease", i), "sha"); !ok {
 			t.Errorf("release %d evicted", i)
 		}
 	}
-	if _, ok := st.releases.get("ubuntu", "dists/s001/InRelease", "other"); ok {
+	if _, ok := st.releases.Get("ubuntu", "dists/s001/InRelease", "other"); ok {
 		t.Error("a release returned for another SHA-256")
 	}
 }

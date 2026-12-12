@@ -5,14 +5,11 @@ package apt
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/hex"
 	"io"
 	"op-ai-server-agent/internal/mirror"
 	"strconv"
-	"sync"
-	"sync/atomic"
 )
 
 // poolFile is what a Packages stanza says about a package file: its
@@ -34,7 +31,7 @@ type poolIndex struct {
 // entry is stored. found reports a listing; anyHeld whether the source holds
 // any Packages file at all.
 //
-// It reads the local store through localEntry, so it also works on a fill's
+// It reads the local store through Env.LocalEntry, so it also works on a fill's
 // refetch handler (a peer cache whose Held is always false): a fill takes
 // the release and index keys before the pool paths, and a pool path the
 // plain handler found unlisted is looked up again in what the store holds
@@ -72,21 +69,21 @@ func (h *handler) groupIndex(ctx context.Context, rel *release, suite string, g 
 }
 
 // packagesIndex returns the parsed Packages file stored under key
-// (localEntry; named name, which tells its compression): the cached index
+// (Env.LocalEntry; named name, which tells its compression): the cached index
 // while the stored entry's SHA-256 is the one parsed, else the stored file
 // parsed now. Nil when key is not stored. upstream is the file's URL,
 // should the entry go away before it is opened.
 func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, upstream string) *poolIndex {
-	e, ok := localEntry(env, key)
+	e, ok := env.LocalEntry(key)
 	if !ok {
 		return nil
 	}
-	if idx, ok := s.pools.get(env.Source.Name, key, e.SHA256); ok {
+	if idx, ok := s.pools.Get(env.Source.Name, key, e.SHA256); ok {
 		return idx
 	}
 	s.parseMu.Lock()
 	defer s.parseMu.Unlock()
-	if idx, ok := s.pools.get(env.Source.Name, key, e.SHA256); ok {
+	if idx, ok := s.pools.Get(env.Source.Name, key, e.SHA256); ok {
 		return idx // parsed by the lookup that held the lock
 	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
@@ -95,7 +92,7 @@ func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, up
 		return nil
 	}
 	defer stream.Close()
-	s.pools.parsed.Add(1)
+	s.poolsParsed.Add(1)
 	files, err := parsePackages(name, stream)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -105,7 +102,7 @@ func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, up
 		files = map[string]poolFile{}
 	}
 	idx := &poolIndex{files: files}
-	s.pools.put(env.Source.Name, key, e.SHA256, idx)
+	s.pools.Put(env.Source.Name, key, e.SHA256, idx)
 	return idx
 }
 
@@ -186,76 +183,4 @@ func (s *stanza) addTo(files map[string]poolFile) {
 		return
 	}
 	files[s.filename] = f
-}
-
-// lru keeps parsed values by (source, key), each valid for the SHA-256 of
-// the stored entry it was parsed from, least recently used first out, at
-// most max in total cost.
-type lru[V any] struct {
-	mu    sync.Mutex
-	max   int
-	n     int
-	cost  func(V) int
-	order *list.List // of *lruItem[V], most recent first
-	byKey map[cacheKey]*list.Element
-	// parsed counts the values parsed from the store (tests).
-	parsed atomic.Int64
-}
-
-type cacheKey struct{ source, key string }
-
-type lruItem[V any] struct {
-	k   cacheKey
-	sha string
-	v   V
-}
-
-func newLRU[V any](maxCost int, cost func(V) int) *lru[V] {
-	return &lru[V]{max: maxCost, cost: cost, order: list.New(), byKey: map[cacheKey]*list.Element{}}
-}
-
-// get returns the value of key in source when it was parsed from content
-// with SHA-256 sha, marking it most recently used.
-func (c *lru[V]) get(source, key, sha string) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var zero V
-	el := c.byKey[cacheKey{source, key}]
-	if el == nil {
-		return zero, false
-	}
-	it := el.Value.(*lruItem[V])
-	if it.sha != sha {
-		return zero, false
-	}
-	c.order.MoveToFront(el)
-	return it.v, true
-}
-
-// put keeps v as the value of key in source parsed from content sha,
-// replacing an older one, and drops the least recently used values beyond
-// the bound. A value costing more than the bound is not kept.
-func (c *lru[V]) put(source, key, sha string, v V) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	k := cacheKey{source, key}
-	if el := c.byKey[k]; el != nil {
-		c.removeLocked(el)
-	}
-	cost := c.cost(v)
-	if cost > c.max {
-		return
-	}
-	c.byKey[k] = c.order.PushFront(&lruItem[V]{k: k, sha: sha, v: v})
-	c.n += cost
-	for c.n > c.max {
-		c.removeLocked(c.order.Back())
-	}
-}
-
-func (c *lru[V]) removeLocked(el *list.Element) {
-	it := el.Value.(*lruItem[V])
-	c.order.Remove(el)
-	delete(c.byKey, it.k)
-	c.n -= c.cost(it.v)
 }

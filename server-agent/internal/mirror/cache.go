@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"net/http"
 	"op-ai-server-agent/internal/mirror/store"
@@ -25,13 +24,19 @@ import (
 // Adapters answer it with their native 404 plus X-OP-Mirror: miss-offline.
 var ErrMissOffline = errors.New("mirror: not stored and internet access is off")
 
+// maxMetaBytes bounds a metadata document read into memory (a variable only
+// so tests can lower it).
+var maxMetaBytes = 256 << 20
+
+// testHookStoredMeta, when set (tests), runs whenever a stored metadata
+// document is about to be read into memory.
+var testHookStoredMeta func()
+
 const (
 	// idleTimeout ends an upstream body that sends nothing for this long, so
 	// a stalled upstream cannot hold a flight forever.
 	idleTimeout = 2 * time.Minute
-	// maxMetaBytes bounds a metadata document read into memory.
-	maxMetaBytes = 256 << 20
-	copyBufSize  = 32 << 10
+	copyBufSize = 32 << 10
 
 	// MetaContentType and metaETag are the metadata keys a stored entry keeps
 	// of the upstream Content-Type and ETag headers; adapters read the
@@ -100,11 +105,11 @@ type flight struct {
 
 	// The rest is set by Artifact* before the flight starts and by lead
 	// alone afterwards.
-	lax        bool      // started by ArtifactUnverified: a checked call never joins it
-	chk        Check     // what lead verifies against
-	want       Check     // what the starting caller asked for; never changed
-	gitHash    hash.Hash // git blob hasher, fed by copyBody; nil without GitBlobSHA1
-	unverified bool      // commit the entry as unverified
+	lax        bool       // started by ArtifactUnverified: a checked call never joins it
+	chk        Check      // what lead verifies against
+	want       Check      // what the starting caller asked for; never changed
+	sums       []sideHash // the check's side hashes, fed by copyBody
+	unverified bool       // commit the entry as unverified
 
 	// prefill is set (under Cache.mu) when a prefill request joined: the
 	// committed entry is marked prefill whatever origin started it, also
@@ -239,9 +244,9 @@ func (c *Cache) Artifact(ctx context.Context, src Source, key, upstreamURL, expe
 // download in flight. The caller must Close the stream.
 //
 // A hit of a verified entry is served without comparing. A hit of an
-// unverified entry is compared with chk.SHA256 (or, with only GitBlobSHA1,
-// with the blob's git id): equal marks it verified, different is
-// ErrUnverifiedMismatch. A checked call never joins an unverified flight; it
+// unverified entry is compared with every hash chk sets (chk.SHA256 with the
+// entry's, the side hashes by rehashing the blob): all equal marks it
+// verified, any different is ErrUnverifiedMismatch. A checked call never joins an unverified flight; it
 // waits for it to end and looks again.
 func (c *Cache) ArtifactChecked(ctx context.Context, src Source, key, upstreamURL string, chk Check, origin store.Origin) (Stream, error) {
 	if !chk.valid() {
@@ -310,7 +315,9 @@ func (c *Cache) takeFlight(fl *flight, src Source, key, upstreamURL string, chk 
 // sameCheck reports whether two checks ask for the same content: a checked
 // caller joins only a flight that verifies what it asked for.
 func sameCheck(a, b Check) bool {
-	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) && a.Size == b.Size && a.MaxSize == b.MaxSize
+	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) &&
+		strings.EqualFold(a.SHA512, b.SHA512) && strings.EqualFold(a.SHA1, b.SHA1) &&
+		a.Size == b.Size && a.MaxSize == b.MaxSize
 }
 
 // awaitFlight waits until fl has ended, without taking a reference on it.
@@ -448,9 +455,7 @@ func (c *Cache) keepCommitting(fl *flight) {
 // waiters.
 func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL string, origin store.Origin) {
 	defer fl.cancel()
-	if fl.chk.GitBlobSHA1 != "" {
-		fl.gitHash = newGitBlobHash(fl.chk.Size)
-	}
+	fl.sums = fl.chk.sideHashes()
 	w, err := c.download(ctx, fl, src, upstreamURL)
 	if err == nil {
 		c.keepCommitting(fl)
@@ -487,10 +492,11 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL st
 	fl.mu.Unlock()
 }
 
-// commitFlight verifies the git blob id (when asked for) and commits w, as an
-// unverified entry when the flight is one.
+// commitFlight verifies the side hashes (the git blob id with its size, the
+// SHA-512, the SHA-1, those asked for) and commits w, as an unverified entry
+// when the flight is one; the store verifies the SHA-256.
 func (c *Cache) commitFlight(fl *flight, w *store.Writer, meta map[string]string, origin store.Origin, written int64) (store.Entry, error) {
-	if fl.gitHash != nil && (written != fl.chk.Size || !strings.EqualFold(hex.EncodeToString(fl.gitHash.Sum(nil)), fl.chk.GitBlobSHA1)) {
+	if (fl.chk.GitBlobSHA1 != "" && written != fl.chk.Size) || !sideHashesMatch(fl.sums) {
 		w.Abort()
 		return store.Entry{}, store.ErrIntegrity
 	}
@@ -600,14 +606,14 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 	}
 }
 
-// storeChunk writes p to w, hashes it for a git blob check and publishes
-// the grown written count on fl.
+// storeChunk writes p to w, feeds it to the check's side hashes and
+// publishes the grown written count on fl.
 func storeChunk(fl *flight, w *store.Writer, p []byte) error {
 	if _, err := w.Write(p); err != nil {
 		return err
 	}
-	if fl.gitHash != nil {
-		_, _ = fl.gitHash.Write(p)
+	for _, s := range fl.sums {
+		_, _ = s.h.Write(p)
 	}
 	fl.mu.Lock()
 	fl.written += int64(len(p))
@@ -628,8 +634,9 @@ func (c *Cache) Remove(src Source, key string) error {
 type metaTransform = func(body []byte, resp *http.Response) ([]byte, map[string]string, error)
 
 // metaRequest is one Meta call: what to fetch, how long a stored copy stays
-// fresh, whether a stale copy may answer when the refresh fails, and the
-// origin to record for a fetched document.
+// fresh, whether a stale copy may answer when the refresh fails, whether the
+// answer is streamed (MetaStream: a fresh copy is not read), and the origin
+// to record for a fetched document.
 type metaRequest struct {
 	src       Source
 	key       string
@@ -638,6 +645,7 @@ type metaRequest struct {
 	ttl       time.Duration
 	transform metaTransform
 	staleOK   bool
+	stream    bool
 	origin    store.Origin
 }
 
@@ -661,14 +669,17 @@ type metaJob struct {
 	origin    store.Origin
 }
 
+// meta answers r: the stored copy while it is fresh, else the result of the
+// shared refresh (or the stale copy when that fails and r allows it). For a
+// streamed request the body of a fresh copy is not read (nil).
 func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, error) {
 	for attempt := 0; ; attempt++ {
-		old, stale, haveOld := c.storedMeta(r.src.Name, r.key)
-		if haveOld && c.Fresh(old, r.ttl) && !c.refetchMeta {
-			c.upgradeOrigin(old, r.origin)
-			return old, stale, nil
+		held, fresh := c.lookMeta(r)
+		if fresh {
+			c.upgradeOrigin(held.entry, r.origin)
+			return held.entry, held.body, nil
 		}
-		mf, again := c.joinMetaFlight(ctx, r, attempt, heldMeta{old, stale, haveOld})
+		mf, again := c.joinMetaFlight(ctx, r, attempt, held)
 		if again {
 			continue
 		}
@@ -677,14 +688,69 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 		case err == nil:
 			c.upgradeOrigin(e, r.origin) // a fetch another request started
 			return e, body, nil
-		case r.staleOK && haveOld && ctx.Err() == nil:
-			c.upgradeOrigin(old, r.origin)
-			return old, stale, nil
+		case r.staleOK && held.ok && ctx.Err() == nil:
+			c.upgradeOrigin(held.entry, r.origin)
+			return held.entry, held.body, nil
 		case errors.Is(err, ErrOffline):
 			return store.Entry{}, nil, ErrMissOffline
 		}
 		return store.Entry{}, nil, err
 	}
+}
+
+// lookMeta returns the stored copy of r's document and whether it answers r
+// as it is (fresh, and the cache does not refetch every read). The body is
+// read only when it may be needed: always for a byte answer; for a streamed
+// one only when the copy must be refreshed, as a 304 re-stores it.
+func (c *Cache) lookMeta(r metaRequest) (heldMeta, bool) {
+	if r.stream {
+		if e, ok := c.st.Lookup(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
+			return heldMeta{entry: e, ok: true}, true
+		}
+	}
+	e, body, ok := c.storedMeta(r.src.Name, r.key)
+	return heldMeta{entry: e, body: body, ok: ok}, ok && c.Fresh(e, r.ttl) && !c.refetchMeta
+}
+
+// metaOpenAttempts bounds how often metaStream answers r anew when the
+// entry it got was replaced or evicted before its blob could be opened.
+const metaOpenAttempts = 3
+
+// metaStream is meta for a streamed answer: it opens the blob of the entry
+// meta answers with. An entry replaced or evicted before the open is looked
+// up again, at most metaOpenAttempts times in all.
+func (c *Cache) metaStream(ctx context.Context, r metaRequest) (Stream, error) {
+	var err error
+	for range metaOpenAttempts {
+		var e store.Entry
+		if e, _, err = c.meta(ctx, r); err != nil {
+			return nil, err
+		}
+		var b *store.Blob
+		if b, err = c.st.OpenBlob(e); err == nil {
+			return newBlobStream(b, e), nil
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
+// heldArtifact is Env.HeldArtifact: the stored, verified KindArtifact entry
+// of key opened as a stream (touching its LastAccess), an on-demand entry
+// marked prefill for a prefill origin.
+func (c *Cache) heldArtifact(source, key string, origin store.Origin) (Stream, bool) {
+	e, ok := c.st.Lookup(source, key)
+	if !ok || e.Kind != store.KindArtifact || e.Unverified {
+		return nil, false
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return nil, false
+	}
+	c.upgradeOrigin(e, origin)
+	return newBlobStream(b, e), true
 }
 
 // joinMetaFlight returns the shared fetch of r's document with one more
@@ -815,6 +881,9 @@ func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool
 
 // storedMeta reads the stored document of key, if any.
 func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+	if testHookStoredMeta != nil {
+		testHookStoredMeta()
+	}
 	e, ok := c.st.Lookup(source, key)
 	if !ok {
 		return store.Entry{}, nil, false
@@ -853,7 +922,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	case resp.StatusCode != http.StatusOK:
 		return store.Entry{}, nil, c.statusError(src, resp)
 	}
-	raw, err := io.ReadAll(io.LimitReader(body, maxMetaBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(body, int64(maxMetaBytes)+1))
 	if err != nil {
 		return store.Entry{}, nil, fmt.Errorf("%w: %w", ErrUpstream, err)
 	}
