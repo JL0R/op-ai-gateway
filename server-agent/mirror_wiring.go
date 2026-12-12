@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"maps"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/apt"
@@ -44,7 +45,13 @@ const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 // so it must follow a CA rotation by itself). The effective internet switch
 // is combined with the document's flag inside the service.
 func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, error) {
-	return serve.New(serve.Options{
+	return serve.New(mirrorServeOptions(cfg, roots))
+}
+
+// mirrorServeOptions are newMirrorService's options; FreeSpace reports the
+// free bytes of mirror_dir's volume, which a sync pull keeps above its floor.
+func mirrorServeOptions(cfg config.Config, roots *trust.Store) serve.Options {
+	return serve.Options{
 		Dir:            cfg.MirrorDir,
 		AllowInternet:  cfg.MirrorAllowInternet,
 		LocalMax:       cfg.MirrorMaxBytes,
@@ -64,7 +71,8 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 			Micromamba:   cfg.MirrorToolMicromamba,
 			DebianFamily: mirror.DebianFamily,
 		}),
-	})
+		FreeSpace: func() (uint64, error) { return diskspace.Free(cfg.MirrorDir) },
+	}
 }
 
 // newMirrorClient builds the mirror client (mirror_client): the forwarder on

@@ -118,17 +118,36 @@ type syncPass struct {
 	cursor   string    // the last key handled
 	started  time.Time // monotonic, for passBound
 	// pullCut: the last pull was cut by its pullGuard (past the pass bound
-	// and below pullMinRate); the pass ends partial before that entry.
+	// and below pullMinRate); the pass ends partial before that entry,
+	// whose key cut records.
 	pullCut bool
+	cut     string
+	// skip is a key counted failed instead of pulled (see passStart).
+	skip string
 }
 
-// runSyncPass runs one pass of pair from cursor ("" = the start) and returns
-// its terminal result and the cursor to continue from: only for a partial
-// pass and for one ended by the failure cap (the next pass goes on past the
-// failing keys); else "". A pull cut by its pullGuard ends the pass partial
-// at the last completed key (the entry is retried). progress gets the running result after every
-// entry. A cancelled ctx ends the pass at once (the writer aborted); the
-// caller drops its result.
+// passStart is where a pass starts: after cursor ("" = the start), counting
+// skip, a key whose pulls were cut in maxPullCuts passes of the pair in a
+// row, as failed instead of pulling it again (a trickling peer must not pin
+// the pair's cursor; the next pass from the start retries it).
+type passStart struct{ cursor, skip string }
+
+// passEnd is how a pass ended: its terminal result, the cursor the next
+// pass continues from ("" = the start) and, for a pass ended partial by a
+// cut pull, the key that was cut.
+type passEnd struct {
+	res    transfer.MirrorSyncResult
+	cursor string
+	cut    string
+}
+
+// runSyncPass runs one pass of pair from start and returns its terminal
+// result and the cursor to continue from: only for a partial pass and for
+// one ended by the failure cap (the next pass goes on past the failing
+// keys); else "". A pull cut by its pullGuard ends the pass partial at the
+// last completed key (the entry is retried) and names the cut key. progress
+// gets the running result after every entry. A cancelled ctx ends the pass
+// at once (the writer aborted); the caller drops its result.
 //
 // Every listed artifact not held locally (under any kind or hash: a local
 // entry wins and is never replaced) is pulled from the peer's blob route,
@@ -137,11 +156,11 @@ type syncPass struct {
 // would take the store over 90 % of its effective limit
 // (mirror.space_exhausted) or leave less than syncDiskFloor free on the
 // volume (mirror.sync_disk_low).
-func (s *Service) runSyncPass(ctx context.Context, pair syncPair, cursor string, progress func(transfer.MirrorSyncResult)) (transfer.MirrorSyncResult, string) {
+func (s *Service) runSyncPass(ctx context.Context, pair syncPair, start passStart, progress func(transfer.MirrorSyncResult)) passEnd {
 	p := &syncPass{
 		s: s, ctx: ctx, pair: pair, tune: s.opts.sync, progress: progress,
 		res:    transfer.MirrorSyncResult{Source: pair.source, PeerServerID: pair.peer.ServerID, State: stateRunning, StartedAt: s.opts.Now()},
-		cursor: cursor, started: time.Now(),
+		cursor: start.cursor, skip: start.skip, started: time.Now(),
 	}
 	return p.finish(p.run())
 }
@@ -184,6 +203,7 @@ func (p *syncPass) handlePage(page syncIndexPage) (state, code string, ended boo
 		code, end := p.handle(en)
 		if end && p.pullCut {
 			p.res.Listed-- // the next pass lists it again
+			p.cut = en.Key
 			return statePartial, "", true
 		}
 		if end {
@@ -207,18 +227,18 @@ func (p *syncPass) boundReached() bool {
 
 // finish stamps the terminal result, logs a failed pass (source, peer server
 // id and code only) and picks the cursor to return.
-func (p *syncPass) finish(state, code string) (transfer.MirrorSyncResult, string) {
+func (p *syncPass) finish(state, code string) passEnd {
 	p.res.State, p.res.Code, p.res.FinishedAt = state, code, p.s.opts.Now()
 	if p.ctx.Err() != nil {
-		return p.res, ""
+		return passEnd{res: p.res}
 	}
 	if state == stateFailed {
 		p.s.log.Warn("mirror: sync pass failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "code", code)
 	}
 	if state == statePartial || (state == stateFailed && p.res.Failed >= p.tune.maxFailures) {
-		return p.res, p.cursor
+		return passEnd{res: p.res, cursor: p.cursor, cut: p.cut}
 	}
-	return p.res, ""
+	return passEnd{res: p.res}
 }
 
 // get asks the peer's sync route (index or blob) with query q. A transport
@@ -305,13 +325,17 @@ func peerCode(body io.Reader) string {
 	return v.Code
 }
 
-// handle takes one listed entry: held locally → skipped; else the room
-// checks and the pull. end reports that code ends the pass.
+// handle takes one listed entry: held locally → skipped; the pass's skip
+// key → failed (mirror.peer_unreachable: its pulls never completed in time);
+// else the room checks and the pull. end reports that code ends the pass.
 func (p *syncPass) handle(en syncIndexEntry) (code string, end bool) {
 	p.res.Listed++
 	if _, held := p.s.st.Lookup(p.pair.source, en.Key); held {
 		p.res.Skipped++
 		return "", false
+	}
+	if en.Key == p.skip {
+		return p.entryFailed(en, codePeerUnreachable)
 	}
 	if code := p.roomFor(en.Size); code != "" {
 		return code, true

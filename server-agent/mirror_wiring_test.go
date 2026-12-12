@@ -305,3 +305,19 @@ func TestMirrorClientCleanupRemovesNativeFiles(t *testing.T) {
 		t.Fatal("windows: a native file was removed")
 	}
 }
+
+// TestMirrorServiceFreeSpaceWired: the storage mirror's options report the
+// free space of the mirror directory's volume (the sync disk floor).
+func TestMirrorServiceFreeSpaceWired(t *testing.T) {
+	roots, err := trust.New(trust.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := mirrorServeOptions(config.Config{MirrorDir: t.TempDir()}, roots)
+	if o.FreeSpace == nil {
+		t.Fatal("FreeSpace is not wired")
+	}
+	if free, err := o.FreeSpace(); err != nil || free == 0 {
+		t.Fatalf("FreeSpace() = %d, %v", free, err)
+	}
+}

@@ -36,18 +36,22 @@ func (e syncEntry) listed() syncIndexEntry {
 	return syncIndexEntry{Key: e.key, SHA256: hexSum([]byte(e.data)), Size: int64(len(e.data)), Unverified: e.unverified}
 }
 
-// syncPeer is a raw fake holder of the sync routes of source "pypi". index
-// and blob replace its answers when set; it records the after parameter of
-// every index request and the key of every blob request.
+// syncPeer is a raw fake holder of the sync routes, listing the same
+// entries for every source. index and blob replace its answers when set; it
+// records the after parameter and arrival time of every index request, the
+// key of every blob request and the most requests it saw at once.
 type syncPeer struct {
 	srv     *httptest.Server
 	entries []syncEntry // ascending by key
 
-	mu       sync.Mutex
-	index    http.HandlerFunc
-	blob     func(w http.ResponseWriter, r *http.Request, e syncEntry)
-	afters   []string
-	blobKeys []string
+	mu          sync.Mutex
+	index       http.HandlerFunc
+	blob        func(w http.ResponseWriter, r *http.Request, e syncEntry)
+	afters      []string
+	indexAt     []time.Time
+	blobKeys    []string
+	inFlight    int
+	maxInFlight int
 }
 
 func newSyncPeer(t *testing.T, entries ...syncEntry) *syncPeer {
@@ -59,17 +63,27 @@ func newSyncPeer(t *testing.T, entries ...syncEntry) *syncPeer {
 }
 
 func (p *syncPeer) serve(w http.ResponseWriter, r *http.Request) {
+	rest, _ := strings.CutPrefix(r.URL.Path, "/v1/mirror-sync/")
+	_, route, _ := strings.Cut(rest, "/")
 	p.mu.Lock()
 	index, blob := p.index, p.blob
-	switch r.URL.Path {
-	case "/v1/mirror-sync/pypi/index":
+	p.inFlight++
+	p.maxInFlight = max(p.maxInFlight, p.inFlight)
+	switch route {
+	case "index":
 		p.afters = append(p.afters, r.URL.Query().Get("after"))
-	case "/v1/mirror-sync/pypi/blob":
+		p.indexAt = append(p.indexAt, time.Now())
+	case "blob":
 		p.blobKeys = append(p.blobKeys, r.URL.Query().Get("key"))
 	}
 	p.mu.Unlock()
-	switch r.URL.Path {
-	case "/v1/mirror-sync/pypi/index":
+	defer func() {
+		p.mu.Lock()
+		p.inFlight--
+		p.mu.Unlock()
+	}()
+	switch route {
+	case "index":
 		if index != nil {
 			index(w, r)
 			return
@@ -82,7 +96,7 @@ func (p *syncPeer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = json.NewEncoder(w).Encode(page)
-	case "/v1/mirror-sync/pypi/blob":
+	case "blob":
 		key := r.URL.Query().Get("key")
 		for _, e := range p.entries {
 			if e.key != key {
@@ -155,10 +169,10 @@ func newPuller(t *testing.T, mod func(*Options)) *svcEnv {
 // result, cursor and progress reports.
 func (e *svcEnv) pass(peer transfer.MirrorEndpoint, cursor string) (transfer.MirrorSyncResult, string, []transfer.MirrorSyncResult) {
 	var progress []transfer.MirrorSyncResult
-	res, next := e.s.runSyncPass(context.Background(), syncPair{source: "pypi", peer: peer}, cursor, func(r transfer.MirrorSyncResult) {
+	end := e.s.runSyncPass(context.Background(), syncPair{source: "pypi", peer: peer}, passStart{cursor: cursor}, func(r transfer.MirrorSyncResult) {
 		progress = append(progress, r)
 	})
-	return res, next, progress
+	return end.res, end.cursor, progress
 }
 
 func (p *syncPeer) endpoint(t *testing.T) transfer.MirrorEndpoint {
@@ -525,7 +539,7 @@ func TestSyncPassFreeSpaceHung(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start = time.Now()
-	e.s.runSyncPass(ctx, syncPair{source: "pypi", peer: other.endpoint(t)}, "", func(transfer.MirrorSyncResult) {})
+	e.s.runSyncPass(ctx, syncPair{source: "pypi", peer: other.endpoint(t)}, passStart{}, func(transfer.MirrorSyncResult) {})
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("a cancelled pass waited %v for FreeSpace", d)
 	}
@@ -801,7 +815,7 @@ func TestSyncPassCancelled(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.s.runSyncPass(ctx, syncPair{source: "pypi", peer: peer.endpoint(t)}, "", func(transfer.MirrorSyncResult) {})
+		e.s.runSyncPass(ctx, syncPair{source: "pypi", peer: peer.endpoint(t)}, passStart{}, func(transfer.MirrorSyncResult) {})
 	}()
 	select {
 	case <-done:
