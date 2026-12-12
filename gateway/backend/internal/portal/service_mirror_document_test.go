@@ -5,6 +5,7 @@ package portal
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -502,7 +503,10 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 		ETag: "e",
 		Storage: &AgentStorageSectionDTO{Mirror: &AgentMirrorServeSectionDTO{
 			Internet: true, Retention: AgentMirrorRetentionDTO{Mode: "keep"},
-			Sources:           []AgentMirrorSourceSpecDTO{{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}}},
+			Sources: []AgentMirrorSourceSpecDTO{
+				{Name: "a", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}},
+				{Name: "s", Type: "pypi", Config: map[string]string{}, RedirectHosts: []string{}, Sync: true, SyncPeers: []AgentMirrorEndpointDTO{{ServerID: "p", Host: "h", Port: 3, TLS: true, ServerName: "n"}}},
+			},
 			Keys:              []AgentMirrorKeyGrantDTO{{KeySHA256: "h", Kind: "ai", ServerID: "s", Sources: []string{"a"}}},
 			PeerKey:           "p",
 			Prefill:           []AgentMirrorPrefillRunDTO{{RunID: "r", Target: map[string]string{}, Sources: []AgentMirrorRouteSourceDTO{{Name: "g", Type: "files", Endpoints: []AgentMirrorEndpointDTO{}, Config: map[string]string{"base_url": "https://x"}}}, Entries: []AgentMirrorPrefillEntryDTO{{Index: 0, Type: "pypi", Spec: "x"}}}},
@@ -519,7 +523,9 @@ func TestMirrorDocumentDTOWireShape(t *testing.T) {
 	}
 	want := `{"etag":"e","storage":{"uploads":null,"hf_lists":null,"hf_imports":null,"deletes":null,"grants":null,` +
 		`"mirror":{"internet":true,"retention":{"mode":"keep","max_bytes":0},` +
-		`"sources":[{"name":"a","type":"pypi","config":{},"redirect_hosts":[]}],` +
+		`"sources":[{"name":"a","type":"pypi","config":{},"redirect_hosts":[]},` +
+		`{"name":"s","type":"pypi","config":{},"redirect_hosts":[],"sync":true,` +
+		`"sync_peers":[{"server_id":"p","host":"h","port":3,"tls":true,"server_name":"n"}]}],` +
 		`"keys":[{"key_sha256":"h","kind":"ai","server_id":"s","sources":["a"]}],"peer_key":"p",` +
 		`"prefill":[{"run_id":"r","target":{},"sources":[{"name":"g","type":"files","primary":false,"endpoints":[],"config":{"base_url":"https://x"}}],"entries":[{"index":0,"type":"pypi","spec":"x"}]}],` +
 		`"fills":[{"run_id":"r","source":"a","paths":[],"holder":{"server_id":"h","host":"x","port":1,"tls":false}}],` +
@@ -724,5 +730,133 @@ func TestClientSectionPortOffsetsAndConfig(t *testing.T) {
 	raw, _ = json.Marshal(doc.Mirror)
 	if strings.Contains(string(raw), "port_offset") || strings.Contains(string(raw), `"config"`) {
 		t.Fatalf("client section without mirror_oci_ports = %s", raw)
+	}
+}
+
+// syncDocFixture serves "pypi" (sync on) and "hf" (sync off) on st, both and
+// st2; st and both declare mirror_sync, st2 does not.
+func syncDocFixture(t *testing.T) (m *mirrorDocFixture, pypi, hf MirrorSourceDTO) {
+	t.Helper()
+	m = newMirrorDocFixture(t)
+	var err error
+	pypi, err = m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{
+		Name: "pypi", Type: "pypi", Config: map[string]string{"index_url": "https://p.example.test/simple"}, Sync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hf = m.source(t, "hf", "https://h.example.test/simple", "")
+	for _, id := range []string{m.st.ID, m.both.ID, m.st2.ID} {
+		m.serve(t, id, true, StorageMirrorSourceRequest{SourceID: pypi.ID}, StorageMirrorSourceRequest{SourceID: hf.ID})
+	}
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+	m.features[m.both.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+	return m, pypi, hf
+}
+
+func specByName(t *testing.T, doc AgentTransferDocumentDTO, name string) AgentMirrorSourceSpecDTO {
+	t.Helper()
+	for _, sp := range doc.Storage.Mirror.Sources {
+		if sp.Name == name {
+			return sp
+		}
+	}
+	t.Fatalf("no spec %s in %+v", name, doc.Storage.Mirror.Sources)
+	return AgentMirrorSourceSpecDTO{}
+}
+
+func TestServeSectionSyncPeers(t *testing.T) {
+	m, _, _ := syncDocFixture(t)
+	doc := m.doc(t, m.st.ID)
+	sp := specByName(t, doc, "pypi")
+	// st2 does not declare mirror_sync: only "both" is a peer.
+	if !sp.Sync || len(sp.SyncPeers) != 1 || sp.SyncPeers[0].ServerID != m.both.ID || sp.SyncPeers[0].Port != 7443 || sp.SyncPeers[0].Host != "127.0.0.1" {
+		t.Fatalf("pypi spec = %+v", sp)
+	}
+	if hf := specByName(t, doc, "hf"); hf.Sync || hf.SyncPeers != nil {
+		t.Fatalf("hf spec = %+v, want neither field", hf)
+	}
+	raw, _ := json.Marshal(specByName(t, doc, "hf"))
+	if strings.Contains(string(raw), "sync") {
+		t.Fatalf("hf spec JSON = %s", raw)
+	}
+	// st2 (no mirror_sync) gets neither field.
+	if sp := specByName(t, m.doc(t, m.st2.ID), "pypi"); sp.Sync || sp.SyncPeers != nil {
+		t.Fatalf("spec of an agent without mirror_sync = %+v", sp)
+	}
+	// The peer is not reachable from st: sync stays on, no peers.
+	m.listener(t, m.both.ID, StorageCaps{BinariesDir: true, ListenPort: 7443, MaxConcurrentTransfers: 1})
+	if sp := specByName(t, m.doc(t, m.st.ID), "pypi"); !sp.Sync || len(sp.SyncPeers) != 0 {
+		t.Fatalf("pypi spec with the peer unreachable = %+v", sp)
+	}
+	// A peer whose declaration is not known (yet) is left out.
+	m.listener(t, m.both.ID, StorageCaps{BinariesDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
+	delete(m.features, m.both.ID)
+	if sp := specByName(t, m.doc(t, m.st.ID), "pypi"); !sp.Sync || len(sp.SyncPeers) != 0 {
+		t.Fatalf("pypi spec with an unknown peer declaration = %+v", sp)
+	}
+}
+
+func TestServeSectionSyncOldAgent(t *testing.T) {
+	m, _, _ := syncDocFixture(t)
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe}
+	raw, err := json.Marshal(m.doc(t, m.st.ID).Storage.Mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"sync`) {
+		t.Fatalf("section of an agent without mirror_sync carries sync: %s", raw)
+	}
+}
+
+func TestServeSectionSyncPeerOrderAndCap(t *testing.T) {
+	m := newMirrorDocFixture(t)
+	pypi, err := m.svc.CreateMirrorSource(m.e.ctx, m.system, MirrorSourceRequest{
+		Name: "pypi", Type: "pypi", Config: map[string]string{"index_url": "https://p.example.test/simple"}, Sync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.features[m.st.ID] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: pypi.ID, Priority: 100})
+	var want []string
+	for i := range 18 {
+		id := fmt.Sprintf("srv_peer%02d", i)
+		mustCreateAIServer(t, m.e, routing.AIServer{ID: id, Name: id, Roles: []string{routing.ServerRoleStorage}})
+		m.features[id] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
+		m.setLAN(t, id, "127.0.0.1")
+		m.listener(t, id, StorageCaps{BinariesDir: true, ListenPort: 7600, Listening: true, MaxConcurrentTransfers: 1})
+		// Priority descends with the index, so the order is the reverse of
+		// the creation order; the two highest priorities fall off the cap.
+		m.serve(t, id, true, StorageMirrorSourceRequest{SourceID: pypi.ID, Priority: 50 - i})
+	}
+	for i := 17; i >= 2; i-- {
+		want = append(want, fmt.Sprintf("srv_peer%02d", i))
+	}
+	sp := specByName(t, m.doc(t, m.st.ID), "pypi")
+	if got := endpointIDs(sp.SyncPeers); !slices.Equal(got, want) {
+		t.Fatalf("peers = %v, want %v", got, want)
+	}
+	// st itself (priority 100, last) never lists itself.
+	if len(sp.SyncPeers) != maxMirrorSyncPeers {
+		t.Fatalf("%d peers, want %d", len(sp.SyncPeers), maxMirrorSyncPeers)
+	}
+}
+
+func TestMirrorDependentsIncludeSyncPeers(t *testing.T) {
+	m, pypi, _ := syncDocFixture(t)
+	has := func(of, id string) bool {
+		return slices.Contains(m.svc.mirrorDependents(m.e.ctx, of), id)
+	}
+	if !has(m.both.ID, m.st.ID) || !has(m.st.ID, m.both.ID) {
+		t.Fatalf("sync peers are not dependents: both -> %v, st -> %v", m.svc.mirrorDependents(m.e.ctx, m.both.ID), m.svc.mirrorDependents(m.e.ctx, m.st.ID))
+	}
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, pypi.ID, MirrorSourceRequest{
+		Name: "pypi", Type: "pypi", Config: map[string]string{"index_url": "https://p.example.test/simple"}, Sync: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has(m.both.ID, m.st.ID) || has(m.st.ID, m.both.ID) {
+		t.Fatalf("sync off: still dependents: %v", m.svc.mirrorDependents(m.e.ctx, m.both.ID))
 	}
 }

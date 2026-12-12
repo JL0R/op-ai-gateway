@@ -543,6 +543,52 @@ func TestOCIPortsFeatureFlipPushesDocument(t *testing.T) {
 	}
 }
 
+// mirror_sync decides whether the source specs carry sync and sync_peers and
+// whether the server is listed as a peer, so a flip pushes its own transfer
+// document and publishes the servers that list it (NotifyMirrorDependents).
+func TestMirrorSyncFeatureFlipPushesDocument(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	fp := &mirrorFlipPortal{API: srv.Portal}
+	srv.Portal = fp
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+	sample := func(features string) {
+		t.Helper()
+		raw := `{"host":{"cpu_util_pct":1},"capabilities":{"features":` + features + `}}`
+		req, body := ingestReq(t, raw)
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(`["storage_role","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("the first known declaration did not push")
+	}
+	notified := len(fp.notified)
+	sample(`["storage_role","mirror_serve","mirror_sync"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_sync flip did not push")
+	}
+	if len(fp.notified) != notified+1 || fp.notified[notified] != transfersServerID {
+		t.Fatalf("a mirror_sync flip notified %v, want %s once more", fp.notified, transfersServerID)
+	}
+	sample(`["storage_role","mirror_serve","mirror_sync"]`)
+	if raw, ok := confirmNoFrameArrives(conn); ok || len(fp.notified) != notified+1 {
+		t.Fatalf("an unchanged declaration pushed (%s) or notified %v", raw, fp.notified)
+	}
+	sample(`["storage_role","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_sync drop did not push")
+	}
+	if len(fp.notified) != notified+2 {
+		t.Fatalf("a mirror_sync drop notified %v", fp.notified)
+	}
+	if portal.AgentFeatureMirrorSync != "mirror_sync" {
+		t.Fatalf("AgentFeatureMirrorSync = %q", portal.AgentFeatureMirrorSync)
+	}
+}
+
 // The OCI base port and a source row's own port read as 0 outside
 // 0..65535; a source row's code is kept only as a short token of
 // [a-z0-9_.] (the agent sends mirror.port_unavailable).

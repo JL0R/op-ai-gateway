@@ -1891,3 +1891,27 @@ func TestValidMirrorCondaChannel(t *testing.T) {
 		}
 	}
 }
+
+// Toggling a source's sync republishes the servers serving it, and the
+// document of a server declaring mirror_sync changes with it.
+func TestSourceSyncToggleRepublishes(t *testing.T) {
+	m, pypi, _ := syncDocFixture(t)
+	req := MirrorSourceRequest{Name: "pypi", Type: "pypi", Config: map[string]string{"index_url": "https://p.example.test/simple"}}
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, pypi.ID, req); err != nil {
+		t.Fatal(err)
+	}
+	before := m.doc(t, m.st.ID).ETag
+	m.notified = nil
+	req.Sync = true
+	if _, err := m.svc.UpdateMirrorSource(m.e.ctx, m.system, pypi.ID, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{m.st.ID, m.both.ID} {
+		if !slices.Contains(m.notified, id) {
+			t.Fatalf("sync toggle notified %v, missing %s", m.notified, id)
+		}
+	}
+	if after := m.doc(t, m.st.ID).ETag; after == before {
+		t.Fatalf("ETag unchanged by the sync toggle: %s", after)
+	}
+}

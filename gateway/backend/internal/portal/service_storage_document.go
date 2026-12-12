@@ -71,6 +71,12 @@ const AgentFeatureMirrorCacheList = "mirror_cache_list"
 // and config in its client section.
 const AgentFeatureMirrorOCIPorts = "mirror_oci_ports"
 
+// AgentFeatureMirrorSync is the feature a storage agent declares (since agent
+// 0.33.0) when it pulls the sources that sync from its peers. Only an agent
+// declaring it gets sync and sync_peers in its source specs, and only a peer
+// declaring it is listed as a sync peer.
+const AgentFeatureMirrorSync = "mirror_sync"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent

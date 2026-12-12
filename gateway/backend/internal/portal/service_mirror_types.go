@@ -179,6 +179,11 @@ type AgentMirrorSourceSpecDTO struct {
 	Config        map[string]string `json:"config"`
 	RedirectHosts []string          `json:"redirect_hosts"`
 	CredentialEnv string            `json:"credential_env,omitempty"`
+	// Sync and SyncPeers are sent only to an agent declaring mirror_sync
+	// (addMirrorSyncPeers): the source syncs, and the other servers serving
+	// it that declare mirror_sync, as this server reaches them.
+	Sync      bool                     `json:"sync,omitempty"`
+	SyncPeers []AgentMirrorEndpointDTO `json:"sync_peers,omitempty"`
 }
 
 // AgentMirrorKeyGrantDTO authorises one read key by its SHA-256 for the
