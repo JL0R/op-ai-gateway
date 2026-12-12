@@ -30,24 +30,60 @@ var sidecarAlgs = map[string]struct {
 }
 
 // ParseSidecar returns the digest a sidecar of alg ("sha1", "sha256",
-// "sha512" or "md5") publishes: its first whitespace-separated token when
-// that is hex of the alg's length (40, 64, 128, 32), lower-cased. A body over
-// 1 KiB, an unknown alg or any other token (an HTML page) is false. The
-// "<hex>  <file>" form of the sum tools is accepted.
+// "sha512" or "md5") publishes, lower-cased: its first whitespace-separated
+// token when that is hex of the alg's length (40, 64, 128, 32) -- the bare
+// form and the "<hex>  <file>" form of the sum tools -- else the hex after
+// "= " of the openssl form "<ALG>(<file>)= <hex>". A body over 1 KiB, an
+// unknown alg or any other content (an HTML page) is false.
 func ParseSidecar(alg string, body []byte) (string, bool) {
 	a, ok := sidecarAlgs[alg]
 	if !ok || len(body) > maxSidecar {
 		return "", false
 	}
 	fields := bytes.Fields(body)
-	if len(fields) == 0 || len(fields[0]) != a.hexLen {
+	if len(fields) == 0 {
 		return "", false
 	}
-	tok := strings.ToLower(string(fields[0]))
-	if _, err := hex.DecodeString(tok); err != nil {
+	if tok, ok := hexDigest(fields[0], a.hexLen); ok {
+		return tok, true
+	}
+	return hexDigest(opensslDigest(body), a.hexLen)
+}
+
+// hexDigest returns tok lower-cased when it is hex of n digits.
+func hexDigest(tok []byte, n int) (string, bool) {
+	if len(tok) != n {
 		return "", false
 	}
-	return tok, true
+	s := strings.ToLower(string(tok))
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// opensslDigest returns the digest token of a first line in the openssl
+// form "<ALG>(<file>)= <hex>" (ALG of [A-Za-z0-9-]), else nil.
+func opensslDigest(body []byte) []byte {
+	line, _, _ := bytes.Cut(bytes.TrimLeft(body, " \t\r\n"), []byte("\n"))
+	open := bytes.IndexByte(line, '(')
+	if open <= 0 {
+		return nil
+	}
+	for _, c := range line[:open] {
+		if !alnum(c) && c != '-' {
+			return nil
+		}
+	}
+	i := bytes.LastIndex(line, []byte(")= "))
+	if i < open {
+		return nil
+	}
+	tok := bytes.Fields(line[i+3:])
+	if len(tok) != 1 {
+		return nil
+	}
+	return tok[0]
 }
 
 // sidecarAlg returns the alg of a file name ending in one of the sidecar

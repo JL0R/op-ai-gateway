@@ -29,6 +29,14 @@ func TestParseSidecar(t *testing.T) {
 		{"sha512", "sha512", strings.Repeat("ab", 64), strings.Repeat("ab", 64), true},
 		{"md5", "md5", strings.Repeat("cd", 16), strings.Repeat("cd", 16), true},
 		{"unknown alg", "crc32", "deadbeef", "", false},
+		{"openssl sha1", "sha1", "SHA1(lib-1.0.jar)= " + hex40 + "\n", hex40, true},
+		{"openssl sha256 upper", "sha256", "SHA256(lib-1.0.jar)= " + strings.ToUpper(hex64), hex64, true},
+		{"openssl3 name", "sha256", "SHA2-256(lib 1.0 (b).jar)= " + hex64 + "\r\n", hex64, true},
+		{"openssl short hex", "sha1", "SHA1(lib.jar)= " + hex40[:39], "", false},
+		{"openssl trailing token", "sha1", "SHA1(lib.jar)= " + hex40 + " x", "", false},
+		{"openssl wrong length", "sha256", "SHA1(lib.jar)= " + hex40, "", false},
+		{"openssl bad name", "sha1", "<b>(lib.jar)= " + hex40, "", false},
+		{"openssl no space", "sha1", "SHA1(lib.jar)=" + hex40, "", false},
 	}
 	for _, c := range cases {
 		got, ok := ParseSidecar(c.alg, []byte(c.body))

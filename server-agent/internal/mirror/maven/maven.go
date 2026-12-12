@@ -35,7 +35,7 @@ const (
 	// maven-metadata.xml need no fresh copy.
 	heldTTL = 100 * 365 * 24 * time.Hour
 
-	snapshotSuffix = "-SNAPSHOT"
+	snapshotSuffix = "SNAPSHOT"
 	maxCoordinate  = 256
 )
 
@@ -84,8 +84,8 @@ func parseBase(raw string) (string, error) {
 
 // ValidCoordinate reports whether spec is a prefill coordinate
 // "groupId:artifactId:version[:packaging[:classifier]]": groupId, artifactId
-// and classifier of [A-Za-z0-9_.-], the version of [A-Za-z0-9_.+-] not ending
-// in "-SNAPSHOT", the packaging of [a-z0-9-], none empty; at most 256 bytes,
+// and classifier of [A-Za-z0-9_.-], the version of [A-Za-z0-9_.+-] not a
+// snapshot (isSnapshot), the packaging of [a-z0-9-], none empty; at most 256 bytes,
 // never starting with "-" (so never read as a Maven option).
 func ValidCoordinate(spec string) bool {
 	if len(spec) > maxCoordinate || strings.HasPrefix(spec, "-") {
@@ -98,13 +98,19 @@ func ValidCoordinate(spec string) bool {
 	if !allBytes(parts[0], coordByte) || !allBytes(parts[1], coordByte) {
 		return false
 	}
-	if !allBytes(parts[2], versionByte) || strings.HasSuffix(parts[2], snapshotSuffix) {
+	if !allBytes(parts[2], versionByte) || isSnapshot(parts[2]) {
 		return false
 	}
 	if len(parts) > 3 && !allBytes(parts[3], packagingByte) {
 		return false
 	}
 	return len(parts) < 5 || allBytes(parts[4], coordByte)
+}
+
+// isSnapshot reports whether a version (or path segment) is a snapshot: it
+// ends in "SNAPSHOT" in any case, as Maven's own check reads it.
+func isSnapshot(v string) bool {
+	return len(v) >= len(snapshotSuffix) && strings.EqualFold(v[len(v)-len(snapshotSuffix):], snapshotSuffix)
 }
 
 // allBytes reports whether s is non-empty and every byte satisfies ok.

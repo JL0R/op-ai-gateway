@@ -19,6 +19,7 @@ import (
 	"op-ai-server-agent/internal/mirror/store"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -377,7 +378,7 @@ func TestMavenArtifactVerifiedAgainstSHA1(t *testing.T) {
 	e.up.reset()
 	s := e.get(jarPath + ".sha1")
 	wantStatus(t, s, http.StatusOK)
-	if string(s.body) != sha1Hex(jarBody) || s.header.Get("Content-Type") != "text/plain" || e.up.count() != 0 {
+	if string(s.body) != sha1Hex(jarBody) || s.header.Get("Content-Type") != "text/plain" || s.header.Get(mirror.HeaderKey) != "" || e.up.count() != 0 {
 		t.Fatalf("sidecar %q, type %q, %d requests", s.body, s.header.Get("Content-Type"), e.up.count())
 	}
 
@@ -406,13 +407,15 @@ func TestMavenSidecarForms(t *testing.T) {
 			t.Fatal("jar and its sha256 sidecar not stored, or the 404 stored")
 		}
 
-		// A wrong SHA-256: nothing stored.
+		// A wrong SHA-256, the body streamed after its first bytes went
+		// out: aborted, nothing stored.
 		e2 := newMavenEnv(t)
 		e2.up.del(jarPath + ".sha1")
 		e2.up.set(jarPath+".sha256", []byte(sha256Hex([]byte("other"))))
-		a := e2.get(jarPath)
-		if a.status == http.StatusOK && !a.aborted {
-			t.Fatalf("jar served against a wrong sha256: %q", a.body)
+		e2.up.gate = make(chan struct{})
+		w := &signalWriter{ResponseRecorder: httptest.NewRecorder(), wrote: e2.up.gate}
+		if a := e2.do(http.MethodGet, jarPath, w); !a.aborted {
+			t.Fatalf("jar against a wrong sha256: status %d, body %q, not aborted", a.status, a.body)
 		}
 		if e2.stored(jarPath) {
 			t.Fatal("jar stored against a wrong sha256")
@@ -432,6 +435,21 @@ func TestMavenSidecarForms(t *testing.T) {
 		wantStatus(t, e.get(jarPath), http.StatusOK)
 		if !e.stored(jarPath) {
 			t.Fatal("jar not stored")
+		}
+	})
+	t.Run("openssl form", func(t *testing.T) {
+		e := newMavenEnv(t)
+		e.up.set(jarPath+".sha1", []byte("SHA1(lib-1.0.jar)= "+sha1Hex(jarBody)+"\n"))
+		wantStatus(t, e.get(jarPath), http.StatusOK)
+		if !e.stored(jarPath) {
+			t.Fatal("jar not stored")
+		}
+		e2 := newMavenEnv(t)
+		e2.up.del(jarPath + ".sha1")
+		e2.up.set(jarPath+".sha256", []byte("SHA256(lib-1.0.jar)= "+sha256Hex(jarBody)+"\n"))
+		wantStatus(t, e2.get(jarPath), http.StatusOK)
+		if !e2.stored(jarPath) {
+			t.Fatal("jar not stored against an openssl-form sha256")
 		}
 	})
 	t.Run("html sidecar", func(t *testing.T) {
@@ -481,12 +499,38 @@ func TestMavenHeldArtifactOffline(t *testing.T) {
 	}
 }
 
+func TestMavenArtifactHead(t *testing.T) {
+	e := newMavenEnv(t)
+	// Not held: the HEAD answers the upstream's length and warms the cache.
+	a := e.do(http.MethodHead, jarPath, httptest.NewRecorder())
+	wantStatus(t, a, http.StatusOK)
+	if len(a.body) != 0 || a.header.Get("Content-Length") != strconv.Itoa(len(jarBody)) || a.header.Get("Content-Type") != ctypeJar {
+		t.Fatalf("HEAD: body %q, headers %v", a.body, a.header)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !e.stored(jarPath) {
+		if time.Now().After(deadline) {
+			t.Fatal("a HEAD did not store the jar")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Held, internet off: answered from the store, no body, no request.
+	e.online.Store(false)
+	e.up.reset()
+	b := e.do(http.MethodHead, jarPath, httptest.NewRecorder())
+	wantStatus(t, b, http.StatusOK)
+	if len(b.body) != 0 || b.header.Get("Content-Length") != strconv.Itoa(len(jarBody)) || e.up.count() != 0 {
+		t.Fatalf("held HEAD: body %q, headers %v, %d requests", b.body, b.header, e.up.count())
+	}
+}
+
 func TestMavenMetadataChecked(t *testing.T) {
 	e := newMavenEnv(t)
 	a := e.get(metaPath)
 	wantStatus(t, a, http.StatusOK)
 	wantSeen(t, e.up, metaPath, metaPath+".sha1")
-	if !bytes.Equal(a.body, metaBody) || a.header.Get("Content-Type") != "text/xml" {
+	if !bytes.Equal(a.body, metaBody) || a.header.Get("Content-Type") != "text/xml" || a.header.Get(mirror.HeaderKey) != "" {
 		t.Fatalf("metadata %q, type %q", a.body, a.header.Get("Content-Type"))
 	}
 	old := e.entry(metaPath).SHA256
@@ -595,10 +639,17 @@ func TestMavenNotServed(t *testing.T) {
 	e := newMavenEnv(t)
 	e.up.set("org/demo/lib/1.1-SNAPSHOT/lib-1.1-SNAPSHOT.jar", jarBody)
 	e.up.set("archetype-catalog.xml", []byte("<catalog/>"))
+	e.up.set("org/demo/lib/1.1-snapshot/lib-1.1-snapshot.jar", jarBody)
+	e.up.set("org/x.jar.sha1", []byte(sha1Hex([]byte("x"))))
+	e.up.set("org/demo/x.jar.asc", []byte(ascBody))
 	for _, p := range []string{
 		"", "org/demo/lib/1.1-SNAPSHOT/lib-1.1-SNAPSHOT.jar", "org/demo/lib/1.1-SNAPSHOT/maven-metadata.xml",
 		"org/demo/lib/1.0/", "org/", "archetype-catalog.xml", "archetype-catalog.xml.sha1", ".index/x", ".meta/a/b/c",
 		"org/x.jar", "org/demo/x.jar", "maven-metadata.xml", "maven-metadata.xml.sha1",
+		"org/demo/lib/1.1-snapshot/lib-1.1-snapshot.jar", "org/demo/lib/1.1SNAPSHOT/lib-1.1SNAPSHOT.pom",
+		"org/demo/lib/1.1-Snapshot/lib-1.1-Snapshot.jar.sha1",
+		// Sidecars and signatures of paths too short to be an artifact.
+		"foo.sha1", "foo.asc", "org/x.jar.sha1", "org/x.jar.asc", "org/demo/x.jar.md5", "org/demo/x.jar.asc",
 	} {
 		wantPlain404(t, e.get(p))
 	}
@@ -697,7 +748,7 @@ func TestMavenDescriptor(t *testing.T) {
 	}
 	for _, s := range []string{
 		"a:b", "a:b:1.0-SNAPSHOT", "a:b:[1.0,2.0)", "-Dx:y:1", "a:b:1:c:d:e", "", "a::1", "a:b:1:JAR", "a:b+c:1",
-		"a:b:1:jar:x+y", "a b:c:1", strings.Repeat("a", 251) + ":b:1.0", "a:b:1:", "a:b:1:jar:",
+		"a:b:1:jar:x+y", "a b:c:1", "a:b:1.0-snapshot", "a:b:1.0SNAPSHOT", "a:b:1.0-Snapshot", strings.Repeat("a", 251) + ":b:1.0", "a:b:1:", "a:b:1:jar:",
 	} {
 		if ValidCoordinate(s) {
 			t.Errorf("ValidCoordinate(%q) = true", s)

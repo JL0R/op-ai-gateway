@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
+	"slices"
 	"strings"
 	"time"
 )
@@ -90,20 +91,21 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, p string, segs [
 		h.serveMetadataDigest(w, r, strings.TrimSuffix(p, "."+alg), alg)
 	case last == metadataName || (isSidecar && base == metadataName):
 		notFound(w) // a repository-root metadata document
+	case len(segs) < minArtifactSegments:
+		notFound(w) // no artifact, so no sidecar or signature of one
 	case isSidecar:
 		h.serveSidecar(w, r, p, alg)
 	case strings.HasSuffix(last, ascSuffix):
 		h.serveAsc(w, r, p)
-	case len(segs) >= minArtifactSegments:
-		h.serveArtifact(w, r, p)
 	default:
-		notFound(w)
+		h.serveArtifact(w, r, p)
 	}
 }
 
 // notServed reports whether a path is never served: a snapshot (a segment
-// ending in -SNAPSHOT), the archetype catalog (and its sidecars), a first
-// segment starting with "." (repository index directories).
+// ending in SNAPSHOT, any case, as Maven tells snapshots), the archetype
+// catalog (and its sidecars), a first segment starting with "." (repository
+// index directories).
 func notServed(segs []string) bool {
 	if strings.HasPrefix(segs[0], ".") {
 		return true
@@ -112,12 +114,7 @@ func notServed(segs []string) bool {
 	if last == catalogName || strings.HasPrefix(last, catalogName+".") {
 		return true
 	}
-	for _, s := range segs {
-		if strings.HasSuffix(s, snapshotSuffix) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(segs, isSnapshot)
 }
 
 // serveMetadata answers the maven-metadata.xml at p: refreshed after 10
@@ -151,42 +148,55 @@ func (h *handler) metadata(ctx context.Context, key string, ttl time.Duration) (
 }
 
 // checkMetadataSHA1 is the transform of the maven-metadata.xml at u: its
-// .sha1, requested uncached from the base host, must hold the body's SHA-1
-// (else store.ErrIntegrity, so Meta keeps serving the last good copy); a
-// 404 or 410 accepts the body (no published hash); any other answer is an
-// upstream failure.
+// published .sha1 (publishedSHA1) must equal the body's SHA-1, else
+// store.ErrIntegrity, so Meta keeps serving the last good copy; a body
+// without a published .sha1 is accepted.
 func (h *handler) checkMetadataSHA1(u string) metaTransform {
 	return func(body []byte, resp *http.Response) ([]byte, map[string]string, error) {
 		ctx := context.Background()
 		if resp != nil && resp.Request != nil {
 			ctx = resp.Request.Context()
 		}
-		sr, err := h.env.Cache.Get(ctx, h.baseOnly, u+".sha1", nil)
+		want, published, err := h.publishedSHA1(ctx, u+".sha1")
 		if err != nil {
-			if errors.Is(err, mirror.ErrUpstream) {
-				return nil, nil, err
-			}
-			return nil, nil, fmt.Errorf("%w: %w", mirror.ErrUpstream, err)
+			return nil, nil, err
 		}
-		defer sr.Body.Close()
-		switch sr.StatusCode {
-		case http.StatusOK:
-		case http.StatusNotFound, http.StatusGone:
-			return body, nil, nil
-		default:
-			return nil, nil, mirror.ResponseError(h.baseOnly, sr)
-		}
-		raw, err := io.ReadAll(io.LimitReader(sr.Body, maxSidecar+1))
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", mirror.ErrUpstream, err)
-		}
-		want, ok := ParseSidecar("sha1", raw)
 		sum := sha1.Sum(body) //nolint:gosec // see the import
-		if !ok || want != hex.EncodeToString(sum[:]) {
+		if published && want != hex.EncodeToString(sum[:]) {
 			return nil, nil, errMetadataSum
 		}
 		return body, nil, nil
 	}
+}
+
+// publishedSHA1 requests the sidecar at u uncached from the base host only:
+// a 200 is its digest (one ParseSidecar refuses is errMetadataSum), a 404 or
+// 410 is no published hash, any other answer or failure an upstream failure.
+func (h *handler) publishedSHA1(ctx context.Context, u string) (want string, published bool, err error) {
+	sr, err := h.env.Cache.Get(ctx, h.baseOnly, u, nil)
+	if err != nil {
+		if errors.Is(err, mirror.ErrUpstream) {
+			return "", false, err
+		}
+		return "", false, fmt.Errorf("%w: %w", mirror.ErrUpstream, err)
+	}
+	defer sr.Body.Close()
+	switch sr.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusGone:
+		return "", false, nil
+	default:
+		return "", false, mirror.ResponseError(h.baseOnly, sr)
+	}
+	raw, err := io.ReadAll(io.LimitReader(sr.Body, maxSidecar+1))
+	if err != nil {
+		return "", false, fmt.Errorf("%w: %w", mirror.ErrUpstream, err)
+	}
+	want, ok := ParseSidecar("sha1", raw)
+	if !ok {
+		return "", false, errMetadataSum
+	}
+	return want, true, nil
 }
 
 // serveSidecar answers the alg sidecar at p, stored as fetched.
