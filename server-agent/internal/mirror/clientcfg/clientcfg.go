@@ -351,8 +351,8 @@ func UserFiles(home string) []UserFile {
 	return []UserFile{
 		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf")},
 		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml")},
-		{"condarc", filepath.Join(home, ".condarc")},
-		{"npmrc", filepath.Join(home, ".npmrc")},
+		{".condarc", filepath.Join(home, ".condarc")},
+		{".npmrc", filepath.Join(home, ".npmrc")},
 		{"settings.xml", filepath.Join(home, ".m2", "settings.xml")},
 	}
 }

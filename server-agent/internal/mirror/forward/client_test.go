@@ -203,8 +203,8 @@ func TestClientApplyWritesConfigAndEnv(t *testing.T) {
 	if row := configRow(caps, TargetNative); row.State != configCurrent || !slices.Equal(row.Files, []sample.MirrorConfigFile{
 		{Name: "pip.conf", State: "written"},
 		{Name: "uv.toml", State: "written"},
-		{Name: "condarc", State: "removed"},
-		{Name: "npmrc", State: "removed"},
+		{Name: ".condarc", State: "removed"},
+		{Name: ".npmrc", State: "removed"},
 		{Name: "settings.xml", State: "removed"},
 	}) {
 		t.Fatalf("native config row = %+v", row)
@@ -1368,8 +1368,8 @@ func TestNativeWritesPackageFiles(t *testing.T) {
 	want := []sample.MirrorConfigFile{
 		{Name: "pip.conf", State: "removed"},
 		{Name: "uv.toml", State: "removed"},
-		{Name: "condarc", State: "written"},
-		{Name: "npmrc", State: "written"},
+		{Name: ".condarc", State: "written"},
+		{Name: ".npmrc", State: "written"},
 		{Name: "settings.xml", State: "written"},
 	}
 	if row.State != configCurrent || !slices.Equal(row.Files, want) {

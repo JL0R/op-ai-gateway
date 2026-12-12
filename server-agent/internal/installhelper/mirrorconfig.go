@@ -39,7 +39,7 @@ const maxClientConfigBytes = 64 << 10
 //
 // Answers {"files":[{"name","state"}, ...],"setup":<the setup state, or
 // null>}, the files in clientcfg.UserFiles order (pip.conf, uv.toml,
-// condarc, npmrc, settings.xml), the setup the state file of mirror-setup
+// .condarc, .npmrc, settings.xml), the setup the state file of mirror-setup
 // verbatim when it is valid JSON, else null. Each file is attempted on its
 // own; when one fails the answer is copy.io_failed carrying "files" (the
 // states of the files that succeeded), "failed" (the names of those that did

@@ -1128,7 +1128,7 @@ func TestHelperMirrorConfigPartialFailure(t *testing.T) {
 
 // noPkgFiles is the answer's tail for the three package-manager files when
 // none was sent and none is there.
-const noPkgFiles = " condarc=removed npmrc=removed settings.xml=removed"
+const noPkgFiles = " .condarc=removed .npmrc=removed settings.xml=removed"
 
 // pkgProfile is a profile of one conda channel, an npm and a maven source.
 func pkgProfile() clientcfg.Profile {
@@ -1148,7 +1148,7 @@ func TestMirrorConfigPerFile(t *testing.T) {
 	condarc := clientcfg.Condarc(pkgProfile())
 	r := call(t, frame(t, map[string]any{"condarc": string(condarc)}, nil), "mirror-config")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed condarc=written npmrc=removed settings.xml=removed" {
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed .condarc=written .npmrc=removed settings.xml=removed" {
 		t.Fatalf("files = %s", got)
 	}
 	if b, err := os.ReadFile(filepath.Join(home, ".condarc")); err != nil || !bytes.Equal(b, condarc) {
@@ -1170,7 +1170,7 @@ func TestMirrorConfigPerFile(t *testing.T) {
 	}
 	r = call(t, frame(t, hdr, nil), "mirror-config")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=written uv.toml=written condarc=unchanged npmrc=user_owned settings.xml=written" {
+	if got := filesOf(r); got != "pip.conf=written uv.toml=written .condarc=unchanged .npmrc=user_owned settings.xml=written" {
 		t.Fatalf("files = %s", got)
 	}
 	if b, err := os.ReadFile(filepath.Join(home, ".m2", "settings.xml")); err != nil || !bytes.Equal(b, clientcfg.MavenSettings(pkgProfile())) {
@@ -1183,7 +1183,7 @@ func TestMirrorConfigPerFile(t *testing.T) {
 	// Remove: every agent file goes, the user's .npmrc stays.
 	r = call(t, frame(t, map[string]any{"remove": true}, nil), "mirror-config")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed condarc=removed npmrc=user_owned settings.xml=removed" {
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed .condarc=removed .npmrc=user_owned settings.xml=removed" {
 		t.Fatalf("files = %s", got)
 	}
 }

@@ -570,9 +570,9 @@ func (c *Client) contentLocked(name string) []byte {
 		return c.pipConf
 	case "uv.toml":
 		return c.uvToml
-	case "condarc":
+	case ".condarc":
 		return c.condarc
-	case "npmrc":
+	case ".npmrc":
 		return c.npmrc
 	case "settings.xml":
 		return c.m2Settings

@@ -194,9 +194,9 @@ func (h mirrorConfigHeader) content(name string) string {
 		return h.PipConf
 	case "uv.toml":
 		return h.UVToml
-	case "condarc":
+	case ".condarc":
 		return h.Condarc
-	case "npmrc":
+	case ".npmrc":
 		return h.Npmrc
 	case "settings.xml":
 		return h.M2Settings
