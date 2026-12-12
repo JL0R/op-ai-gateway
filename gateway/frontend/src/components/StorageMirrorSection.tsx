@@ -46,6 +46,7 @@ import { IconAction } from './shared/IconAction';
 import { StatusChip } from './shared/StatusChip';
 import { MirrorPrefillPanel, type MirrorPrefillApi } from './MirrorPrefillPanel';
 import { mirrorStateLabel } from './mirror/mirrorStates';
+import { MirrorSyncStatus } from './mirror/MirrorSyncStatus';
 import { MirrorCacheBrowser, type MirrorCacheApi } from './mirror/MirrorCacheBrowser';
 
 export type StorageMirrorApi = Pick<
@@ -596,6 +597,7 @@ export function StorageMirrorSection({
             setDeleting(source);
           }}
         />
+        <MirrorSyncStatus t={t} mirror={mirror} />
         <MirrorCacheBrowser
           t={t}
           api={api}
