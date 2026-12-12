@@ -82,11 +82,12 @@ func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path string, 
 	return nil, codeResolveFailed
 }
 
-// toolCall is the first argument that is not an option ("" = none): the
-// subcommand ("update", "install", ...).
+// toolCall is the first argument that is neither an option nor an
+// absolute path (an option's value, such as mvn's settings file) ("" =
+// none): the subcommand ("update", "install", ...) or mvn's goal.
 func toolCall(args []string) string {
 	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
+		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "/") {
 			return a
 		}
 	}

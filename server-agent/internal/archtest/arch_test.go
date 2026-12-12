@@ -186,6 +186,7 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/conda",
 		"internal/mirror/files",
 		"internal/mirror/huggingface",
+		"internal/mirror/maven",
 		"internal/mirror/npm",
 		"internal/mirror/oci",
 		"internal/mirror/pypi",

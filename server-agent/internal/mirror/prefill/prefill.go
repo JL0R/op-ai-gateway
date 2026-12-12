@@ -61,6 +61,17 @@
 // package URL outside the run's conda channels on the endpoint fails the
 // entry.
 //
+// A maven entry is one coordinate (maven.ValidCoordinate) resolved with its
+// transitive dependencies by "mvn dependency:get" (mavenDependencyPlugin)
+// in the run's private maven tree (mavenRun: a 0700 directory below
+// Options.TempDir holding a settings.xml, given as both the user and the
+// global settings, whose one mirror of every repository is the primary
+// maven source on the endpoint, and a fresh local repository; removed when
+// the run ends). As for apt, mvn's fetches are not seen here: after each
+// call the endpoint's new records of that source (artifacts, POMs,
+// sidecars, metadata, the plugin's own files included) are reported per
+// holder, and progress is published.
+//
 // Every tool call but uv's runs through runTool. Options.Timeout bounds
 // each call. Page and wheel fetches are bounded by the run's context and by
 // stall limits: the response header within headerTimeout, then no read may
@@ -149,7 +160,8 @@ const (
 	typeOCI   = "oci"
 	typeNPM   = "npm"
 	typeConda = "conda"
-	// defaultTimeout bounds one tool call (uv, apt-get, npm, micromamba).
+	// defaultTimeout bounds one tool call (uv, apt-get, npm, micromamba,
+	// mvn).
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
 	headerTimeout = 120 * time.Second
@@ -257,7 +269,7 @@ func defaultClient() *http.Client {
 // Run resolves run against the internal endpoint at internalBase, entry by
 // entry in document order, calling progress with a "running" result after
 // each entry (a huggingface, npm or conda entry also after each file, an
-// apt, npm or conda entry after each tool call), and returns the terminal result. fetched
+// apt, npm, conda or maven entry after each tool call), and returns the terminal result. fetched
 // returns the endpoint's records so far (nil = none); only the entries of
 // tool-driven types read it.
 func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, fetched func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
@@ -271,11 +283,12 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 	}
 	env := &entryEnv{
 		run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched,
-		apt: &aptRun{}, npm: newNPMRun(), conda: newCondaRun(),
+		apt: &aptRun{}, npm: newNPMRun(), conda: newCondaRun(), maven: &mavenRun{},
 	}
 	defer env.apt.remove()
 	defer env.npm.remove()
 	defer env.conda.remove()
+	defer env.maven.remove()
 	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
@@ -353,6 +366,8 @@ type entryEnv struct {
 	// conda is the run's micromamba state, prepared by its first conda
 	// entry.
 	conda *condaRun
+	// maven is the run's mvn state, prepared by its first maven entry.
+	maven *mavenRun
 }
 
 // records returns the endpoint's records so far.
@@ -405,6 +420,8 @@ func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py
 		return r.npmEntry(ctx, env, e)
 	case typeConda:
 		return r.condaEntry(ctx, env, e)
+	case typeMaven:
+		return r.mavenEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
 }

@@ -4,8 +4,10 @@
 package serve
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -590,21 +592,26 @@ func TestRecordKey(t *testing.T) {
 }
 
 // TestInternalRecordsBounded: a run records at most maxRecords distinct
-// fetches.
+// fetches and warns once when it drops one.
 func TestInternalRecordsBounded(t *testing.T) {
 	answers := map[string]keyAnswer{}
-	for i := range 20001 {
+	for i := range 20002 {
 		answers["pool/"+strconv.Itoa(i)+".deb"] = keyAnswer{status: 200}
 	}
 	e := newSvc(t, func(o *Options) { o.Adapters = []mirror.Adapter{keyAdapter{answers: answers}} })
+	var logs bytes.Buffer
+	e.s.log = slog.New(slog.NewTextHandler(&logs, nil)) // before anything runs in the background
 	e.s.Apply(docOf(keySection()))
 	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "apt", Type: "apt"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
-	for i := range 20001 {
-		// Straight through the handler: 20 001 loopback requests would only
+	for i := range 20002 {
+		if i == 20000 && strings.Contains(logs.String(), "record limit") {
+			t.Fatalf("warned before a record was dropped:\n%s", logs.String())
+		}
+		// Straight through the handler: 20 002 loopback requests would only
 		// add time.
 		rec := httptest.NewRecorder()
 		ir.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ir.base+"apt/pool/"+strconv.Itoa(i)+".deb", http.NoBody))
@@ -615,6 +622,9 @@ func TestInternalRecordsBounded(t *testing.T) {
 	got := ir.fetched()
 	if len(got) != 20000 || got[19999].Key != "pool/19999.deb" {
 		t.Fatalf("%d records, last %+v", len(got), got[len(got)-1])
+	}
+	if n := strings.Count(logs.String(), "record limit"); n != 1 || !strings.Contains(logs.String(), "run=run-1") {
+		t.Errorf("%d record-limit warnings, want one naming the run:\n%s", n, logs.String())
 	}
 }
 
