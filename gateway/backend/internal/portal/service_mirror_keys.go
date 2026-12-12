@@ -116,8 +116,8 @@ const (
 	mirrorSetupFlagOCI    = "oci"
 	mirrorSetupFlagDocker = "docker"
 	// maxMirrorSetupListSources is mirror-setup's limit on the sources of
-	// --apt and of --oci (a profile write refuses more,
-	// mirrorProfileRules).
+	// --apt, of --oci and of --conda (a profile write refuses more,
+	// mirrorProfileRules; for conda, more than this many conda sources).
 	maxMirrorSetupListSources = 16
 )
 
@@ -184,7 +184,8 @@ type mirrorSetupInput struct {
 }
 
 // newMirrorSetupInput collects prof's pypi and huggingface sources
-// (mirrorPrimarySources) and its apt and oci sources (mirrorSetupSources)
+// (mirrorPrimarySources), its conda channels and npm and maven sources
+// (mirrorPackageSources) and its apt and oci sources (mirrorSetupSources)
 // from the decoded configs the client document is built from.
 func newMirrorSetupInput(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) mirrorSetupInput {
 	in := mirrorSetupInput{}
@@ -267,10 +268,11 @@ func (p mirrorSetupProfile) systemToolsArgs(flags []string) string {
 	return args + pkgs
 }
 
-// packageArgs are the --hf NAME, --conda NAME=CHANNEL,... (one quoted value,
-// in the order of the agent's clientcfg Profile.CondaChannels), --npm NAME
-// and --maven NAME parts, each only when the profile has the source and the
-// binary reports the flag.
+// packageArgs are the --hf NAME, --conda NAME=CHANNEL,... (one value in the
+// order of the agent's clientcfg Profile.CondaChannels, quoted by shellQuote
+// only when it needs it, which a valid NAME=CHANNEL list never does), --npm
+// NAME and --maven NAME parts, each only when the profile has the source and
+// the binary reports the flag.
 func (p mirrorSetupProfile) packageArgs(flags []string) string {
 	var args string
 	if p.hf != "" && slices.Contains(flags, mirrorSetupFlagHF) {
@@ -292,9 +294,10 @@ func (p mirrorSetupProfile) packageArgs(flags []string) string {
 	return args
 }
 
-// aptArgs is the apt part, --apt NAME=URL,... in profile order with the
-// whole value quoted (shellQuote), for a binary supporting the apt flag; ""
-// without apt sources.
+// aptArgs is the apt part, --apt NAME=URL,... in profile order as one value,
+// quoted by shellQuote when it holds a character outside the plainly safe
+// set (else bare), for a binary supporting the apt flag; "" without apt
+// sources.
 func (p mirrorSetupProfile) aptArgs(flags []string) string {
 	if len(p.apt) == 0 || !slices.Contains(flags, mirrorSetupFlagApt) {
 		return ""

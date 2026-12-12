@@ -65,7 +65,7 @@ describe('DescriptorForm', () => {
     ).toEqual({ platform: 'linux-x86_64', manylinux: '2_28' });
   });
 
-  it('merges the fields of several types by name, first one wins', () => {
+  it('merges the fields of several types by name, the first kind wins', () => {
     const merged = mergeDescriptorFields([
       pypiType.target_fields,
       [
@@ -79,5 +79,53 @@ describe('DescriptorForm', () => {
       'manylinux:enum',
       'arch:string',
     ]);
+  });
+
+  it('marks a merged field required when any type requires it, whatever the order', () => {
+    // conda's python_version is optional, pypi's required: a conda source
+    // added before the pypi source must not make the field optional.
+    const conda = [
+      {
+        name: 'conda_subdir',
+        kind: 'enum',
+        required: false,
+        enum: ['linux-64'],
+        default: 'linux-64',
+      },
+      {
+        name: 'python_version',
+        kind: 'pattern',
+        required: false,
+        pattern: String.raw`3\.[0-9]{1,2}`,
+      },
+    ];
+    for (const lists of [
+      [conda, pypiType.target_fields],
+      [pypiType.target_fields, conda],
+    ]) {
+      const python = mergeDescriptorFields(lists).find((f) => f.name === 'python_version');
+      expect(python?.required).toBe(true);
+    }
+  });
+
+  it('keeps the first non-empty default of a merged field', () => {
+    const merged = mergeDescriptorFields([
+      [{ name: 'manylinux', kind: 'enum', required: false, enum: ['2_17', '2_28'] }],
+      pypiType.target_fields,
+    ]);
+    expect(merged.find((f) => f.name === 'manylinux')?.default).toBe('2_28');
+    const first = mergeDescriptorFields([
+      [
+        {
+          name: 'manylinux',
+          kind: 'enum',
+          required: false,
+          enum: ['2_17', '2_28'],
+          default: '2_17',
+        },
+      ],
+      pypiType.target_fields,
+    ]);
+    expect(first.find((f) => f.name === 'manylinux')?.default).toBe('2_17');
   });
 });

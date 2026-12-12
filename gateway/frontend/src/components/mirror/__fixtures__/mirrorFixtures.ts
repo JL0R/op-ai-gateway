@@ -90,10 +90,14 @@ export const ociType: MirrorType = {
   presets: [],
 };
 
-// The npm type: os and cpu target fields with defaults, no primary.
+// The npm type as the agent reports it: os and cpu target fields with
+// defaults, prefilled by the npm tool, primary-capable (a profile names one
+// npm source the prefill and the client registry use).
 export const npmType: MirrorType = {
   type: 'npm',
   adapter_version: 1,
+  tool: 'npm',
+  primary: true,
   config_fields: [{ name: 'base_url', kind: 'url', required: true }],
   target_fields: [
     {

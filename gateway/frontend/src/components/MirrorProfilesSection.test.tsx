@@ -326,6 +326,10 @@ describe('MirrorProfilesSection', () => {
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'js' } });
     addSource('npmjs', 'npm');
+    // npm is primary-capable: its only source is marked primary.
+    expect(
+      within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('npmjs') }),
+    ).toBeChecked();
     fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
     expect(within(dialog).getByText(t.mirrorPrefillNpmPlatform('linux', 'x64'))).toBeTruthy();
     fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillNpmSpec), {
@@ -334,7 +338,10 @@ describe('MirrorProfilesSection', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
     await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
     expect(api.createMirrorProfile).toHaveBeenCalledWith(
-      expect.objectContaining({ prefill: [{ type: 'npm', spec: 'express@^4' }] }),
+      expect.objectContaining({
+        sources: [{ source_id: 'n1', primary: true }],
+        prefill: [{ type: 'npm', spec: 'express@^4' }],
+      }),
     );
   });
 
