@@ -59,6 +59,9 @@ own licenses, listed below. This file is generated; regenerate it with
 | `github.com/donyori/gogo/copyright/agpl3` | AGPL-3.0 | https://github.com/donyori/gogo/blob/v0.13.1/copyright/agpl3/license.go |
 | `github.com/ebitengine/purego` | Apache-2.0 | https://github.com/ebitengine/purego/blob/v0.10.0/LICENSE |
 | `github.com/go-ole/go-ole` | MIT | https://github.com/go-ole/go-ole/blob/v1.2.6/LICENSE |
+| `github.com/klauspost/compress` | Apache-2.0 | https://github.com/klauspost/compress/blob/v1.20.5/LICENSE |
+| `github.com/klauspost/compress/internal/snapref` | BSD-3-Clause | https://github.com/klauspost/compress/blob/v1.20.5/internal/snapref/LICENSE |
+| `github.com/klauspost/compress/zstd/internal/xxhash` | MIT | https://github.com/klauspost/compress/blob/v1.20.5/zstd/internal/xxhash/LICENSE.txt |
 | `github.com/lufia/plan9stats` | BSD-3-Clause | https://github.com/lufia/plan9stats/blob/39d0f177ccd0/LICENSE |
 | `github.com/shirou/gopsutil/v4` | BSD-3-Clause | https://github.com/shirou/gopsutil/blob/v4.26.6/LICENSE |
 | `github.com/tklauser/go-sysconf` | BSD-3-Clause | https://github.com/tklauser/go-sysconf/blob/v0.3.16/LICENSE |

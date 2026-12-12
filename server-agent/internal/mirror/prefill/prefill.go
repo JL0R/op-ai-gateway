@@ -39,9 +39,45 @@
 // Run is given) of the run's apt sources are reported per source and
 // holder, and progress is published.
 //
-// Options.Timeout bounds each uv and apt-get call. Page and wheel fetches
-// are bounded by the run's context and by stall limits: the response header
-// within headerTimeout, then no read may wait longer than idleTimeout.
+// An npm entry is one package spec (npm.ValidSpec) resolved by
+// "npm install --package-lock-only" in the run's private npm tree (npmRun:
+// a 0700 directory below Options.TempDir whose npmrc points npm at the npm
+// source on the endpoint, removed when the run ends), one project directory
+// per entry. npm's packument fetches are reported from the endpoint's
+// records; then the agent fetches every tarball of the lockfile that is
+// installable on the target (npm_os, npm_cpu) and the abbreviated packument
+// of every package in it through the endpoint, each once per run.
+//
+// A conda entry is one match spec (conda.ValidSpec) resolved by
+// "micromamba create --dry-run --json" for the target's subdir (and its
+// python pin and virtual package overrides, conda.ValidTarget) in the run's
+// private conda tree (condaRun: a 0700 directory below Options.TempDir
+// whose condarc, the only rc file micromamba reads, lists the channels of
+// the run's conda sources on the endpoint; removed when the run ends), with
+// a fresh package cache per entry so the dry run's FETCH list is complete.
+// micromamba's repodata and channeldata fetches are reported from the
+// endpoint's records; then the agent fetches every FETCH package, and every
+// LINK package carrying a URL, through the endpoint, each once per run. A
+// package URL outside the run's conda channels on the endpoint fails the
+// entry.
+//
+// A maven entry is one coordinate (maven.ValidCoordinate) resolved with its
+// transitive dependencies by "mvn dependency:get" (mavenDependencyPlugin)
+// in the run's private maven tree (mavenRun: a 0700 directory below
+// Options.TempDir holding a settings.xml, given as both the user and the
+// global settings, whose one mirror of every repository is the primary
+// maven source on the endpoint, and a fresh local repository; removed when
+// the run ends). mvn runs in the tree, which is also its MAVEN_BASEDIR and
+// user.home, so no .mvn directory, pom.xml or ~/.m2 of the agent's is
+// read. As for apt, mvn's fetches are not seen here: after each
+// call the endpoint's new records of that source (artifacts, POMs,
+// sidecars, metadata, the plugin's own files included) are reported per
+// holder, and progress is published.
+//
+// Every tool call but uv's runs through runTool. Options.Timeout bounds
+// each call. Page and wheel fetches are bounded by the run's context and by
+// stall limits: the response header within headerTimeout, then no read may
+// wait longer than idleTimeout.
 //
 // Run state: a run is "failed" when it was cancelled (without a code; the
 // entry in progress is not reported), when it has entries and every one
@@ -124,7 +160,10 @@ const (
 	typeFiles = "files"
 	typeAPT   = "apt"
 	typeOCI   = "oci"
-	// defaultTimeout bounds one uv or apt-get call.
+	typeNPM   = "npm"
+	typeConda = "conda"
+	// defaultTimeout bounds one tool call (uv, apt-get, npm, micromamba,
+	// mvn).
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
 	headerTimeout = 120 * time.Second
@@ -148,14 +187,15 @@ type Options struct {
 	// UV is the absolute path of uv (mirror_tool_uv); "" means pypi entries
 	// fail with mirror.prefill_tool_missing.
 	UV string
-	// Run runs the resolver with exactly env and stdin and returns its
-	// stdout and stderr; nil means os/exec. Tests replace it.
-	Run func(ctx context.Context, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error)
+	// Run runs a tool with exactly env and stdin in the working directory
+	// dir ("" = the agent's own) and returns its stdout and stderr; nil
+	// means os/exec. Tests replace it.
+	Run func(ctx context.Context, dir, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error)
 	// HTTP fetches from the internal endpoint; nil means a client that
 	// never uses a proxy, waits at most headerTimeout for a header and
 	// follows redirects only on the endpoint's host.
 	HTTP *http.Client
-	// Timeout bounds one uv or apt-get call; 0 means 30m.
+	// Timeout bounds one tool call; 0 means 30m.
 	Timeout time.Duration
 	// AptGet is the absolute path of apt-get (mirror_tool_apt_get); "" means
 	// apt entries fail with mirror.prefill_tool_missing.
@@ -168,9 +208,17 @@ type Options struct {
 	// is told not to drop to its sandbox user, which could not write the
 	// run's private tree.
 	Euid func() int
-	// TempDir is where a run's apt-get tree is created; "" means
+	// TempDir is where a run's private tool trees are created; "" means
 	// os.TempDir().
 	TempDir string
+	// NPM, Mvn and Micromamba are the absolute paths of npm
+	// (mirror_tool_npm), mvn (mirror_tool_mvn) and micromamba
+	// (mirror_tool_micromamba); "" means entries of their type fail with
+	// mirror.prefill_tool_missing.
+	NPM, Mvn, Micromamba string
+	// Getenv reads the agent's environment (JAVA_HOME for mvn); nil means
+	// os.Getenv.
+	Getenv func(string) string
 }
 
 // Runner resolves prefill runs. It satisfies serve.PrefillRunner.
@@ -200,6 +248,9 @@ func New(o Options) *Runner {
 	if o.TempDir == "" {
 		o.TempDir = os.TempDir()
 	}
+	if o.Getenv == nil {
+		o.Getenv = os.Getenv
+	}
 	return &Runner{opts: o, log: slog.Default(), idle: idleTimeout}
 }
 
@@ -220,9 +271,10 @@ func defaultClient() *http.Client {
 
 // Run resolves run against the internal endpoint at internalBase, entry by
 // entry in document order, calling progress with a "running" result after
-// each entry (a huggingface entry also after each file, an apt entry after
-// each apt-get call), and returns the terminal result. fetched returns the
-// endpoint's records so far (nil = none); only apt entries read it.
+// each entry (a huggingface, npm or conda entry also after each file, an
+// apt, npm, conda or maven entry after each tool call), and returns the terminal result. fetched
+// returns the endpoint's records so far (nil = none); only the entries of
+// tool-driven types read it.
 func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, fetched func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	st := &runState{
 		res: transfer.MirrorPrefillResult{
@@ -232,13 +284,20 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		arts:     &artifacts{seen: map[string]bool{}, groups: map[string]int{}},
 		progress: progress,
 	}
-	env := &entryEnv{run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched, apt: &aptRun{}}
+	env := &entryEnv{
+		run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched,
+		apt: &aptRun{}, npm: newNPMRun(), conda: newCondaRun(), maven: &mavenRun{},
+	}
 	defer env.apt.remove()
+	defer env.npm.remove()
+	defer env.conda.remove()
+	defer env.maven.remove()
 	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
 			break
 		}
+		env.entry = e.Index
 		code := r.runEntry(ctx, e, py, env)
 		if st.cut == nil && ctx.Err() != nil {
 			// Cancelled during the entry: it did not finish, so it gets no
@@ -292,11 +351,12 @@ func (st *runState) report() bool {
 	return true
 }
 
-// entryEnv is what the huggingface and files entries of a run work with.
+// entryEnv is what the entries of a run other than pypi work with.
 type entryEnv struct {
-	run  transfer.MirrorPrefillRun
-	base *url.URL // the internal endpoint base, ending in /; nil = unusable
-	arts *artifacts
+	run   transfer.MirrorPrefillRun
+	entry int      // the index of the entry in progress
+	base  *url.URL // the internal endpoint base, ending in /; nil = unusable
+	arts  *artifacts
 	// fileDone reports progress after a file; false means the run is over
 	// its report bound and the entry must stop.
 	fileDone func() bool
@@ -304,6 +364,13 @@ type entryEnv struct {
 	fetched func() []mirror.FetchRecord
 	// apt is the run's apt-get state, prepared by its first apt entry.
 	apt *aptRun
+	// npm is the run's npm state, prepared by its first npm entry.
+	npm *npmRun
+	// conda is the run's micromamba state, prepared by its first conda
+	// entry.
+	conda *condaRun
+	// maven is the run's mvn state, prepared by its first maven entry.
+	maven *mavenRun
 }
 
 // records returns the endpoint's records so far.
@@ -312,6 +379,20 @@ func (env *entryEnv) records() []mirror.FetchRecord {
 		return nil
 	}
 	return env.fetched()
+}
+
+// addRecords reports the endpoint's records after the first mark ones whose
+// source keep accepts, per source and holder.
+func (env *entryEnv) addRecords(mark int, keep func(source string) bool) {
+	recs := env.records()
+	if len(recs) <= mark {
+		return
+	}
+	for _, rec := range recs[mark:] {
+		if keep(rec.Source) {
+			env.arts.add(rec.Source, rec.Holder, rec.Key)
+		}
+	}
 }
 
 // endpointBase parses the internal endpoint base; nil when it is not an
@@ -338,6 +419,12 @@ func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py
 		return r.aptEntry(ctx, env, e)
 	case typeOCI:
 		return r.ociEntry(ctx, env, e)
+	case typeNPM:
+		return r.npmEntry(ctx, env, e)
+	case typeConda:
+		return r.condaEntry(ctx, env, e)
+	case typeMaven:
+		return r.mavenEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
 }
@@ -598,7 +685,7 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 	}
 	args := compileArgs(p.triple, p.python)
 	r.log.Debug("mirror: prefill resolving", "run", p.runID, "entry", e.Index, "spec", e.Spec)
-	out, stderr, err := r.opts.Run(uvCtx, r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
+	out, stderr, err := r.opts.Run(uvCtx, "", r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:
@@ -611,9 +698,9 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 		case ctx.Err() == nil && errors.Is(uvCtx.Err(), context.DeadlineExceeded):
 			r.log.Warn("mirror: prefill resolver timed out", "run", p.runID, "entry", e.Index, "timeout", r.opts.Timeout)
 		default:
-			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redact(err.Error()))
+			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redactToken(err.Error(), runToken(p.base)))
 		}
-		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr))
+		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr, runToken(p.base)))
 		return nil, codeResolveFailed
 	}
 	return parsePins(out), ""
@@ -859,10 +946,37 @@ func redact(s string) string {
 	return listFileRe.ReplaceAllString(tokenRe.ReplaceAllString(s, "/r/<redacted>/"), "_r_<redacted>_")
 }
 
-// boundedOutput is a tool's output for the log: redacted first (so a cut
-// cannot leave part of a token unmatched), then at most stderrLogBytes.
-func boundedOutput(out []byte) string {
-	s := redact(string(out))
+// runToken is the run token of an internal endpoint base: the path segment
+// after /r/ ("" = none, or base nil).
+func runToken(base *url.URL) string {
+	if base == nil {
+		return ""
+	}
+	_, rest, ok := strings.Cut(base.Path, "/r/")
+	if !ok {
+		return ""
+	}
+	tok, _, _ := strings.Cut(rest, "/")
+	return tok
+}
+
+// redactToken is redact plus every occurrence of token itself, in any
+// letter case: a tool may print the endpoint base without its trailing
+// slash, URL-encoded or upper-cased, which redact's patterns miss, and the
+// runner knows the exact token ("" = redact only).
+func redactToken(s, token string) string {
+	s = redact(s)
+	if token == "" {
+		return s
+	}
+	return regexp.MustCompile("(?i)"+regexp.QuoteMeta(token)).ReplaceAllLiteralString(s, "<redacted>")
+}
+
+// boundedOutput is a tool's output for the log: redacted first, the run's
+// token (redactToken) included (so a cut cannot leave part of a token
+// unmatched), then at most stderrLogBytes.
+func boundedOutput(out []byte, token string) string {
+	s := redactToken(string(out), token)
 	if len(s) > stderrLogBytes {
 		s = s[:stderrLogBytes]
 	}

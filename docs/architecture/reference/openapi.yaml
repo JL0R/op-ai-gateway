@@ -3375,7 +3375,8 @@ paths:
         may store files without a published hash (files only); own_port
         (omitted when false) a type whose profile sources get a gateway-assigned
         port_offset and a forwarder port of their own on the AI servers (oci
-        only). The five types are pypi, huggingface, files, apt and oci. A pypi
+        only). The eight types are pypi, huggingface, files, apt, oci, npm,
+        maven and conda. A pypi
         descriptor of adapter version 1 reads as primary. System scope or a manager of
         at least one storage server (403 portal.principal_forbidden otherwise).
         See storage-mirror.md.
@@ -3487,12 +3488,18 @@ paths:
         an image reference [registry/]name[:tag|@sha256:digest] whose registry
         one of the profile's oci sources covers (Docker Hub's spellings need a
         source with library_prefix true, any other registry a source whose
-        base_url host equals it). JSON specs
+        base_url host equals it); a conda spec a MatchSpec without a channel
+        (a lower-case name, optional version and build); an npm spec a package
+        name, optionally @range (no URL, path, git or alias spec, no leading
+        dash); a maven spec a coordinate
+        groupId:artifactId:version[:packaging[:classifier]] without SNAPSHOT.
+        JSON specs
         are stored as canonical compact JSON. A request carries no
         port_offset: the gateway assigns one to each source of a type with
         own_port (kept across writes, the lowest free offset for a new one).
-        At most 16 apt and 16 oci sources, and at most one oci source with
-        library_prefix true, per profile (400 mirror.profile_conflict).
+        At most 16 apt, 16 oci and 16 conda sources, at most one oci source
+        with library_prefix true and at most one conda source per channel, per
+        profile (400 mirror.profile_conflict).
         Answers 201 with the profile. System scope only (403
         portal.principal_forbidden). 400 mirror.name_invalid,
         mirror.config_invalid (also an unknown source), mirror.profile_conflict,
@@ -3712,7 +3719,13 @@ paths:
         passes (with container access), oci_base_port, and per source its own
         port and code (mirror.port_unavailable). apt_toggles is true when the
         command carries --apt (the portal offers --exclusive and
-        --apt-ignore-valid-until), docker_restart when it carries --docker. An
+        --apt-ignore-valid-until), docker_restart when it carries --docker.
+        With --system-tools a command also carries --conda NAME=CHANNEL,...
+        (one shell word, quoted only when it needs it, which a valid list
+        never does), --npm NAME and --maven NAME, each only when the target's
+        setup row reports the flag conda, npm or maven. The gateway keeps at
+        most 16 setup flags per row and at most 32 container_env entries,
+        each name matching ^[A-Za-z][A-Za-z0-9_]*$. An
         oci route's port is 0 without an agent declaring mirror_oci_ports or
         when the port is unusable (outside 1024..65535, the client port, or
         an earlier source's). Server view right. 404 server.not_found.
@@ -6559,8 +6572,9 @@ paths:
         and a server that declared mirror_client gets mirror
         {read_key, container_access, sources [{name, type, primary, endpoints
         [{server_id, host, port, tls, server_name}], port_offset, config}]}
-        (port_offset and the client config subset, base_url of an apt source
-        and library_prefix "true" of an oci source, only to a server that
+        (port_offset and the client config subset, base_url of an apt source,
+        library_prefix "true" of an oci source and channel of a conda source,
+        only to a server that
         declared mirror_oci_ports); see storage-mirror.md.
       security: [{ agentToken: [] }]
       parameters:

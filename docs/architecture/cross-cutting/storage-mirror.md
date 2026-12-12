@@ -1,25 +1,30 @@
 # Storage Mirror: Pull-Through Package and File Cache, Forwarder, Prefill and System Setup
 
 A storage server with a mirror directory also serves **package indexes, Hugging Face
-repositories, plain file downloads, apt archives and OCI registries** to the AI servers: a pull-through cache inside the
+repositories, plain file downloads, apt archives, OCI registries, conda channels, npm registries
+and Maven repositories** to the AI servers: a pull-through cache inside the
 storage agent that fetches from the upstream on a miss (while it may go online), verifies every
 file against the hash the upstream publishes, keeps it, and serves it from then on also when the
 internet is gone. AI servers reach it through a **forwarder** of their own agent on `127.0.0.1`,
-so `pip`, `uv`, `huggingface_hub`, `apt-get`, `docker`, install scripts and runtime children use
-the mirror without knowing where the storage servers are (each OCI source on a forwarder port of
-its own); the agent writes the user-level pip and uv configuration for it, and a one-time `sudo`
-command (`mirror-setup`) points the system-wide tools, apt and the Docker daemon at it. An
+so `pip`, `uv`, `huggingface_hub`, `apt-get`, `docker`, `conda`/`micromamba`, `npm`, `mvn`,
+install scripts and runtime children use the mirror without knowing where the storage servers
+are (each OCI source on a forwarder port of its own); the agent writes the user-level pip, uv,
+conda, npm and Maven configuration for it, and a one-time `sudo` command (`mirror-setup`) points
+the system-wide tools, apt and the Docker daemon at it. An
 administrator defines **sources** (an upstream of a source type) and **profiles** (the sources an
 AI server uses, their order and a prefill list); a **prefill run** resolves the list once and
 fills every storage server serving the profile's sources, so an AI server can install offline
 what was prefetched for it. A storage server's viewers can **browse its cache**, and its managers
 delete single entries or everything below a prefix.
 
-Five source types ship: `pypi` (a PEP 503/691 simple index, [§3.2](#32-source-types-and-the-pypi-adapter)),
+Eight source types ship: `pypi` (a PEP 503/691 simple index, [§3.2](#32-source-types-and-the-pypi-adapter)),
 `huggingface` (the Hugging Face Hub as `huggingface_hub` uses it, [§3.6](#36-the-huggingface-adapter)),
 `files` (plain files below a base URL, such as GitHub release assets, [§3.7](#37-the-files-adapter)),
-`apt` (a Debian or Ubuntu archive as `apt-get` uses it, [§3.9](#39-the-apt-adapter)) and `oci`
-(an OCI registry for image pulls, [§3.10](#310-the-oci-adapter)).
+`apt` (a Debian or Ubuntu archive as `apt-get` uses it, [§3.9](#39-the-apt-adapter)), `oci`
+(an OCI registry for image pulls, [§3.10](#310-the-oci-adapter)), `npm` (an npm registry,
+[§3.11](#311-the-npm-adapter)), `maven` (a Maven 2 release repository such as Maven Central,
+[§3.12](#312-the-maven-adapter)) and `conda` (one conda channel, such as conda-forge,
+[§3.13](#313-the-conda-adapter)).
 What the mirror does not do is listed in [§14](#14-limits). The storage server, its listener,
 roles, rights and the transfer document are described in [Storage Servers](storage-servers.md);
 this chapter builds on them.
@@ -36,7 +41,11 @@ request/result pair of the transfer document) and
 (apt and OCI: apt index files are verified against the stored release and kept under their
 by-hash key, pool files against a bounded index of the held `Packages` files; each OCI source gets
 its own forwarder port from a gateway-assigned offset, and the mirror fetches registry pull tokens
-itself). They build on
+itself) and
+[ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
+(conda, npm and Maven: npm packuments are rewritten to a sentinel base and absolutized per
+request, Maven artifacts are verified against their published sidecars, conda packages against a
+bounded index of the held repodata, and prefill reads what the tools resolved). They build on
 [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 (desired-state documents, results reported upward) and
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger)
@@ -77,6 +86,8 @@ The design treats these as failures even if everything else works:
 | How the cache is browsed | **A list request in the transfer document and its result in the report**, held in gateway memory and polled by the portal ([§3.8](#38-cache-listings), [§12](#12-rights-and-the-portal)) | A new WebSocket frame pair: a second channel; the gateway reading the storage listener: it is not on the data path and has no key for it |
 | How apt index files are checked and kept | **Against the stored release, under their by-hash key**; a pool file against a bounded in-memory index of the held `Packages` files ([§3.9](#39-the-apt-adapter)) | Keying index files by path: the path changes content with every release; a rebuilt global pool map: unbounded memory and a rebuild after every restart |
 | How a registry client reaches an OCI source | **A forwarder port of its own per OCI source** (the agent's base port plus a gateway-assigned offset, [§5](#5-the-forwarder)), and the mirror fetches the registry's pull tokens itself ([§3.10](#310-the-oci-adapter)) | One port with a path prefix: a registry client addresses a host and port, and Docker's `registry-mirrors` takes only a root URL; passing tokens or CDN redirects to clients: they would leave the mirror and fail offline |
+| How npm's absolute tarball URLs stay on the mirror | **A stored sentinel base, made absolute per request** from the client-visible base ([§3.11](#311-the-npm-adapter)) | Page-relative links as for pypi: npm cannot resolve a relative tarball URL; storing one base: the forwarder's, a container's and the prefill endpoint's bases differ |
+| How Maven and conda files are checked | **Maven against the published `.sha1` (else `.sha256`) sidecar, conda against the `sha256` of the held repodata** through a bounded in-memory index ([§3.12](#312-the-maven-adapter), [§3.13](#313-the-conda-adapter)) | Probing every sidecar: Central publishes `.sha1` for every artifact and rarely more; scanning a repodata of hundreds of megabytes per request |
 | How system tools are pointed at it | **A one-time manual `sudo` command** that the portal prints ([§8](#8-system-setup-mirror-setup)) | The agent writing `/etc`: the agent must not run as root ([ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)); a privileged helper doing it on the gateway's word: the gateway would then write system files |
 | How work reaches agents | **Sections of the existing transfer document** and parts of its report ([§11](#11-documents-reports-and-budgets)) | A second document and frame: a second delivery and acknowledgement path for the same agents |
 
@@ -91,17 +102,18 @@ agent that does not declare them is delivered nothing, and the portal hides what
   profiles' OCI sources. Persisted by migrations 133 to 135
   ([data model](../reference/data-model.md#storage-mirror)); cache listings live in memory only.
 - **Storage agent** (`server-agent/internal/mirror/...`): the store, the upstream fetcher, the
-  `pypi`, `huggingface`, `files`, `apt` and `oci` adapters, the `/v1/mirror/` routes on the
-  storage listener, the prefill runner (with `uv` and `apt-get`), fills, cache deletes and cache
-  listings. Active while `mirror_dir` is set;
-  it then declares `mirror_serve` and `mirror_cache_list`.
+  `pypi`, `huggingface`, `files`, `apt`, `oci`, `npm`, `maven` and `conda` adapters, the
+  `/v1/mirror/` routes on the storage listener, the prefill runner (with `uv`, `apt-get`, `npm`,
+  `micromamba` and `mvn`), fills, cache deletes and cache listings. Active while `mirror_dir` is
+  set; it then declares `mirror_serve` and `mirror_cache_list`.
 - **AI server agent** (`server-agent/internal/mirror/forward`, `.../clientcfg`): the forwarder
-  and its per-source OCI listeners, the user-level pip and uv files, the environment for install
-  scripts and runtime children, the WSL distros' files through the install helper. Active while
-  `mirror_client` is on; it then declares `mirror_client` and `mirror_oci_ports`.
+  and its per-source OCI listeners, the user-level pip, uv, conda, npm and Maven files, the
+  environment for install scripts and runtime children, the WSL distros' files through the
+  install helper. Active while `mirror_client` is on; it then declares `mirror_client` and
+  `mirror_oci_ports`.
 - **`mirror-setup`**, a subcommand of the agent binary that an operator runs once with `sudo`
-  on a Linux AI server: the system-wide pip, uv and Hugging Face settings, apt's sources and the
-  Docker daemon's `daemon.json` ([§8](#8-system-setup-mirror-setup)).
+  on a Linux AI server: the system-wide pip, uv, Hugging Face, conda, npm and Maven settings,
+  apt's sources and the Docker daemon's `daemon.json` ([§8](#8-system-setup-mirror-setup)).
 - **Portal**: the Mirror area (sources, profiles with structured prefill editors, prefill runs),
   the mirror settings and the cache browser of a storage server, and the mirror status of an AI
   server ([§12](#12-rights-and-the-portal)).
@@ -120,7 +132,8 @@ Two agent settings are local opt-ins that nothing the gateway sends can turn on
   is written, no environment is set, and the agent does not declare `mirror_client`, so the
   gateway sends it no mirror section. An agent started with it off **removes what an earlier
   client wrote**, by the marker rule of [§6](#6-client-configuration) (a user's file stays): the
-  native `pip.conf` and `uv.toml` at once, and in each WSL distro whose helper lists
+  native user-level files (`pip.conf`, `uv.toml`, `.condarc`, `.npmrc`, `.m2/settings.xml`) at
+  once, and in each WSL distro whose helper lists
   `mirror_config` one `mirror-config {"remove":true}`, at the first minute's pass the distro
   runs (a stopped distro is never started); the pass ends when every distro was handled.
 
@@ -129,10 +142,13 @@ directory) is what makes a storage server a mirror server at all. The other sett
 `mirror_max_bytes` (a local size cap; the smaller of it and the portal's cap applies, `0` means
 none), `mirror_tool_uv` (the absolute `uv` path pypi prefill uses), `mirror_tool_apt_get` (the
 absolute `apt-get` path apt prefill uses; it counts only on a Debian-family storage server, whose
-`/etc/os-release` names `debian` in `ID` or `ID_LIKE`; the `huggingface`, `files` and `oci` types
-need no tool), `mirror_client_port` (the forwarder's port, default `7480`, `1024`..`65535`) and
-`mirror_client_oci_base_port` (the first port of the per-source OCI listeners, default `7481`,
-`1024`..`65535`, [§5](#5-the-forwarder)).
+`/etc/os-release` names `debian` in `ID` or `ID_LIKE`), `mirror_tool_npm`, `mirror_tool_mvn` and
+`mirror_tool_micromamba` (the absolute `npm`, `mvn` and `micromamba` paths npm, maven and conda
+prefill use; `mvn` needs a Java runtime: the agent's `JAVA_HOME` when it is an absolute path,
+else `java` on the system `PATH`; the
+`huggingface`, `files` and `oci` types need no tool), `mirror_client_port` (the forwarder's port,
+default `7480`, `1024`..`65535`) and `mirror_client_oci_base_port` (the first port of the
+per-source OCI listeners, default `7481`, `1024`..`65535`, [§5](#5-the-forwarder)).
 
 ## 3. The storage side
 
@@ -152,7 +168,7 @@ The source's adapter then answers (an `oci` source's registry API lies below
 records what it fetches as prefill ([§3.4](#34-store-and-retention)); any other read is
 on-demand. Two more request headers are read by the adapters: `X-OP-Mirror-Base` (the
 client-visible base URL of the source, which the forwarder and the internal prefill endpoint set,
-[§3.6](#36-the-huggingface-adapter)), and, only with prefill origin, `X-OP-Mirror-Expect-SHA256`
+[§3.6](#36-the-huggingface-adapter), [§3.11](#311-the-npm-adapter)), and, only with prefill origin, `X-OP-Mirror-Expect-SHA256`
 (the hash a files prefill entry names, [§3.7](#37-the-files-adapter)).
 
 ### 3.2 Source types and the pypi adapter
@@ -177,6 +193,9 @@ of adapter version 1 (from a 0.30.0 agent, which predates the flag) is read as `
 | `files` | 1 | none | `base_url` (plus `mutable_paths`) | yes | yes | no | `github` ([§3.7](#37-the-files-adapter)) |
 | `apt` | 1 | `apt-get` | `base_url` (plus `suite_suffixes`, `components`) | no | no | no | `ubuntu`, `ubuntu-security`, `debian`, `debian-security` ([§3.9](#39-the-apt-adapter)) |
 | `oci` | 1 | none | `base_url` (plus `auth_host`, `library_prefix`) | no | no | yes | `dockerhub`, `ghcr`, `nvcr` ([§3.10](#310-the-oci-adapter)) |
+| `npm` | 1 | `npm` | `base_url` | yes | no | no | `npmjs` ([§3.11](#311-the-npm-adapter)) |
+| `maven` | 1 | `mvn` | `base_url` | yes | no | no | `maven-central` ([§3.12](#312-the-maven-adapter)) |
+| `conda` | 1 | `micromamba` | `base_url` (plus `channel`) | no | no | no | `conda-forge` ([§3.13](#313-the-conda-adapter)) |
 
 The `pypi` adapter serves the PEP 503 and PEP 691 simple API below `/<source>/`:
 
@@ -194,9 +213,14 @@ the page. Offline, the last good copy of a page is served whatever its age. Pres
 `pytorch-cu128`, `pytorch-cpu` (`https://download.pytorch.org/whl/<variant>`, redirect host
 `download.pytorch.org`, variant group `pytorch`). A profile's target has `platform`
 (`linux-x86_64` or `linux-aarch64`), `python_version` (`3.N`) and `manylinux` (`2_17` to `2_40`,
-default `2_28`); `apt` adds `codename` and `arch` ([§3.9](#39-the-apt-adapter)) and `oci` adds
-`oci_platform` ([§3.10](#310-the-oci-adapter)), named apart from pypi's `platform` because the
-gateway checks a field name against every type of a profile; the `huggingface` and `files` types
+default `2_28`); `apt` adds `codename` and `arch` ([§3.9](#39-the-apt-adapter)), `oci` adds
+`oci_platform` ([§3.10](#310-the-oci-adapter)), `npm` adds `npm_os` and `npm_cpu`
+([§3.11](#311-the-npm-adapter)) and `conda` adds `conda_subdir`, `conda_cuda` and `conda_glibc`
+([§3.13](#313-the-conda-adapter)), each named apart from pypi's `platform` because the
+gateway checks a field name against every type of a profile. **`python_version` is shared**:
+`conda` declares it under pypi's name with pypi's pattern (`^3\.[0-9]{1,2}$`, byte for byte), so
+a profile holding both types has one Python version that satisfies both descriptors (optional for
+conda, where it pins Python, [§9](#9-prefill)). The `huggingface`, `files` and `maven` types
 have no target fields.
 
 **Signed metadata is never rewritten.** An adapter passes signed metadata to the client byte
@@ -206,6 +230,10 @@ metadata files (served as published); the project pages are unsigned and rewritt
 Face tree pages are unsigned too; their rewrite drops only `xetHash` ([§3.6](#36-the-huggingface-adapter)).
 The apt release files (`InRelease`, `Release`, `Release.gpg`) and OCI manifests are passed
 through unchanged and never rewritten ([§3.9](#39-the-apt-adapter), [§3.10](#310-the-oci-adapter)).
+An npm packument is unsigned and rewritten in its `dist.tarball` members only: `integrity`,
+`shasum` and the registry's `dist.signatures` pass unchanged ([§3.11](#311-the-npm-adapter)). Maven
+files, their sidecars and `.asc` signatures, and conda repodata and `channeldata.json` pass byte
+for byte ([§3.12](#312-the-maven-adapter), [§3.13](#313-the-conda-adapter)).
 
 ### 3.3 The upstream fetcher: no open proxy
 
@@ -230,7 +258,8 @@ through unchanged and never rewritten ([§3.9](#39-the-apt-adapter), [§3.10](#3
   gateway refuses any other name (`400 mirror.config_invalid`, naming the field), and the agent
   refuses it on its own: it sends no credential and logs one warning naming the variable, never
   a value.
-- An idle timeout of 2 min, and metadata bodies capped at 256 MiB.
+- An idle timeout of 2 min, and metadata bodies capped at 256 MiB (also a conda repodata, which
+  `MetaStream` stores without holding it in memory per request, [§3.4](#34-store-and-retention)).
 - An upstream error answer keeps only its status and the headers `X-Error-Code` and
   `X-Error-Message`, each cut to 256 bytes of printable ASCII; it is marked as coming from
   another host than the base host when a followed redirect led there (a CDN's answer is not the
@@ -248,6 +277,14 @@ through unchanged and never rewritten ([§3.9](#39-the-apt-adapter), [§3.10](#3
 | `apt` | A package file below `pool/` (`.deb`, `.udeb`, `.ddeb`) | The SHA-256 a held `Packages` file of the source lists for it |
 | `oci` | A manifest by digest, a blob | Its `sha256` digest ([§3.10](#310-the-oci-adapter)) |
 | `oci` | A tag manifest | The registry's `Docker-Content-Digest` when it sends one; stored with its own SHA-256, the digest it is served with and the key of its digest copy |
+| `npm` | A tarball `<name>/-/<file>.tgz` | Every hash its packument publishes for it: each SRI token of `dist.integrity` (`sha512-`, `sha256-`, `sha1-`) and `dist.shasum` (SHA-1), all of them ([§3.11](#311-the-npm-adapter)) |
+| `maven` | An artifact (`.jar`, `.pom`, …) | Its published `.sha1` sidecar, else its `.sha256` ([§3.12](#312-the-maven-adapter)) |
+| `maven` | `maven-metadata.xml` | Its published `.sha1` when one is published; a mismatch keeps the last good copy |
+| `conda` | A package (`.conda`, `.tar.bz2`) | The `sha256` the held repodata of its subdir lists for it ([§3.13](#313-the-conda-adapter)) |
+
+An MD5 is never a check, wherever it is published (a Maven `.md5` sidecar, a conda record's
+`md5`); a SHA-1 is one only where it is what the upstream publishes (npm's `shasum`, Maven
+Central's `.sha1`, a Hugging Face git blob id).
 
 Adapter failures answer with a code:
 
@@ -258,7 +295,7 @@ Adapter failures answer with a code:
 | Hash mismatch | `502 mirror.integrity_failed`, or the connection is aborted once bytes were sent |
 | Quota reached under `keep` | `507 mirror.space_exhausted` |
 | Upstream unreachable or `5xx` | `502 mirror.upstream_failed` |
-| A malformed path or query (`huggingface`, `files`, `apt`) | `400 mirror.bad_request` (for `oci` the OCI errors of [§3.10](#310-the-oci-adapter)) |
+| A malformed path or query (`huggingface`, `files`, `apt`, `npm`, `maven`, `conda`) | `400 mirror.bad_request` (for `oci` the OCI errors of [§3.10](#310-the-oci-adapter)) |
 | A `files` path that names a moving pointer | `409 mirror.mutable_path` |
 | Anything else | `500 mirror.io_failed` |
 | A miss while effective internet is off | `404` with `X-OP-Mirror: miss-offline` (pypi's own `404`; for Hugging Face without `X-Error-Code`; for `oci` an OCI error body) |
@@ -272,6 +309,21 @@ written, so a record never names a missing blob. Entries are **artifacts** (immu
 An entry stored without a checked hash carries the **`unverified`** mark in its record (its
 SHA-256 is then only what the store computed); a later request that publishes the hash compares
 it, and a match clears the mark, but only while the key still holds that content.
+
+**Checks, streamed metadata and held artifacts.** An artifact's check holds a SHA-256, a git
+blob id with its size, a SHA-512 and a SHA-1 (hex, upper case accepted), any of them; **every hash
+set must match**. The store verifies the SHA-256 itself; the other hashes are computed while the
+bytes arrive, and an unverified stored entry is rehashed for them in one pass. A check with no
+hash, or a malformed SHA-512 or SHA-1, is `mirror.integrity_unknown`. Two core entry points serve
+the newer adapters: **`MetaStream`** is the metadata path (single flight, a refresh with
+`If-None-Match` from the stored etag, the stale copy when a refresh fails, a miss offline) without
+a transform, answering with a stream of the stored blob, so a repodata of tens of megabytes is
+never copied into memory per request (the refresh itself stays bounded by the 256 MiB metadata
+rule); and a **held artifact** is a stored, verified artifact opened without any check (an
+unverified or meta entry never is), so an immutable file verified once is served whatever the
+state of the metadata it was checked against (npm's `ci` asks a lockfile's tarballs without their
+packuments). An adapter reads its own metadata as the **local entry**: the held one, else, on a
+fill's peer cache that refetches metadata, the one the fill already stored.
 
 **Origin.** What a prefill request fetches is stored with origin prefill, metadata documents
 included. A prefill request served from an on-demand entry marks it prefill, as does a path a
@@ -480,7 +532,11 @@ The key layouts a prefix names: `simple/<project>/` and `files/<project>/` for `
 `dists/<suite>/` (the release files, and index files under
 `dists/<suite>/[<dir>/]by-hash/SHA256/<hex>`) and `pool/` for `apt`; `v2/<name>/manifests/<tag or
 digest>` and `v2/<name>/blobs/<digest>` for `oci` (`<name>` as the registry names it, Docker Hub's
-official images with `library/`).
+official images with `library/`); `<name>` (a full packument), `-/op-mirror/corgi/<name>` (an
+abbreviated one), `<name>/-/<file>.tgz` and `-/npm/v1/keys` for `npm`; the repository path
+(`<group path>/<artifact>/<version>/<file>`, its sidecars beside it, and `maven-metadata.xml`)
+for `maven`; `<channel>/channeldata.json` and `<channel>/<subdir>/<file>` (the repodata variants
+and the packages) for `conda`.
 
 ### 3.9 The apt adapter
 
@@ -632,6 +688,178 @@ by Docker for its CDN and included so a CDN switch does not break pulls), `ghcr`
 (`https://nvcr.io`, `auth_host` `nvcr.io`, redirect host `layers.nvcr.io`). No preset needs a
 wildcard.
 
+### 3.11 The npm adapter
+
+The `npm` adapter serves an npm registry (config field `base_url`, a missing trailing `/` added)
+as `npm` uses it. A decoded request path is at most 512 bytes of segments of `[A-Za-z0-9@._~+-]`
+without an empty, `.` or `..` segment; a path that breaks it, and any query (npm's
+`-/v1/search?text=…` included), is `400 mirror.bad_request`. A package name is `<name>` or
+`@<scope>/<name>`, each part of `[A-Za-z0-9._~-]` not starting with `.` or `_`, at most 214 bytes
+in all; a path naming no valid package is a plain `404`. Its routes below `/<source>/`:
+
+| Route | Behaviour |
+|---|---|
+| `<name>` | The packument: the **abbreviated** form when the client's `Accept` names `application/vnd.npm.install-v1+json`, else the **full** form (npm 11 asks for full packuments). Fresh for 5 min (the registry's `max-age=300`); answered with `Cache-Control: public, max-age=300` and `Vary: Accept, X-OP-Mirror-Base` (the tarball URLs follow the request's base) |
+| `-/op-mirror/corgi/<name>` | The abbreviated packument whatever the `Accept`: the requestable path of its store key, which fills and the prefill records use |
+| `<name>/-/<file>.tgz` | A tarball (the registry layout, the file 1 to 255 bytes of `[A-Za-z0-9._~+-]`): held verified, as stored; else when the packument lists it, fetched from `<base_url><name>/-/<file>.tgz` and verified (below) |
+| `-/ping` | `{}`, answered locally |
+| `-/npm/v1/keys` | The registry's signing keys, passed through, fresh for 1 h, so `npm audit signatures` still verifies the unchanged `dist.signatures` |
+| Any other `-/…` path, the source's root | A plain `404` without an upstream request (search, dist-tags, `-/op-mirror/not-mirrored`) |
+
+**Two packument keys.** The full form is stored under `<name>`, the abbreviated form under
+`-/op-mirror/corgi/<name>`, each fetched with its own `Accept` (`application/json` or the
+abbreviated type; a scoped name's slash is sent as `%2f`, as npm does). An answer whose served key
+differs from its request path names it in **`X-OP-Mirror-Key`**, and the abbreviated form always
+does. An abbreviated request that cannot be fetched (offline, or an upstream failure; an upstream
+`404` or `410` is final) while the full form is held is answered with the full form, which npm
+accepts (at the abbreviated path, under `X-OP-Mirror-Key: <name>`).
+
+**The sentinel rewrite.** npm takes a tarball URL from the packument as an absolute URL and cannot
+resolve a relative one, while the clients see the mirror under different bases (the forwarder on
+`127.0.0.1`, the `docker0` address, the prefill endpoint). So the fetch transform rewrites every
+`versions.*.dist.tarball` to a stored form that names no host: a tarball whose URL lies below the
+source's base URL (`http` or `https`, the normalized host and the base path, then
+`<name>/-/<file>.tgz` with a valid file, no query, fragment or userinfo) becomes the JSON string
+`"\u0000op-mirror\u0000/<name>/-/<file>.tgz"`; any other becomes
+`"\u0000op-mirror\u0000/-/op-mirror/not-mirrored"`, a plain `404`. Every other member is copied as
+raw JSON, so `integrity`, `shasum` and `signatures` stay byte-equal. **At serve time** the bytes
+`"\u0000op-mirror\u0000/` become `"<base>`, where base is the request's valid `X-OP-Mirror-Base`
+([§3.6](#36-the-huggingface-adapter)), else the **fallback base** `http://mirror.invalid/<source>/`
+(an RFC 2606 name that never resolves). Only a request without the header sees the fallback: a
+peer's fill, whose cache stores the holder's answer verbatim, so the adapter reads that prefix as
+a second stored form of the sentinel; and a prefill run that reached the source through a peer,
+which maps it back ([§9](#9-prefill)). An upstream body that holds `\u0000` (NUL's only JSON
+spelling, compared case-insensitively) or the fallback host, names another package, or is no JSON
+object is `502 mirror.upstream_failed` and not stored.
+
+**Tarball verification.** A held verified tarball is served as stored, without any packument:
+`npm ci` from a lockfile asks for tarballs only, and npm's `replace-registry-host` turns a
+lockfile's `registry.npmjs.org` URLs into exactly the `<name>/-/<file>.tgz` path. Otherwise the
+tarball is checked against the packument (the local abbreviated form, else the local full form,
+else the full form, fetched only when none is stored): **every hash it publishes** must match,
+each SRI token of `dist.integrity` (`sha512-`, `sha256-`, `sha1-`, base64; other algorithms
+ignored) and `dist.shasum` (40 hex digits, SHA-1). An `integrity` SHA-1 that disagrees with
+`shasum`, one algorithm given two digests, two versions naming one file with different sums, or a
+version without a usable hash make the tarball `409 mirror.integrity_unknown`, and nothing is
+requested. A tarball the packument does not list refreshes the packument once through the
+metadata path with its 5 min TTL (a younger copy, or any copy offline, comes back without a
+request) and is looked up again when the copy changed; still not listed, it is a plain `404`. With
+no packument obtainable offline the answer is the miss offline. Tarballs keep the upstream's
+`Content-Type`.
+
+**The parse cache.** A parsed packument is kept per (source, key) by the stored entry's SHA-256:
+per tarball file name its digests as fixed-size arrays with presence flags (no hex strings),
+about 200 bytes per version. At most **1 000 000 versions** in all, each packument counting at
+least 1 953, so at most 512 packuments (about 200 MB at the bound); least recently used first out,
+parsed again when needed; a packument that does not parse is kept as one listing nothing.
+
+**Not served:** search and audit (the forwarder answers npm's `POST` audit with `405`, which npm
+ignores; `GET -/v1/search` carries a query and is `400`), dist-tags, publishing, and a tarball
+whose URL is not below the source's base URL.
+
+**Target fields** (prefill only, [§9](#9-prefill)): `npm_os` (`linux`, the default, `darwin` or
+`win32`) and `npm_cpu` (`x64`, the default, or `arm64`). **Preset `npmjs`:** `base_url`
+`https://registry.npmjs.org/`, no redirect host.
+
+### 3.12 The maven adapter
+
+The `maven` adapter serves a Maven 2 release repository (config field `base_url`, a missing
+trailing `/` added), such as Maven Central. A decoded request path is at most 1024 bytes of
+segments of `[A-Za-z0-9._+~-]` without an empty, `.` or `..` segment, and carries no query;
+anything else is `400 mirror.bad_request`. Its routes below `/<source>/`, by the last segment:
+
+| Route | Behaviour |
+|---|---|
+| `<path>/maven-metadata.xml` | Metadata, fresh for 10 min, checked against its upstream `.sha1` (requested uncached, from the base host only, never a redirect host): a `.sha1` that is published and disagrees keeps the last good copy (none held: `502 mirror.integrity_failed`); an upstream `404` or `410` for the `.sha1` accepts the document unchecked. Served as `text/xml` |
+| `<path>/maven-metadata.xml.{sha1,sha256,sha512,md5}` | **Computed from the stored copy** (fetched only when none is held), so a client's checksum check always matches the copy it got; the answer names the metadata's key in `X-OP-Mirror-Key` |
+| `<group…>/<artifact>/<version>/<file>.{sha1,sha256,sha512,md5}` | An artifact sidecar, metadata **kept whatever its age** (a release on Central never changes), shape-checked before it is stored (at most 1 KiB: a bare hex digest of the algorithm's length, the `<hex>  <file>` form of the sum tools, or the openssl form `<ALG>(<file>)= <hex>`); any other body (an HTML page) is `502 mirror.upstream_failed` and not stored |
+| `<group…>/<artifact>/<version>/<file>.asc` | A signature, kept whatever its age: at most 64 KiB starting (after whitespace) with `-----BEGIN PGP SIGNATURE-----`, else `502 mirror.upstream_failed`; passed through, never verified |
+| `<group…>/<artifact>/<version>/<file>` | An artifact (at least four segments): held verified, as stored; else fetched and verified against the `.sha1` sidecar, or on its upstream `404` or `410` against the `.sha256`; neither published is `409 mirror.integrity_unknown` and the artifact is never requested |
+| A snapshot, a listing, the catalog | A plain `404` without an upstream request (below) |
+
+**The sidecar rule.** Maven Central publishes a `.sha1` for every artifact, while `.sha256` and
+`.sha512` are rare (missing even for recent releases), so the check is the `.sha1`, else the
+`.sha256`; the `.md5` is served to a client that asks but never checked. A sidecar's digest is
+lower-cased; a peer's stored copy is parsed again on use.
+
+**Not served** (each a plain `404`, no upstream request): a **snapshot**, any path whose version
+position (the segment before the last: an artifact, a sidecar or a version-level
+`maven-metadata.xml`) ends in `SNAPSHOT` in any case, as Maven reads it (Central has no snapshots);
+a **directory listing** (the root or any path ending in `/`); `archetype-catalog.xml` and its
+sidecars; a repository-root `maven-metadata.xml`; a first segment starting with `.` (repository
+index directories); a sidecar or signature of fewer than four segments.
+
+**Preset `maven-central`:** `base_url` `https://repo.maven.apache.org/maven2/`, no redirect host.
+The type has no target fields.
+
+### 3.13 The conda adapter
+
+The `conda` adapter serves **one conda channel** per source. Its config: `base_url` (the
+channel's upstream URL, a missing trailing `/` added) and **`channel`** (the channel name,
+`^[a-z0-9][a-z0-9._-]{0,62}$`, required). A source serves its channel **below the channel name**:
+`/<source>/<channel>/<subdir>/<file>` and `/<source>/<channel>/channeldata.json`. The channel
+segment must equal the source's `channel` (another is a plain `404`) and is stripped for the
+upstream request (`<base_url><subdir>/<file>`) but kept in the store key, which is the full
+decoded path below the source. That lets `.condarc`'s `custom_channels` map a channel name onto
+the forwarder whatever the source is called, since conda builds `<value>/<channel>`
+([§6](#6-client-configuration)). libmamba (micromamba 2.x) does not append the channel name to a
+`custom_channels` value that already ends with it, so a source named like its channel also
+receives the **channel-less form** `/<source>/<subdir>/<file>` and `/<source>/channeldata.json`;
+it is served from the full form's store key (verified with a real micromamba 2.10 run). Under any
+other source name that form is a plain `404`. A source whose stored `channel` is invalid logs an error and
+answers every path with a plain `404`. A decoded path is at most 1024 bytes of segments of
+`[A-Za-z0-9._+-]` without an empty, `.` or `..` segment and carries no query
+(`400 mirror.bad_request` otherwise); the root and a path ending in `/` are a plain `404`.
+
+| Route | Behaviour |
+|---|---|
+| `<channel>/<subdir>/repodata.json`, `.json.zst`, `.json.bz2`, `current_repodata.json` | Repodata, **byte for byte** through `MetaStream` ([§3.4](#34-store-and-retention)), fresh for 20 min |
+| `<channel>/channeldata.json` | The same, fresh for 1 h |
+| `<channel>/<subdir>/<file>.conda`, `.tar.bz2` | A package (the file of `[A-Za-z0-9._+-]` starting with a letter, digit or `_`, at most 255 bytes): held verified, as stored; else verified against the package index (below) |
+| `repodata_shards.msgpack.zst`, `shards/…`, `*.jlap`, `<channel>/label/…`, anything else | A plain `404` without an upstream request, so clients fall back to the whole repodata |
+
+A subdir is `noarch` or `<platform>-<arch>` of `[a-z0-9]` (the arch also `_`), at most 32 bytes.
+Every repodata and `channeldata.json` answer carries `Cache-Control: public, max-age=1200` and
+`ETag: "<the stored entry's SHA-256>"`, and a request whose `If-None-Match` matches gets `304`. **No
+repodata rewrite:** conda-forge's repodata carries no URL, so there is nothing to rewrite. A
+channel whose repodata names a CEP-15 `info.base_url` (packages hosted elsewhere) is not
+supported; the index warns once per source when it sees one. **The size bound:** a plain
+`repodata.json` over the 256 MiB metadata bound (conda-forge's `linux-64` and `noarch` are) is
+`502 mirror.upstream_failed` and not stored; clients take the `.zst` (conda 24.1 and later,
+micromamba), which the prefill's configuration asks for too ([§9](#9-prefill)). The package
+index's variant search (below) moves past an over-bound variant to the next one.
+
+**The package index.** A package is verified against the `sha256` the held repodata of its subdir
+lists for it, through an in-memory index per (source, subdir): sorted pairs of the FNV-1a 64 hash
+of the file name and the SHA-256, 40 bytes per package (about 50 MB for conda-forge's `linux-64`
+and `noarch`, about 1.24 million records). It is built by a streaming parse of the first held
+variant, `repodata.json.zst`, else `repodata.json`, else `repodata.json.bz2` (never
+`current_repodata.json`, which lists only the latest builds; with none held the first variant the
+upstream has is fetched, a variant over the metadata bound counting as one it does not have, so
+a channel without `.zst` whose plain repodata is too large is indexed from its `.bz2`), once per
+held entry SHA-256, one build per (source, subdir) at a time.
+The parse keeps no record: each value it buffers is at most 4 MiB, a document decompresses to at
+most 2 GiB, and a zstd frame may declare a window of at most 128 MiB. **At most 3 000 000 entries
+over all conda indexes**, least recently used index first out; a single repodata listing more is
+indexed as empty (warned once per source: its packages are not served). Two names with one 64-bit
+hash and different sums are dropped, and a repodata that does not parse is kept as an index
+listing nothing (fail closed: "not listed"). The record's `md5` is never checked.
+
+**The rebuild rule.** An index stays usable after its repodata is refreshed: a package file is
+immutable once published, so what the index lists, a newer repodata lists with the same sum. A
+file the index does not list rebuilds it only when the held repodata's SHA-256 differs from the
+one it was built from; still not listed and the held repodata older than its 20 min TTL, the
+repodata is refreshed once (offline: the stale copy, no request) and the index rebuilt when it
+changed. A file that is then still not listed is a plain `404` without an upstream request; with
+no repodata to judge by while effective internet is off, the answer is the miss offline.
+
+**Target fields** (prefill only, [§9](#9-prefill)): `conda_subdir` (`linux-64`, the default,
+`linux-aarch64` or `linux-ppc64le`), `python_version` (shared with pypi, [§3.2](#32-source-types-and-the-pypi-adapter)),
+`conda_cuda` (`[0-9]{1,2}(\.[0-9]{1,2})?`) and `conda_glibc` (`2\.[0-9]{1,2}`), all but the
+subdir optional. **Preset `conda-forge`:** `base_url` `https://conda.anaconda.org/conda-forge/`,
+`channel` `conda-forge`, no redirect host. There is no preset for Anaconda's `defaults`
+channels, whose terms do not allow a one-click mirror ([§14](#14-limits)).
+
 ## 4. Keys and scopes
 
 Keys are 32 random bytes in hex, stored sealed in the gateway (a disk store without the secret
@@ -706,8 +934,12 @@ own: apt reaches them on the main port below `/<source>/`.
 ## 6. Client configuration
 
 The agent derives the configuration from the profile's sources, all pointing at the forwarder:
-its pypi sources (primary first, then the extras in profile order), and for `huggingface` and
-`files` one source each, the type's primary (else its first source of the type).
+its pypi sources (primary first, then the extras in profile order); for `huggingface`, `files`,
+`npm` and `maven` one source each, the type's primary (else its first source of the type); and
+its conda channels: every `conda` source whose `channel` is valid, in profile order, the first per
+source and the first per channel (the gateway already refuses two sources of one channel in a
+profile, [§11](#11-documents-reports-and-budgets)). **npm and Maven use the primary source only**:
+one registry, one mirror of everything ([§14](#14-limits)).
 
 - **apt and oci write no client file and set no environment** ([ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)):
   neither has a primary source (a profile holds several apt sources, each for its own archive,
@@ -716,15 +948,30 @@ its pypi sources (primary first, then the extras in profile order), and for `hug
   `registry-mirrors` for Docker Hub, and any other pull through the rewritten image reference
   `127.0.0.1:<port>/<image>` the portal shows ([§8](#8-system-setup-mirror-setup),
   [§12](#12-rights-and-the-portal)).
-- **Files** (native, Linux and macOS): `$HOME/.config/pip/pip.conf` and
-  `$HOME/.config/uv/uv.toml` of the agent's account. Every file the agent or `mirror-setup`
-  writes starts with the marker line
-  `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` A file whose
+- **Files** (native, Linux and macOS), of the agent's account: `$HOME/.config/pip/pip.conf`,
+  `$HOME/.config/uv/uv.toml`, `$HOME/.condarc`, `$HOME/.npmrc` and `$HOME/.m2/settings.xml`. Every
+  file the agent or `mirror-setup` writes starts with the marker line
+  `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.`, an XML file
+  (`settings.xml`, where a `#` line is no comment) with its XML twin
+  `<!-- Managed by op-ai-server-agent (mirror). Remove this line to take ownership. -->`; either
+  marker makes a file the agent's own. A file whose
   first line is anything else belongs to the user and is never written or removed (state
-  `user_owned`). A profile without a pypi source removes the files the agent owns; without a
+  `user_owned`). A profile without a source for a file removes that file if the agent owns it
+  (no pypi source: `pip.conf` and `uv.toml`; no conda, npm or maven source: `.condarc`, `.npmrc`,
+  `settings.xml`); without a
   mirror section at all (no profile) the forwarder stops listening, the owned files are removed
   and the environment is cleared. The `huggingface` and `files` types write no file; they reach
   programs through the environment.
+- **The package-manager files.** `.condarc` sets `channels` (the profile's conda channels, in
+  order), `channel_alias` (the forwarder root, so an unknown `-c name` asks the forwarder, which
+  answers `404 mirror.source_unknown`, and never leaves the host), `custom_channels` (each channel
+  to `http://127.0.0.1:<port>/<source>`, to which conda appends the channel name; micromamba
+  does not when the source is named like the channel, see [§3.13](#313-the-conda-adapter)) and
+  `default_channels` (every conda channel's forwarder URL, so `defaults` never reaches
+  `repo.anaconda.com`), every scalar double-quoted. `.npmrc` sets `registry` to the npm source's
+  root. `settings.xml` holds one `<mirror>` (`id` `op-ai-mirror`, `mirrorOf` `*`) at the maven
+  source's root, so every repository a build names, plugin repositories included, goes through
+  it. Each file exists only while the profile has its source.
 - **Environment** for install scripts, the install helper and runtime children, in this order:
   `OP_MIRROR_URL` (the forwarder root), `OP_MIRROR_PYPI_URL`, `OP_MIRROR_PIP_INDEX_URL`,
   `OP_MIRROR_CA_FILE` (always empty: the forwarder speaks plain HTTP on loopback), `PIP_INDEX_URL`,
@@ -732,50 +979,62 @@ its pypi sources (primary first, then the extras in profile order), and for `hug
   (the pypi names; without a pypi source only `OP_MIRROR_URL` and `OP_MIRROR_CA_FILE`), then
   `OP_MIRROR_HUGGINGFACE_URL` (the Hugging Face source's root, `…/<source>/`),
   `OP_MIRROR_FILES_URL` (the files source's root), `HF_ENDPOINT` (the Hugging Face root without
-  the trailing slash) and `HF_HUB_DISABLE_XET=1`, each only when the profile has such a source.
+  the trailing slash) and `HF_HUB_DISABLE_XET=1`, then `OP_MIRROR_CONDA_URL` (the first conda
+  channel's root, `…/<source>/<channel>/`), `OP_MIRROR_NPM_URL` (the npm source's root),
+  `OP_MIRROR_MAVEN_URL` (the maven source's root) and **`npm_config_registry`** (the npm source's
+  root again, lower case, the spelling under which npm reads a setting from the environment), each
+  only when the profile has such a source.
   An install script always gets `OP_MIRROR_PIP_INDEX_URL` and `OP_MIRROR_CA_FILE`, empty without a
   mirror. For a runtime child these are defaults: a name the spec's own environment sets wins.
   Every consumer accepts only these names; `OP_MIRROR_CA_FILE` only empty and
   `HF_HUB_DISABLE_XET` only `1`.
 - **WSL helper levels.** A distro's entries go through its install helper, which refuses names it
-  does not know: a helper that lists `mirror_env_hf` gets every name above, one that lists only
-  `mirror_env` gets the pypi names alone (install scripts and runtime starts in that distro then
-  have no Hugging Face or files variables), and one without `mirror_env` gets none
-  ([§7](#7-wsl-distros)).
+  does not know. There are three name levels: the 9 pypi names (`EnvNamesV1`), those plus the four
+  Hugging Face and files names (`EnvNamesHF`, 13) and those plus the four conda, npm and Maven
+  names (`EnvNames`, 17). A helper that lists `mirror_conda_npm_maven` gets every name above, one
+  that lists `mirror_env_hf` the `EnvNamesHF` level, one that lists only `mirror_env` the pypi
+  names alone (install scripts and runtime starts in that distro then have none of the other
+  variables), and one without `mirror_env` gets none ([§7](#7-wsl-distros)).
 - Source names follow `^[a-z0-9][a-z0-9-]{0,31}$`; `v1`, `r` and `files` are reserved (so the
   files preset is named `github` and the Hugging Face preset `hf`).
-- **Windows:** the native agent writes no pip or uv file (they read `%APPDATA%` there); its
+- **Windows:** the native agent writes no client file (pip and uv read `%APPDATA%` there); its
   WSL distros are configured as in [§7](#7-wsl-distros).
 
 - **Containers** started by the operator get no automatic environment. With container access
   on and the bridge listener bound, the agent reports `container_env`: the same environment the
   host gets (the list above, made by the same function), with the forwarder at the `docker0`
   address instead of `127.0.0.1`, so a container resolves exactly as the host does: the
-  primary, the extras, `UV_INDEX_STRATEGY` and the Hugging Face and files variables. The portal
+  primary, the extras, `UV_INDEX_STRATEGY` and the Hugging Face, files, conda, npm and Maven
+  variables. The portal
   prints it as an env file (one `NAME=value` per line) to pass with `docker run --env-file`. An
-  entry over 32 KiB leaves it out; the gateway keeps at most 16 entries of `NAME=value` without
-  control characters.
+  entry over 32 KiB leaves it out; the gateway keeps at most 32 entries of `NAME=value` without
+  control characters, the name matching `^[A-Za-z][A-Za-z0-9_]*$` (lower case allowed for
+  `npm_config_registry`).
 
 The `mirror_client` block reports per target (`native`, `wsl:<distro>`) a config state
 (`current`, `user_owned`, `helper_outdated`, `pending`, `failed`) with each file's state
 (`written`, `unchanged`, `user_owned`, `removed`), and a `mirror-setup` row read from
 `/etc/op-ai-mirror/state.json`: the state (`absent`, `current`, `outdated`, `unknown`) and the
 optional `mirror-setup` **flags** the target's binary supports (`hf`, `no-pypi`, `apt`, `oci`,
-`docker`; the native binary all of them, a distro's helper `hf` and `no-pypi` only when it lists
-`mirror_env_hf`, and `apt`, `oci` and `docker` only when it lists `mirror_setup_apt_oci`).
+`docker`, `conda`, `npm`, `maven`; the native binary all of them, a distro's helper `hf` and
+`no-pypi` only when it lists `mirror_env_hf`, `apt`, `oci` and `docker` only when it lists
+`mirror_setup_apt_oci`, and `conda`, `npm` and `maven` only when it lists
+`mirror_conda_npm_maven`).
 **`outdated`** means the state is marked `incomplete` (a `mirror-setup` run failed or was killed
 part way, [§8](#8-system-setup-mirror-setup)), whatever else it records; or what `mirror-setup`
 recorded no longer matches the client's document, which the portal's command would change: another
 port; with a mirror section, another container access; when the system tools were set up, another
 pypi primary or other extras (in order), or, for a target whose binary supports `hf`, another
-Hugging Face source, since the system files name the sources; and, for a target whose binary
+Hugging Face source, since the system files name the sources, and likewise, per flag the binary
+supports, other conda channels (source and channel, in the order above), another npm source or
+another maven source; and, for a target whose binary
 supports the flag, other `apt` sources (names and their `base_url`, in profile order, compared as
 given), other OCI ports (names and ports, in profile order) or another Docker Hub source. The OCI
 ports compared are those of **the static port rule**: within `1024`..`65535`, not the client port,
 not an earlier source's; whether a port could be bound is ignored, since the portal's command names
 the ports by the same rule and a port that failed to bind could otherwise never become current (the
 source's own row shows `mirror.port_unavailable`). An absent recorded list reads as empty. The
-state may be of version 1, 2 or 3 ([§8](#8-system-setup-mirror-setup)); anything else is `unknown`.
+state may be of version 1, 2, 3 or 4 ([§8](#8-system-setup-mirror-setup)); anything else is `unknown`.
 The status is computed against the current document on every report, for the WSL rows too (from the
 setup state of the last pass), so a profile change shows at once. The portal highlights an outdated
 target and asks to run its command again.
@@ -785,18 +1044,37 @@ target and asks to run its command again.
 A Windows AI server's WSL distros (the ones its `install_wsl_roots` name; a runtime-only distro
 gets no mirror configuration or environment) are configured through the install helper
 ([Storage Servers §20.4](storage-servers.md#204-wsl-install-targets)): `install-helper version`
-lists the features `mirror_env`, `mirror_config`, `mirror_env_hf` and `mirror_setup_apt_oci`, and
-`install-helper mirror-config` writes the pip and uv files under the running user's `$HOME` in
-the distro, or removes the owned ones
+lists the features `mirror_env`, `mirror_config`, `mirror_env_hf`, `mirror_setup_apt_oci` and
+`mirror_conda_npm_maven`, and `install-helper mirror-config` writes the user-level files under the
+running user's `$HOME` in the distro, or removes the owned ones
 ([Agent runtime §3.8](agent-runtime-manager.md#mirror-configuration-in-a-distro)). The entries
 use `127.0.0.1` and rely on WSL's mirrored networking. The forwarder runs its own WSL pass every
 minute and addresses only distros that `wsl.exe --list --running` shows: **the mirror never
 starts the WSL VM**; a stopped distro is configured at the first pass after it starts. Each
 helper call is bounded at 30 s. A helper without `mirror_env` and `mirror_config` gives the state
 `helper_outdated` and that distro no mirror environment; a helper without `mirror_env_hf` gives
-it the pypi names only and its setup row no `hf`/`no-pypi` flags, and one without
-`mirror_setup_apt_oci` no `apt`/`oci`/`docker` flags, so the portal's command for it has no such
+it the pypi names only and its setup row no `hf`/`no-pypi` flags, one without
+`mirror_setup_apt_oci` no `apt`/`oci`/`docker` flags, and one without `mirror_conda_npm_maven` no
+`conda`/`npm`/`maven` flags, so the portal's command for it has no such
 part and its status does not compare one ([§6](#6-client-configuration)).
+
+**`mirror_conda_npm_maven`** covers all three helper-side changes of the package-manager types:
+`run-script` accepts every `EnvNames` entry, the `mirror-setup` of the helper's binary takes
+`--conda`, `--npm` and `--maven`, and `mirror-config` takes the **per-file header**
+`{pip_conf, uv_toml, condarc, npmrc, m2_settings}`: any non-empty subset, each content
+marker-owned and at most 64 KiB, a file whose content is absent removed when the agent owns it
+(or `{remove:true}` alone, removing all five). Its answer lists the five files in that order. An
+older agent's `{pip_conf, uv_toml}` header stays valid on such a helper, which then removes the
+three newer files it owns. A helper without the feature gets the Phase 1 to 3 header exactly:
+`pip_conf` and `uv_toml` both, or `remove` when the profile has no pypi source; it never receives
+`.condarc`, `.npmrc` or `settings.xml`, and its config row still reads `current` when those are
+the profile's only files ([§14](#14-limits)). The removal header (`{remove:true}`) is the same for
+every helper, but a helper without the feature removes only `pip.conf` and `uv.toml`: after the
+helper is **downgraded** below the feature, turning the mirror client off leaves the agent-written
+`~/.condarc`, `~/.npmrc` and `~/.m2/settings.xml` in the distro, pointing at a forwarder that no
+longer listens, so conda, npm and mvn there fail. Reinstalling a helper with the feature removes
+them at its next pass; otherwise delete them by hand in the distro (only files whose first line
+is the agent's marker are the agent's).
 
 ## 8. System setup (`mirror-setup`)
 
@@ -806,24 +1084,34 @@ binary inside the distro), a command to run once:
 
 ```
 sudo <agent binary> mirror-setup --port 7480 --system-tools --pypi pypi [--pypi-extra pytorch-cu128] [--hf hf] \
-  [--apt 'ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/'] \
-  [--oci 'dockerhub=7481,ghcr=7482'] [--docker dockerhub] [--containers]
+  [--conda cf=conda-forge] [--npm npmjs] [--maven maven-central] \
+  [--apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/] \
+  [--oci dockerhub=7481,ghcr=7482] [--docker dockerhub] [--containers]
 sudo <agent binary> mirror-setup --port 7480 --system-tools --no-pypi --hf hf
-sudo <agent binary> mirror-setup --port 7480 --apt 'debian=https://deb.debian.org/debian/'
+sudo <agent binary> mirror-setup --port 7480 --system-tools --no-pypi --npm npmjs --maven maven-central
+sudo <agent binary> mirror-setup --port 7480 --apt debian=https://deb.debian.org/debian/
 ```
 
 The binary path comes from the AI server's report (it must be absolute, and is single-quoted
-unless it is plainly safe). The portal builds the flags from the profile and the flags the
+unless it is plainly safe). A list value (`--conda`, `--apt`, `--oci`) is one shell word,
+single-quoted the same way only when it holds a character outside the plainly safe set
+`[A-Za-z0-9_@%+=:,./-]`; a valid `NAME=CHANNEL` or `NAME=PORT` list never does, and a usual
+`NAME=URL` list does not either, so the portal prints them bare (quoting them by hand is
+harmless). The portal builds the flags from the profile and the flags the
 target's binary supports, in this order:
 
 - the **system tools**: `--system-tools` with `--pypi` and the extras when the profile has a pypi
   source, else `--no-pypi` (only for a binary that supports it: one without would apply its
-  `--pypi` default); `--hf` with the profile's Hugging Face primary (else its first Hugging Face
-  source, the forwarder's choice) when the binary supports `hf`. Without a pypi source and without
-  a usable Hugging Face source this part is left out;
+  `--pypi` default); then, each when the binary supports its flag, `--hf` with the profile's
+  Hugging Face primary (else its first Hugging Face source, the forwarder's choice), `--conda`
+  with the profile's conda channels as `NAME=CHANNEL` pairs as one value, in the order the
+  client configures them ([§6](#6-client-configuration), so a fresh setup reads `current`), and
+  `--npm` and `--maven` with the type's primary (else first) source. Without a pypi source and
+  without a usable Hugging Face, conda, npm or maven source this part is left out;
 - **`--apt`** with every apt source of the profile whose stored config is readable as `NAME=URL`
   (the source's `base_url` as configured, the agent's setup status compares it as given), in
-  profile order, the whole value quoted, when the binary supports `apt`;
+  profile order, as one value (quoted only when it needs it, see above), when the binary supports
+  `apt`;
 - **`--oci`** with every oci source whose port is usable by the static rule ([§5](#5-the-forwarder):
   the AI server's `oci_base_port` plus the source's offset, within `1024`..`65535`, not the client
   port, not an earlier source's) as `NAME=PORT`, in profile order, when the binary supports `oci`
@@ -841,11 +1129,14 @@ on Linux only, as root only, and never contacts the network.
 | Flag | Meaning |
 |---|---|
 | `--port N` | The forwarder's port (default 7480, `1024`..`65535`) |
-| `--system-tools` | Write `/etc/pip.conf` and `/etc/uv/uv.toml` pointing at the forwarder (not with `--no-pypi`), and with `--hf` the `/etc/environment` block |
+| `--system-tools` | Write `/etc/pip.conf` and `/etc/uv/uv.toml` pointing at the forwarder (not with `--no-pypi`), with `--hf` the `/etc/environment` block, and with `--conda`, `--npm` and `--maven` their system files |
 | `--pypi NAME` | The primary pypi source (default `pypi`) |
 | `--pypi-extra A,B` | Extra pypi sources in order |
 | `--no-pypi` | Set up no pypi source: no `pip.conf`, no `uv.toml`; cannot be combined with `--pypi` or `--pypi-extra` |
 | `--hf NAME` | The profile's Hugging Face source: with `--system-tools`, `HF_ENDPOINT` and `HF_HUB_DISABLE_XET` in `/etc/environment` |
+| `--conda NAME=CHANNEL[,NAME=CHANNEL]` | The profile's conda sources and the channel each serves; repeatable, at most 16, names and channels each valid and unique. With `--system-tools`, `/etc/conda/.condarc` (the user file's content, [§6](#6-client-configuration)) |
+| `--npm NAME` | The profile's npm source: with `--system-tools`, `/etc/npmrc` (`registry=`) |
+| `--maven NAME` | The profile's maven source: with `--system-tools`, `/etc/maven/settings.xml` (one mirror of everything), only where `/etc/maven` is a directory |
 | `--apt NAME=URL[,NAME=URL]` | The profile's apt sources and the upstream URL of each (`http` or `https` with a host, no credentials; the messages never show a URL); repeatable, at most 16 sources, names unique. Every host apt entry for a URL gets a mirror twin in `/etc/apt/sources.list.d/op-ai-mirror.sources` |
 | `--exclusive` | With `--apt`: disable the matched host entries in place |
 | `--apt-ignore-valid-until` | With `--apt`: `Check-Valid-Until: no` on the twins |
@@ -855,6 +1146,14 @@ on Linux only, as root only, and never contacts the network.
 | `--remove` | Undo everything recorded; takes no other flag |
 
 Usage errors exit 2, other failures 1.
+
+**When to run it again.** The system files name the sources, so a change of the profile's conda
+channels, npm source or maven source marks a system-tools setup `outdated` for a target whose
+binary supports the flag, as a change of its pypi or Hugging Face sources does (and of its apt
+sources, OCI ports or Docker Hub source), and the portal asks for the command again
+([§6](#6-client-configuration)). This is deliberate: the system files would otherwise point at a
+source the profile no longer has
+([ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)).
 
 **The contract:**
 
@@ -873,28 +1172,49 @@ Usage errors exit 2, other failures 1.
   Only the final state of a successful apply goes without it. An older agent ignores the field, so
   it needs no new state version.
 - The state lives in `/etc/op-ai-mirror/state.json` (mode 0644 in a 0755 directory): port, flags,
-  sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with the
+  sources (the pypi primary and extras, the Hugging Face source, the `--conda` list, the `--npm`
+  and `--maven` sources, the `--apt` list as given with the
   files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with its
   backup, the `/etc/environment` change, the `daemon.json` change, and the directories it created.
   Each change is journaled in the state **before** it is made, so an interrupted run is undone by
-  the next. **The state version** is 3 when the state records apt, OCI ports, a Docker source or a
+  the next. **The state version** is 4 when the state records a conda, npm or maven source, else
+  3 when it records apt, OCI ports, a Docker source or a
   `daemon.json` change, else 2 when it records the `/etc/environment` block, else 1. This agent
-  (and the client's setup status) reads all three; an older agent refuses a version it does not
-  know ("not a setup state of this agent") instead of restoring only part of it. An agent before
+  (and the client's setup status) reads all four; an older agent refuses a version it does not
+  know ("not a setup state of this agent") instead of restoring only part of it, **`--remove`
+  included**: to downgrade below 0.32.2 on a host with a version 4 state, first run
+  `mirror-setup --remove` (or a run without `--conda`, `--npm` and `--maven`) with the current
+  agent. An agent before
   0.32.1 also refuses a state whose `created_dirs` lists `/etc/docker` ("names a directory
   mirror-setup does not manage"): to downgrade on such a host, first run `mirror-setup --remove`
   with the current agent. A state is validated before anything is restored: a file, backup,
   directory, apt file or Docker entry it names that `mirror-setup` could not have written refuses
   the run. The recorded sources are what the client's setup status compares with the profile
-  ([§6](#6-client-configuration)).
+  ([§6](#6-client-configuration)); `--conda`, `--npm` and `--maven` are recorded with or without
+  `--system-tools` (as `--hf` is), and their files are written only with it.
 - An existing file the operator owns (or a link) is **moved to a backup** in
   `/etc/op-ai-mirror/backup/` (0700) before the managed file is written; while an earlier backup
   is kept, the next one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves the
   older backup unreferenced in that directory.
-- Directories it creates (`/etc/uv`, `/etc/apt/sources.list.d`, `/etc/docker`) are made
+- Directories it creates (`/etc/uv`, `/etc/conda`, `/etc/apt/sources.list.d`, `/etc/docker`) are made
   world-readable (0755) regardless of the umask, and a parent that other users cannot search is
-  reported as a warning (not for apt, which reads its sources as root). A symlinked `/etc/uv` that
+  reported as a warning naming the tools that cannot read the file then (pip and uv, conda, npm or
+  Maven; not for apt, which reads its sources as root). A symlinked `/etc/uv` that
   points to a directory is followed; links are refused only inside `/etc/op-ai-mirror`.
+- **The conda, npm and Maven system files** (with `--system-tools`), written in that order as
+  managed files with the content of the user-level files ([§6](#6-client-configuration)):
+  `/etc/conda/.condarc` (`/etc/conda` created when missing and recorded), `/etc/npmrc` (the
+  global `npmrc` of Debian's and Ubuntu's `npm` package; an npm installed elsewhere reads its own
+  prefix's file and relies on the user file and `npm_config_registry`, [§14](#14-limits)) and
+  `/etc/maven/settings.xml`, **only when `/etc/maven` is a real directory** (a distribution Maven;
+  a link there is not followed, and the directory is never created). Without it the run says
+  "maven: no /etc/maven (no distribution Maven); settings.xml not written", still records the
+  `--maven` source, and the setup is complete for it: the host has no distribution Maven to point
+  at. An operator's file at any of the three paths is moved to the backup directory and restored by
+  `--remove`, as `/etc/pip.conf` is. When the restore finds the file's directory gone (a purged
+  package took `/etc/maven` and the agent's file along), the directory is not recreated: the
+  backup stays in the backup directory, the run says where, and the entry counts as restored, so
+  `--remove` and later runs complete.
 - **`/etc/environment`** (with `--hf` and `--system-tools`) gets a marked block appended, every
   other line kept byte for byte:
 
@@ -1018,6 +1338,9 @@ A profile's prefill list holds entries `{type, spec}` (at most 500, 4 KiB per st
 | `files` | `{"url":"https://github.com/<owner>/<repo>/releases/download/<tag>/<file>","sha256":"<64 hex>"}` | `url` absolute `https` without userinfo, query or fragment, at most 2048 bytes, naming a file (no empty, `.` or `..` segment, no `?`), and **below the `base_url` of one of the profile's `files` sources**; `sha256` optional, stored lower-case |
 | `apt` | One package name, optionally pinned, such as `curl` or `libc6=2.39-0ubuntu8` | `^[a-z0-9][a-z0-9+.-]+(=[0-9][A-Za-z0-9.+~:-]{0,127})?$`, at most 200 bytes: no option, release or architecture qualifier, never starting with `-`; fetched with its dependencies from the profile's apt sources |
 | `oci` | One image reference `[registry/]name[:tag\|@sha256:<hex>]`, such as `nvcr.io/nvidia/k8s-device-plugin:v0.17.0` | Docker's reference grammar: the first component is the registry when it holds a `.` or `:`, is `localhost` or has an upper-case letter (it is lower-cased); no tag means `latest`; a tag together with a digest, or another digest algorithm, is refused. The registry must be **covered**: `docker.io`, `index.docker.io`, `registry-1.docker.io` or none need a profile `oci` source with `library_prefix` `true`, any other registry one whose `base_url` host equals it (lower case, without `:443`) |
+| `npm` | One package with an optional version range, such as `express@^4` or `@types/node@22` | An npm package name ([§3.11](#311-the-npm-adapter)) and optionally `@` and a range of 1 to 128 bytes of `[A-Za-z0-9.*^~<>=\| +_-]` (no URL, path, git or alias spec passes), at most 256 bytes, never starting with `-`; resolved from the profile's npm primary |
+| `maven` | One coordinate `groupId:artifactId:version[:packaging[:classifier]]`, such as `org.slf4j:slf4j-api:2.0.13` | groupId, artifactId and classifier of `[A-Za-z0-9_.-]`, the version of `[A-Za-z0-9_.+-]` and **no snapshot** (ending in `SNAPSHOT`, any case), the packaging of `[a-z0-9-]`, none empty; at most 256 bytes, never starting with `-`; resolved with its transitive dependencies from the profile's maven primary |
+| `conda` | One match spec without a channel, such as `numpy>=1.26`, `numpy 1.26.*` or `pytorch 2.5.* *cuda*` | A lower-case name (`[a-z0-9_][a-z0-9_.-]{0,127}`), optionally a version part (after spaces, or starting with an operator) and one space-separated build; no `::` channel, bracket selector, path or URL; at most 256 bytes, never starting with `-`; resolved against every conda channel of the profile |
 
 The gateway stores the `huggingface` and `files` specs in canonical form: compact JSON, every key
 in the order above (defaults filled in, `exclude` always present, `sha256` only when given), so a
@@ -1027,7 +1350,9 @@ the agent's own, so a spec the agent would refuse is refused when the list is sa
 (`400 mirror.config_invalid` naming the entry; an uncovered one as "no files source of the
 profile covers the URL", or "no oci source … covers the registry"). A change to a `files` or
 `oci` source's config rechecks the profiles holding it, so an entry is never left uncovered. The
-`apt` and `oci` specs are stored as given. The portal edits these entries as
+`apt`, `oci`, `npm`, `maven` and `conda` specs are stored as given; the gateway re-implements the
+agent's rules for the last three (the two modules share no code), so the agent refuses the same
+specs before it runs a tool. The portal edits these entries as
 fields.
 
 `POST .../profiles/{id}/prefill-runs` starts a run (`409 mirror.prefill_running` while the
@@ -1040,7 +1365,8 @@ the profile's current target and sources, and any change of them is a new run.
 
 **Resolver choice.** Eligible are storage servers with the storage role that declare
 `mirror_serve`, have effective internet, report every entry type (with its tool usable, for a type
-that names one: `uv` an absolute path to a file, `apt-get` the same on a Debian-family host only),
+that names one: `uv`, `npm`, `mvn` and `micromamba` an absolute path to a regular file,
+`apt-get` the same on a Debian-family host only),
 serve at least one of the profile's sources and reach the others; the one serving
 the most sources wins, then the lowest id. None is `409 mirror.no_resolver` for a manual start; a
 run started by a profile change is recorded as failed with that code.
@@ -1101,11 +1427,93 @@ reachable server serves answers `502 mirror.upstream_failed`. Each answer names 
   tried, and the entry fails with the first failure's code. It reports each manifest under its
   digest key (`v2/<name>/manifests/sha256:<hex>`, never the tag) and every blob stored.
 
-**The internal endpoint's records.** `apt-get`'s fetches are not seen by the runner, so the
-endpoint records every `GET` it answered `200` with its whole body (the source, the holder, and
-the key from the answer's `X-OP-Mirror-Key` when it is 1 to 1024 printable bytes without a `..`
-segment, else the decoded path below the source), each once, in request order, at most 20 000 per
-run. After each `apt-get` call the run reports the new records of its apt sources, per source and
+The three package-manager types run their tool the way pypi runs uv: the tool resolves, and the
+agent reads what it resolved. Each type's first entry of a run creates a **private tree**, a fresh
+0700 directory below the temporary directory, taken as its real path (a tool that resolves
+symbolic links, as npm does for `--prefix`, must see the path the agent uses) and refused when
+that path holds `"`, `\`, CR, LF, `<`, `>` or `&` (a tool's configuration names it verbatim);
+the tree is removed when the run ends. The tool's settings (registry, channels, mirror), which
+carry the run token in the endpoint URL, live only in files of that tree (mode 0600), never on a
+command line; the tool gets their paths through arguments or its environment, which is exactly
+the list below. A failure of one type's tree fails every entry of that type in the run.
+
+- **`npm`:** from the profile's npm primary (else first) source. The tree holds `npmrc`
+  (`registry=<endpoint>/r/<token>/<source>/`) and an empty `npmrc-global`; npm's environment is
+  `PATH` (npm's own directory, then `/usr/local/bin:/usr/bin:/bin`), `HOME` (the tree),
+  `LC_ALL=C`, `npm_config_userconfig`, `npm_config_globalconfig`, `npm_config_cache` (the tree's
+  `cache`) and `npm_config_update_notifier=false`. Each entry gets a project directory `e<index>`
+  with a bare `package.json` and runs
+  `npm install --package-lock-only --ignore-scripts --no-audit --no-fund --prefix <project> <spec>`
+  (no script runs, no audit or funding service is asked) with **the tree as working directory**.
+  npm's packument fetches are reported
+  from the endpoint's records (below). The agent then reads the `package-lock.json` (at most
+  64 MiB; one without a `packages` section, as npm before 7 writes, fails the entry) and takes, in
+  sorted key order, every `node_modules/…` entry with a `resolved` URL that is not a link, not
+  bundled and installable on the target by npm's `os`/`cpu` rule (`npm_os`, `npm_cpu`, default
+  `linux`/`x64`; an empty list or `["any"]` allows all, a `!value` excludes, a plain item must
+  name the value). A resolved URL must lie below the npm source on the endpoint (or below the
+  fallback base `http://mirror.invalid/<source>/`, which an answer relayed from a peer carries,
+  [§3.11](#311-the-npm-adapter)) and name a tarball; a package outside `node_modules` or a tarball
+  outside the mirror fails the entry. The agent fetches every such tarball, then the abbreviated
+  packument of each package name (an alias's real name), through the endpoint, each once per run,
+  and reports each tarball under its key and each packument under the answer's
+  `X-OP-Mirror-Key` (the full form when that was served), else its request path. Every fetch is
+  tried; the entry fails with the first failure's code. The test
+  `TestRealNPMPrefill` runs the real `npm` (skipped without one) through the real endpoint and
+  adapter against a local test registry.
+- **`conda`:** against every conda source of the run with a valid name and channel, for the
+  target checked against the conda descriptor (an invalid target fails the entry with
+  `mirror.prefill_resolve_failed`). The tree holds `condarc`: `channels` (each source's channel on
+  the endpoint, `<endpoint>/r/<token>/<source>/<channel>`), `pinned_packages: ["python <v>.*"]`
+  when the target names a `python_version` (a pin, so an entry without Python does not pull one
+  in) and `repodata_use_zst: true` (the plain repodata of large channels is over the metadata
+  bound, [§3.13](#313-the-conda-adapter)). Each entry runs
+  `micromamba create --dry-run --json --yes --rc-file <tree>/condarc --prefix <tree>/env-<index> --platform <conda_subdir> <spec>`
+  (an rc file on the command line replaces every other rc source) with **the tree as working
+  directory** and the environment `PATH`
+  (`/usr/local/bin:/usr/bin:/bin` only), `HOME` and `MAMBA_ROOT_PREFIX` (in the tree), `LC_ALL=C`,
+  `CONDA_PKGS_DIRS` (a fresh package cache per entry, so the dry run's `FETCH` list is
+  complete; it and the entry's prefix are removed right after the call, whatever its outcome,
+  since libmamba keeps its repodata cache there), `MAMBA_NO_BANNER=1`, **`CONDA_OVERRIDE_CUDA`** always (the target's `conda_cuda`,
+  else empty: no `__cuda`, so CPU builds, since the storage server's own GPU must not shape the
+  target's solve; a profile that wants CUDA builds sets `conda_cuda`) and `CONDA_OVERRIDE_GLIBC`
+  only when the target names `conda_glibc` (else libmamba's own value, the storage server's
+  glibc, applies). The dry run's JSON must report `success`; every `FETCH` entry and every `LINK`
+  entry carrying a `url`, once per URL, must be a package (`<subdir>/<file>`) of one of the run's
+  conda channels on the endpoint, else the entry fails. The repodata and `channeldata.json` the
+  tool read are reported from the endpoint's records; the agent then fetches every package through
+  the endpoint, each once per run (the adapter verifies it), and reports it under
+  `<channel>/<subdir>/<file>`. The opt-in test `TestRealCondaPrefill`
+  (`OP_TEST_REAL_MICROMAMBA=1`, `micromamba` on `PATH` or its absolute path in
+  `OP_TEST_MICROMAMBA_BIN`, internet access) drives the real `micromamba` against conda-forge, then
+  installs the prefilled package with internet access off through a stand-in forwarder with the
+  client's `.condarc` ([§6](#6-client-configuration)).
+- **`maven`:** from the profile's maven primary (else first) source. The tree holds
+  `settings.xml` (the tree's fresh local repository `repo`, no interactive mode, and one mirror
+  `op-ai-mirror` of every repository, `mirrorOf *`, at the source on the endpoint, so the
+  plugin's own and every POM's repositories go there too, every value XML-escaped). Each entry
+  runs
+  `mvn -B -q -s <tree>/settings.xml -gs <tree>/settings.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get -Dartifact=<spec> -Dtransitive=true`
+  (the same file as user and global settings, so the installation's `conf/settings.xml` is not
+  read; the spec's `dependency:go-offline` needs a project) with **the tree as working
+  directory** and the environment `PATH` (mvn's own directory, then the system directories),
+  `HOME` (the tree), `LC_ALL=C`, `MAVEN_SKIP_RC=true`, `MAVEN_BASEDIR` (the tree), `MAVEN_OPTS`
+  `-Duser.home=<tree>` (Java takes `user.home` from the passwd entry, not from `HOME`), an empty
+  `MAVEN_ARGS` and the agent's `JAVA_HOME` when it is absolute. So no `.mvn` directory, `pom.xml`,
+  `~/.mavenrc` or `~/.m2` of the agent's is read. A tree path holding a blank or a glob character
+  (` `, tab, `*`, `?`, `[`) fails the entry, because the launcher expands `MAVEN_OPTS` unquoted. As
+  for apt, mvn's fetches are not seen by the runner: after each call the endpoint's new records of
+  the source (artifacts, POMs, sidecars, metadata, the dependency plugin's own files included) are
+  the entry's artifacts. The opt-in test `TestRealMavenPrefill` (`OP_TEST_REAL_MAVEN=1`, `mvn` on
+  `PATH`, internet access) drives the real `mvn` against Maven Central.
+
+**The internal endpoint's records.** The fetches of `apt-get`, `npm`, `micromamba` and `mvn` are
+not seen by the runner, so the endpoint records every `GET` it answered `200` with its whole body
+(the source, the holder, and the key from the answer's `X-OP-Mirror-Key` when it is 1 to 1024
+printable bytes without a `..` segment, else the decoded path below the source), each once, in
+request order, at most 20 000 per run (further fetches are not recorded, and the agent warns once
+per run). After each tool call, failed calls included, the run reports the new records of the
+type's sources (its apt sources, the npm or maven source, the run's conda sources), per source and
 holder, and publishes progress; reading the records first waits (at most 10 s) for the endpoint's
 requests in flight, so every answer the tool received is in. A run's records, like any reported
 artifacts, count against the 512 KiB bound.
@@ -1121,12 +1529,15 @@ entry), `mirror.prefill_not_found`, `mirror.prefill_access_denied`, `mirror.pref
 listed file matches the patterns), `mirror.prefill_host_unsupported` (an apt entry on a resolver
 that is not a Debian-family host), `mirror.prefill_no_platform` (an image index without a manifest
 for the target platform), `mirror.mutable_path`, `mirror.integrity_failed`,
-`mirror.upstream_failed`; an `apt-get` failure, timeout included, is
-`mirror.prefill_resolve_failed`. An endpoint answer's code is read from the mirror's error body
+`mirror.upstream_failed`; a failure of `apt-get`, `npm`, `micromamba` or `mvn`, timeout
+included, is `mirror.prefill_resolve_failed`, a tool binary that is not there
+`mirror.prefill_tool_missing`. An endpoint answer's code is read from the mirror's error body
 `{"code"}` or from an OCI error body's `errors[0].detail.mirror_code`. Messages are fixed texts,
-never tool output or upstream text; `apt-get` output is logged at debug only, with the run token
-removed (also from the list file names `apt-get` derives from the URL). Bounds:
-uv and each `apt-get` call 30 min, response header 120 s, idle 2 min, a project page or metadata document at most 64 MiB. A run
+never tool output or upstream text; a failed tool's output is logged at debug only, with the run
+token removed (also from the list file names `apt-get` derives from the URL). Bounds: uv and each
+call of `apt-get`, `npm`, `micromamba` or `mvn` 30 min (a tool's stdout at most 16 MiB, an npm
+lockfile at most 64 MiB), response header 120 s, idle 2 min, a project page or metadata document
+at most 64 MiB. A run
 fails only when it was cancelled, every entry failed, or it is too large.
 
 **Fills.** The resolver reports the artifacts per source and holder. The gateway then gives
@@ -1199,8 +1610,10 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
   `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`). For an
   agent that also declares `mirror_oci_ports` a route source carries its `port_offset` (an `oci`
   source, below) and the **client config subset** the agent's setup status reads: `base_url` of
-  an `apt` source (compared with the recorded `--apt` URL) and `library_prefix` of an `oci` source,
-  sent only as `"true"` (the Docker Hub source, `--docker`); no other config value, and none to an
+  an `apt` source (compared with the recorded `--apt` URL), `library_prefix` of an `oci` source,
+  sent only as `"true"` (the Docker Hub source, `--docker`), and `channel` of a `conda` source
+  (the channel the user-level `.condarc` and `--conda NAME=CHANNEL` map to it,
+  [§6](#6-client-configuration)); no other config value, and none to an
   older agent, whose document stays as before. A source whose stored config cannot be read carries
   none. The `transfer_config` push goes to agents that declare `storage_role`, `storage_target`
   or `mirror_client`, and a flip of `mirror_oci_ports` pushes the document.
@@ -1216,9 +1629,11 @@ profile, wherever it moves in the order, and a new one takes the lowest offset (
 source of the profile holds; every other source has none (`-1`). A request cannot set an offset.
 A source of a type that no storage server reports right now keeps the offset it had, so ports stay
 stable while a storage server is offline. On an AI server a source's port is the agent's
-`oci_base_port` plus its offset ([§5](#5-the-forwarder)). A profile holds **at most 16 `apt` and
-16 `oci` sources** (the `mirror-setup` limits of `--apt` and `--oci`) and at most one `oci` source
-with `library_prefix` `true`; a profile write breaking a rule is `400 mirror.profile_conflict`. A
+`oci_base_port` plus its offset ([§5](#5-the-forwarder)). A profile holds **at most 16 `apt`,
+16 `oci` and 16 `conda` sources** (the `mirror-setup` limits of `--apt`, `--oci` and `--conda`),
+at most one `oci` source with `library_prefix` `true` and at most one `conda` source per channel
+(a client's `.condarc` maps a channel name to one source); a profile write breaking a rule is
+`400 mirror.profile_conflict`. A
 source write rechecks the profiles holding it against these rules and the coverage rules of
 [§9](#9-prefill), naming the profile in the refusal, and refuses a type change between a type with
 `own_port` and one without while a profile holds the source (its offsets, the clients' listeners
@@ -1259,8 +1674,10 @@ bytes. A request the agent leaves unanswered stays pending until it expires.
 is not known to lack `mirror_serve`; a document carries the section only when the feature is
 declared. The agent's latest `mirror` and `mirror_client` blocks live in gateway memory and win
 over the stored copies (`server_transfer_capabilities.mirror_json`, `mirror_client_json`), which
-serve after a restart. The gateway checks a setup row's `flags` (at most 8, each 1 to 32 bytes of
-`[a-z0-9-]`) and drops a row that breaks them. In the `mirror_client` block it reads
+serve after a restart. The gateway checks a setup row's `flags` (at most 16, each 1 to 32 bytes
+of `[a-z0-9-]`) and drops a row that breaks them, and the block's container environment (at most
+32 `NAME=value` entries, each name matching `^[A-Za-z][A-Za-z0-9_]*$`, so npm's lower-case
+`npm_config_registry` passes), dropping the whole environment when one entry breaks them. In the `mirror_client` block it reads
 `oci_base_port` and a source row's `port` as `0` outside `0`..`65535`, and keeps a source row's
 `code` only as a token of `[a-z0-9_.]` within the token bound (the agent sends
 `mirror.port_unavailable`), dropping it otherwise.
@@ -1328,6 +1745,17 @@ to set as the daemon's mirror, for any other source the rewritten reference
 (`<registry>/<image>` pulled as `127.0.0.1:<port>/<image>`), and "no port available" for a route
 with port `0` (an agent that does not declare `mirror_oci_ports`, or an unusable port).
 
+The phase 4 additions: the prefill editor has a `conda` entry ("Package spec", such as
+`numpy>=1.26`; the channel comes from the profile), an `npm` entry ("Package", such as
+`express@^4` or `@types/node@22`) and a `maven` entry ("Coordinate",
+`groupId:artifactId:version[:packaging[:classifier]]`, no `SNAPSHOT`), each checked against the
+gateway's rule before it is sent. A conda entry shows the profile's target subdir ("Subdir: …")
+when the target carries `conda_subdir`, an npm entry the target platform ("Platform: os/cpu")
+only when the target carries both `npm_os` and `npm_cpu`; the portal assumes no default of its
+own (the gateway fills the descriptor's defaults into a target). The setup commands carry the
+`--conda`, `--npm` and `--maven` flags the gateway builds ([§8](#8-system-setup-mirror-setup));
+the portal adds no toggle for them.
+
 **The cache browser** lists one of the sources the server serves, filtered by a key prefix, page
 by page (Next, Back), with each entry's key, size, origin, kind and an "unverified" mark, and the
 count of matching entries. It requests a listing and polls it every second, at most 30 times,
@@ -1385,12 +1813,89 @@ serves a source. There is no linger.
 - The OCI listeners ([§5](#5-the-forwarder)) are open to local processes and, with container
   access, to containers on the Docker bridges, like the main port; `--containers` makes the
   Docker daemon treat the `docker0` addresses of the OCI ports as insecure (plain HTTP) registries.
-- Prefill lists are administrator input; `uv` and `apt-get` run with the storage agent's rights.
+- **npm, conda and Maven signatures** are the clients' to check, as apt's are. The npm adapter
+  rewrites only `dist.tarball` in a packument and leaves `dist.integrity`, `dist.shasum` and
+  `dist.signatures` unchanged, and serves the registry's `-/npm/v1/keys`, so `npm audit
+  signatures` keeps working against the registry's keys ([§3.11](#311-the-npm-adapter)). Maven
+  `.asc` signatures are passed through and stored unverified: the mirror checks no PGP signature,
+  and Maven itself does not either by default ([§3.12](#312-the-maven-adapter)). conda packages
+  carry no signature the mirror could pass on; repodata is served byte for byte, and every package
+  is checked against the `sha256` of the held repodata ([§3.13](#313-the-conda-adapter)).
+- **SHA-1 where it is all the upstream publishes.** A Maven artifact is checked against its
+  `.sha1` sidecar, the one hash Maven Central publishes for every file, and against `.sha256` only
+  where no `.sha1` exists (its upstream answers `404` or `410`); an old npm version that lists
+  only `shasum` is checked against that SHA-1. SHA-1 is broken for collisions, not for second preimages, so a file that matches the
+  hash its upstream published is the file that upstream published; MD5 is never accepted
+  ([§3.3](#33-the-upstream-fetcher-no-open-proxy)).
+- Prefill lists are administrator input; `uv`, `apt-get`, `npm`, `micromamba` and `mvn` run with
+  the storage agent's rights. `npm` runs with `--ignore-scripts`, `micromamba` only dry-runs and
+  `mvn` only fetches through the dependency plugin; none of them installs anything, and every file
+  they fetch passes the adapter's check.
 
 ## 14. Limits
 
-- **Five types.** The `conda`, `npm` and `maven` types are later phases; so are their tool
-  settings and client files.
+- **npm:** the profile's npm primary is the one registry configured (`registry=`); scoped
+  registries (`@scope:registry`) and further npm sources are not written, and a tarball whose URL
+  is not below the registry's base is not mirrored (its packument link points at
+  `-/op-mirror/not-mirrored`, which answers `404`). `npm audit` and `npm search` are refused
+  (the bulk advisory `POST` and any query); `-/npm/v1/keys` and `-/ping` are served. The parse
+  cache costs about 200 bytes per indexed version, so its bound of 1 000 000 versions (over at
+  most 512 packuments) is about 200 MB of agent memory at its fullest. `/etc/npmrc` is the
+  global config of Debian's and Ubuntu's npm package only (an npm installed elsewhere reads its
+  own prefix's file, which `mirror-setup` does not write, and relies on the user-level `.npmrc`
+  and `npm_config_registry`).
+- **Maven:** only the profile's maven primary is configured, as a mirror of every repository
+  (`mirrorOf *`); a build that needs another repository needs it as a maven source and its own
+  settings. Snapshots (a version ending `SNAPSHOT`, at the version position), directory listings,
+  the root `maven-metadata.xml` and `archetype-catalog.xml` are not served; an artifact whose
+  artifactId ends in `snapshot` has its artifact-level `maven-metadata.xml` refused too, since the
+  path cannot be told from a snapshot version's. Sidecars are kept for good: a sidecar the
+  upstream published wrong and later fixed keeps failing its artifact until the entry is evicted
+  or removed by a cache delete. `.asc` signatures are passed through unverified.
+  `/etc/maven/settings.xml` is written only where a distribution Maven (`/etc/maven`) exists; a
+  Maven unpacked by hand reads `<maven home>/conf/settings.xml`, which `mirror-setup` does not
+  write (the user-level `~/.m2/settings.xml` covers it).
+- **conda:** channel labels (`<channel>/label/<name>`), sharded repodata and `.jlap` patches are
+  not served (clients fall back to the whole repodata), and a channel whose repodata names a
+  CEP-15 `info.base_url` is not supported (warned once per source); `current_repodata.json` is
+  served but never indexed. A plain `repodata.json` over the 256 MiB metadata bound is not
+  served (`502`; clients that read `.zst` are not affected), and the package index then takes the
+  `.bz2` when it fits. A single repodata with more than 3 000 000 package
+  records is indexed as empty, so its packages are not served. An index outlives a refresh of its
+  repodata (the rebuild rule, [§3.13](#313-the-conda-adapter)), so a package the channel has since
+  removed from its repodata is still served while an index built from an older repodata lists it.
+  There is no preset for Anaconda's `defaults` channels (their terms do not allow a one-click
+  mirror); an administrator who may use them adds them as a source.
+- **Prefill of npm, conda and maven** needs the tool on the storage server
+  (`mirror_tool_npm`, `mirror_tool_micromamba`, `mirror_tool_mvn` with a Java runtime) and a
+  Unix-style temporary path: a Windows storage server fails these entries
+  `mirror.prefill_resolve_failed`, since the private tree's path rules refuse `\`. The internal
+  endpoint records at most 20 000 fetches per run; beyond, further fetches are not reported (one
+  warning per run), so a larger npm, conda or maven resolve fills only partly. The real-tool
+  tests of conda (`TestRealCondaPrefill`) and Maven are opt-in and need internet access, so CI
+  does not run them; the npm test runs the real `npm` when one is on `PATH`.
+- **Prefill temporary space:** the private trees live in the temporary directory
+  (`/tmp` by default, RAM-backed tmpfs on many distributions) and need room there. A conda
+  entry's package cache holds libmamba's repodata cache (the decompressed repodata and its
+  `.solv`, several hundred MB for conda-forge's `linux-64` and `noarch`) and is removed right
+  after the entry, so the peak is one entry's cache, not the sum over the run's entries. The maven tree's local repository
+  `repo` keeps a second copy of every artifact the run resolved until the run ends (GBs for large
+  coordinates such as Spark or Hadoop), and npm's `cache` keeps the packuments the run read.
+- **npm and pypi prefill can reach the internet directly for non-registry dependencies.** The
+  top-level spec is registry-only, but a packument fetched through the mirror can declare a
+  dependency as a git repository (`github:user/repo`, `git+https://…`) or a tarball URL; with
+  `--package-lock-only` npm fetches that dependency's manifest itself (a `git ls-remote` or clone
+  with the system `git`, or an HTTPS `GET`), past the mirror and past `mirror_allow_internet`.
+  The entry then fails (its lockfile names a package outside the mirror), but the request has been
+  made. uv's resolve has the same exposure for a PEP 508 direct-URL dependency.
+- **Downgrade below 0.32.2:** an older agent refuses a setup state of version 4, `--remove`
+  included; before downgrading, run `mirror-setup --remove` (or rerun it without `--conda`,
+  `--npm` and `--maven`) with the 0.32.2 binary ([§8](#8-system-setup-mirror-setup)). A WSL distro
+  whose install helper lacks `mirror_conda_npm_maven` gets only pip and uv files; with a profile
+  that holds only conda, npm or maven sources its config row can show `current` although no file
+  of those tools was written, and a helper downgraded below that feature leaves the agent's
+  `.condarc`, `.npmrc` and `settings.xml` in the distro when the mirror client is turned off
+  (reinstall the newer helper or delete them by hand, [§7](#7-wsl-distros)).
 - **apt:** `deb-src` entries and source packages are not served (only binary `Packages` groups
   are indexed, and a twin is `Types: deb`). Only `Packages`, `Translation` and the optional index
   targets cnf `Commands-<arch>` and dep11 `Components-<arch>`, `icons-48x48` and `icons-64x64` are
@@ -1409,7 +1914,8 @@ serves a source. There is no linger.
   its rewritten reference `127.0.0.1:<port>/<image>`. containerd's `hosts.toml` and podman's
   `registries.conf` are not written. Docker Hub's anonymous pull limits apply to the storage
   server's address; a `credential_env` raises them.
-- **Setup:** a profile holds at most 16 `apt` and 16 `oci` sources. `mirror-setup` never restarts
+- **Setup:** a profile holds at most 16 `apt`, 16 `oci` and 16 `conda` sources, one `conda`
+  source per channel. `mirror-setup` never restarts
   Docker, and a `daemon.json` that is not a plain JSON object file is not changed.
 - No sync between storage servers: the `sync` column of `mirror_sources` exists unused (the
   portal shows it read-only as "phase 5, inactive"), and peers share artifacts only through
@@ -1462,7 +1968,14 @@ format (`UNAUTHORIZED`, `DENIED`, `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`, `NAME_INVA
 `TAG_INVALID`, `DIGEST_INVALID`, `UNSUPPORTED`, `UNKNOWN`), the mirror's code, `mirror.miss_offline`
 for a miss offline, in `detail.mirror_code` ([§3.10](#310-the-oci-adapter)). The Hugging Face adapter also passes the hub's own `401`, `403` and `404` with its
 `X-Error-Code` and answers `404 EntryNotFound` only for a listing that ended without the file
-([§3.6](#36-the-huggingface-adapter)). Prefill,
+([§3.6](#36-the-huggingface-adapter)). The `npm`, `maven` and `conda` adapters add **no new
+code**: they answer with the codes above (`mirror.bad_request` for a malformed path or any query,
+`mirror.integrity_unknown` for a file without a usable published hash, `mirror.integrity_failed`,
+`mirror.upstream_failed` for an upstream answer the adapter refuses, `mirror.host_not_allowed`,
+`mirror.space_exhausted`, `mirror.io_failed`, and the miss offline as `404` with
+`X-OP-Mirror: miss-offline`), and plain `404`s for the paths they do not serve
+([§3.11](#311-the-npm-adapter), [§3.12](#312-the-maven-adapter), [§3.13](#313-the-conda-adapter));
+their prefill entries use the existing entry codes ([§9](#9-prefill)). Prefill,
 fills and deletes: see [§9](#9-prefill) (among them `mirror.prefill_host_unsupported` and
 `mirror.prefill_no_platform`) and [§3.5](#35-cache-deletes); cache listings:
 `mirror.config_invalid` and `mirror.bad_response` ([§11](#11-documents-reports-and-budgets)).

@@ -3,7 +3,9 @@
 
 // Package mirrorsetup is the root-only `mirror-setup` subcommand: it points
 // the host's system-wide Python tools at the local mirror forwarder
-// (/etc/pip.conf, /etc/uv/uv.toml), apt at its apt sources
+// (/etc/pip.conf, /etc/uv/uv.toml), conda, npm and Maven at its conda, npm
+// and maven sources (/etc/conda/.condarc, /etc/npmrc,
+// /etc/maven/settings.xml), apt at its apt sources
 // (/etc/apt/sources.list.d/op-ai-mirror.sources, the originals optionally
 // disabled in place) and the Docker daemon at its Docker Hub source
 // (/etc/docker/daemon.json), and records what it did in
@@ -45,14 +47,14 @@ const (
 )
 
 // managedPaths are the only files a state may name (in write order).
-var managedPaths = []string{pipConfPath, uvTomlPath, aptSourcesPath}
+var managedPaths = []string{pipConfPath, uvTomlPath, condarcPath, npmrcPath, mavenSettingsPath, aptSourcesPath}
 
 // pypiPaths are the files of a pypi source (--system-tools), in write order.
 var pypiPaths = []string{pipConfPath, uvTomlPath}
 
 // trackedDirs are the system directories whose creation a state records
 // (and the only ones it may name): /etc itself is never mirror-setup's.
-var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir, dockerDir}
+var trackedDirs = []string{path.Dir(uvTomlPath), path.Dir(condarcPath), aptSourcesDir, dockerDir}
 
 const (
 	// stateVersion is a state without the /etc/environment block;
@@ -64,6 +66,10 @@ const (
 	// stateVersionV3 is a state that records Apt, OCI, Docker or
 	// DockerFile: an agent before them would restore only part of it.
 	stateVersionV3 = 3
+	// stateVersionV4 is a state that records Conda, NPM or Maven: an
+	// agent before them would not handle (and would misreport) that
+	// record, so it refuses the state.
+	stateVersionV4 = 4
 	defaultPort    = 7480
 	minPort        = 1024
 	maxPort        = 65535
@@ -187,6 +193,10 @@ type flags struct {
 	// them that is Docker Hub's (--docker).
 	oci    []ociPort
 	docker string
+	// conda are the --conda channels in the order given; npm and maven the
+	// --npm and --maven sources.
+	conda      []condaChannel
+	npm, maven string
 }
 
 // state is state.json. Paths are host paths (never below Options.Root).
@@ -203,7 +213,8 @@ type state struct {
 	// one).
 	Environment *envEntry `json:"environment,omitempty"`
 	// CreatedDirs are the system directories mirror-setup created for its
-	// files (of trackedDirs: /etc/uv, /etc/apt/sources.list.d, /etc/docker),
+	// files (of trackedDirs: /etc/uv, /etc/conda, /etc/apt/sources.list.d,
+	// /etc/docker),
 	// removed again when empty on restore. Absent in
 	// states of earlier runs.
 	CreatedDirs []string `json:"created_dirs,omitempty"`
@@ -215,6 +226,11 @@ type state struct {
 	OCI        []ociPort    `json:"oci,omitempty"`
 	Docker     string       `json:"docker,omitempty"`
 	DockerFile *dockerState `json:"docker_file,omitempty"`
+	// Conda, NPM and Maven are the --conda, --npm and --maven sources,
+	// recorded with or without --system-tools (their files).
+	Conda []condaChannel `json:"conda,omitempty"`
+	NPM   string         `json:"npm,omitempty"`
+	Maven string         `json:"maven,omitempty"`
 	// Incomplete marks a state whose description (port, flags, sources) the
 	// host does not fully have: every state written while a run is under
 	// way -- restore's journal before its first change, a failed restore's
@@ -253,13 +269,18 @@ const usageText = `usage: server-agent mirror-setup [--port N] [--system-tools] 
                                  [--hf NAME] [--apt NAME=URL[,NAME=URL]]...
                                  [--exclusive] [--apt-ignore-valid-until]
                                  [--oci NAME=PORT[,NAME=PORT]]... [--docker NAME]
+                                 [--conda NAME=CHANNEL[,NAME=CHANNEL]]...
+                                 [--npm NAME] [--maven NAME]
        server-agent mirror-setup --remove
 
 Points the system-wide pip and uv at the local mirror forwarder
 (/etc/pip.conf, /etc/uv/uv.toml; not with --no-pypi) and, with --hf and
 --system-tools, HF_ENDPOINT at its Hugging Face source (a block in
-/etc/environment). Each --apt source (NAME the profile's apt source, URL
-its upstream) gets a twin of every host apt entry for URL in
+/etc/environment). With --system-tools, --conda (NAME the profile's conda
+source, CHANNEL the channel it serves) writes /etc/conda/.condarc, --npm
+NAME /etc/npmrc and --maven NAME /etc/maven/settings.xml (only where
+/etc/maven is a directory). Each --apt source (NAME the profile's apt
+source, URL its upstream) gets a twin of every host apt entry for URL in
 /etc/apt/sources.list.d/op-ai-mirror.sources; --exclusive disables those
 entries in place, --apt-ignore-valid-until adds Check-Valid-Until: no to
 the twins. Each --oci source (NAME the profile's oci source, PORT its
@@ -333,8 +354,8 @@ func checkHost(o Options, f flags) (netip.Addr, error) {
 
 // rawFlags are the flag values validated after parsing.
 type rawFlags struct {
-	extra    string
-	apt, oci listValues
+	extra           string
+	apt, oci, conda listValues
 }
 
 // newFlagSet defines the flags into f and r.
@@ -342,7 +363,7 @@ func newFlagSet(f *flags, r *rawFlags) *flag.FlagSet {
 	fs := flag.NewFlagSet("mirror-setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.IntVar(&f.port, "port", defaultPort, "the forwarder's port (mirror_client_port)")
-	fs.BoolVar(&f.systemTools, "system-tools", false, "write /etc/pip.conf and /etc/uv/uv.toml")
+	fs.BoolVar(&f.systemTools, "system-tools", false, "write /etc/pip.conf and /etc/uv/uv.toml (and the --hf, --conda, --npm and --maven files)")
 	fs.BoolVar(&f.containers, "containers", false, "record container access (needs docker0); with --oci, insecure-registries in daemon.json")
 	fs.BoolVar(&f.remove, "remove", false, "restore the backups and remove the setup")
 	fs.StringVar(&f.pypi, "pypi", "pypi", "the profile's primary pypi source")
@@ -354,6 +375,9 @@ func newFlagSet(f *flags, r *rawFlags) *flag.FlagSet {
 	fs.BoolVar(&f.aptIgnoreValidUntil, "apt-ignore-valid-until", false, "add Check-Valid-Until: no to the mirror's apt entries")
 	fs.Var(&r.oci, "oci", "an oci source and its forwarder port, NAME=PORT (repeatable, comma-separated, at most 16)")
 	fs.StringVar(&f.docker, "docker", "", "the --oci source that is Docker Hub's (registry-mirrors in /etc/docker/daemon.json)")
+	fs.Var(&r.conda, "conda", "a conda source and its channel, NAME=CHANNEL (repeatable, comma-separated, at most 16; /etc/conda/.condarc)")
+	fs.StringVar(&f.npm, "npm", "", "the profile's npm source (/etc/npmrc)")
+	fs.StringVar(&f.maven, "maven", "", "the profile's maven source (/etc/maven/settings.xml)")
 	return fs
 }
 
@@ -387,6 +411,9 @@ func parseArgs(args []string, stdout io.Writer) (flags, error) {
 		return flags{}, err
 	}
 	if err := f.validateOCI(r.oci); err != nil {
+		return flags{}, err
+	}
+	if err := f.validatePkg(r.conda); err != nil {
 		return flags{}, err
 	}
 	return f, nil
@@ -481,7 +508,7 @@ func (s *setup) readState() (*state, error) {
 		return nil, opErr("read the setup state", err)
 	}
 	var st state
-	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || st.Version < stateVersion || st.Version > stateVersionV3 {
+	if len(raw) > maxStateBytes || json.Unmarshal(raw, &st) != nil || st.Version < stateVersion || st.Version > stateVersionV4 {
 		return nil, failErr(msgPrefix + statePath + " is not a setup state of this agent; move it away to start over")
 	}
 	if err := st.validate(); err != nil {
@@ -656,7 +683,26 @@ func (s *setup) removeCreatedDirs(dirs []string) {
 	}
 }
 
+// restoreFile removes the agent's file at e.Path and puts its backup back.
+//
+// When the file's directory is gone (a purged package took /etc/maven, and
+// the agent's file in it, along) the directory is not recreated: the backup
+// stays where it is, in the backup directory, which finishRemove keeps while
+// it holds one, the run says where, and the entry counts as restored, so
+// --remove and later runs complete.
 func (s *setup) restoreFile(e fileEntry) error {
+	dir := path.Dir(e.Path)
+	gone, err := s.dirGone(dir)
+	switch {
+	case err != nil:
+		return err
+	case gone && e.Backup != "" && s.exists(e.Backup):
+		s.say("kept the earlier %s at %s (%s is gone)", e.Path, e.Backup, dir)
+		return nil
+	case gone:
+		s.say("removed %s (%s is gone)", e.Path, dir)
+		return nil
+	}
 	st, err := clientcfg.RemoveManaged(s.abs(e.Path))
 	if err != nil {
 		return err
@@ -728,6 +774,20 @@ func (s *setup) putBack(e fileEntry) error {
 	return s.afterPutBack(e, bk, err)
 }
 
+// dirGone reports whether the directory hostDir no longer exists or is no
+// longer a directory (a link to one counts as one), so nothing of the agent's
+// is left in it and nothing can be put back into it.
+func (s *setup) dirGone(hostDir string) (bool, error) {
+	fi, err := os.Stat(s.abs(hostDir))
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return !fi.IsDir(), nil
+}
+
 // afterPutBack finishes putBack after the link or symlink call returned err.
 func (s *setup) afterPutBack(e fileEntry, bk string, err error) error {
 	switch {
@@ -780,6 +840,7 @@ func (s *setup) apply(f flags) error {
 	if len(f.apt) > 0 {
 		st.Apt = &aptState{Requested: f.apt}
 	}
+	st.recordPkg(f)
 	err := s.applyChanges(st, f)
 	st.Incomplete = err != nil
 	if serr := s.writeState(st, true); serr != nil {
@@ -810,8 +871,9 @@ func (s *setup) applyChanges(st *state, f flags) error {
 	return s.applyDocker(st, f)
 }
 
-// applySystemTools writes pip.conf and uv.toml (only with a pypi source)
-// and the /etc/environment block (only with --hf).
+// applySystemTools writes pip.conf and uv.toml (only with a pypi source),
+// the /etc/environment block (only with --hf), then the conda, npm and
+// Maven files (applyPkgTools).
 func (s *setup) applySystemTools(st *state, f flags) error {
 	if f.pypi != "" {
 		profile := clientcfg.Profile{Host: "127.0.0.1", Port: f.port, PyPI: []clientcfg.PySource{{Name: f.pypi, Primary: true}}}
@@ -830,7 +892,7 @@ func (s *setup) applySystemTools(st *state, f flags) error {
 			return opErr("write "+environmentPath, err)
 		}
 	}
-	return nil
+	return s.applyPkgTools(st, f)
 }
 
 // writeManaged writes one system file. An operator's file there (anything
@@ -999,17 +1061,31 @@ func ensureOne(cur, host string, mode os.FileMode, chmodExisting bool) (made boo
 var mkdir = os.Mkdir
 
 // warnUnsearchable warns when a directory above the system file at hostPath
-// (below Root) is not searchable by other users: non-root pip and uv cannot
-// read the file then. The operator's directory mode is not changed.
+// (below Root) is not searchable by other users: non-root users' tools
+// (pip and uv, conda, npm, Maven) cannot read the file then. The operator's
+// directory mode is not changed.
 func (s *setup) warnUnsearchable(hostPath string) {
 	cur, host := s.o.Root, ""
 	for _, part := range strings.Split(strings.Trim(path.Dir(hostPath), "/"), "/") {
 		cur, host = filepath.Join(cur, part), host+"/"+part
 		if fi, err := os.Stat(cur); err == nil && fi.Mode().Perm()&0o001 == 0 {
-			s.say("warning: %s is not searchable by other users; non-root pip and uv cannot read %s", host, hostPath)
+			s.say("warning: %s is not searchable by other users; non-root %s cannot read %s", host, readersOf(hostPath), hostPath)
 			return
 		}
 	}
+}
+
+// readersOf names the tools that read the system file at hostPath.
+func readersOf(hostPath string) string {
+	switch hostPath {
+	case condarcPath:
+		return "conda"
+	case npmrcPath:
+		return "npm"
+	case mavenSettingsPath:
+		return "Maven"
+	}
+	return "pip and uv"
 }
 
 // testHookWriteState runs first in writeState (final: the run's last state
@@ -1017,9 +1093,10 @@ func (s *setup) warnUnsearchable(hostPath string) {
 var testHookWriteState func(final bool) error
 
 // writeState writes state.json atomically, mode 0644 in a 0755 directory
-// (the agent reads it as its own user): version 3 when it records Apt, OCI,
-// Docker or DockerFile, else version 2 when it records the /etc/environment
-// block, else version 1.
+// (the agent reads it as its own user): version 4 when it records Conda,
+// NPM or Maven, else version 3 when it records Apt, OCI, Docker or
+// DockerFile, else version 2 when it records the /etc/environment block,
+// else version 1.
 // final marks the run's last write; the others are journal writes before a
 // change.
 func (s *setup) writeState(st *state, final bool) error {
@@ -1029,6 +1106,8 @@ func (s *setup) writeState(st *state, final bool) error {
 		}
 	}
 	switch {
+	case len(st.Conda) > 0 || st.NPM != "" || st.Maven != "":
+		st.Version = stateVersionV4
 	case st.Apt != nil || len(st.OCI) > 0 || st.Docker != "" || st.DockerFile != nil:
 		st.Version = stateVersionV3
 	case st.Environment != nil:

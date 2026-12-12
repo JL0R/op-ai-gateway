@@ -1,0 +1,13 @@
+{
+  "info": {"subdir": "linux-64"},
+  "packages": {
+    "zlib-1.3.1-h4ab18f5_1.tar.bz2": {"build": "h4ab18f5_1", "depends": ["libgcc-ng >=12"], "md5": "57d7dc60e9325e3de37ff8dffd18e814", "name": "zlib", "sha256": "e1bc7e37252b8f7ade392793b172a128997e7765e6534e05e76564987f0bdb9b", "size": 26, "version": "1.3.1"}
+  },
+  "packages.conda": {
+    "numpy-2.1.0-py312h1103770_0.conda": {"build": "py312h1103770_0", "depends": ["python >=3.12,<3.13.0a0"], "name": "numpy", "sha256": "922fc85865f4831cd306e4ebe88f20710451b04d6cbc08272dd21a247bd49f86", "size": 25, "version": "2.1.0"},
+    "python-3.12.7-hc5c86c4_0_cpython.conda": {"build": "hc5c86c4_0_cpython", "name": "python", "sha256": "72d5fcdc3a43eda799104a7a6d095e55ec40897af119bf4b5ccc044b0372ea39", "size": 26, "version": "3.12.7"},
+    "nosum-1.0-0.conda": {"build": "0", "md5": "0123456789abcdef0123456789abcdef", "name": "nosum", "size": 1, "version": "1.0"}
+  },
+  "removed": ["old-1.0-0.tar.bz2"],
+  "repodata_version": 1
+}

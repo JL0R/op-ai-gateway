@@ -3192,6 +3192,46 @@ func TestMirrorToolUVMustBeAbsolute(t *testing.T) {
 	}
 }
 
+// TestMirrorToolPathsAbsolute: the npm, mvn and micromamba tool paths must
+// be absolute (a relative one fails startup naming its setting) and are read
+// from the file and, over it, from the environment.
+func TestMirrorToolPathsAbsolute(t *testing.T) {
+	for _, c := range []struct {
+		key, env, rel string
+		field         func(*Config) *string
+	}{
+		{"mirror_tool_npm", "OP_AGENT_MIRROR_TOOL_NPM", "npm", func(c *Config) *string { return &c.MirrorToolNPM }},
+		{"mirror_tool_mvn", "OP_AGENT_MIRROR_TOOL_MVN", "mvn", func(c *Config) *string { return &c.MirrorToolMvn }},
+		{"mirror_tool_micromamba", "OP_AGENT_MIRROR_TOOL_MICROMAMBA", "micromamba", func(c *Config) *string { return &c.MirrorToolMicromamba }},
+	} {
+		cfg := mirrorBase(t)
+		*c.field(&cfg) = c.rel
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), c.key) {
+			t.Errorf("relative %s: Validate() = %v, want an error naming %s", c.key, err, c.key)
+		}
+		abs := "/opt/tools/bin/" + c.rel
+		*c.field(&cfg) = abs
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("absolute %s: Validate() = %v", c.key, err)
+		}
+		path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","`+c.key+`":" `+abs+` "}`)
+		loaded, err := Load([]string{"-config", path}, func(string) string { return "" })
+		if err != nil || *c.field(&loaded) != abs {
+			t.Errorf("file %s: %q, %v; want %s", c.key, *c.field(&loaded), err, abs)
+		}
+		env := func(k string) string {
+			if k == c.env {
+				return "/env/bin/" + c.rel
+			}
+			return ""
+		}
+		loaded, err = Load([]string{"-config", path}, env)
+		if err != nil || *c.field(&loaded) != "/env/bin/"+c.rel {
+			t.Errorf("env %s over file: %q, %v; want /env/bin/%s", c.env, *c.field(&loaded), err, c.rel)
+		}
+	}
+}
+
 func TestMirrorToolAptGetAbsolute(t *testing.T) {
 	c := mirrorBase(t)
 	c.MirrorToolAptGet = "apt-get"

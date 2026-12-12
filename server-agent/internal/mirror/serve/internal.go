@@ -75,6 +75,8 @@ type internalRun struct {
 	// (source, holder, key) once, at most maxRecords; seen indexes them.
 	records []mirror.FetchRecord
 	seen    map[mirror.FetchRecord]bool
+	// capped is set once a record was dropped at maxRecords (warned once).
+	capped bool
 }
 
 // startInternal starts the internal endpoint of a prefill run on an
@@ -234,12 +236,25 @@ func (run *internalRun) record(r *http.Request, a fetchAnswer, source, tail stri
 	}
 	rec := mirror.FetchRecord{Source: source, Holder: a.holder, Key: key}
 	run.mu.Lock()
-	defer run.mu.Unlock()
-	if run.seen[rec] || len(run.records) >= maxRecords {
+	if run.seen[rec] {
+		run.mu.Unlock()
+		return
+	}
+	if len(run.records) >= maxRecords {
+		warn := !run.capped
+		run.capped = true
+		run.mu.Unlock()
+		if warn {
+			// The tool-driven prefill entries (apt, npm, conda, maven)
+			// report what they fetched from these records: from here on
+			// the run's report lacks fetches.
+			run.s.log.Warn("mirror: prefill run reached the internal endpoint's record limit; further fetches are not reported", "run", run.runID, "limit", maxRecords)
+		}
 		return
 	}
 	run.seen[rec] = true
 	run.records = append(run.records, rec)
+	run.mu.Unlock()
 }
 
 // fetched returns a copy of the run's records (the PrefillRunner's

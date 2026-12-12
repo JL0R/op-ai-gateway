@@ -18,7 +18,6 @@ import (
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,11 +65,12 @@ const (
 	bridgePeersTTL = 2 * time.Second
 	// maxSetupStateBytes bounds the native setup state read.
 	maxSetupStateBytes = 64 << 10
-	// setupStateVersion..setupStateVersionV3 are the state.json versions
-	// mirror-setup writes: 3 when the state records apt, oci or Docker, 2
-	// when it records the /etc/environment block, else 1. All are read.
+	// setupStateVersion..setupStateVersionV4 are the state.json versions
+	// mirror-setup writes: 4 when the state records conda, npm or maven, 3
+	// when it records apt, oci or Docker, 2 when it records the
+	// /etc/environment block, else 1. All are read.
 	setupStateVersion   = 1
-	setupStateVersionV3 = 3
+	setupStateVersionV4 = 4
 	// maxContainerEnvEntryLen bounds one container environment entry, the
 	// gateway's bound: a longer entry (hundreds of extra indexes) leaves the
 	// container environment out of the report.
@@ -97,10 +97,11 @@ type Options struct {
 	// cached for bridgePeersTTL, so a new compose network is accepted
 	// within one TTL. nil: LocalBridgePrefixes.
 	BridgePeers func() []netip.Prefix
-	// Home is the agent user's home; pip.conf and uv.toml are written
-	// below it (.config/pip, .config/uv). "": no native config at all
-	// (nothing written or removed, no native config row); the native
-	// environment stays.
+	// Home is the agent user's home; the user-level client config files
+	// (clientcfg.UserFiles: .config/pip/pip.conf, .config/uv/uv.toml,
+	// .condarc, .npmrc, .m2/settings.xml) are written below it. "": no
+	// native config at all (nothing written or removed, no native config
+	// row); the native environment stays.
 	Home string
 	// WSL are the configured WSL distros' helpers.
 	WSL []HelperCaller
@@ -117,8 +118,8 @@ type Options struct {
 
 // envSnapshot is the environment EnvFor reads without a lock: the native
 // entries (nil while inactive) and the distros (lower-case) whose helper
-// listed mirror_env on the last pass that reached it, each with the entries
-// that helper takes: all of them with mirror_env_hf, else the pypi names.
+// listed mirror_env on the last pass that reached it, each with the names
+// that helper takes (wslEnvNames).
 type envSnapshot struct {
 	native []string
 	wsl    map[string][]string
@@ -159,10 +160,13 @@ type Client struct {
 	containerAccess bool
 	profile         clientcfg.Profile
 	pipConf, uvToml []byte
-	native          *sample.MirrorConfigStatus // nil without Home
-	wsl             []*wslState
-	started         bool
-	lo, br          *boundListener
+	// condarc, npmrc and m2Settings are the .condarc, .npmrc and
+	// settings.xml contents (nil: the profile has no such source).
+	condarc, npmrc, m2Settings []byte
+	native                     *sample.MirrorConfigStatus // nil without Home
+	wsl                        []*wslState
+	started                    bool
+	lo, br                     *boundListener
 	// oci are the per-source OCI listeners (oci.go); ociWant the ports the
 	// current document asks for.
 	oci     map[string]*ociBound
@@ -204,8 +208,8 @@ func New(o Options) *Client {
 }
 
 // Apply (re)configures the client from doc.Mirror. A section routes its
-// valid sources with its read key, writes the native pip.conf and uv.toml
-// (or removes the agent's own when the profile has no pypi source), sets
+// valid sources with its read key, writes the native client config files
+// (removing the agent's own one whose source the profile lacks), sets
 // the mirror environment and keeps the listeners up. A nil section stops
 // the listeners, removes the agent's native files and clears the
 // environment. The WSL distros follow on the next WSL pass; their
@@ -219,12 +223,14 @@ func (c *Client) Apply(doc transfer.Document) {
 	if sec == nil {
 		c.active, c.key, c.containerAccess = false, "", false
 		c.profile, c.pipConf, c.uvToml = clientcfg.Profile{}, nil, nil
+		c.condarc, c.npmrc, c.m2Settings = nil, nil, nil
 		c.ociWant, c.aptWant, c.dockerNames = nil, nil, nil
 		c.fwd.configure("", nil)
 	} else {
 		c.active, c.key, c.containerAccess = true, sec.ReadKey, sec.ContainerAccess
 		c.profile = profileOf(sec.Sources, c.o.Port)
 		c.pipConf, c.uvToml = clientcfg.PipConf(c.profile), clientcfg.UVToml(c.profile)
+		c.condarc, c.npmrc, c.m2Settings = clientcfg.Condarc(c.profile), clientcfg.Npmrc(c.profile), clientcfg.MavenSettings(c.profile)
 		c.ociWant = ociWanted(sec.Sources, c.o.OCIBasePort, c.o.Port)
 		c.aptWant, c.dockerNames = setupSourcesOf(sec.Sources)
 		c.fwd.configure(sec.ReadKey, sec.Sources)
@@ -245,12 +251,13 @@ func (c *Client) Apply(doc transfer.Document) {
 // present, its key, container access, profile and file contents.
 func (c *Client) fingerprintLocked() string {
 	b, _ := json.Marshal(struct {
-		Active          bool
-		Key             string
-		ContainerAccess bool
-		Profile         clientcfg.Profile
-		PipConf, UVToml []byte
-	}{c.active, c.key, c.containerAccess, c.profile, c.pipConf, c.uvToml})
+		Active                     bool
+		Key                        string
+		ContainerAccess            bool
+		Profile                    clientcfg.Profile
+		PipConf, UVToml            []byte
+		Condarc, Npmrc, M2Settings []byte
+	}{c.active, c.key, c.containerAccess, c.profile, c.pipConf, c.uvToml, c.condarc, c.npmrc, c.m2Settings})
 	return string(b)
 }
 
@@ -312,10 +319,10 @@ func (c *Client) Env() []string { return c.EnvFor(TargetNative) }
 
 // EnvFor is the mirror environment for target: clientcfg.Env of the current
 // profile for "native"; for "wsl:<distro>" (the forwarder at 127.0.0.1: WSL
-// runs in mirrored networking mode) the same entries when that distro's
-// helper listed mirror_env_hf on the last pass that reached it, only the
-// clientcfg.EnvNamesV1 subset when it lists mirror_env alone, else nil. nil
-// while no section is present. It reads a snapshot and never blocks.
+// runs in mirrored networking mode) the subset that distro's helper takes,
+// by the features it listed on the last pass that reached it
+// (wslEnvNames), nil when it did not list mirror_env. nil while no section
+// is present. It reads a snapshot and never blocks.
 func (c *Client) EnvFor(target string) []string {
 	s := c.env.Load()
 	if s.native == nil {
@@ -343,13 +350,22 @@ func (c *Client) publishEnvLocked() {
 		if !st.known || !slices.Contains(st.features, featureMirrorEnv) {
 			continue
 		}
-		if slices.Contains(st.features, featureMirrorEnvHF) {
-			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNames
-		} else {
-			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNamesV1
-		}
+		s.wsl[strings.ToLower(st.h.Distro())] = wslEnvNames(st.features)
 	}
 	c.env.Store(s)
+}
+
+// wslEnvNames are the environment names a helper with features (mirror_env
+// among them) takes: clientcfg.EnvNames with mirror_conda_npm_maven,
+// clientcfg.EnvNamesHF with mirror_env_hf, else clientcfg.EnvNamesV1.
+func wslEnvNames(features []string) []string {
+	switch {
+	case slices.Contains(features, featureMirrorCondaNPMMaven):
+		return clientcfg.EnvNames
+	case slices.Contains(features, featureMirrorEnvHF):
+		return clientcfg.EnvNamesHF
+	}
+	return clientcfg.EnvNamesV1
 }
 
 // Caps is the client's capability block. It never carries the read key.
@@ -418,12 +434,14 @@ func containerEnv(p clientcfg.Profile, bridge string) []string {
 
 // profileOf is the client profile of sources: the forwarder at
 // 127.0.0.1:port and the pypi sources with a valid name, first of a name
-// only, in profile order. HF and Files are the type's primary source, else
-// the first of the type.
+// only, in profile order. HF, Files, NPM and Maven are the type's primary
+// source, else the first of the type. Conda lists the conda sources whose
+// Config["channel"] is a valid channel, in profile order
+// (clientcfg.Profile.CondaChannels drops repeats).
 func profileOf(sources []transfer.MirrorRouteSource, port int) clientcfg.Profile {
 	p := clientcfg.Profile{Host: "127.0.0.1", Port: port}
 	seen := map[string]bool{}
-	var hf, files storageSource
+	var hf, files, npm, maven storageSource
 	for _, s := range sources {
 		if !clientcfg.ValidSourceName(s.Name) || seen[s.Name] {
 			continue
@@ -436,11 +454,26 @@ func profileOf(sources []transfer.MirrorRouteSource, port int) clientcfg.Profile
 			hf.consider(s)
 		case "files":
 			files.consider(s)
+		case typeConda:
+			if ch := s.Config["channel"]; clientcfg.ValidCondaChannel(ch) {
+				p.Conda = append(p.Conda, clientcfg.CondaChannel{Source: s.Name, Channel: ch})
+			}
+		case typeNPM:
+			npm.consider(s)
+		case typeMaven:
+			maven.consider(s)
 		}
 	}
-	p.HF, p.Files = hf.name, files.name
+	p.HF, p.Files, p.NPM, p.Maven = hf.name, files.name, npm.name, maven.name
 	return p
 }
+
+// The package-manager source types.
+const (
+	typeConda = "conda"
+	typeNPM   = "npm"
+	typeMaven = "maven"
+)
 
 // storageSource picks the primary source of one type: the first flagged
 // Primary, else the first.
@@ -457,12 +490,17 @@ func (c *storageSource) consider(s transfer.MirrorRouteSource) {
 
 // setupFlags are the optional mirror-setup flags a current binary supports:
 // setupFlagsHF of a binary with the hf flag, then setupFlagsAptOCI of one
-// with the apt, oci and docker flags.
-func setupFlags() []string { return append(setupFlagsHF(), setupFlagsAptOCI()...) }
+// with the apt, oci and docker flags, then setupFlagsPkg of one with the
+// conda, npm and maven flags.
+func setupFlags() []string {
+	return append(append(setupFlagsHF(), setupFlagsAptOCI()...), setupFlagsPkg()...)
+}
 
 func setupFlagsHF() []string { return []string{"hf", "no-pypi"} }
 
 func setupFlagsAptOCI() []string { return []string{flagApt, flagOCI, flagDocker} }
+
+func setupFlagsPkg() []string { return []string{flagConda, flagNPM, flagMaven} }
 
 // The mirror-setup flags whose parts setupMatches compares only for a
 // target that has them.
@@ -470,6 +508,9 @@ const (
 	flagApt    = "apt"
 	flagOCI    = "oci"
 	flagDocker = "docker"
+	flagConda  = "conda"
+	flagNPM    = "npm"
+	flagMaven  = "maven"
 )
 
 // typeApt is the apt source type.
@@ -496,34 +537,47 @@ func setupSourcesOf(sources []transfer.MirrorRouteSource) (apt []setupApt, docke
 	return apt, docker
 }
 
-// writeNative writes (or, without content, removes) the native pip.conf and
-// uv.toml below Home (set) and returns the native config status.
+// writeNative writes (or, without content, removes) the native user-level
+// client config files (clientcfg.UserFiles below Home, which is set) and
+// returns the native config status.
 func (c *Client) writeNative() sample.MirrorConfigStatus {
-	targets := []struct {
-		name, path string
-		content    []byte
-	}{
-		{"pip.conf", filepath.Join(c.o.Home, ".config", "pip", "pip.conf"), c.pipConf},
-		{"uv.toml", filepath.Join(c.o.Home, ".config", "uv", "uv.toml"), c.uvToml},
-	}
+	targets := clientcfg.UserFiles(c.o.Home)
 	files := make([]clientcfg.FileStatus, 0, len(targets))
 	var failed error
 	for _, f := range targets {
 		var st clientcfg.FileState
 		var err error
-		if f.content == nil {
-			st, err = clientcfg.RemoveManaged(f.path)
+		if content := c.contentLocked(f.Name); content == nil {
+			st, err = clientcfg.RemoveManaged(f.Path)
 		} else {
-			st, err = clientcfg.WriteManaged(f.path, f.content)
+			st, err = clientcfg.WriteManaged(f.Path, content)
 		}
 		if err != nil {
-			slog.Warn("mirror client: writing the client config failed", "file", f.name, "error", err)
+			slog.Warn("mirror client: writing the client config failed", "file", f.Name, "error", err)
 			failed = err
 			continue
 		}
-		files = append(files, clientcfg.FileStatus{Name: f.name, State: st})
+		files = append(files, clientcfg.FileStatus{Name: f.Name, State: st})
 	}
 	return configStatus(TargetNative, files, failed)
+}
+
+// contentLocked is the current content of the clientcfg.UserFiles file
+// name (nil: none, the file is removed). Called with c.mu held.
+func (c *Client) contentLocked(name string) []byte {
+	switch name {
+	case clientcfg.FilePipConf:
+		return c.pipConf
+	case clientcfg.FileUVToml:
+		return c.uvToml
+	case clientcfg.FileCondarc:
+		return c.condarc
+	case clientcfg.FileNpmrc:
+		return c.npmrc
+	case clientcfg.FileMavenSettings:
+		return c.m2Settings
+	}
+	return nil
 }
 
 // configStatus is a target's config status from its file outcomes: failed
@@ -582,6 +636,10 @@ type setupState struct {
 	} `json:"apt"`
 	OCI    []setupOCI `json:"oci"`
 	Docker string     `json:"docker"`
+	// Conda, NPM and Maven are the --conda, --npm and --maven records.
+	Conda []setupConda `json:"conda"`
+	NPM   string       `json:"npm"`
+	Maven string       `json:"maven"`
 	// Incomplete is set on every state mirror-setup writes while a run is
 	// under way and on the state of a run that failed (restore or apply):
 	// the host does not fully have the recorded setup, so it is outdated
@@ -601,11 +659,17 @@ type setupOCI struct {
 	Port int    `json:"port"`
 }
 
+// setupConda is one conda channel of a setup: its source name and channel.
+type setupConda struct {
+	Name    string `json:"name"`
+	Channel string `json:"channel"`
+}
+
 // setupWant is what a current mirror-setup has written for the client's
 // document: the port, and with a mirror section (Known) the profile's pypi
 // primary, its extras in order, container access, the apt sources, the oci
-// ports and the Docker Hub source, the values of the command the portal
-// prints.
+// ports, the Docker Hub source and the conda, npm and maven sources, the
+// values of the command the portal prints.
 type setupWant struct {
 	Port       int
 	Known      bool
@@ -623,6 +687,12 @@ type setupWant struct {
 	Apt    []setupApt
 	OCI    []setupOCI
 	Docker string
+	// Conda, NPM and Maven are only set for a target whose mirror-setup
+	// supports the conda, npm and maven flags: the profile's conda
+	// channels (clientcfg.Profile.CondaChannels) and its npm and maven
+	// primaries.
+	Conda      []setupConda
+	NPM, Maven string
 }
 
 // setupWantLocked is setupWant for the current state. Called with c.mu
@@ -636,6 +706,10 @@ func (c *Client) setupWantLocked() setupWant {
 	w.HF = c.profile.HF
 	w.Containers = c.containerAccess
 	w.Apt = slices.Clone(c.aptWant)
+	for _, ch := range c.profile.CondaChannels() {
+		w.Conda = append(w.Conda, setupConda{Name: ch.Source, Channel: ch.Channel})
+	}
+	w.NPM, w.Maven = c.profile.NPM, c.profile.Maven
 	for _, p := range c.ociPortsConfiguredLocked() {
 		w.OCI = append(w.OCI, setupOCI(p))
 		if w.Docker == "" && slices.Contains(c.dockerNames, p.Name) {
@@ -646,7 +720,7 @@ func (c *Client) setupWantLocked() setupWant {
 }
 
 // setupStatus is a target's setup status from its state file: absent
-// without one (raw nil), unknown when it is not a version 1..3 state
+// without one (raw nil), unknown when it is not a version 1..4 state
 // object, outdated when it is marked incomplete (a run failed or was killed
 // part way) or what it recorded no longer matches want (setupMatches), else
 // current.
@@ -656,7 +730,7 @@ func setupStatus(target, binary string, raw []byte, want setupWant, flags []stri
 		return row
 	}
 	var s setupState
-	if err := json.Unmarshal(raw, &s); err != nil || s.Version < setupStateVersion || s.Version > setupStateVersionV3 {
+	if err := json.Unmarshal(raw, &s); err != nil || s.Version < setupStateVersion || s.Version > setupStateVersionV4 {
 		row.State = setupUnknown
 		return row
 	}
@@ -671,8 +745,9 @@ func setupStatus(target, binary string, raw []byte, want setupWant, flags []stri
 // setupMatches reports whether a recorded setup still fits the document:
 // the same port; and with a mirror section, the same container access, the
 // same pypi sources (pypiMatches) and, for a target whose mirror-setup has
-// the flags (flags), the same apt sources (aptMatches) and oci ports and
-// Docker source (ociMatches). An absent recorded list reads as empty.
+// the flags (flags), the same apt sources (aptMatches), oci ports and
+// Docker source (ociMatches) and conda, npm and maven sources
+// (pkgMatches). An absent recorded list reads as empty.
 func setupMatches(s setupState, want setupWant, flags []string) bool {
 	if s.Port != want.Port {
 		return false
@@ -680,7 +755,8 @@ func setupMatches(s setupState, want setupWant, flags []string) bool {
 	if !want.Known {
 		return true
 	}
-	return s.Containers == want.Containers && pypiMatches(s, want) && aptMatches(s, want, flags) && ociMatches(s, want, flags)
+	return s.Containers == want.Containers && pypiMatches(s, want) && aptMatches(s, want, flags) &&
+		ociMatches(s, want, flags) && pkgMatches(s, want, flags)
 }
 
 // pypiMatches: when the system tools were set up, the same pypi primary,
@@ -711,6 +787,22 @@ func ociMatches(s setupState, want setupWant, flags []string) bool {
 		return false
 	}
 	return !slices.Contains(flags, flagDocker) || s.Docker == want.Docker
+}
+
+// pkgMatches: when the system tools were set up, per flag present, the
+// same conda channels (source and channel, in the same order), npm source
+// and maven source (the system files name them, as pypiMatches).
+func pkgMatches(s setupState, want setupWant, flags []string) bool {
+	if !s.SystemTools {
+		return true
+	}
+	if slices.Contains(flags, flagConda) && !slices.Equal(s.Conda, want.Conda) {
+		return false
+	}
+	if slices.Contains(flags, flagNPM) && s.NPM != want.NPM {
+		return false
+	}
+	return !slices.Contains(flags, flagMaven) || s.Maven == want.Maven
 }
 
 // reconcileLocked brings the listeners to the wanted state: the loopback

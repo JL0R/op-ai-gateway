@@ -25,16 +25,21 @@ const maxSetupStateBytes = 64 << 10
 // maxClientConfigBytes bounds each file mirror-config writes.
 const maxClientConfigBytes = 64 << 10
 
-// cmdMirrorConfig: header {"pip_conf":"...","uv_toml":"..."} or
-// {"remove":true}. Writes $HOME/.config/pip/pip.conf and
-// $HOME/.config/uv/uv.toml of the running user with clientcfg.WriteManaged
-// (each content must be clientcfg.Managed, so the agent keeps owning what it
-// writes), or removes them with clientcfg.RemoveManaged. A file the user
-// owns is never touched. It takes no --root and ignores the one
-// WSLTarget.Call adds.
+// cmdMirrorConfig: header {"pip_conf","uv_toml","condarc","npmrc",
+// "m2_settings"} (any non-empty subset) or {"remove":true}. Handles the
+// user-level client config files of the running user (clientcfg.UserFiles
+// below $HOME: .config/pip/pip.conf, .config/uv/uv.toml, .condarc, .npmrc,
+// .m2/settings.xml): a file with content is written with
+// clientcfg.WriteManaged (each content must be clientcfg.Managed, so the
+// agent keeps owning what it writes), a file without one (and every file on
+// remove) is removed with clientcfg.RemoveManaged. A file the user owns is
+// never touched. An older agent's pip_conf and uv_toml header stays valid:
+// the three newer files are then removed if they are the agent's. It takes
+// no --root and ignores the one WSLTarget.Call adds.
 //
-// Answers {"files":[{"name":"pip.conf","state"},{"name":"uv.toml","state"}],
-// "setup":<the setup state, or null>}: the state file of mirror-setup
+// Answers {"files":[{"name","state"}, ...],"setup":<the setup state, or
+// null>}, the files in clientcfg.UserFiles order (pip.conf, uv.toml,
+// .condarc, .npmrc, settings.xml), the setup the state file of mirror-setup
 // verbatim when it is valid JSON, else null. Each file is attempted on its
 // own; when one fails the answer is copy.io_failed carrying "files" (the
 // states of the files that succeeded), "failed" (the names of those that did
@@ -52,28 +57,22 @@ func cmdMirrorConfig(_ *opts, stdin io.Reader) (answer, error) {
 	if err != nil {
 		return nil, err
 	}
-	targets := []struct {
-		name, path string
-		content    string
-	}{
-		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf"), h.PipConf},
-		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml"), h.UVToml},
-	}
+	targets := clientcfg.UserFiles(home)
 	files := make([]clientcfg.FileStatus, 0, len(targets))
 	var failed []string
 	for _, f := range targets {
 		var st clientcfg.FileState
 		var err error
-		if h.Remove {
-			st, err = clientcfg.RemoveManaged(f.path)
+		if content := h.content(f.Name); h.Remove || content == "" {
+			st, err = clientcfg.RemoveManaged(f.Path)
 		} else {
-			st, err = clientcfg.WriteManaged(f.path, []byte(f.content))
+			st, err = clientcfg.WriteManaged(f.Path, []byte(content))
 		}
 		if err != nil {
-			failed = append(failed, f.name)
+			failed = append(failed, f.Name)
 			continue
 		}
-		files = append(files, clientcfg.FileStatus{Name: f.name, State: st})
+		files = append(files, clientcfg.FileStatus{Name: f.Name, State: st})
 	}
 	ans := answer{"files": files, "setup": readSetupState()}
 	if len(failed) > 0 {
@@ -83,19 +82,22 @@ func cmdMirrorConfig(_ *opts, stdin io.Reader) (answer, error) {
 	return ans, nil
 }
 
-// checkMirrorConfig requires either remove alone or both contents, each
-// clientcfg.Managed and at most maxClientConfigBytes long.
+// checkMirrorConfig requires either remove alone or at least one non-empty
+// content, each non-empty one clientcfg.Managed and at most
+// maxClientConfigBytes long.
 func checkMirrorConfig(h mirrorConfigHeader) error {
-	if h.Remove {
-		if h.PipConf != "" || h.UVToml != "" {
+	given := 0
+	for _, c := range h.contents() {
+		if c == "" {
+			continue
+		}
+		if h.Remove || !clientcfg.Managed([]byte(c)) || len(c) > maxClientConfigBytes {
 			return fail(CodeBadArgs)
 		}
-		return nil
+		given++
 	}
-	for _, c := range []string{h.PipConf, h.UVToml} {
-		if !clientcfg.Managed([]byte(c)) || len(c) > maxClientConfigBytes {
-			return fail(CodeBadArgs)
-		}
+	if !h.Remove && given == 0 {
+		return fail(CodeBadArgs)
 	}
 	return nil
 }

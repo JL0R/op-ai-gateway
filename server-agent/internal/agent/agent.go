@@ -600,7 +600,15 @@ import (
 // (recorded in created_dirs) when docker0 shows Docker is installed and it
 // is not the snap package, so such a host converges. This is the ONE bump
 // for the branch. No agent.Features entry is added.
-const Version = "0.32.1"
+//
+// 0.32.1 -> 0.32.2 is the single bump for the storage mirror's fourth phase
+// (the conda, npm and maven source types; the settings mirror_tool_npm,
+// mirror_tool_mvn and mirror_tool_micromamba; the client files .condarc,
+// .npmrc and settings.xml and the environment for them; the mirror-setup
+// flags conda, npm and maven). PATCH: agent.Features gains no entry; the
+// gateway negotiates the new types by their descriptors, the tools by the
+// tools block and the setup parts by the setup row's flags.
+const Version = "0.32.2"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

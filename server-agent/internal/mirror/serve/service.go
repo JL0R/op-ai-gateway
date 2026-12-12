@@ -55,10 +55,14 @@ const (
 	kindStorage = "storage"
 )
 
-// The prefill tool keys: uv for the pypi type, apt-get for apt.
+// The prefill tool keys: uv for the pypi type, apt-get for apt, npm for
+// npm, mvn for maven and micromamba for conda.
 const (
-	toolUV     = "uv"
-	toolAptGet = "apt-get"
+	toolUV         = "uv"
+	toolAptGet     = "apt-get"
+	toolNPM        = "npm"
+	toolMvn        = "mvn"
+	toolMicromamba = "micromamba"
 )
 
 // Options configure a Service.
@@ -75,6 +79,10 @@ type Options struct {
 	// ToolAptGet is the absolute path of apt-get (mirror_tool_apt_get; "" =
 	// none). It is usable only on a Debian-family host.
 	ToolAptGet string
+	// ToolNPM, ToolMvn and ToolMicromamba are the absolute paths of npm
+	// (mirror_tool_npm), mvn (mirror_tool_mvn) and micromamba
+	// (mirror_tool_micromamba); "" = none.
+	ToolNPM, ToolMvn, ToolMicromamba string
 	// DebianFamily reports whether the host is Debian-family; nil means
 	// mirror.DebianFamily (its /etc/os-release).
 	DebianFamily func() bool
@@ -340,6 +348,12 @@ func (s *Service) toolUsable(tool string) bool {
 		return regularFileAt(s.opts.ToolUV)
 	case toolAptGet:
 		return regularFileAt(s.opts.ToolAptGet) && s.opts.DebianFamily()
+	case toolNPM:
+		return regularFileAt(s.opts.ToolNPM)
+	case toolMvn:
+		return regularFileAt(s.opts.ToolMvn)
+	case toolMicromamba:
+		return regularFileAt(s.opts.ToolMicromamba)
 	}
 	return false
 }

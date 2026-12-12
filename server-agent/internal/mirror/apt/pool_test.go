@@ -39,7 +39,7 @@ func TestPoolCacheBound(t *testing.T) {
 			t.Fatalf("index of %s: %+v", step.key, idx)
 		}
 	}
-	if n := st.pools.parsed.Load(); n != 3 {
+	if n := st.poolsParsed.Load(); n != 3 {
 		t.Fatalf("parsed %d, want 3 (the first file evicted by the second)", n)
 	}
 	if st.packagesIndex(ctx, env, ByHashKey("noble", binDir, sha([]byte("none"))), "Packages", upA) != nil {

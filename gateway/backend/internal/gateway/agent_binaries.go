@@ -786,6 +786,23 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // apt prefill entries fail until it is set.
   "mirror_tool_apt_get": "",
 
+  // Absolute path of the npm binary npm prefill runs. File or environment
+  // only (OP_AGENT_MIRROR_TOOL_NPM), no flag. Empty (the default) means
+  // none: npm prefill entries fail until it is set.
+  "mirror_tool_npm": "",
+
+  // Absolute path of the mvn binary maven prefill runs (it needs a Java
+  // runtime: the agent's JAVA_HOME when it is an absolute path, else java
+  // on the system PATH). File or environment only
+  // (OP_AGENT_MIRROR_TOOL_MVN), no flag. Empty (the default) means none:
+  // maven prefill entries fail until it is set.
+  "mirror_tool_mvn": "",
+
+  // Absolute path of the micromamba binary conda prefill runs. File or
+  // environment only (OP_AGENT_MIRROR_TOOL_MICROMAMBA), no flag. Empty (the
+  // default) means none: conda prefill entries fail until it is set.
+  "mirror_tool_micromamba": "",
+
   // Run the mirror client: a local forwarder that routes pip and uv to the
   // storage servers' mirror. File or environment only
   // (OP_AGENT_MIRROR_CLIENT), no flag. false (the default) means no

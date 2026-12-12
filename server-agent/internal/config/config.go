@@ -338,19 +338,25 @@ type Config struct {
 	// document's retention cap applies too). MirrorToolUV is the absolute
 	// path of the uv binary pypi prefill runs (empty = none);
 	// MirrorToolAptGet the absolute path of the apt-get binary apt prefill
-	// runs (empty = none; usable only on a Debian-family host).
+	// runs (empty = none; usable only on a Debian-family host);
+	// MirrorToolNPM, MirrorToolMvn and MirrorToolMicromamba the absolute
+	// paths of the npm, mvn and micromamba binaries npm, maven and conda
+	// prefill run (empty = none).
 	// MirrorClient is the local opt-in for the mirror client (the
 	// forwarder); MirrorClientPort is its port on loopback (and on the
 	// docker0 bridge with container access), default 7480, 1024..65535.
 	// Operator-only like the storage settings: file or environment only, no
 	// flag form.
-	MirrorDir           string
-	MirrorAllowInternet bool
-	MirrorMaxBytes      int64
-	MirrorToolUV        string
-	MirrorToolAptGet    string
-	MirrorClient        bool
-	MirrorClientPort    int
+	MirrorDir            string
+	MirrorAllowInternet  bool
+	MirrorMaxBytes       int64
+	MirrorToolUV         string
+	MirrorToolAptGet     string
+	MirrorToolNPM        string
+	MirrorToolMvn        string
+	MirrorToolMicromamba string
+	MirrorClient         bool
+	MirrorClientPort     int
 	// MirrorClientOCIBasePort is the first port of the per-source OCI
 	// listeners (mirror_client_oci_base_port): an oci source whose route
 	// carries a port offset listens on 127.0.0.1 (and the bridge) at
@@ -627,12 +633,15 @@ type fileConfig struct {
 	// MirrorAllowInternet and MirrorClient: pointer bools so env > file >
 	// default works; MirrorMaxBytes and MirrorClientPort: pointers so an
 	// explicit 0 is told from an absent key.
-	MirrorAllowInternet *bool  `json:"mirror_allow_internet"`
-	MirrorMaxBytes      *int64 `json:"mirror_max_bytes"`
-	MirrorToolUV        string `json:"mirror_tool_uv"`
-	MirrorToolAptGet    string `json:"mirror_tool_apt_get"`
-	MirrorClient        *bool  `json:"mirror_client"`
-	MirrorClientPort    *int   `json:"mirror_client_port"`
+	MirrorAllowInternet  *bool  `json:"mirror_allow_internet"`
+	MirrorMaxBytes       *int64 `json:"mirror_max_bytes"`
+	MirrorToolUV         string `json:"mirror_tool_uv"`
+	MirrorToolAptGet     string `json:"mirror_tool_apt_get"`
+	MirrorToolNPM        string `json:"mirror_tool_npm"`
+	MirrorToolMvn        string `json:"mirror_tool_mvn"`
+	MirrorToolMicromamba string `json:"mirror_tool_micromamba"`
+	MirrorClient         *bool  `json:"mirror_client"`
+	MirrorClientPort     *int   `json:"mirror_client_port"`
 
 	MirrorClientOCIBasePort *int `json:"mirror_client_oci_base_port"`
 
@@ -795,6 +804,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		MirrorMaxBytes:                resolveOptInt64(getenv("OP_AGENT_MIRROR_MAX_BYTES"), file.MirrorMaxBytes, 0),
 		MirrorToolUV:                  resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_UV"), file.MirrorToolUV),
 		MirrorToolAptGet:              resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_APT_GET"), file.MirrorToolAptGet),
+		MirrorToolNPM:                 resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_NPM"), file.MirrorToolNPM),
+		MirrorToolMvn:                 resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MVN"), file.MirrorToolMvn),
+		MirrorToolMicromamba:          resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MICROMAMBA"), file.MirrorToolMicromamba),
 		MirrorClient:                  resolveBool(false, false, getenv("OP_AGENT_MIRROR_CLIENT"), file.MirrorClient),
 		MirrorClientPort:              resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_PORT"), file.MirrorClientPort, DefaultMirrorClientPort),
 		MirrorClientOCIBasePort:       resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT"), file.MirrorClientOCIBasePort, DefaultMirrorClientOCIBasePort),
@@ -1738,6 +1750,9 @@ func (c Config) Validate() error {
 		{"mirror_dir", c.MirrorDir},
 		{"mirror_tool_uv", c.MirrorToolUV},
 		{"mirror_tool_apt_get", c.MirrorToolAptGet},
+		{"mirror_tool_npm", c.MirrorToolNPM},
+		{"mirror_tool_mvn", c.MirrorToolMvn},
+		{"mirror_tool_micromamba", c.MirrorToolMicromamba},
 	} {
 		if d.value != "" && !filepath.IsAbs(d.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)

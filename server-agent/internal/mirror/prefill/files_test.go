@@ -151,7 +151,7 @@ func TestFilesSpecInvalid(t *testing.T) {
 func TestPrefillDispatchesByType(t *testing.T) {
 	e := newRouted(t)
 	pr := filesRun(`{"url":"https://github.com/o/r/a"}`)
-	pr.Entries = append(pr.Entries, transfer.MirrorPrefillEntry{Index: 1, Type: "npm", Spec: "x"})
+	pr.Entries = append(pr.Entries, transfer.MirrorPrefillEntry{Index: 1, Type: "cargo", Spec: "x"})
 	e.set("gh/o/r/a", answer{})
 	res, _ := run(t, newHTTPRunner(), pr, e.base())
 	if entryOf(t, res, 0).State != "ok" {

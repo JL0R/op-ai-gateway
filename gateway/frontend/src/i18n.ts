@@ -5465,6 +5465,23 @@ const de = {
   mirrorPrefillOciImageHelp: 'Image-Referenz [Registry/]Name[:Tag|@sha256:Digest]',
   mirrorPrefillOciImageInvalid: 'Keine gültige Image-Referenz',
   mirrorPrefillOciPlatform: (a: string) => `Plattform: ${a}`,
+  mirrorPrefillCondaSpec: 'Paket-Spec',
+  mirrorPrefillCondaSpecHelp:
+    'Eine Paket-Spec wie numpy>=1.26 oder pytorch 2.5.*; der Kanal kommt aus dem Profil.',
+  mirrorPrefillCondaSpecInvalid:
+    'Keine gültige conda-Spec (Name in Kleinbuchstaben, optional Version und Build; kein Kanal)',
+  mirrorPrefillCondaSubdir: (a: string) => `Subdir: ${a}`,
+  mirrorPrefillNpmSpec: 'Paket',
+  mirrorPrefillNpmSpecHelp:
+    'Ein Paket mit optionalem Versionsbereich, z. B. express@^4 oder @types/node@22.',
+  mirrorPrefillNpmSpecInvalid:
+    'Kein gültiges npm-Paket (Name oder @scope/name, optional @Versionsbereich)',
+  mirrorPrefillNpmPlatform: (os: string, cpu: string) => `Plattform: ${os}/${cpu}`,
+  mirrorPrefillMavenCoordinate: 'Koordinate',
+  mirrorPrefillMavenCoordinateHelp:
+    'groupId:artifactId:version, optional :packaging:classifier; keine SNAPSHOT-Versionen.',
+  mirrorPrefillMavenCoordinateInvalid:
+    'Keine gültige Maven-Koordinate (groupId:artifactId:version[:packaging[:classifier]], kein SNAPSHOT)',
   mirrorProfilePortOffset: (a: number) => `Port +${a} (relativ zum OCI-Basisport)`,
   mirrorPrefillUrlHttps: 'Die URL muss mit https:// beginnen',
   mirrorRepoTypeModel: 'Modell',
@@ -10538,6 +10555,23 @@ const en: PortalMessages = {
   mirrorPrefillOciImageHelp: 'Image reference [registry/]name[:tag|@sha256:digest]',
   mirrorPrefillOciImageInvalid: 'Not a valid image reference',
   mirrorPrefillOciPlatform: (a: string) => `Platform: ${a}`,
+  mirrorPrefillCondaSpec: 'Package spec',
+  mirrorPrefillCondaSpecHelp:
+    'A package spec such as numpy>=1.26 or pytorch 2.5.*; the channel comes from the profile.',
+  mirrorPrefillCondaSpecInvalid:
+    'Not a valid conda spec (lower-case name, optional version and build; no channel)',
+  mirrorPrefillCondaSubdir: (a: string) => `Subdir: ${a}`,
+  mirrorPrefillNpmSpec: 'Package',
+  mirrorPrefillNpmSpecHelp:
+    'A package with an optional version range, such as express@^4 or @types/node@22.',
+  mirrorPrefillNpmSpecInvalid:
+    'Not a valid npm package (name or @scope/name, optional @version range)',
+  mirrorPrefillNpmPlatform: (os: string, cpu: string) => `Platform: ${os}/${cpu}`,
+  mirrorPrefillMavenCoordinate: 'Coordinate',
+  mirrorPrefillMavenCoordinateHelp:
+    'groupId:artifactId:version, optionally :packaging:classifier; no SNAPSHOT versions.',
+  mirrorPrefillMavenCoordinateInvalid:
+    'Not a valid Maven coordinate (groupId:artifactId:version[:packaging[:classifier]], no SNAPSHOT)',
   mirrorProfilePortOffset: (a: number) => `port +${a} (relative to the OCI base port)`,
   mirrorPrefillUrlHttps: 'The URL must start with https://',
   mirrorRepoTypeModel: 'Model',

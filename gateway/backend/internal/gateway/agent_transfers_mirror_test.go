@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -265,7 +266,9 @@ func TestValidMirrorClientCapsContainerEnv(t *testing.T) {
 	for what, env := range map[string]string{
 		"no name":     `["=x"]`,
 		"no equals":   `["PIP_INDEX_URL"]`,
-		"lower name":  `["pip=x"]`,
+		"digit first": `["1A=x"]`,
+		"underscore":  `["_A=x"]`,
+		"hyphen":      `["A-B=x"]`,
 		"newline":     `["A=b\nB=c"]`,
 		"too long":    `["A=` + strings.Repeat("x", maxMirrorClientEnvEntryLen) + `"]`,
 		"too many":    `[` + strings.Join(tooMany, ",") + `]`,
@@ -394,21 +397,24 @@ func TestDiskKindStorageMirrorAccepted(t *testing.T) {
 	}
 }
 
-// TestValidMirrorClientSetupFlags: a setup row's flags are at most 8 tokens
+// TestValidMirrorClientSetupFlags: a setup row's flags are at most 16 tokens
 // of 1..32 bytes of [a-z0-9-] (the portal turns them into command-line
 // flags); a row breaking that is dropped.
 func TestValidMirrorClientSetupFlags(t *testing.T) {
 	row := func(flags []string) portal.MirrorSetupStatus {
 		return portal.MirrorSetupStatus{Target: "native", Binary: "/opt/agent", State: "current", Flags: flags}
 	}
-	eight := []string{"hf", "no-pypi", "a", "b", "c", "d", "e", strings.Repeat("z", 32)}
-	for _, flags := range [][]string{nil, {}, {"hf", "no-pypi"}, eight} {
+	full := []string{"hf", "no-pypi", strings.Repeat("z", 32)}
+	for i := len(full); i < maxMirrorClientSetupFlags; i++ {
+		full = append(full, "f"+strconv.Itoa(i))
+	}
+	for _, flags := range [][]string{nil, {}, {"hf", "no-pypi"}, full} {
 		if !validMirrorClientSetup(row(flags)) {
 			t.Errorf("flags %q refused", flags)
 		}
 	}
 	for _, flags := range [][]string{
-		append(slices.Clone(eight), "f"),
+		append(slices.Clone(full), "over"),
 		{""},
 		{strings.Repeat("z", 33)},
 		{"HF"},
@@ -562,5 +568,34 @@ func TestMirrorClientCapsOCIBounds(t *testing.T) {
 	c, ok = validMirrorClientCaps(json.RawMessage(`{"port":7480,"oci_base_port":7580,"sources":[],"config":[],"setup":[]}`))
 	if !ok || c.OCIBasePort != 7580 {
 		t.Fatalf("oci_base_port in range = %d ok=%v", c.OCIBasePort, ok)
+	}
+}
+
+// TestMirrorClientCapsPackageBounds: the agent reports up to 17 container
+// environment entries (clientcfg.EnvNames, the lower-case npm_config_registry
+// included) and eight setup flags; both fit, 33 entries do not.
+func TestMirrorClientCapsPackageBounds(t *testing.T) {
+	entries := make([]string, 0, 33)
+	entries = append(entries, `"npm_config_registry=http://172.17.0.1:7480/npmjs/"`)
+	for i := range 16 {
+		entries = append(entries, `"OP_MIRROR_X`+strconv.Itoa(i)+`=http://172.17.0.1:7480/x/"`)
+	}
+	block := func(env []string) string {
+		return `{"port":7480,"bridge_addr":"172.17.0.1","container_env":[` + strings.Join(env, ",") + `],"sources":[],"config":[],` +
+			`"setup":[{"target":"native","binary":"/opt/agent","state":"current","flags":["hf","no-pypi","apt","oci","docker","conda","npm","maven"]}]}`
+	}
+	c, ok := validMirrorClientCaps(json.RawMessage(block(entries)))
+	if !ok || len(c.ContainerEnv) != 17 || c.ContainerEnv[0] != "npm_config_registry=http://172.17.0.1:7480/npmjs/" {
+		t.Fatalf("17 entries = %q ok=%v", c.ContainerEnv, ok)
+	}
+	if len(c.Setup) != 1 || len(c.Setup[0].Flags) != 8 {
+		t.Fatalf("setup row with eight flags = %+v", c.Setup)
+	}
+	for len(entries) < 33 {
+		entries = append(entries, `"A=b"`)
+	}
+	c, ok = validMirrorClientCaps(json.RawMessage(block(entries)))
+	if !ok || c.ContainerEnv != nil {
+		t.Fatalf("33 entries = %q ok=%v, want the environment dropped", c.ContainerEnv, ok)
 	}
 }

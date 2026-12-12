@@ -87,12 +87,15 @@ lists have no flag form (env, comma-separated, or the file), and
 | `OP_AGENT_STORAGE_HF_ENDPOINT` | — (file/env only) | `storage_hf_endpoint` | `https://huggingface.co` | Hugging Face base URL for storage downloads; must be an absolute http(s) URL without credentials, query or fragment. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | — (file/env only) | `storage_max_concurrent_transfers` | `2` | Maximum parallel storage transfers, 1..16: the Hugging Face imports and served copies the gateway runs at the storage source and, on a copy target, the copies the installer pulls at once (the agent reports it in its `storage` and `install` blocks, the gateway queues the rest); absent means `2`, an explicit `0` is refused. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_MAX_TRANSFER_MBPS` | — (file/env only) | `storage_max_transfer_mbps` | `0` | Aggregate rate cap in Mbit/s for the package copies this storage server **serves** (one token bucket for all of them; uploads and Hugging Face imports are not limited); `0` is unlimited, negative is refused. The endpoint, token-variable name and rate are validated whether or not a storage directory is set; the port and concurrency ranges are enforced once a storage directory is set or the value is set explicitly. File or environment only, no flag form. |
-| `OP_AGENT_MIRROR_DIR` | — (file/env only) | `mirror_dir` | — (empty) | Absolute store directory of the storage mirror, which serves package indexes, Hugging Face repositories, plain file downloads, apt archives and OCI registries (the `pypi`, `huggingface`, `files`, `apt` and `oci` source types) to AI servers for offline installs. Setting it makes this storage server a mirror server (it declares `mirror_serve` and `mirror_cache_list`); empty means it serves no mirror. Needs `storage_binaries_dir` or `storage_models_dir` (a startup error otherwise), must be an absolute path, and must not be the same directory as a storage or install directory or nested with one (compared after cleaning, case-insensitively on Windows and macOS). Its volume is reported in the disk telemetry as kind `storage_mirror`. File or environment only, no flag form. |
-| `OP_AGENT_MIRROR_ALLOW_INTERNET` | — (file/env only) | `mirror_allow_internet` | `false` | The local hard switch for the mirror's upstream fetches: the mirror goes online only while this **and** the gateway's internet setting for the server are on. Off, it serves only what its store already holds and answers a miss with a `404` marked `X-OP-Mirror: miss-offline` (for every source type: pypi, huggingface and files), so a client can tell an offline miss from an upstream "not found", which keeps the source's own `404`. Operator-only: the gateway can never turn it on. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_DIR` | — (file/env only) | `mirror_dir` | — (empty) | Absolute store directory of the storage mirror, which serves package indexes, Hugging Face repositories, plain file downloads, apt archives, OCI registries, npm registries, Maven repositories and conda channels (the `pypi`, `huggingface`, `files`, `apt`, `oci`, `npm`, `maven` and `conda` source types) to AI servers for offline installs. Setting it makes this storage server a mirror server (it declares `mirror_serve` and `mirror_cache_list`); empty means it serves no mirror. Needs `storage_binaries_dir` or `storage_models_dir` (a startup error otherwise), must be an absolute path, and must not be the same directory as a storage or install directory or nested with one (compared after cleaning, case-insensitively on Windows and macOS). Its volume is reported in the disk telemetry as kind `storage_mirror`. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_ALLOW_INTERNET` | — (file/env only) | `mirror_allow_internet` | `false` | The local hard switch for the mirror's upstream fetches: the mirror goes online only while this **and** the gateway's internet setting for the server are on. Off, it serves only what its store already holds and answers a miss with a `404` marked `X-OP-Mirror: miss-offline` (for every source type), so a client can tell an offline miss from an upstream "not found", which keeps the source's own `404`. Operator-only: the gateway can never turn it on. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_MAX_BYTES` | — (file/env only) | `mirror_max_bytes` | `0` | Local size cap of the mirror store in bytes; the smaller of it and the gateway's retention cap applies. `0` means no local cap, negative is refused. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_TOOL_UV` | — (file/env only) | `mirror_tool_uv` | — (empty) | Absolute path of the `uv` binary that resolves pypi prefill lists; empty means none, and pypi prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_TOOL_APT_GET` | — (file/env only) | `mirror_tool_apt_get` | — (empty) | Absolute path of the `apt-get` binary that resolves apt prefill lists, in a private configuration of its own against the run's internal endpoint; it counts only on a Debian-family host. Empty means none, and apt prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
-| `OP_AGENT_MIRROR_CLIENT` | — (file/env only) | `mirror_client` | `false` | Local opt-in for the mirror client on an AI server: a forwarder on `127.0.0.1:<mirror_client_port>` that routes pip, uv, Hugging Face and plain file downloads (`OP_MIRROR_FILES_URL`) and apt to the storage servers' mirror, one listener per oci source (`mirror_client_oci_base_port`), and the client config generated for it (the agent declares `mirror_client` and `mirror_oci_ports`). Off means neither, and the agent removes the pip and uv files an earlier client wrote (only those that still carry its marker line, natively and in running WSL distros). File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_TOOL_NPM` | — (file/env only) | `mirror_tool_npm` | — (empty) | Absolute path of the `npm` binary that resolves npm prefill entries (a lock-only install in a private directory of its own against the run's internal endpoint); empty means none, and npm prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_TOOL_MVN` | — (file/env only) | `mirror_tool_mvn` | — (empty) | Absolute path of the `mvn` binary that resolves maven prefill entries (it needs a Java runtime: the agent's `JAVA_HOME` when it is an absolute path, else `java` on the system `PATH`); empty means none, and maven prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_TOOL_MICROMAMBA` | — (file/env only) | `mirror_tool_micromamba` | — (empty) | Absolute path of the `micromamba` binary that resolves conda prefill entries; empty means none, and conda prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_CLIENT` | — (file/env only) | `mirror_client` | `false` | Local opt-in for the mirror client on an AI server: a forwarder on `127.0.0.1:<mirror_client_port>` that routes pip, uv, Hugging Face and plain file downloads (`OP_MIRROR_FILES_URL`), apt, conda, npm and Maven to the storage servers' mirror, one listener per oci source (`mirror_client_oci_base_port`), and the client config generated for it (the agent declares `mirror_client` and `mirror_oci_ports`). Off means neither, and the agent removes the user-level pip, uv, conda, npm and Maven files an earlier client wrote (only those that still carry its marker line, natively and in running WSL distros). File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_CLIENT_PORT` | — (file/env only) | `mirror_client_port` | `7480` | Port of the mirror client's forwarder, which listens on loopback and, with container access, also on the docker0 bridge; `1024`..`65535`, absent means `7480`, anything else (an explicit `0` included) fails startup. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT` | — (file/env only) | `mirror_client_oci_base_port` | `7481` | First port of the per-source OCI listeners: an oci source with a port offset listens on `127.0.0.1:<base + offset>` (and the docker0 bridge with container access) as a registry mirror; `1024`..`65535`, absent means `7481`, anything else (an explicit `0` included) fails startup. A source whose port is unusable (outside the range, the forwarder's own port or another source's, or already bound) is reported down with `mirror.port_unavailable` instead. File or environment only, no flag form. |
 | `OP_AGENT_AGENT_KEY` | — (file/env only) | `agent_key` | — (empty) | A local secret, exactly 64 hex characters (32 bytes), from which the agent derives per-purpose subkeys (HKDF-SHA256). It never leaves the host: it is not sent to the gateway, logged or placed in a URL. Generated into every config the portal produces. A malformed value fails startup; empty disables the features that need it. No flag form, since a command-line secret shows in `ps`. |
@@ -1407,8 +1410,9 @@ containers and macOS guests are out of scope.
 ## Mirror setup (`mirror-setup`)
 
 On a Linux AI server with the storage mirror client (`mirror_client` on), the agent writes only
-the user-level pip and uv files of its own account. To point the **system-wide** `pip`, `uv` and
-Hugging Face tools, **apt** and the **Docker daemon** at the local forwarder, an operator runs the
+the user-level pip, uv, conda, npm and Maven files of its own account. To point the
+**system-wide** `pip`, `uv`, Hugging Face, conda, npm and Maven tools, **apt** and the **Docker
+daemon** at the local forwarder, an operator runs the
 `mirror-setup` subcommand once, as root. The portal shows the exact command on the AI server's
 mirror section (per native target and per WSL distro, with the binary path the agent reports and
 only the flags that binary supports), for example:
@@ -1416,8 +1420,9 @@ only the flags that binary supports), for example:
 ```
 sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --pypi pypi --pypi-extra pytorch-cu128 --hf hf
 sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --no-pypi --hf hf
-sudo /opt/op-ai/server-agent mirror-setup --port 7480 --apt 'ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/' --exclusive
-sudo /opt/op-ai/server-agent mirror-setup --port 7480 --oci 'dockerhub=7481,ghcr=7482' --docker dockerhub --containers
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --pypi pypi --conda conda-forge=conda-forge --npm npmjs --maven maven-central
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/ --exclusive
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --oci dockerhub=7481,ghcr=7482 --docker dockerhub --containers
 ```
 
 It runs on Linux only, refuses to run without root, and never contacts the network.
@@ -1425,11 +1430,14 @@ It runs on Linux only, refuses to run without root, and never contacts the netwo
 | Flag | Meaning |
 |---|---|
 | `--port N` | The forwarder's port, `mirror_client_port` (default 7480, `1024`..`65535`) |
-| `--system-tools` | Write `/etc/pip.conf` and `/etc/uv/uv.toml` pointing at `http://127.0.0.1:<port>/` |
+| `--system-tools` | Write `/etc/pip.conf` and `/etc/uv/uv.toml` pointing at `http://127.0.0.1:<port>/`, and the system files of `--hf`, `--conda`, `--npm` and `--maven` |
 | `--pypi NAME` | The profile's primary pypi source (default `pypi`) |
 | `--pypi-extra A,B` | The profile's extra pypi sources, in profile order |
 | `--no-pypi` | Set up no pypi source (no `pip.conf`, no `uv.toml`), for a profile without one; cannot be combined with `--pypi` or `--pypi-extra` |
 | `--hf NAME` | The profile's Hugging Face source: with `--system-tools`, a marked block in `/etc/environment` setting `HF_ENDPOINT=http://127.0.0.1:<port>/<NAME>` and `HF_HUB_DISABLE_XET=1` |
+| `--conda NAME=CHANNEL[,NAME=CHANNEL]` | The profile's conda sources, each with the channel it serves; repeatable, at most 16, names and channels unique. With `--system-tools`, `/etc/conda/.condarc` (`channels`, `channel_alias`, `custom_channels`, `default_channels`, all at the forwarder) |
+| `--npm NAME` | The profile's npm source: with `--system-tools`, `/etc/npmrc` (`registry=http://127.0.0.1:<port>/<NAME>/`) |
+| `--maven NAME` | The profile's maven source: with `--system-tools`, `/etc/maven/settings.xml` (one mirror of every repository, `mirrorOf *`), only where `/etc/maven` is a directory |
 | `--apt NAME=URL[,NAME=URL]` | The profile's apt sources, each with the upstream URL its host entries name (`http` or `https` with a host, no credentials); repeatable, at most 16. Every matching host apt entry gets a mirror twin in `/etc/apt/sources.list.d/op-ai-mirror.sources` |
 | `--exclusive` | With `--apt`: disable the matched host entries in place (restored by `--remove`) |
 | `--apt-ignore-valid-until` | With `--apt`: add `Check-Valid-Until: no` to the twins, so apt keeps accepting a signed release after its validity while the mirror is offline (weakens apt's protection against stale lists; your choice) |
@@ -1447,7 +1455,10 @@ What it guarantees:
   the `daemon.json` entries it added, and the directories it created. Each change is recorded
   **before** it is made, and every run first restores what the previous run recorded, so a rerun
   with other flags, or after an interruption, never stacks changes. A state that records apt, OCI
-  ports or Docker is version 3; an older agent refuses it instead of restoring part of it. An agent
+  ports or Docker is version 3, one that records `--conda`, `--npm` or `--maven` (with or without
+  `--system-tools`) version 4; an older agent refuses it instead of restoring part of it, so
+  before downgrading below 0.32.2 run `mirror-setup --remove` (or rerun without `--conda`, `--npm`
+  and `--maven`) with the current agent. An agent
   before 0.32.1 also refuses a state that records a created `/etc/docker`: to downgrade on such a
   host, first run `mirror-setup --remove` with the current agent. A `daemon.json` the restore
   cannot read as a JSON object fails the run before any file is restored. While a run is under way,
@@ -1459,12 +1470,23 @@ What it guarantees:
   backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves
   the older backup unreferenced in that directory.
 - **Ownership.** Every file it writes starts with the line
-  `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` Remove that
-  line and the file is yours: neither a rerun nor `--remove` changes it.
-- **Directories.** A directory it creates (`/etc/uv`, `/etc/apt/sources.list.d`, `/etc/docker`) is
-  made 0755 regardless of the umask, and a parent directory other users cannot search is reported
-  as a warning. A symlinked `/etc/uv` that points to a directory is followed; links are refused
+  `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` (in Maven's
+  `settings.xml` the XML comment
+  `<!-- Managed by op-ai-server-agent (mirror). Remove this line to take ownership. -->`). Remove
+  that line and the file is yours: neither a rerun nor `--remove` changes it.
+- **Directories.** A directory it creates (`/etc/uv`, `/etc/conda`, `/etc/apt/sources.list.d`,
+  `/etc/docker`) is made 0755 regardless of the umask, and a parent directory other users cannot
+  search is reported as a warning naming the tools that cannot read the file then. A symlinked `/etc/uv` that points to a directory is followed; links are refused
   only inside `/etc/op-ai-mirror`.
+- **conda, npm and Maven.** With `--system-tools`, `/etc/conda/.condarc`, `/etc/npmrc` and
+  `/etc/maven/settings.xml` get the content of the agent's user-level files. `/etc/npmrc` is the
+  global config of Debian's and Ubuntu's `npm` package; an npm installed elsewhere reads its own
+  prefix's file and relies on the user file and `npm_config_registry`. `/etc/maven/settings.xml` is
+  written only when `/etc/maven` is a real directory (a distribution Maven; the directory is never
+  created); otherwise the run says
+  "maven: no /etc/maven (no distribution Maven); settings.xml not written", still records the
+  source, and the setup counts as complete for it. An operator's file at one of these paths is
+  moved to the backup directory and restored by `--remove`.
 - **`/etc/environment`.** With `--hf` the block between `# BEGIN op-ai-server-agent mirror` and
   `# END op-ai-server-agent mirror` is appended and every other line kept byte for byte. The file
   is left alone, with a warning, when it is a symlink or not a regular file, when one marker line
@@ -1510,11 +1532,13 @@ What it guarantees:
 
 The agent reads the state file (in a WSL distro through the install helper) and reports the
 setup as `absent`, `current`, `outdated` or `unknown` in the portal, together with the optional
-flags the binary supports (`hf`, `no-pypi`, `apt`, `oci`, `docker`; in a WSL distro `hf` and
-`no-pypi` only when its helper lists `mirror_env_hf`, and `apt`, `oci` and `docker` only when it
-lists `mirror_setup_apt_oci`). A changed pypi primary, extras or Hugging Face source makes a
+flags the binary supports (`hf`, `no-pypi`, `apt`, `oci`, `docker`, `conda`, `npm`, `maven`; in
+a WSL distro `hf` and `no-pypi` only when its helper lists `mirror_env_hf`, `apt`, `oci` and
+`docker` only when it lists `mirror_setup_apt_oci`, and `conda`, `npm` and `maven` only when it
+lists `mirror_conda_npm_maven`). A changed pypi primary, extras or Hugging Face source makes a
 system-tools setup `outdated`, and so do changed apt sources (names or URLs), OCI ports or Docker
-Hub source for a target whose binary supports those flags. A state marked `incomplete` (a run
+Hub source, and changed conda sources (names or channels) or npm or maven source, for a target
+whose binary supports those flags. A state marked `incomplete` (a run
 that failed or was killed part way) is always `outdated`: run the command again once the cause is
 fixed. See
 [Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).

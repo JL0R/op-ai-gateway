@@ -104,16 +104,20 @@ func (s *Service) rotatedMirrorIdentities(st mirrorState, serverID string) ([]ro
 
 // Optional mirror-setup flags a target's binary reports (MirrorSetupStatus
 // Flags): --hf, --no-pypi for a profile without a pypi source (a binary
-// without it applies its --pypi default), and --apt, --oci and --docker.
+// without it applies its --pypi default), --apt, --oci and --docker, and
+// --conda, --npm and --maven.
 const (
+	mirrorSetupFlagConda  = "conda"
+	mirrorSetupFlagNPM    = "npm"
+	mirrorSetupFlagMaven  = "maven"
 	mirrorSetupFlagHF     = "hf"
 	mirrorSetupFlagNoPypi = "no-pypi"
 	mirrorSetupFlagApt    = "apt"
 	mirrorSetupFlagOCI    = "oci"
 	mirrorSetupFlagDocker = "docker"
 	// maxMirrorSetupListSources is mirror-setup's limit on the sources of
-	// --apt and of --oci (a profile write refuses more,
-	// mirrorProfileRules).
+	// --apt, of --oci and of --conda (a profile write refuses more,
+	// mirrorProfileRules; for conda, more than this many conda sources).
 	maxMirrorSetupListSources = 16
 )
 
@@ -158,6 +162,8 @@ type mirrorSetupProfile struct {
 	pypi       string   // the primary pypi source, "" for none
 	extras     []string // the other pypi sources, in profile order
 	hf         string   // the primary huggingface source, "" for none
+	conda      []mirrorSetupConda
+	npm, maven string // the primary npm and maven sources, "" for none
 	apt        []mirrorSetupApt
 	oci        []mirrorSetupOCIPort // the usable oci ports, profile order
 	docker     string               // the Docker Hub source of oci, "" for none
@@ -170,16 +176,21 @@ type mirrorSetupInput struct {
 	pypi   string
 	extras []string
 	hf     string
+	conda  []mirrorSetupConda
+	npm    string
+	maven  string
 	apt    []mirrorSetupApt
 	oci    []mirrorSetupOCI
 }
 
 // newMirrorSetupInput collects prof's pypi and huggingface sources
-// (mirrorPrimarySources) and its apt and oci sources (mirrorSetupSources)
+// (mirrorPrimarySources), its conda channels and npm and maven sources
+// (mirrorPackageSources) and its apt and oci sources (mirrorSetupSources)
 // from the decoded configs the client document is built from.
 func newMirrorSetupInput(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) mirrorSetupInput {
 	in := mirrorSetupInput{}
 	in.pypi, in.extras, in.hf = mirrorPrimarySources(prof, sources)
+	in.conda, in.npm, in.maven = mirrorPackageSources(prof, sources, configs)
 	in.apt, in.oci = mirrorSetupSources(prof, sources, configs)
 	return in
 }
@@ -189,7 +200,10 @@ func newMirrorSetupInput(prof routing.MirrorProfile, sources map[string]routing.
 // (mirror-setup refuses more), and the first oci source with a usable port
 // that is Docker Hub's (the agent's choice for --docker).
 func newMirrorSetupProfile(in mirrorSetupInput, client *MirrorClientCaps, containers, ociPorts bool) mirrorSetupProfile {
-	p := mirrorSetupProfile{port: client.Port, containers: containers, pypi: in.pypi, extras: in.extras, hf: in.hf}
+	p := mirrorSetupProfile{
+		port: client.Port, containers: containers, pypi: in.pypi, extras: in.extras, hf: in.hf,
+		conda: in.conda, npm: in.npm, maven: in.maven,
+	}
 	p.apt = in.apt[:min(len(in.apt), maxMirrorSetupListSources)]
 	for i, port := range mirrorOCIPorts(in.oci, client, ociPorts) {
 		if port == 0 || len(p.oci) == maxMirrorSetupListSources {
@@ -230,12 +244,12 @@ func (p mirrorSetupProfile) args(flags []string) (mirrorSetupArgs, bool) {
 
 // systemToolsArgs is the system-tools part: --system-tools with --pypi and
 // the extras when the profile has pypi, else --no-pypi (none when the binary
-// lacks it); --hf when the profile has a huggingface source and the binary
-// supports it. "" when the profile has neither pypi nor a huggingface source
-// the binary can set up.
+// lacks it); then --hf, --conda, --npm and --maven (packageArgs) for the
+// sources the profile has and the binary supports. "" when the profile has
+// none of pypi, huggingface, conda, npm and maven that the binary can set up.
 func (p mirrorSetupProfile) systemToolsArgs(flags []string) string {
-	hf := p.hf != "" && slices.Contains(flags, mirrorSetupFlagHF)
-	if p.pypi == "" && !hf {
+	pkgs := p.packageArgs(flags)
+	if p.pypi == "" && pkgs == "" {
 		return ""
 	}
 	args := " --system-tools"
@@ -251,15 +265,39 @@ func (p mirrorSetupProfile) systemToolsArgs(flags []string) string {
 		// The binary would apply its --pypi default.
 		return ""
 	}
-	if hf {
+	return args + pkgs
+}
+
+// packageArgs are the --hf NAME, --conda NAME=CHANNEL,... (one value in the
+// order of the agent's clientcfg Profile.CondaChannels, quoted by shellQuote
+// only when it needs it, which a valid NAME=CHANNEL list never does), --npm
+// NAME and --maven NAME parts, each only when the profile has the source and
+// the binary reports the flag.
+func (p mirrorSetupProfile) packageArgs(flags []string) string {
+	var args string
+	if p.hf != "" && slices.Contains(flags, mirrorSetupFlagHF) {
 		args += " --hf " + p.hf
+	}
+	if len(p.conda) > 0 && slices.Contains(flags, mirrorSetupFlagConda) {
+		pairs := make([]string, 0, len(p.conda))
+		for _, c := range p.conda {
+			pairs = append(pairs, c.name+"="+c.channel)
+		}
+		args += " --conda " + shellQuote(strings.Join(pairs, ","))
+	}
+	if p.npm != "" && slices.Contains(flags, mirrorSetupFlagNPM) {
+		args += " --npm " + p.npm
+	}
+	if p.maven != "" && slices.Contains(flags, mirrorSetupFlagMaven) {
+		args += " --maven " + p.maven
 	}
 	return args
 }
 
-// aptArgs is the apt part, --apt NAME=URL,... in profile order with the
-// whole value quoted (shellQuote), for a binary supporting the apt flag; ""
-// without apt sources.
+// aptArgs is the apt part, --apt NAME=URL,... in profile order as one value,
+// quoted by shellQuote when it holds a character outside the plainly safe
+// set (else bare), for a binary supporting the apt flag; "" without apt
+// sources.
 func (p mirrorSetupProfile) aptArgs(flags []string) string {
 	if len(p.apt) == 0 || !slices.Contains(flags, mirrorSetupFlagApt) {
 		return ""
@@ -308,6 +346,11 @@ type mirrorSetupOCI struct {
 	offset    int
 	registry  string
 	dockerHub bool
+}
+
+// mirrorSetupConda is one --conda NAME=CHANNEL.
+type mirrorSetupConda struct {
+	name, channel string
 }
 
 // mirrorSetupOCIPort is one --oci NAME=PORT.
@@ -421,6 +464,68 @@ func mirrorPrimarySources(prof routing.MirrorProfile, sources map[string]routing
 		}
 	}
 	return pypi, extras, cmp.Or(hf, firstHF)
+}
+
+// maxMirrorCondaChannelLen is the longest conda channel name (the agent's
+// clientcfg.ValidCondaChannel).
+const maxMirrorCondaChannelLen = 63
+
+// validMirrorCondaChannel mirrors the agent's clientcfg.ValidCondaChannel
+// (the modules share no code): 1..63 bytes of [a-z0-9._-], not starting with
+// '.', '_' or '-'.
+func validMirrorCondaChannel(name string) bool {
+	if name == "" || len(name) > maxMirrorCondaChannelLen || strings.ContainsRune("._-", rune(name[0])) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && !strings.ContainsRune("._-", rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// mirrorPackageSources are the conda, npm and maven sources a setup command
+// points at, as the agent's client picks them (forward.profileOf):
+//   - conda: the sources of the profile in order with their decoded channel,
+//     the first per source and the first per channel (Profile.CondaChannels
+//     drops repeats; the agent's setup status compares this order), a source
+//     without a valid channel skipped, at most maxMirrorSetupListSources;
+//   - npm and maven: the primary source of the type, else the first ("" for
+//     none; forward's storageSource.consider).
+//
+// It assumes every binary reporting the conda flag (agent 0.32.2 and later)
+// also declares mirror_oci_ports (since 0.32.0), so the client receives the
+// conda channel config these items are read from.
+func mirrorPackageSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) (conda []mirrorSetupConda, npm, maven string) {
+	var npmPrimary, mavenPrimary bool
+	for _, ps := range prof.Sources {
+		src, ok := sources[ps.SourceID]
+		switch {
+		case !ok:
+		case src.Type == mirrorCondaType:
+			ch := configs[src.ID][mirrorCondaChannelField]
+			dup := slices.ContainsFunc(conda, func(c mirrorSetupConda) bool { return c.name == src.Name || c.channel == ch })
+			if validMirrorCondaChannel(ch) && !dup && len(conda) < maxMirrorSetupListSources {
+				conda = append(conda, mirrorSetupConda{name: src.Name, channel: ch})
+			}
+		case src.Type == mirrorNPMType:
+			npm, npmPrimary = pickPrimary(npm, npmPrimary, src.Name, ps.Primary)
+		case src.Type == mirrorMavenType:
+			maven, mavenPrimary = pickPrimary(maven, mavenPrimary, src.Name, ps.Primary)
+		}
+	}
+	return conda, npm, maven
+}
+
+// pickPrimary is the agent's storageSource.consider: the first source
+// flagged primary, else the first.
+func pickPrimary(cur string, curPrimary bool, name string, primary bool) (string, bool) {
+	if cur == "" || (primary && !curPrimary) {
+		return name, primary
+	}
+	return cur, curPrimary
 }
 
 // shellQuote quotes s for a POSIX shell unless it is plainly safe: in single

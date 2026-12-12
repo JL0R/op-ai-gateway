@@ -15898,6 +15898,12 @@ edits `/etc/apt` and `/etc/docker/daemon.json`, still only as a manual `sudo` co
 source's credential goes to its token realm rather than the base host; and an `oci` source is
 reached on a forwarder port of its own rather than below the forwarder's root.
 
+**Amended by [ADR-143](#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
+(conda, npm and Maven).** `mirror-setup` also writes the system conda, npm and Maven files, still
+only as a manual `sudo` command; a check may also be SHA-512 or SHA-1 (SHA-1 only where it is
+what the upstream publishes, MD5 never); and an artifact once verified may be served without its
+metadata (`HeldArtifact`).
+
 → [Storage Mirror](cross-cutting/storage-mirror.md),
 [Storage Servers §24](cross-cutting/storage-servers.md#24-storage-mirror),
 [Networking §14](cross-cutting/networking-mesh.md#14-storage-mirror-policies-op-gw-mirror),
@@ -16191,4 +16197,172 @@ configuration and source packages are not covered.
 [Storage Mirror §3.10](cross-cutting/storage-mirror.md#310-the-oci-adapter),
 [Storage Mirror §5](cross-cutting/storage-mirror.md#5-the-forwarder),
 [Storage Mirror §8](cross-cutting/storage-mirror.md#8-system-setup-mirror-setup),
+[Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-143 — conda, npm and Maven join the storage mirror: npm packuments are rewritten to a sentinel base and absolutized per request, Maven artifacts are verified against their published sidecars, conda packages against a bounded index of the held repodata, and prefill reads what the tools resolved
+
+**Context:** The storage mirror of
+[ADR-140](#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
+to
+[ADR-142](#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)
+served pypi, Hugging Face, plain files, apt and OCI. An offline AI server also needs conda
+packages, npm packages and Maven artifacts, and each upstream breaks a different assumption. A
+conda channel's repodata carries no URL at all (the client builds every package URL from the
+channel URL), so there is nothing to rewrite, but the package hashes live only in that repodata,
+and conda-forge's plain `linux-64` `repodata.json` is about 481 MB, over the 256 MiB metadata
+bound (the `.zst` variant is a fraction of it). An npm packument names every tarball by an
+absolute registry URL, and npm 11 asks for full packuments, not only the abbreviated
+(`corgi`) form; `npm ci` from a lockfile asks for tarballs without reading any packument, and
+npm's `replace-registry-host` maps a lockfile's `registry.npmjs.org` URLs to the configured
+registry as `<registry>/<name>/-/<file>.tgz`. Maven Central publishes a `.sha1` (and `.md5`)
+sidecar for every file, `.sha256` and `.sha512` only rarely, even for current releases, and its
+artifacts are immutable. The three tools read user-level files (`.condarc`, `.npmrc`,
+`~/.m2/settings.xml`) and system files the agent must not write.
+
+**Decision:**
+
+- **Core: two more hashes, streamed metadata and held artifacts.** A `Check` gains `SHA512` and
+  `SHA1` (verified while the bytes arrive, and by rehashing an unverified hit); every hash a check
+  sets must match. `MetaStream` serves a metadata entry as a stream of the stored blob, so a large
+  repodata is never copied into memory per request (its refresh stays under the 256 MiB bound).
+  `HeldArtifact` serves a stored, verified, immutable artifact without a check, whatever the state
+  of its metadata, which is what `npm ci` needs. MD5 is never a check.
+- **npm packuments are rewritten to a sentinel base and absolutized per request.** The fetch
+  transform rewrites every `dist.tarball` below the source's base URL to the stored form
+  `"\u0000op-mirror\u0000/<name>/-/<file>.tgz"` (a tarball elsewhere to
+  `-/op-mirror/not-mirrored`, a plain `404`) and keeps every other member, `dist.integrity`,
+  `dist.shasum` and `dist.signatures` included; at serve time the sentinel becomes the request's
+  `X-OP-Mirror-Base`, else `http://mirror.invalid/<source>/` (an RFC 2606 name that never
+  resolves). A packument that already holds a NUL or `//mirror.invalid/`, or names another
+  package, is refused (`502 mirror.upstream_failed`, not stored). A packument a fill brought from
+  a peer holds the fallback base (peer requests carry no `X-OP-Mirror-Base`, and peer caches run no
+  transform), so the adapter reads that prefix as a second stored form of the sentinel. Tarballs
+  keep the registry layout, so a lockfile's URLs resolve through the mirror unchanged.
+- **Two packument forms under two keys.** The full form is stored under `<name>`, the abbreviated
+  one under `-/op-mirror/corgi/<name>`, a requestable path so fills and the internal endpoint's
+  records reach it. A request whose `Accept` names `application/vnd.npm.install-v1+json` gets the
+  abbreviated form, any other the full form; an abbreviated request that cannot be fetched while
+  the full form is held gets the full form, and an answer whose served key differs from its path
+  names the key in `X-OP-Mirror-Key`. Both are fresh for 5 min, `-/npm/v1/keys` for 1 h.
+- **npm tarballs are verified against every published hash.** `dist.integrity` (`sha512`,
+  `sha256`, `sha1` tokens) and `dist.shasum` are all checked; tokens that disagree, or a version
+  with none, make the version unusable (`409 mirror.integrity_unknown`). The parse cache keeps
+  fixed-size digests per file name, bounded at 512 packuments and 1 000 000 versions. A query is a
+  `400`, so `npm search` is refused; `npm audit` posts, which the forwarder answers `405`.
+- **Maven artifacts are verified against their published sidecars.** An artifact is checked
+  against its upstream `.sha1`, else (only when that is a `404` or `410`) its `.sha256`; neither is
+  `409 mirror.integrity_unknown`, nothing stored. Sidecars (`.sha1`, `.sha256`, `.sha512`, `.md5`)
+  and `.asc` signatures are shape-checked metadata kept for good (Central is immutable).
+  `maven-metadata.xml` is fresh for 10 min and checked against its upstream `.sha1` when one is
+  published (a mismatch keeps the last good copy); its own sidecars are computed from the stored
+  copy, so a client's check always matches the copy it got. A version ending `SNAPSHOT` at the
+  version position (case-insensitive, Maven Resolver's rule), directory listings, the root
+  metadata and `archetype-catalog.xml` are plain `404`s.
+- **conda packages are verified against a bounded index of the held repodata.** A source serves
+  its channel below its channel name (`/<source>/<channel>/<subdir>/<file>`), so a `.condarc` can
+  map a channel name to the forwarder whatever the source is called. A source named like its
+  channel also accepts the channel-less form, because libmamba does not append the channel name to
+  a `custom_channels` value that already ends with it. Repodata and
+  `channeldata.json` pass byte for byte through `MetaStream` (20 min and 1 h), with an `ETag` and
+  `304`. A package is checked against the `sha256` of the held repodata through an in-memory index
+  per (source, subdir): sorted (FNV-1a 64 of the file name, SHA-256) pairs, 40 bytes each, built by
+  a streaming parse of the held `.zst`, else plain, else `.bz2` variant (never
+  `current_repodata.json`) once per held entry SHA-256, at most 3 000 000 entries over all
+  indexes, least recently used first out; colliding names with different sums are dropped (fail
+  closed). An index outlives a repodata refresh (a package file is immutable); a file it does not
+  list rebuilds it only from a changed repodata, refreshing a stale one once. Sharded repodata,
+  `.jlap` and labels are `404`s, so clients fall back to the whole repodata.
+- **Client files from the primaries, conda from every channel.** The agent writes `.condarc`
+  (`channels`, `channel_alias`, `custom_channels`, `default_channels`, so `defaults` never leaves
+  the host), `.npmrc` (`registry=`, the npm primary) and `~/.m2/settings.xml` (one mirror
+  `op-ai-mirror` of every repository, the maven primary), the last with an XML comment marker,
+  and sets `OP_MIRROR_CONDA_URL`, `OP_MIRROR_NPM_URL`, `OP_MIRROR_MAVEN_URL` and the lower-case
+  `npm_config_registry`. The gateway's container-environment name rule widens to
+  `^[A-Za-z][A-Za-z0-9_]*$`, its bounds to 32 entries and 16 setup flags, and the conda `channel`
+  joins the client config subset behind the existing `mirror_oci_ports` gate. A profile holds at
+  most 16 conda sources and one per channel.
+- **WSL distros through one helper feature.** `mirror_conda_npm_maven` covers the new environment
+  names, the per-file `mirror-config` header (absent content removes the owned file) and the
+  helper's new setup flags; a helper without it keeps the phase 1 to 3 behaviour exactly.
+- **System setup, still a manual `sudo` command.** `mirror-setup` takes `--conda NAME=CHANNEL[,…]`
+  (at most 16), `--npm NAME` and `--maven NAME`, records them with or without `--system-tools`
+  and writes only with it `/etc/conda/.condarc` (`/etc/conda` created and tracked), `/etc/npmrc`
+  and `/etc/maven/settings.xml`, the last only where a distribution Maven's `/etc/maven` exists.
+  An operator's file is moved to the backup directory and restored by `--remove`. Recording any of
+  them makes the state version 4. A change of the profile's conda, npm or maven sources marks the
+  setup `outdated`, as a change of its pypi, Hugging Face, apt or OCI sources does.
+- **Prefill reads what the tools resolved.** npm runs `install --package-lock-only
+  --ignore-scripts` in a private project and the agent fetches every lockfile tarball the target
+  can install (npm's `os`/`cpu` rule) and each package's abbreviated packument; conda runs
+  `micromamba create --dry-run --json` with a fresh package cache per entry (removed right after
+  the entry) and the agent fetches every
+  `FETCH` and `LINK` package; maven runs `mvn dependency:get` and the internal endpoint's records
+  are the entry's artifacts, as for apt. The tools' settings, which carry the run token, live only
+  in private files of the run's tree. An unset `conda_cuda` is passed as an empty
+  `CONDA_OVERRIDE_CUDA`, so the storage server's own GPU never shapes the target's solve; `mvn`
+  runs in its tree with `MAVEN_BASEDIR` and `user.home` pointing there, so no ambient Maven
+  configuration of the agent's is read.
+- **Targets.** conda `conda_subdir`, `python_version` (pypi's field, a pin for conda),
+  `conda_cuda`, `conda_glibc`; npm `npm_os`, `npm_cpu`; Maven none.
+- **One agent bump, `0.32.1 → 0.32.2`, PATCH.** No `agent.Features` flag is needed: the gateway
+  learns the types from the descriptors, the prefill tools from `tools` and the setup parts from
+  the setup row's flags, and an older agent never receives anything it cannot handle. The tool
+  settings `mirror_tool_npm`, `mirror_tool_mvn` and `mirror_tool_micromamba` are new.
+
+**Recorded deviations from the design:** conda repodata is not rewritten (the design's "where it
+carries URLs": conda-forge's carries none), and a channel with a CEP-15 `base_url` is not
+supported; the `.condarc` mapping is made concrete by serving each channel below its channel name
+and pointing `channel_alias` at the forwarder; the prefill tools are `npm install
+--package-lock-only`, `micromamba create --dry-run --json` and `mvn dependency:get` instead of a
+plain `npm`, `micromamba create --download-only` and `mvn dependency:go-offline` (which needs a
+project); "every hash the upstream published" is refined to every hash of SHA-1 or stronger the
+adapter reads (MD5 never, Maven's `.sha1` else `.sha256` rather than every sidecar); npm and Maven
+configure the primary source only; `/etc/npmrc` covers Debian's and Ubuntu's npm only, with no
+`/etc/environment` entry; and the design's rule that only a change of the apt or OCI sources asks
+for a setup rerun is widened on purpose to conda, npm and maven sources, whose system files carry
+the source names and URLs just as apt's and Docker's do (the pypi and Hugging Face sources have
+been compared since phase 1).
+
+**Rejected:**
+
+- **Page-relative tarball links** (the pypi approach): npm resolves `dist.tarball` as given and
+  cannot resolve a relative URL, so the base must be absolute per request.
+- **One packument form:** npm 11 asks for the full form, other clients and the prefill for the
+  abbreviated one; storing only the full form costs every abbreviated request the full download,
+  storing only the abbreviated one breaks npm 11.
+- **Streaming every repodata through a new streamed-refresh path,** so plain repodata over
+  256 MiB could be stored: every client that matters reads the `.zst`, and the bound protects the
+  storage agent's memory and disk.
+- **Scanning the repodata per package request:** a 62 MB compressed document decompressed for
+  every package; the bounded index pays the parse once per repodata.
+- **`npm install`, `micromamba --download-only` or `go-offline` as the prefill run:** they would
+  install, run scripts or need a project; the lock-only resolve and the dry run say exactly what
+  to fetch without executing anything.
+- **`/etc/environment` for npm's registry:** npm ranks the environment above its config files,
+  so a system-wide `npm_config_registry` would override every project's and user's own `.npmrc`;
+  `/etc/npmrc` ranks last, and the user-level file and the runtime environment cover the other npm
+  installs.
+
+**Consequence:** Agent memory gains two bounded indexes: the conda index (40 bytes per package,
+about 50 MB for conda-forge's `linux-64` and `noarch`, at most about 120 MB at the 3 000 000
+entry bound) and the npm parse cache (about 200 bytes per version, about 200 MB at the
+1 000 000 version bound). The agent gains the `github.com/klauspost/compress` zstd decoder
+(Apache-2.0, see `THIRD-PARTY-NOTICES.md`), since the large conda repodata is read as `.zst`.
+Maven artifacts are checked against SHA-1 where that is all Central publishes, and an old npm
+version against its `shasum`; MD5 never counts. The setup must be rerun when a profile's conda,
+npm or maven sources change, and an agent cannot be downgraded below 0.32.2 with a version 4
+state recorded until `mirror-setup --remove` ran. Windows storage servers cannot prefill these
+types, the real `micromamba` test is opt-in (`TestRealCondaPrefill`, not run by CI), the prefill
+trees need room in the temporary directory (maven's holds a second copy of the run's artifacts
+until the run ends), npm's git and URL dependencies are fetched by npm directly, outside the
+mirror (as uv's direct-URL dependencies are), and scoped npm registries,
+further npm or Maven repositories, conda labels and sharded repodata, Maven snapshots and PGP
+verification are not covered.
+
+→ [Storage Mirror](cross-cutting/storage-mirror.md),
+[Storage Mirror §3.11](cross-cutting/storage-mirror.md#311-the-npm-adapter),
+[Storage Mirror §3.12](cross-cutting/storage-mirror.md#312-the-maven-adapter),
+[Storage Mirror §3.13](cross-cutting/storage-mirror.md#313-the-conda-adapter),
+[Storage Mirror §8](cross-cutting/storage-mirror.md#8-system-setup-mirror-setup),
+[Storage Mirror §9](cross-cutting/storage-mirror.md#9-prefill),
 [Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).

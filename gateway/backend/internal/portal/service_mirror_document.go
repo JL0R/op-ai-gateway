@@ -722,11 +722,13 @@ func newMirrorClientRoute(src routing.MirrorSource, ps routing.MirrorProfileSour
 // mirrorClientConfigKeys are, per type, the config values a client route
 // source carries (the subset of the source's config the client's setup
 // reads): an apt source's base_url (mirror-setup's --apt NAME=URL, which the
-// setup status compares as is) and an oci source's library_prefix (the
-// Docker Hub source, --docker NAME). A type without an entry carries none.
+// setup status compares as is), an oci source's library_prefix (the Docker
+// Hub source, --docker NAME) and a conda source's channel (the client's
+// .condarc and --conda NAME=CHANNEL). A type without an entry carries none.
 var mirrorClientConfigKeys = map[string][]string{
-	mirrorAptType: {mirrorBaseURLField},
-	mirrorOCIType: {mirrorOCILibraryPrefixField},
+	mirrorAptType:   {mirrorBaseURLField},
+	mirrorOCIType:   {mirrorOCILibraryPrefixField},
+	mirrorCondaType: {mirrorCondaChannelField},
 }
 
 // mirrorClientConfigTrueOnly are the client config keys that travel only

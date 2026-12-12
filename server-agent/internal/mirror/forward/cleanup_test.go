@@ -83,6 +83,49 @@ func TestCleanupRemovesOnlyOwnedFiles(t *testing.T) {
 	}
 }
 
+// TestCleanupRemovesPackageFiles: the agent's .condarc, .npmrc and
+// .m2/settings.xml go too; a user's .npmrc stays.
+func TestCleanupRemovesPackageFiles(t *testing.T) {
+	home := t.TempDir()
+	profile := clientcfg.Profile{
+		Port: 7480, Conda: []clientcfg.CondaChannel{{Source: "cf", Channel: "conda-forge"}},
+		NPM: "npmjs", Maven: "maven-central",
+	}
+	condarc := filepath.Join(home, ".condarc")
+	settings := filepath.Join(home, ".m2", "settings.xml")
+	for path, content := range map[string][]byte{condarc: clientcfg.Condarc(profile), settings: clientcfg.MavenSettings(profile)} {
+		if _, err := clientcfg.WriteManaged(path, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	npmrc := filepath.Join(home, ".npmrc")
+	const user = "registry=https://npm.example/\n"
+	if err := os.WriteFile(npmrc, []byte(user), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleanup(context.Background(), home, nil, nil)
+	for _, path := range []string{condarc, settings} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the agent's %s stayed: %v", filepath.Base(path), err)
+		}
+	}
+	if b, err := os.ReadFile(npmrc); err != nil || string(b) != user {
+		t.Fatalf("the user's .npmrc was touched: %q (%v)", b, err)
+	}
+
+	// And the agent's .npmrc goes as well.
+	if err := os.Remove(npmrc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientcfg.WriteManaged(npmrc, clientcfg.Npmrc(profile)); err != nil {
+		t.Fatal(err)
+	}
+	cleanup(context.Background(), home, nil, nil)
+	if _, err := os.Lstat(npmrc); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the agent's .npmrc stayed: %v", err)
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

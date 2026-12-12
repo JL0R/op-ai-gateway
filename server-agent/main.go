@@ -688,8 +688,12 @@ func runSubcommand(args []string, stdin io.Reader, stdout, stderr io.Writer) (in
 		return installhelper.Main(args[1:], stdin, stdout, stderr), true
 	case "mirror-setup":
 		// mirror-setup is the root-only, Linux-only system setup of the
-		// mirror client (/etc/pip.conf, /etc/uv/uv.toml); it never contacts
-		// the network.
+		// mirror client (/etc/pip.conf, /etc/uv/uv.toml, a block in
+		// /etc/environment, /etc/conda/.condarc, /etc/npmrc,
+		// /etc/maven/settings.xml, /etc/apt/sources.list.d/op-ai-mirror.sources
+		// and its edits of the host's apt sources, /etc/docker/daemon.json,
+		// recorded in /etc/op-ai-mirror/state.json); it never contacts the
+		// network.
 		return mirrorsetup.Main(args[1:], stdout, stderr), true
 	}
 	return 0, false

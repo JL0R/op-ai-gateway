@@ -1601,3 +1601,294 @@ func TestResponseError(t *testing.T) {
 		t.Fatalf("redirect host: %+v", se)
 	}
 }
+
+// countStoredMeta counts the stored metadata documents read into memory
+// until the test ends. It sets the package variable testHookStoredMeta, so
+// a test calling it must not run in parallel.
+func countStoredMeta(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var n atomic.Int32
+	testHookStoredMeta = func() { n.Add(1) }
+	t.Cleanup(func() { testHookStoredMeta = nil })
+	return &n
+}
+
+func TestMetaStreamFreshNoRead(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "never"), nil })
+	src := testSource()
+	doc := bytes.Repeat([]byte("r"), 8<<20)
+	stored, err := e.cache.putMeta(src.Name, "linux-64/repodata.json", doc, map[string]string{MetaContentType: "application/json"}, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := countStoredMeta(t)
+	e.clk.advance(time.Minute)
+	s, err := metaEnv(e.cache, src).MetaStream(context.Background(), "linux-64/repodata.json", "https://hub.example/linux-64/repodata.json", nil, 20*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.Size() != 8<<20 || s.ContentType() != "application/json" {
+		t.Fatalf("stream size %d, type %q", s.Size(), s.ContentType())
+	}
+	if n := len(e.ft.requests()); n != 0 {
+		t.Fatalf("%d upstream requests, want 0", n)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("the stored document was read %d times, want 0", n)
+	}
+	ent, _ := e.st.Lookup(src.Name, "linux-64/repodata.json")
+	if !ent.LastAccess.After(stored.LastAccess) {
+		t.Fatalf("LastAccess %v not moved past %v: the blob was not opened", ent.LastAccess, stored.LastAccess)
+	}
+	if se, ok := StreamEntry(s); !ok || se.SHA256 != sum(doc) {
+		t.Fatalf("stream entry = %+v, %v", se, ok)
+	}
+	got, err := io.ReadAll(s)
+	if err != nil || !bytes.Equal(got, doc) {
+		t.Fatalf("read %d bytes, %v", len(got), err)
+	}
+}
+
+func TestMetaStreamRefreshAndStale(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	var body atomic.Value
+	body.Store("doc v1")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		switch status.Load() {
+		case 304:
+			return respond(r, 304, "", "ETag", `"v1"`), nil
+		case 500:
+			return respond(r, 500, "boom"), nil
+		}
+		return respond(r, 200, body.Load().(string), "ETag", `"v1"`, "Content-Type", "application/json"), nil
+	})
+	ctx := context.Background()
+	src := testSource()
+	reads := countStoredMeta(t)
+	const ttl = 20 * time.Minute
+	stream := func(key string) (string, store.Entry, error) {
+		t.Helper()
+		s, err := metaEnv(e.cache, src).MetaStream(ctx, key, "https://hub.example/"+key, nil, ttl)
+		if err != nil {
+			return "", store.Entry{}, err
+		}
+		ent, _ := StreamEntry(s)
+		got, err := readAll(t, s, nil)
+		return string(got), ent, err
+	}
+	nreq := func() int { return len(e.ft.requests()) }
+	// wantReads checks how often the stored document was read into memory
+	// since the last check: a stream answer opens the blob, and only a 304
+	// (which re-stores the held copy) reads it.
+	wantReads := func(step string, n int32) {
+		t.Helper()
+		if got := reads.Swap(0); got != n {
+			t.Fatalf("%s: the stored document was read %d times, want %d", step, got, n)
+		}
+	}
+
+	if got, ent, err := stream("noarch/repodata.json"); err != nil || got != "doc v1" || ent.Meta[metaETag] != `"v1"` {
+		t.Fatalf("miss: %q %+v, %v", got, ent.Meta, err)
+	}
+	wantReads("miss", 0)
+
+	e.clk.advance(ttl + time.Minute)
+	body.Store("doc v2")
+	if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 2 {
+		t.Fatalf("stale, upstream 200: %q, %v, %d requests", got, err, nreq())
+	}
+	if got := e.ft.requests()[1].Header.Get("If-None-Match"); got != `"v1"` {
+		t.Fatalf("If-None-Match = %q", got)
+	}
+	wantReads("stale, upstream 200", 0)
+
+	e.clk.advance(ttl + time.Minute)
+	status.Store(304)
+	got, ent, err := stream("noarch/repodata.json")
+	if err != nil || got != "doc v2" || nreq() != 3 {
+		t.Fatalf("stale, upstream 304: %q, %v, %d requests", got, err, nreq())
+	}
+	if !ent.FetchedAt.Equal(e.clk.now()) {
+		t.Fatalf("FetchedAt = %v, want renewed to %v", ent.FetchedAt, e.clk.now())
+	}
+	wantReads("stale, upstream 304", 1)
+
+	e.clk.advance(ttl + time.Minute)
+	status.Store(500)
+	if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 4 {
+		t.Fatalf("stale, upstream 500: %q, %v, %d requests", got, err, nreq())
+	}
+	wantReads("stale, upstream 500", 0)
+
+	e.online.Store(false)
+	for range 3 {
+		if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 4 {
+			t.Fatalf("stale offline: %q, %v, %d requests", got, err, nreq())
+		}
+	}
+	wantReads("stale offline", 0)
+	if _, _, err := stream("linux-64/repodata.json"); !errors.Is(err, ErrMissOffline) {
+		t.Fatalf("miss offline: err = %v, want ErrMissOffline", err)
+	}
+	wantReads("miss offline", 0)
+}
+
+// TestMetaStreamRenewReplacedCopy: a 304 for a streamed request reads the
+// held copy only then; when the entry was replaced since the request looked,
+// the renewal fails with store.ErrNotFound and the newer entry stays.
+func TestMetaStreamRenewReplacedCopy(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 304, "", "ETag", `"v1"`), nil })
+	src := testSource()
+	old, err := e.cache.putMeta(src.Name, "k", []byte("old doc"), map[string]string{metaETag: `"v1"`}, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cache.putMeta(src.Name, "k", []byte("new doc"), nil, store.OriginOnDemand); err != nil {
+		t.Fatal(err)
+	}
+	job := metaJob{src: src, key: "k", url: "https://hub.example/k", hdr: http.Header{}, held: heldMeta{entry: old, ok: true, lazy: true}, origin: store.OriginOnDemand}
+	if _, _, err := e.cache.refreshMeta(context.Background(), job); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("err = %v, want store.ErrNotFound", err)
+	}
+	cur, _ := e.st.Lookup(src.Name, "k")
+	if cur.SHA256 != sum([]byte("new doc")) {
+		t.Fatal("the renewal replaced the newer entry")
+	}
+}
+
+// TestMetaStreamSingleFlight: concurrent stale reads share one refresh and
+// each gets a stream of the committed document.
+func TestMetaStreamSingleFlight(t *testing.T) {
+	release := make(chan struct{})
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		<-release
+		return respond(r, 200, "fresh doc"), nil
+	})
+	src := testSource()
+	if _, err := e.cache.putMeta(src.Name, "k", []byte("old doc"), nil, store.OriginOnDemand); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.advance(time.Hour)
+	const n = 4
+	var wg sync.WaitGroup
+	results := make(chan string, n)
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := metaEnv(e.cache, src).MetaStream(context.Background(), "k", "https://hub.example/k", nil, time.Minute)
+			got, err := readAll(t, s, err)
+			if err != nil {
+				results <- "error: " + err.Error()
+				return
+			}
+			results <- string(got)
+		}()
+	}
+	waitFor(t, "every caller waiting on the refresh", func() bool { return e.cache.metaWaiters(src.Name, "k") == n })
+	close(release)
+	wg.Wait()
+	close(results)
+	for got := range results {
+		if got != "fresh doc" {
+			t.Fatalf("a caller got %q", got)
+		}
+	}
+	if r := len(e.ft.requests()); r != 1 {
+		t.Fatalf("%d upstream requests, want 1", r)
+	}
+}
+
+// TestMetaStreamOverBound lowers the package variable maxMetaBytes, so it
+// must not run in parallel.
+func TestMetaStreamOverBound(t *testing.T) {
+	old := maxMetaBytes
+	maxMetaBytes = 16
+	t.Cleanup(func() { maxMetaBytes = old })
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, strings.Repeat("x", 17)), nil
+	})
+	src := testSource()
+	_, err := metaEnv(e.cache, src).MetaStream(context.Background(), "big.json", "https://hub.example/big.json", nil, time.Minute)
+	if !errors.Is(err, ErrUpstream) || !errors.Is(err, ErrMetaTooLarge) {
+		t.Fatalf("err = %v, want ErrMetaTooLarge (an ErrUpstream)", err)
+	}
+	if _, ok := e.st.Lookup(src.Name, "big.json"); ok {
+		t.Fatal("an over-bound document was stored")
+	}
+	e2 := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, strings.Repeat("x", 16)), nil
+	})
+	s, err := metaEnv(e2.cache, src).MetaStream(context.Background(), "big.json", "https://hub.example/big.json", nil, time.Minute)
+	if got, err := readAll(t, s, err); err != nil || len(got) != 16 {
+		t.Fatalf("at the bound: %d bytes, %v", len(got), err)
+	}
+}
+
+func TestHeldArtifact(t *testing.T) {
+	data := []byte("verified tarball")
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+		return respond(r, 200, string(data), "Content-Type", "application/octet-stream"), nil
+	})
+	ctx := context.Background()
+	src := unverifiedSource(true)
+	s, err := e.cache.Artifact(ctx, src, "pkg/-/pkg-1.0.0.tgz", fileURL, sum(data), store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	s, err = e.cache.ArtifactUnverified(ctx, src, "files/u.bin", fileURL, store.OriginOnDemand)
+	if _, err := readAll(t, s, err); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cache.putMeta(src.Name, "pkg", []byte("{}"), nil, store.OriginOnDemand); err != nil {
+		t.Fatal(err)
+	}
+	asked := len(e.ft.requests())
+	before, _ := e.st.Lookup(src.Name, "pkg/-/pkg-1.0.0.tgz")
+	e.clk.advance(time.Minute)
+
+	env := Env{Source: src, Cache: e.cache, Origin: store.OriginPrefill}
+	hs, ok := env.HeldArtifact("pkg/-/pkg-1.0.0.tgz")
+	if !ok {
+		t.Fatal("verified artifact not held")
+	}
+	if hs.Size() != int64(len(data)) || hs.ContentType() != "application/octet-stream" {
+		t.Fatalf("size %d, type %q", hs.Size(), hs.ContentType())
+	}
+	if got, err := readAll(t, hs, nil); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	after, _ := e.st.Lookup(src.Name, "pkg/-/pkg-1.0.0.tgz")
+	if !after.LastAccess.After(before.LastAccess) {
+		t.Fatalf("LastAccess %v not moved past %v", after.LastAccess, before.LastAccess)
+	}
+	if after.Origin != store.OriginPrefill {
+		t.Fatalf("origin %v after a prefill hit, want prefill", after.Origin)
+	}
+	for _, key := range []string{"pkg", "files/u.bin", "missing.tgz"} {
+		if s, ok := env.HeldArtifact(key); ok {
+			_ = s.Close()
+			t.Errorf("%s: held, want false", key)
+		}
+	}
+	if ent, _ := e.st.Lookup(src.Name, "files/u.bin"); ent.Origin != store.OriginOnDemand {
+		t.Fatalf("an unverified entry was marked %v", ent.Origin)
+	}
+
+	peer := NewPeerCache(e.st, func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		t.Fatal("the peer was asked")
+		return nil, nil
+	}, true)
+	ps, ok := Env{Source: src, Cache: peer, Origin: store.OriginPrefill}.HeldArtifact("pkg/-/pkg-1.0.0.tgz")
+	if !ok {
+		t.Fatal("a refetching peer cache does not serve the held artifact")
+	}
+	if got, err := readAll(t, ps, nil); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("peer: got %q, %v", got, err)
+	}
+	if n := len(e.ft.requests()); n != asked {
+		t.Fatalf("%d upstream requests, want %d", n, asked)
+	}
+}

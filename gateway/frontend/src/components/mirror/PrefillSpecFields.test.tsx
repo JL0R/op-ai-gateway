@@ -11,6 +11,9 @@ import {
   parseHFSpec,
   primaryTypes,
   validAptSpec,
+  validCondaSpec,
+  validMavenCoordinate,
+  validNpmSpec,
   validOciSpec,
 } from './PrefillSpecFields';
 import { messages } from '../../i18n';
@@ -135,7 +138,125 @@ describe('apt and oci spec checks', () => {
   });
 });
 
+describe('conda, npm and maven spec checks', () => {
+  it('accepts a conda match spec without a channel', () => {
+    for (const ok of [
+      'numpy',
+      'numpy>=1.26',
+      'numpy 1.26.*',
+      'pytorch 2.5.* *cuda*',
+      'python_abi 3.12.* *_cp312',
+      'libgcc-ng!=13',
+    ])
+      expect(validCondaSpec(ok), ok).toBe(true);
+    for (const bad of [
+      '',
+      'conda-forge::numpy',
+      'Numpy',
+      '-numpy',
+      'numpy[build=py312]',
+      'numpy 1.26 py312 extra',
+      'https://x.test/numpy.conda',
+      `n${'a'.repeat(128)}`,
+    ])
+      expect(validCondaSpec(bad), bad).toBe(false);
+    expect(validCondaSpec(`a >=${'1'.repeat(126)} ${'b'.repeat(64)}`)).toBe(true);
+    expect(validCondaSpec(`a ${'1'.repeat(129)}`)).toBe(false);
+    // The spaces before a version are unbounded, the whole spec is not.
+    expect(validCondaSpec(`a${' '.repeat(200)}1`)).toBe(true);
+    expect(validCondaSpec(`a${' '.repeat(255)}1`)).toBe(false);
+  });
+
+  it('accepts an npm name with an optional range', () => {
+    for (const ok of ['express', 'express@^4', '@types/node@22', '@scope/pkg', 'a@>=1 <2 || 3.x'])
+      expect(validNpmSpec(ok), ok).toBe(true);
+    for (const bad of [
+      '',
+      'npm:x@1',
+      '-x',
+      '.x',
+      '_x',
+      'x@',
+      '@scope',
+      'scope/pkg',
+      '@/pkg',
+      'x@git+https://h.test/r',
+      `${'a'.repeat(215)}`,
+    ])
+      expect(validNpmSpec(bad), bad).toBe(false);
+  });
+
+  it('accepts a release Maven coordinate', () => {
+    for (const ok of ['org.slf4j:slf4j-api:2.0.16', 'g:a:1.0:jar', 'g:a:1.0+build:jar:sources'])
+      expect(validMavenCoordinate(ok), ok).toBe(true);
+    for (const bad of [
+      '',
+      'a:b',
+      'a:b:1.0-SNAPSHOT',
+      'a:b:1.0-snapshot',
+      'a:b:1.0:JAR',
+      'a:b:1.0:jar:c:d',
+      'a::1.0',
+      '-a:b:1',
+      'a:b+:1',
+      `g:a:${'1'.repeat(256)}`,
+    ])
+      expect(validMavenCoordinate(bad), bad).toBe(false);
+  });
+});
+
 describe('PrefillSpecFields', () => {
+  it('shows the conda subdir of the target and no line without one', () => {
+    render(
+      <PrefillSpecFields
+        idPrefix="p"
+        type="conda"
+        spec=""
+        target={{ conda_subdir: 'linux-aarch64' }}
+        onChange={vi.fn()}
+        t={t}
+      />,
+    );
+    expect(screen.getByText(t.mirrorPrefillCondaSubdir('linux-aarch64'))).toBeTruthy();
+    expect(screen.getByLabelText(t.mirrorPrefillCondaSpec)).toBeTruthy();
+    cleanup();
+    render(<PrefillSpecFields idPrefix="p" type="conda" spec="" onChange={vi.fn()} t={t} />);
+    expect(screen.queryByText(/linux-64/)).toBeNull();
+    expect(screen.getByText(t.mirrorPrefillCondaSpecHelp)).toBeTruthy();
+  });
+
+  it('shows the npm platform of the target and no line without one', () => {
+    render(
+      <PrefillSpecFields
+        idPrefix="p"
+        type="npm"
+        spec="express@^4"
+        target={{ npm_os: 'darwin', npm_cpu: 'arm64' }}
+        onChange={vi.fn()}
+        t={t}
+      />,
+    );
+    expect(screen.getByText(t.mirrorPrefillNpmPlatform('darwin', 'arm64'))).toBeTruthy();
+    expect(screen.getByLabelText(t.mirrorPrefillNpmSpec)).toHaveValue('express@^4');
+    cleanup();
+    render(<PrefillSpecFields idPrefix="p" type="npm" spec="npm:x@1" onChange={vi.fn()} t={t} />);
+    expect(screen.getByText(t.mirrorPrefillNpmSpecInvalid)).toBeTruthy();
+    expect(screen.queryByText(/linux|x64/)).toBeNull();
+  });
+
+  it('flags an invalid maven coordinate and still passes it on', () => {
+    const onChange = vi.fn();
+    render(<PrefillSpecFields idPrefix="p" type="maven" spec="" onChange={onChange} t={t} />);
+    expect(screen.getByText(t.mirrorPrefillMavenCoordinateHelp)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(t.mirrorPrefillMavenCoordinate), {
+      target: { value: 'a:b' },
+    });
+    expect(onChange).toHaveBeenCalledWith('a:b');
+    cleanup();
+    render(<PrefillSpecFields idPrefix="p" type="maven" spec="a:b" onChange={vi.fn()} t={t} />);
+    expect(screen.getByText(t.mirrorPrefillMavenCoordinateInvalid)).toBeTruthy();
+  });
+
   it('shows the oci platform of the target', () => {
     render(
       <PrefillSpecFields

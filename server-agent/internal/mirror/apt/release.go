@@ -339,9 +339,9 @@ func (h *handler) suiteRelease(ctx context.Context, suite string) (*release, err
 }
 
 // localRelease returns the suite's parsed release as the local store holds
-// it (localEntry), nil when none is stored or it cannot be read.
+// it (Env.LocalEntry), nil when none is stored or it cannot be read.
 func (h *handler) localRelease(ctx context.Context, suite string) *release {
-	key, e, ok := freshestRelease(suite, func(key string) (store.Entry, bool) { return localEntry(h.env, key) })
+	key, e, ok := freshestRelease(suite, h.env.LocalEntry)
 	if !ok {
 		return nil
 	}
@@ -352,21 +352,10 @@ func (h *handler) localRelease(ctx context.Context, suite string) *release {
 	return rel
 }
 
-// localEntry is the local entry of key: Env.Held (which touches it for
-// retention), else Env.Stored. On the main cache both agree; on a fill's
-// peer cache that refetches metadata Held is always false, and Stored lets
-// the pool lookup still read what the fill already wrote.
-func localEntry(env mirror.Env, key string) (store.Entry, bool) {
-	if e, ok := env.Held(key); ok {
-		return e, true
-	}
-	return env.Stored(key)
-}
-
 // parsedRelease returns the release of key, held as e: the cached parse of
 // e's content, else the stored copy read and parsed.
 func (h *handler) parsedRelease(ctx context.Context, key string, e store.Entry) (*release, error) {
-	if rel, ok := h.st.releases.get(h.env.Source.Name, key, e.SHA256); ok {
+	if rel, ok := h.st.releases.Get(h.env.Source.Name, key, e.SHA256); ok {
 		return rel, nil
 	}
 	return h.loadRelease(ctx, key)
@@ -380,7 +369,7 @@ func (h *handler) loadRelease(ctx context.Context, key string) (*release, error)
 	if err != nil {
 		return nil, err
 	}
-	if rel, ok := h.st.releases.get(h.env.Source.Name, key, e.SHA256); ok {
+	if rel, ok := h.st.releases.Get(h.env.Source.Name, key, e.SHA256); ok {
 		return rel, nil
 	}
 	rel, perr := parseRelease(body)
@@ -388,7 +377,7 @@ func (h *handler) loadRelease(ctx context.Context, key string) (*release, error)
 		h.st.log.Warn("mirror: apt release not parsed; it lists nothing", "source", h.env.Source.Name, "key", key, "error", perr)
 		rel = &release{SHA256: map[string]string{}}
 	}
-	h.st.releases.put(h.env.Source.Name, key, e.SHA256, rel)
+	h.st.releases.Put(h.env.Source.Name, key, e.SHA256, rel)
 	return rel, nil
 }
 

@@ -37,13 +37,23 @@ export function descriptorValues(
   return out;
 }
 
-// Fields of several types merged by name (the first descriptor of a name wins),
-// in first-seen order.
+// Fields of several types merged by name, in first-seen order, as the gateway
+// checks them: a field is required when any type requires it, and its default
+// is the first non-empty one. Kind, enum and pattern are the first
+// descriptor's (they only shape the input and its help text; the gateway
+// checks a value against every descriptor of the name).
 export function mergeDescriptorFields(lists: readonly (readonly MirrorField[])[]): MirrorField[] {
   const out: MirrorField[] = [];
   for (const list of lists) {
     for (const f of list) {
-      if (!out.some((o) => o.name === f.name)) out.push(f);
+      const i = out.findIndex((o) => o.name === f.name);
+      if (i < 0) {
+        out.push(f);
+        continue;
+      }
+      const merged: MirrorField = { ...out[i], required: out[i].required || f.required };
+      if (!merged.default && f.default) merged.default = f.default;
+      out[i] = merged;
     }
   }
   return out;

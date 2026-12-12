@@ -11,6 +11,7 @@ import {
   aptType,
   filesType,
   hfType,
+  npmType,
   ociType,
   pypiType,
 } from './mirror/__fixtures__/mirrorFixtures';
@@ -40,6 +41,7 @@ const sources = [
   source('f1', 'github', 'files'),
   source('a1', 'ubuntu', 'apt'),
   source('o1', 'dockerhub', 'oci'),
+  source('n1', 'npmjs', 'npm'),
 ];
 
 const profile: MirrorProfile = {
@@ -69,7 +71,7 @@ function renderIt(profiles: MirrorProfile[] = [profile], extra: Record<string, u
     <MirrorProfilesSection
       t={t}
       api={api as never}
-      types={[pypiType, hfType, filesType, aptType, ociType]}
+      types={[pypiType, hfType, filesType, aptType, ociType, npmType]}
       sources={sources}
       profiles={profiles}
       onChanged={vi.fn()}
@@ -315,6 +317,31 @@ describe('MirrorProfilesSection', () => {
     await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
     expect(api.createMirrorProfile).toHaveBeenCalledWith(
       expect.objectContaining({ prefill: [{ type: 'apt', spec: 'curl' }] }),
+    );
+  });
+
+  it('saves an npm row as a plain spec and shows the descriptor platform', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'js' } });
+    addSource('npmjs', 'npm');
+    // npm is primary-capable: its only source is marked primary.
+    expect(
+      within(dialog).getByRole('checkbox', { name: t.mirrorPrimaryFor('npmjs') }),
+    ).toBeChecked();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    expect(within(dialog).getByText(t.mirrorPrefillNpmPlatform('linux', 'x64'))).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillNpmSpec), {
+      target: { value: 'express@^4' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.createMirrorProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sources: [{ source_id: 'n1', primary: true }],
+        prefill: [{ type: 'npm', spec: 'express@^4' }],
+      }),
     );
   });
 

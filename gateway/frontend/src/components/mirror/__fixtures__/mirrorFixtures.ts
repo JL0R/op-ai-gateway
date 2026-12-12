@@ -89,3 +89,25 @@ export const ociType: MirrorType = {
   ],
   presets: [],
 };
+
+// The npm type as the agent reports it: os and cpu target fields with
+// defaults, prefilled by the npm tool, primary-capable (a profile names one
+// npm source the prefill and the client registry use).
+export const npmType: MirrorType = {
+  type: 'npm',
+  adapter_version: 1,
+  tool: 'npm',
+  primary: true,
+  config_fields: [{ name: 'base_url', kind: 'url', required: true }],
+  target_fields: [
+    {
+      name: 'npm_os',
+      kind: 'enum',
+      required: false,
+      enum: ['linux', 'darwin', 'win32'],
+      default: 'linux',
+    },
+    { name: 'npm_cpu', kind: 'enum', required: false, enum: ['x64', 'arm64'], default: 'x64' },
+  ],
+  presets: [],
+};

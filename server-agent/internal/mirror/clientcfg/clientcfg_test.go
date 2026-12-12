@@ -308,6 +308,19 @@ func TestValidSourceName(t *testing.T) {
 	}
 }
 
+func TestValidCondaChannel(t *testing.T) {
+	for _, ok := range []string{"conda-forge", "pytorch", "a", "0", "a.b_c-d", "bioconda", strings.Repeat("a", 63)} {
+		if !ValidCondaChannel(ok) {
+			t.Errorf("ValidCondaChannel(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "-a", ".a", "_a", "A", "conda forge", "a/b", "a:b", "a\"b", "a\nb", "é", strings.Repeat("a", 64)} {
+		if ValidCondaChannel(bad) {
+			t.Errorf("ValidCondaChannel(%q) = true", bad)
+		}
+	}
+}
+
 func TestInvalidSourceNamesAreSkipped(t *testing.T) {
 	p := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{
 		{Name: "evil\nextra-index-url = http://attacker.invalid/"},
@@ -605,5 +618,114 @@ func TestFilterEnvAndV1Names(t *testing.T) {
 		if strings.Contains(kv, "HF_") || strings.Contains(kv, "HUGGINGFACE") || strings.Contains(kv, "FILES") {
 			t.Errorf("V1 filter kept %q", kv)
 		}
+	}
+}
+
+const testBase = "http://127.0.0.1:7480/"
+
+func TestCondarcExact(t *testing.T) {
+	p := Profile{Port: 7480, Conda: []CondaChannel{
+		{"cf", "conda-forge"}, {"bad", "Bad Name"}, {"dup", "conda-forge"}, {"anaconda-main", "main"},
+	}}
+	want := Marker + "\nchannels:\n  - \"conda-forge\"\n  - \"main\"\n" +
+		"channel_alias: \"" + testBase + "\"\ncustom_channels:\n" +
+		"  \"conda-forge\": \"" + testBase + "cf\"\n  \"main\": \"" + testBase + "anaconda-main\"\n" +
+		"default_channels:\n  - \"" + testBase + "cf/conda-forge\"\n  - \"" + testBase + "anaconda-main/main\"\n"
+	if got := string(Condarc(p)); got != want {
+		t.Errorf("Condarc =\n%s\nwant\n%s", got, want)
+	}
+	if Condarc(Profile{Port: 7480, Conda: []CondaChannel{{"cf", "Bad Name"}, {"Bad", "ok"}}}) != nil {
+		t.Error("Condarc without a valid channel is not nil")
+	}
+	// A second channel of the same source is skipped too.
+	got := Profile{Conda: []CondaChannel{{"cf", "a"}, {"cf", "b"}}}.CondaChannels()
+	if len(got) != 1 || got[0].Channel != "a" {
+		t.Errorf("CondaChannels = %v", got)
+	}
+}
+
+func TestNpmrcAndMavenSettingsExact(t *testing.T) {
+	p := Profile{Port: 7480, NPM: "npmjs", Maven: "central"}
+	if got, want := string(Npmrc(p)), Marker+"\nregistry="+testBase+"npmjs/\n"; got != want {
+		t.Errorf("Npmrc = %q, want %q", got, want)
+	}
+	want := MarkerXML + `
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>op-ai-mirror</id>
+      <name>OP AI Gateway mirror</name>
+      <url>http://127.0.0.1:7480/central/</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
+`
+	if got := string(MavenSettings(p)); got != want {
+		t.Errorf("MavenSettings =\n%s\nwant\n%s", got, want)
+	}
+	for _, bad := range []string{"", "Bad", "v1", "-x"} {
+		q := Profile{Port: 7480, NPM: bad, Maven: bad}
+		if Npmrc(q) != nil || MavenSettings(q) != nil {
+			t.Errorf("source %q: want nil", bad)
+		}
+	}
+	if !Managed(Npmrc(p)) || !Managed(MavenSettings(p)) || !Managed(Condarc(Profile{Conda: []CondaChannel{{"cf", "a"}}})) {
+		t.Error("a generated file is not Managed")
+	}
+}
+
+func TestEnvPackageEntries(t *testing.T) {
+	p := Profile{
+		Port: 7480, PyPI: []PySource{{Name: "pypi", Primary: true}},
+		Conda: []CondaChannel{{"cf", "conda-forge"}}, NPM: "npmjs", Maven: "central",
+	}
+	env := Env(p)
+	want := []string{
+		"OP_MIRROR_CONDA_URL=" + testBase + "cf/conda-forge/",
+		"OP_MIRROR_NPM_URL=" + testBase + "npmjs/",
+		"OP_MIRROR_MAVEN_URL=" + testBase + "central/",
+		"npm_config_registry=" + testBase + "npmjs/",
+	}
+	if got := env[len(env)-4:]; !slices.Equal(got, want) {
+		t.Errorf("Env tail = %v, want %v", got, want)
+	}
+	for _, kv := range Env(Profile{Port: 7480, PyPI: p.PyPI}) {
+		for _, n := range []string{"CONDA", "NPM", "MAVEN", "npm_config"} {
+			if strings.Contains(kv, n) {
+				t.Errorf("Env without package sources has %q", kv)
+			}
+		}
+	}
+	for _, kv := range env {
+		if _, ok := ValidEnvEntry(kv); !ok {
+			t.Errorf("ValidEnvEntry(%q) refused", kv)
+		}
+	}
+	if _, ok := ValidEnvEntry("npm_config_registry=http://x/"); !ok {
+		t.Error("npm_config_registry refused")
+	}
+}
+
+func TestEnvNamesLevels(t *testing.T) {
+	if len(EnvNamesV1) != 9 || len(EnvNamesHF) != 13 || len(EnvNames) != 17 {
+		t.Fatalf("lengths %d %d %d", len(EnvNamesV1), len(EnvNamesHF), len(EnvNames))
+	}
+	if !slices.Equal(EnvNamesHF[:9], EnvNamesV1) || !slices.Equal(EnvNames[:13], EnvNamesHF) {
+		t.Error("levels are not prefixes of each other")
+	}
+}
+
+func TestUserFiles(t *testing.T) {
+	home := filepath.Join("h", "u")
+	want := []UserFile{
+		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf")},
+		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml")},
+		{".condarc", filepath.Join(home, ".condarc")},
+		{".npmrc", filepath.Join(home, ".npmrc")},
+		{"settings.xml", filepath.Join(home, ".m2", "settings.xml")},
+	}
+	if got := UserFiles(home); !slices.Equal(got, want) {
+		t.Errorf("UserFiles = %v, want %v", got, want)
 	}
 }

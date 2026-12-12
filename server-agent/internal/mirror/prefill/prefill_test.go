@@ -202,7 +202,7 @@ type fakeUV struct {
 	hook   func() // called during each run
 }
 
-func (f *fakeUV) run(_ context.Context, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
+func (f *fakeUV) run(_ context.Context, _, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := uvCall{name: name, args: slices.Clone(args), env: slices.Clone(env), stdin: string(stdin)}
@@ -540,6 +540,14 @@ func TestPrefillResolveFailed(t *testing.T) {
 	if strings.Contains(out, token) {
 		t.Errorf("the run token reached the log:\n%s", out)
 	}
+	// uv's stderr is redacted by the exact token too, in any spelling.
+	uv3 := &fakeUV{stderr: tokenSpellings(), err: errors.New("exit status 2 " + strings.ToUpper(token))}
+	r3 := newRunner(uv3)
+	logs3 := logBuffer(r3)
+	run(t, r3, newRun(pypiEntry(0, "s")), e.base())
+	if got := logs3.String(); strings.Contains(strings.ToLower(got), strings.ToLower(token)) || !strings.Contains(got, "<redacted>") {
+		t.Errorf("uv's output not redacted by the token:\n%s", got)
+	}
 	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "pypi/simple/ failed") && !strings.Contains(line, "level=DEBUG") {
 			t.Errorf("stderr logged above debug: %s", line)
@@ -607,7 +615,7 @@ func TestPrefillUnsupportedType(t *testing.T) {
 	e := newEndpoint(t)
 	uv := &fakeUV{out: map[string]string{}}
 	res, _ := run(t, newRunner(uv), newRun(
-		transfer.MirrorPrefillEntry{Index: 0, Type: "npm", Spec: "left-pad"},
+		transfer.MirrorPrefillEntry{Index: 0, Type: "cargo", Spec: "left-pad"},
 		pypiEntry(1, "s"),
 	), e.base())
 	want := transfer.MirrorPrefillEntryResult{Index: 0, State: "failed", Code: "mirror.prefill_type_unsupported", Message: "prefill does not support this source type"}
@@ -933,14 +941,26 @@ func TestExecRunBoundsOutput(t *testing.T) {
 	}
 	ctx := context.Background()
 	script := fmt.Sprintf("head -c %d /dev/zero >&2; echo ok", maxToolStderr+4096)
-	out, errOut, err := execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	out, errOut, err := execRun(ctx, "", "sh", []string{"-c", script}, nil, nil)
 	if err != nil || string(out) != "ok\n" || len(errOut) != maxToolStderr {
 		t.Fatalf("stderr overflow: out %q, %d stderr bytes, err %v", out, len(errOut), err)
 	}
 	script = fmt.Sprintf("head -c %d /dev/zero", maxToolStdout+1)
-	out, _, err = execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	out, _, err = execRun(ctx, "", "sh", []string{"-c", script}, nil, nil)
 	if !errors.Is(err, errToolOutputTooLarge) || len(out) != maxToolStdout {
 		t.Fatalf("stdout overflow: %d bytes, err %v", len(out), err)
+	}
+}
+
+// TestExecRunDir: execRun runs the tool in dir.
+func TestExecRunDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	dir := realTempDir(t)
+	out, _, err := execRun(context.Background(), dir, "/bin/sh", []string{"-c", "pwd -P"}, nil, nil)
+	if err != nil || strings.TrimSpace(string(out)) != dir {
+		t.Fatalf("pwd = %q (%v), want %q", out, err, dir)
 	}
 }
 

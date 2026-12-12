@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,20 +72,22 @@ type adapter struct{ st *state }
 // origin, and the fills' peer handlers): the parsed releases and Packages
 // files by (source, key) and the held release keys per source.
 type state struct {
-	releases *lru[*release]
-	pools    *lru[*poolIndex]
+	releases *mirror.LRU[*release]
+	pools    *mirror.LRU[*poolIndex]
 	lists    *releaseLists
 	log      *slog.Logger
 	// parseMu serializes parsing Packages files, so concurrent lookups of
 	// one not yet cached file parse it once (a large file decompresses to
 	// tens of MiB).
 	parseMu sync.Mutex
+	// poolsParsed counts the Packages files parsed from the store (tests).
+	poolsParsed atomic.Int64
 }
 
 func newState(maxPackages int) *state {
 	return &state{
-		releases: newLRU[*release](maxCachedReleases, func(*release) int { return 1 }),
-		pools:    newLRU[*poolIndex](maxPackages, func(p *poolIndex) int { return max(1, len(p.files)) }),
+		releases: mirror.NewLRU[*release](maxCachedReleases, func(*release) int { return 1 }),
+		pools:    mirror.NewLRU[*poolIndex](maxPackages, func(p *poolIndex) int { return max(1, len(p.files)) }),
 		lists:    newReleaseLists(time.Now),
 		log:      slog.Default(),
 	}

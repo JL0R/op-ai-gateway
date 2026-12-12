@@ -10,6 +10,7 @@ package clientcfg
 
 import (
 	"net"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,11 @@ import (
 // mirror-setup writes. A file whose first line is anything else belongs to
 // the user and is never written or removed.
 const Marker = "# Managed by op-ai-server-agent (mirror). Remove this line to take ownership."
+
+// MarkerXML is Marker's counterpart for XML files (maven's settings.xml),
+// where a line starting with # is not a comment. Ownership works the same:
+// the first line equals Marker or MarkerXML.
+const MarkerXML = "<!-- Managed by op-ai-server-agent (mirror). Remove this line to take ownership. -->"
 
 // defaultHost is the forwarder's address when a Profile names none.
 const defaultHost = "127.0.0.1"
@@ -43,12 +49,31 @@ type Profile struct {
 	// sources ("" = none). An invalid name (a ValidSourceName is required)
 	// is treated as none.
 	HF, Files string
+	// Conda lists the conda channels in profile order; NPM and Maven are
+	// the primary npm and maven sources ("" = none, an invalid name is
+	// treated as none).
+	Conda      []CondaChannel
+	NPM, Maven string
 }
+
+// CondaChannel is one channel a conda source serves: the adapter serves it
+// below /<Source>/<Channel>/.
+type CondaChannel struct{ Source, Channel string }
 
 // EnvNames are every environment name Env can produce. Consumers that pass
 // mirror entries on (install scripts, the install helper, runtime children)
 // accept only these names.
-var EnvNames = append(slices.Clone(EnvNamesV1),
+var EnvNames = append(slices.Clone(EnvNamesHF),
+	"OP_MIRROR_CONDA_URL",
+	"OP_MIRROR_NPM_URL",
+	"OP_MIRROR_MAVEN_URL",
+	"npm_config_registry",
+)
+
+// EnvNamesHF are the names of the second mirror phase (pypi, huggingface and
+// files): what a helper with mirror_env_hf but without the package-manager
+// level accepts.
+var EnvNamesHF = append(slices.Clone(EnvNamesV1),
 	"OP_MIRROR_HUGGINGFACE_URL",
 	"OP_MIRROR_FILES_URL",
 	"HF_ENDPOINT",
@@ -164,6 +189,26 @@ func ValidSourceName(name string) bool {
 	return true
 }
 
+// maxCondaChannelLen is the longest conda channel name.
+const maxCondaChannelLen = 63
+
+// ValidCondaChannel reports whether name is a conda channel name a source
+// may serve and a .condarc may name: ^[a-z0-9][a-z0-9._-]{0,62}$ (the conda
+// adapter's rule; it can never break a quoted YAML scalar or a URL path
+// segment).
+func ValidCondaChannel(name string) bool {
+	if name == "" || len(name) > maxCondaChannelLen || name[0] == '.' || name[0] == '_' || name[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidEnvEntry reports whether kv is a mirror entry a consumer may pass on,
 // and returns its name: NAME=value with NAME one of EnvNames, no NUL in the
 // value, OP_MIRROR_CA_FILE only with the empty value (Env never sets
@@ -203,7 +248,125 @@ func ValidEnvEntry(kv string) (name string, ok bool) {
 // Without (valid) pypi sources the pypi part is only OP_MIRROR_URL and
 // OP_MIRROR_CA_FILE.
 func Env(p Profile) []string {
-	return append(p.pypiEnv(), p.storageEnv()...)
+	return append(append(p.pypiEnv(), p.storageEnv()...), p.packageEnv()...)
+}
+
+// packageEnv is the conda, npm and maven part of Env, each only with its
+// source.
+func (p Profile) packageEnv() []string {
+	var env []string
+	if ch := p.CondaChannels(); len(ch) > 0 {
+		env = append(env, "OP_MIRROR_CONDA_URL="+p.base()+ch[0].Source+"/"+ch[0].Channel+"/")
+	}
+	if ValidSourceName(p.NPM) {
+		env = append(env, "OP_MIRROR_NPM_URL="+p.base()+p.NPM+"/")
+	}
+	if ValidSourceName(p.Maven) {
+		env = append(env, "OP_MIRROR_MAVEN_URL="+p.base()+p.Maven+"/")
+	}
+	if ValidSourceName(p.NPM) {
+		env = append(env, "npm_config_registry="+p.base()+p.NPM+"/")
+	}
+	return env
+}
+
+// CondaChannels are the channels of p that can be configured, in profile
+// order: a valid source and channel name, the first per source and the first
+// per channel (a repeat would make the .condarc ambiguous).
+func (p Profile) CondaChannels() []CondaChannel {
+	var out []CondaChannel
+	for _, c := range p.Conda {
+		if !ValidSourceName(c.Source) || !ValidCondaChannel(c.Channel) {
+			continue
+		}
+		if slices.ContainsFunc(out, func(o CondaChannel) bool { return o.Source == c.Source || o.Channel == c.Channel }) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// Condarc is the .condarc of p: Marker, then the channels, channel_alias,
+// custom_channels (channel to its source's root; conda appends the channel)
+// and default_channels, every scalar double-quoted. nil without a valid
+// conda channel.
+func Condarc(p Profile) []byte {
+	ch := p.CondaChannels()
+	if len(ch) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString(Marker + "\nchannels:\n")
+	for _, c := range ch {
+		b.WriteString("  - \"" + c.Channel + "\"\n")
+	}
+	b.WriteString("channel_alias: \"" + p.base() + "\"\ncustom_channels:\n")
+	for _, c := range ch {
+		b.WriteString("  \"" + c.Channel + "\": \"" + p.base() + c.Source + "\"\n")
+	}
+	b.WriteString("default_channels:\n")
+	for _, c := range ch {
+		b.WriteString("  - \"" + p.base() + c.Source + "/" + c.Channel + "\"\n")
+	}
+	return []byte(b.String())
+}
+
+// Npmrc is the .npmrc of p: Marker and the registry line. nil without a
+// valid NPM source.
+func Npmrc(p Profile) []byte {
+	if !ValidSourceName(p.NPM) {
+		return nil
+	}
+	return []byte(Marker + "\nregistry=" + p.base() + p.NPM + "/\n")
+}
+
+// MavenSettings is the settings.xml of p: MarkerXML and one mirror of
+// everything. nil without a valid Maven source.
+func MavenSettings(p Profile) []byte {
+	if !ValidSourceName(p.Maven) {
+		return nil
+	}
+	return []byte(MarkerXML + `
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>op-ai-mirror</id>
+      <name>OP AI Gateway mirror</name>
+      <url>` + p.base() + p.Maven + `/</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
+`)
+}
+
+// The user-level client config file names (UserFile.Name), as reports carry
+// them. Consumers that map a name to its content switch on these constants,
+// so a rename cannot leave a name unmatched (which would remove the file
+// instead of writing it).
+const (
+	FilePipConf       = "pip.conf"
+	FileUVToml        = "uv.toml"
+	FileCondarc       = ".condarc"
+	FileNpmrc         = ".npmrc"
+	FileMavenSettings = "settings.xml"
+)
+
+// UserFile is one user-level client config file: Name as reports carry it
+// (one of the File* constants), Path below the user's home.
+type UserFile struct{ Name, Path string }
+
+// UserFiles are all user-level client config files below home, the one table
+// the writers, the cleanup and the status share.
+func UserFiles(home string) []UserFile {
+	return []UserFile{
+		{FilePipConf, filepath.Join(home, ".config", "pip", "pip.conf")},
+		{FileUVToml, filepath.Join(home, ".config", "uv", "uv.toml")},
+		{FileCondarc, filepath.Join(home, ".condarc")},
+		{FileNpmrc, filepath.Join(home, ".npmrc")},
+		{FileMavenSettings, filepath.Join(home, ".m2", "settings.xml")},
+	}
 }
 
 // storageEnv is the huggingface and files part of Env.
