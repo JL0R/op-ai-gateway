@@ -6,7 +6,10 @@
 // (application/vnd.npm.install-v1+json) under CorgiPrefix+"<name>", both
 // with every dist.tarball below the source's base URL rewritten to a
 // marker string that serve time turns into the client-visible base; every
-// other byte of meaning (integrity, shasum, signatures) is kept. A tarball
+// other byte of meaning (integrity, shasum, signatures) is kept. A copy a
+// peer fill stored as the holder answered it carries the fallback base
+// (FallbackHost) instead of the marker; serve time and the tarball lookup
+// read that form too. A tarball
 // "<name>/-/<file>.tgz" is verified against every hash its packument
 // publishes for it; a tarball held verified is served without any
 // packument (npm ci asks for tarballs only).

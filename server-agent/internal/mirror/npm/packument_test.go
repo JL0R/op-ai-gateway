@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/store"
 	"strings"
 	"testing"
 )
@@ -163,10 +164,79 @@ func TestAbsolutize(t *testing.T) {
 		t.Fatalf("invalid base: %q, want %q", got, fallback)
 	}
 	// A not mirrored tarball points at the 404 path below the base.
-	if got := absolutize([]byte(`{"tarball":"\u0000op-mirror\u0000/`+NotMirroredPath+`"}`), testClientBase); string(got) != `{"tarball":"`+testClientBase+NotMirroredPath+`"}` {
+	if got := absolutize([]byte(`{"tarball":"\u0000op-mirror\u0000/`+NotMirroredPath+`"}`), "npmjs", testClientBase); string(got) != `{"tarball":"`+testClientBase+NotMirroredPath+`"}` {
 		t.Fatalf("not mirrored: %s", got)
 	}
 	if _, err := url.Parse(want); err != nil || strings.Contains(string(a.body), `\u0000`) {
 		t.Fatalf("answer still carries the marker: %s", a.body)
+	}
+}
+
+// TestPeerFillFallbackForm: a packument a peer fill stored as the holder
+// answered it (tarball URLs below http://mirror.invalid/<source>/) is
+// answered below the request's base, and its tarballs are found in it. The
+// fallback base of another source is not a stored form.
+func TestPeerFillFallbackForm(t *testing.T) {
+	e := newNpmEnv(t)
+	other := demoVersion("1.1.0", demoTgz110)
+	other.tarball = "http://" + FallbackHost + "/other/demo-pkg/-/demo-pkg-1.1.0.tgz"
+	// What the holder answers a peer (no base: the fallback form), plus a
+	// version below another source's fallback base.
+	v100 := demoVersion("1.0.0", demoTgz100)
+	v100.tarball = fallbackBase("npmjs") + demoTgzPath
+	held := fullDoc(demoName, map[string]version{"1.0.0": v100, "1.1.0": other})
+	stored, err := rewriteTarballs(fullDoc(demoName, map[string]version{"1.0.0": demoVersion("1.0.0", demoTgz100)}), demoName, testBaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(absolutize(stored, "npmjs", fallbackBase("npmjs")), []byte(`"tarball":"`+v100.tarball+`"`)) {
+		t.Fatalf("the holder's answer is not the fixture's form: %s", absolutize(stored, "npmjs", fallbackBase("npmjs")))
+	}
+	if !bytes.Contains(held, []byte(`"http://mirror.invalid/npmjs/demo-pkg/-/demo-pkg-1.0.0.tgz"`)) || bytes.Contains(held, encodedSentinel) {
+		t.Fatalf("fixture not in the fallback form: %s", held)
+	}
+	w, err := e.st.Begin(e.src.Name, demoName, store.KindMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(held); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(map[string]string{mirror.MetaContentType: "application/json"}, store.OriginPrefill, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	a := e.get(demoName)
+	wantStatus(t, a, http.StatusOK)
+	dists := rawDists(t, a.body)
+	if got, want := tarballOf(t, dists["1.0.0"]), testClientBase+demoTgzPath; got != want {
+		t.Fatalf("tarball %q, want %q", got, want)
+	}
+	if got := tarballOf(t, dists["1.1.0"]); got != other.tarball {
+		t.Fatalf("another source's fallback form rewritten: %q", got)
+	}
+	if bytes.Contains(a.body, []byte("http://"+FallbackHost+"/npmjs/")) {
+		t.Fatalf("fallback form left in the answer: %s", a.body)
+	}
+	// Without a valid base the fallback form stays.
+	if got := tarballOf(t, rawDists(t, e.get(demoName, mirror.HeaderBase, "").body)["1.0.0"]); got != fallbackBase("npmjs")+demoTgzPath {
+		t.Fatalf("no base: %q", got)
+	}
+
+	e.up.reset()
+	b := e.get(demoTgzPath)
+	wantStatus(t, b, http.StatusOK)
+	if !bytes.Equal(b.body, demoTgz100) || !e.stored(demoTgzPath) {
+		t.Fatalf("tarball %q, stored %v", b.body, e.stored(demoTgzPath))
+	}
+	if got := e.up.seen(); len(got) != 1 || !strings.HasPrefix(got[0], demoTgzPath+" ") {
+		t.Fatalf("upstream saw %q, want the tarball only", got)
+	}
+	// Below another source's fallback base: not listed, no request (the
+	// held copy is fresh).
+	e.up.reset()
+	wantPlain404(t, e.get("demo-pkg/-/demo-pkg-1.1.0.tgz"))
+	if n := e.up.count(); n != 0 {
+		t.Fatalf("not listed tarball made %d requests", n)
 	}
 }

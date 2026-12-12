@@ -118,7 +118,7 @@ func (h *handler) servePackument(w http.ResponseWriter, r *http.Request, p, name
 	if servedCorgi || key != p {
 		hd.Set(mirror.HeaderKey, key)
 	}
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(absolutize(body, h.clientBase(r))))
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(absolutize(body, h.env.Source.Name, h.clientBase(r))))
 }
 
 // packumentAnswer returns the stored body of name's packument in the asked
@@ -165,7 +165,7 @@ func (h *handler) clientBase(r *http.Request) string {
 	if base, ok := mirror.ValidBase(r.Header.Get(mirror.HeaderBase), h.env.Source.Name); ok {
 		return base
 	}
-	return "http://" + FallbackHost + "/" + h.env.Source.Name + "/"
+	return fallbackBase(h.env.Source.Name)
 }
 
 // serveTarball answers name's tarball file: held verified, as stored;
@@ -279,7 +279,7 @@ func (s *state) index(env mirror.Env, key string, e store.Entry, body []byte) *p
 // parse parses body (the content of key's entry e) and keeps the index; a
 // packument that does not parse is kept as one listing nothing.
 func (s *state) parse(env mirror.Env, key string, e store.Entry, body []byte) *packIndex {
-	files, err := parseIndex(body, strings.TrimPrefix(key, CorgiPrefix))
+	files, err := parseIndex(body, env.Source.Name, strings.TrimPrefix(key, CorgiPrefix))
 	if err != nil {
 		s.log.Warn("mirror: npm packument not parsed; it lists nothing", "source", env.Source.Name, "key", key, "error", err)
 		files = map[string]sums{}

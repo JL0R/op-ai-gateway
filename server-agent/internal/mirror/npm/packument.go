@@ -119,10 +119,23 @@ func storedTarball(raw, name string, base baseURL) string {
 	return sentinel + rest
 }
 
-// absolutize turns every stored tarball URL of a stored packument into one
-// below base.
-func absolutize(body []byte, base string) []byte {
-	return bytes.ReplaceAll(body, encodedSentinel, []byte(`"`+base))
+// fallbackBase is the base of source's packuments answered without a valid
+// X-OP-Mirror-Base: http://<FallbackHost>/<source>/. A holder answers a
+// peer's fill with it, and the peer cache stores that answer verbatim, so it
+// is the second stored form of the sentinel.
+func fallbackBase(source string) string {
+	return "http://" + FallbackHost + "/" + source + "/"
+}
+
+// absolutize turns every stored tarball URL of a stored packument of source
+// into one below base: the sentinel form, and the fallback form a peer fill
+// leaves (which stays as it is when base is the fallback base).
+func absolutize(body []byte, source, base string) []byte {
+	out := bytes.ReplaceAll(body, encodedSentinel, []byte(`"`+base))
+	if fb := fallbackBase(source); base != fb {
+		out = bytes.ReplaceAll(out, []byte(`"`+fb), []byte(`"`+base))
+	}
+	return out
 }
 
 // decodeObject decodes raw as a JSON object into its members (null is an
@@ -148,7 +161,7 @@ func encodeJSON(v any) ([]byte, error) {
 }
 
 // packIndex is a parsed stored packument: the published sums of every
-// tarball it lists below the base, by file name. A packument that failed to
+// tarball it lists below the base (in either stored form), by file name. A packument that failed to
 // parse is kept as an empty index, so it is not parsed again while its
 // stored entry stays the same.
 //
@@ -159,12 +172,13 @@ type packIndex struct {
 	files map[string]sums
 }
 
-// parseIndex reads the tarballs of a stored packument of package name: each
-// version's dist.tarball in stored form below the base, with the sums of its
+// parseIndex reads the tarballs of a stored packument of package name in
+// source: each version's dist.tarball in a stored form (the sentinel, or
+// the fallback base a peer fill leaves) below the base, with the sums of its
 // integrity and shasum (none usable: zero sums, which serve as "listed
 // without a usable hash"). Two versions naming one file with different
 // sums leave it unusable.
-func parseIndex(body []byte, name string) (map[string]sums, error) {
+func parseIndex(body []byte, source, name string) (map[string]sums, error) {
 	top, err := decodeObject(body)
 	if err != nil {
 		return nil, err
@@ -178,8 +192,9 @@ func parseIndex(body []byte, name string) (map[string]sums, error) {
 	if err != nil {
 		return nil, err
 	}
+	prefixes := [2]string{sentinel, fallbackBase(source)}
 	for _, v := range vs {
-		file, s, ok := indexVersion(v, name)
+		file, s, ok := indexVersion(v, name, prefixes)
 		if !ok {
 			continue
 		}
@@ -192,8 +207,8 @@ func parseIndex(body []byte, name string) (map[string]sums, error) {
 }
 
 // indexVersion returns the file and sums of one stored version, false when
-// it lists no tarball below the base.
-func indexVersion(raw json.RawMessage, name string) (string, sums, bool) {
+// it lists no tarball below the base in one of the stored forms prefixes.
+func indexVersion(raw json.RawMessage, name string, prefixes [2]string) (string, sums, bool) {
 	ver, err := decodeObject(raw)
 	if err != nil {
 		return "", sums{}, false
@@ -202,7 +217,7 @@ func indexVersion(raw json.RawMessage, name string) (string, sums, bool) {
 	if err != nil {
 		return "", sums{}, false
 	}
-	rest, ok := strings.CutPrefix(jsonString(dist["tarball"]), sentinel)
+	rest, ok := storedRest(jsonString(dist["tarball"]), prefixes)
 	if !ok {
 		return "", sums{}, false
 	}
@@ -212,6 +227,17 @@ func indexVersion(raw json.RawMessage, name string) (string, sums, bool) {
 	}
 	s, _ := parseSums(jsonString(dist["integrity"]), jsonString(dist["shasum"]))
 	return file, s, true
+}
+
+// storedRest is the registry path of a stored tarball URL after the first
+// of prefixes it starts with.
+func storedRest(tarball string, prefixes [2]string) (string, bool) {
+	for _, p := range prefixes {
+		if rest, ok := strings.CutPrefix(tarball, p); ok {
+			return rest, true
+		}
+	}
+	return "", false
 }
 
 // jsonString is raw as a JSON string, "" when it is none.
