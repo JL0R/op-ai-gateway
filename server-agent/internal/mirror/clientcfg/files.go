@@ -55,8 +55,10 @@ const (
 var testHookAfterLstat, testHookBeforeCommit func(path string)
 
 // Managed reports whether content is something the agent may write: it
-// starts with the Marker line, newline included.
-func Managed(content []byte) bool { return bytes.HasPrefix(content, []byte(Marker+"\n")) }
+// starts with the Marker or MarkerXML line, newline included.
+func Managed(content []byte) bool {
+	return bytes.HasPrefix(content, []byte(Marker+"\n")) || bytes.HasPrefix(content, []byte(MarkerXML+"\n"))
+}
 
 // WriteManaged writes content to path when path is absent or the agent's own
 // (a regular file whose first line is exactly Marker, terminated by a
@@ -185,13 +187,13 @@ func inspect(path string, want int) (current, error) {
 	if !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
 		return current{owner: ownerUser}, nil
 	}
-	limit := max(want, len(Marker)+1) + 1
+	limit := max(want, max(len(Marker), len(MarkerXML))+1) + 1
 	head, err := io.ReadAll(io.LimitReader(f, int64(limit)))
 	if err != nil {
 		return current{}, err
 	}
 	line, _, found := bytes.Cut(head, []byte("\n"))
-	if !found || string(line) != Marker {
+	if !found || (string(line) != Marker && string(line) != MarkerXML) {
 		return current{owner: ownerUser}, nil
 	}
 	return current{owner: ownerAgent, fi: fi, head: head}, nil

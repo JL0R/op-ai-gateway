@@ -344,7 +344,7 @@ func (c *Client) publishEnvLocked() {
 			continue
 		}
 		if slices.Contains(st.features, featureMirrorEnvHF) {
-			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNames
+			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNamesHF
 		} else {
 			s.wsl[strings.ToLower(st.h.Distro())] = clientcfg.EnvNamesV1
 		}
