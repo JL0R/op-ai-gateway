@@ -1603,7 +1603,8 @@ func TestResponseError(t *testing.T) {
 }
 
 // countStoredMeta counts the stored metadata documents read into memory
-// until the test ends.
+// until the test ends. It sets the package variable testHookStoredMeta, so
+// a test calling it must not run in parallel.
 func countStoredMeta(t *testing.T) *atomic.Int32 {
 	t.Helper()
 	var n atomic.Int32
@@ -1665,6 +1666,7 @@ func TestMetaStreamRefreshAndStale(t *testing.T) {
 	})
 	ctx := context.Background()
 	src := testSource()
+	reads := countStoredMeta(t)
 	const ttl = 20 * time.Minute
 	stream := func(key string) (string, store.Entry, error) {
 		t.Helper()
@@ -1677,10 +1679,20 @@ func TestMetaStreamRefreshAndStale(t *testing.T) {
 		return string(got), ent, err
 	}
 	nreq := func() int { return len(e.ft.requests()) }
+	// wantReads checks how often the stored document was read into memory
+	// since the last check: a stream answer opens the blob, and only a 304
+	// (which re-stores the held copy) reads it.
+	wantReads := func(step string, n int32) {
+		t.Helper()
+		if got := reads.Swap(0); got != n {
+			t.Fatalf("%s: the stored document was read %d times, want %d", step, got, n)
+		}
+	}
 
 	if got, ent, err := stream("noarch/repodata.json"); err != nil || got != "doc v1" || ent.Meta[metaETag] != `"v1"` {
 		t.Fatalf("miss: %q %+v, %v", got, ent.Meta, err)
 	}
+	wantReads("miss", 0)
 
 	e.clk.advance(ttl + time.Minute)
 	body.Store("doc v2")
@@ -1690,6 +1702,7 @@ func TestMetaStreamRefreshAndStale(t *testing.T) {
 	if got := e.ft.requests()[1].Header.Get("If-None-Match"); got != `"v1"` {
 		t.Fatalf("If-None-Match = %q", got)
 	}
+	wantReads("stale, upstream 200", 0)
 
 	e.clk.advance(ttl + time.Minute)
 	status.Store(304)
@@ -1700,19 +1713,48 @@ func TestMetaStreamRefreshAndStale(t *testing.T) {
 	if !ent.FetchedAt.Equal(e.clk.now()) {
 		t.Fatalf("FetchedAt = %v, want renewed to %v", ent.FetchedAt, e.clk.now())
 	}
+	wantReads("stale, upstream 304", 1)
 
 	e.clk.advance(ttl + time.Minute)
 	status.Store(500)
 	if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 4 {
 		t.Fatalf("stale, upstream 500: %q, %v, %d requests", got, err, nreq())
 	}
+	wantReads("stale, upstream 500", 0)
 
 	e.online.Store(false)
-	if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 4 {
-		t.Fatalf("stale offline: %q, %v, %d requests", got, err, nreq())
+	for range 3 {
+		if got, _, err := stream("noarch/repodata.json"); err != nil || got != "doc v2" || nreq() != 4 {
+			t.Fatalf("stale offline: %q, %v, %d requests", got, err, nreq())
+		}
 	}
+	wantReads("stale offline", 0)
 	if _, _, err := stream("linux-64/repodata.json"); !errors.Is(err, ErrMissOffline) {
 		t.Fatalf("miss offline: err = %v, want ErrMissOffline", err)
+	}
+	wantReads("miss offline", 0)
+}
+
+// TestMetaStreamRenewReplacedCopy: a 304 for a streamed request reads the
+// held copy only then; when the entry was replaced since the request looked,
+// the renewal fails with store.ErrNotFound and the newer entry stays.
+func TestMetaStreamRenewReplacedCopy(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 304, "", "ETag", `"v1"`), nil })
+	src := testSource()
+	old, err := e.cache.putMeta(src.Name, "k", []byte("old doc"), map[string]string{metaETag: `"v1"`}, store.OriginOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cache.putMeta(src.Name, "k", []byte("new doc"), nil, store.OriginOnDemand); err != nil {
+		t.Fatal(err)
+	}
+	job := metaJob{src: src, key: "k", url: "https://hub.example/k", hdr: http.Header{}, held: heldMeta{entry: old, ok: true, lazy: true}, origin: store.OriginOnDemand}
+	if _, _, err := e.cache.refreshMeta(context.Background(), job); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("err = %v, want store.ErrNotFound", err)
+	}
+	cur, _ := e.st.Lookup(src.Name, "k")
+	if cur.SHA256 != sum([]byte("new doc")) {
+		t.Fatal("the renewal replaced the newer entry")
 	}
 }
 
@@ -1759,6 +1801,8 @@ func TestMetaStreamSingleFlight(t *testing.T) {
 	}
 }
 
+// TestMetaStreamOverBound lowers the package variable maxMetaBytes, so it
+// must not run in parallel.
 func TestMetaStreamOverBound(t *testing.T) {
 	old := maxMetaBytes
 	maxMetaBytes = 16

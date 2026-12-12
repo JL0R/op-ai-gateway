@@ -24,12 +24,14 @@ import (
 // Adapters answer it with their native 404 plus X-OP-Mirror: miss-offline.
 var ErrMissOffline = errors.New("mirror: not stored and internet access is off")
 
-// maxMetaBytes bounds a metadata document read into memory (a variable only
-// so tests can lower it).
+// maxMetaBytes bounds a metadata document read into memory. It is a variable
+// only so a test can lower it; such a test must not run in parallel (a
+// flight of another test would read it unsynchronized).
 var maxMetaBytes = 256 << 20
 
 // testHookStoredMeta, when set (tests), runs whenever a stored metadata
-// document is about to be read into memory.
+// document is about to be read into memory. A test that sets it must not run
+// in parallel, for the same reason.
 var testHookStoredMeta func()
 
 const (
@@ -650,10 +652,13 @@ type metaRequest struct {
 }
 
 // heldMeta is the stored copy of a metadata document, when there is one.
+// lazy: body was not read (a streamed request); a 304 reads it from entry's
+// blob.
 type heldMeta struct {
 	entry store.Entry
 	body  []byte
 	ok    bool
+	lazy  bool
 }
 
 // metaJob is what a metadata fetch needs: the request's source, key and
@@ -699,14 +704,14 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 }
 
 // lookMeta returns the stored copy of r's document and whether it answers r
-// as it is (fresh, and the cache does not refetch every read). The body is
-// read only when it may be needed: always for a byte answer; for a streamed
-// one only when the copy must be refreshed, as a 304 re-stores it.
+// as it is (fresh, and the cache does not refetch every read). A byte answer
+// reads the body; a streamed one never does here (lazy): its answer is the
+// blob, and only a refresh answered 304 needs the bytes, which renewMeta
+// reads then.
 func (c *Cache) lookMeta(r metaRequest) (heldMeta, bool) {
 	if r.stream {
-		if e, ok := c.st.Lookup(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
-			return heldMeta{entry: e, ok: true}, true
-		}
+		e, ok := c.st.Lookup(r.src.Name, r.key)
+		return heldMeta{entry: e, ok: ok, lazy: ok}, ok && c.Fresh(e, r.ttl) && !c.refetchMeta
 	}
 	e, body, ok := c.storedMeta(r.src.Name, r.key)
 	return heldMeta{entry: e, body: body, ok: ok}, ok && c.Fresh(e, r.ttl) && !c.refetchMeta
@@ -718,23 +723,23 @@ const metaOpenAttempts = 3
 
 // metaStream is meta for a streamed answer: it opens the blob of the entry
 // meta answers with. An entry replaced or evicted before the open is looked
-// up again, at most metaOpenAttempts times in all.
+// up again, at most metaOpenAttempts times in all; losing every time is an
+// ErrUpstream (the document kept changing under the request).
 func (c *Cache) metaStream(ctx context.Context, r metaRequest) (Stream, error) {
-	var err error
 	for range metaOpenAttempts {
-		var e store.Entry
-		if e, _, err = c.meta(ctx, r); err != nil {
+		e, _, err := c.meta(ctx, r)
+		if err != nil {
 			return nil, err
 		}
-		var b *store.Blob
-		if b, err = c.st.OpenBlob(e); err == nil {
+		b, err := c.st.OpenBlob(e)
+		if err == nil {
 			return newBlobStream(b, e), nil
 		}
 		if !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
 	}
-	return nil, err
+	return nil, fmt.Errorf("%w: the stored document kept changing", ErrUpstream)
 }
 
 // heldArtifact is Env.HeldArtifact: the stored, verified KindArtifact entry
@@ -881,30 +886,35 @@ func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool
 
 // storedMeta reads the stored document of key, if any.
 func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
-	if testHookStoredMeta != nil {
-		testHookStoredMeta()
-	}
 	e, ok := c.st.Lookup(source, key)
 	if !ok {
 		return store.Entry{}, nil, false
 	}
-	b, err := c.st.OpenBlob(e)
-	if err != nil {
-		return store.Entry{}, nil, false
-	}
-	defer b.Close()
-	body, err := io.ReadAll(b)
+	body, err := c.readBlob(e)
 	if err != nil {
 		return store.Entry{}, nil, false
 	}
 	return e, body, true
 }
 
+// readBlob reads the blob of e into memory; store.ErrNotFound when e is no
+// longer the stored entry of its key.
+func (c *Cache) readBlob(e store.Entry) ([]byte, error) {
+	if testHookStoredMeta != nil {
+		testHookStoredMeta()
+	}
+	b, err := c.st.OpenBlob(e)
+	if err != nil {
+		return nil, err
+	}
+	defer b.Close()
+	return io.ReadAll(b)
+}
+
 // refreshMeta fetches the document and stores it; a 304 for a held copy
 // re-stores that copy to renew its FetchedAt.
 func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []byte, error) {
 	src, key, transform := job.src, job.key, job.transform
-	old, stale, haveOld := job.held.entry, job.held.body, job.held.ok
 	resp, err := c.get(ctx, src, key, job.url, job.hdr)
 	if err != nil {
 		return store.Entry{}, nil, err
@@ -912,13 +922,8 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	body := newIdleBody(ctx, resp.Body)
 	defer body.Close()
 	switch {
-	case resp.StatusCode == http.StatusNotModified && haveOld:
-		meta := old.Meta
-		if etag := resp.Header.Get("ETag"); etag != "" {
-			meta = cloneWith(meta, metaETag, etag)
-		}
-		e, err := c.putMeta(src.Name, key, stale, meta, job.metaOrigin())
-		return e, stale, err
+	case resp.StatusCode == http.StatusNotModified && job.held.ok:
+		return c.renewMeta(job, resp.Header.Get("ETag"))
 	case resp.StatusCode != http.StatusOK:
 		return store.Entry{}, nil, c.statusError(src, resp)
 	}
@@ -951,6 +956,26 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	}
 	e, err := c.putMeta(src.Name, key, out, meta, job.metaOrigin())
 	return e, out, err
+}
+
+// renewMeta re-stores the held copy of job's document (the upstream answered
+// 304) to renew its FetchedAt, with etag when the answer sent one. A lazy
+// copy (a streamed request) is read now from the held entry's blob, which
+// fails with store.ErrNotFound when the entry was replaced meanwhile.
+func (c *Cache) renewMeta(job metaJob, etag string) (store.Entry, []byte, error) {
+	old, body := job.held.entry, job.held.body
+	if job.held.lazy {
+		var err error
+		if body, err = c.readBlob(old); err != nil {
+			return store.Entry{}, nil, err
+		}
+	}
+	meta := old.Meta
+	if etag != "" {
+		meta = cloneWith(meta, metaETag, etag)
+	}
+	e, err := c.putMeta(job.src.Name, job.key, body, meta, job.metaOrigin())
+	return e, body, err
 }
 
 // metaOrigin is the origin a fetched (or 304-renewed) document is stored

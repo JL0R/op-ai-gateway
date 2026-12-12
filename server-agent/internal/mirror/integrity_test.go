@@ -31,7 +31,8 @@ func TestCheckSHA512AndSHA1(t *testing.T) {
 	newEnv := func(t *testing.T) *cacheEnv {
 		return newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, string(body)), nil })
 	}
-	get := func(e *cacheEnv, chk Check) ([]byte, error) {
+	get := func(t *testing.T, e *cacheEnv, chk Check) ([]byte, error) {
+		t.Helper()
 		s, err := e.cache.ArtifactChecked(context.Background(), testSource(), "pkg.tgz", fileURL, chk, store.OriginOnDemand)
 		return readAll(t, s, err)
 	}
@@ -44,7 +45,7 @@ func TestCheckSHA512AndSHA1(t *testing.T) {
 	} {
 		t.Run("match "+name, func(t *testing.T) {
 			e := newEnv(t)
-			got, err := get(e, chk)
+			got, err := get(t, e, chk)
 			if err != nil || !bytes.Equal(got, body) {
 				t.Fatalf("got %q, %v", got, err)
 			}
@@ -64,7 +65,7 @@ func TestCheckSHA512AndSHA1(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
-			if _, err := get(e, chk); !errors.Is(err, store.ErrIntegrity) {
+			if _, err := get(t, e, chk); !errors.Is(err, store.ErrIntegrity) {
 				t.Fatalf("err = %v, want store.ErrIntegrity", err)
 			}
 			if _, ok := e.st.Lookup("pypi", "pkg.tgz"); ok {
@@ -74,7 +75,7 @@ func TestCheckSHA512AndSHA1(t *testing.T) {
 	}
 	t.Run("malformed sha1", func(t *testing.T) {
 		e := newEnv(t)
-		if _, err := get(e, Check{SHA1: "xyz"}); !errors.Is(err, ErrIntegrityUnknown) {
+		if _, err := get(t, e, Check{SHA1: "xyz"}); !errors.Is(err, ErrIntegrityUnknown) {
 			t.Fatalf("err = %v, want ErrIntegrityUnknown", err)
 		}
 		if n := len(e.ft.requests()); n != 0 {
