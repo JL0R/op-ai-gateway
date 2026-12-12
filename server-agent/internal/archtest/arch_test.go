@@ -64,6 +64,7 @@ var allowedDeps = map[string][]string{
 		"internal/mirror/files",
 		"internal/mirror/forward",
 		"internal/mirror/huggingface",
+		"internal/mirror/maven",
 		"internal/mirror/npm",
 		"internal/mirror/oci",
 		"internal/mirror/prefill",
@@ -152,6 +153,11 @@ var allowedDeps = map[string][]string{
 		"internal/transfer",
 	},
 	"internal/mirror/huggingface": {
+		"internal/mirror",
+		"internal/mirror/store",
+		"internal/sample",
+	},
+	"internal/mirror/maven": {
 		"internal/mirror",
 		"internal/mirror/store",
 		"internal/sample",
