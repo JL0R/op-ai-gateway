@@ -273,6 +273,22 @@ func (e *condaEnv) entry(key string) store.Entry {
 	return ent
 }
 
+// replace stores body as the meta entry key, keeping its metadata.
+func (e *condaEnv) replace(key string, body []byte) {
+	e.t.Helper()
+	ent := e.entry(key)
+	w, err := e.st.Begin(e.src.Name, key, store.KindMeta)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := w.Write(body); err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := w.Commit(ent.Meta, ent.Origin, ""); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 // age re-stores the meta entry key as if fetched d ago.
 func (e *condaEnv) age(key string, d time.Duration) {
 	e.t.Helper()

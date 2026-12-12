@@ -24,8 +24,27 @@ import (
 // file (or no repodata of it exists upstream). Answered with a plain 404.
 var errNotListed = errors.New("conda: package not listed in the repodata")
 
-// errBadRepodata: the repodata is not a JSON object of the expected shape.
-var errBadRepodata = errors.New("conda: repodata is not a repodata object")
+var (
+	// errBadRepodata: the repodata is not a JSON object of the expected
+	// shape.
+	errBadRepodata = errors.New("conda: repodata is not a repodata object")
+	// errValueTooLarge: one token or value of the repodata (a record, a
+	// string) is longer than maxValueBytes.
+	errValueTooLarge = errors.New("conda: repodata value too large")
+	// errTooManyPackages: the repodata lists more packages than all indexes
+	// together may hold.
+	errTooManyPackages = errors.New("conda: repodata lists too many packages")
+)
+
+// maxValueBytes bounds what the JSON decoder buffers of one token or value
+// (a package record is about 1 KiB), so the parse's memory does not follow
+// the decompressed size. It is a variable only so a test can lower it; such
+// a test must not run in parallel.
+var maxValueBytes int64 = 4 << 20
+
+// testHookRead, when set (tests), runs before a build reads the stored
+// repodata. A test that sets it must not run in parallel.
+var testHookRead func()
 
 // indexVariants are the repodata documents an index is built from, in the
 // order they are looked for (never current_repodata.json, which lists only
@@ -83,11 +102,15 @@ var hashName = func(name string) uint64 {
 type state struct {
 	indexes *mirror.LRU[*index]
 	log     *slog.Logger
+	// maxEntries is the indexes' bound, and the most package records one
+	// repodata may list to be indexed.
+	maxEntries int
 
 	mu      sync.Mutex
 	flights map[flightKey]*buildFlight
-	// warnedBase holds the sources warned about an info.base_url.
-	warnedBase sync.Map
+	// warnedBase and warnedSize hold the sources warned about an
+	// info.base_url and about a repodata over maxEntries.
+	warnedBase, warnedSize sync.Map
 	// builds counts the indexes built from a stored repodata (tests).
 	builds atomic.Int64
 }
@@ -95,21 +118,23 @@ type state struct {
 type flightKey struct{ source, subdir string }
 
 // buildFlight is one running build of the index of a (source, subdir) from
-// the repodata with SHA-256 sha; idx is set before done is closed (nil when
-// the repodata could not be read).
+// the repodata with SHA-256 sha; idx and err are set before done is closed
+// (idx nil when the repodata could not be read).
 type buildFlight struct {
 	sha  string
 	done chan struct{}
 	idx  *index
+	err  error
 }
 
 // newState returns a state whose indexes hold at most maxEntries pairs in
 // all, least recently used index first out.
 func newState(maxEntries int) *state {
 	return &state{
-		indexes: mirror.NewLRU[*index](maxEntries, func(ix *index) int { return max(1, len(ix.entries)) }),
-		log:     slog.Default(),
-		flights: map[flightKey]*buildFlight{},
+		indexes:    mirror.NewLRU[*index](maxEntries, func(ix *index) int { return max(1, len(ix.entries)) }),
+		log:        slog.Default(),
+		maxEntries: maxEntries,
+		flights:    map[flightKey]*buildFlight{},
 	}
 }
 
@@ -127,7 +152,8 @@ func newState(maxEntries int) *state {
 //     and, when its SHA-256 changed, the index rebuilt once.
 //
 // errNotListed when none lists fn; ErrMissOffline when there is no
-// repodata to judge by and internet is off.
+// repodata to judge by and internet is off (also when the stored copy went
+// away before the build could read it).
 func (h *handler) lookup(ctx context.Context, subdir, fn string) (string, error) {
 	idx, from, ok := h.st.indexes.GetAny(h.env.Source.Name, subdir)
 	if sum, found := idx.find(fn); ok && found {
@@ -138,7 +164,9 @@ func (h *handler) lookup(ctx context.Context, subdir, fn string) (string, error)
 		return "", err
 	}
 	if !ok || e.SHA256 != from {
-		idx = h.st.build(ctx, h.env, subdir, key, upstream, e)
+		if idx, err = h.st.build(ctx, h.env, subdir, key, upstream, e); errors.Is(err, mirror.ErrMissOffline) {
+			return "", err
+		}
 		if sum, found := idx.find(fn); found {
 			return hex.EncodeToString(sum[:]), nil
 		}
@@ -194,22 +222,23 @@ func (h *handler) refreshedIndex(ctx context.Context, subdir, key, upstream stri
 	if !ok || ne.SHA256 == e.SHA256 {
 		return nil
 	}
-	return h.st.build(ctx, h.env, subdir, key, upstream, ne)
+	idx, _ := h.st.build(ctx, h.env, subdir, key, upstream, ne)
+	return idx
 }
 
 // build returns the index of subdir built from the repodata stored under
 // key as e: the one kept for e's SHA-256, else built now, one build per
 // (source, subdir) at a time (a caller wanting another SHA-256 waits for
-// the running build, then looks again). An index over the bound alone
-// serves the callers of its build and is not kept. Nil when the repodata
-// could not be read (or ctx ended while waiting).
-func (s *state) build(ctx context.Context, env mirror.Env, subdir, key, upstream string, e store.Entry) *index {
+// the running build, then looks again). Nil when the repodata could not be
+// read, with ErrMissOffline when the stored copy went away and internet is
+// off (or ctx's error when it ended while waiting).
+func (s *state) build(ctx context.Context, env mirror.Env, subdir, key, upstream string, e store.Entry) (*index, error) {
 	k := flightKey{env.Source.Name, subdir}
 	for {
 		s.mu.Lock()
 		if idx, ok := s.indexes.Get(k.source, k.subdir, e.SHA256); ok {
 			s.mu.Unlock()
-			return idx
+			return idx, nil
 		}
 		fl := s.flights[k]
 		if fl == nil {
@@ -217,22 +246,24 @@ func (s *state) build(ctx context.Context, env mirror.Env, subdir, key, upstream
 			s.flights[k] = fl
 			s.mu.Unlock()
 			s.lead(ctx, env, fl, k, key, upstream, e)
-			return fl.idx
+			return fl.idx, fl.err
 		}
 		s.mu.Unlock()
 		select {
 		case <-fl.done:
 		case <-ctx.Done():
-			return nil
+			return nil, ctx.Err()
 		}
 		if fl.sha == e.SHA256 {
-			return fl.idx
+			return fl.idx, fl.err
 		}
 	}
 }
 
 // lead runs the build of fl, not cancelled by the caller leaving (its
-// waiters still want the index), and keeps the index.
+// waiters still want the index), and keeps the index under the SHA-256 of
+// the content it was built from (the entry may have been replaced since
+// the lookup saw it).
 func (s *state) lead(ctx context.Context, env mirror.Env, fl *buildFlight, k flightKey, key, upstream string, e store.Entry) {
 	defer func() {
 		s.mu.Lock()
@@ -240,33 +271,50 @@ func (s *state) lead(ctx context.Context, env mirror.Env, fl *buildFlight, k fli
 		s.mu.Unlock()
 		close(fl.done)
 	}()
-	fl.idx = s.read(context.WithoutCancel(ctx), env, k.subdir, key, upstream, e)
+	var sha string
+	fl.idx, sha, fl.err = s.read(context.WithoutCancel(ctx), env, k.subdir, key, upstream, e)
 	if fl.idx != nil {
-		s.indexes.Put(k.source, k.subdir, e.SHA256, fl.idx)
+		s.indexes.Put(k.source, k.subdir, sha, fl.idx)
 	}
 }
 
-// read builds the index of the repodata stored under key as e. A stored
-// copy that went away is nil (not kept); one that does not parse is kept as
-// an empty index, so it is not parsed again while its entry stays the same
-// (fail closed: it lists nothing).
-func (s *state) read(ctx context.Context, env mirror.Env, subdir, key, upstream string, e store.Entry) *index {
+// read builds the index of the repodata stored under key (looked up as e)
+// and returns it with the SHA-256 of the entry it read. A stored copy that
+// went away is nil (not kept; ErrMissOffline when internet is off). One
+// that does not parse, or lists more packages than the indexes may hold, is
+// kept as an empty index, so it is not parsed again while its entry stays
+// the same (fail closed: it lists nothing).
+func (s *state) read(ctx context.Context, env mirror.Env, subdir, key, upstream string, e store.Entry) (*index, string, error) {
+	if testHookRead != nil {
+		testHookRead()
+	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
 	if err != nil {
 		s.log.Debug("mirror: conda repodata not readable", "source", env.Source.Name, "subdir", subdir, "error", err)
-		return nil
+		if errors.Is(err, mirror.ErrMissOffline) {
+			return nil, "", err
+		}
+		return nil, "", nil
 	}
 	defer stream.Close()
-	if _, ok := mirror.StreamEntry(stream); !ok {
-		return nil // a download in flight: the stored copy went away
+	held, ok := mirror.StreamEntry(stream)
+	if !ok {
+		return nil, "", nil // a download in flight: the stored copy went away
 	}
 	s.builds.Add(1)
 	idx, err := s.parse(env.Source.Name, subdir, key, stream)
-	if err != nil {
+	switch {
+	case errors.Is(err, errTooManyPackages):
+		if _, warned := s.warnedSize.LoadOrStore(env.Source.Name, true); !warned {
+			s.log.Warn("mirror: conda repodata lists more packages than the mirror indexes; its packages are not served",
+				"source", env.Source.Name, "subdir", subdir, "max", s.maxEntries)
+		}
+		idx = &index{}
+	case err != nil:
 		s.log.Warn("mirror: conda repodata not parsed; its packages are not served", "source", env.Source.Name, "subdir", subdir, "error", err)
 		idx = &index{}
 	}
-	return idx
+	return idx, held.SHA256, nil
 }
 
 // parse reads the repodata named name (its extension tells the
@@ -279,7 +327,7 @@ func (s *state) parse(source, subdir, name string, r io.Reader) (*index, error) 
 		return nil, err
 	}
 	defer release()
-	pairs, baseURL, err := readRepodata(dr)
+	pairs, baseURL, err := readRepodata(dr, s.maxEntries)
 	if err != nil {
 		return nil, err
 	}
@@ -321,11 +369,62 @@ func newIndex(pairs []pair) (*index, int) {
 	return &index{entries: slices.Clone(out)}, dropped
 }
 
+// budgetReader hands the decoder bytes up to limit, which the parse moves
+// ahead before every read of a token or value; beyond it errValueTooLarge.
+type budgetReader struct {
+	r        io.Reader
+	n, limit int64
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	left := b.limit - b.n
+	if left <= 0 {
+		return 0, errValueTooLarge
+	}
+	if int64(len(p)) > left {
+		p = p[:left]
+	}
+	n, err := b.r.Read(p)
+	b.n += int64(n)
+	return n, err
+}
+
+// repodataDecoder is a json.Decoder that may read at most maxValueBytes
+// past what it consumed, so it never buffers more of one token or value
+// (json.Decoder keeps a whole value in memory, growing by doubling).
+type repodataDecoder struct {
+	dec *json.Decoder
+	br  *budgetReader
+}
+
+func newRepodataDecoder(r io.Reader) *repodataDecoder {
+	br := &budgetReader{r: r}
+	return &repodataDecoder{dec: json.NewDecoder(br), br: br}
+}
+
+func (d *repodataDecoder) allow() { d.br.limit = d.dec.InputOffset() + maxValueBytes }
+
+func (d *repodataDecoder) Token() (json.Token, error) {
+	d.allow()
+	return d.dec.Token()
+}
+
+func (d *repodataDecoder) Decode(v any) error {
+	d.allow()
+	return d.dec.Decode(v)
+}
+
+func (d *repodataDecoder) More() bool {
+	d.allow()
+	return d.dec.More()
+}
+
 // readRepodata streams a repodata object: the (name hash, sum) pairs of
-// "packages" and "packages.conda", and whether "info" names a base_url;
-// every other member is skipped without being kept.
-func readRepodata(r io.Reader) ([]pair, bool, error) {
-	dec := json.NewDecoder(r)
+// "packages" and "packages.conda" (errTooManyPackages beyond maxPairs), and
+// whether "info" names a base_url; every other member is skipped without
+// being kept.
+func readRepodata(r io.Reader, maxPairs int) ([]pair, bool, error) {
+	dec := newRepodataDecoder(r)
 	if err := expectDelim(dec, '{'); err != nil {
 		return nil, false, err
 	}
@@ -340,7 +439,7 @@ func readRepodata(r io.Reader) ([]pair, bool, error) {
 		}
 		switch tok {
 		case "packages", "packages.conda":
-			pairs, err = readPackages(dec, pairs)
+			pairs, err = readPackages(dec, pairs, maxPairs)
 		case "info":
 			var named bool
 			named, err = readInfo(dec)
@@ -359,9 +458,10 @@ func readRepodata(r io.Reader) ([]pair, bool, error) {
 }
 
 // readPackages appends the pairs of a packages object (file name to
-// record) to pairs. A record that is not an object or has no 64-hex sha256
-// is skipped.
-func readPackages(dec *json.Decoder, pairs []pair) ([]pair, error) {
+// record) to pairs, failing with errTooManyPackages once more than maxPairs
+// are listed. A record that is not an object or has no 64-hex sha256 is
+// skipped.
+func readPackages(dec *repodataDecoder, pairs []pair, maxPairs int) ([]pair, error) {
 	if err := expectDelim(dec, '{'); err != nil {
 		return nil, err
 	}
@@ -381,16 +481,21 @@ func readPackages(dec *json.Decoder, pairs []pair) ([]pair, error) {
 			}
 			continue // the value was read; it is not a usable record
 		}
-		if sum, ok := parseSum(rec.SHA256); ok {
-			pairs = append(pairs, pair{hash: hashName(name), sum: sum})
+		sum, ok := parseSum(rec.SHA256)
+		if !ok {
+			continue
 		}
+		if len(pairs) >= maxPairs {
+			return nil, errTooManyPackages
+		}
+		pairs = append(pairs, pair{hash: hashName(name), sum: sum})
 	}
 	return pairs, expectDelim(dec, '}')
 }
 
 // readInfo reads the info member and reports whether it names a non-empty
 // base_url (CEP-15).
-func readInfo(dec *json.Decoder) (bool, error) {
+func readInfo(dec *repodataDecoder) (bool, error) {
 	var info struct {
 		BaseURL *string `json:"base_url"`
 	}
@@ -416,7 +521,7 @@ func parseSum(s string) ([32]byte, bool) {
 }
 
 // skipValue reads the next JSON value token by token without keeping it.
-func skipValue(dec *json.Decoder) error {
+func skipValue(dec *repodataDecoder) error {
 	depth := 0
 	for {
 		tok, err := dec.Token()
@@ -436,7 +541,7 @@ func skipValue(dec *json.Decoder) error {
 }
 
 // expectDelim reads the next token, which must be d.
-func expectDelim(dec *json.Decoder, d json.Delim) error {
+func expectDelim(dec *repodataDecoder, d json.Delim) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err

@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // countHandler counts the warnings logged.
@@ -186,12 +189,147 @@ func TestIndexBound(t *testing.T) {
 		t.Fatalf("%d builds, want 3", got)
 	}
 
-	// An index alone over the bound serves the lookup that built it and is
-	// not kept.
+	// A repodata listing more packages than the bound is not indexed: its
+	// packages are not listed (fail closed), it is not parsed again, and
+	// the source is warned once.
 	f := newCondaEnv(t, 2)
-	wantStatus(t, f.get("conda-forge/linux-64/"+numpyFile), http.StatusOK)
-	wantStatus(t, f.get("conda-forge/linux-64/"+pythonFile), http.StatusOK)
-	if got := f.a.st.builds.Load(); got != 2 {
-		t.Fatalf("over-bound index: %d builds, want 2", got)
+	logs := &countHandler{}
+	f.a.st.log = slog.New(logs)
+	wantPlain404(t, f.get("conda-forge/linux-64/"+numpyFile))
+	wantPlain404(t, f.get("conda-forge/linux-64/"+pythonFile))
+	if got := f.a.st.builds.Load(); got != 1 || logs.warnings() != 1 {
+		t.Fatalf("over the ceiling: %d builds, %d warnings; want 1 and 1", got, logs.warnings())
+	}
+	if f.stored("conda-forge/linux-64/" + numpyFile) {
+		t.Fatal("a package of an unindexed repodata was fetched")
+	}
+}
+
+// TestIndexValueBudget lowers maxValueBytes, so it must not run in
+// parallel: a value longer than the budget fails the parse whatever the
+// decompressed size allows, a repodata of ordinary records still parses.
+func TestIndexValueBudget(t *testing.T) {
+	old := maxValueBytes
+	t.Cleanup(func() { maxValueBytes = old })
+	maxValueBytes = 1024
+	st, _ := newCountingState(maxIndexEntries)
+	plain := fixture(t, "repodata.json")
+	for _, name := range []string{"repodata.json", "repodata.json.zst"} {
+		body := plain
+		if name == "repodata.json.zst" {
+			body = zstdOf(t, plain)
+		}
+		idx, err := st.parse("conda-forge", "linux-64", name, bytes.NewReader(body))
+		if err != nil || len(idx.entries) != 3 {
+			t.Fatalf("%s under the budget: %v", name, err)
+		}
+	}
+	long := strings.Repeat("a", 4096)
+	for _, doc := range []string{
+		`{"info":{"x":"` + long + `"}}`,
+		`{"removed":["` + long + `"]}`,
+		`{"packages":{"a-1-0.conda":{"sha256":"` + sha256Hex(numpyBody) + `","x":"` + long + `"}}}`,
+		`{"packages":{"` + long + `.conda":{}}}`,
+		`{"` + long + `":1}`,
+	} {
+		_, err := st.parse("conda-forge", "linux-64", "repodata.json.zst", bytes.NewReader(zstdOf(t, []byte(doc))))
+		if !errors.Is(err, errValueTooLarge) {
+			t.Errorf("%.40s…: %v, want errValueTooLarge", doc, err)
+		}
+	}
+}
+
+// TestIndexSingleFlight holds the first build (testHookRead), so it must
+// not run in parallel: concurrent lookups of one subdir share one build and
+// are all answered.
+func TestIndexSingleFlight(t *testing.T) {
+	e := newCondaEnv(t, maxIndexEntries)
+	wantStatus(t, e.get("conda-forge/linux-64/repodata.json.zst"), http.StatusOK)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testHookRead = func() {
+		once.Do(func() { close(started) })
+		<-release
+	}
+	t.Cleanup(func() { testHookRead = nil })
+	const n = 8
+	answers := make([]answer, n)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		answers[0] = e.get("conda-forge/linux-64/" + numpyFile)
+	}()
+	<-started
+	for i := 1; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			file := numpyFile
+			if i%2 == 0 {
+				file = "unknown-1.0-0.conda"
+			}
+			answers[i] = e.get("conda-forge/linux-64/" + file)
+		}()
+	}
+	time.Sleep(50 * time.Millisecond) // let the others reach the flight
+	close(release)
+	wg.Wait()
+	for i, a := range answers {
+		if i%2 == 0 && i > 0 {
+			wantPlain404(t, a)
+			continue
+		}
+		wantStatus(t, a, http.StatusOK)
+		if !bytes.Equal(a.body, numpyBody) {
+			t.Fatalf("answer %d: %q", i, a.body)
+		}
+	}
+	if got := e.a.st.builds.Load(); got != 1 {
+		t.Fatalf("%d builds, want 1", got)
+	}
+}
+
+// TestIndexStoredCopyGone: the stored repodata goes away between the
+// lookup and the build's read (testHookRead, so not parallel); with
+// internet off the package cannot be judged (miss-offline), not "not
+// listed".
+func TestIndexStoredCopyGone(t *testing.T) {
+	e := newCondaEnv(t, maxIndexEntries)
+	const zst = "conda-forge/linux-64/repodata.json.zst"
+	wantStatus(t, e.get(zst), http.StatusOK)
+	e.online.Store(false)
+	testHookRead = func() {
+		if err := e.cache.Remove(e.src, zst); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { testHookRead = nil })
+	wantMissOffline(t, e.get("conda-forge/linux-64/"+numpyFile))
+	if e.a.st.builds.Load() != 0 || e.up.count() != 1 {
+		t.Fatalf("builds %d, upstream %q", e.a.st.builds.Load(), e.up.seen())
+	}
+}
+
+// TestIndexFiledUnderContentRead: when the stored repodata was replaced
+// between the lookup and the build's read (testHookRead, so not parallel),
+// the index is kept under the SHA-256 of the content it was built from, so
+// the next lookup does not build again.
+func TestIndexFiledUnderContentRead(t *testing.T) {
+	e := newCondaEnv(t, maxIndexEntries)
+	const zst = "conda-forge/linux-64/repodata.json.zst"
+	wantStatus(t, e.get(zst), http.StatusOK)
+	newer := zstdOf(t, repodataOf(map[string][]byte{newpkgFile: newpkgBody}))
+	e.up.set("conda-forge/linux-64/"+newpkgFile, newpkgBody)
+	var once sync.Once
+	testHookRead = func() { once.Do(func() { e.replace(zst, newer) }) }
+	t.Cleanup(func() { testHookRead = nil })
+	wantStatus(t, e.get("conda-forge/linux-64/"+newpkgFile), http.StatusOK)
+	wantPlain404(t, e.get("conda-forge/linux-64/unknown-1.0-0.conda"))
+	if got := e.a.st.builds.Load(); got != 1 {
+		t.Fatalf("%d builds, want 1", got)
+	}
+	if _, sha, ok := e.a.st.indexes.GetAny(e.src.Name, "linux-64"); !ok || sha != sha256Hex(newer) {
+		t.Fatalf("index kept under %q (ok %v), want the newer content's SHA-256", sha, ok)
 	}
 }
