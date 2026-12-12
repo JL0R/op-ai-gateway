@@ -1876,3 +1876,18 @@ func TestSetupCommandsCondaOrder(t *testing.T) {
 		t.Fatalf("conda sources = %d, want %d", len(conda), maxMirrorSetupListSources)
 	}
 }
+
+// TestValidMirrorCondaChannel pins validMirrorCondaChannel to the accept and
+// refuse cases of the agent's TestValidCondaChannel (clientcfg).
+func TestValidMirrorCondaChannel(t *testing.T) {
+	for _, ok := range []string{"conda-forge", "pytorch", "a", "0", "a.b_c-d", "bioconda", strings.Repeat("a", 63)} {
+		if !validMirrorCondaChannel(ok) {
+			t.Errorf("validMirrorCondaChannel(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "-a", ".a", "_a", "A", "conda forge", "a/b", "a:b", "a\"b", "a\nb", "é", strings.Repeat("a", 64)} {
+		if validMirrorCondaChannel(bad) {
+			t.Errorf("validMirrorCondaChannel(%q) = true", bad)
+		}
+	}
+}

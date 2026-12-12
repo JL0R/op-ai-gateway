@@ -491,6 +491,10 @@ func validMirrorCondaChannel(name string) bool {
 //     without a valid channel skipped, at most maxMirrorSetupListSources;
 //   - npm and maven: the primary source of the type, else the first ("" for
 //     none; forward's storageSource.consider).
+//
+// It assumes every binary reporting the conda flag (agent 0.32.2 and later)
+// also declares mirror_oci_ports (since 0.32.0), so the client receives the
+// conda channel config these items are read from.
 func mirrorPackageSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) (conda []mirrorSetupConda, npm, maven string) {
 	var npmPrimary, mavenPrimary bool
 	for _, ps := range prof.Sources {

@@ -318,9 +318,16 @@ func TestClientSectionCondaChannel(t *testing.T) {
 	if doc.Mirror == nil {
 		t.Fatal("no client section without mirror_oci_ports")
 	}
+	found := false
 	for _, r := range doc.Mirror.Sources {
-		if r.Name == "conda-forge" && r.Config != nil {
-			t.Fatalf("conda route without mirror_oci_ports carries config %v", r.Config)
+		if r.Name == "conda-forge" {
+			found = true
+			if r.Config != nil {
+				t.Fatalf("conda route without mirror_oci_ports carries config %v", r.Config)
+			}
 		}
+	}
+	if !found {
+		t.Fatal("conda route missing without mirror_oci_ports")
 	}
 }
