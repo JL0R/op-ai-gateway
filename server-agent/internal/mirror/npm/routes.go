@@ -28,6 +28,9 @@ const (
 	keysPath      = "-/npm/v1/keys"
 
 	ctypeJSON = "application/json"
+
+	// headerContentType is the response header naming the body media type.
+	headerContentType = "Content-Type"
 )
 
 type handler struct {
@@ -78,7 +81,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) serveSpecial(w http.ResponseWriter, r *http.Request, p string) {
 	switch {
 	case p == pingPath:
-		w.Header().Set("Content-Type", ctypeJSON)
+		w.Header().Set(headerContentType, ctypeJSON)
 		_, _ = io.WriteString(w, "{}")
 	case p == keysPath:
 		_, body, err := h.env.Meta(r.Context(), keysPath, h.base.url+keysPath, nil, keysTTL, nil)
@@ -86,7 +89,7 @@ func (h *handler) serveSpecial(w http.ResponseWriter, r *http.Request, p string)
 			writeError(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", ctypeJSON)
+		w.Header().Set(headerContentType, ctypeJSON)
 		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 	case strings.HasPrefix(p, CorgiPrefix):
 		name := strings.TrimPrefix(p, CorgiPrefix)
@@ -118,7 +121,7 @@ func (h *handler) servePackument(w http.ResponseWriter, r *http.Request, p, name
 		key, ctype = CorgiPrefix+name, AcceptCorgi
 	}
 	hd := w.Header()
-	hd.Set("Content-Type", ctype)
+	hd.Set(headerContentType, ctype)
 	hd.Set("Cache-Control", "public, max-age=300")
 	// The form follows Accept and the tarball URLs X-OP-Mirror-Base, so a
 	// shared cache must key the answer on both.

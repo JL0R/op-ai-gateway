@@ -30,7 +30,9 @@ var errTooLarge = errors.New("conda: decompressed repodata too large")
 // extension (.zst, .bz2, else as it is), failing with errTooLarge once more
 // than limit bytes come out, and the function releasing the decoder.
 func decompress(name string, r io.Reader, limit int64) (io.Reader, func(), error) {
-	out, release := r, func() {}
+	out, release := r, func() {
+		// Nothing to release: the plain reader has no decoder to close.
+	}
 	switch {
 	case strings.HasSuffix(name, ".zst"):
 		zr, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxZstdWindow))

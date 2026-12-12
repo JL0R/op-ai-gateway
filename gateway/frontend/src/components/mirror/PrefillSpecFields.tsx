@@ -147,12 +147,24 @@ export function validOciSpec(spec: string): boolean {
 // The gateway's conda rule: a match spec without a channel, bracket
 // selector, path or URL: a lower-case name, then optionally a version part
 // (after spaces, or starting with an operator) and one space-separated build.
-const condaSpecRE =
-  /^[a-z0-9_][a-z0-9_.-]{0,127}(( +[A-Za-z0-9.*+_!,|<>=~-]{1,128}|[<>=!~][A-Za-z0-9.*+_!,|<>=~-]{0,127})( +[A-Za-z0-9_.*+-]{1,64})?)?$/;
+// Split into the three parts (each followed by a character the previous part
+// cannot contain, so greedy prefix matching is exact).
+const condaNameRE = /^[a-z0-9_][a-z0-9_.-]{0,127}/;
+const condaVersionRE =
+  /^(?: +[A-Za-z0-9.*+_!,|<>=~-]{1,128}|[<>=!~][A-Za-z0-9.*+_!,|<>=~-]{0,127})/;
+const condaBuildRE = /^ +[A-Za-z0-9_.*+-]{1,64}$/;
 const maxCondaSpecBytes = 256;
 
 export function validCondaSpec(spec: string): boolean {
-  return byteLength(spec) <= maxCondaSpecBytes && condaSpecRE.test(spec);
+  if (byteLength(spec) > maxCondaSpecBytes) return false;
+  const name = condaNameRE.exec(spec);
+  if (!name) return false;
+  const afterName = spec.slice(name[0].length);
+  if (afterName === '') return true;
+  const version = condaVersionRE.exec(afterName);
+  if (!version) return false;
+  const afterVersion = afterName.slice(version[0].length);
+  return afterVersion === '' || condaBuildRE.test(afterVersion);
 }
 
 // The gateway's npm rule: "<name>" or "@<scope>/<name>" (each part of

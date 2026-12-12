@@ -281,10 +281,10 @@ func readLockfile(path string) (map[string]lockPackage, error) {
 // part after its last "node_modules/", "@scope/name" kept); false for the
 // root project and anything not installed below node_modules.
 func lockFolder(key string) (string, bool) {
-	if !strings.HasPrefix(key, "node_modules/") {
+	if !strings.HasPrefix(key, nodeModulesDir) {
 		return "", false
 	}
-	return key[strings.LastIndex(key, "node_modules/")+len("node_modules/"):], true
+	return key[strings.LastIndex(key, nodeModulesDir)+len(nodeModulesDir):], true
 }
 
 // npmLockPackage is the tarball and package name of a lockfile entry
@@ -419,3 +419,6 @@ func (r *Runner) npmDoc(ctx context.Context, env *entryEnv, name string) string 
 	}
 	return code
 }
+
+// nodeModulesDir is the lockfile key prefix of an installed package.
+const nodeModulesDir = "node_modules/"
