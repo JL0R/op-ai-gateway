@@ -3637,7 +3637,12 @@ and runtime starts in that distro alike, and its setup row reports no flags
 distro's setup row (its binary writes the version 3 state), so the portal's command for that
 distro carries `--apt`, `--oci` and `--docker`; without it the row's apt, oci and Docker parts
 are neither offered nor compared ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
-`install-helper mirror-config` writes the marker-owned `pip.conf` and `uv.toml` under the
+A helper that lists `mirror_conda_npm_maven` (agent 0.32.2) also takes the conda, npm and Maven
+variables (`OP_MIRROR_CONDA_URL`, `OP_MIRROR_NPM_URL`, `OP_MIRROR_MAVEN_URL`,
+`npm_config_registry`), the per-file `mirror-config` header and the `mirror-setup` flags `conda`,
+`npm` and `maven`; one without it keeps the earlier behaviour exactly.
+`install-helper mirror-config` writes the marker-owned `pip.conf` and `uv.toml` (and, with
+`mirror_conda_npm_maven`, `.condarc`, `.npmrc` and `.m2/settings.xml`) under the
 running user's `$HOME` (`runtime_wsl_user`), or removes the owned ones, and answers each file's
 state plus the distro's `mirror-setup` state. A distro that only runtime specs use, with no
 install root, gets no mirror configuration and no mirror environment. The entries name
@@ -7604,6 +7609,26 @@ for; and a missing `/etc/docker` is created when `docker0` shows Docker is insta
 Docker snap package), recorded in `created_dirs`. An older agent refuses a state naming
 `/etc/docker` there ("names a directory mirror-setup does not manage") instead of restoring part
 of it ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
+
+**`0.32.1` → `0.32.2` (storage mirror phase 4: conda, npm and Maven) is PATCH, and one bump for
+the whole branch.** `agent.Features` gains no flag, so the bump is not MINOR: the gateway learns
+the new types from the storage servers' descriptors, the prefill tools from their `tools` block
+and the setup parts from each setup row's `flags`, and an older agent never receives anything it
+cannot handle (a resolver needs the entry type's tool, a client ignores route sources of a type it
+does not know). The storage mirror gained the `npm`, `maven` and `conda` adapters (with the
+`github.com/klauspost/compress` zstd decoder), SHA-512 and SHA-1 checks, streamed metadata and
+held artifacts, and npm, conda and maven prefill; the configuration gained `mirror_tool_npm`,
+`mirror_tool_mvn` and `mirror_tool_micromamba`, file and environment only; the client writes the
+user-level `.condarc`, `.npmrc` and `~/.m2/settings.xml` and sets `OP_MIRROR_CONDA_URL`,
+`OP_MIRROR_NPM_URL`, `OP_MIRROR_MAVEN_URL` and `npm_config_registry`; its setup rows gained the
+flags `conda`, `npm` and `maven`; `mirror-setup` gained `--conda`, `--npm` and `--maven` and
+writes a version 4 state when it records any of them; the install helper gained the
+`mirror_conda_npm_maven` feature. The gateway's bounds on the `mirror_client` block widen (16
+setup flags, 32 container environment entries, lower-case names allowed) and the conda `channel`
+joins the client config subset behind the existing `mirror_oci_ports` gate, so no upgrade order is
+needed. An older agent refuses a version 4 state, `--remove` included, so a downgrade below
+0.32.2 first runs `mirror-setup --remove` with the newer binary
+([Storage Mirror](storage-mirror.md), [ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
