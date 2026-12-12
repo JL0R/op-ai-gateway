@@ -5,6 +5,7 @@ package npm
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -665,7 +666,7 @@ func TestNpmBadPaths(t *testing.T) {
 			t.Errorf("%q: status %d, want 400", p, a.status)
 		}
 	}
-	for _, p := range []string{"_demo", ".demo", "demo-pkg/-/x.zip", "demo-pkg/-/a/b.tgz", "demo-pkg/x", "@demo", "@demo/scoped/x"} {
+	for _, p := range []string{"", "_demo", ".demo", "demo-pkg/-/x.zip", "demo-pkg/-/a/b.tgz", "demo-pkg/x", "@demo", "@demo/scoped/x"} {
 		wantPlain404(t, e.get(p))
 	}
 	if n := e.up.count(); n != 0 {
@@ -723,5 +724,94 @@ func TestNpmDescriptor(t *testing.T) {
 	}
 	if TarballPath(scopedName, "scoped-1.0.0.tgz") != "@demo/scoped/-/scoped-1.0.0.tgz" {
 		t.Error("TarballPath")
+	}
+}
+
+// TestTarballUnusableSums: a version whose integrity SHA-1 disagrees with
+// its shasum, and a file two versions list with different sums, answer
+// mirror.integrity_unknown without a request; nothing is stored.
+func TestTarballUnusableSums(t *testing.T) {
+	e := newNpmEnv(t)
+	bad := demoVersion("3.0.0", demoTgz100)
+	bad.integrity = sri1(demoTgz100) // the shasum is that of demoTgz100 too ...
+	bad.shasum = hex1(demoTgz110)    // ... but not any more
+	twiceA := demoVersion("3.1.0", demoTgz100)
+	twiceB := demoVersion("3.1.0", demoTgz110) // the same file, other sums
+	e.up.setFull(demoName, fullDoc(demoName, map[string]version{"3.0.0": bad, "3.1.0": twiceA, "3.1.0-again": twiceB}))
+	e.up.files["demo-pkg/-/demo-pkg-3.0.0.tgz"] = demoTgz100
+	e.up.files["demo-pkg/-/demo-pkg-3.1.0.tgz"] = demoTgz100
+	wantStatus(t, e.get(demoName), http.StatusOK)
+	e.up.reset()
+	for _, p := range []string{"demo-pkg/-/demo-pkg-3.0.0.tgz", "demo-pkg/-/demo-pkg-3.1.0.tgz"} {
+		a := e.get(p)
+		wantStatus(t, a, http.StatusConflict)
+		if errCode(t, a) != "mirror.integrity_unknown" || e.stored(p) {
+			t.Fatalf("%s: code %q, stored %v", p, errCode(t, a), e.stored(p))
+		}
+	}
+	if n := e.up.count(); n != 0 {
+		t.Fatalf("unusable sums made %d requests", n)
+	}
+}
+
+// TestTarballOnRefetchPeerCache: on a fill's refetch handler (a peer cache
+// whose Held is always false) the lookup reads the packument the local store
+// holds (Env.Stored) without asking the holder for it, and takes only the
+// tarball from the holder, verified.
+func TestTarballOnRefetchPeerCache(t *testing.T) {
+	e := newNpmEnv(t)
+	wantStatus(t, e.get(demoName), http.StatusOK)
+	var (
+		mu    sync.Mutex
+		asked []string
+	)
+	get := func(_ context.Context, _ mirror.Source, key string, _ http.Header) (*http.Response, error) {
+		mu.Lock()
+		asked = append(asked, key)
+		mu.Unlock()
+		resp := &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}
+		if key == demoTgzPath {
+			resp.StatusCode, resp.ContentLength = http.StatusOK, int64(len(demoTgz100))
+			resp.Body = io.NopCloser(bytes.NewReader(demoTgz100))
+		}
+		return resp, nil
+	}
+	peer := mirror.Env{Source: e.src, Cache: mirror.NewPeerCache(e.st, get, true), Origin: store.OriginPrefill}
+	if _, held := peer.Held(demoName); held {
+		t.Fatal("refetch peer cache reports a held entry")
+	}
+	e.h = New().Handler(peer)
+	e.up.reset()
+	a := e.get(demoTgzPath)
+	wantStatus(t, a, http.StatusOK)
+	if !bytes.Equal(a.body, demoTgz100) || !e.stored(demoTgzPath) {
+		t.Fatalf("tarball %q, stored %v", a.body, e.stored(demoTgzPath))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 1 || asked[0] != demoTgzPath || e.up.count() != 0 {
+		t.Fatalf("holder asked %q, upstream %d requests; want the tarball from the holder only", asked, e.up.count())
+	}
+}
+
+// TestStoredIndexEvictedEntry: a stored packument that goes away between
+// the lookup and the read is not read from the download that starts (it can
+// never match), and nothing is stored under its key.
+func TestStoredIndexEvictedEntry(t *testing.T) {
+	e := newNpmEnv(t)
+	wantStatus(t, e.get(demoName), http.StatusOK)
+	ent, ok := e.st.Lookup(e.src.Name, demoName)
+	if !ok {
+		t.Fatal("packument not stored")
+	}
+	if err := e.cache.Remove(e.src, demoName); err != nil {
+		t.Fatal(err)
+	}
+	st := newState()
+	if idx := st.storedIndex(t.Context(), e.env(), demoName, ent, testBase+demoName); idx != nil {
+		t.Fatalf("index from a vanished entry: %+v", idx)
+	}
+	if e.stored(demoName) {
+		t.Fatal("a vanished packument was replaced")
 	}
 }

@@ -123,8 +123,8 @@ func parseBase(raw string) (baseURL, error) {
 type state struct {
 	indexes *mirror.LRU[*packIndex]
 	log     *slog.Logger
-	// parseMu serializes parsing stored packuments, so concurrent lookups
-	// of one not yet cached packument parse it once.
+	// parseMu serializes parsing stored packuments (not reading them), so
+	// concurrent lookups of one not yet cached packument parse it once.
 	parseMu sync.Mutex
 }
 

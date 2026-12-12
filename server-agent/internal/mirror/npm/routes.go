@@ -43,6 +43,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/")
+	if r.URL.RawQuery == "" && !r.URL.ForceQuery && p == "" {
+		notFound(w) // the source's root
+		return
+	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || !validPath(p) {
 		mirror.WriteCode(w, http.StatusBadRequest, codeBadRequest)
 		return
@@ -243,28 +247,36 @@ func (h *handler) packumentIndex(ctx context.Context, name string) (string, stor
 // storedIndex returns the parsed packument stored under key as e: the
 // cached index of e's content, else the stored copy read and parsed now. It
 // reads the blob as apt reads a held Packages file, through
-// Cache.ArtifactChecked against e's own SHA-256, so a copy that went away
-// meanwhile is never replaced by other bytes. Nil when it cannot be read.
+// Cache.ArtifactChecked against e's own SHA-256, without holding parseMu.
+// When the entry went away before the read, that starts a fetch (upstream,
+// or the holder on a peer cache) which can never match the stored
+// SHA-256: it is dropped at once (nil, nothing stored), so no packument is
+// downloaded for nothing. An entry replaced meanwhile is a verified hit and
+// is parsed under its own SHA-256. Nil when it cannot be read.
 func (s *state) storedIndex(ctx context.Context, env mirror.Env, key string, e store.Entry, upstream string) *packIndex {
 	if idx, ok := s.indexes.Get(env.Source.Name, key, e.SHA256); ok {
 		return idx
-	}
-	s.parseMu.Lock()
-	defer s.parseMu.Unlock()
-	if idx, ok := s.indexes.Get(env.Source.Name, key, e.SHA256); ok {
-		return idx // parsed by the lookup that held the lock
 	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
 	if err != nil {
 		s.log.Debug("mirror: npm packument not readable", "source", env.Source.Name, "key", key, "error", err)
 		return nil
 	}
+	defer stream.Close()
+	held, ok := mirror.StreamEntry(stream)
+	if !ok {
+		return nil // a download in flight: the stored copy went away
+	}
 	body, err := io.ReadAll(stream)
-	_ = stream.Close()
 	if err != nil {
 		return nil
 	}
-	return s.parse(env, key, e, body)
+	s.parseMu.Lock()
+	defer s.parseMu.Unlock()
+	if idx, ok := s.indexes.Get(env.Source.Name, key, held.SHA256); ok {
+		return idx // parsed by a concurrent lookup
+	}
+	return s.parse(env, key, held, body)
 }
 
 // index returns the parsed packument of key whose content body was just

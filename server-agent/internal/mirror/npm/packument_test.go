@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
 	"strings"
@@ -121,7 +120,7 @@ func TestPackumentTarballRewriteEdges(t *testing.T) {
 		}
 	})
 	t.Run("marker in the body", func(t *testing.T) {
-		for _, marker := range []string{`\u0000op-mirror`, `\u0000OP-Mirror`} {
+		for _, marker := range []string{`\u0000op-mirror`, `\u0000OP-Mirror`, `\u0000\u006fp-mirror`, `\U0000`, `x\u0000y`, `http://mirror.invalid/npmjs/x`, `//MIRROR.Invalid/`} {
 			doc := bytes.Replace(fullDoc(demoName, map[string]version{"1.0.0": demoVersion("1.0.0", demoTgz100)}),
 				[]byte(`A <demo> & package`), []byte(`a `+marker+` text`), 1)
 			if _, err := rewriteTarballs(doc, demoName, base); !errors.Is(err, mirror.ErrUpstream) {
@@ -167,8 +166,14 @@ func TestAbsolutize(t *testing.T) {
 	if got := absolutize([]byte(`{"tarball":"\u0000op-mirror\u0000/`+NotMirroredPath+`"}`), "npmjs", testClientBase); string(got) != `{"tarball":"`+testClientBase+NotMirroredPath+`"}` {
 		t.Fatalf("not mirrored: %s", got)
 	}
-	if _, err := url.Parse(want); err != nil || strings.Contains(string(a.body), `\u0000`) {
-		t.Fatalf("answer still carries the marker: %s", a.body)
+	if strings.Contains(string(a.body), `\u0000`) || strings.Contains(string(a.body), FallbackHost) {
+		t.Fatalf("answer still carries a stored form: %s", a.body)
+	}
+	// A base that itself starts with the fallback base is inserted once.
+	odd := fallbackBase("npmjs") + "x/npmjs/"
+	stored := []byte(`{"a":"\u0000op-mirror\u0000/f.tgz","b":"` + fallbackBase("npmjs") + `g.tgz"}`)
+	if got := string(absolutize(stored, "npmjs", odd)); got != `{"a":"`+odd+`f.tgz","b":"`+odd+`g.tgz"}` {
+		t.Fatalf("base re-scanned: %s", got)
 	}
 }
 

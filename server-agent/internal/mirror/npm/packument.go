@@ -12,27 +12,31 @@ import (
 	"strings"
 )
 
-// sentinel starts every stored tarball URL: a JSON string holding NUL never
-// appears in a registry document (one that does is refused), and serve time
-// replaces its encoded form with the client-visible base.
+// sentinel starts every stored tarball URL. A JSON string holding NUL never
+// appears in a registry document -- an upstream body with any \u0000 escape
+// (NUL's only JSON spelling) is refused -- and serve time replaces its
+// encoded form with the client-visible base.
 const sentinel = "\x00op-mirror\x00/"
 
 var (
 	// encodedSentinel is how sentinel starts a stored JSON string.
 	encodedSentinel = []byte(`"\u0000op-mirror\u0000/`)
-	// refusedMarker is what an upstream body must not contain (compared
-	// ASCII case-insensitively).
-	refusedMarker = []byte(`\u0000op-mirror`)
+	// refusedNUL and refusedFallback are what an upstream body must not
+	// contain (compared ASCII case-insensitively): any NUL, so no member,
+	// key or value, can decode to the sentinel; and the fallback host of
+	// fallbackBase, which absolutize reads as a second stored form.
+	refusedNUL      = []byte(`\u0000`)
+	refusedFallback = []byte("//" + FallbackHost + "/")
 )
 
 // rewriteTarballs is the packument fetch transform: it refuses a body that
-// already carries the marker or names another package, and replaces every
+// holds a NUL or the fallback host, or names another package, and replaces every
 // versions.*.dist.tarball with its stored form (storedTarball). Every other
 // member is copied as raw JSON, so integrity, shasum and signatures stay
 // byte-equal; the objects it decodes are re-encoded without HTML escaping.
 // A malformed document is mirror.ErrUpstream.
 func rewriteTarballs(body []byte, name string, base baseURL) ([]byte, error) {
-	if bytes.Contains(bytes.ToLower(body), refusedMarker) {
+	if lower := bytes.ToLower(body); bytes.Contains(lower, refusedNUL) || bytes.Contains(lower, refusedFallback) {
 		return nil, fmt.Errorf("%w: npm packument carries the mirror's marker", mirror.ErrUpstream)
 	}
 	top, err := decodeObject(body)
@@ -128,14 +132,15 @@ func fallbackBase(source string) string {
 }
 
 // absolutize turns every stored tarball URL of a stored packument of source
-// into one below base: the sentinel form, and the fallback form a peer fill
-// leaves (which stays as it is when base is the fallback base).
+// into one below base: the fallback form a peer fill leaves (which stays as
+// it is when base is the fallback base), then the sentinel form -- in that
+// order, so a base inserted is never scanned again.
 func absolutize(body []byte, source, base string) []byte {
-	out := bytes.ReplaceAll(body, encodedSentinel, []byte(`"`+base))
+	out := body
 	if fb := fallbackBase(source); base != fb {
 		out = bytes.ReplaceAll(out, []byte(`"`+fb), []byte(`"`+base))
 	}
-	return out
+	return bytes.ReplaceAll(out, encodedSentinel, []byte(`"`+base))
 }
 
 // decodeObject decodes raw as a JSON object into its members (null is an
