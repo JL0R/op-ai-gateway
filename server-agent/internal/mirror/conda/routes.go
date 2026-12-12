@@ -49,11 +49,32 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	segs := strings.Split(p, "/")
-	if trimmed != p || p == "" || segs[0] != h.channel {
-		notFound(w) // the root, a directory listing, another channel
+	if trimmed != p || p == "" {
+		notFound(w) // the root, a directory listing
 		return
 	}
+	if segs[0] != h.channel {
+		if !h.channelless(segs) {
+			notFound(w) // another channel
+			return
+		}
+		// The channel-less form: served from the full form's store key.
+		p, segs = h.channel+"/"+p, append([]string{h.channel}, segs...)
+	}
 	h.route(w, r, p, segs[1:])
+}
+
+// channelless reports whether segs (a path below the source without the
+// channel segment) is the channel-less form a source named like its channel
+// receives: libmamba does not append the channel name to a custom_channels
+// URL that already ends with it, so micromamba asks <source>/<subdir>/… and
+// <source>/channeldata.json. Under any other source name the form is not
+// accepted (conda always appends the channel).
+func (h *handler) channelless(segs []string) bool {
+	if h.env.Source.Name != h.channel {
+		return false
+	}
+	return ValidSubdir(segs[0]) || len(segs) == 1 && segs[0] == channeldataName
 }
 
 // route answers the path p (the full decoded path below the source, which

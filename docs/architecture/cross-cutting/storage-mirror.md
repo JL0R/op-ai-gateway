@@ -802,7 +802,11 @@ segment must equal the source's `channel` (another is a plain `404`) and is stri
 upstream request (`<base_url><subdir>/<file>`) but kept in the store key, which is the full
 decoded path below the source. That lets `.condarc`'s `custom_channels` map a channel name onto
 the forwarder whatever the source is called, since conda builds `<value>/<channel>`
-([§6](#6-client-configuration)). A source whose stored `channel` is invalid logs an error and
+([§6](#6-client-configuration)). libmamba (micromamba 2.x) does not append the channel name to a
+`custom_channels` value that already ends with it, so a source named like its channel also
+receives the **channel-less form** `/<source>/<subdir>/<file>` and `/<source>/channeldata.json`;
+it is served from the full form's store key (verified with a real micromamba 2.10 run). Under any
+other source name that form is a plain `404`. A source whose stored `channel` is invalid logs an error and
 answers every path with a plain `404`. A decoded path is at most 1024 bytes of segments of
 `[A-Za-z0-9._+-]` without an empty, `.` or `..` segment and carries no query
 (`400 mirror.bad_request` otherwise); the root and a path ending in `/` are a plain `404`.
@@ -961,7 +965,8 @@ one registry, one mirror of everything ([§14](#14-limits)).
 - **The package-manager files.** `.condarc` sets `channels` (the profile's conda channels, in
   order), `channel_alias` (the forwarder root, so an unknown `-c name` asks the forwarder, which
   answers `404 mirror.source_unknown`, and never leaves the host), `custom_channels` (each channel
-  to `http://127.0.0.1:<port>/<source>`, to which conda appends the channel name) and
+  to `http://127.0.0.1:<port>/<source>`, to which conda appends the channel name; micromamba
+  does not when the source is named like the channel, see [§3.13](#313-the-conda-adapter)) and
   `default_channels` (every conda channel's forwarder URL, so `defaults` never reaches
   `repo.anaconda.com`), every scalar double-quoted. `.npmrc` sets `registry` to the npm source's
   root. `settings.xml` holds one `<mirror>` (`id` `op-ai-mirror`, `mirrorOf` `*`) at the maven

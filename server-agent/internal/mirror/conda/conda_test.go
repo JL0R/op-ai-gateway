@@ -556,6 +556,39 @@ func TestCondaChannelSegment(t *testing.T) {
 	}
 }
 
+// TestCondaChannellessForm: libmamba does not append the channel name to a
+// custom_channels URL that already ends with it, so with a source named like
+// its channel micromamba asks <source>/<subdir>/… — served from the same
+// store keys as the full form. With any other source name that form stays a
+// plain 404 without an upstream request.
+func TestCondaChannellessForm(t *testing.T) {
+	e := newCondaEnv(t, maxIndexEntries)
+	a := e.get("linux-64/repodata.json.zst")
+	wantStatus(t, a, http.StatusOK)
+	if !bytes.Equal(a.body, e.zst) || !e.stored("conda-forge/linux-64/repodata.json.zst") {
+		t.Fatalf("channel-less repodata: identical %v, stored under the full path %v",
+			bytes.Equal(a.body, e.zst), e.stored("conda-forge/linux-64/repodata.json.zst"))
+	}
+	a = e.get("linux-64/" + numpyFile)
+	wantStatus(t, a, http.StatusOK)
+	if !bytes.Equal(a.body, numpyBody) || !e.stored("conda-forge/linux-64/"+numpyFile) {
+		t.Fatalf("channel-less package: body %q, stored %v", a.body, e.stored("conda-forge/linux-64/"+numpyFile))
+	}
+	e.up.reset()
+	wantStatus(t, e.get("conda-forge/linux-64/"+numpyFile), http.StatusOK)
+	if e.up.count() != 0 {
+		t.Fatalf("the full form refetched what the channel-less form stored: %q", e.up.seen())
+	}
+
+	e.src.Name = "cf"
+	e.h = e.a.Handler(e.env())
+	e.up.reset()
+	wantPlain404(t, e.get("linux-64/repodata.json.zst"))
+	if e.up.count() != 0 {
+		t.Fatalf("a channel-less path under another source name asked the upstream: %q", e.up.seen())
+	}
+}
+
 func TestCondaPackageVerified(t *testing.T) {
 	e := newCondaEnv(t, maxIndexEntries)
 	wantStatus(t, e.get("conda-forge/linux-64/repodata.json.zst"), http.StatusOK)

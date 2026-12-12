@@ -16260,7 +16260,9 @@ artifacts are immutable. The three tools read user-level files (`.condarc`, `.np
   metadata and `archetype-catalog.xml` are plain `404`s.
 - **conda packages are verified against a bounded index of the held repodata.** A source serves
   its channel below its channel name (`/<source>/<channel>/<subdir>/<file>`), so a `.condarc` can
-  map a channel name to the forwarder whatever the source is called. Repodata and
+  map a channel name to the forwarder whatever the source is called. A source named like its
+  channel also accepts the channel-less form, because libmamba does not append the channel name to
+  a `custom_channels` value that already ends with it. Repodata and
   `channeldata.json` pass byte for byte through `MetaStream` (20 min and 1 h), with an `ETag` and
   `304`. A package is checked against the `sha256` of the held repodata through an in-memory index
   per (source, subdir): sorted (FNV-1a 64 of the file name, SHA-256) pairs, 40 bytes each, built by
