@@ -746,15 +746,35 @@ func checkMirrorSourceConfigRule(typ string, config map[string]string) error {
 	return nil
 }
 
+// mirrorCondaChannelField is the conda source config value naming the
+// channel the source serves; it travels to the client
+// (mirrorClientConfigKeys), whose .condarc maps each channel to one source.
+const mirrorCondaChannelField = "channel"
+
 // mirrorProfileRules hold the rules a type sets on the configs of a
-// profile's sources of that type (in profile order): apt and oci allow at
-// most maxMirrorSetupListSources sources (mirror-setup's --apt and --oci
-// limits), and oci at most one source with library_prefix "true" -- Docker
-// Hub's, which the resolver and the client's daemon.json mirror pick by that
-// flag.
+// profile's sources of that type (in profile order): apt, oci and conda
+// allow at most maxMirrorSetupListSources sources (mirror-setup's --apt,
+// --oci and --conda limits); oci at most one source with library_prefix
+// "true" -- Docker Hub's, which the resolver and the client's daemon.json
+// mirror pick by that flag; and conda at most one source per channel -- the
+// client's .condarc maps a channel name to one source.
 var mirrorProfileRules = map[string]func(configs []map[string]string) error{
 	mirrorAptType: func(configs []map[string]string) error {
 		return checkMirrorSetupListCap(mirrorAptType, configs)
+	},
+	mirrorCondaType: func(configs []map[string]string) error {
+		if err := checkMirrorSetupListCap(mirrorCondaType, configs); err != nil {
+			return err
+		}
+		seen := map[string]bool{}
+		for _, cfg := range configs {
+			ch := cfg[mirrorCondaChannelField]
+			if seen[ch] {
+				return fmt.Errorf("two conda sources for channel %q in one profile", ch)
+			}
+			seen[ch] = true
+		}
+		return nil
 	},
 	mirrorOCIType: func(configs []map[string]string) error {
 		if err := checkMirrorSetupListCap(mirrorOCIType, configs); err != nil {

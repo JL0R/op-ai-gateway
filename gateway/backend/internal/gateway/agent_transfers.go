@@ -547,27 +547,29 @@ const (
 	maxMirrorClientSetups        = maxInstallTargets
 	maxMirrorClientBinaryLen     = 4096
 	// maxMirrorClientSetupFlags bounds a setup row's flags (the agent
-	// reports five today: hf, no-pypi, apt, oci, docker).
-	maxMirrorClientSetupFlags = 8
+	// reports eight at most: hf, no-pypi, apt, oci, docker, conda, npm,
+	// maven).
+	maxMirrorClientSetupFlags = 16
 	// maxMirrorTargetLen bounds a client target: native or wsl:<distro>.
 	maxMirrorTargetLen = 128
-	// The container environment's bounds: the agent produces 13 names at
+	// The container environment's bounds: the agent produces 17 names at
 	// most (clientcfg.EnvNames), and an entry grows with the extra indexes
 	// (the agent leaves the whole environment out past this length).
-	maxMirrorClientEnvEntries  = 16
+	maxMirrorClientEnvEntries  = 32
 	maxMirrorClientEnvEntryLen = 32 << 10
 )
 
-// mirrorEnvNameRE is a container environment entry's name.
-var mirrorEnvNameRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+// mirrorEnvNameRE is a container environment entry's name; npm reads its
+// registry from the lower-case npm_config_registry.
+var mirrorEnvNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 
 // mirrorSourceCodeRE is a source row's code (mirror.port_unavailable); the
 // portal shows it as a label, so anything else reads as none.
 var mirrorSourceCodeRE = regexp.MustCompile(`^[a-z0-9_.]+$`)
 
 // mirrorSetupFlagRE is one optional mirror-setup flag a setup row reports
-// ("hf", "no-pypi", "apt", "oci", "docker"); the portal only compares them
-// with its own names.
+// ("hf", "no-pypi", "apt", "oci", "docker", "conda", "npm", "maven"); the
+// portal only compares them with its own names.
 var mirrorSetupFlagRE = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 // agentMirrorCaps is the wire shape of the telemetry "mirror" block (mirrors

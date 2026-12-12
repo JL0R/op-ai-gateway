@@ -28,6 +28,9 @@ const (
 	mirrorFilesType     = "files"
 	mirrorAptType       = "apt"
 	mirrorOCIType       = "oci"
+	mirrorCondaType     = "conda"
+	mirrorNPMType       = "npm"
+	mirrorMavenType     = "maven"
 	// mirrorBaseURLField is the config value holding a source's upstream
 	// base URL in the files, apt and oci descriptors: a files entry must lie
 	// below it (mirrorFilesURLCovered), an oci reference's domain must be its
@@ -46,6 +49,9 @@ var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, subject
 	mirrorFilesType:     checkFilesPrefillSpec,
 	mirrorAptType:       canonicalIsSubject(checkAptPrefillSpec),
 	mirrorOCIType:       checkOCIPrefillSpec,
+	mirrorCondaType:     canonicalIsSubject(checkCondaPrefillSpec),
+	mirrorNPMType:       canonicalIsSubject(checkNPMPrefillSpec),
+	mirrorMavenType:     canonicalIsSubject(checkMavenPrefillSpec),
 }
 
 // canonicalIsSubject adapts a checker whose coverage subject is its
@@ -497,4 +503,140 @@ func mirrorOCIRefCovered(domain string, configs []map[string]string) bool {
 		u, err := url.Parse(cfg[mirrorBaseURLField])
 		return err == nil && u.Host != "" && strings.TrimSuffix(strings.ToLower(u.Host), ":443") == want
 	})
+}
+
+// The conda, npm and maven spec rules below mirror the agent's validators,
+// re-implemented because the modules share no code: conda.ValidSpec
+// (server-agent/internal/mirror/conda/conda.go, specRe and maxSpecLen),
+// npm.ValidSpec (server-agent/internal/mirror/npm/npm.go) and
+// maven.ValidCoordinate (server-agent/internal/mirror/maven/maven.go). The
+// agent refuses the same specs before it runs micromamba, npm or mvn; the
+// gateway refuses them when the list is saved. None of the three accepts a
+// spec starting with "-", so a spec is never read as a tool option. The
+// canonical spec is the trimmed spec itself.
+
+// Bounds of the conda, npm and maven specs (the agents').
+const (
+	maxMirrorCondaSpecBytes   = 256
+	maxMirrorNPMSpecBytes     = 256
+	maxMirrorNPMNameBytes     = 214
+	maxMirrorMavenCoordBytes  = 256
+	mirrorMavenSnapshotSuffix = "SNAPSHOT"
+)
+
+var (
+	// mirrorCondaSpecRE is a conda match spec without a channel, bracket
+	// selector, path or URL: a lower-case name, then optionally a version
+	// part (after spaces, or starting with an operator) and one
+	// space-separated build (the agent's specRe).
+	mirrorCondaSpecRE = regexp.MustCompile(`^[a-z0-9_][a-z0-9_.-]{0,127}` +
+		`(( +[A-Za-z0-9.*+_!,|<>=~-]{1,128}|[<>=!~][A-Za-z0-9.*+_!,|<>=~-]{0,127})( +[A-Za-z0-9_.*+-]{1,64})?)?$`)
+	// mirrorNPMRangeRE is an npm spec's version range (the agent's rangeRe).
+	mirrorNPMRangeRE = regexp.MustCompile(`^[A-Za-z0-9.*^~<>=| +_-]{1,128}$`)
+)
+
+// checkCondaPrefillSpec checks a conda spec ("numpy>=1.26", "numpy 1.26.*",
+// "pytorch 2.5.* *cuda*") of at most 256 bytes.
+func checkCondaPrefillSpec(spec string) (string, string) {
+	if len(spec) > maxMirrorCondaSpecBytes || !mirrorCondaSpecRE.MatchString(spec) {
+		return "", "not a conda package spec"
+	}
+	return spec, ""
+}
+
+// checkNPMPrefillSpec checks an npm spec: a package name ("<name>" or
+// "@<scope>/<name>", validMirrorNPMName) with an optional "@<range>" of 1 to
+// 128 bytes of [A-Za-z0-9.*^~<>=| +_-], at most 256 bytes, not starting with
+// "-".
+func checkNPMPrefillSpec(spec string) (string, string) {
+	const refused = "not an npm package spec"
+	if len(spec) > maxMirrorNPMSpecBytes || strings.HasPrefix(spec, "-") {
+		return "", refused
+	}
+	name, rng, hasRange := spec, "", false
+	if i := strings.IndexByte(spec[min(1, len(spec)):], '@'); i >= 0 {
+		name, rng, hasRange = spec[:i+1], spec[i+2:], true
+	}
+	if !validMirrorNPMName(name) || (hasRange && !mirrorNPMRangeRE.MatchString(rng)) {
+		return "", refused
+	}
+	return spec, ""
+}
+
+// validMirrorNPMName reports whether name is an npm package name: "<name>"
+// or "@<scope>/<name>", each part of [A-Za-z0-9._~-] not starting with "."
+// or "_", at most 214 bytes in all (the agent's ValidName).
+func validMirrorNPMName(name string) bool {
+	if name == "" || len(name) > maxMirrorNPMNameBytes {
+		return false
+	}
+	if scope, rest, ok := strings.Cut(name, "/"); ok {
+		return strings.HasPrefix(scope, "@") && validMirrorNPMNamePart(scope[1:]) && validMirrorNPMNamePart(rest)
+	}
+	return validMirrorNPMNamePart(name)
+}
+
+func validMirrorNPMNamePart(s string) bool {
+	if s == "" || s[0] == '.' || s[0] == '_' {
+		return false
+	}
+	return allMirrorSpecBytes(s, func(c byte) bool { return isMirrorSpecAlnum(c) || strings.IndexByte("._~-", c) >= 0 })
+}
+
+// checkMavenPrefillSpec checks a Maven coordinate
+// "groupId:artifactId:version[:packaging[:classifier]]": groupId,
+// artifactId and classifier of [A-Za-z0-9_.-], the version of
+// [A-Za-z0-9_.+-] and no snapshot (ending in "SNAPSHOT" in any case), the
+// packaging of [a-z0-9-], none empty; at most 256 bytes, not starting with
+// "-".
+func checkMavenPrefillSpec(spec string) (string, string) {
+	if len(spec) > maxMirrorMavenCoordBytes || strings.HasPrefix(spec, "-") || !validMirrorMavenParts(strings.Split(spec, ":")) {
+		return "", "not a Maven coordinate"
+	}
+	return spec, ""
+}
+
+// validMirrorMavenParts checks the colon-separated parts of a coordinate.
+func validMirrorMavenParts(parts []string) bool {
+	if len(parts) < 3 || len(parts) > 5 {
+		return false
+	}
+	if !allMirrorSpecBytes(parts[0], isMirrorMavenCoordByte) || !allMirrorSpecBytes(parts[1], isMirrorMavenCoordByte) {
+		return false
+	}
+	if !allMirrorSpecBytes(parts[2], func(c byte) bool { return isMirrorMavenCoordByte(c) || c == '+' }) || isMirrorMavenSnapshot(parts[2]) {
+		return false
+	}
+	if len(parts) > 3 && !allMirrorSpecBytes(parts[3], func(c byte) bool { return (c >= 'a' && c <= 'z') || isMirrorSpecDigit(c) || c == '-' }) {
+		return false
+	}
+	return len(parts) < 5 || allMirrorSpecBytes(parts[4], isMirrorMavenCoordByte)
+}
+
+// isMirrorMavenSnapshot reports whether a version is a snapshot: it ends in
+// "SNAPSHOT" in any case, as Maven's own check reads it (the agent's
+// isSnapshot).
+func isMirrorMavenSnapshot(v string) bool {
+	n := len(mirrorMavenSnapshotSuffix)
+	return len(v) >= n && strings.EqualFold(v[len(v)-n:], mirrorMavenSnapshotSuffix)
+}
+
+func isMirrorMavenCoordByte(c byte) bool {
+	return isMirrorSpecAlnum(c) || c == '_' || c == '.' || c == '-'
+}
+
+func isMirrorSpecAlnum(c byte) bool { return isMirrorSpecLetter(c) || isMirrorSpecDigit(c) }
+
+// allMirrorSpecBytes reports whether s is non-empty and every byte satisfies
+// ok.
+func allMirrorSpecBytes(s string, ok func(byte) bool) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if !ok(s[i]) {
+			return false
+		}
+	}
+	return true
 }
