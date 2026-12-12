@@ -61,6 +61,7 @@ var allowedDeps = map[string][]string{
 		"internal/mirror",
 		"internal/mirror/apt",
 		"internal/mirror/clientcfg",
+		"internal/mirror/conda",
 		"internal/mirror/files",
 		"internal/mirror/forward",
 		"internal/mirror/huggingface",
@@ -142,6 +143,12 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 	},
 	"internal/mirror/clientcfg": {},
+	"internal/mirror/conda": {
+		"internal/mirror",
+		"internal/mirror/clientcfg",
+		"internal/mirror/store",
+		"internal/sample",
+	},
 	"internal/mirror/files": {
 		"internal/mirror",
 		"internal/mirror/store",

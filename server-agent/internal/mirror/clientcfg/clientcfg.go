@@ -164,6 +164,26 @@ func ValidSourceName(name string) bool {
 	return true
 }
 
+// maxCondaChannelLen is the longest conda channel name.
+const maxCondaChannelLen = 63
+
+// ValidCondaChannel reports whether name is a conda channel name a source
+// may serve and a .condarc may name: ^[a-z0-9][a-z0-9._-]{0,62}$ (the conda
+// adapter's rule; it can never break a quoted YAML scalar or a URL path
+// segment).
+func ValidCondaChannel(name string) bool {
+	if name == "" || len(name) > maxCondaChannelLen || name[0] == '.' || name[0] == '_' || name[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidEnvEntry reports whether kv is a mirror entry a consumer may pass on,
 // and returns its name: NAME=value with NAME one of EnvNames, no NUL in the
 // value, OP_MIRROR_CA_FILE only with the empty value (Env never sets

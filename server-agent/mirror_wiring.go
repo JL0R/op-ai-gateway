@@ -12,6 +12,7 @@ import (
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/apt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
+	"op-ai-server-agent/internal/mirror/conda"
 	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/forward"
 	"op-ai-server-agent/internal/mirror/huggingface"
@@ -35,7 +36,7 @@ import (
 const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 
 // newMirrorService builds the storage-side mirror (mirror_dir): the pypi,
-// files, huggingface, apt, oci, npm and maven adapters, the prefill runner
+// files, huggingface, apt, oci, npm, maven and conda adapters, the prefill runner
 // with the operator's uv and apt-get (apt-get counts only on a
 // Debian-family host, both sides asking the one os-release check), and peer
 // TLS that verifies another storage listener against the agent's live trust
@@ -50,7 +51,7 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 		ToolUV:        cfg.MirrorToolUV,
 		ToolAptGet:    cfg.MirrorToolAptGet,
 		DebianFamily:  mirror.DebianFamily,
-		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New(), oci.New(), npm.New(), maven.New()},
+		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New(), oci.New(), npm.New(), maven.New(), conda.New()},
 		PeerTLS:       roots.LiveClientTLSConfig,
 		Prefill: prefill.New(prefill.Options{
 			UV:           cfg.MirrorToolUV,

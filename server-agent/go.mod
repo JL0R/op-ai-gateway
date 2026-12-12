@@ -5,6 +5,7 @@ go 1.26
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/donyori/gogo v0.13.1
+	github.com/klauspost/compress v1.20.5
 	github.com/shirou/gopsutil/v4 v4.26.6
 	github.com/ulikunitz/xz v0.5.18
 	github.com/yusufpapurcu/wmi v1.2.4

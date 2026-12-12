@@ -308,6 +308,19 @@ func TestValidSourceName(t *testing.T) {
 	}
 }
 
+func TestValidCondaChannel(t *testing.T) {
+	for _, ok := range []string{"conda-forge", "pytorch", "a", "0", "a.b_c-d", "bioconda", strings.Repeat("a", 63)} {
+		if !ValidCondaChannel(ok) {
+			t.Errorf("ValidCondaChannel(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "-a", ".a", "_a", "A", "conda forge", "a/b", "a:b", "a\"b", "a\nb", "é", strings.Repeat("a", 64)} {
+		if ValidCondaChannel(bad) {
+			t.Errorf("ValidCondaChannel(%q) = true", bad)
+		}
+	}
+}
+
 func TestInvalidSourceNamesAreSkipped(t *testing.T) {
 	p := Profile{Host: "127.0.0.1", Port: 7480, PyPI: []PySource{
 		{Name: "evil\nextra-index-url = http://attacker.invalid/"},
