@@ -200,9 +200,13 @@ func TestClientApplyWritesConfigAndEnv(t *testing.T) {
 		t.Fatalf("uv.toml = %q, %v", uv, err)
 	}
 	caps := c.Caps()
-	if row := configRow(caps, TargetNative); row.State != configCurrent || len(row.Files) != 2 ||
-		row.Files[0] != (sample.MirrorConfigFile{Name: "pip.conf", State: "written"}) ||
-		row.Files[1] != (sample.MirrorConfigFile{Name: "uv.toml", State: "written"}) {
+	if row := configRow(caps, TargetNative); row.State != configCurrent || !slices.Equal(row.Files, []sample.MirrorConfigFile{
+		{Name: "pip.conf", State: "written"},
+		{Name: "uv.toml", State: "written"},
+		{Name: "condarc", State: "removed"},
+		{Name: "npmrc", State: "removed"},
+		{Name: "settings.xml", State: "removed"},
+	}) {
 		t.Fatalf("native config row = %+v", row)
 	}
 	if !caps.KeyHeld || caps.Port != port {
@@ -629,7 +633,8 @@ func TestClientSetupStatus(t *testing.T) {
 		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
 		{`{"version":3,"port":` + strconv.Itoa(port) + `,"incomplete":true}`, setupOutdated},
 		{`{"version":3,"port":` + strconv.Itoa(port) + `,"incomplete":false}`, setupCurrent},
-		{`{"version":4,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
+		{`{"version":4,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
+		{`{"version":5,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
 		{`[1]`, setupUnknown},
 	} {
 		h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(tc.setup)}
@@ -1112,7 +1117,7 @@ func TestCapsReportOCIBasePort(t *testing.T) {
 }
 
 // allSetupFlags are the optional flags of a current mirror-setup.
-var allSetupFlags = []string{"hf", "no-pypi", "apt", "oci", "docker"}
+var allSetupFlags = []string{"hf", "no-pypi", "apt", "oci", "docker", "conda", "npm", "maven"}
 
 // goldenAptState is mirrorsetup's goldenAptState (internal/mirrorsetup/
 // apt_test.go), the state.json of an --apt --exclusive run on port 7480;
@@ -1256,8 +1261,8 @@ func TestSetupWSLAptGatedByHelperFeature(t *testing.T) {
 	if row := setupRow(caps, "wsl:HF"); row.State != setupCurrent || !slices.Equal(row.Flags, []string{"hf", "no-pypi"}) {
 		t.Errorf("wsl:HF: %+v, want current with flags [hf no-pypi]", row)
 	}
-	if row := setupRow(caps, "wsl:Full"); row.State != setupOutdated || !slices.Equal(row.Flags, allSetupFlags) {
-		t.Errorf("wsl:Full: %+v, want outdated with all flags", row)
+	if row := setupRow(caps, "wsl:Full"); row.State != setupOutdated || !slices.Equal(row.Flags, []string{"hf", "no-pypi", "apt", "oci", "docker"}) {
+		t.Errorf("wsl:Full: %+v, want outdated with the hf and apt/oci flags", row)
 	}
 }
 
@@ -1305,5 +1310,161 @@ func TestSetupStatusIncompleteIsOutdated(t *testing.T) {
 	row := setupStatus(TargetNative, "/bin/agent", []byte(full+`,"incomplete":true}`), want, setupFlags())
 	if row.State != setupOutdated || row.Port != 7480 || !row.SystemTools || !row.Containers {
 		t.Fatalf("incomplete state: %+v, want outdated with the recorded port and flags", row)
+	}
+}
+
+// pkgSection routes the conda source cf (channel conda-forge), the npm
+// sources npmjs and npm2 (npmPrimary is the primary) and maven-central
+// (primary); with pypi, testSection's pypi sources first.
+func pkgSection(ep transfer.MirrorEndpoint, npmPrimary string, pypi bool) *transfer.MirrorClientSection {
+	eps := []transfer.MirrorEndpoint{ep}
+	sec := &transfer.MirrorClientSection{ReadKey: testKey}
+	if pypi {
+		sec = testSection(ep)
+	}
+	sec.Sources = append(sec.Sources,
+		transfer.MirrorRouteSource{Name: "cf", Type: "conda", Endpoints: eps, Config: map[string]string{"channel": "conda-forge"}},
+		transfer.MirrorRouteSource{Name: "npmjs", Type: "npm", Primary: npmPrimary == "npmjs", Endpoints: eps},
+		transfer.MirrorRouteSource{Name: "npm2", Type: "npm", Primary: npmPrimary == "npm2", Endpoints: eps},
+		transfer.MirrorRouteSource{Name: "maven-central", Type: "maven", Primary: true, Endpoints: eps})
+	return sec
+}
+
+func TestNativeWritesPackageFiles(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	home := t.TempDir()
+	pip := filepath.Join(home, ".config", "pip", "pip.conf")
+	if _, err := clientcfg.WriteManaged(pip, clientcfg.PipConf(testProfile(port))); err != nil {
+		t.Fatal(err)
+	}
+	c := newTestClient(t, Options{Port: port, Home: home})
+	ep := st.endpoint(t, "s1")
+	c.Apply(docWith(&transfer.MirrorClientSection{ReadKey: testKey, Sources: []transfer.MirrorRouteSource{
+		{Name: "cf", Type: "conda", Endpoints: []transfer.MirrorEndpoint{ep}, Config: map[string]string{"channel": "conda-forge"}},
+		{Name: "npmjs", Type: "npm", Primary: true, Endpoints: []transfer.MirrorEndpoint{ep}},
+		{Name: "maven-central", Type: "maven", Primary: true, Endpoints: []transfer.MirrorEndpoint{ep}},
+	}}))
+
+	profile := clientcfg.Profile{
+		Host: "127.0.0.1", Port: port, Conda: []clientcfg.CondaChannel{{Source: "cf", Channel: "conda-forge"}},
+		NPM: "npmjs", Maven: "maven-central",
+	}
+	for path, want := range map[string][]byte{
+		filepath.Join(home, ".condarc"):            clientcfg.Condarc(profile),
+		filepath.Join(home, ".npmrc"):              clientcfg.Npmrc(profile),
+		filepath.Join(home, ".m2", "settings.xml"): clientcfg.MavenSettings(profile),
+	} {
+		if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, want) || len(want) == 0 {
+			t.Errorf("%s = %q (%v), want %q", path, b, err, want)
+		}
+	}
+	for _, path := range []string{pip, filepath.Join(home, ".config", "uv", "uv.toml")} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is there: %v", path, err)
+		}
+	}
+	row := configRow(c.Caps(), TargetNative)
+	want := []sample.MirrorConfigFile{
+		{Name: "pip.conf", State: "removed"},
+		{Name: "uv.toml", State: "removed"},
+		{Name: "condarc", State: "written"},
+		{Name: "npmrc", State: "written"},
+		{Name: "settings.xml", State: "written"},
+	}
+	if row.State != configCurrent || !slices.Equal(row.Files, want) {
+		t.Fatalf("native config row = %+v, want current with %+v", row, want)
+	}
+
+	// A nil section removes the three as well.
+	c.Apply(docWith(nil))
+	for _, name := range []string{".condarc", ".npmrc", filepath.Join(".m2", "settings.xml")} {
+		if _, err := os.Lstat(filepath.Join(home, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s stayed after a nil section: %v", name, err)
+		}
+	}
+}
+
+func TestEnvForLevels(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	pkg := &fakeHelper{distro: "Pkg", running: true, features: pkgFeatures, files: writtenFiles()}
+	hf := &fakeHelper{distro: "HF", running: true, features: hfFeatures, files: writtenFiles()}
+	c := newTestClient(t, Options{Port: freePort(t), WSL: []HelperCaller{pkg, hf}})
+	c.Apply(docWith(pkgSection(st.endpoint(t, "s1"), "npmjs", true)))
+	c.wslPass(context.Background())
+
+	native := c.Env()
+	packageNames := []string{"OP_MIRROR_CONDA_URL", "OP_MIRROR_NPM_URL", "OP_MIRROR_MAVEN_URL", "npm_config_registry"}
+	for _, name := range packageNames {
+		if !hasName(native, name) {
+			t.Errorf("native env lacks %s: %v", name, native)
+		}
+	}
+	if got := c.EnvFor("wsl:Pkg"); !slices.Equal(got, native) || !hasName(got, "npm_config_registry") {
+		t.Errorf("EnvFor(wsl:Pkg) = %v, want the native env", got)
+	}
+	got := c.EnvFor("wsl:HF")
+	if !hasName(got, "PIP_INDEX_URL") {
+		t.Errorf("EnvFor(wsl:HF) = %v, want the pypi entries", got)
+	}
+	for _, name := range packageNames {
+		if hasName(got, name) {
+			t.Errorf("EnvFor(wsl:HF) carries %s: %v", name, got)
+		}
+	}
+}
+
+func TestSetupOutdatedOnPackageChange(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	const pkg = `"conda":[{"name":"cf","channel":"conda-forge"}],"npm":"npmjs","maven":"maven-central"`
+	writeState(t, statePath, `{"version":4,"port":`+p+`,"system_tools":true,"pypi":"",`+pkg+`}`)
+	c := newTestClient(t, Options{Port: port, SetupStatePath: statePath})
+	ep := st.endpoint(t, "s1")
+	c.Apply(docWith(pkgSection(ep, "npmjs", false)))
+	row := setupRow(c.Caps(), TargetNative)
+	if row.State != setupCurrent || !slices.Equal(row.Flags, allSetupFlags) {
+		t.Fatalf("equal sources: %+v, want current with all flags", row)
+	}
+	c.Apply(docWith(pkgSection(ep, "npm2", false)))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("npm primary changed: %+v, want outdated", row)
+	}
+	c.Apply(docWith(pkgSection(ep, "npmjs", false)))
+	for what, state := range map[string]string{
+		"other maven":   `"conda":[{"name":"cf","channel":"conda-forge"}],"npm":"npmjs","maven":"maven-old"`,
+		"other channel": `"conda":[{"name":"cf","channel":"bioconda"}],"npm":"npmjs","maven":"maven-central"`,
+		"extra conda":   `"conda":[{"name":"cf","channel":"conda-forge"},{"name":"bio","channel":"bioconda"}],"npm":"npmjs","maven":"maven-central"`,
+		"no conda":      `"npm":"npmjs","maven":"maven-central"`,
+	} {
+		writeState(t, statePath, `{"version":4,"port":`+p+`,"system_tools":true,"pypi":"",`+state+`}`)
+		if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+			t.Errorf("%s: %+v, want outdated", what, row)
+		}
+	}
+	// Without system tools the package sources are not compared.
+	writeState(t, statePath, `{"version":4,"port":`+p+`,"system_tools":false,`+pkg+`}`)
+	c.Apply(docWith(pkgSection(ep, "npm2", false)))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("no system tools: %+v, want current", row)
+	}
+}
+
+func TestSetupReadsV4State(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	c := newTestClient(t, Options{Port: port, SetupStatePath: statePath})
+	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
+	writeState(t, statePath, `{"version":4,"port":`+p+`,"npm":"npmjs"}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State == setupUnknown || row.State != setupCurrent {
+		t.Fatalf("v4 state: %+v, want current", row)
+	}
+	writeState(t, statePath, `{"version":5,"port":`+p+`}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupUnknown {
+		t.Fatalf("v5 state: %+v, want unknown", row)
 	}
 }

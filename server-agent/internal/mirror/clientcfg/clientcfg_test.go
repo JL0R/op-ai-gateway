@@ -718,15 +718,14 @@ func TestEnvNamesLevels(t *testing.T) {
 
 func TestUserFiles(t *testing.T) {
 	home := filepath.Join("h", "u")
-	var names []string
-	for _, f := range UserFiles(home) {
-		names = append(names, f.Name)
-		if !strings.HasPrefix(f.Path, home) {
-			t.Errorf("%s: path %q outside home", f.Name, f.Path)
-		}
+	want := []UserFile{
+		{"pip.conf", filepath.Join(home, ".config", "pip", "pip.conf")},
+		{"uv.toml", filepath.Join(home, ".config", "uv", "uv.toml")},
+		{"condarc", filepath.Join(home, ".condarc")},
+		{"npmrc", filepath.Join(home, ".npmrc")},
+		{"settings.xml", filepath.Join(home, ".m2", "settings.xml")},
 	}
-	want := []string{"pip.conf", "uv.toml", "condarc", "npmrc", "settings.xml"}
-	if !slices.Equal(names, want) {
-		t.Errorf("names = %v", names)
+	if got := UserFiles(home); !slices.Equal(got, want) {
+		t.Errorf("UserFiles = %v, want %v", got, want)
 	}
 }

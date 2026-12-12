@@ -916,8 +916,8 @@ func TestHelperStagingList(t *testing.T) {
 func TestHelperVersionFeatures(t *testing.T) {
 	r := call(t, nil, "version")
 	wantOK(t, r)
-	if got := strings.Join(r.Features, ","); got != "mirror_env,mirror_config,mirror_env_hf,mirror_setup_apt_oci" {
-		t.Fatalf("features = %v, want [mirror_env mirror_config mirror_env_hf mirror_setup_apt_oci]", r.Features)
+	if got := strings.Join(r.Features, ","); got != "mirror_env,mirror_config,mirror_env_hf,mirror_setup_apt_oci,mirror_conda_npm_maven" {
+		t.Fatalf("features = %v, want [mirror_env mirror_config mirror_env_hf mirror_setup_apt_oci mirror_conda_npm_maven]", r.Features)
 	}
 }
 
@@ -1019,7 +1019,7 @@ func TestHelperMirrorConfig(t *testing.T) {
 	// Written, then unchanged; no setup state yet.
 	r := call(t, frame(t, hdr, nil), "mirror-config")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=written uv.toml=written" {
+	if got := filesOf(r); got != "pip.conf=written uv.toml=written"+noPkgFiles {
 		t.Fatalf("files = %s", got)
 	}
 	if string(r.Setup) != "null" {
@@ -1033,7 +1033,7 @@ func TestHelperMirrorConfig(t *testing.T) {
 	// The --root every WSLTarget.Call adds is ignored.
 	r = call(t, frame(t, hdr, nil), "mirror-config", "--root", "/srv/ai")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=unchanged" {
+	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=unchanged"+noPkgFiles {
 		t.Fatalf("files = %s", got)
 	}
 
@@ -1059,14 +1059,14 @@ func TestHelperMirrorConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = call(t, frame(t, hdr, nil), "mirror-config")
-	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=user_owned" {
+	if got := filesOf(r); got != "pip.conf=unchanged uv.toml=user_owned"+noPkgFiles {
 		t.Fatalf("files = %s", got)
 	}
 
 	// Remove: the agent's pip.conf goes, the user's uv.toml stays.
 	r = call(t, frame(t, map[string]any{"remove": true}, nil), "mirror-config", "--root", "/srv/ai")
 	wantOK(t, r)
-	if got := filesOf(r); got != "pip.conf=removed uv.toml=user_owned" {
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=user_owned"+noPkgFiles {
 		t.Fatalf("files = %s", got)
 	}
 	if _, err := os.Lstat(pip); !os.IsNotExist(err) {
@@ -1079,7 +1079,6 @@ func TestHelperMirrorConfig(t *testing.T) {
 	// Malformed requests.
 	for _, h := range []map[string]any{
 		{},
-		{"pip_conf": hdr["pip_conf"]},
 		{"remove": true, "pip_conf": hdr["pip_conf"], "uv_toml": hdr["uv_toml"]},
 		{"pip_conf": "[global]\n", "uv_toml": hdr["uv_toml"]}, // no marker: would hand the file to the user
 		{"pip_conf": hdr["pip_conf"], "uv_toml": clientcfg.Marker},
@@ -1110,8 +1109,8 @@ func TestHelperMirrorConfigPartialFailure(t *testing.T) {
 	hdr := map[string]any{"pip_conf": string(clientcfg.PipConf(profile)), "uv_toml": string(clientcfg.UVToml(profile))}
 	r := call(t, frame(t, hdr, nil), "mirror-config")
 	wantCode(t, r, install.CodeIOFailed)
-	if got := filesOf(r); got != "pip.conf=written" {
-		t.Fatalf("files = %s, want pip.conf=written", got)
+	if got := filesOf(r); got != "pip.conf=written"+noPkgFiles {
+		t.Fatalf("files = %s, want pip.conf=written"+noPkgFiles, got)
 	}
 	if strings.Join(r.Failed, ",") != "uv.toml" {
 		t.Fatalf("failed = %v, want [uv.toml]", r.Failed)
@@ -1124,5 +1123,101 @@ func TestHelperMirrorConfigPartialFailure(t *testing.T) {
 	}
 	if strings.Contains(r.Message, home) {
 		t.Fatalf("the message carries a path: %q", r.Message)
+	}
+}
+
+// noPkgFiles is the answer's tail for the three package-manager files when
+// none was sent and none is there.
+const noPkgFiles = " condarc=removed npmrc=removed settings.xml=removed"
+
+// pkgProfile is a profile of one conda channel, an npm and a maven source.
+func pkgProfile() clientcfg.Profile {
+	return clientcfg.Profile{
+		Host: "127.0.0.1", Port: 7480, Conda: []clientcfg.CondaChannel{{Source: "cf", Channel: "conda-forge"}},
+		NPM: "npmjs", Maven: "maven-central",
+	}
+}
+
+func TestMirrorConfigPerFile(t *testing.T) {
+	home, _ := mirrorHome(t)
+	pip := filepath.Join(home, ".config", "pip", "pip.conf")
+	pyProfile := clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{{Name: "pypi", Primary: true}}}
+	if _, err := clientcfg.WriteManaged(pip, clientcfg.PipConf(pyProfile)); err != nil {
+		t.Fatal(err)
+	}
+	condarc := clientcfg.Condarc(pkgProfile())
+	r := call(t, frame(t, map[string]any{"condarc": string(condarc)}, nil), "mirror-config")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed condarc=written npmrc=removed settings.xml=removed" {
+		t.Fatalf("files = %s", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".condarc")); err != nil || !bytes.Equal(b, condarc) {
+		t.Fatalf(".condarc = %q (%v)", b, err)
+	}
+	if _, err := os.Lstat(pip); !os.IsNotExist(err) {
+		t.Fatalf("the agent's pip.conf stayed: %v", err)
+	}
+
+	// All five; a user's .npmrc stays and is reported.
+	userNpmrc := "registry=https://npm.example/\n"
+	if err := os.WriteFile(filepath.Join(home, ".npmrc"), []byte(userNpmrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hdr := map[string]any{
+		"pip_conf": string(clientcfg.PipConf(pyProfile)), "uv_toml": string(clientcfg.UVToml(pyProfile)),
+		"condarc": string(condarc), "npmrc": string(clientcfg.Npmrc(pkgProfile())),
+		"m2_settings": string(clientcfg.MavenSettings(pkgProfile())),
+	}
+	r = call(t, frame(t, hdr, nil), "mirror-config")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=written uv.toml=written condarc=unchanged npmrc=user_owned settings.xml=written" {
+		t.Fatalf("files = %s", got)
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".m2", "settings.xml")); err != nil || !bytes.Equal(b, clientcfg.MavenSettings(pkgProfile())) {
+		t.Fatalf("settings.xml = %q (%v)", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(home, ".npmrc")); err != nil || string(b) != userNpmrc {
+		t.Fatalf("the user's .npmrc changed: %q (%v)", b, err)
+	}
+
+	// Remove: every agent file goes, the user's .npmrc stays.
+	r = call(t, frame(t, map[string]any{"remove": true}, nil), "mirror-config")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=removed uv.toml=removed condarc=removed npmrc=user_owned settings.xml=removed" {
+		t.Fatalf("files = %s", got)
+	}
+}
+
+func TestMirrorConfigOldHeaderStillValid(t *testing.T) {
+	home, _ := mirrorHome(t)
+	settings := filepath.Join(home, ".m2", "settings.xml")
+	if _, err := clientcfg.WriteManaged(settings, clientcfg.MavenSettings(pkgProfile())); err != nil {
+		t.Fatal(err)
+	}
+	profile := clientcfg.Profile{Host: "127.0.0.1", Port: 7480, PyPI: []clientcfg.PySource{{Name: "pypi", Primary: true}}}
+	hdr := map[string]any{"pip_conf": string(clientcfg.PipConf(profile)), "uv_toml": string(clientcfg.UVToml(profile))}
+	r := call(t, frame(t, hdr, nil), "mirror-config")
+	wantOK(t, r)
+	if got := filesOf(r); got != "pip.conf=written uv.toml=written"+noPkgFiles {
+		t.Fatalf("files = %s", got)
+	}
+	if _, err := os.Lstat(settings); !os.IsNotExist(err) {
+		t.Fatalf("the agent's settings.xml stayed: %v", err)
+	}
+}
+
+func TestMirrorConfigRefusals(t *testing.T) {
+	mirrorHome(t)
+	npmrc := string(clientcfg.Npmrc(pkgProfile()))
+	for _, h := range []map[string]any{
+		{},
+		{"npmrc": "registry=x"},
+		{"npmrc": npmrc, "condarc": "channels: []\n"},
+		{"m2_settings": "<settings/>\n"},
+		{"remove": true, "npmrc": npmrc},
+		{"remove": true, "m2_settings": string(clientcfg.MavenSettings(pkgProfile()))},
+		{"condarc": clientcfg.Marker + "\n" + strings.Repeat("x", 64<<10)},
+	} {
+		wantCode(t, call(t, frame(t, h, nil), "mirror-config"), CodeBadArgs)
 	}
 }

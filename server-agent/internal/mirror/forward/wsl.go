@@ -52,24 +52,48 @@ type HelperCaller interface {
 // Helper features (install-helper version) the client relies on: mirror_env
 // (run-script accepts the clientcfg.EnvNamesV1 entries), mirror_config (the
 // mirror-config command), mirror_env_hf (the Hugging Face and files names
-// of clientcfg.EnvNames, and the mirror-setup hf and no-pypi flags) and
-// mirror_setup_apt_oci (the mirror-setup apt, oci and docker flags).
+// of clientcfg.EnvNamesHF, and the mirror-setup hf and no-pypi flags),
+// mirror_setup_apt_oci (the mirror-setup apt, oci and docker flags) and
+// mirror_conda_npm_maven (every clientcfg.EnvNames entry, the per-file
+// mirror-config header with the .condarc, .npmrc and settings.xml
+// contents, and the mirror-setup conda, npm and maven flags).
 const (
-	featureMirrorEnv         = "mirror_env"
-	featureMirrorConfig      = "mirror_config"
-	featureMirrorEnvHF       = "mirror_env_hf"
-	featureMirrorSetupAptOCI = "mirror_setup_apt_oci"
+	featureMirrorEnv           = "mirror_env"
+	featureMirrorConfig        = "mirror_config"
+	featureMirrorEnvHF         = "mirror_env_hf"
+	featureMirrorSetupAptOCI   = "mirror_setup_apt_oci"
+	featureMirrorCondaNPMMaven = "mirror_conda_npm_maven"
 )
 
 // wslCallTimeout bounds each helper call of the WSL pass.
 const wslCallTimeout = 30 * time.Second
 
-// mirrorConfigHeader is the mirror-config header: both contents, or remove
-// alone (installhelper's mirrorConfigHeader).
+// mirrorConfigHeader is the mirror-config header (installhelper's
+// mirrorConfigHeader): the contents, or remove alone. A helper without
+// mirror_conda_npm_maven takes pip_conf and uv_toml both or remove; one with
+// it takes any non-empty subset of the five (an absent content removes the
+// agent's own file).
 type mirrorConfigHeader struct {
-	PipConf string `json:"pip_conf,omitempty"`
-	UVToml  string `json:"uv_toml,omitempty"`
-	Remove  bool   `json:"remove,omitempty"`
+	PipConf    string `json:"pip_conf,omitempty"`
+	UVToml     string `json:"uv_toml,omitempty"`
+	Condarc    string `json:"condarc,omitempty"`
+	Npmrc      string `json:"npmrc,omitempty"`
+	M2Settings string `json:"m2_settings,omitempty"`
+	Remove     bool   `json:"remove,omitempty"`
+}
+
+// wslHeaders are the two mirror-config headers of one pass: old for a
+// helper without mirror_conda_npm_maven, perFile for one with it.
+type wslHeaders struct {
+	old, perFile mirrorConfigHeader
+}
+
+// pick is the header for a helper listing features.
+func (h wslHeaders) pick(features []string) mirrorConfigHeader {
+	if slices.Contains(features, featureMirrorCondaNPMMaven) {
+		return h.perFile
+	}
+	return h.old
 }
 
 // wslState is what the client knows of one distro, guarded by Client.mu.
@@ -118,7 +142,9 @@ func (s *wslState) configRow(gen uint64) sample.MirrorConfigStatus {
 }
 
 // setupRow is the distro's setup status. The flags are the ones its
-// helper's mirror-setup supports (by feature). setupMatches compares only
+// helper's mirror-setup supports (by feature): hf and no-pypi with
+// mirror_env_hf, apt, oci and docker with mirror_setup_apt_oci, conda, npm
+// and maven with mirror_conda_npm_maven. setupMatches compares only
 // the parts of those flags, which is the gate; clearing the part of want a
 // missing flag would set is redundant with it and kept only so want never
 // holds a value the target cannot have set up.
@@ -133,6 +159,11 @@ func (s *wslState) setupRow(want setupWant) sample.MirrorSetupStatus {
 		flags = append(flags, setupFlagsAptOCI()...)
 	} else {
 		want.Apt, want.OCI, want.Docker = nil, nil, ""
+	}
+	if s.has(featureMirrorCondaNPMMaven) {
+		flags = append(flags, setupFlagsPkg()...)
+	} else {
+		want.Conda, want.NPM, want.Maven = nil, "", ""
 	}
 	if !s.setupSeen {
 		return sample.MirrorSetupStatus{Target: s.target(), Binary: s.h.HelperPath(), State: setupUnknown, Flags: flags}
@@ -162,7 +193,8 @@ func (c *Client) wslLoop(ctx context.Context) {
 // Nothing runs before the first document.
 func (c *Client) wslPass(ctx context.Context) {
 	c.mu.Lock()
-	gen, active, hdr := c.gen, c.active, c.wslHeaderLocked()
+	gen, active := c.gen, c.active
+	hdrs := wslHeaders{old: c.wslHeaderLocked(), perFile: c.wslPerFileHeaderLocked()}
 	states := slices.Clone(c.wsl)
 	c.mu.Unlock()
 	if gen == 0 {
@@ -172,13 +204,14 @@ func (c *Client) wslPass(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		c.wslConfigure(ctx, st, gen, active, hdr)
+		c.wslConfigure(ctx, st, gen, active, hdrs)
 	}
 }
 
-// wslHeaderLocked is the mirror-config header for the current state: the
-// file contents, or remove when inactive or without pypi sources (the
-// native side removes its files then too).
+// wslHeaderLocked is the mirror-config header of a helper without
+// mirror_conda_npm_maven for the current state: the pip.conf and uv.toml
+// contents, or remove when inactive or without pypi sources (the native
+// side removes its files then too).
 func (c *Client) wslHeaderLocked() mirrorConfigHeader {
 	if !c.active || c.pipConf == nil || c.uvToml == nil {
 		return mirrorConfigHeader{Remove: true}
@@ -186,7 +219,22 @@ func (c *Client) wslHeaderLocked() mirrorConfigHeader {
 	return mirrorConfigHeader{PipConf: string(c.pipConf), UVToml: string(c.uvToml)}
 }
 
-func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, active bool, hdr mirrorConfigHeader) {
+// wslPerFileHeaderLocked is the mirror-config header of a helper with
+// mirror_conda_npm_maven for the current state: every content the profile
+// has (an absent one removes that file), or remove when inactive or without
+// any content.
+func (c *Client) wslPerFileHeaderLocked() mirrorConfigHeader {
+	h := mirrorConfigHeader{
+		PipConf: string(c.pipConf), UVToml: string(c.uvToml),
+		Condarc: string(c.condarc), Npmrc: string(c.npmrc), M2Settings: string(c.m2Settings),
+	}
+	if !c.active || h == (mirrorConfigHeader{}) {
+		return mirrorConfigHeader{Remove: true}
+	}
+	return h
+}
+
+func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, active bool, hdrs wslHeaders) {
 	if !call(ctx, st.h.Running) {
 		return
 	}
@@ -197,6 +245,7 @@ func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, act
 		slog.Debug("mirror client: WSL helper features unavailable", "distro", st.h.Distro(), "error", err)
 		return
 	}
+	hdr := hdrs.pick(features)
 	c.mu.Lock()
 	st.features, st.known = slices.Clone(features), true
 	c.publishEnvLocked()

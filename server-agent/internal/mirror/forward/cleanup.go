@@ -7,7 +7,6 @@ import (
 	"context"
 	"log/slog"
 	"op-ai-server-agent/internal/mirror/clientcfg"
-	"path/filepath"
 	"slices"
 	"time"
 )
@@ -15,12 +14,13 @@ import (
 // Cleanup undoes an earlier mirror client for an agent whose mirror_client
 // is off (spec 5.5: on disabling, the agent removes only the files that
 // carry its marker). Without a client the gateway sends no mirror section,
-// so nothing else would remove them, and pip and uv would keep pointing at
-// a forwarder that no longer listens.
+// so nothing else would remove them, and the package tools would keep
+// pointing at a forwarder that no longer listens.
 //
-// It removes the native pip.conf and uv.toml below home ("" = none, as on
-// Windows) at once, by marker (clientcfg.RemoveManaged: a user's file
-// stays), then runs a removal pass over the WSL distros every minute: a
+// It removes the native user-level client config files below home
+// (clientcfg.UserFiles: pip.conf, uv.toml, .condarc, .npmrc,
+// .m2/settings.xml; "" = none, as on Windows) at once, by marker
+// (clientcfg.RemoveManaged: a user's file stays), then runs a removal pass over the WSL distros every minute: a
 // running distro whose helper lists mirror_config gets mirror-config
 // {"remove":true}; one whose helper lacks it never got mirror files. A
 // stopped distro is never started; it is addressed at a pass after it runs.
@@ -34,15 +34,14 @@ func Cleanup(ctx context.Context, home string, wsl []HelperCaller) {
 
 func cleanup(ctx context.Context, home string, wsl []HelperCaller, tick <-chan time.Time) {
 	if home != "" {
-		for _, name := range []string{filepath.Join("pip", "pip.conf"), filepath.Join("uv", "uv.toml")} {
-			path := filepath.Join(home, ".config", name)
-			if managed, err := clientcfg.IsManagedFile(path); err != nil || !managed {
+		for _, f := range clientcfg.UserFiles(home) {
+			if managed, err := clientcfg.IsManagedFile(f.Path); err != nil || !managed {
 				continue
 			}
-			if st, err := clientcfg.RemoveManaged(path); err != nil {
-				slog.Warn("mirror client off: removing the client config failed", "file", filepath.Base(path), "error", err)
+			if st, err := clientcfg.RemoveManaged(f.Path); err != nil {
+				slog.Warn("mirror client off: removing the client config failed", "file", f.Name, "error", err)
 			} else if st == clientcfg.StateRemoved {
-				slog.Info("mirror client off: removed the client config the agent wrote", "file", filepath.Base(path))
+				slog.Info("mirror client off: removed the client config the agent wrote", "file", f.Name)
 			}
 		}
 	}

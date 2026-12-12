@@ -26,13 +26,17 @@ import (
 const maxScriptTimeout = 24 * time.Hour
 
 // helperFeatures are what this helper can do beyond its protocol, as version
-// lists them: mirror_env (run-script accepts the clientcfg.EnvNames entries)
-// and mirror_config (the mirror-config command); mirror_env_hf extends
-// mirror_env to the Hugging Face and files names; mirror_setup_apt_oci says
-// the binary's mirror-setup takes --apt, --oci and --docker (and writes the
-// version 3 state). The Windows agent uses a feature only with a helper that
-// lists it.
-var helperFeatures = []string{"mirror_env", "mirror_config", "mirror_env_hf", "mirror_setup_apt_oci"}
+// lists them: mirror_env (run-script accepts the clientcfg.EnvNamesV1
+// entries) and mirror_config (the mirror-config command); mirror_env_hf
+// extends mirror_env to the Hugging Face and files names
+// (clientcfg.EnvNamesHF); mirror_setup_apt_oci says the binary's
+// mirror-setup takes --apt, --oci and --docker (and writes the version 3
+// state); mirror_conda_npm_maven says run-script accepts every
+// clientcfg.EnvNames entry (the conda, npm and maven names), mirror-config
+// takes the .condarc, .npmrc and settings.xml contents per file, and the
+// binary's mirror-setup takes --conda, --npm and --maven. The Windows agent
+// uses a feature only with a helper that lists it.
+var helperFeatures = []string{"mirror_env", "mirror_config", "mirror_env_hf", "mirror_setup_apt_oci", "mirror_conda_npm_maven"}
 
 // cmdVersion answers {"protocol":1,"platform":"<pkgfmt.HostPlatform>",
 // "features":[...]}.

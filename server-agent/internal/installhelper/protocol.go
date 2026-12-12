@@ -175,10 +175,36 @@ type archiveFile struct {
 	Executable bool   `json:"executable,omitempty"`
 }
 
-// mirrorConfigHeader is mirror-config's header: the two files' contents, or
-// remove alone.
+// mirrorConfigHeader is mirror-config's header: the files' contents (an
+// absent one removes the agent's own file), or remove alone.
 type mirrorConfigHeader struct {
-	PipConf string `json:"pip_conf,omitempty"`
-	UVToml  string `json:"uv_toml,omitempty"`
-	Remove  bool   `json:"remove,omitempty"`
+	PipConf    string `json:"pip_conf,omitempty"`
+	UVToml     string `json:"uv_toml,omitempty"`
+	Condarc    string `json:"condarc,omitempty"`
+	Npmrc      string `json:"npmrc,omitempty"`
+	M2Settings string `json:"m2_settings,omitempty"`
+	Remove     bool   `json:"remove,omitempty"`
+}
+
+// content is the header's content for the clientcfg.UserFiles name ("" for
+// an absent content or an unknown name).
+func (h mirrorConfigHeader) content(name string) string {
+	switch name {
+	case "pip.conf":
+		return h.PipConf
+	case "uv.toml":
+		return h.UVToml
+	case "condarc":
+		return h.Condarc
+	case "npmrc":
+		return h.Npmrc
+	case "settings.xml":
+		return h.M2Settings
+	}
+	return ""
+}
+
+// contents are the header's five contents.
+func (h mirrorConfigHeader) contents() []string {
+	return []string{h.PipConf, h.UVToml, h.Condarc, h.Npmrc, h.M2Settings}
 }
