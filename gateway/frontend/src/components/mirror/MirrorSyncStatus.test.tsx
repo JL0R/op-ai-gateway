@@ -92,6 +92,24 @@ describe('MirrorSyncStatus', () => {
     expect(within(table).getByText(t.errorMirrorPeerUnreachable)).toBeInTheDocument();
   });
 
+  it('renders two hidden peers of one source as separate rows', () => {
+    const hidden = { peer_server_id: '', peer_name: '' };
+    render(<MirrorSyncStatus t={t} mirror={mirror({ sync: [row(hidden), row(hidden)] })} />);
+    const table = screen.getByRole('table', { name: t.mirrorSyncTitle });
+    expect(within(table).getAllByText(t.mirrorServerHidden)).toHaveLength(2);
+  });
+
+  it('shows the old-agent alert together with existing rows', () => {
+    render(
+      <MirrorSyncStatus
+        t={t}
+        mirror={mirror({ sync: [row()], agent: { ...mirror().agent, sync_declared: false } })}
+      />,
+    );
+    expect(screen.getByText(t.mirrorSyncAgentOld)).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: t.mirrorSyncTitle })).toBeInTheDocument();
+  });
+
   it('shows the old-agent alert when the agent does not declare sync', () => {
     render(
       <MirrorSyncStatus

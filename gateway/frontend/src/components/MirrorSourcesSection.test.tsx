@@ -72,7 +72,7 @@ describe('MirrorSourcesSection', () => {
     );
   });
 
-  it('lists name, type, upstream, served by and the sync flag read-only', () => {
+  it('lists name, type, upstream, served by and the sync flag', () => {
     renderIt({}, [existing]);
     const row = screen.getByRole('row', { name: /Store A/ });
     expect(within(row).getByText('https://pypi.org/simple')).toBeInTheDocument();

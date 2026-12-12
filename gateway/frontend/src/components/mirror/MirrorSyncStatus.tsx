@@ -41,8 +41,8 @@ export function MirrorSyncStatus({
             </TableRow>
           </TableHead>
           <TableBody>
-            {mirror.sync.map((r) => (
-              <TableRow key={`${r.source}/${r.peer_server_id || r.peer_name}`}>
+            {mirror.sync.map((r, i) => (
+              <TableRow key={`${r.source}/${r.peer_server_id || `hidden-${i}`}`}>
                 <TableCell>{r.source}</TableCell>
                 <TableCell>
                   {r.peer_server_id ? r.peer_name || r.peer_server_id : t.mirrorServerHidden}

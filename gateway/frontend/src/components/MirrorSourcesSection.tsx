@@ -2,10 +2,10 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // The Mirror area's sources: a table of every source (name, type, upstream,
-// the storage servers serving it, the sync flag), add / edit /
-// delete dialogs (the editor sets the sync flag) whose config form comes from the type descriptors the
-// storage agents report, and "Add from preset" that fills the form from a
-// type's preset.
+// the storage servers serving it, the sync flag), add / edit / delete dialogs
+// whose config form comes from the type descriptors the storage agents report
+// (the editor also sets the sync flag), and "Add from preset" that fills the
+// form from a type's preset.
 
 import { useState } from 'react';
 import {
