@@ -290,3 +290,41 @@ func TestDockerKeepsOwnerAndMode(t *testing.T) {
 		t.Errorf("content after --remove = %q", got)
 	}
 }
+
+// TestPackageFilesKeepOwnerAndMode: an operator's 0640 root:adm /etc/npmrc
+// is moved aside and restored by --remove with its bytes, mode and owner.
+func TestPackageFilesKeepOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	const admGID = 4
+	const npmrc = "registry=https://npm.example.test/\n"
+	o := testOptions(t)
+	p := rooted(o, npmrcPath)
+	writeFile(t, p, []byte(npmrc), 0o640)
+	// writeFile's mode is masked by the umask; set it exactly.
+	if err := os.Chmod(p, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(p, 0, admGID); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--system-tools", "--no-pypi", "--npm", "npmjs")
+	if got := string(readFile(t, p)); !strings.HasPrefix(got, "# Managed by op-ai-server-agent") {
+		t.Fatalf("npmrc after the setup = %q, want the agent's", got)
+	}
+	mustRun(t, o, "--remove")
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o640 {
+		t.Errorf("mode = %v, want 0640", fi.Mode().Perm())
+	}
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != admGID {
+		t.Errorf("owner = %d:%d, want 0:%d", st.Uid, st.Gid, admGID)
+	}
+	if got := string(readFile(t, p)); got != npmrc {
+		t.Errorf("content = %q, want %q", got, npmrc)
+	}
+}

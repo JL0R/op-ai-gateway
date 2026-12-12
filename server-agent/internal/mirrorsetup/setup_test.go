@@ -911,19 +911,19 @@ func TestHFRemoveDropsIdenticalBackupWithoutBlock(t *testing.T) {
 	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
 }
 
-// TestReadStateVersions: a state of version 1, 2 or 3 is read (and
-// removed); a later version is not a setup state of this agent.
+// TestReadStateVersions: a state of version 1 to 4 is read (and removed);
+// a later version is not a setup state of this agent.
 func TestReadStateVersions(t *testing.T) {
-	for _, v := range []int{1, 2, 3} {
+	for _, v := range []int{1, 2, 3, 4} {
 		o := testOptions(t)
 		raw, _ := json.Marshal(map[string]any{"version": v, "port": 7480, "files": []any{}, "environment": map[string]any{"backup": "/etc/op-ai-mirror/backup/environment"}})
 		writeFile(t, rooted(o, statePath), raw, 0o644)
 		mustRun(t, o, "--remove")
 	}
 	o := testOptions(t)
-	writeFile(t, rooted(o, statePath), []byte(`{"version":4,"port":7480,"files":[]}`), 0o644)
+	writeFile(t, rooted(o, statePath), []byte(`{"version":5,"port":7480,"files":[]}`), 0o644)
 	if err := Run(o, []string{"--remove"}, io.Discard); err == nil || !strings.Contains(err.Error(), "not a setup state of this agent") {
-		t.Fatalf("version 4: err = %v, want a refusal", err)
+		t.Fatalf("version 5: err = %v, want a refusal", err)
 	}
 }
 
