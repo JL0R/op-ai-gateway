@@ -301,7 +301,8 @@ func TestCondaRecordedInProfileChannelOrder(t *testing.T) {
 }
 
 // TestStateV4ReadAndOlderStillRead: a version 4 state with the package
-// files restores them; version 3 and 2 states still restore.
+// files restores them; a version 3 state with apt, oci and Docker records
+// and minimal version 2 and 3 states still restore.
 func TestStateV4ReadAndOlderStillRead(t *testing.T) {
 	o := testOptions(t)
 	mkdirMaven(t, o)
@@ -318,6 +319,20 @@ func TestStateV4ReadAndOlderStillRead(t *testing.T) {
 	if got := readFile(t, rooted(o, npmrcPath)); !bytes.Equal(got, npmrc) {
 		t.Fatalf("npmrc = %q, want the operator's", got)
 	}
+
+	// A version 3 state with apt, oci and Docker records (and the
+	// /etc/environment block) restores the host exactly.
+	o = testOptions(t)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	writeFile(t, rooted(o, environmentPath), []byte("PATH=\"/usr/bin:/bin\"\n"), 0o644)
+	writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+	before := treeSnapshot(t, o.Root)
+	mustRun(t, o, fullSetupArgs...)
+	if st := readState(t, o); st["version"] != float64(3) || st["docker_file"] == nil || st["oci"] == nil || st["apt"] == nil {
+		t.Fatalf("state = %v, want a version 3 state with apt, oci and docker_file", st)
+	}
+	mustRun(t, o, "--remove")
+	sameTree(t, o.Root, before)
 
 	for _, v := range []int{2, 3} {
 		o := testOptions(t)
@@ -359,5 +374,82 @@ func TestUsageNamesPackageFlags(t *testing.T) {
 		if !strings.Contains(out, s) {
 			t.Errorf("usage lacks %q", s)
 		}
+	}
+}
+
+// TestBackupKeptWhenItsDirectoryIsGone: an operator's file backed up from a
+// directory a purged package then took with it (apt purge maven removes
+// /etc/maven) is not put back and its directory is not recreated: the
+// backup stays in the backup directory, the run says where, and --remove,
+// a fresh setup and a direct rerun all complete. The same holds for
+// /etc/uv, and for a directory replaced by a file.
+func TestBackupKeptWhenItsDirectoryIsGone(t *testing.T) {
+	operator := []byte("<settings><localRepository>/srv/m2</localRepository></settings>\n")
+	uvToml := []byte("index-url = \"https://pypi.example.test/simple/\"\n")
+	for _, tc := range []struct {
+		name, file, dir, bk string
+		content             []byte
+		args                []string
+		asFile, rerun       bool
+	}{
+		{"maven", mavenSettingsPath, "/etc/maven", backupDir + "/settings.xml", operator, pkgArgs, false, false},
+		{"maven rerun", mavenSettingsPath, "/etc/maven", backupDir + "/settings.xml", operator, pkgArgs, false, true},
+		{"maven now a file", mavenSettingsPath, "/etc/maven", backupDir + "/settings.xml", operator, pkgArgs, true, false},
+		{"uv", uvTomlPath, "/etc/uv", backupDir + "/uv.toml", uvToml, []string{"--system-tools"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := testOptions(t)
+			writeFile(t, rooted(o, tc.file), tc.content, 0o644)
+			mustRun(t, o, tc.args...)
+			if got := readFile(t, rooted(o, tc.bk)); !bytes.Equal(got, tc.content) {
+				t.Fatalf("backup = %q", got)
+			}
+			if err := os.RemoveAll(rooted(o, tc.dir)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.asFile {
+				writeFile(t, rooted(o, tc.dir), []byte("not a directory\n"), 0o644)
+			}
+			kept := "kept the earlier " + tc.file + " at " + tc.bk + " (" + tc.dir + " is gone)\n"
+
+			first := "--remove"
+			if tc.rerun {
+				first = ""
+			}
+			var out bytes.Buffer
+			args := tc.args
+			if first != "" {
+				args = []string{first}
+			}
+			if err := Run(o, args, &out); err != nil {
+				t.Fatalf("Run(%q) after %s went: %v", args, tc.dir, err)
+			}
+			if !strings.Contains(out.String(), kept) {
+				t.Errorf("output %q lacks %q", out.String(), kept)
+			}
+			if got := readFile(t, rooted(o, tc.bk)); !bytes.Equal(got, tc.content) {
+				t.Errorf("backup after the run = %q, want the operator's file", got)
+			}
+			if tc.asFile {
+				if got := string(readFile(t, rooted(o, tc.dir))); got != "not a directory\n" {
+					t.Errorf("%s = %q, want the file left alone", tc.dir, got)
+				}
+			} else if tc.dir == "/etc/maven" {
+				absent(t, rooted(o, tc.dir))
+			}
+			if !tc.rerun {
+				absent(t, rooted(o, statePath))
+				// The kept backup survives the cleanup of --remove, and a
+				// fresh setup neither needs nor touches it.
+				mustRun(t, o, tc.args...)
+				mustRun(t, o, "--remove")
+				if got := readFile(t, rooted(o, tc.bk)); !bytes.Equal(got, tc.content) {
+					t.Errorf("backup after a fresh setup and --remove = %q", got)
+				}
+			}
+			if st, err := os.ReadFile(rooted(o, statePath)); err == nil && strings.Contains(string(st), tc.bk+`"`) {
+				t.Errorf("state still names the kept backup: %s", st)
+			}
+		})
 	}
 }

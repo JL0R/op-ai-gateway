@@ -67,7 +67,8 @@ const (
 	// DockerFile: an agent before them would restore only part of it.
 	stateVersionV3 = 3
 	// stateVersionV4 is a state that records Conda, NPM or Maven: an
-	// agent before them would leave their system files behind.
+	// agent before them would not handle (and would misreport) that
+	// record, so it refuses the state.
 	stateVersionV4 = 4
 	defaultPort    = 7480
 	minPort        = 1024
@@ -278,8 +279,8 @@ Points the system-wide pip and uv at the local mirror forwarder
 /etc/environment). With --system-tools, --conda (NAME the profile's conda
 source, CHANNEL the channel it serves) writes /etc/conda/.condarc, --npm
 NAME /etc/npmrc and --maven NAME /etc/maven/settings.xml (only where
-/etc/maven exists). Each --apt source (NAME the profile's apt source, URL
-its upstream) gets a twin of every host apt entry for URL in
+/etc/maven is a directory). Each --apt source (NAME the profile's apt
+source, URL its upstream) gets a twin of every host apt entry for URL in
 /etc/apt/sources.list.d/op-ai-mirror.sources; --exclusive disables those
 entries in place, --apt-ignore-valid-until adds Check-Valid-Until: no to
 the twins. Each --oci source (NAME the profile's oci source, PORT its
@@ -682,7 +683,26 @@ func (s *setup) removeCreatedDirs(dirs []string) {
 	}
 }
 
+// restoreFile removes the agent's file at e.Path and puts its backup back.
+//
+// When the file's directory is gone (a purged package took /etc/maven, and
+// the agent's file in it, along) the directory is not recreated: the backup
+// stays where it is, in the backup directory, which finishRemove keeps while
+// it holds one, the run says where, and the entry counts as restored, so
+// --remove and later runs complete.
 func (s *setup) restoreFile(e fileEntry) error {
+	dir := path.Dir(e.Path)
+	gone, err := s.dirGone(dir)
+	switch {
+	case err != nil:
+		return err
+	case gone && e.Backup != "" && s.exists(e.Backup):
+		s.say("kept the earlier %s at %s (%s is gone)", e.Path, e.Backup, dir)
+		return nil
+	case gone:
+		s.say("removed %s (%s is gone)", e.Path, dir)
+		return nil
+	}
 	st, err := clientcfg.RemoveManaged(s.abs(e.Path))
 	if err != nil {
 		return err
@@ -752,6 +772,20 @@ func (s *setup) putBack(e fileEntry) error {
 		return nil
 	}
 	return s.afterPutBack(e, bk, err)
+}
+
+// dirGone reports whether the directory hostDir no longer exists or is no
+// longer a directory (a link to one counts as one), so nothing of the agent's
+// is left in it and nothing can be put back into it.
+func (s *setup) dirGone(hostDir string) (bool, error) {
+	fi, err := os.Stat(s.abs(hostDir))
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return true, nil
+	case err != nil:
+		return false, err
+	}
+	return !fi.IsDir(), nil
 }
 
 // afterPutBack finishes putBack after the link or symlink call returned err.
