@@ -7,11 +7,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -223,63 +226,85 @@ func TestSyncIndexPage(t *testing.T) {
 	}
 }
 
-// TestSyncIndexPageBoundedBySize: a page stops at maxSyncPageBytes of
-// encoded JSON (no HTML escaping) and names the last key it holds as next,
-// so paging on from it misses and repeats nothing.
-func TestSyncIndexPageBoundedBySize(t *testing.T) {
-	e := newSvc(t, nil)
-	e.s.Apply(docOf(syncSection(true)))
+// TestSyncPageBoundedBySize: a page stops at maxSyncPageBytes of encoded
+// JSON (no HTML escaping) and names the last key it holds as next, so paging
+// on from it misses and repeats nothing.
+func TestSyncPageBoundedBySize(t *testing.T) {
 	const n = 1000
-	keys := make([]string, n)
-	for i := range keys {
-		keys[i] = fmt.Sprintf("%04d", i) + strings.Repeat("&", 1020)
-		putEntry(t, e.s.st, keys[i], store.KindArtifact, store.OriginOnDemand, "x", false)
+	entries := make([]store.Entry, n)
+	for i := range entries {
+		entries[i] = store.Entry{Key: fmt.Sprintf("%04d", i) + strings.Repeat("&", 1020), SHA256: hexSum([]byte("x")), Size: 1}
 	}
 	var seen []string
-	after := ""
-	for pages := 0; ; pages++ {
+	rest := entries
+	for pages := 0; len(rest) > 0; pages++ {
 		if pages > 3 {
 			t.Fatal("too many pages")
 		}
-		q := url.Values{"limit": {strconv.Itoa(n)}}
-		if after != "" {
-			q.Set("after", after)
+		p := syncPage(rest, "")
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(p); err != nil {
+			t.Fatal(err)
 		}
-		a := e.sync(t, http.MethodGet, "pypi/index?"+q.Encode(), storageKey)
-		if a.status != 200 {
-			t.Fatalf("page %d: %d %q", pages, a.status, a.body)
+		if buf.Len() > maxSyncPageBytes {
+			t.Fatalf("page %d is %d bytes, over %d", pages, buf.Len(), maxSyncPageBytes)
 		}
-		if len(a.body) > maxSyncPageBytes {
-			t.Fatalf("page %d is %d bytes, over %d", pages, len(a.body), maxSyncPageBytes)
-		}
-		if bytes.Contains(a.body, []byte(`\u0026`)) {
-			t.Fatalf("page %d escapes &", pages)
-		}
-		p := decodePage(t, a)
 		if len(p.Entries) == 0 {
 			t.Fatalf("page %d is empty", pages)
 		}
 		for _, en := range p.Entries {
 			seen = append(seen, en.Key)
 		}
-		if p.Next == "" {
-			break
-		}
-		if p.Next != p.Entries[len(p.Entries)-1].Key {
+		rest = rest[len(p.Entries):]
+		switch {
+		case len(rest) == 0 && p.Next != "":
+			t.Fatalf("last page %d names next %q", pages, p.Next)
+		case len(rest) > 0 && p.Next != p.Entries[len(p.Entries)-1].Key:
 			t.Fatalf("page %d: next is not the last key", pages)
-		}
-		if pages == 0 && len(p.Entries) == n {
+		case pages == 0 && len(rest) == 0:
 			t.Fatal("the first page was not cut by size")
 		}
-		after = p.Next
 	}
 	if len(seen) != n {
 		t.Fatalf("paged %d keys, want %d", len(seen), n)
 	}
-	for i := range keys {
-		if seen[i] != keys[i] {
+	for i := range entries {
+		if seen[i] != entries[i].Key {
 			t.Fatalf("key %d out of order", i)
 		}
+	}
+	// A page the store ends early keeps the store's next.
+	if p := syncPage(entries[:2], entries[1].Key); len(p.Entries) != 2 || p.Next != entries[1].Key {
+		t.Fatalf("store-limited page: %d entries, next %q", len(p.Entries), p.Next)
+	}
+}
+
+// TestSyncIndexKeepsAmpersands: the index answer is encoded without HTML
+// escaping.
+func TestSyncIndexKeepsAmpersands(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.Apply(docOf(syncSection(true)))
+	putEntry(t, e.s.st, "files/a&b.whl", store.KindArtifact, store.OriginOnDemand, "x", false)
+	a := e.sync(t, http.MethodGet, "pypi/index", storageKey)
+	if a.status != 200 || !bytes.Contains(a.body, []byte(`"files/a&b.whl"`)) || bytes.Contains(a.body, []byte(`\u0026`)) {
+		t.Fatalf("index: %d %q", a.status, a.body)
+	}
+}
+
+// TestSyncBlobFileMissing: an entry whose blob file is gone answers 500
+// mirror.io_failed (store damage), not 404 mirror.not_held.
+func TestSyncBlobFileMissing(t *testing.T) {
+	e := newSvc(t, nil)
+	e.s.log = slog.New(slog.DiscardHandler)
+	e.s.Apply(docOf(syncSection(true)))
+	en := putMeta(t, e.s.st, "files/a.whl", "aaa", nil, false)
+	if err := os.Remove(filepath.Join(e.s.opts.Dir, "blobs", "sha256", en.SHA256[:2], en.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	if a := e.sync(t, http.MethodGet, "pypi/blob?key=files%2Fa.whl", storageKey); a.status != 500 || a.code() != "mirror.io_failed" {
+		t.Fatalf("blob: %d %q", a.status, a.body)
 	}
 }
 

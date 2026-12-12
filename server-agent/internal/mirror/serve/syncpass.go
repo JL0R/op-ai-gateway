@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package serve
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/store"
+	"op-ai-server-agent/internal/transfer"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// statePartial: a sync pass reached a bound and continues from its cursor.
+const statePartial = "partial"
+
+// Codes a sync pass reports.
+const (
+	codePeerUnreachable = "mirror.peer_unreachable"
+	codePeerFailed      = "mirror.peer_failed"
+	codeSpaceExhausted  = "mirror.space_exhausted"
+	codeSyncDiskLow     = "mirror.sync_disk_low"
+	codeIntegrityFailed = "mirror.integrity_failed"
+)
+
+// Bounds of a sync pass.
+const (
+	// syncPageLimit is the entries a pass asks for per index page (the
+	// holder's maximum); a page holding more is malformed.
+	syncPageLimit = maxSyncPageLimit
+	// maxSyncPullPageBytes bounds an index page body the pass reads (twice
+	// the holder's own bound, maxSyncPageBytes).
+	maxSyncPullPageBytes = 2 << 20
+	// syncDiskFloor is the free volume space a pull leaves at least.
+	syncDiskFloor = 1 << 30
+	// maxSyncContentType bounds a copied content type.
+	maxSyncContentType = 255
+	// maxSyncCodeBody bounds what a pass reads of a refusal for its code.
+	maxSyncCodeBody = 4 << 10
+	// maxSyncPeerCodeName bounds the name of a peer's code after "mirror.".
+	maxSyncPeerCodeName = 48
+)
+
+// syncTuning tunes the sync worker; withDefaults fills its zero fields.
+type syncTuning struct {
+	// A pass ends partial after maxPulls pulls or maxListed listed entries,
+	// and failed at its maxFailures-th failed entry.
+	maxPulls, maxListed, maxFailures int
+	// When passes start (the worker's schedule).
+	initialDelay, initialJitter            time.Duration
+	interval, intervalJitter, partialDelay time.Duration
+	// reportLinger keeps a pair's terminal result in the report;
+	// idleTimeout ends an index or blob body that sends nothing for so long.
+	reportLinger, idleTimeout time.Duration
+	// pageDeadline bounds one index page, request and body; passBound ends
+	// a pass partial once it ran so long (checked between entries);
+	// freeSpaceTimeout bounds one Options.FreeSpace call.
+	pageDeadline, passBound, freeSpaceTimeout time.Duration
+}
+
+func (t syncTuning) withDefaults() syncTuning {
+	orDefault(&t.maxPulls, 10_000)
+	orDefault(&t.maxListed, 200_000)
+	orDefault(&t.maxFailures, 16)
+	orDefault(&t.initialDelay, time.Minute)
+	orDefault(&t.initialJitter, 30*time.Second)
+	orDefault(&t.interval, 30*time.Minute)
+	orDefault(&t.intervalJitter, 5*time.Minute)
+	orDefault(&t.partialDelay, time.Minute)
+	orDefault(&t.reportLinger, 60*time.Second)
+	orDefault(&t.idleTimeout, 2*time.Minute)
+	orDefault(&t.pageDeadline, 2*time.Minute)
+	orDefault(&t.passBound, 10*time.Minute)
+	orDefault(&t.freeSpaceTimeout, 5*time.Second)
+	return t
+}
+
+func orDefault[T int | time.Duration](v *T, d T) {
+	if *v <= 0 {
+		*v = d
+	}
+}
+
+// syncPair is one source synced from one peer.
+type syncPair struct {
+	source string
+	peer   transfer.MirrorEndpoint
+}
+
+func (p syncPair) id() string { return p.source + "\x00" + p.peer.ServerID }
+
+// syncPass is one running pass of a pair.
+type syncPass struct {
+	s        *Service
+	ctx      context.Context
+	pair     syncPair
+	tune     syncTuning
+	progress func(transfer.MirrorSyncResult)
+	res      transfer.MirrorSyncResult
+	cursor   string    // the last key handled
+	started  time.Time // monotonic, for passBound
+}
+
+// runSyncPass runs one pass of pair from cursor ("" = the start) and returns
+// its terminal result and the cursor to continue from: non-empty only for a
+// partial pass and for one ended by the failure cap (the next pass goes on
+// past the failing keys). progress gets the running result after every
+// entry. A cancelled ctx ends the pass at once (the writer aborted); the
+// caller drops its result.
+//
+// Every listed artifact not held locally (under any kind or hash: a local
+// entry wins and is never replaced) is pulled from the peer's blob route,
+// checked against the listed SHA-256 and size, and committed with origin
+// sync through a writer that never evicts. A pull stops the pass when it
+// would take the store over 90 % of its effective limit
+// (mirror.space_exhausted) or leave less than syncDiskFloor free on the
+// volume (mirror.sync_disk_low).
+func (s *Service) runSyncPass(ctx context.Context, pair syncPair, cursor string, progress func(transfer.MirrorSyncResult)) (transfer.MirrorSyncResult, string) {
+	p := &syncPass{
+		s: s, ctx: ctx, pair: pair, tune: s.opts.sync, progress: progress,
+		res:    transfer.MirrorSyncResult{Source: pair.source, PeerServerID: pair.peer.ServerID, State: stateRunning, StartedAt: s.opts.Now()},
+		cursor: cursor, started: time.Now(),
+	}
+	return p.finish(p.run())
+}
+
+// run pages the peer's index from the cursor and handles its entries; it
+// returns the pass's terminal state and code.
+func (p *syncPass) run() (state, code string) {
+	if p.s.cfg.Load().peerKey == "" {
+		return stateFailed, codePeerFailed
+	}
+	after := p.cursor
+	for {
+		if p.boundReached() {
+			return statePartial, ""
+		}
+		page, code := p.fetchPage(after)
+		if code != "" {
+			return stateFailed, code
+		}
+		if state, code, ended := p.handlePage(page); ended {
+			return state, code
+		}
+		if page.Next == "" {
+			return stateDone, ""
+		}
+		after = page.Next
+	}
+}
+
+// handlePage handles a page's entries in order; ended reports that the pass
+// ends (cancelled, bounded, failed) with state and code.
+func (p *syncPass) handlePage(page syncIndexPage) (state, code string, ended bool) {
+	for _, en := range page.Entries {
+		if p.ctx.Err() != nil {
+			return stateFailed, "", true
+		}
+		if p.boundReached() {
+			return statePartial, "", true
+		}
+		code, end := p.handle(en)
+		if end {
+			return stateFailed, code, true
+		}
+		p.cursor = en.Key
+		if p.res.Failed >= p.tune.maxFailures {
+			return stateFailed, code, true
+		}
+		p.progress(p.res)
+	}
+	return "", "", false
+}
+
+// boundReached reports whether the pass, having handled an entry, reached
+// its pull, listing or wall-clock bound.
+func (p *syncPass) boundReached() bool {
+	return p.res.Listed > 0 && (p.res.Pulled >= p.tune.maxPulls || p.res.Listed >= p.tune.maxListed ||
+		time.Since(p.started) >= p.tune.passBound)
+}
+
+// finish stamps the terminal result, logs a failed pass (source, peer server
+// id and code only) and picks the cursor to return.
+func (p *syncPass) finish(state, code string) (transfer.MirrorSyncResult, string) {
+	p.res.State, p.res.Code, p.res.FinishedAt = state, code, p.s.opts.Now()
+	if p.ctx.Err() != nil {
+		return p.res, ""
+	}
+	if state == stateFailed {
+		p.s.log.Warn("mirror: sync pass failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "code", code)
+	}
+	if state == statePartial || (state == stateFailed && p.res.Failed >= p.tune.maxFailures) {
+		return p.res, p.cursor
+	}
+	return p.res, ""
+}
+
+// get asks the peer's sync route (index or blob) with query q. A transport
+// error is mirror.peer_unreachable, no peer key mirror.peer_failed.
+func (p *syncPass) get(ctx context.Context, route string, q url.Values) (*http.Response, string) {
+	path := (&url.URL{Path: syncPrefix + p.pair.source + "/" + route}).EscapedPath()
+	resp, err := p.s.peers.do(ctx, p.pair.peer, http.MethodGet, path, q.Encode(), nil, p.s.cfg.Load().peerKey)
+	if errors.Is(err, errNoPeerKey) {
+		return nil, codePeerFailed
+	}
+	if err != nil {
+		p.s.log.Debug("mirror: sync request failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "route", route, "error", err)
+		return nil, codePeerUnreachable
+	}
+	return resp, ""
+}
+
+// fetchPage reads one index page after after, within pageDeadline, and
+// checks it; a failure is returned as the pass's code.
+func (p *syncPass) fetchPage(after string) (syncIndexPage, string) {
+	ctx, cancel := context.WithTimeout(p.ctx, p.tune.pageDeadline)
+	defer cancel()
+	resp, code := p.get(ctx, "index", url.Values{"after": {after}, "limit": {strconv.Itoa(syncPageLimit)}})
+	if code != "" {
+		return syncIndexPage{}, code
+	}
+	body := mirror.NewIdleBody(ctx, resp.Body, p.tune.idleTimeout)
+	defer body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return syncIndexPage{}, peerCode(body)
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxSyncPullPageBytes+1))
+	if err != nil {
+		p.s.log.Debug("mirror: sync index read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", err)
+		return syncIndexPage{}, codePeerUnreachable
+	}
+	var page syncIndexPage
+	if len(raw) > maxSyncPullPageBytes || json.Unmarshal(raw, &page) != nil || !validSyncPage(page, after) {
+		return syncIndexPage{}, codePeerFailed
+	}
+	return page, ""
+}
+
+// validSyncPage checks a page asked after after: at most syncPageLimit
+// entries, keys valid (1..maxSyncKeyBytes, ValidKeyText), strictly
+// ascending and after after, SHA-256 64 lower hex, sizes not negative, and
+// next either "" or the last key.
+func validSyncPage(page syncIndexPage, after string) bool {
+	if len(page.Entries) > syncPageLimit {
+		return false
+	}
+	prev := after
+	for _, e := range page.Entries {
+		if e.Key <= prev || !validSyncKey(e.Key) || !validSyncSHA256(e.SHA256) || e.Size < 0 {
+			return false
+		}
+		prev = e.Key
+	}
+	return page.Next == "" || (len(page.Entries) > 0 && page.Next == prev)
+}
+
+func validSyncSHA256(h string) bool {
+	return len(h) == sha256.Size*2 && !strings.ContainsFunc(h, func(r rune) bool {
+		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
+	})
+}
+
+// peerCode is the code of a peer's refusal body when it is a mirror code
+// (mirror.<1..48 of a-z and _>), else mirror.peer_failed.
+func peerCode(body io.Reader) string {
+	var v struct {
+		Code string `json:"code"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, maxSyncCodeBody))
+	if json.Unmarshal(raw, &v) != nil {
+		return codePeerFailed
+	}
+	name, ok := strings.CutPrefix(v.Code, "mirror.")
+	if !ok || name == "" || len(name) > maxSyncPeerCodeName || strings.ContainsFunc(name, func(r rune) bool {
+		return (r < 'a' || r > 'z') && r != '_'
+	}) {
+		return codePeerFailed
+	}
+	return v.Code
+}
+
+// handle takes one listed entry: held locally → skipped; else the room
+// checks and the pull. end reports that code ends the pass.
+func (p *syncPass) handle(en syncIndexEntry) (code string, end bool) {
+	p.res.Listed++
+	if _, held := p.s.st.Lookup(p.pair.source, en.Key); held {
+		p.res.Skipped++
+		return "", false
+	}
+	if code := p.roomFor(en.Size); code != "" {
+		return code, true
+	}
+	return p.pull(en)
+}
+
+// roomFor checks that size more bytes keep the store within 90 % of its
+// effective limit (mirror.space_exhausted) and, with Options.FreeSpace,
+// leave syncDiskFloor free on the volume (mirror.sync_disk_low; so is a
+// FreeSpace error or timeout). The store's figures may change before the
+// reservation; its hard limit holds regardless.
+func (p *syncPass) roomFor(size int64) string {
+	used, limit := p.s.st.Space()
+	if limit > 0 && size > limit-limit/10-used {
+		return codeSpaceExhausted
+	}
+	if p.s.opts.FreeSpace == nil {
+		return ""
+	}
+	free, err := p.s.freeSpace(p.tune.freeSpaceTimeout)
+	if err != nil || free < syncDiskFloor || free-syncDiskFloor < uint64(size) {
+		return codeSyncDiskLow
+	}
+	return ""
+}
+
+// errFreeSpaceTimeout: Options.FreeSpace did not answer in time.
+var errFreeSpaceTimeout = errors.New("mirror serve: free space not known in time")
+
+// freeSpace calls Options.FreeSpace, giving up after timeout (a hung volume
+// must not hold the pass; the call itself is left to finish).
+func (s *Service) freeSpace(timeout time.Duration) (uint64, error) {
+	type result struct {
+		free uint64
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		free, err := s.opts.FreeSpace()
+		ch <- result{free, err}
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return r.free, r.err
+	case <-t.C:
+		return 0, errFreeSpaceTimeout
+	}
+}
+
+// pull asks the peer for en's content. A 404 mirror.not_held (gone since the
+// listing) is skipped; any other refusal ends the pass with the peer's code.
+// An answer whose stated SHA-256 or length is not the listed one fails the
+// entry, its body unread.
+func (p *syncPass) pull(en syncIndexEntry) (code string, end bool) {
+	resp, code := p.get(p.ctx, "blob", url.Values{"key": {en.Key}})
+	if code != "" {
+		return code, true
+	}
+	body := mirror.NewIdleBody(p.ctx, resp.Body, p.tune.idleTimeout)
+	defer body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		if c := peerCode(body); c != codeNotHeld {
+			return c, true
+		}
+		p.res.Skipped++
+		return "", false
+	case resp.StatusCode != http.StatusOK:
+		return peerCode(body), true
+	case resp.Header.Get(mirror.HeaderSHA256) != en.SHA256 || resp.ContentLength != en.Size:
+		return p.entryFailed(en, codeIntegrityFailed)
+	}
+	return p.store(en, resp.Header, body)
+}
+
+// entryFailed counts a failed entry; the pass goes on (up to its cap).
+func (p *syncPass) entryFailed(en syncIndexEntry, code string) (string, bool) {
+	p.res.Failed++
+	p.s.log.Debug("mirror: sync entry failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "key", en.Key, "code", code)
+	return code, false
+}
+
+// readTracker remembers the first read error of r (io.EOF aside), so a copy
+// tells the peer's failure from the store's.
+type readTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (t *readTracker) Read(b []byte) (int, error) {
+	n, err := t.r.Read(b)
+	if err != nil && err != io.EOF && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+// store writes en's body through a non-evicting writer reserved for its
+// listed size and commits it. A read error is mirror.peer_unreachable, a
+// refused reservation mirror.space_exhausted (both end the pass); a body of
+// another length fails the entry.
+func (p *syncPass) store(en syncIndexEntry, h http.Header, body io.Reader) (code string, end bool) {
+	w, err := p.s.st.BeginNoEvict(p.pair.source, en.Key, store.KindArtifact)
+	if err != nil {
+		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", err)
+		return codeIOFailed, true
+	}
+	defer w.Abort()
+	if err := w.Expect(en.Size); err != nil {
+		return storeCode(err), true
+	}
+	src := &readTracker{r: body}
+	n, err := io.Copy(w, io.LimitReader(src, en.Size+1))
+	switch {
+	case src.err != nil:
+		p.s.log.Debug("mirror: sync blob read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", src.err)
+		return codePeerUnreachable, true
+	case err != nil:
+		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", err)
+		return storeCode(err), true
+	case n != en.Size:
+		return p.entryFailed(en, codeIntegrityFailed)
+	}
+	return p.commit(w, en, h)
+}
+
+func storeCode(err error) string {
+	if errors.Is(err, store.ErrSpaceExhausted) {
+		return codeSpaceExhausted
+	}
+	return codeIOFailed
+}
+
+// commit commits en with origin sync against the listed SHA-256, unverified
+// when the listing says so, keeping the peer's content type. A key stored
+// meanwhile is kept (skipped); a hash mismatch fails the entry.
+func (p *syncPass) commit(w *store.Writer, en syncIndexEntry, h http.Header) (code string, end bool) {
+	meta := syncMeta(h.Get(mirror.HeaderContentTypeCopy))
+	var err error
+	if en.Unverified {
+		_, err = w.CommitUnverifiedExpect(meta, store.OriginSync, en.SHA256)
+	} else {
+		_, err = w.Commit(meta, store.OriginSync, en.SHA256)
+	}
+	switch {
+	case errors.Is(err, store.ErrKeyHeld):
+		p.res.Skipped++
+		return "", false
+	case errors.Is(err, store.ErrIntegrity):
+		return p.entryFailed(en, codeIntegrityFailed)
+	case err != nil:
+		p.s.log.Debug("mirror: sync commit failed", "source", p.pair.source, "error", err)
+		return codeIOFailed, true
+	}
+	p.res.Pulled++
+	p.res.PulledBytes += en.Size
+	return "", false
+}
+
+// syncMeta is the stored meta of a pulled artifact: its content type when
+// the peer stated one of 1..maxSyncContentType printable ASCII bytes, else
+// none.
+func syncMeta(ct string) map[string]string {
+	if ct == "" || len(ct) > maxSyncContentType || strings.ContainsFunc(ct, func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+		return nil
+	}
+	return map[string]string{mirror.MetaContentType: ct}
+}

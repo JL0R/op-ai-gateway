@@ -527,7 +527,7 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	if err != nil {
 		return nil, err
 	}
-	body := newIdleBody(ctx, resp.Body)
+	body := NewIdleBody(ctx, resp.Body, idleTimeout)
 	defer body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, c.statusError(src, resp)
@@ -925,7 +925,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	if err != nil {
 		return store.Entry{}, nil, err
 	}
-	body := newIdleBody(ctx, resp.Body)
+	body := NewIdleBody(ctx, resp.Body, idleTimeout)
 	defer body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotModified && job.held.ok:
@@ -1197,20 +1197,24 @@ func (s *tailStream) Close() error {
 	return err
 }
 
-// idleBody ends ctx's request when the body sends nothing for idleTimeout,
-// and closes the body when ctx ends, so a cancelled download stops even with
-// a transport that does not watch the context.
+// idleBody closes its body when the body sends nothing for its idle time
+// or when its context ends, so a stalled or cancelled download stops even
+// with a transport that does not watch the context.
 type idleBody struct {
 	io.ReadCloser
+	idle   time.Duration
 	timer  *time.Timer
 	stop   func() bool
 	cancel context.CancelFunc
 }
 
-func newIdleBody(ctx context.Context, body io.ReadCloser) *idleBody {
+// NewIdleBody wraps body (an HTTP answer's) so that a read fails once the
+// body has sent nothing for idle, and the body is closed when ctx ends. The
+// caller closes the returned body.
+func NewIdleBody(ctx context.Context, body io.ReadCloser, idle time.Duration) io.ReadCloser {
 	ictx, cancel := context.WithCancel(ctx)
-	b := &idleBody{ReadCloser: body, cancel: cancel}
-	b.timer = time.AfterFunc(idleTimeout, cancel)
+	b := &idleBody{ReadCloser: body, idle: idle, cancel: cancel}
+	b.timer = time.AfterFunc(idle, cancel)
 	b.stop = context.AfterFunc(ictx, func() { _ = body.Close() })
 	return b
 }
@@ -1218,7 +1222,7 @@ func newIdleBody(ctx context.Context, body io.ReadCloser) *idleBody {
 func (b *idleBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.timer.Reset(idleTimeout)
+		b.timer.Reset(b.idle)
 	}
 	return n, err
 }

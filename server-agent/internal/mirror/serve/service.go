@@ -103,7 +103,12 @@ type Options struct {
 	// Prefill resolves prefill runs (Task 6's prefill.Runner); nil means
 	// every run fails with mirror.prefill_tool_missing.
 	Prefill PrefillRunner
+	// FreeSpace reports the free bytes of the mirror directory's volume; nil
+	// means no check. A sync pull needs its size plus syncDiskFloor free.
+	FreeSpace func() (uint64, error)
 
+	// sync tunes the sync worker (tests); zero fields take the defaults.
+	sync syncTuning
 	// upstream replaces the upstream fetcher's transport (tests).
 	upstream http.RoundTripper
 }
@@ -196,6 +201,7 @@ func New(o Options) (*Service, error) {
 	if o.DebianFamily == nil {
 		o.DebianFamily = mirror.DebianFamily
 	}
+	o.sync = o.sync.withDefaults()
 	adapters := map[string]mirror.Adapter{}
 	for _, a := range o.Adapters {
 		t := a.Type().Type
