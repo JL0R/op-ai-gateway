@@ -57,6 +57,10 @@ const sinceMirrorPhase2 = "0.31.0"
 // phase (apt and oci sources, one forwarder port per oci source).
 const sinceMirrorPhase3 = "0.32.0"
 
+// sinceMirrorPhase5 is the release that shipped the storage mirror's fifth
+// phase (optional sync between storage servers).
+const sinceMirrorPhase5 = "0.33.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -571,6 +575,15 @@ var Features = []Feature{
 	//
 	// Since is 0.32.0 (the storage-mirror phase 3 bump).
 	{Name: FeatureMirrorOCIPorts, Since: sinceMirrorPhase3},
+	// mirror_sync: this storage server syncs a source's artifacts with the
+	// other storage servers (the served source's sync and sync_peers, answered
+	// in the report's mirror.sync) and serves GET and HEAD
+	// /v1/mirror-sync/{source}/index and /blob to storage peer keys. Declared
+	// with mirror_serve, only while the mirror is configured: the gateway
+	// sends sync and sync_peers only to a server that declares it.
+	//
+	// Since is 0.33.0 (the storage-mirror phase 5 bump).
+	{Name: FeatureMirrorSync, Since: sinceMirrorPhase5},
 }
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
@@ -638,6 +651,10 @@ const FeatureMirrorServe = "mirror_serve"
 // entry): declared only while config.MirrorConfigured, like mirror_serve.
 const FeatureMirrorCacheList = "mirror_cache_list"
 
+// FeatureMirrorSync names the mirror_sync feature (see its registry entry):
+// declared only while config.MirrorConfigured, like mirror_serve.
+const FeatureMirrorSync = "mirror_sync"
+
 // FeatureMirrorOCIPorts names the mirror_oci_ports feature (see its registry
 // entry): declared with mirror_client.
 const FeatureMirrorOCIPorts = "mirror_oci_ports"
@@ -663,19 +680,19 @@ func FeatureNames() []string {
 }
 
 // declaredFeatureNames is FeatureNames without the features whose role is
-// not configured: mirror_serve and mirror_cache_list without the serve role,
+// not configured: mirror_serve, mirror_cache_list and mirror_sync without the serve role,
 // mirror_client and mirror_oci_ports without the client role. Every other
 // registry entry is declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
-		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList) && !serve) || ((name == FeatureMirrorClient || name == FeatureMirrorOCIPorts) && !client)
+		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync) && !serve) || ((name == FeatureMirrorClient || name == FeatureMirrorOCIPorts) && !client)
 	})
 }
 
 // capabilitiesTemplates holds the capabilities object's bytes, marshaled
 // ONCE at package initialization: Features is a compile-time registry and
 // the only per-host part is which of the conditional mirror features
-// (mirror_serve and mirror_cache_list with the serve role, mirror_client and
+// (mirror_serve, mirror_cache_list and mirror_sync with the serve role, mirror_client and
 // mirror_oci_ports with the client role) are declared, so there is one template per combination (index
 // capabilitiesIndex), each identical for the whole process lifetime, and
 // nothing per-sample about them.

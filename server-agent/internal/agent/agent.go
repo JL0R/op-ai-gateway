@@ -608,7 +608,14 @@ import (
 // flags conda, npm and maven). PATCH: agent.Features gains no entry; the
 // gateway negotiates the new types by their descriptors, the tools by the
 // tools block and the setup parts by the setup row's flags.
-const Version = "0.32.2"
+//
+// 0.32.2 -> 0.33.0 is the single bump for the storage mirror's fifth phase
+// (optional sync between storage servers). MINOR: agent.Features gains
+// mirror_sync, declared with mirror_serve; the transfer document's served
+// sources gain sync and sync_peers, the report's mirror part gains sync, and
+// the storage listener gains GET and HEAD /v1/mirror-sync/{source}/index and
+// /blob for storage peer keys. No setting is added.
+const Version = "0.33.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

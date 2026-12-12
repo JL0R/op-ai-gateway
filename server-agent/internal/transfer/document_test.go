@@ -335,3 +335,36 @@ func TestBoundCacheListResult(t *testing.T) {
 		t.Fatalf("empty cut = %d next %q", len(got.Entries), got.Next)
 	}
 }
+
+// TestMirrorSourceSpecSyncWire pins the sync fields of a served source: they
+// round-trip, are omitted when unset, and an unknown field never breaks the
+// parse.
+func TestMirrorSourceSpecSyncWire(t *testing.T) {
+	const withSync = `{"name":"pypi","type":"pypi","config":{},"redirect_hosts":[],"sync":true,"sync_peers":[{"server_id":"s2","host":"10.0.0.2","port":8700,"tls":true,"server_name":"s2.example"}]}`
+	var spec MirrorSourceSpec
+	if err := json.Unmarshal([]byte(withSync), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if !spec.Sync || len(spec.SyncPeers) != 1 || spec.SyncPeers[0].ServerID != "s2" || spec.SyncPeers[0].Port != 8700 {
+		t.Fatalf("spec = %+v", spec)
+	}
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != withSync {
+		t.Fatalf("round trip:\n got %s\nwant %s", raw, withSync)
+	}
+	raw, err = json.Marshal(MirrorSourceSpec{Name: "pypi", Type: "pypi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, absent := range []string{`"sync"`, `"sync_peers"`} {
+		if strings.Contains(string(raw), absent) {
+			t.Errorf("unset spec carries %s: %s", absent, raw)
+		}
+	}
+	if err := json.Unmarshal([]byte(`{"name":"x","type":"pypi","future_field":1}`), &spec); err != nil {
+		t.Fatalf("unknown field: %v", err)
+	}
+}
