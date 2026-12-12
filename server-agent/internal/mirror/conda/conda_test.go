@@ -93,11 +93,14 @@ func repodataOf(files map[string][]byte) []byte {
 
 // fakeChannel answers the fetcher in memory by escaped path below the host
 // ("conda-forge/linux-64/repodata.json"), logging every path in order. A
-// path in broken answers 200 with a body that fails after its first bytes.
+// path in broken answers 200 with a body that fails after its first bytes;
+// a path in gated sends the first half of its body, then the rest only once
+// its gate is closed.
 type fakeChannel struct {
 	mu     sync.Mutex
 	files  map[string][]byte
 	broken map[string]bool
+	gated  map[string]chan struct{}
 	log    []string
 }
 
@@ -123,7 +126,26 @@ func (u *fakeChannel) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	resp.Header.Set("Content-Type", ctype)
 	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if gate := u.gated[p]; gate != nil {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body[:len(body)/2]), &gatedReader{gate: gate, rest: body[len(body)/2:]}))
+	}
 	return resp, nil
+}
+
+// gatedReader returns rest once gate is closed.
+type gatedReader struct {
+	gate chan struct{}
+	rest []byte
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	<-g.gate
+	if len(g.rest) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, g.rest)
+	g.rest = g.rest[n:]
+	return n, nil
 }
 
 type errReader struct{}
@@ -181,7 +203,7 @@ func newCondaEnv(t *testing.T, maxEntries int) *condaEnv {
 	t.Helper()
 	e := &condaEnv{
 		t:   t,
-		up:  &fakeChannel{files: map[string][]byte{}, broken: map[string]bool{}},
+		up:  &fakeChannel{files: map[string][]byte{}, broken: map[string]bool{}, gated: map[string]chan struct{}{}},
 		dir: t.TempDir(),
 		src: mirror.Source{
 			Name: "conda-forge", Type: "conda", BaseURLField: BaseURLField,
@@ -239,11 +261,15 @@ func (e *condaEnv) get(target string, hdr ...string) answer {
 
 func (e *condaEnv) do(method, target string, hdr ...string) answer {
 	e.t.Helper()
+	return e.serve(method, target, httptest.NewRecorder(), hdr...)
+}
+
+// serve answers the request with w, which is or embeds a recorder.
+func (e *condaEnv) serve(method, target string, w http.ResponseWriter, hdr ...string) answer {
 	req := httptest.NewRequest(method, "/"+target, http.NoBody)
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
-	w := httptest.NewRecorder()
 	aborted := false
 	func() {
 		defer func() {
@@ -256,7 +282,74 @@ func (e *condaEnv) do(method, target string, hdr ...string) answer {
 		}()
 		e.h.ServeHTTP(w, req)
 	}()
-	return answer{status: w.Code, header: w.Header(), body: w.Body.Bytes(), aborted: aborted}
+	rec, ok := w.(*httptest.ResponseRecorder)
+	if s, isSignal := w.(*signalWriter); isSignal {
+		rec, ok = s.ResponseRecorder, true
+	}
+	if !ok {
+		panic("serve: not a recorder")
+	}
+	return answer{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes(), aborted: aborted}
+}
+
+// signalWriter closes wrote on the first body write.
+type signalWriter struct {
+	*httptest.ResponseRecorder
+	once  sync.Once
+	wrote chan struct{}
+}
+
+func (s *signalWriter) Write(b []byte) (int, error) {
+	n, err := s.ResponseRecorder.Write(b)
+	s.once.Do(func() { close(s.wrote) })
+	return n, err
+}
+
+// tamperedMidStream serves the listed package file with wrong bytes whose
+// second half the upstream holds back until the answer's first body bytes
+// were written: the download then fails its check mid-stream, so the
+// connection must be aborted, and nothing is stored.
+func (e *condaEnv) tamperedMidStream(file string) {
+	e.t.Helper()
+	key := "conda-forge/linux-64/" + file
+	gate := make(chan struct{})
+	var closeGate sync.Once
+	release := func() { closeGate.Do(func() { close(gate) }) }
+	e.t.Cleanup(release)
+	e.up.mu.Lock()
+	e.up.files[key] = []byte("tampered package bytes")
+	e.up.gated[key] = gate
+	e.up.mu.Unlock()
+	w := &signalWriter{ResponseRecorder: httptest.NewRecorder(), wrote: make(chan struct{})}
+	done := make(chan answer, 1)
+	go func() { done <- e.serve(http.MethodGet, key, w) }()
+	var a answer
+	select {
+	case <-w.wrote:
+		release()
+		a = <-done
+	case a = <-done:
+		e.t.Fatalf("%s: answered %d before any body byte (aborted %v)", file, a.status, a.aborted)
+	}
+	if !a.aborted || a.status != http.StatusOK || !bytes.HasPrefix([]byte("tampered package bytes"), a.body) || e.stored(key) {
+		e.t.Fatalf("%s mid-stream: status %d aborted %v body %q, stored %v", file, a.status, a.aborted, a.body, e.stored(key))
+	}
+}
+
+// tamperedBeforeBody serves the listed package file with wrong bytes that
+// fail the check before any byte can be sent (an empty body): the failure
+// is answered 502 mirror.integrity_failed, and nothing is stored.
+func (e *condaEnv) tamperedBeforeBody(file string) {
+	e.t.Helper()
+	key := "conda-forge/linux-64/" + file
+	e.up.mu.Lock()
+	e.up.files[key] = []byte{}
+	delete(e.up.gated, key)
+	e.up.mu.Unlock()
+	wantCode(e.t, e.get(key), http.StatusBadGateway, "mirror.integrity_failed")
+	if e.stored(key) {
+		e.t.Fatalf("%s: tampered bytes stored", file)
+	}
 }
 
 func (e *condaEnv) stored(key string) bool {
@@ -476,15 +569,11 @@ func TestCondaPackageVerified(t *testing.T) {
 			t.Fatalf("%s: body %q, stored %v", c.file, a.body, e.stored(key))
 		}
 	}
-	for _, file := range []string{pythonFile, "zlib-1.3.1-other_0.tar.bz2"} {
-		e.up.set("conda-forge/linux-64/"+file, []byte("tampered package bytes"))
-	}
-	// The listed .conda with the wrong bytes: the download fails its check
-	// after the body began, so the connection is aborted.
-	a := e.get("conda-forge/linux-64/" + pythonFile)
-	if !a.aborted || e.stored("conda-forge/linux-64/"+pythonFile) {
-		t.Fatalf("tampered .conda: status %d aborted %v, stored %v", a.status, a.aborted, e.stored("conda-forge/linux-64/"+pythonFile))
-	}
+	e.up.set("conda-forge/linux-64/zlib-1.3.1-other_0.tar.bz2", []byte("tampered package bytes"))
+	// The listed .conda with wrong bytes fails closed both ways the failure
+	// can surface: mid-stream (aborted) and before the first byte (502).
+	e.tamperedMidStream(pythonFile)
+	e.tamperedBeforeBody(pythonFile)
 	// A .tar.bz2 the repodata does not list is never fetched.
 	e.up.reset()
 	wantPlain404(t, e.get("conda-forge/linux-64/zlib-1.3.1-other_0.tar.bz2"))
@@ -496,11 +585,8 @@ func TestCondaPackageVerified(t *testing.T) {
 func TestCondaTamperedTarBz2(t *testing.T) {
 	e := newCondaEnv(t, maxIndexEntries)
 	wantStatus(t, e.get("conda-forge/linux-64/repodata.json.zst"), http.StatusOK)
-	e.up.set("conda-forge/linux-64/"+zlibFile, []byte("tampered package bytes"))
-	a := e.get("conda-forge/linux-64/" + zlibFile)
-	if !a.aborted || e.stored("conda-forge/linux-64/"+zlibFile) {
-		t.Fatalf("tampered .tar.bz2: status %d aborted %v, stored %v", a.status, a.aborted, e.stored("conda-forge/linux-64/"+zlibFile))
-	}
+	e.tamperedMidStream(zlibFile)
+	e.tamperedBeforeBody(zlibFile)
 }
 
 func TestCondaPackageWithoutHeldRepodata(t *testing.T) {
