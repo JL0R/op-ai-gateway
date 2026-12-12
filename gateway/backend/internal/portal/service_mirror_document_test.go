@@ -827,19 +827,20 @@ func TestServeSectionSyncPeerOrderAndCap(t *testing.T) {
 		m.setLAN(t, id, "127.0.0.1")
 		m.listener(t, id, StorageCaps{BinariesDir: true, ListenPort: 7600, Listening: true, MaxConcurrentTransfers: 1})
 		// Priority descends with the index, so the order is the reverse of
-		// the creation order; the two highest priorities fall off the cap.
-		m.serve(t, id, true, StorageMirrorSourceRequest{SourceID: pypi.ID, Priority: 50 - i})
+		// the creation order; the two last in failover order fall off the cap.
+		// peer05 and peer06 share a priority: the id breaks the tie.
+		prio := 50 - i
+		if i == 6 {
+			prio = 50 - 5
+		}
+		m.serve(t, id, true, StorageMirrorSourceRequest{SourceID: pypi.ID, Priority: prio})
 	}
-	for i := 17; i >= 2; i-- {
+	for _, i := range []int{17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 5, 6, 4, 3, 2} {
 		want = append(want, fmt.Sprintf("srv_peer%02d", i))
 	}
 	sp := specByName(t, m.doc(t, m.st.ID), "pypi")
 	if got := endpointIDs(sp.SyncPeers); !slices.Equal(got, want) {
 		t.Fatalf("peers = %v, want %v", got, want)
-	}
-	// st itself (priority 100, last) never lists itself.
-	if len(sp.SyncPeers) != maxMirrorSyncPeers {
-		t.Fatalf("%d peers, want %d", len(sp.SyncPeers), maxMirrorSyncPeers)
 	}
 }
 

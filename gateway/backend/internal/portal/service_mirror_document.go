@@ -265,7 +265,7 @@ const maxMirrorSyncPeers = 16
 // even when no peer remains.
 func (s *Service) addMirrorSyncPeers(ctx context.Context, srv routing.AIServer, in mirrorDocInputs, served []routing.MirrorSource, specs []AgentMirrorSourceSpecDTO) error {
 	var serving map[string][]mirrorServing
-	eps := map[string]*AgentMirrorEndpointDTO{}
+	memo := map[string]*AgentMirrorEndpointDTO{}
 	for i, src := range served {
 		if !src.Sync {
 			continue
@@ -274,27 +274,50 @@ func (s *Service) addMirrorSyncPeers(ctx context.Context, srv routing.AIServer, 
 		if serving == nil {
 			serving = s.mirrorServers(in)
 		}
-		for _, peer := range serving[src.ID] {
-			if len(specs[i].SyncPeers) >= maxMirrorSyncPeers {
-				break
-			}
-			if peer.srv.ID == srv.ID || !s.agentHas(peer.srv.ID, AgentFeatureMirrorSync) {
-				continue
-			}
-			ep, ok := eps[peer.srv.ID]
-			if !ok {
-				var err error
-				if ep, err = s.mirrorEndpoint(ctx, peer.srv, srv); err != nil {
-					return err
-				}
-				eps[peer.srv.ID] = ep
-			}
-			if ep != nil {
-				specs[i].SyncPeers = append(specs[i].SyncPeers, *ep)
-			}
+		peers, err := s.syncPeersOf(ctx, memo, srv, serving[src.ID])
+		if err != nil {
+			return err
 		}
+		specs[i].SyncPeers = peers
 	}
 	return nil
+}
+
+// syncPeersOf is the sync peers of srv among the servers serving one source
+// (failover order): not srv itself, known to declare mirror_sync, with a
+// path from srv, at most maxMirrorSyncPeers. nil when none remains.
+func (s *Service) syncPeersOf(ctx context.Context, memo map[string]*AgentMirrorEndpointDTO, srv routing.AIServer, serving []mirrorServing) ([]AgentMirrorEndpointDTO, error) {
+	var peers []AgentMirrorEndpointDTO
+	for _, sv := range serving {
+		if len(peers) >= maxMirrorSyncPeers {
+			break
+		}
+		if sv.srv.ID == srv.ID || !s.agentHas(sv.srv.ID, AgentFeatureMirrorSync) {
+			continue
+		}
+		ep, err := s.memoMirrorEndpoint(ctx, memo, sv.srv, srv)
+		if err != nil {
+			return nil, err
+		}
+		if ep != nil {
+			peers = append(peers, *ep)
+		}
+	}
+	return peers, nil
+}
+
+// memoMirrorEndpoint is mirrorEndpoint(storage, client) memoized per storage
+// server in memo (a nil entry: no path).
+func (s *Service) memoMirrorEndpoint(ctx context.Context, memo map[string]*AgentMirrorEndpointDTO, storage, client routing.AIServer) (*AgentMirrorEndpointDTO, error) {
+	if ep, seen := memo[storage.ID]; seen {
+		return ep, nil
+	}
+	ep, err := s.mirrorEndpoint(ctx, storage, client)
+	if err != nil {
+		return nil, err
+	}
+	memo[storage.ID] = ep
+	return ep, nil
 }
 
 // addMirrorKey adds the grant of identity id to sec: the server's own storage
@@ -738,13 +761,9 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 		}
 		route := newMirrorClientRoute(src, ps, in.configs[src.ID], ociPorts)
 		for _, sv := range serving[src.ID] {
-			ep, seen := paths[sv.srv.ID]
-			if !seen {
-				var err error
-				if ep, err = s.mirrorEndpoint(ctx, sv.srv, srv); err != nil {
-					return nil, err
-				}
-				paths[sv.srv.ID] = ep
+			ep, err := s.memoMirrorEndpoint(ctx, paths, sv.srv, srv)
+			if err != nil {
+				return nil, err
 			}
 			if ep != nil {
 				route.Endpoints = append(route.Endpoints, *ep)
