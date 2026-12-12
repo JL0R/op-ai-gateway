@@ -5,7 +5,8 @@
 // a huggingface entry is a JSON object (repo, repo_type, revision, include,
 // exclude) and a files entry one (url, optional sha256), both edited as
 // fields and sent as compact JSON in the gateway's canonical key order (the
-// gateway canonicalises and checks them again).
+// gateway canonicalises and checks them again). An apt, oci, conda, npm or
+// maven entry is one text line checked against the gateway's rule.
 
 import { useState, type ReactNode } from 'react';
 import { Stack, Typography } from '@mui/material';
@@ -143,6 +144,61 @@ export function validOciSpec(spec: string): boolean {
   return domain === '' || byteLength(domain) + 1 + byteLength(name) <= maxOciNameBytes;
 }
 
+// The gateway's conda rule: a match spec without a channel, bracket
+// selector, path or URL: a lower-case name, then optionally a version part
+// (after spaces, or starting with an operator) and one space-separated build.
+const condaSpecRE =
+  /^[a-z0-9_][a-z0-9_.-]{0,127}(( +[A-Za-z0-9.*+_!,|<>=~-]{1,128}|[<>=!~][A-Za-z0-9.*+_!,|<>=~-]{0,127})( +[A-Za-z0-9_.*+-]{1,64})?)?$/;
+const maxCondaSpecBytes = 256;
+
+export function validCondaSpec(spec: string): boolean {
+  return byteLength(spec) <= maxCondaSpecBytes && condaSpecRE.test(spec);
+}
+
+// The gateway's npm rule: "<name>" or "@<scope>/<name>" (each part of
+// [A-Za-z0-9._~-], not starting with "." or "_", at most 214 bytes in all)
+// with an optional "@<range>".
+const npmNamePartRE = /^[A-Za-z0-9~-][A-Za-z0-9._~-]*$/;
+const npmRangeRE = /^[A-Za-z0-9.*^~<>=| +_-]{1,128}$/;
+const maxNpmSpecBytes = 256;
+const maxNpmNameBytes = 214;
+
+function validNpmName(name: string): boolean {
+  if (name === '' || byteLength(name) > maxNpmNameBytes) return false;
+  const slash = name.indexOf('/');
+  if (slash < 0) return npmNamePartRE.test(name);
+  const scope = name.slice(0, slash);
+  return (
+    scope.startsWith('@') &&
+    npmNamePartRE.test(scope.slice(1)) &&
+    npmNamePartRE.test(name.slice(slash + 1))
+  );
+}
+
+export function validNpmSpec(spec: string): boolean {
+  if (byteLength(spec) > maxNpmSpecBytes || spec.startsWith('-')) return false;
+  // The version "@" is the first one after a leading scope "@".
+  const at = spec.indexOf('@', 1);
+  if (at < 0) return validNpmName(spec);
+  return validNpmName(spec.slice(0, at)) && npmRangeRE.test(spec.slice(at + 1));
+}
+
+// The gateway's maven rule: groupId:artifactId:version[:packaging[:classifier]],
+// none empty, the version no snapshot (ending in "SNAPSHOT" in any case).
+const mavenPartRE = /^[A-Za-z0-9_.-]+$/;
+const mavenVersionRE = /^[A-Za-z0-9_.+-]+$/;
+const mavenPackagingRE = /^[a-z0-9-]+$/;
+const maxMavenCoordinateBytes = 256;
+const mavenPartRules = [mavenPartRE, mavenPartRE, mavenVersionRE, mavenPackagingRE, mavenPartRE];
+
+export function validMavenCoordinate(spec: string): boolean {
+  if (byteLength(spec) > maxMavenCoordinateBytes || spec.startsWith('-')) return false;
+  const parts = spec.split(':');
+  if (parts.length < 3 || parts.length > 5) return false;
+  if (parts[2].toUpperCase().endsWith('SNAPSHOT')) return false;
+  return parts.every((part, i) => mavenPartRules[i].test(part));
+}
+
 // Patterns split on commas, trimmed, empties dropped.
 const splitPatterns = (text: string): string[] =>
   text
@@ -155,7 +211,7 @@ type Props = Readonly<{
   type: string;
   spec: string;
   onChange: (spec: string) => void;
-  // The profile's target values (oci shows its platform).
+  // The profile's target values (oci, conda and npm show theirs).
   target?: Readonly<Record<string, string>>;
   t: Translation;
 }>;
@@ -320,52 +376,122 @@ function CheckedSpecField({
   );
 }
 
+// A one-line editor: its texts, its check and, from the profile's target, an
+// optional line (shown only when the target carries the value: the gateway
+// fills the descriptor defaults, so the portal hard-codes none).
+type CheckedEditor = Readonly<{
+  label: (t: Translation) => string;
+  help: (t: Translation) => string;
+  invalid: (t: Translation) => string;
+  valid: (spec: string) => boolean;
+  line?: (target: Readonly<Record<string, string>>, t: Translation) => string;
+}>;
+
+const checkedEditors = new Map<string, CheckedEditor>([
+  [
+    'apt',
+    {
+      label: (t) => t.mirrorPrefillAptPackage,
+      help: (t) => t.mirrorPrefillAptPackageHelp,
+      invalid: (t) => t.mirrorPrefillAptPackageInvalid,
+      valid: validAptSpec,
+    },
+  ],
+  [
+    'oci',
+    {
+      label: (t) => t.mirrorPrefillOciImage,
+      help: (t) => t.mirrorPrefillOciImageHelp,
+      invalid: (t) => t.mirrorPrefillOciImageInvalid,
+      valid: validOciSpec,
+      line: (tg, t) => (tg.oci_platform ? t.mirrorPrefillOciPlatform(tg.oci_platform) : ''),
+    },
+  ],
+  [
+    'conda',
+    {
+      label: (t) => t.mirrorPrefillCondaSpec,
+      help: (t) => t.mirrorPrefillCondaSpecHelp,
+      invalid: (t) => t.mirrorPrefillCondaSpecInvalid,
+      valid: validCondaSpec,
+      line: (tg, t) => (tg.conda_subdir ? t.mirrorPrefillCondaSubdir(tg.conda_subdir) : ''),
+    },
+  ],
+  [
+    'npm',
+    {
+      label: (t) => t.mirrorPrefillNpmSpec,
+      help: (t) => t.mirrorPrefillNpmSpecHelp,
+      invalid: (t) => t.mirrorPrefillNpmSpecInvalid,
+      valid: validNpmSpec,
+      line: (tg, t) =>
+        tg.npm_os && tg.npm_cpu ? t.mirrorPrefillNpmPlatform(tg.npm_os, tg.npm_cpu) : '',
+    },
+  ],
+  [
+    'maven',
+    {
+      label: (t) => t.mirrorPrefillMavenCoordinate,
+      help: (t) => t.mirrorPrefillMavenCoordinateHelp,
+      invalid: (t) => t.mirrorPrefillMavenCoordinateInvalid,
+      valid: validMavenCoordinate,
+    },
+  ],
+]);
+
+function CheckedEditorFields({
+  editor,
+  props,
+}: Readonly<{ editor: CheckedEditor; props: Omit<Props, 'type'> }>) {
+  const { t } = props;
+  const line = editor.line?.(props.target ?? {}, t) ?? '';
+  return (
+    <CheckedSpecField
+      props={props}
+      label={editor.label(t)}
+      help={editor.help(t)}
+      invalidText={editor.invalid(t)}
+      valid={editor.valid}
+    >
+      {line !== '' && (
+        <Typography variant="caption" color="text.secondary">
+          {line}
+        </Typography>
+      )}
+    </CheckedSpecField>
+  );
+}
+
+// The structured editors and when a stored spec is readable by them.
+const structuredEditors = new Map<
+  string,
+  Readonly<{ readable: (spec: string) => boolean; Editor: typeof HFFields }>
+>([
+  ['huggingface', { readable: (spec) => parseHFSpec(spec) !== null, Editor: HFFields }],
+  ['files', { readable: (spec) => parseFilesSpec(spec) !== null, Editor: FilesFields }],
+]);
+
+// The row's editor mode: its type when a one-line or structured editor
+// handles it (a structured one only for a blank or readable spec), else
+// 'text'.
+function editorMode(type: string, spec: string): string {
+  if (checkedEditors.has(type)) return type;
+  const structured = structuredEditors.get(type);
+  if (structured && (spec.trim() === '' || structured.readable(spec))) return type;
+  return 'text';
+}
+
 // Which editor a row gets: by its type, falling back to the plain text field
 // for a pypi (or unknown) type and for a stored spec the structured editor
 // cannot read (it stays editable as text). Decided once on mount, so typing
 // in the fallback never swaps the editor under the cursor.
 export function PrefillSpecFields(props: Props) {
   const { type, spec } = props;
-  const [mode] = useState<'huggingface' | 'files' | 'apt' | 'oci' | 'text'>(() => {
-    const blank = spec.trim() === '';
-    if (type === 'apt' || type === 'oci') return type;
-    if (type === 'huggingface' && (blank || parseHFSpec(spec) !== null)) return 'huggingface';
-    if (type === 'files' && (blank || parseFilesSpec(spec) !== null)) return 'files';
-    return 'text';
-  });
-  if (mode === 'huggingface') return <HFFields {...props} />;
-  if (mode === 'files') return <FilesFields {...props} />;
-  const { t } = props;
-  if (mode === 'apt') {
-    return (
-      <CheckedSpecField
-        props={props}
-        label={t.mirrorPrefillAptPackage}
-        help={t.mirrorPrefillAptPackageHelp}
-        invalidText={t.mirrorPrefillAptPackageInvalid}
-        valid={validAptSpec}
-      />
-    );
-  }
-  if (mode === 'oci') {
-    // The platform default comes from the descriptor's target field.
-    const platform = props.target?.oci_platform ?? '';
-    return (
-      <CheckedSpecField
-        props={props}
-        label={t.mirrorPrefillOciImage}
-        help={t.mirrorPrefillOciImageHelp}
-        invalidText={t.mirrorPrefillOciImageInvalid}
-        valid={validOciSpec}
-      >
-        {platform !== '' && (
-          <Typography variant="caption" color="text.secondary">
-            {t.mirrorPrefillOciPlatform(platform)}
-          </Typography>
-        )}
-      </CheckedSpecField>
-    );
-  }
+  const [mode] = useState(() => editorMode(type, spec));
+  const structured = structuredEditors.get(mode);
+  if (structured) return <structured.Editor {...props} />;
+  const checked = checkedEditors.get(mode);
+  if (checked) return <CheckedEditorFields editor={checked} props={props} />;
   return (
     <Field
       id={`${props.idPrefix}-spec`}

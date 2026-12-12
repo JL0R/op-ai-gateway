@@ -89,3 +89,21 @@ export const ociType: MirrorType = {
   ],
   presets: [],
 };
+
+// The npm type: os and cpu target fields with defaults, no primary.
+export const npmType: MirrorType = {
+  type: 'npm',
+  adapter_version: 1,
+  config_fields: [{ name: 'base_url', kind: 'url', required: true }],
+  target_fields: [
+    {
+      name: 'npm_os',
+      kind: 'enum',
+      required: false,
+      enum: ['linux', 'darwin', 'win32'],
+      default: 'linux',
+    },
+    { name: 'npm_cpu', kind: 'enum', required: false, enum: ['x64', 'arm64'], default: 'x64' },
+  ],
+  presets: [],
+};
