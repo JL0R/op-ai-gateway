@@ -427,7 +427,7 @@ func TestAptTreeRemoved(t *testing.T) {
 		"done":          {},
 		"update failed": {err: map[string]error{"update": exitError(t, 100)}},
 	} {
-		tmp := t.TempDir()
+		tmp := realTempDir(t)
 		runApt(newAptRunner(t, f, func(o *Options) { o.TempDir = tmp }), aptPrefillRun(aptEntry(0, "curl")), f)
 		tree := f.recorded()[0].tree
 		if filepath.Dir(tree) != tmp {

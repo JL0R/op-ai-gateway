@@ -215,6 +215,19 @@ func validFile(file string) bool {
 	return true
 }
 
+// SplitTarballPath splits the registry path, and store key, of a tarball
+// (TarballPath(name, file), decoded) into its package name and file; ok is
+// false for any other path: the name must be a ValidName and the file 1 to
+// 255 bytes of [A-Za-z0-9._~+-] ending in ".tgz".
+func SplitTarballPath(p string) (name, file string, ok bool) {
+	name, _ = splitName(p)
+	file, ok = tarballFile(name, p)
+	if !ok || !ValidName(name) {
+		return "", "", false
+	}
+	return name, file, true
+}
+
 // tarballFile returns the file of a registry path that is TarballPath(name,
 // file) with a valid file.
 func tarballFile(name, rest string) (string, bool) {

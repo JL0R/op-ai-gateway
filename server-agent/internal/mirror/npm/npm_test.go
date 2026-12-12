@@ -815,3 +815,30 @@ func TestStoredIndexEvictedEntry(t *testing.T) {
 		t.Fatal("a vanished packument was replaced")
 	}
 }
+
+func TestSplitTarballPath(t *testing.T) {
+	for _, c := range []struct {
+		p, name, file string
+		ok            bool
+	}{
+		{"demo-pkg/-/demo-pkg-1.0.0.tgz", "demo-pkg", "demo-pkg-1.0.0.tgz", true},
+		{"@demo/scoped/-/scoped-1.0.0+build.1.tgz", "@demo/scoped", "scoped-1.0.0+build.1.tgz", true},
+		{"demo-pkg/-/.tgz", "demo-pkg", ".tgz", true}, // validFile's rule, the adapter's own
+		{"demo-pkg/-/demo-pkg-1.0.0.tar", "", "", false},
+		{"demo-pkg/-/sub/demo-pkg-1.0.0.tgz", "", "", false},
+		{"demo-pkg/demo-pkg-1.0.0.tgz", "", "", false},
+		{"@demo/-/x.tgz", "", "", false},
+		{".hidden/-/x.tgz", "", "", false},
+		{"demo-pkg", "", "", false},
+		{"-/op-mirror/corgi/demo-pkg", "", "", false},
+		{"demo pkg/-/x.tgz", "", "", false},
+	} {
+		name, file, ok := SplitTarballPath(c.p)
+		if name != c.name || file != c.file || ok != c.ok {
+			t.Errorf("SplitTarballPath(%q) = %q, %q, %v; want %q, %q, %v", c.p, name, file, ok, c.name, c.file, c.ok)
+		}
+		if ok && TarballPath(name, file) != c.p {
+			t.Errorf("TarballPath(%q, %q) != %q", name, file, c.p)
+		}
+	}
+}

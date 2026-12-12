@@ -5,6 +5,7 @@ package prefill
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const npmTool = "/opt/node/bin/npm"
@@ -197,7 +199,7 @@ func demoRecords() map[string][]mirror.FetchRecord {
 func TestNPMEntryPrivateTree(t *testing.T) {
 	e := newRouted(t)
 	f := &fakeNPM{lock: map[string]string{"demo-pkg@^1.0.0": emptyLock, "other@2": emptyLock}}
-	tmp := t.TempDir()
+	tmp := realTempDir(t)
 	r := newNPMRunner(t, f, func(o *Options) { o.TempDir = tmp })
 	res, _ := runNPM(r, npmPrefillRun(nil, "demo-pkg@^1.0.0", "other@2"), e, f)
 	if res.State != "done" || entryOf(t, res, 0).State != "ok" || entryOf(t, res, 1).State != "ok" {
@@ -299,8 +301,9 @@ func TestNPMEntryFetchesLockfile(t *testing.T) {
 	}
 }
 
-// TestNPMEntryTargetRule: npm's os/cpu rule -- a list naming "!v" excludes
-// v, a list with any plain item must name v, an empty list allows all.
+// TestNPMEntryTargetRule: npm's os/cpu rule -- an empty list and ["any"]
+// allow all, a list naming "!v" excludes v, a list with any plain item must
+// name v; in a lockfile, null is no list and a single string a list of one.
 func TestNPMEntryTargetRule(t *testing.T) {
 	for _, c := range []struct {
 		list []string
@@ -314,10 +317,90 @@ func TestNPMEntryTargetRule(t *testing.T) {
 		{[]string{"!linux"}, "linux", false},
 		{[]string{"!win32", "darwin"}, "linux", false},
 		{[]string{"linux", "!linux"}, "linux", false},
+		{[]string{"any"}, "linux", true},
+		{[]string{"any", "darwin"}, "linux", false},
 	} {
 		if got := npmAllows(c.list, c.v); got != c.want {
 			t.Errorf("npmAllows(%q, %q) = %v, want %v", c.list, c.v, got, c.want)
 		}
+	}
+	for raw, want := range map[string]stringList{
+		`{"os":null}`:                nil,
+		`{}`:                         nil,
+		`{"os":"darwin"}`:            {"darwin"},
+		`{"os":["darwin","!win32"]}`: {"darwin", "!win32"},
+	} {
+		var lp lockPackage
+		if err := json.Unmarshal([]byte(raw), &lp); err != nil || !slices.Equal(lp.OS, want) {
+			t.Errorf("%s: os %q (%v), want %q", raw, lp.OS, err, want)
+		}
+	}
+	// A null os or cpu does not restrict the package; ["any"] neither.
+	e := newRouted(t)
+	serveDemo(e)
+	f := &fakeNPM{lock: map[string]string{"demo-pkg@1": `{"packages":{` +
+		`"node_modules/demo-pkg":{"resolved":"BASE/npmjs/demo-pkg/-/demo-pkg-1.0.0.tgz","os":null,"cpu":null},` +
+		`"node_modules/demo-dep":{"resolved":"BASE/npmjs/demo-dep/-/demo-dep-2.1.0.tgz","os":["any"],"cpu":"any"}}}`}}
+	res, _ := runNPM(newNPMRunner(t, f, nil), npmPrefillRun(nil, "demo-pkg@1"), e, f)
+	if got := e.requestsWith("npmjs/demo-"); entryOf(t, res, 0).State != "ok" || len(got) != 2 {
+		t.Errorf("entry %+v, tarball requests %q; want both tarballs", entryOf(t, res, 0), got)
+	}
+}
+
+// TestNPMLockfileOverBound: a lockfile over the bound fails the entry with
+// nothing fetched.
+func TestNPMLockfileOverBound(t *testing.T) {
+	old := maxLockfileBytes
+	maxLockfileBytes = len(demoLock) - 1
+	t.Cleanup(func() { maxLockfileBytes = old })
+	e := newRouted(t)
+	serveDemo(e)
+	f := &fakeNPM{lock: map[string]string{"demo-pkg@^1.0.0": demoLock}}
+	r := newNPMRunner(t, f, nil)
+	logs := logBuffer(r)
+	res, _ := runNPM(r, npmPrefillRun(nil, "demo-pkg@^1.0.0"), e, f)
+	wantCode(t, res, 0, "mirror.prefill_resolve_failed")
+	if got := e.requests(); len(got) != 0 {
+		t.Errorf("requests %q, want none", got)
+	}
+	if !strings.Contains(logs.String(), "too large") {
+		t.Errorf("log:\n%s", logs)
+	}
+	// Under the bound it is read.
+	maxLockfileBytes = len(demoLock) + 4096 // BASE/ grows into the endpoint base
+	e = newRouted(t)
+	serveDemo(e)
+	res, _ = runNPM(r, npmPrefillRun(nil, "demo-pkg@^1.0.0"), e, f)
+	if entryOf(t, res, 0).State != "ok" {
+		t.Errorf("under the bound: %+v", entryOf(t, res, 0))
+	}
+}
+
+// TestRunToolDeadline: a tool call that outlives Options.Timeout is
+// mirror.prefill_resolve_failed with a timed-out warning, and the tool's
+// context ends.
+func TestRunToolDeadline(t *testing.T) {
+	ended := make(chan struct{})
+	r := New(Options{Timeout: 20 * time.Millisecond, Run: func(ctx context.Context, _ string, _, _ []string, _ []byte) ([]byte, []byte, error) {
+		<-ctx.Done()
+		close(ended)
+		return nil, []byte("killed at " + "http://127.0.0.1:1/r/" + token + "/npmjs/x"), ctx.Err()
+	}})
+	logs := logBuffer(r)
+	env := &entryEnv{run: transfer.MirrorPrefillRun{RunID: "run-t"}, entry: 3}
+	out, code := r.runTool(context.Background(), env, "npm", npmTool, []string{"install", "--prefix", "/x", "demo"}, nil)
+	<-ended
+	if out != nil || code != "mirror.prefill_resolve_failed" {
+		t.Fatalf("runTool = %q, %q; want resolve_failed", out, code)
+	}
+	got := logs.String()
+	for _, want := range []string{"mirror: prefill tool timed out", "tool=npm", "call=install", "entry=3", "timeout=20ms"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("log lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, token) || strings.Contains(got, "--prefix") {
+		t.Errorf("log carries the token or the argv:\n%s", got)
 	}
 }
 
@@ -426,7 +509,12 @@ func TestNPMEntryCodes(t *testing.T) {
 	wantCode(t, res, 0, "mirror.prefill_tool_missing")
 
 	// npm exits 0 but leaves no usable lockfile.
-	for name, lock := range map[string]*string{"no lockfile": nil, "not JSON": ptr("{")} {
+	for name, lock := range map[string]*string{
+		"no lockfile":                  nil,
+		"not JSON":                     ptr("{"),
+		"no packages":                  ptr(`{"lockfileVersion":1,"dependencies":{}}`),
+		"package outside node_modules": ptr(`{"packages":{"":{},"../../x/e0/node_modules/demo-pkg":{"resolved":"BASE/npmjs/demo-pkg/-/demo-pkg-1.0.0.tgz"}}}`),
+	} {
 		f = &fakeNPM{lock: map[string]string{}}
 		if lock != nil {
 			f.lock["demo-pkg@1"] = *lock
@@ -471,9 +559,18 @@ func TestNewTreeRefusesUnquotablePaths(t *testing.T) {
 			t.Errorf("parent with %q: left behind %v", c, left)
 		}
 	}
-	tree, err := newTree(t.TempDir(), "op-mirror-x-")
+	// Below a symbolic link the tree is returned as its real path.
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := newTree(link, "op-mirror-x-")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want, _ := filepath.EvalSymlinks(real); filepath.Dir(tree) != want {
+		t.Errorf("tree %q, want it below the real path %q", tree, want)
 	}
 	if fi, err := os.Stat(tree); err != nil || fi.Mode().Perm() != 0o700 || !strings.HasPrefix(filepath.Base(tree), "op-mirror-x-") {
 		t.Errorf("tree %q: %v %v", tree, fi, err)
@@ -485,4 +582,15 @@ func TestNewTreeRefusesUnquotablePaths(t *testing.T) {
 	if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("writePrivate mode %v %v", fi, err)
 	}
+}
+
+// realTempDir is a test temp dir as its real path, which is how newTree
+// returns the trees below it (on macOS the temp dir is below a symlink).
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

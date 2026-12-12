@@ -28,14 +28,14 @@ const (
 	npmSystemPath = "/usr/local/bin:/usr/bin:/bin"
 	// npmPackageJSON is each entry's project: nothing but the spec npm adds.
 	npmPackageJSON = `{"name":"op-mirror-prefill","version":"0.0.0","private":true}`
-	// maxLockfileBytes bounds the package-lock.json read.
-	maxLockfileBytes = 64 << 20
 	// The target an absent npm_os / npm_cpu means.
 	defaultNPMOS  = "linux"
 	defaultNPMCPU = "x64"
-	// tarballExt ends every tarball file name.
-	tarballExt = ".tgz"
 )
+
+// maxLockfileBytes bounds the package-lock.json read (64 MiB); a var so a
+// test can lower it.
+var maxLockfileBytes = 64 << 20
 
 // npmRun is what the npm entries of a run share: the private tree the first
 // one prepares and the fetches done so far.
@@ -183,10 +183,14 @@ type lockPackage struct {
 }
 
 // stringList is a JSON list of strings or a single string (npm accepts
-// both for os and cpu).
+// both for os and cpu); null is no list.
 type stringList []string
 
 func (l *stringList) UnmarshalJSON(raw []byte) error {
+	if string(raw) == "null" {
+		*l = nil
+		return nil
+	}
 	var one string
 	if json.Unmarshal(raw, &one) == nil {
 		*l = []string{one}
@@ -207,7 +211,8 @@ var errNoPackages = errors.New("prefill: the lockfile has no packages section")
 // npmLockfile reads the entry's lockfile and returns its installable
 // packages in sorted key order: each "node_modules/" entry with a resolved
 // tarball, not a link, not bundled, and installable on the run's target.
-// A tarball outside the npm source on the endpoint fails the entry.
+// A tarball outside the npm source on the endpoint, or a resolved package
+// not below node_modules, fails the entry.
 func (r *Runner) npmLockfile(env *entryEnv, path string) ([]npmPackage, string) {
 	runID, index := env.run.RunID, env.entry
 	packages, err := readLockfile(path)
@@ -220,8 +225,17 @@ func (r *Runner) npmLockfile(env *entryEnv, path string) ([]npmPackage, string) 
 	var out []npmPackage
 	for _, key := range slices.Sorted(maps.Keys(packages)) {
 		lp := packages[key]
+		if lp.Resolved == "" || lp.Link || lp.InBundle {
+			continue
+		}
 		folder, ok := lockFolder(key)
-		if !ok || lp.Resolved == "" || lp.Link || lp.InBundle || !npmAllows(lp.OS, targetOS) || !npmAllows(lp.CPU, targetCPU) {
+		if !ok {
+			// npm installs every registry package below node_modules: one
+			// elsewhere means npm saw the project under another path.
+			r.log.Warn("mirror: npm prefill lockfile lists a package outside node_modules", "run", runID, "entry", index, "package", key)
+			return nil, codeResolveFailed
+		}
+		if !npmAllows(lp.OS, targetOS) || !npmAllows(lp.CPU, targetCPU) {
 			continue
 		}
 		p, ok := npmLockPackage(lp, folder, prefixes)
@@ -243,7 +257,7 @@ func readLockfile(path string) (map[string]lockPackage, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, maxLockfileBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxLockfileBytes)+1))
 	if err != nil {
 		return nil, err
 	}
@@ -298,29 +312,14 @@ func npmLockPackage(lp lockPackage, folder string, prefixes [2]string) (npmPacka
 }
 
 // npmTarballKey decodes the escaped path of a tarball below the source to
-// its store key "<name>/-/<file>.tgz"; false when it is no such path.
+// its store key (npm.TarballPath); false when it is no tarball path.
 func npmTarballKey(escaped string) (string, bool) {
 	key, err := url.PathUnescape(escaped)
 	if err != nil {
 		return "", false
 	}
-	name, file, ok := strings.Cut(key, "/-/")
-	return key, ok && npm.ValidName(name) && tarballFileName(file)
-}
-
-// tarballFileName reports whether file is a tarball file name: bytes of
-// [A-Za-z0-9._~+-] ending in ".tgz", at most 255.
-func tarballFileName(file string) bool {
-	if len(file) > 255 || len(file) <= len(tarballExt) || !strings.HasSuffix(file, tarballExt) {
-		return false
-	}
-	for i := range len(file) {
-		c := file[i]
-		if !isLetter(c) && !isDigit(c) && strings.IndexByte("._~+-", c) < 0 {
-			return false
-		}
-	}
-	return true
+	_, _, ok := npm.SplitTarballPath(key)
+	return key, ok
 }
 
 // npmTarget is the run's npm os and cpu, with their defaults.
@@ -328,9 +327,13 @@ func npmTarget(target map[string]string) (targetOS, targetCPU string) {
 	return firstNonEmpty(target[npm.TargetOS], defaultNPMOS), firstNonEmpty(target[npm.TargetCPU], defaultNPMCPU)
 }
 
-// npmAllows applies npm's os/cpu rule to v: a list naming "!v" excludes it;
-// a list with any plain item must name v; an empty list allows every value.
+// npmAllows applies npm's os/cpu rule (npm-install-checks) to v: an empty
+// list and the list ["any"] allow every value; otherwise a list naming "!v"
+// excludes it, and a list with any plain item must name v.
 func npmAllows(list []string, v string) bool {
+	if len(list) == 1 && list[0] == "any" {
+		return true
+	}
 	plain, named := false, false
 	for _, item := range list {
 		if neg, ok := strings.CutPrefix(item, "!"); ok {
@@ -352,8 +355,10 @@ func npmAllows(list []string, v string) bool {
 func (r *Runner) npmFetch(ctx context.Context, env *entryEnv, pkgs []npmPackage) string {
 	first := ""
 	var names []string
+	seen := map[string]bool{}
 	for _, p := range pkgs {
-		if !slices.Contains(names, p.name) {
+		if !seen[p.name] {
+			seen[p.name] = true
 			names = append(names, p.name)
 		}
 	}

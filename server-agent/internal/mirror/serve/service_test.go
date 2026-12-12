@@ -479,6 +479,22 @@ func waitReport(t *testing.T, s *Service, ok func(*transfer.MirrorReport) bool) 
 	}
 }
 
+// waitReportFor is waitReport with a caller's deadline.
+func waitReportFor(t *testing.T, s *Service, d time.Duration, ok func(*transfer.MirrorReport) bool) *transfer.MirrorReport {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		r := s.Report()
+		if r.Mirror != nil && ok(r.Mirror) {
+			return r.Mirror
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("report never matched; last %+v", r.Mirror)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func fillDone(run string) func(*transfer.MirrorReport) bool {
 	return func(m *transfer.MirrorReport) bool {
 		for _, f := range m.Fills {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -21,11 +22,19 @@ var errUnquotableTree = errors.New("prefill: the temporary directory's path cann
 
 // newTree creates a run's private tree: a fresh 0700 directory below tempDir
 // whose name starts with prefix (os.MkdirTemp creates it 0700, which a
-// umask can only narrow). A path holding one of ", \, CR, LF, <, > or & is
-// refused (and the directory removed again).
+// umask can only narrow), returned as its real path: a tool that resolves
+// symbolic links in the paths it is given (npm does, for --prefix) must see
+// the same path the agent uses, or its output names the tree differently
+// (npm's lockfile keys turn into ../ paths). A path holding one of ", \,
+// CR, LF, <, > or & is refused (and the directory removed again).
 func newTree(tempDir, prefix string) (string, error) {
-	tree, err := os.MkdirTemp(tempDir, prefix)
+	made, err := os.MkdirTemp(tempDir, prefix)
 	if err != nil {
+		return "", err
+	}
+	tree, err := filepath.EvalSymlinks(made)
+	if err != nil {
+		_ = os.RemoveAll(made)
 		return "", err
 	}
 	if strings.ContainsAny(tree, unquotable) {
