@@ -21,7 +21,7 @@ const (
 	// repository.
 	mavenDependencyPlugin = "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get"
 	// mavenSystemPath follows mvn's own directory in its PATH (java is
-	// found through JAVA_HOME, else here).
+	// found through the agent's JAVA_HOME when it is absolute, else here).
 	mavenSystemPath = "/usr/local/bin:/usr/bin:/bin"
 	// mavenMirrorID is the id of settings.xml's one mirror.
 	mavenMirrorID = "op-ai-mirror"

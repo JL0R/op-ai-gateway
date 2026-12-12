@@ -385,7 +385,8 @@
   "mirror_tool_npm": "",
 
   // Absolute path of the mvn binary maven prefill runs (it needs a Java
-  // runtime, found through JAVA_HOME). File or environment only
+  // runtime: the agent's JAVA_HOME when it is an absolute path, else java
+  // on the system PATH). File or environment only
   // (OP_AGENT_MIRROR_TOOL_MVN), no flag. Empty (the default) means none:
   // maven prefill entries fail until it is set.
   "mirror_tool_mvn": "",

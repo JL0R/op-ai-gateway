@@ -261,7 +261,7 @@ func (h *handler) serveArtifact(w http.ResponseWriter, r *http.Request, p string
 }
 
 // artifactCheck returns the check of the artifact at p from its .sha1
-// sidecar, else (on the .sha1's plain 404) its .sha256;
+// sidecar, else (on the .sha1's plain 404 or 410) its .sha256;
 // mirror.ErrIntegrityUnknown when neither is published.
 func (h *handler) artifactCheck(ctx context.Context, p string) (mirror.Check, error) {
 	for _, alg := range [2]string{"sha1", "sha256"} {

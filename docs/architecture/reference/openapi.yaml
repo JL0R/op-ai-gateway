@@ -3720,11 +3720,12 @@ paths:
         port and code (mirror.port_unavailable). apt_toggles is true when the
         command carries --apt (the portal offers --exclusive and
         --apt-ignore-valid-until), docker_restart when it carries --docker.
-        With --system-tools a command also carries --conda 'NAME=CHANNEL,...',
-        --npm NAME and --maven NAME, each only when the target's setup row
-        reports the flag conda, npm or maven. The gateway keeps at most 16
-        setup flags per row and at most 32 container_env entries, each name
-        matching ^[A-Za-z][A-Za-z0-9_]*$. An
+        With --system-tools a command also carries --conda NAME=CHANNEL,...
+        (one shell word, quoted only when it needs it, which a valid list
+        never does), --npm NAME and --maven NAME, each only when the target's
+        setup row reports the flag conda, npm or maven. The gateway keeps at
+        most 16 setup flags per row and at most 32 container_env entries,
+        each name matching ^[A-Za-z][A-Za-z0-9_]*$. An
         oci route's port is 0 without an agent declaring mirror_oci_ports or
         when the port is unusable (outside 1024..65535, the client port, or
         an earlier source's). Server view right. 404 server.not_found.

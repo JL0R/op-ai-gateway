@@ -16250,7 +16250,7 @@ artifacts are immutable. The three tools read user-level files (`.condarc`, `.np
   fixed-size digests per file name, bounded at 512 packuments and 1 000 000 versions. A query is a
   `400`, so `npm search` is refused; `npm audit` posts, which the forwarder answers `405`.
 - **Maven artifacts are verified against their published sidecars.** An artifact is checked
-  against its upstream `.sha1`, else (only when that is a `404`) its `.sha256`; neither is
+  against its upstream `.sha1`, else (only when that is a `404` or `410`) its `.sha256`; neither is
   `409 mirror.integrity_unknown`, nothing stored. Sidecars (`.sha1`, `.sha256`, `.sha512`, `.md5`)
   and `.asc` signatures are shape-checked metadata kept for good (Central is immutable).
   `maven-metadata.xml` is fresh for 10 min and checked against its upstream `.sha1` when one is
@@ -16292,7 +16292,8 @@ artifacts are immutable. The three tools read user-level files (`.condarc`, `.np
 - **Prefill reads what the tools resolved.** npm runs `install --package-lock-only
   --ignore-scripts` in a private project and the agent fetches every lockfile tarball the target
   can install (npm's `os`/`cpu` rule) and each package's abbreviated packument; conda runs
-  `micromamba create --dry-run --json` with a fresh package cache and the agent fetches every
+  `micromamba create --dry-run --json` with a fresh package cache per entry (removed right after
+  the entry) and the agent fetches every
   `FETCH` and `LINK` package; maven runs `mvn dependency:get` and the internal endpoint's records
   are the entry's artifacts, as for apt. The tools' settings, which carry the run token, live only
   in private files of the run's tree. An unset `conda_cuda` is passed as an empty
@@ -16349,7 +16350,10 @@ Maven artifacts are checked against SHA-1 where that is all Central publishes, a
 version against its `shasum`; MD5 never counts. The setup must be rerun when a profile's conda,
 npm or maven sources change, and an agent cannot be downgraded below 0.32.2 with a version 4
 state recorded until `mirror-setup --remove` ran. Windows storage servers cannot prefill these
-types, a real `micromamba` run is not covered by an automated test, and scoped npm registries,
+types, the real `micromamba` test is opt-in (`TestRealCondaPrefill`, not run by CI), the prefill
+trees need room in the temporary directory (maven's holds a second copy of the run's artifacts
+until the run ends), npm's git and URL dependencies are fetched by npm directly, outside the
+mirror (as uv's direct-URL dependencies are), and scoped npm registries,
 further npm or Maven repositories, conda labels and sharded repodata, Maven snapshots and PGP
 verification are not covered.
 

@@ -144,7 +144,8 @@ none), `mirror_tool_uv` (the absolute `uv` path pypi prefill uses), `mirror_tool
 absolute `apt-get` path apt prefill uses; it counts only on a Debian-family storage server, whose
 `/etc/os-release` names `debian` in `ID` or `ID_LIKE`), `mirror_tool_npm`, `mirror_tool_mvn` and
 `mirror_tool_micromamba` (the absolute `npm`, `mvn` and `micromamba` paths npm, maven and conda
-prefill use; `mvn` needs a Java runtime, found through the agent's `JAVA_HOME`; the
+prefill use; `mvn` needs a Java runtime: the agent's `JAVA_HOME` when it is an absolute path,
+else `java` on the system `PATH`; the
 `huggingface`, `files` and `oci` types need no tool), `mirror_client_port` (the forwarder's port,
 default `7480`, `1024`..`65535`) and `mirror_client_oci_base_port` (the first port of the
 per-source OCI listeners, default `7481`, `1024`..`65535`, [§5](#5-the-forwarder)).
@@ -698,7 +699,7 @@ in all; a path naming no valid package is a plain `404`. Its routes below `/<sou
 
 | Route | Behaviour |
 |---|---|
-| `<name>` | The packument: the **abbreviated** form when the client's `Accept` names `application/vnd.npm.install-v1+json`, else the **full** form (npm 11 asks for full packuments). Fresh for 5 min (the registry's `max-age=300`); answered with `Cache-Control: public, max-age=300` and `Vary: Accept` |
+| `<name>` | The packument: the **abbreviated** form when the client's `Accept` names `application/vnd.npm.install-v1+json`, else the **full** form (npm 11 asks for full packuments). Fresh for 5 min (the registry's `max-age=300`); answered with `Cache-Control: public, max-age=300` and `Vary: Accept, X-OP-Mirror-Base` (the tarball URLs follow the request's base) |
 | `-/op-mirror/corgi/<name>` | The abbreviated packument whatever the `Accept`: the requestable path of its store key, which fills and the prefill records use |
 | `<name>/-/<file>.tgz` | A tarball (the registry layout, the file 1 to 255 bytes of `[A-Za-z0-9._~+-]`): held verified, as stored; else when the packument lists it, fetched from `<base_url><name>/-/<file>.tgz` and verified (below) |
 | `-/ping` | `{}`, answered locally |
@@ -773,7 +774,7 @@ anything else is `400 mirror.bad_request`. Its routes below `/<source>/`, by the
 | `<path>/maven-metadata.xml.{sha1,sha256,sha512,md5}` | **Computed from the stored copy** (fetched only when none is held), so a client's checksum check always matches the copy it got; the answer names the metadata's key in `X-OP-Mirror-Key` |
 | `<group…>/<artifact>/<version>/<file>.{sha1,sha256,sha512,md5}` | An artifact sidecar, metadata **kept whatever its age** (a release on Central never changes), shape-checked before it is stored (at most 1 KiB: a bare hex digest of the algorithm's length, the `<hex>  <file>` form of the sum tools, or the openssl form `<ALG>(<file>)= <hex>`); any other body (an HTML page) is `502 mirror.upstream_failed` and not stored |
 | `<group…>/<artifact>/<version>/<file>.asc` | A signature, kept whatever its age: at most 64 KiB starting (after whitespace) with `-----BEGIN PGP SIGNATURE-----`, else `502 mirror.upstream_failed`; passed through, never verified |
-| `<group…>/<artifact>/<version>/<file>` | An artifact (at least four segments): held verified, as stored; else fetched and verified against the `.sha1` sidecar, or on its upstream `404` against the `.sha256`; neither published is `409 mirror.integrity_unknown` and the artifact is never requested |
+| `<group…>/<artifact>/<version>/<file>` | An artifact (at least four segments): held verified, as stored; else fetched and verified against the `.sha1` sidecar, or on its upstream `404` or `410` against the `.sha256`; neither published is `409 mirror.integrity_unknown` and the artifact is never requested |
 | A snapshot, a listing, the catalog | A plain `404` without an upstream request (below) |
 
 **The sidecar rule.** Maven Central publishes a `.sha1` for every artifact, while `.sha256` and
@@ -821,7 +822,8 @@ channel whose repodata names a CEP-15 `info.base_url` (packages hosted elsewhere
 supported; the index warns once per source when it sees one. **The size bound:** a plain
 `repodata.json` over the 256 MiB metadata bound (conda-forge's `linux-64` and `noarch` are) is
 `502 mirror.upstream_failed` and not stored; clients take the `.zst` (conda 24.1 and later,
-micromamba), which the prefill's configuration asks for too ([§9](#9-prefill)).
+micromamba), which the prefill's configuration asks for too ([§9](#9-prefill)). The package
+index's variant search (below) moves past an over-bound variant to the next one.
 
 **The package index.** A package is verified against the `sha256` the held repodata of its subdir
 lists for it, through an in-memory index per (source, subdir): sorted pairs of the FNV-1a 64 hash
@@ -829,7 +831,9 @@ of the file name and the SHA-256, 40 bytes per package (about 50 MB for conda-fo
 and `noarch`, about 1.24 million records). It is built by a streaming parse of the first held
 variant, `repodata.json.zst`, else `repodata.json`, else `repodata.json.bz2` (never
 `current_repodata.json`, which lists only the latest builds; with none held the first variant the
-upstream has is fetched), once per held entry SHA-256, one build per (source, subdir) at a time.
+upstream has is fetched, a variant over the metadata bound counting as one it does not have, so
+a channel without `.zst` whose plain repodata is too large is indexed from its `.bz2`), once per
+held entry SHA-256, one build per (source, subdir) at a time.
 The parse keeps no record: each value it buffers is at most 4 MiB, a document decompresses to at
 most 2 GiB, and a zstd frame may declare a window of at most 128 MiB. **At most 3 000 000 entries
 over all conda indexes**, least recently used index first out; a single repodata listing more is
@@ -1059,7 +1063,13 @@ older agent's `{pip_conf, uv_toml}` header stays valid on such a helper, which t
 three newer files it owns. A helper without the feature gets the Phase 1 to 3 header exactly:
 `pip_conf` and `uv_toml` both, or `remove` when the profile has no pypi source; it never receives
 `.condarc`, `.npmrc` or `settings.xml`, and its config row still reads `current` when those are
-the profile's only files ([§14](#14-limits)).
+the profile's only files ([§14](#14-limits)). The removal header (`{remove:true}`) is the same for
+every helper, but a helper without the feature removes only `pip.conf` and `uv.toml`: after the
+helper is **downgraded** below the feature, turning the mirror client off leaves the agent-written
+`~/.condarc`, `~/.npmrc` and `~/.m2/settings.xml` in the distro, pointing at a forwarder that no
+longer listens, so conda, npm and mvn there fail. Reinstalling a helper with the feature removes
+them at its next pass; otherwise delete them by hand in the distro (only files whose first line
+is the agent's marker are the agent's).
 
 ## 8. System setup (`mirror-setup`)
 
@@ -1069,29 +1079,34 @@ binary inside the distro), a command to run once:
 
 ```
 sudo <agent binary> mirror-setup --port 7480 --system-tools --pypi pypi [--pypi-extra pytorch-cu128] [--hf hf] \
-  [--conda 'cf=conda-forge'] [--npm npmjs] [--maven maven-central] \
-  [--apt 'ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/'] \
-  [--oci 'dockerhub=7481,ghcr=7482'] [--docker dockerhub] [--containers]
+  [--conda cf=conda-forge] [--npm npmjs] [--maven maven-central] \
+  [--apt ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/] \
+  [--oci dockerhub=7481,ghcr=7482] [--docker dockerhub] [--containers]
 sudo <agent binary> mirror-setup --port 7480 --system-tools --no-pypi --hf hf
 sudo <agent binary> mirror-setup --port 7480 --system-tools --no-pypi --npm npmjs --maven maven-central
-sudo <agent binary> mirror-setup --port 7480 --apt 'debian=https://deb.debian.org/debian/'
+sudo <agent binary> mirror-setup --port 7480 --apt debian=https://deb.debian.org/debian/
 ```
 
 The binary path comes from the AI server's report (it must be absolute, and is single-quoted
-unless it is plainly safe). The portal builds the flags from the profile and the flags the
+unless it is plainly safe). A list value (`--conda`, `--apt`, `--oci`) is one shell word,
+single-quoted the same way only when it holds a character outside the plainly safe set
+`[A-Za-z0-9_@%+=:,./-]`; a valid `NAME=CHANNEL` or `NAME=PORT` list never does, and a usual
+`NAME=URL` list does not either, so the portal prints them bare (quoting them by hand is
+harmless). The portal builds the flags from the profile and the flags the
 target's binary supports, in this order:
 
 - the **system tools**: `--system-tools` with `--pypi` and the extras when the profile has a pypi
   source, else `--no-pypi` (only for a binary that supports it: one without would apply its
   `--pypi` default); then, each when the binary supports its flag, `--hf` with the profile's
   Hugging Face primary (else its first Hugging Face source, the forwarder's choice), `--conda`
-  with the profile's conda channels as `NAME=CHANNEL` pairs, quoted as one value, in the order the
+  with the profile's conda channels as `NAME=CHANNEL` pairs as one value, in the order the
   client configures them ([§6](#6-client-configuration), so a fresh setup reads `current`), and
   `--npm` and `--maven` with the type's primary (else first) source. Without a pypi source and
   without a usable Hugging Face, conda, npm or maven source this part is left out;
 - **`--apt`** with every apt source of the profile whose stored config is readable as `NAME=URL`
   (the source's `base_url` as configured, the agent's setup status compares it as given), in
-  profile order, the whole value quoted, when the binary supports `apt`;
+  profile order, as one value (quoted only when it needs it, see above), when the binary supports
+  `apt`;
 - **`--oci`** with every oci source whose port is usable by the static rule ([§5](#5-the-forwarder):
   the AI server's `oci_base_port` plus the source's offset, within `1024`..`65535`, not the client
   port, not an earlier source's) as `NAME=PORT`, in profile order, when the binary supports `oci`
@@ -1424,7 +1439,8 @@ the list below. A failure of one type's tree fails every entry of that type in t
   `cache`) and `npm_config_update_notifier=false`. Each entry gets a project directory `e<index>`
   with a bare `package.json` and runs
   `npm install --package-lock-only --ignore-scripts --no-audit --no-fund --prefix <project> <spec>`
-  (no script runs, no audit or funding service is asked). npm's packument fetches are reported
+  (no script runs, no audit or funding service is asked) with **the tree as working directory**.
+  npm's packument fetches are reported
   from the endpoint's records (below). The agent then reads the `package-lock.json` (at most
   64 MiB; one without a `packages` section, as npm before 7 writes, fails the entry) and takes, in
   sorted key order, every `node_modules/…` entry with a `resolved` URL that is not a link, not
@@ -1448,10 +1464,12 @@ the list below. A failure of one type's tree fails every entry of that type in t
   in) and `repodata_use_zst: true` (the plain repodata of large channels is over the metadata
   bound, [§3.13](#313-the-conda-adapter)). Each entry runs
   `micromamba create --dry-run --json --yes --rc-file <tree>/condarc --prefix <tree>/env-<index> --platform <conda_subdir> <spec>`
-  (an rc file on the command line replaces every other rc source) with the environment `PATH`
+  (an rc file on the command line replaces every other rc source) with **the tree as working
+  directory** and the environment `PATH`
   (`/usr/local/bin:/usr/bin:/bin` only), `HOME` and `MAMBA_ROOT_PREFIX` (in the tree), `LC_ALL=C`,
   `CONDA_PKGS_DIRS` (a fresh package cache per entry, so the dry run's `FETCH` list is
-  complete), `MAMBA_NO_BANNER=1`, **`CONDA_OVERRIDE_CUDA`** always (the target's `conda_cuda`,
+  complete; it and the entry's prefix are removed right after the call, whatever its outcome,
+  since libmamba keeps its repodata cache there), `MAMBA_NO_BANNER=1`, **`CONDA_OVERRIDE_CUDA`** always (the target's `conda_cuda`,
   else empty: no `__cuda`, so CPU builds, since the storage server's own GPU must not shape the
   target's solve; a profile that wants CUDA builds sets `conda_cuda`) and `CONDA_OVERRIDE_GLIBC`
   only when the target names `conda_glibc` (else libmamba's own value, the storage server's
@@ -1460,7 +1478,11 @@ the list below. A failure of one type's tree fails every entry of that type in t
   conda channels on the endpoint, else the entry fails. The repodata and `channeldata.json` the
   tool read are reported from the endpoint's records; the agent then fetches every package through
   the endpoint, each once per run (the adapter verifies it), and reports it under
-  `<channel>/<subdir>/<file>`.
+  `<channel>/<subdir>/<file>`. The opt-in test `TestRealCondaPrefill`
+  (`OP_TEST_REAL_MICROMAMBA=1`, `micromamba` on `PATH` or its absolute path in
+  `OP_TEST_MICROMAMBA_BIN`, internet access) drives the real `micromamba` against conda-forge, then
+  installs the prefilled package with internet access off through a stand-in forwarder with the
+  client's `.condarc` ([§6](#6-client-configuration)).
 - **`maven`:** from the profile's maven primary (else first) source. The tree holds
   `settings.xml` (the tree's fresh local repository `repo`, no interactive mode, and one mirror
   `op-ai-mirror` of every repository, `mirrorOf *`, at the source on the endpoint, so the
@@ -1796,8 +1818,8 @@ serves a source. There is no linger.
   is checked against the `sha256` of the held repodata ([§3.13](#313-the-conda-adapter)).
 - **SHA-1 where it is all the upstream publishes.** A Maven artifact is checked against its
   `.sha1` sidecar, the one hash Maven Central publishes for every file, and against `.sha256` only
-  where no `.sha1` exists; an old npm version that lists only `shasum` is checked against that
-  SHA-1. SHA-1 is broken for collisions, not for second preimages, so a file that matches the
+  where no `.sha1` exists (its upstream answers `404` or `410`); an old npm version that lists
+  only `shasum` is checked against that SHA-1. SHA-1 is broken for collisions, not for second preimages, so a file that matches the
   hash its upstream published is the file that upstream published; MD5 is never accepted
   ([§3.3](#33-the-upstream-fetcher-no-open-proxy)).
 - Prefill lists are administrator input; `uv`, `apt-get`, `npm`, `micromamba` and `mvn` run with
@@ -1831,8 +1853,9 @@ serves a source. There is no linger.
 - **conda:** channel labels (`<channel>/label/<name>`), sharded repodata and `.jlap` patches are
   not served (clients fall back to the whole repodata), and a channel whose repodata names a
   CEP-15 `info.base_url` is not supported (warned once per source); `current_repodata.json` is
-  served but never indexed. A plain `repodata.json` over the 256 MiB metadata bound fails
-  (clients that read `.zst` are not affected). A single repodata with more than 3 000 000 package
+  served but never indexed. A plain `repodata.json` over the 256 MiB metadata bound is not
+  served (`502`; clients that read `.zst` are not affected), and the package index then takes the
+  `.bz2` when it fits. A single repodata with more than 3 000 000 package
   records is indexed as empty, so its packages are not served. An index outlives a refresh of its
   repodata (the rebuild rule, [§3.13](#313-the-conda-adapter)), so a package the channel has since
   removed from its repodata is still served while an index built from an older repodata lists it.
@@ -1843,15 +1866,31 @@ serves a source. There is no linger.
   Unix-style temporary path: a Windows storage server fails these entries
   `mirror.prefill_resolve_failed`, since the private tree's path rules refuse `\`. The internal
   endpoint records at most 20 000 fetches per run; beyond, further fetches are not reported (one
-  warning per run), so a larger npm, conda or maven resolve fills only partly. A real
-  `micromamba` run is not covered by an automated test (the npm test runs the real `npm`; the
-  Maven test is opt-in).
+  warning per run), so a larger npm, conda or maven resolve fills only partly. The real-tool
+  tests of conda (`TestRealCondaPrefill`) and Maven are opt-in and need internet access, so CI
+  does not run them; the npm test runs the real `npm` when one is on `PATH`.
+- **Prefill temporary space:** the private trees live in the temporary directory
+  (`/tmp` by default, RAM-backed tmpfs on many distributions) and need room there. A conda
+  entry's package cache holds libmamba's repodata cache (the decompressed repodata and its
+  `.solv`, several hundred MB for conda-forge's `linux-64` and `noarch`) and is removed right
+  after the entry, so the peak is one entry's cache, not the sum over the run's entries. The maven tree's local repository
+  `repo` keeps a second copy of every artifact the run resolved until the run ends (GBs for large
+  coordinates such as Spark or Hadoop), and npm's `cache` keeps the packuments the run read.
+- **npm and pypi prefill can reach the internet directly for non-registry dependencies.** The
+  top-level spec is registry-only, but a packument fetched through the mirror can declare a
+  dependency as a git repository (`github:user/repo`, `git+https://…`) or a tarball URL; with
+  `--package-lock-only` npm fetches that dependency's manifest itself (a `git ls-remote` or clone
+  with the system `git`, or an HTTPS `GET`), past the mirror and past `mirror_allow_internet`.
+  The entry then fails (its lockfile names a package outside the mirror), but the request has been
+  made. uv's resolve has the same exposure for a PEP 508 direct-URL dependency.
 - **Downgrade below 0.32.2:** an older agent refuses a setup state of version 4, `--remove`
   included; before downgrading, run `mirror-setup --remove` (or rerun it without `--conda`,
   `--npm` and `--maven`) with the 0.32.2 binary ([§8](#8-system-setup-mirror-setup)). A WSL distro
   whose install helper lacks `mirror_conda_npm_maven` gets only pip and uv files; with a profile
   that holds only conda, npm or maven sources its config row can show `current` although no file
-  of those tools was written ([§7](#7-wsl-distros)).
+  of those tools was written, and a helper downgraded below that feature leaves the agent's
+  `.condarc`, `.npmrc` and `settings.xml` in the distro when the mirror client is turned off
+  (reinstall the newer helper or delete them by hand, [§7](#7-wsl-distros)).
 - **apt:** `deb-src` entries and source packages are not served (only binary `Packages` groups
   are indexed, and a twin is `Types: deb`). Only `Packages`, `Translation` and the optional index
   targets cnf `Commands-<arch>` and dep11 `Components-<arch>`, `icons-48x48` and `icons-64x64` are
