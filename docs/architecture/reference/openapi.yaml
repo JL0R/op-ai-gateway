@@ -3596,11 +3596,21 @@ paths:
       summary: A storage server's mirror settings and agent state
       description: >
         Answers {server_id, internet, effective_internet, retention, max_bytes,
-        sources [{source_id, name, type, priority, credential_env}], agent
+        sources [{source_id, name, type, priority, credential_env, sync}], agent
         {declared, reported, local_internet, local_max_bytes, tools, listening,
-        usage, used_bytes, space_exhausted}, peer_key_created_at, can_manage}. used_bytes is the
+        usage, used_bytes, space_exhausted, sync_declared}, sync [{source,
+        peer_server_id, peer_name, state, code, started_at, finished_at, listed,
+        pulled, pulled_bytes, skipped, failed, received_at}], peer_key_created_at,
+        can_manage}. used_bytes is the
         store's total with each blob counted once (what the cap applies to); usage counts a blob
-        shared by two sources per source. Storage read gate (a viewer or a manager);
+        shared by two sources per source. A source row's sync is the source's sync flag;
+        agent.sync_declared says the agent declares mirror_sync. sync (never null) is the
+        server's latest sync pass per (source, peer), held in gateway memory: state running,
+        done, partial or failed, finished_at null while running, received_at the gateway's
+        clock; only for the sources the server serves with sync on and their current sync
+        peers (serving the source, declaring mirror_sync), a running row not refreshed for
+        120 s left out, a peer the caller may not view with a blank id and name, sorted after
+        the visible ones. Storage read gate (a viewer or a manager);
         credential_env is blank for a viewer. 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
@@ -6561,14 +6571,17 @@ paths:
         no-store. While the gateway lists storage_mirror, a storage server that
         declared mirror_serve also gets storage.mirror {internet, retention
         {mode, max_bytes}, sources [{name, type, config, redirect_hosts,
-        credential_env}], keys [{key_sha256, kind, server_id, sources}],
+        credential_env, sync, sync_peers}], keys [{key_sha256, kind, server_id, sources}],
         peer_key, prefill [{run_id, target, sources, entries [{index, type,
         spec}]}], fills [{run_id, source, paths, holder}], cache_deletes [{id,
         source, prefix}], cache_entry_deletes [{id, source, key}] (exact
         one-entry deletes, only to a server that declared mirror_cache_list;
         an agent before 0.31.0 ignores the array), cache_lists [{id, source,
         prefix, after, limit}]} (a prefill run's sources also carry each
-        source's config),
+        source's config; sync and sync_peers [{server_id, host, port, tls,
+        server_name}], the other servers serving a source with sync on that
+        declare mirror_sync, at most 16, go only to a server that declared
+        mirror_sync),
         and a server that declared mirror_client gets mirror
         {read_key, container_access, sources [{name, type, primary, endpoints
         [{server_id, host, port, tls, server_name}], port_offset, config}]}
@@ -6603,12 +6616,19 @@ paths:
         holder_server_id, paths}]}], fills [{run_id, source, state, done,
         failed, code}], cache_deletes [{id, state, entries, bytes}] (the
         results of both delete arrays, by id), cache_lists [{id, state, code, entries [{key, size, kind, origin,
-        fetched_at, last_access, unverified}], next, matched}]}; a part beyond
+        fetched_at, last_access, unverified}], next, matched}], sync [{source,
+        peer_server_id, state, code, started_at, finished_at, listed, pulled,
+        pulled_bytes, skipped, failed}]}; sync (mirror_sync, agent 0.33.0)
+        carries a (source, peer) sync pass while it runs and for 60 s after,
+        at most 64, kept by the gateway in memory per (server, source, peer);
+        a part beyond
         its bounds (64 runs, 256 fills, 64 deletes, 500 entries or 256
         artifact groups per run) is dropped alone; a cache list result over
         its bounds (more than 200 entries, a key or next over 1024 bytes)
         fails its listing with mirror.bad_response and more than 2 list
-        results drop the list results only. Answers
+        results drop the list results only; more than 64 sync results drop
+        the sync results only, and a sync result over its bounds (a peer id
+        or code over 64 bytes) or outside its field rules is dropped alone. Answers
         {"accepted":true,"server_id":"..."}. Cache-Control: no-store.
       security: [{ agentToken: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }

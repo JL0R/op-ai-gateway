@@ -15904,6 +15904,12 @@ only as a manual `sudo` command; a check may also be SHA-512 or SHA-1 (SHA-1 onl
 what the upstream publishes, MD5 never); and an artifact once verified may be served without its
 metadata (`HeldArtifact`).
 
+**Amended by [ADR-144](#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)
+(sync between storage servers).** The per-storage-server peer key also opens the sync routes
+(`/v1/mirror-sync/`) of the sources another storage server serves with sync on; peers then share
+artifacts by sync as well as by fills, and a synced file is trusted on the peer's listed hash, as
+a fill trusts the holder's.
+
 → [Storage Mirror](cross-cutting/storage-mirror.md),
 [Storage Servers §24](cross-cutting/storage-servers.md#24-storage-mirror),
 [Networking §14](cross-cutting/networking-mesh.md#14-storage-mirror-policies-op-gw-mirror),
@@ -16366,3 +16372,121 @@ verification are not covered.
 [Storage Mirror §8](cross-cutting/storage-mirror.md#8-system-setup-mirror-setup),
 [Storage Mirror §9](cross-cutting/storage-mirror.md#9-prefill),
 [Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-144 — Storage servers sync a source's artifacts by pulling from their peers over the storage listener with the existing per-server peer keys; metadata is never synced and sync never evicts
+
+**Context:** The storage mirror of
+[ADR-140](#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
+to
+[ADR-143](#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
+spreads files between storage servers only through prefill fills, so an artifact one server
+fetched on demand is missing on the others, and an AI server failing over to them while the
+internet is gone finds nothing. The design asks for an optional sync per source: each storage
+server serving it periodically compares its index with each peer's and pulls the missing immutable
+artifacts over the storage listener, metadata not synced, working with the internet off, peers
+authenticated by a per-pair key, NetBird following the `op-gw-mirror` family, synced entries
+counting as on-demand for retention. The code it lands in shapes the answer. A fill already trusts
+a holder's stated SHA-256 and copies its unverified mark, and a verified stored artifact is served
+on a hit without comparing it to the adapter's hash. Phase 1 issued **per-server** peer keys whose
+grants open every source another storage server serves. The agent posts its transfer report every
+second while it is non-empty. The store's reservations evict under `lru`, and a store `List` scans
+the whole source map per page under the store lock with at most 200 entries a page.
+
+**Decision:**
+
+- **Agent-driven pull.** For a source with its `sync` flag on, each storage server serving it pulls
+  from every other server serving it that declares the new agent feature `mirror_sync` (agent
+  0.33.0, declared with `mirror_serve`). The gateway sends a server declaring `mirror_sync` each
+  source's `sync` and, with sync on, `sync_peers`: the other servers serving the source that are
+  known to declare `mirror_sync`, as this server reaches them (the copy rule; no path, no peer), at
+  most 16, in failover order. An older agent gets neither field. A peer whose declaration is not
+  yet known after a gateway restart is left out until it is.
+- **The existing per-server peer key, not a key per pair.** The `storage` identity's key opens the
+  new routes, scoped as before; an AI server's `ai` key is refused before any source check.
+- **Two storage-listener routes, store reads only.** `GET`/`HEAD
+  /v1/mirror-sync/{source}/index?after=&limit=` answers a page of the source's artifacts (never a
+  meta entry) in key byte order, `{entries:[{key, sha256, size, unverified?}], next}`, 1 to 1000
+  entries (default 500) and at most 1 MiB; `GET`/`HEAD /v1/mirror-sync/{source}/blob?key=` answers
+  the stored bytes with `X-OP-Mirror-SHA256`, the unverified mark and the stored content type in
+  `X-OP-Mirror-Content-Type` (`Content-Type` is `application/octet-stream`), or
+  `404 mirror.not_held`. The checks run key (`401 mirror.unauthorized`), key kind
+  (`403 mirror.sync_forbidden`), served source (`404 mirror.source_unknown`), sync on
+  (`404 mirror.sync_off`, from the document's spec on every apply), scope
+  (`403 mirror.source_forbidden`), then the path (a plain `404`). Neither route calls an upstream or
+  an adapter, and blob reads leave last access alone (`OpenBlobQuiet`), so a peer copying a source
+  does not skew `lru`.
+- **An index page from a sorted snapshot.** `Store.ListArtifacts` pages a per-source sorted key
+  snapshot, rebuilt at most once a minute while the source's artifact keys change (one O(n) copy
+  under the lock, the sort outside it), so a page costs O(log n + limit) under the lock; a key
+  added since is found by a later pass. An unused snapshot is dropped after 10 minutes, and on
+  `Close` and a whole-source delete.
+- **Local wins, metadata never, verified, origin `sync`.** A pass skips every listed key held
+  locally under any kind or hash; a missing one is streamed into a non-evicting writer reserved for
+  the listed size, verified against the listed SHA-256 and size, and committed with origin `sync`
+  by a commit that never replaces an entry, copying the listed unverified mark and the content type.
+  Synced entries are never read as metadata: the metadata reads of the cache and the adapters'
+  `HeldMeta` and `LocalMeta` skip them, and a fetched document replaces one.
+- **One worker, sequential, bounded, never evicting.** One worker per agent runs one (source, peer)
+  pass at a time, at most 64 pairs: a pair's next pass after 30 min plus 0 to 5 min of jitter, its
+  first 1 min plus 0 to 30 s after it appears, a `partial` pass's continuation after 1 min. A pass
+  ends `partial` at 10 000 pulls, 200 000 listed entries or 10 min (keeping its cursor), and
+  `failed` at its 16th failed entry (also keeping its cursor, so bad keys never block later ones).
+  An index page has 2 min, a silent body 2 min; a pull past the pass bound is cut only once it is
+  also past 2 min plus its received bytes at 64 KiB/s, and a key cut in 3 passes in a row is counted
+  failed. A pull starts only within 90 % of the effective store limit (`mirror.space_exhausted`)
+  and with 1 GiB free on the volume beyond its size (`mirror.sync_disk_low`); the writer never
+  evicts. A peer's error ends only that pair's pass.
+- **Internet off.** Nothing in sync contacts an upstream, so it works with effective internet off
+  on both ends, and a server without sync sources runs no pass.
+- **Results in the report while they matter, in gateway memory.** The report's mirror part gains
+  `sync`, a pair's result while its pass runs and for 60 s after (at most 64), taken out of the
+  prefill part's budget like the cache list results. The gateway keeps the last result per
+  (server, source, peer) in memory with its receive time, never clears one for its absence, and
+  builds the storage server's view from the current sync peers only, a peer the caller cannot view
+  with a blank id and name.
+- **Portal.** The source editor edits the flag (help text in German and English); the storage
+  server's mirror section shows the passes.
+- **NetBird unchanged.** The `op-gw-mirror` rules already let every storage server serving a
+  source reach every other one's listen port.
+- **One agent bump, `0.32.2 → 0.33.0`, MINOR** (`agent.Features` gains `mirror_sync`). No setting
+  and no migration: the `sync` column of `mirror_sources` (migration 133) existed unused.
+
+**Recorded deviations from the design:** the per-pair key is the existing per-server peer key; the
+report carries a result only while its pass runs and for 60 s after, because the agent posts its
+report every second while it is non-empty; the index is served from a once-a-minute snapshot
+rather than the store's list; the blob answer names the stored content type in a header of its
+own; sync stops at 90 % of the effective limit and at a 1 GiB free-volume floor rather than at
+"the remaining room"; and the design's "compares its index with each peer's" is a walk of the
+peer's index against local lookups.
+
+**Rejected:**
+
+- **A key per ordered pair** (the design's wording): the keys grow quadratically with the storage
+  servers, and each would open exactly what a scoped per-server key opens already.
+- **Push sync:** the sender cannot know the receiver's room, retention or local entries; the
+  receiver pulling decides all three itself.
+- **Comparing digests of whole indexes:** needs a canonical index encoding and still a walk of the
+  keys to find the difference, which the paged pull does anyway.
+- **Syncing metadata:** a peer's page could replace a fresher local one, and each type would need
+  merge rules of its own (pypi pages, Hugging Face trees, apt releases, npm packuments).
+- **Sync status in the telemetry's mirror block:** that block is persisted on every change, and
+  sync results change every entry.
+
+**Consequence:** Storage servers can enumerate each other's artifact keys of the sources they sync.
+A compromised peer can plant artifacts under keys a server does not hold, bounded by the peer key
+and by local wins; a verified synced file is trusted on the peer's listed hash, the fill rule
+extended. An authenticated peer streaming at 64 KiB/s or more can hold the single worker for one
+artifact's length. A server serves a synced pypi, Hugging Face or apt file only with its own
+metadata; an OCI tag is metadata, so only digest pulls of a synced image work offline on a server
+without the tag. Each pair costs mesh traffic every 30 minutes (a walk of the peer's index, about
+100 bytes per entry plus its key, and the missing blobs). Results are lost on a gateway restart until each
+pair's next pass, and a peer whose declaration is unknown after a restart drops out until its first
+sample.
+
+→ [Storage Mirror §3.14](cross-cutting/storage-mirror.md#314-sync-between-storage-servers),
+[Storage Mirror §3.1](cross-cutting/storage-mirror.md#31-routes-and-authorization),
+[Storage Mirror §4](cross-cutting/storage-mirror.md#4-keys-and-scopes),
+[Storage Mirror §11](cross-cutting/storage-mirror.md#11-documents-reports-and-budgets),
+[Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
+[Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
+[Security](cross-cutting/security-auth-rbac.md#storage-mirror-rights-threats-and-defences).
