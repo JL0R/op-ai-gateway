@@ -59,11 +59,13 @@ const (
 // errToolOutputTooLarge: a tool printed more than maxToolStdout bytes.
 var errToolOutputTooLarge = errors.New("prefill: the tool's output is too large")
 
-// execRun runs name with args, env and stdin under ctx and returns its
-// stdout and stderr, both bounded (maxToolStdout, maxToolStderr). It is the
-// default Options.Run.
-func execRun(ctx context.Context, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error) {
+// execRun runs name with args, env and stdin under ctx in the working
+// directory dir ("" = the agent's own) and returns its stdout and stderr,
+// both bounded (maxToolStdout, maxToolStderr). It is the default
+// Options.Run.
+func execRun(ctx context.Context, dir, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = bytes.NewReader(stdin)
 	out, errOut := &headWriter{limit: maxToolStdout}, &headWriter{limit: maxToolStderr}

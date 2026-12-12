@@ -55,7 +55,7 @@ func callKey(args []string) string {
 	return args[len(args)-1]
 }
 
-func (f *fakeApt) run(_ context.Context, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeApt) run(_ context.Context, _, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := aptCall{name: name, args: slices.Clone(args), env: slices.Clone(env)}
@@ -353,12 +353,12 @@ func TestAptEntryCodes(t *testing.T) {
 }
 
 // dispatchRun sends apt-get runs to f and everything else to uv.
-func dispatchRun(f *fakeApt, uv *fakeUV) func(context.Context, string, []string, []string, []byte) ([]byte, []byte, error) {
-	return func(ctx context.Context, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
+func dispatchRun(f *fakeApt, uv *fakeUV) func(context.Context, string, string, []string, []string, []byte) ([]byte, []byte, error) {
+	return func(ctx context.Context, dir, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
 		if strings.HasSuffix(name, "apt-get") {
-			return f.run(ctx, name, args, env, stdin)
+			return f.run(ctx, dir, name, args, env, stdin)
 		}
-		return uv.run(ctx, name, args, env, stdin)
+		return uv.run(ctx, dir, name, args, env, stdin)
 	}
 }
 
@@ -446,9 +446,9 @@ func TestAptTreeRemoved(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := newAptRunner(t, f, func(o *Options) {
 		o.TempDir = tmp
-		o.Run = func(c context.Context, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
+		o.Run = func(c context.Context, dir, name string, args, env []string, stdin []byte) ([]byte, []byte, error) {
 			cancel()
-			return f.run(c, name, args, env, stdin)
+			return f.run(c, dir, name, args, env, stdin)
 		}
 	})
 	res := r.Run(ctx, aptPrefillRun(aptEntry(0, "curl")), aptBase, f.fetchedRecords, func(transfer.MirrorPrefillResult) {})

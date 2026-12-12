@@ -44,7 +44,7 @@ type fakeMicromamba struct {
 	fetched []mirror.FetchRecord
 }
 
-func (f *fakeMicromamba) run(_ context.Context, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeMicromamba) run(_ context.Context, _, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := condaCall{name: name, args: slices.Clone(args), env: slices.Clone(env)}

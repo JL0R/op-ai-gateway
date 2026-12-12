@@ -25,6 +25,10 @@ const (
 	mavenSystemPath = "/usr/local/bin:/usr/bin:/bin"
 	// mavenMirrorID is the id of settings.xml's one mirror.
 	mavenMirrorID = "op-ai-mirror"
+	// mavenOptsUnsafe are the characters a tree path may not hold for mvn:
+	// the launcher expands MAVEN_OPTS (-Duser.home=<tree>) unquoted, so
+	// the shell would split the path at blanks and glob-expand it.
+	mavenOptsUnsafe = " \t*?["
 )
 
 // mavenRun is what the maven entries of a run share: the private tree the
@@ -47,8 +51,9 @@ func (m *mavenRun) remove() {
 }
 
 // mavenEntry resolves one coordinate with its transitive dependencies by
-// "mvn dependency:get" in the run's tree and returns its error code ("" =
-// ok). mvn's fetches are not seen here: the endpoint's new records of the
+// "mvn dependency:get" run in the run's tree (its working directory, so no
+// pom.xml of the agent's working directory is built) and returns its error
+// code ("" = ok). mvn's fetches are not seen here: the endpoint's new records of the
 // maven source (artifacts, POMs, sidecars, metadata, the plugin's own files
 // included) are the entry's artifacts, as for apt.
 func (r *Runner) mavenEntry(ctx context.Context, env *entryEnv, e transfer.MirrorPrefillEntry) string {
@@ -65,7 +70,7 @@ func (r *Runner) mavenEntry(ctx context.Context, env *entryEnv, e transfer.Mirro
 		return m.code
 	}
 	mark := len(env.records())
-	_, code = r.runTool(ctx, env, "mvn", r.opts.Mvn, mavenArgs(m.tree, e.Spec), m.env)
+	_, code = r.runTool(ctx, env, "mvn", r.opts.Mvn, m.tree, mavenArgs(m.tree, e.Spec), m.env)
 	env.addRecords(mark, func(source string) bool { return source == m.src })
 	if !env.fileDone() {
 		return "" // over the report bound: the run ends
@@ -112,6 +117,10 @@ func (r *Runner) mavenPrepare(env *entryEnv, src string) string {
 	}
 	m := env.maven
 	m.tree, m.src = tree, src
+	if strings.ContainsAny(tree, mavenOptsUnsafe) {
+		r.log.Warn("mirror: maven prefill cannot run: the temporary directory's path holds a blank or a glob character", "run", runID)
+		return codeResolveFailed
+	}
 	if writePrivate(filepath.Join(tree, "settings.xml"), mavenSettings(tree, env.base.String(), src)) != nil {
 		r.log.Warn("mirror: maven prefill could not write its configuration", "run", runID)
 		return codeResolveFailed
@@ -139,17 +148,27 @@ func xmlText(s string) string {
 	return b.String()
 }
 
-// mavenEnv is mvn's whole environment: the tree as home (so ~/.m2 is the
-// tree's), no mavenrc (MAVEN_SKIP_RC), no options from the agent's
-// environment (MAVEN_OPTS, MAVEN_ARGS empty), and the agent's JAVA_HOME
-// when it is an absolute path.
+// mavenEnv is mvn's whole environment:
+//   - HOME is the tree, for the launcher script (~/.mavenrc) and every
+//     other program it starts. Java takes its user.home from the user's
+//     passwd entry, not from HOME, so MAVEN_OPTS sets -Duser.home to the
+//     tree as well: Maven's ${user.home}/.m2 (toolchains.xml,
+//     settings-security.xml, the default settings and repository) is the
+//     tree's. MAVEN_OPTS holds nothing else (no URL, no token).
+//   - MAVEN_BASEDIR is the tree: the launcher otherwise looks for a .mvn
+//     directory (jvm.config, maven.config, extensions.xml) in the working
+//     directory and every parent of it, and reads it.
+//   - no mavenrc (MAVEN_SKIP_RC) and no arguments from the agent's
+//     environment (MAVEN_ARGS empty);
+//   - the agent's JAVA_HOME when it is an absolute path.
 func mavenEnv(mvn, tree, javaHome string) []string {
 	env := []string{
 		"PATH=" + filepath.Dir(mvn) + ":" + mavenSystemPath,
 		"HOME=" + tree,
 		"LC_ALL=C",
 		"MAVEN_SKIP_RC=true",
-		"MAVEN_OPTS=",
+		"MAVEN_BASEDIR=" + tree,
+		"MAVEN_OPTS=-Duser.home=" + tree,
 		"MAVEN_ARGS=",
 	}
 	if filepath.IsAbs(javaHome) {

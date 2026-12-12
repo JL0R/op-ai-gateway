@@ -270,7 +270,7 @@ func writeAptTree(tree, conf, list string) error {
 // its report bound and ends: over is set).
 func (r *Runner) aptGet(ctx context.Context, env *entryEnv, args ...string) string {
 	mark := len(env.records())
-	_, code := r.runTool(ctx, env, "apt-get", r.opts.AptGet, args, env.apt.env)
+	_, code := r.runTool(ctx, env, "apt-get", r.opts.AptGet, "", args, env.apt.env)
 	env.addRecords(mark, func(source string) bool { return env.apt.sources[source] })
 	if !env.fileDone() {
 		env.apt.over = true

@@ -51,17 +51,18 @@ func writePrivate(path, content string) error {
 }
 
 // runTool runs one prefill tool call: the program at path (named tool in
-// the log) with exactly args and toolEnv, no stdin, bounded by
-// Options.Timeout. It returns the tool's stdout and the call's error code
-// ("" = ok). A run that was cancelled, timed out or failed is
-// mirror.prefill_resolve_failed; a program that is not there is
-// mirror.prefill_tool_missing. A failure's stderr is logged at debug level,
-// redacted and bounded (boundedOutput); arguments are never logged but the
-// call (the first non-option argument).
-func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path string, args, toolEnv []string) (stdout []byte, code string) {
+// the log) with exactly args and toolEnv, no stdin, in the working
+// directory dir ("" = the agent's own), bounded by Options.Timeout. It
+// returns the tool's stdout and the call's error code ("" = ok). A run that
+// was cancelled, timed out or failed is mirror.prefill_resolve_failed; a
+// program that is not there is mirror.prefill_tool_missing. A failure's
+// stdout and stderr are logged at debug level, each redacted and bounded
+// (boundedOutput): some tools (mvn, micromamba --json) report their errors
+// on stdout. Arguments are never logged but the call (toolCall).
+func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path, dir string, args, toolEnv []string) (stdout []byte, code string) {
 	callCtx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
 	defer cancel()
-	out, stderr, err := r.opts.Run(callCtx, path, args, toolEnv, nil)
+	out, stderr, err := r.opts.Run(callCtx, dir, path, args, toolEnv, nil)
 	if err == nil {
 		return out, ""
 	}
@@ -78,7 +79,7 @@ func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path string, 
 	default:
 		r.log.Warn("mirror: prefill tool failed", "run", runID, "entry", index, "tool", tool, "call", call, "error", redact(err.Error()))
 	}
-	r.log.Debug("mirror: prefill tool stderr", "run", runID, "entry", index, "tool", tool, "call", call, "stderr", boundedOutput(stderr))
+	r.log.Debug("mirror: prefill tool output", "run", runID, "entry", index, "tool", tool, "call", call, "stdout", boundedOutput(out), "stderr", boundedOutput(stderr))
 	return nil, codeResolveFailed
 }
 

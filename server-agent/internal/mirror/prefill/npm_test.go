@@ -65,7 +65,7 @@ func readNPMFile(path string) npmFile {
 	return f
 }
 
-func (f *fakeNPM) run(_ context.Context, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeNPM) run(_ context.Context, _, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := npmCall{name: name, args: slices.Clone(args), env: slices.Clone(env), files: map[string]npmFile{}}
@@ -381,14 +381,14 @@ func TestNPMLockfileOverBound(t *testing.T) {
 // context ends.
 func TestRunToolDeadline(t *testing.T) {
 	ended := make(chan struct{})
-	r := New(Options{Timeout: 20 * time.Millisecond, Run: func(ctx context.Context, _ string, _, _ []string, _ []byte) ([]byte, []byte, error) {
+	r := New(Options{Timeout: 20 * time.Millisecond, Run: func(ctx context.Context, _, _ string, _, _ []string, _ []byte) ([]byte, []byte, error) {
 		<-ctx.Done()
 		close(ended)
 		return nil, []byte("killed at " + "http://127.0.0.1:1/r/" + token + "/npmjs/x"), ctx.Err()
 	}})
 	logs := logBuffer(r)
 	env := &entryEnv{run: transfer.MirrorPrefillRun{RunID: "run-t"}, entry: 3}
-	out, code := r.runTool(context.Background(), env, "npm", npmTool, []string{"install", "--prefix", "/x", "demo"}, nil)
+	out, code := r.runTool(context.Background(), env, "npm", npmTool, "", []string{"install", "--prefix", "/x", "demo"}, nil)
 	<-ended
 	if out != nil || code != "mirror.prefill_resolve_failed" {
 		t.Fatalf("runTool = %q, %q; want resolve_failed", out, code)

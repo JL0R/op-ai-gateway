@@ -55,7 +55,7 @@ func (u *plusUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 // reports is a key of this server's store, taken with origin prefill, and a
 // "+" in a file name stays decoded.
 func TestPrefillRunnerStoresWhatItReports(t *testing.T) {
-	uv := func(context.Context, string, []string, []string, []byte) ([]byte, []byte, error) {
+	uv := func(context.Context, string, string, []string, []string, []byte) ([]byte, []byte, error) {
 		return []byte(project + "==1.1\n" + project + "==1.1+local\n"), nil, nil
 	}
 	runner := prefill.New(prefill.Options{UV: "/opt/uv/bin/uv", Run: uv})

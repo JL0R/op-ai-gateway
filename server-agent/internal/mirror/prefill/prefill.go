@@ -67,7 +67,9 @@
 // Options.TempDir holding a settings.xml, given as both the user and the
 // global settings, whose one mirror of every repository is the primary
 // maven source on the endpoint, and a fresh local repository; removed when
-// the run ends). As for apt, mvn's fetches are not seen here: after each
+// the run ends). mvn runs in the tree, which is also its MAVEN_BASEDIR and
+// user.home, so no .mvn directory, pom.xml or ~/.m2 of the agent's is
+// read. As for apt, mvn's fetches are not seen here: after each
 // call the endpoint's new records of that source (artifacts, POMs,
 // sidecars, metadata, the plugin's own files included) are reported per
 // holder, and progress is published.
@@ -185,9 +187,10 @@ type Options struct {
 	// UV is the absolute path of uv (mirror_tool_uv); "" means pypi entries
 	// fail with mirror.prefill_tool_missing.
 	UV string
-	// Run runs a tool with exactly env and stdin and returns its
-	// stdout and stderr; nil means os/exec. Tests replace it.
-	Run func(ctx context.Context, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error)
+	// Run runs a tool with exactly env and stdin in the working directory
+	// dir ("" = the agent's own) and returns its stdout and stderr; nil
+	// means os/exec. Tests replace it.
+	Run func(ctx context.Context, dir, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error)
 	// HTTP fetches from the internal endpoint; nil means a client that
 	// never uses a proxy, waits at most headerTimeout for a header and
 	// follows redirects only on the endpoint's host.
@@ -682,7 +685,7 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 	}
 	args := compileArgs(p.triple, p.python)
 	r.log.Debug("mirror: prefill resolving", "run", p.runID, "entry", e.Index, "spec", e.Spec)
-	out, stderr, err := r.opts.Run(uvCtx, r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
+	out, stderr, err := r.opts.Run(uvCtx, "", r.opts.UV, args, uvEnv(home, p.simpleURL(p.primary), extra), []byte(e.Spec))
 	if err != nil {
 		switch {
 		case ctx.Err() != nil:

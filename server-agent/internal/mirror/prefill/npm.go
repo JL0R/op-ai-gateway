@@ -87,7 +87,7 @@ func (r *Runner) npmEntry(ctx context.Context, env *entryEnv, e transfer.MirrorP
 		return codeResolveFailed
 	}
 	mark := len(env.records())
-	_, code = r.runTool(ctx, env, "npm", r.opts.NPM, npmArgs(prefix, e.Spec), n.env)
+	_, code = r.runTool(ctx, env, "npm", r.opts.NPM, "", npmArgs(prefix, e.Spec), n.env)
 	env.addRecords(mark, func(source string) bool { return source == n.src })
 	if !env.fileDone() {
 		return "" // over the report bound: the run ends

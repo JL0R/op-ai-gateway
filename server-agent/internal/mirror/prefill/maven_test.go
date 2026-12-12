@@ -21,7 +21,7 @@ const mvnTool = "/opt/maven/bin/mvn"
 
 // mavenCall is one recorded mvn run with the tree as it was during it.
 type mavenCall struct {
-	name      string
+	name, dir string
 	args, env []string
 	tree      string
 	treeMode  os.FileMode
@@ -30,8 +30,14 @@ type mavenCall struct {
 }
 
 // fakeMvn plays mvn: per coordinate (the -Dartifact= argument) it appends
-// records[spec] to the endpoint's records and fails with err[spec].
+// records[spec] to the endpoint's records and fails with err[spec], printing
+// its error on stdout as mvn does (naming the endpoint, run token
+// included). Like mvn's launcher it reads .mvn/maven.config from
+// MAVEN_BASEDIR, else from the nearest working directory (or parent) that
+// has a .mvn directory, and a pom.xml in its working directory: either
+// makes it resolve nothing (a "-v" there would only print the version).
 type fakeMvn struct {
+	base    string // the endpoint base mvn's error names
 	mu      sync.Mutex
 	calls   []mavenCall
 	records map[string][]mirror.FetchRecord
@@ -39,10 +45,10 @@ type fakeMvn struct {
 	fetched []mirror.FetchRecord
 }
 
-func (f *fakeMvn) run(_ context.Context, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
+func (f *fakeMvn) run(_ context.Context, dir, name string, args, env []string, _ []byte) ([]byte, []byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := mavenCall{name: name, args: slices.Clone(args), env: slices.Clone(env)}
+	c := mavenCall{name: name, dir: dir, args: slices.Clone(args), env: slices.Clone(env)}
 	for _, kv := range env {
 		if home, ok := strings.CutPrefix(kv, "HOME="); ok {
 			c.tree = home
@@ -61,13 +67,44 @@ func (f *fakeMvn) run(_ context.Context, name string, args, env []string, _ []by
 			spec = s
 		}
 	}
+	if ambientMavenConfig(dir, env) {
+		return []byte("Apache Maven 3.9.10\n"), nil, nil
+	}
 	// mvn creates its local repository on its first download.
 	_ = os.MkdirAll(filepath.Join(c.tree, "repo"), 0o700)
 	f.fetched = append(f.fetched, f.records[spec]...)
 	if err := f.err[spec]; err != nil {
-		return nil, []byte("[ERROR] Failed to execute goal"), err
+		return []byte("[ERROR] Could not transfer artifact from/to op-ai-mirror (" + f.base + "maven-central/): status code: 502\n"), nil, err
 	}
 	return nil, nil, nil
+}
+
+// ambientMavenConfig reports whether mvn's launcher, run in dir ("" = this
+// process's working directory) with env, would read a .mvn/maven.config,
+// or Maven a pom.xml in its working directory.
+func ambientMavenConfig(dir string, env []string) bool {
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pom.xml")); err == nil {
+		return true
+	}
+	base := ""
+	for _, kv := range env {
+		if b, ok := strings.CutPrefix(kv, "MAVEN_BASEDIR="); ok {
+			base = b
+		}
+	}
+	for d := dir; base == ""; d = filepath.Dir(d) {
+		if fi, err := os.Stat(filepath.Join(d, ".mvn")); err == nil && fi.IsDir() {
+			base = d
+		}
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	_, err := os.Stat(filepath.Join(base, ".mvn", "maven.config"))
+	return base != "" && err == nil
 }
 
 func (f *fakeMvn) fetchedRecords() []mirror.FetchRecord {
@@ -117,6 +154,7 @@ func mavenPrefillRun(specs ...string) transfer.MirrorPrefillRun {
 
 // runMaven runs r against base with f's records.
 func runMaven(r *Runner, pr transfer.MirrorPrefillRun, base string, f *fakeMvn) (transfer.MirrorPrefillResult, []transfer.MirrorPrefillResult) {
+	f.base = base
 	var progress []transfer.MirrorPrefillResult
 	res := r.Run(context.Background(), pr, base, f.fetchedRecords, func(p transfer.MirrorPrefillResult) { progress = append(progress, p) })
 	return res, progress
@@ -174,12 +212,12 @@ func TestMavenEntryPrivateTree(t *testing.T) {
 				"</settings>\n"
 			wantEnv := append([]string{
 				"PATH=/opt/maven/bin:/usr/local/bin:/usr/bin:/bin", "HOME=" + tree, "LC_ALL=C",
-				"MAVEN_SKIP_RC=true", "MAVEN_OPTS=", "MAVEN_ARGS=",
+				"MAVEN_SKIP_RC=true", "MAVEN_BASEDIR=" + tree, "MAVEN_OPTS=-Duser.home=" + tree, "MAVEN_ARGS=",
 			}, c.extra...)
 			for i, call := range calls {
 				spec := []string{slf4jSpec, guavaSpec}[i]
-				if call.name != mvnTool {
-					t.Errorf("program %q", call.name)
+				if call.name != mvnTool || call.dir != tree {
+					t.Errorf("program %q in %q, want %q in the tree %q", call.name, call.dir, mvnTool, tree)
 				}
 				wantArgs := []string{
 					"-B", "-q", "-s", settings, "-gs", settings,
@@ -223,6 +261,9 @@ func TestMavenEntryPrivateTree(t *testing.T) {
 }
 
 // TestMavenSettingsEscaped: every value of settings.xml is XML-escaped.
+// newTree already refuses a tree path holding &, < or > (unquotable) and
+// the base and source name cannot hold them; the escaping is defence in
+// depth behind those rules, not dead code.
 func TestMavenSettingsEscaped(t *testing.T) {
 	got := mavenSettings("/t/a&b", "http://127.0.0.1:1/r/x<y>/", "src")
 	for _, want := range []string{
@@ -324,11 +365,83 @@ func TestMavenEntryCodes(t *testing.T) {
 		t.Errorf("entry %+v after a failed one, %d calls", got, len(f.recorded()))
 	}
 	assertArtifacts(t, res.Artifacts, []transfer.MirrorArtifacts{{Source: "maven-central", Paths: []string{"org/slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.pom"}}})
-	if got := logs.String(); !strings.Contains(got, "call=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get") || strings.Contains(got, token) || strings.Contains(got, "settings.xml") {
+	got := logs.String()
+	if !strings.Contains(got, "call=org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get") || strings.Contains(got, token) || strings.Contains(got, "settings.xml") {
 		t.Errorf("log:\n%s", got)
+	}
+	// mvn's error is on stdout: it is logged, its run token redacted.
+	if !strings.Contains(got, "stdout=") || !strings.Contains(got, "from/to op-ai-mirror") || !strings.Contains(got, "/r/<redacted>/maven-central/") {
+		t.Errorf("log lacks mvn's redacted stdout:\n%s", got)
+	}
+
+	// mvn's launcher expands MAVEN_OPTS unquoted: a tree path holding a
+	// blank or a glob character is refused, and the tree removed.
+	for _, name := range []string{"with blank", "glob*", "glob[x]", "glob?"} {
+		tmp := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(tmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f = &fakeMvn{}
+		res, _ = runMaven(newMavenRunner(t, f, func(o *Options) { o.TempDir = tmp }), mavenPrefillRun(slf4jSpec), e.base(), f)
+		wantCode(t, res, 0, "mirror.prefill_resolve_failed")
+		if left, _ := os.ReadDir(tmp); len(f.recorded()) != 0 || len(left) != 0 {
+			t.Errorf("%q: mvn ran (%d) or the tree is left (%v)", name, len(f.recorded()), left)
+		}
 	}
 
 	f = &fakeMvn{err: map[string]error{slf4jSpec: &os.PathError{Op: "fork/exec", Path: mvnTool, Err: os.ErrNotExist}}}
 	res, _ = runMaven(newMavenRunner(t, f, nil), mavenPrefillRun(slf4jSpec), e.base(), f)
 	wantCode(t, res, 0, "mirror.prefill_tool_missing")
+}
+
+// TestMavenEntryIgnoresAmbientConfig: a .mvn directory (maven.config) in a
+// parent of the agent's working directory or of the tree, and a pom.xml in
+// the agent's working directory, are not read: mvn runs in the tree with
+// MAVEN_BASEDIR set to it.
+func TestMavenEntryIgnoresAmbientConfig(t *testing.T) {
+	root := realTempDir(t)
+	work, tmp := filepath.Join(root, "work"), filepath.Join(root, "tmp")
+	for _, d := range []string{filepath.Join(root, ".mvn"), work, tmp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range map[string]string{
+		filepath.Join(root, ".mvn", "maven.config"): "-v\n",
+		filepath.Join(work, "pom.xml"):              "<project>",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(work)
+	if !ambientMavenConfig("", nil) || !ambientMavenConfig(tmp, nil) {
+		t.Fatal("the fake mvn does not read the ambient configuration it is meant to model")
+	}
+	e := newRouted(t)
+	f := &fakeMvn{records: map[string][]mirror.FetchRecord{slf4jSpec: {{Source: "maven-central", Key: "org/slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.pom"}}}}
+	res, _ := runMaven(newMavenRunner(t, f, func(o *Options) { o.TempDir = tmp }), mavenPrefillRun(slf4jSpec), e.base(), f)
+	if entryOf(t, res, 0).State != "ok" {
+		t.Fatalf("run %+v", res)
+	}
+	assertArtifacts(t, res.Artifacts, []transfer.MirrorArtifacts{{Source: "maven-central", Paths: []string{"org/slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.pom"}}})
+	if calls := f.recorded(); len(calls) != 1 || calls[0].dir == "" || filepath.Dir(calls[0].dir) != tmp {
+		t.Errorf("calls %+v, want one in a tree below %q", calls, tmp)
+	}
+}
+
+func TestToolCall(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-q", "install", "--download-only", "-y", "curl"}, "install"},
+		{[]string{"-B", "-q", "-s", "/t/settings.xml", "-gs", "/t/settings.xml", mavenDependencyPlugin, "-Dartifact=a:b:1"}, mavenDependencyPlugin},
+		{[]string{"/abs/only", "-x"}, ""},
+		{nil, ""},
+	} {
+		if got := toolCall(c.args); got != c.want {
+			t.Errorf("toolCall(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
 }

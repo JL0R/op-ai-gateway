@@ -85,7 +85,7 @@ func (r *Runner) condaEntry(ctx context.Context, env *entryEnv, e transfer.Mirro
 		return c.code
 	}
 	mark := len(env.records())
-	out, code := r.runTool(ctx, env, "micromamba", r.opts.Micromamba, condaArgs(c.tree, e.Index, tgt.subdir, e.Spec), condaEnv(c.tree, e.Index, tgt))
+	out, code := r.runTool(ctx, env, "micromamba", r.opts.Micromamba, "", condaArgs(c.tree, e.Index, tgt.subdir, e.Spec), condaEnv(c.tree, e.Index, tgt))
 	env.addRecords(mark, c.isSource)
 	if !env.fileDone() {
 		return "" // over the report bound: the run ends
