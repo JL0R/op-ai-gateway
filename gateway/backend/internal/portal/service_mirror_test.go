@@ -461,7 +461,7 @@ func TestPutStorageMirrorIssuesStorageKey(t *testing.T) {
 	_, err = m.svc.StorageMirror(m.e.ctx, m.aiCM, m.st.ID)
 	wantErr(t, "aiCM storage view", err, ErrServerNotFound)
 	// A viewer (no manage right) never learns the credential env names.
-	viewer, err := m.svc.storageMirrorDTO(m.e.ctx, m.st, false)
+	viewer, err := m.svc.storageMirrorDTO(m.e.ctx, m.st, false, allServersView(nil))
 	if err != nil || viewer.CanManage || len(viewer.Sources) != 1 || viewer.Sources[0].CredentialEnv != "" {
 		t.Fatalf("viewer view = %+v, %v", viewer, err)
 	}

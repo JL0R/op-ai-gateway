@@ -504,6 +504,46 @@ func TestMirrorReportBoundsCacheLists(t *testing.T) {
 	}
 }
 
+// Sync results: at most maxTransferReportMirrorSync per report (more drop the
+// sync results only), and a result over a length bound drops alone. The field
+// rules are the portal's (recordMirrorSyncResults).
+func TestMirrorSyncReportBounds(t *testing.T) {
+	srv := NewTestServer()
+	fake := &fakePortalTransfers{}
+	srv.Portal = fake
+	ctx := context.Background()
+	report := func(m portal.AgentMirrorReport) *portal.AgentMirrorReport {
+		t.Helper()
+		raw, _ := json.Marshal(portal.AgentTransferReport{Mirror: &m})
+		if err := srv.ingestTransferReport(ctx, transfersServerID, raw); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		return fake.reports[len(fake.reports)-1].Mirror
+	}
+	res := func(peer string) portal.AgentMirrorSyncResult {
+		return portal.AgentMirrorSyncResult{Source: "pypi", PeerServerID: peer, State: "done", StartedAt: time.Now()}
+	}
+	fills := []portal.AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done"}}
+	many := make([]portal.AgentMirrorSyncResult, maxTransferReportMirrorSync)
+	for i := range many {
+		many[i] = res("srv_a")
+	}
+	if got := report(portal.AgentMirrorReport{Sync: many}); got == nil || len(got.Sync) != maxTransferReportMirrorSync {
+		t.Fatalf("results at the bound: %+v", got)
+	}
+	got := report(portal.AgentMirrorReport{Fills: fills, Sync: append(many, res("srv_a"))})
+	if got == nil || len(got.Sync) != 0 || len(got.Fills) != 1 {
+		t.Fatalf("65 results: sync must go, fills stay: %+v", got)
+	}
+	long := res(strings.Repeat("p", maxTransferReportMirrorSyncID+1))
+	longCode := res("srv_b")
+	longCode.Code = strings.Repeat("c", maxTransferReportMirrorSyncID+1)
+	got = report(portal.AgentMirrorReport{Fills: fills, Sync: []portal.AgentMirrorSyncResult{res("srv_ok"), long, longCode}})
+	if got == nil || len(got.Fills) != 1 || len(got.Sync) != 1 || got.Sync[0].PeerServerID != "srv_ok" {
+		t.Fatalf("over-long fields: only those results go: %+v", got)
+	}
+}
+
 // mirror_oci_ports decides whether the client section's route sources carry
 // their port offsets and client config (portal mirrorClientRoutes), so a
 // flip of it pushes the transfer document, both ways.

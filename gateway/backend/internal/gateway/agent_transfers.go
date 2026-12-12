@@ -55,6 +55,11 @@ const (
 	maxTransferReportMirrorLists       = 2
 	maxTransferReportMirrorListEntries = 200
 	maxTransferReportMirrorListKey     = 1024
+	// maxTransferReportMirrorSync bounds the sync results of a report;
+	// maxTransferReportMirrorSyncID a result's peer id and code (the field
+	// rules are the portal's, recordMirrorSyncResults).
+	maxTransferReportMirrorSync   = 64
+	maxTransferReportMirrorSyncID = 64
 )
 
 // errAgentTransferReportInvalid marks a report that cannot be decoded or is
@@ -163,6 +168,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 		rep.Mirror = nil
 	}
 	boundMirrorCacheLists(serverID, rep.Mirror)
+	boundMirrorSync(serverID, rep.Mirror)
 	if s.Portal == nil {
 		return errors.New("transfer report: no portal")
 	}
@@ -224,6 +230,25 @@ func boundMirrorCacheLists(serverID string, m *portal.AgentMirrorReport) {
 			m.CacheLists[i] = portal.AgentMirrorCacheListResult{ID: res.ID, State: "failed", Code: codeMirrorListBadResponse}
 		}
 	}
+}
+
+// boundMirrorSync bounds a mirror part's sync results (nil m passes): more
+// than maxTransferReportMirrorSync drop the sync results (which to trust is
+// unknown) and keep the rest of the part; a result whose peer id or code is
+// over its length bound is dropped alone. The field rules (source name,
+// state, counts, code form, start time) are the portal's.
+func boundMirrorSync(serverID string, m *portal.AgentMirrorReport) {
+	if m == nil {
+		return
+	}
+	if len(m.Sync) > maxTransferReportMirrorSync {
+		slog.Warn("agent transfer report: too many mirror sync results; dropped", "server_id", serverID, "results", len(m.Sync))
+		m.Sync = nil
+		return
+	}
+	m.Sync = slices.DeleteFunc(m.Sync, func(r portal.AgentMirrorSyncResult) bool {
+		return len(r.PeerServerID) > maxTransferReportMirrorSyncID || len(r.Code) > maxTransferReportMirrorSyncID
+	})
 }
 
 // mirrorCacheListResultWithinBounds reports whether one cache list result

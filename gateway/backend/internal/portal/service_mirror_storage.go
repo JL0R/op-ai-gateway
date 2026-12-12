@@ -72,27 +72,39 @@ func (s *Service) StorageMirror(ctx context.Context, p auth.Token, serverID stri
 	if err != nil {
 		return StorageMirrorDTO{}, err
 	}
-	return s.storageMirrorDTO(ctx, srv, canManage)
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return StorageMirrorDTO{}, err
+	}
+	view, err := s.mirrorServerViewOf(ctx, p, names)
+	if err != nil {
+		return StorageMirrorDTO{}, err
+	}
+	return s.storageMirrorDTO(ctx, srv, canManage, view)
 }
 
-func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, canManage bool) (StorageMirrorDTO, error) {
+// storageMirrorDTO builds srv's view; view decides which peers the sync rows
+// may name.
+func (s *Service) storageMirrorDTO(ctx context.Context, srv routing.AIServer, canManage bool, view mirrorServerView) (StorageMirrorDTO, error) {
 	st, err := s.loadMirrorState(ctx)
 	if err != nil {
 		return StorageMirrorDTO{}, err
 	}
 	dto := StorageMirrorDTO{
-		ServerID: srv.ID, Retention: routing.MirrorRetentionKeep, Sources: []StorageMirrorSourceDTO{}, CanManage: canManage,
+		ServerID: srv.ID, Retention: routing.MirrorRetentionKeep, Sources: []StorageMirrorSourceDTO{}, Sync: []StorageMirrorSyncDTO{}, CanManage: canManage,
 		Agent: StorageMirrorAgentDTO{Tools: map[string]bool{}, Usage: []MirrorSourceUsage{}},
 	}
 	if set, ok := st.settingsOf(srv.ID); ok {
 		dto.Internet, dto.Retention, dto.MaxBytes = set.Internet, set.Retention, set.MaxBytes
 		dto.Sources = storageMirrorSourceRows(set, st, canManage)
+		dto.Sync = s.storageMirrorSyncRows(srv.ID, st, set, view)
 	}
 	if id, ok := st.identity(srv.ID, routing.MirrorIdentityStorage); ok {
 		at := id.KeyCreatedAt
 		dto.PeerKeyCreatedAt = &at
 	}
-	dto.Agent.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureMirrorServe)
+	dto.Agent.Declared = s.agentHas(srv.ID, AgentFeatureMirrorServe)
+	dto.Agent.SyncDeclared = s.agentHas(srv.ID, AgentFeatureMirrorSync)
 	serve, _, err := s.mirrorCapsOf(ctx, srv.ID)
 	if err != nil {
 		return StorageMirrorDTO{}, err
@@ -110,7 +122,7 @@ func storageMirrorSourceRows(set routing.StorageMirrorSettings, st mirrorState, 
 	rows := []StorageMirrorSourceDTO{}
 	for _, ss := range set.Sources {
 		src := st.byID[ss.SourceID]
-		row := StorageMirrorSourceDTO{SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority}
+		row := StorageMirrorSourceDTO{SourceID: ss.SourceID, Name: src.Name, Type: src.Type, Priority: ss.Priority, Sync: src.Sync}
 		if canManage {
 			row.CredentialEnv = ss.CredentialEnv
 		}
@@ -155,7 +167,11 @@ func (s *Service) PutStorageMirror(ctx context.Context, p auth.Token, serverID s
 	if err != nil {
 		return StorageMirrorDTO{}, err
 	}
-	return s.storageMirrorDTO(ctx, srv, true)
+	names, err := s.serverNames(ctx)
+	if err != nil {
+		return StorageMirrorDTO{}, err
+	}
+	return s.storageMirrorDTO(ctx, srv, true, allServersView(names))
 }
 
 // putStorageMirrorLocked validates and stores srv's settings, issuing or
