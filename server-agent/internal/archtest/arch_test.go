@@ -183,6 +183,7 @@ var allowedDeps = map[string][]string{
 		"internal/mirror",
 		"internal/mirror/apt",
 		"internal/mirror/clientcfg",
+		"internal/mirror/conda",
 		"internal/mirror/files",
 		"internal/mirror/huggingface",
 		"internal/mirror/npm",

@@ -48,6 +48,19 @@
 // installable on the target (npm_os, npm_cpu) and the abbreviated packument
 // of every package in it through the endpoint, each once per run.
 //
+// A conda entry is one match spec (conda.ValidSpec) resolved by
+// "micromamba create --dry-run --json" for the target's subdir (and its
+// python pin and virtual package overrides, conda.ValidTarget) in the run's
+// private conda tree (condaRun: a 0700 directory below Options.TempDir
+// whose condarc, the only rc file micromamba reads, lists the channels of
+// the run's conda sources on the endpoint; removed when the run ends), with
+// a fresh package cache per entry so the dry run's FETCH list is complete.
+// micromamba's repodata and channeldata fetches are reported from the
+// endpoint's records; then the agent fetches every FETCH package, and every
+// LINK package carrying a URL, through the endpoint, each once per run. A
+// package URL outside the run's conda channels on the endpoint fails the
+// entry.
+//
 // Every tool call but uv's runs through runTool. Options.Timeout bounds
 // each call. Page and wheel fetches are bounded by the run's context and by
 // stall limits: the response header within headerTimeout, then no read may
@@ -135,7 +148,8 @@ const (
 	typeAPT   = "apt"
 	typeOCI   = "oci"
 	typeNPM   = "npm"
-	// defaultTimeout bounds one tool call (uv, apt-get, npm).
+	typeConda = "conda"
+	// defaultTimeout bounds one tool call (uv, apt-get, npm, micromamba).
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
 	headerTimeout = 120 * time.Second
@@ -242,8 +256,8 @@ func defaultClient() *http.Client {
 
 // Run resolves run against the internal endpoint at internalBase, entry by
 // entry in document order, calling progress with a "running" result after
-// each entry (a huggingface or npm entry also after each file, an apt or
-// npm entry after each tool call), and returns the terminal result. fetched
+// each entry (a huggingface, npm or conda entry also after each file, an
+// apt, npm or conda entry after each tool call), and returns the terminal result. fetched
 // returns the endpoint's records so far (nil = none); only the entries of
 // tool-driven types read it.
 func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, fetched func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
@@ -255,9 +269,13 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		arts:     &artifacts{seen: map[string]bool{}, groups: map[string]int{}},
 		progress: progress,
 	}
-	env := &entryEnv{run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched, apt: &aptRun{}, npm: newNPMRun()}
+	env := &entryEnv{
+		run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched,
+		apt: &aptRun{}, npm: newNPMRun(), conda: newCondaRun(),
+	}
 	defer env.apt.remove()
 	defer env.npm.remove()
+	defer env.conda.remove()
 	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
@@ -332,6 +350,9 @@ type entryEnv struct {
 	apt *aptRun
 	// npm is the run's npm state, prepared by its first npm entry.
 	npm *npmRun
+	// conda is the run's micromamba state, prepared by its first conda
+	// entry.
+	conda *condaRun
 }
 
 // records returns the endpoint's records so far.
@@ -382,6 +403,8 @@ func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py
 		return r.ociEntry(ctx, env, e)
 	case typeNPM:
 		return r.npmEntry(ctx, env, e)
+	case typeConda:
+		return r.condaEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
 }
