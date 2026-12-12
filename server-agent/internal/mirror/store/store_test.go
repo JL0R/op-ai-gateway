@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1141,5 +1142,424 @@ func TestStoreFind(t *testing.T) {
 	}
 	if got := s.Find("nope", "", "", 10); len(got) != 0 {
 		t.Fatalf("unknown source returned %d", len(got))
+	}
+}
+
+// manualClock returns the same instant until the test moves it.
+type manualClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newManualClock() *manualClock {
+	return &manualClock{t: time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)}
+}
+
+func (c *manualClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *manualClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func openManual(t *testing.T, clock *manualClock) *Store {
+	t.Helper()
+	s, err := Open(t.TempDir(), Options{Now: clock.Now, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// injectArtifacts adds artifact entries for keys to source's index directly,
+// without blobs or journal records, as commit would: a bulk fixture for the
+// listing tests (thousands of fsynced commits would take minutes).
+func injectArtifacts(s *Store, source string, keys []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.source(source)
+	now := s.opts.Now()
+	for _, k := range keys {
+		src.entries[k] = &Entry{
+			Source: source, Key: k, SHA256: sum([]byte(k)), Size: 1,
+			Kind: KindArtifact, Origin: OriginOnDemand, FetchedAt: now, LastAccess: now,
+		}
+	}
+	src.artGen++
+}
+
+func numberedKeys(prefix string, n int) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%s%04d", prefix, i)
+	}
+	return keys
+}
+
+func entryKeys(es []Entry) []string {
+	out := make([]string, len(es))
+	for i, e := range es {
+		out[i] = e.Key
+	}
+	return out
+}
+
+// countSnapshotBuilds counts the artifact snapshot rebuilds while the test
+// runs.
+func countSnapshotBuilds(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var n atomic.Int32
+	testHookArtifactSnapshot = func(string) { n.Add(1) }
+	t.Cleanup(func() { testHookArtifactSnapshot = nil })
+	return &n
+}
+
+func TestListArtifactsPagesInByteOrder(t *testing.T) {
+	s := openManual(t, newManualClock())
+	injectArtifacts(s, "pypi", numberedKeys("k", 2500))
+	for i := range 3 {
+		put(t, s, "pypi", fmt.Sprintf("meta/%d", i), KindMeta, []byte{byte(i)}, OriginOnDemand)
+	}
+	long := "k" + string(bytesOf('x', 1024)) // 1025 bytes
+	put(t, s, "pypi", long, KindArtifact, []byte("long"), OriginOnDemand)
+	put(t, s, "pypi", "k\x01ctl", KindArtifact, []byte("ctl"), OriginOnDemand)
+
+	var all []string
+	after := ""
+	for page := range 3 {
+		es, next := s.ListArtifacts("pypi", after, 1000)
+		keys := entryKeys(es)
+		want := min(1000, 2500-page*1000)
+		if len(keys) != want {
+			t.Fatalf("page %d holds %d entries, want %d", page, len(keys), want)
+		}
+		for _, e := range es {
+			if e.Kind != KindArtifact {
+				t.Fatalf("page %d lists %q of kind %d", page, e.Key, e.Kind)
+			}
+		}
+		switch {
+		case page < 2 && next != keys[len(keys)-1]:
+			t.Fatalf("page %d next = %q, want the last key %q", page, next, keys[len(keys)-1])
+		case page == 2 && next != "":
+			t.Fatalf("last page next = %q, want empty", next)
+		}
+		all = append(all, keys...)
+		after = next
+	}
+	want := numberedKeys("k", 2500)
+	if len(all) != len(want) {
+		t.Fatalf("listed %d keys, want %d", len(all), len(want))
+	}
+	for i := range want {
+		if all[i] != want[i] {
+			t.Fatalf("key %d = %q, want %q (byte order, no meta, no unusable key)", i, all[i], want[i])
+		}
+	}
+
+	if es, _ := s.ListArtifacts("pypi", "", 0); len(es) != defaultArtifactPage {
+		t.Fatalf("limit 0 gave %d entries, want %d", len(es), defaultArtifactPage)
+	}
+	if es, _ := s.ListArtifacts("pypi", "", 5000); len(es) != maxArtifactPage {
+		t.Fatalf("limit 5000 gave %d entries, want %d", len(es), maxArtifactPage)
+	}
+	if es, next := s.ListArtifacts("nope", "", 10); es != nil || next != "" {
+		t.Fatalf("unknown source = %v, %q; want nil, empty", es, next)
+	}
+}
+
+func TestListArtifactsSnapshotAge(t *testing.T) {
+	clock := newManualClock()
+	s := openManual(t, clock)
+	injectArtifacts(s, "pypi", numberedKeys("k", 2500))
+	if es, _ := s.ListArtifacts("pypi", "", 1000); len(es) != 1000 || es[0].Key != "k0000" {
+		t.Fatalf("first listing = %d entries", len(es))
+	}
+
+	put(t, s, "pypi", "a-new", KindArtifact, []byte("new"), OriginOnDemand)
+	gone := "k1500" // on page 2
+	if removed, _, err := s.Remove("pypi", gone); err != nil || !removed {
+		t.Fatalf("Remove = %v, %v", removed, err)
+	}
+	clock.Advance(59 * time.Second)
+	var listed []string
+	after := ""
+	for {
+		es, next := s.ListArtifacts("pypi", after, 1000)
+		listed = append(listed, entryKeys(es)...)
+		if next == "" {
+			break
+		}
+		after = next
+	}
+	for _, k := range listed {
+		if k == "a-new" || k == gone {
+			t.Fatalf("within 59 s the listing holds %q", k)
+		}
+	}
+	if len(listed) != 2499 {
+		t.Fatalf("within 59 s listed %d keys, want 2499", len(listed))
+	}
+
+	clock.Advance(2 * time.Second) // 61 s after the snapshot
+	es, _ := s.ListArtifacts("pypi", "", 1000)
+	if len(es) == 0 || es[0].Key != "a-new" {
+		t.Fatalf("after 61 s the listing starts with %v, want a-new", entryKeys(es[:min(1, len(es))]))
+	}
+}
+
+func TestListArtifactsReusesSnapshot(t *testing.T) {
+	clock := newManualClock()
+	s := openManual(t, clock)
+	keys := make([]string, 200_000)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("files/%06d", i)
+	}
+	injectArtifacts(s, "pypi", keys)
+	builds := countSnapshotBuilds(t)
+
+	after := ""
+	for page := range 200 {
+		es, next := s.ListArtifacts("pypi", after, 1000)
+		if len(es) != 1000 {
+			t.Fatalf("page %d holds %d entries", page, len(es))
+		}
+		after = next
+	}
+	if after != "" {
+		t.Fatalf("after 200 pages next = %q, want empty", after)
+	}
+	if n := builds.Load(); n != 1 {
+		t.Fatalf("200 pages built the snapshot %d times, want once", n)
+	}
+
+	put(t, s, "pypi", "files/new", KindArtifact, []byte("new"), OriginOnDemand)
+	clock.Advance(30 * time.Second)
+	s.ListArtifacts("pypi", "", 1000)
+	if n := builds.Load(); n != 1 {
+		t.Fatalf("a page within the minute after a commit rebuilt (%d builds)", n)
+	}
+	clock.Advance(31 * time.Second)
+	s.ListArtifacts("pypi", "", 1000)
+	if n := builds.Load(); n != 2 {
+		t.Fatalf("a page 61 s after a commit gave %d builds, want 2", n)
+	}
+	// Unchanged since: no rebuild, however old the snapshot is.
+	clock.Advance(5 * time.Minute)
+	s.ListArtifacts("pypi", "", 1000)
+	if n := builds.Load(); n != 2 {
+		t.Fatalf("an unchanged source rebuilt (%d builds)", n)
+	}
+}
+
+// TestListArtifactsSnapshotLifetime: an unused snapshot is dropped after 10
+// minutes (by any listing), and on a whole-source delete and on Close.
+func TestListArtifactsSnapshotLifetime(t *testing.T) {
+	clock := newManualClock()
+	s := openManual(t, clock)
+	injectArtifacts(s, "pypi", numberedKeys("p", 10))
+	injectArtifacts(s, "npm", numberedKeys("n", 10))
+	builds := countSnapshotBuilds(t)
+	snapshot := func(source string) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.sources[source].sorted != nil
+	}
+
+	s.ListArtifacts("pypi", "", 10)
+	s.ListArtifacts("npm", "", 10)
+	clock.Advance(9 * time.Minute)
+	s.ListArtifacts("npm", "", 10)
+	clock.Advance(time.Minute)
+	s.ListArtifacts("npm", "", 10) // pypi unused for 10 min
+	if snapshot("pypi") || !snapshot("npm") {
+		t.Fatalf("idle drop: pypi kept %v, npm kept %v; want false, true", snapshot("pypi"), snapshot("npm"))
+	}
+	if n := builds.Load(); n != 2 {
+		t.Fatalf("%d builds, want 2", n)
+	}
+
+	if _, _, err := s.Delete("npm", "n000"); err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot("npm") {
+		t.Fatal("a prefix delete dropped the snapshot")
+	}
+	if _, _, err := s.Delete("npm", ""); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot("npm") {
+		t.Fatal("a whole-source delete kept the snapshot")
+	}
+
+	s.ListArtifacts("pypi", "", 10)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot("pypi") {
+		t.Fatal("Close kept the snapshot")
+	}
+}
+
+func TestBeginNoEvictNeverEvicts(t *testing.T) {
+	for _, mode := range []string{"lru", "keep"} {
+		t.Run(mode, func(t *testing.T) {
+			s := openStore(t, t.TempDir(), Retention{Mode: mode, MaxBytes: 100}, 0, newClock())
+			defer s.Close()
+			old := put(t, s, "pypi", "files/old.whl", KindArtifact, payload(80, 'o'), OriginOnDemand)
+
+			w, err := s.BeginNoEvict("pypi", "files/sync.whl", KindArtifact)
+			if err != nil {
+				t.Fatalf("BeginNoEvict: %v", err)
+			}
+			if err := w.Expect(30); !errors.Is(err, ErrSpaceExhausted) {
+				t.Fatalf("Expect(30) = %v, want ErrSpaceExhausted", err)
+			}
+			w.Abort()
+			if _, ok := s.Lookup("pypi", old.Key); !ok {
+				t.Fatal("a no-evict reservation evicted the 80-byte entry")
+			}
+			if got, want := s.SpaceExhausted(), mode == "keep"; got != want {
+				t.Fatalf("SpaceExhausted after Expect = %v, want %v", got, want)
+			}
+
+			w, err = s.BeginNoEvict("pypi", "files/sync.whl", KindArtifact)
+			if err != nil {
+				t.Fatalf("BeginNoEvict: %v", err)
+			}
+			if _, err := w.Write(payload(30, 's')); !errors.Is(err, ErrSpaceExhausted) {
+				t.Fatalf("Write(30) = %v, want ErrSpaceExhausted", err)
+			}
+			w.Abort()
+			if _, ok := s.Lookup("pypi", old.Key); !ok {
+				t.Fatal("a no-evict write evicted the 80-byte entry")
+			}
+
+			if mode == "lru" {
+				if s.SpaceExhausted() {
+					t.Fatal("a no-evict refusal latched SpaceExhausted under lru")
+				}
+				body := payload(15, 'm')
+				w, err = s.BeginNoEvict("pypi", "files/small.whl", KindArtifact)
+				if err != nil {
+					t.Fatalf("BeginNoEvict: %v", err)
+				}
+				if _, err := w.Write(body); err != nil {
+					t.Fatalf("Write(15): %v", err)
+				}
+				e, err := w.Commit(nil, OriginSync, sum(body))
+				if err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+				if e.Origin != OriginSync {
+					t.Fatalf("origin = %d, want sync", e.Origin)
+				}
+				// A plain writer still evicts.
+				put(t, s, "pypi", "files/plain.whl", KindArtifact, payload(30, 'p'), OriginOnDemand)
+				if _, ok := s.Lookup("pypi", old.Key); ok {
+					t.Fatal("a plain Begin under lru did not evict")
+				}
+			}
+		})
+	}
+}
+
+// TestNoEvictCommitNeverReplaces: a no-evict writer refuses to commit over
+// any entry that appeared for its key meanwhile, artifact or meta, and
+// leaves neither a temp file nor a reservation.
+func TestNoEvictCommitNeverReplaces(t *testing.T) {
+	for _, kind := range []Kind{KindArtifact, KindMeta} {
+		dir := t.TempDir()
+		s := openStore(t, dir, Retention{Mode: "keep", MaxBytes: 1000}, 0, newClock())
+		body := payload(20, 's')
+		w, err := s.BeginNoEvict("pypi", "files/x", KindArtifact)
+		if err != nil {
+			t.Fatalf("BeginNoEvict: %v", err)
+		}
+		if _, err := w.Write(body); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		local := put(t, s, "pypi", "files/x", kind, payload(10, 'l'), OriginOnDemand)
+		if _, err := w.Commit(nil, OriginSync, sum(body)); !errors.Is(err, ErrKeyHeld) {
+			t.Fatalf("kind %d: Commit = %v, want ErrKeyHeld", kind, err)
+		}
+		if got, _ := s.Lookup("pypi", "files/x"); got.SHA256 != local.SHA256 || got.Kind != kind {
+			t.Fatalf("kind %d: the local entry was replaced: %+v", kind, got)
+		}
+		if used, _ := s.Space(); used != 10 {
+			t.Fatalf("kind %d: Space used = %d, want 10 (reservation released)", kind, used)
+		}
+		assertTmpEmpty(t, dir)
+		s.Close()
+	}
+}
+
+func TestStoreSpace(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "lru", MaxBytes: 1000}, 600, newClock())
+	defer s.Close()
+	put(t, s, "pypi", "files/a", KindArtifact, payload(100, 'a'), OriginOnDemand)
+	w, err := s.Begin("pypi", "files/b", KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	if err := w.Expect(50); err != nil {
+		t.Fatal(err)
+	}
+	if used, limit := s.Space(); used != 150 || limit != 600 {
+		t.Fatalf("Space = %d, %d; want 150, 600 (blobs + reservations, the smaller limit)", used, limit)
+	}
+	s2 := openStore(t, t.TempDir(), Retention{Mode: "keep"}, 0, newClock())
+	defer s2.Close()
+	if used, limit := s2.Space(); used != 0 || limit != 0 {
+		t.Fatalf("uncapped Space = %d, %d; want 0, 0", used, limit)
+	}
+}
+
+func TestOpenBlobQuietKeepsLastAccess(t *testing.T) {
+	s := openStore(t, t.TempDir(), Retention{Mode: "lru", MaxBytes: 100}, 0, newClock())
+	defer s.Close()
+	e := put(t, s, "pypi", "files/a.whl", KindArtifact, payload(60, 'a'), OriginOnDemand)
+	before, _ := s.Lookup("pypi", e.Key)
+
+	b, err := s.OpenBlobQuiet(e)
+	if err != nil {
+		t.Fatalf("OpenBlobQuiet: %v", err)
+	}
+	got, err := io.ReadAll(b)
+	if err != nil || !bytes.Equal(got, payload(60, 'a')) {
+		t.Fatalf("read = %d bytes, %v", len(got), err)
+	}
+	after, _ := s.Lookup("pypi", e.Key)
+	if !after.LastAccess.Equal(before.LastAccess) {
+		t.Fatalf("LastAccess moved from %v to %v", before.LastAccess, after.LastAccess)
+	}
+
+	// The open blob is pinned: a write that needs its room is refused.
+	w, err := s.Begin("pypi", "files/b.whl", KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Expect(60); !errors.Is(err, ErrSpaceExhausted) {
+		t.Fatalf("Expect while pinned = %v, want ErrSpaceExhausted", err)
+	}
+	if _, ok := s.Lookup("pypi", e.Key); !ok {
+		t.Fatal("an eviction removed the open blob's entry")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Expect(60); err != nil {
+		t.Fatalf("Expect after Close: %v", err)
+	}
+	w.Abort()
+	if _, ok := s.Lookup("pypi", e.Key); ok {
+		t.Fatal("the closed blob's entry was not evicted")
 	}
 }

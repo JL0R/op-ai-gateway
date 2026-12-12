@@ -56,6 +56,22 @@ type sourceIndex struct {
 	size    int64    // journal bytes up to the end of the last good record
 	torn    bool     // the journal may end in a partial record
 	dirty   bool     // LastAccess changed since the journal was last written
+
+	// artGen counts additions and removals of artifact keys (store.go
+	// commit and removeEntries); sorted is a byte-ordered snapshot of the
+	// listable artifact keys taken at generation sortedGen and time
+	// sortedAt, last read by ListArtifacts at sortedUsed; nil = none.
+	artGen     uint64
+	sorted     []string
+	sortedGen  uint64
+	sortedAt   time.Time
+	sortedUsed time.Time
+}
+
+// dropArtifactSnapshot releases src's artifact key snapshot.
+func (src *sourceIndex) dropArtifactSnapshot() {
+	src.sorted, src.sortedGen = nil, 0
+	src.sortedAt, src.sortedUsed = time.Time{}, time.Time{}
 }
 
 type record struct {
