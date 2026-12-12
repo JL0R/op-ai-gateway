@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
-	"slices"
 	"strings"
 	"time"
 )
@@ -102,10 +101,12 @@ func (h *handler) route(w http.ResponseWriter, r *http.Request, p string, segs [
 	}
 }
 
-// notServed reports whether a path is never served: a snapshot (a segment
-// ending in SNAPSHOT, any case, as Maven tells snapshots), the archetype
-// catalog (and its sidecars), a first segment starting with "." (repository
-// index directories).
+// notServed reports whether a path is never served: a snapshot (its
+// version position -- the segment before the file, for an artifact, a
+// sidecar and a version-level maven-metadata.xml alike -- ends in SNAPSHOT,
+// any case, as Maven tells snapshots; group and artifact segments are never
+// matched), the archetype catalog (and its sidecars), a first segment
+// starting with "." (repository index directories).
 func notServed(segs []string) bool {
 	if strings.HasPrefix(segs[0], ".") {
 		return true
@@ -114,7 +115,7 @@ func notServed(segs []string) bool {
 	if last == catalogName || strings.HasPrefix(last, catalogName+".") {
 		return true
 	}
-	return slices.ContainsFunc(segs, isSnapshot)
+	return len(segs) >= 2 && isSnapshot(segs[len(segs)-2])
 }
 
 // serveMetadata answers the maven-metadata.xml at p: refreshed after 10

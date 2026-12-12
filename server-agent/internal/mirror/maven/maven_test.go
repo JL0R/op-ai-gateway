@@ -672,6 +672,36 @@ func TestMavenNotServed(t *testing.T) {
 	}
 }
 
+func TestMavenSnapshotOnlyAtVersion(t *testing.T) {
+	e := newMavenEnv(t)
+	for _, p := range []string{"org/foo-snapshot/demo/1.0/demo-1.0.jar", "org/demo/snapshot/1.0/snapshot-1.0.jar"} {
+		body := []byte("jar of " + p)
+		e.up.set(p, body)
+		e.up.set(p+".sha1", []byte(sha1Hex(body)))
+		e.up.reset()
+		a := e.get(p)
+		wantStatus(t, a, http.StatusOK)
+		wantSeen(t, e.up, p+".sha1", p)
+		if !bytes.Equal(a.body, body) || !e.stored(p) {
+			t.Fatalf("%s: %q, stored %v", p, a.body, e.stored(p))
+		}
+	}
+	// A group directory ending in snapshot keeps its metadata served.
+	meta := "org/foo-snapshot/demo/maven-metadata.xml"
+	e.up.set(meta, metaBody)
+	wantStatus(t, e.get(meta), http.StatusOK)
+
+	snap := "org/demo/x/1.0-snapshot/x-1.0-snapshot.jar"
+	e.up.set(snap, jarBody)
+	e.up.set(snap+".sha1", []byte(sha1Hex(jarBody)))
+	e.up.reset()
+	wantPlain404(t, e.get(snap))
+	wantPlain404(t, e.get("org/demo/x/1.0-snapshot/maven-metadata.xml"))
+	if n := e.up.count(); n != 0 {
+		t.Fatalf("snapshot paths made %d requests", n)
+	}
+}
+
 func TestMavenUpstreamNotFound(t *testing.T) {
 	e := newMavenEnv(t)
 	// A sidecar published, the artifact not: a plain 404, nothing stored.
