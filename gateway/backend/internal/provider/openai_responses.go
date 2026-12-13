@@ -146,7 +146,8 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 		streamReader = io.TeeReader(httpResp.Body, rw)
 	}
 	st := &openaiResponsesStreamState{tools: map[int]*openaiResponsesStreamTool{}}
-	if err := c.scanStream(ctx, streamReader, st, emit); err != nil {
+	copilot := newCopilotStreamUsage(target)
+	if err := c.scanStream(ctx, streamReader, st, emit, copilot); err != nil {
 		return err
 	}
 	// A stream that ends without a terminal event was cut off (a dropped
@@ -166,6 +167,7 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 		u := st.usage
 		usage = &u
 	}
+	usage = copilot.completed(usage)
 	return emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: usage, FinishReason: st.finishReason()})
 }
 
@@ -175,7 +177,12 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 // lines (keepalives) are reported to the activity hook by streamLineData. A scanner
 // error is mapped to the canonical provider error (ErrTimeout when ctx's deadline
 // elapsed, ErrUnavailable otherwise).
-func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit) error {
+//
+// A Copilot stream (copilot non-nil) is read on past the terminal event to the end
+// of the body, bounded by the same scanner limits and ctx, for Copilot's
+// copilot_usage event; nothing after the terminal event is applied. Every other
+// stream stops reading at its terminal event, as before.
+func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -184,14 +191,20 @@ func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st 
 		if !ok {
 			continue
 		}
+		copilot.observe(data)
+		if st.stopped {
+			continue // only a Copilot drain reads past the terminal event
+		}
 		if err := st.apply(data, emit); err != nil {
 			return err
 		}
-		if st.stopped {
+		if st.stopped && !copilot.drains() {
 			break
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	// A read error after the terminal event can only come from a Copilot drain:
+	// the answer is whole, and only Copilot's stated usage is lost.
+	if err := scanner.Err(); err != nil && !st.stopped {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return ErrTimeout
 		}

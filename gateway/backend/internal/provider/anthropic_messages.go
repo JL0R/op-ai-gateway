@@ -218,7 +218,12 @@ func (c *AnthropicClient) Complete(ctx context.Context, target routing.Target, r
 		return Response{}, fmt.Errorf("%w: read response: %v", ErrInvalidResponse, err)
 	}
 	CaptureSinkFrom(ctx).WriteResponse(respBytes)
-	return parseAnthropicResponse(respBytes)
+	resp, err := parseAnthropicResponse(respBytes)
+	if err != nil {
+		return Response{}, err
+	}
+	applyCopilotBodyUsage(target, respBytes, &resp.Usage)
+	return resp, nil
 }
 
 // CompleteStream streams a Messages response, translating the upstream's SSE into
@@ -243,7 +248,8 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 		streamReader = io.TeeReader(httpResp.Body, rw)
 	}
 	st := &anthropicStreamState{tools: map[int]*anthropicStreamTool{}}
-	if err := c.scanStream(ctx, streamReader, st, emit); err != nil {
+	copilot := newCopilotStreamUsage(target)
+	if err := c.scanStream(ctx, streamReader, st, emit, copilot); err != nil {
 		return err
 	}
 	// A stream that ends without its terminal event was cut off (a dropped
@@ -260,6 +266,7 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 		u := st.usage.canonical()
 		usage = &u
 	}
+	usage = copilot.completed(usage)
 	return emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: usage, FinishReason: anthropicFinishReason(st.stopReason)})
 }
 
@@ -269,7 +276,13 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 // Comment lines (keepalives) are reported to the activity hook by streamLineData.
 // A scanner error is mapped to the canonical provider error (ErrTimeout when ctx's
 // deadline elapsed, ErrUnavailable otherwise).
-func (c *AnthropicClient) scanStream(ctx context.Context, r io.Reader, st *anthropicStreamState, emit StreamEmit) error {
+//
+// A Copilot stream (copilot non-nil) is read on past message_stop to the end of
+// the body, bounded by the same scanner limits and ctx, for the copilot_usage
+// event Copilot sends around the terminal event; nothing after message_stop is
+// applied (Copilot's trailing [DONE] included). Every other stream stops reading
+// at message_stop, as before.
+func (c *AnthropicClient) scanStream(ctx context.Context, r io.Reader, st *anthropicStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -278,14 +291,20 @@ func (c *AnthropicClient) scanStream(ctx context.Context, r io.Reader, st *anthr
 		if !ok {
 			continue
 		}
+		copilot.observe(data)
+		if st.stopped {
+			continue // only a Copilot drain reads past message_stop
+		}
 		if err := st.apply(data, emit); err != nil {
 			return err
 		}
-		if st.stopped {
+		if st.stopped && !copilot.drains() {
 			break
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	// A read error after the terminal event can only come from a Copilot drain:
+	// the answer is whole, and only Copilot's stated usage is lost.
+	if err := scanner.Err(); err != nil && !st.stopped {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return ErrTimeout
 		}

@@ -54,6 +54,8 @@ type copilotUpstream struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
 	reqs []copilotUpstreamRequest
+	// reply, when set (setReply), answers in place of the minimal replies below.
+	reply http.HandlerFunc
 }
 
 func newCopilotUpstream(t *testing.T) *copilotUpstream {
@@ -63,7 +65,12 @@ func newCopilotUpstream(t *testing.T) *copilotUpstream {
 		body, _ := io.ReadAll(r.Body)
 		u.mu.Lock()
 		u.reqs = append(u.reqs, copilotUpstreamRequest{dialed: r.Header.Get("X-Test-Dialed"), path: r.URL.Path, header: r.Header.Clone(), body: body})
+		reply := u.reply
 		u.mu.Unlock()
+		if reply != nil {
+			reply(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case routing.CopilotEndpointMessages:
@@ -78,6 +85,13 @@ func newCopilotUpstream(t *testing.T) *copilotUpstream {
 	}))
 	t.Cleanup(u.srv.Close)
 	return u
+}
+
+// setReply makes reply answer every later request.
+func (u *copilotUpstream) setReply(reply http.HandlerFunc) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.reply = reply
 }
 
 func (u *copilotUpstream) requests() []copilotUpstreamRequest {

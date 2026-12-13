@@ -796,6 +796,16 @@ func usageProviderModel(target routing.Target, requested string) string {
 // off the request's capture sink), nil on an error path that never reached an
 // upstream. They are used ONLY for the best-effort vendor rate-limit scrape; a nil
 // value or a non-vendor target simply skips it.
+// copyFloatPtr answers a fresh pointer to *p's value, or nil for nil, so a
+// recorded row never aliases the usage it was built from.
+func copyFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Request, target routing.Target, resp provider.Response, errorCode, status string, meta usageMeta, id string, capture *captureInput, upstreamHeaders http.Header) {
 	// Gateway-wide accounting convention: the stored usage event splits the prompt
 	// tokens into three DISJOINT buckets so they map cleanly onto Anthropic-style
@@ -878,6 +888,10 @@ func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Re
 		// of such a request -- success, upstream failure, or a refusal after the
 		// resolve -- carries it, and no other row does.
 		DecisionEmulated: target.DecisionEmulated,
+		// The cost the vendor itself stated for this request (GitHub Copilot's
+		// copilot_usage, read by the provider clients on translate and by the
+		// passthrough's copilotResponseFilter): nil when it stated none, never 0.
+		VendorCostUSD: copyFloatPtr(resp.Usage.VendorCostUSD),
 	}
 	// Vendor-account rows: no vendor provider reports timings, so
 	// resp.Usage.TokensPerSecond is 0 and the Activity list rendered an em-dash
