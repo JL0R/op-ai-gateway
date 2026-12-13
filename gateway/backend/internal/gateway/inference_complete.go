@@ -1243,12 +1243,50 @@ func completionErrorResponse(err error) apierror.Body {
 	if vcl, ok := asVendorCostLimit(err); ok {
 		message = vcl.Message()
 	}
+	if ce, ok := vendorCreditsExhausted(err); ok {
+		message = vendorCreditsExhaustedMessage(ce)
+	}
 	return apierror.Response(code, message, "")
 }
 
+// vendorCreditsExhausted returns the routing.VendorCreditsExhaustedError err
+// carries: the only vendor accounts serving the model are Copilot accounts whose
+// included credits are used up (#481).
+func vendorCreditsExhausted(err error) (*routing.VendorCreditsExhaustedError, bool) {
+	var ce *routing.VendorCreditsExhaustedError
+	ok := errors.As(err, &ce)
+	return ce, ok
+}
+
+// vendorCreditsExhaustedMessage words a credits refusal: what is used up and
+// when the earliest of the skipped accounts resets, in RFC 3339 (UTC), or that
+// the reset is not known yet. It names no account and no figure.
+func vendorCreditsExhaustedMessage(ce *routing.VendorCreditsExhaustedError) string {
+	msg := "the included credits of the vendor account serving this model are used up and billed overage is not allowed"
+	if ce.ResetAt == nil {
+		return msg + "; the reset time is not known yet"
+	}
+	return msg + "; they reset at " + ce.ResetAt.UTC().Format(time.RFC3339)
+}
+
+// setVendorCreditsHeaders sets the retry headers of a credits refusal on h:
+// X-Should-Retry false (the credits stay used up until their reset, so a client
+// retry cannot help, as for a quota denial) and, when the reset is known,
+// Retry-After with the seconds until it, rounded up, at least 1.
+func setVendorCreditsHeaders(h http.Header, ce *routing.VendorCreditsExhaustedError, now time.Time) {
+	h.Set("X-Should-Retry", "false")
+	if ce.ResetAt != nil {
+		h.Set("Retry-After", strconv.Itoa(limitRetryAfterSeconds(*ce.ResetAt, now)))
+	}
+}
+
 // writeCompletionErrorCaptured writes the apierror body and returns the exact
-// bytes written, for the capture pipeline.
+// bytes written, for the capture pipeline. A credits refusal also gets its retry
+// headers (setVendorCreditsHeaders), in every dialect.
 func writeCompletionErrorCaptured(w http.ResponseWriter, err error) []byte {
+	if ce, ok := vendorCreditsExhausted(err); ok {
+		setVendorCreditsHeaders(w.Header(), ce, time.Now())
+	}
 	return writeJSONCaptured(w, completionHTTPStatus(err), completionErrorResponse(err))
 }
 
@@ -1266,6 +1304,12 @@ func completionHTTPStatus(err error) int {
 	// limits. The inference paths answer it with writeVendorCostRefusal; this case
 	// keeps any other path that writes a resolve error generically consistent.
 	if _, ok := asVendorCostLimit(err); ok {
+		return http.StatusTooManyRequests
+	}
+	// The only vendor accounts serving the model have used up their included
+	// credits (routing.VendorCreditsExhaustedError): a temporary quota limit with a
+	// reset, not a missing model, so 429 rather than routing.no_model_route's 404.
+	if _, ok := vendorCreditsExhausted(err); ok {
 		return http.StatusTooManyRequests
 	}
 	if errors.Is(err, routing.ErrServerOverrideModelUnavailable) {
@@ -1405,6 +1449,9 @@ func completionErrorCode(err error) string {
 	}
 	if _, ok := asVendorCostLimit(err); ok {
 		return codeLimitVendorCostExceeded
+	}
+	if _, ok := vendorCreditsExhausted(err); ok {
+		return routing.CodeVendorCreditsExhausted
 	}
 	switch {
 	case errors.Is(err, routing.ErrModelNotCapable):

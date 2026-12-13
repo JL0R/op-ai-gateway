@@ -205,14 +205,12 @@ func TestResolveSkipsExhaustedCopilot(t *testing.T) {
 			t.Fatalf("Resolve = %+v, %v, want account acc_b", target, err)
 		}
 	})
-	t.Run("the only account exhausted is no route", func(t *testing.T) {
+	t.Run("the only account exhausted is a credits refusal", func(t *testing.T) {
 		store := NewMemoryStore()
 		copilotAccountServing(t, store, now, "acc_a")
 		exhaustCopilot(t, store, now, "acc_a", &reset)
 		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
-		if !errors.Is(err, ErrNoModelRoute) {
-			t.Fatalf("Resolve err = %v, want ErrNoModelRoute", err)
-		}
+		assertCreditsExhausted(t, err, &reset)
 	})
 	t.Run("a snapshot past its reset does not block", func(t *testing.T) {
 		store := NewMemoryStore()
@@ -325,7 +323,7 @@ func TestVendorGroupCreditsBlockHidesFiguresWithoutThresholdsApply(t *testing.T)
 
 // Every member of a Copilot group exhausted: the group serves nothing and the
 // request falls through to the account loop, which skips the same accounts, so the
-// client gets the ordinary no-route answer (a 4xx, never a 500) until a reset.
+// client gets the credits refusal (a 429 at the gateway, never a 500) until a reset.
 func TestResolveVendorGroupAllCopilotMembersExhausted(t *testing.T) {
 	ctx := context.Background()
 	f := newGroupFixture(t)
@@ -341,10 +339,143 @@ func TestResolveVendorGroupAllCopilotMembersExhausted(t *testing.T) {
 		CreatedAt: f.now, UpdatedAt: f.now,
 	}))
 	must(t, f.store.SetVendorAccountGroupMembers(ctx, "vag_cp", []string{"cpA", "cpB"}))
-	target, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"})
-	if !errors.Is(err, ErrNoModelRoute) {
-		t.Fatalf("Resolve = %+v, %v, want ErrNoModelRoute", target, err)
+	_, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"})
+	assertCreditsExhausted(t, err, &reset)
+}
+
+// The group step reports its own exhausted members: a group whose prefix differs
+// from its members' own (so the account loop matches none of them) still answers
+// the credits refusal, with the earliest reset of the members it skipped.
+func TestResolveVendorGroupExhaustedMembersAnswerCreditsRefusal(t *testing.T) {
+	ctx := context.Background()
+	f := newGroupFixture(t)
+	early, late := f.now.Add(6*time.Hour), f.now.Add(48*time.Hour)
+	copilotAccountServing(t, f.store, f.now, "cpA")
+	copilotAccountServing(t, f.store, f.now, "cpB")
+	exhaustCopilot(t, f.store, f.now, "cpA", &late)
+	exhaustCopilot(t, f.store, f.now, "cpB", &early)
+	must(t, f.store.CreateVendorAccountGroup(ctx, VendorAccountGroup{
+		ID: "vag_cp", OwnerUserID: groupTestOwner, Vendor: VendorGitHubCopilot, Name: "cp", ModelPrefix: "grp/",
+		Status:               VendorAccountGroupStatusActive,
+		ThresholdFiveHourPct: 99, ThresholdWeeklyPct: 99, ThresholdCreditsPct: 99,
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}))
+	must(t, f.store.SetVendorAccountGroupMembers(ctx, "vag_cp", []string{"cpA", "cpB"}))
+	_, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "grp/gpt-5.3-codex", APIFlavor: "openai_chat"})
+	assertCreditsExhausted(t, err, &early)
+}
+
+// assertCreditsExhausted fails unless err is a *VendorCreditsExhaustedError whose
+// ResetAt equals want (nil: unknown), and is not ErrNoModelRoute.
+func assertCreditsExhausted(t *testing.T, err error, want *time.Time) {
+	t.Helper()
+	var ce *VendorCreditsExhaustedError
+	if !errors.As(err, &ce) {
+		t.Fatalf("Resolve err = %v, want *VendorCreditsExhaustedError", err)
 	}
+	if errors.Is(err, ErrNoModelRoute) {
+		t.Fatalf("Resolve err = %v also reads as ErrNoModelRoute", err)
+	}
+	switch {
+	case want == nil && ce.ResetAt != nil:
+		t.Fatalf("ResetAt = %v, want unknown (nil)", *ce.ResetAt)
+	case want != nil && (ce.ResetAt == nil || !ce.ResetAt.Equal(*want)):
+		t.Fatalf("ResetAt = %v, want %v", ce.ResetAt, *want)
+	}
+}
+
+// TestResolveExhaustedCopilotCreditsRefusal pins when an exhausted Copilot account
+// turns the no-route answer into the credits refusal (#481): only where the request
+// finds no route at all, in both routing modes, with the earliest known reset; a
+// model no account serves stays ErrNoModelRoute, and a route that serves the name
+// still wins.
+func TestResolveExhaustedCopilotCreditsRefusal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	early, late := now.Add(6*time.Hour), now.Add(48*time.Hour)
+	req := inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"}
+
+	for _, mode := range []string{vendorRoutingModeVendorFirst, vendorRoutingModeFallbackOnly} {
+		t.Run(mode+" only an exhausted account matches", func(t *testing.T) {
+			store := NewMemoryStore()
+			copilotAccountServing(t, store, now, "acc_a")
+			exhaustCopilot(t, store, now, "acc_a", &late)
+			_, err := vendorResolver(store, now, true, mode).Resolve(ctx, ownerToken(), req)
+			assertCreditsExhausted(t, err, &late)
+		})
+	}
+	t.Run("the earliest known reset of the skipped accounts", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		copilotAccountServing(t, store, now, "acc_b")
+		copilotAccountServing(t, store, now, "acc_c")
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		exhaustCopilot(t, store, now, "acc_b", nil)
+		exhaustCopilot(t, store, now, "acc_c", &early)
+		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		assertCreditsExhausted(t, err, &early)
+	})
+	t.Run("an unknown reset stays unknown", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		exhaustCopilot(t, store, now, "acc_a", nil)
+		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		assertCreditsExhausted(t, err, nil)
+	})
+	t.Run("a model no account serves is no route", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), inference.Request{Model: "no-such-model", APIFlavor: "openai_chat"})
+		if !errors.Is(err, ErrNoModelRoute) {
+			t.Fatalf("Resolve err = %v, want ErrNoModelRoute", err)
+		}
+	})
+	t.Run("exhausted with overage allowed is served", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		must(t, store.UpdateVendorAccountAllowOverage(ctx, "acc_a", true))
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		target, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		if err != nil || target.VendorAccountID != "acc_a" {
+			t.Fatalf("Resolve = %+v, %v, want account acc_a", target, err)
+		}
+	})
+	t.Run("a self-hosted route serving the name still wins", func(t *testing.T) {
+		store := NewMemoryStore()
+		must(t, store.CreateAIServer(ctx, AIServer{ID: "srv_fast", Name: "srv_fast", Domain: "srv_fast.test", Status: ServerStatusActive, HealthStatus: HealthHealthy, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.CreateApplication(ctx, Application{ID: "app_fast", ServerID: "srv_fast", Type: ProviderMock, Port: 8000, Scheme: "http", APIFlavors: []string{APIFlavorOpenAI}, Priority: 10, Weight: 50, TimeoutMS: 30000, Status: ServerStatusActive, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.CreateMapping(ctx, ModelMapping{ID: "map_fast", ApplicationID: "app_fast", GatewayModelName: "gpt-5.3-codex", AppModelName: "self-hosted-7b", Status: ServerStatusActive, CreatedAt: now, UpdatedAt: now}))
+		must(t, store.UpsertTelemetry(ctx, ServerTelemetry{ServerID: "srv_fast", ReportedAt: now, LatencyMS: 100, ProviderHealth: "{}", Capabilities: "{}", RawSummary: "{}", UpdatedAt: now}))
+		copilotAccountServing(t, store, now, "acc_a")
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		target, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		if err != nil || target.RouteID != "map_fast" {
+			t.Fatalf("Resolve = %+v, %v, want the self-hosted map_fast target", target, err)
+		}
+	})
+	t.Run("a request that skips vendor accounts is no route", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		skip := req
+		skip.SkipVendorAccounts = true
+		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), skip)
+		if !errors.Is(err, ErrNoModelRoute) {
+			t.Fatalf("Resolve err = %v, want ErrNoModelRoute", err)
+		}
+	})
+	t.Run("a probe is no route", func(t *testing.T) {
+		store := NewMemoryStore()
+		copilotAccountServing(t, store, now, "acc_a")
+		exhaustCopilot(t, store, now, "acc_a", &late)
+		probe := req
+		probe.ProbeVendorAccounts = true
+		_, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), probe)
+		if !errors.Is(err, ErrNoModelRoute) {
+			t.Fatalf("Resolve err = %v, want ErrNoModelRoute", err)
+		}
+	})
 }
 
 // The two Copilot decision rows the live catalog lists: one answering OpenAI

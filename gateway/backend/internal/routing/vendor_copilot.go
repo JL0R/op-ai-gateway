@@ -5,6 +5,7 @@ package routing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"op-ai-gateway/internal/inference"
@@ -279,4 +280,63 @@ func (r *Resolver) copilotAccountExhausted(ctx context.Context, acc VendorAccoun
 		return VendorAccountUsage{}, false, fmt.Errorf("resolve copilot account usage: %w", err)
 	}
 	return u, CopilotCreditsExhausted(acc, u, found, now), nil
+}
+
+// CodeVendorCreditsExhausted is the stable error code of a
+// VendorCreditsExhaustedError. It is API surface: clients branch on it.
+const CodeVendorCreditsExhausted = "vendor_account.credits_exhausted"
+
+// VendorCreditsExhaustedError is Resolve's answer, in place of ErrNoModelRoute,
+// for a request that found no route anywhere after the vendor-account step
+// skipped at least one Copilot account (single or group member) whose row matched
+// only because its included credits are used up and billed overage is not an
+// option (CopilotCreditsExhausted). It is a temporary quota limit, not a missing
+// model: the gateway answers it 429 with the reset. It deliberately does not wrap
+// ErrNoModelRoute, so no caller reads it as "no such model".
+//
+// ResetAt is the earliest known reset date of the skipped accounts (the usage
+// snapshot's SpendResetAt), the first moment one of them may serve again; nil when
+// none of them knows its reset.
+type VendorCreditsExhaustedError struct {
+	ResetAt *time.Time
+}
+
+func (e *VendorCreditsExhaustedError) Error() string {
+	if e.ResetAt == nil {
+		return CodeVendorCreditsExhausted
+	}
+	return CodeVendorCreditsExhausted + ": resets " + e.ResetAt.UTC().Format(time.RFC3339)
+}
+
+// copilotCreditsSkips collects, over one resolve, the Copilot accounts the
+// vendor-account step skipped because their included credits are exhausted
+// (note), so Resolve can turn its final ErrNoModelRoute into the credits
+// refusal (refusal). A nil receiver collects nothing: the probe path passes nil.
+type copilotCreditsSkips struct {
+	skipped bool
+	resetAt *time.Time
+}
+
+// note records one skipped account with its usage snapshot u, keeping the
+// earliest known reset.
+func (s *copilotCreditsSkips) note(u VendorAccountUsage) {
+	if s == nil {
+		return
+	}
+	s.skipped = true
+	if u.SpendResetAt != nil && (s.resetAt == nil || u.SpendResetAt.Before(*s.resetAt)) {
+		reset := *u.SpendResetAt
+		s.resetAt = &reset
+	}
+}
+
+// refusal returns err unchanged unless it is ErrNoModelRoute and an exhausted
+// account was skipped: then the VendorCreditsExhaustedError with the earliest
+// known reset. Any other error, a model-not-capable refusal included, keeps its
+// own answer.
+func (s *copilotCreditsSkips) refusal(err error) error {
+	if s == nil || !s.skipped || !errors.Is(err, ErrNoModelRoute) {
+		return err
+	}
+	return &VendorCreditsExhaustedError{ResetAt: s.resetAt}
 }

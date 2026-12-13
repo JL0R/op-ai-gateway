@@ -2926,6 +2926,24 @@ only, §8.1).
   vendor account group the member is not usable and reports a `credits` block that
   frees at the reset date (§12), and the group moves on to its next member. The block
   lifts with the next snapshot that shows credits again or when the reset date passes.
+- When the vendor step skipped at least one such account (on its own or as a group
+  member) and the request then finds no route anywhere, the answer is **`429`
+  `vendor_account.credits_exhausted`** instead of `404` `routing.no_model_route`
+  (`routing.VendorCreditsExhaustedError`, #481): a used-up allowance is a temporary
+  limit, not a missing model. Only the final no-route answer changes, never the
+  routing order: another account, a group member or a self-hosted route that serves
+  the name still wins, and a model no account serves still gets the `404`. The
+  answer carries the **earliest known reset** of the skipped accounts (their
+  `spend_reset_at`): `Retry-After` with the seconds until it (rounded up, at least 1)
+  and the reset in RFC 3339 (UTC) in the error message; with no known reset there is
+  no `Retry-After` and the message says the reset is not known yet. `X-Should-Retry:
+  false` is always set, since a retry before the reset cannot help. The body is the
+  gateway's ordinary error envelope (`{"error":{"code","message"}}`) on every inference
+  path, the OpenAI and Anthropic dialects alike; `/v1/messages` and `/v1/responses`
+  answer it already on the native-passthrough resolve, so a client body the translate
+  path cannot parse still gets the `429`. It is recorded as a usage row with that code
+  and status, and the portal chat shows its own label for it. A probe resolve (§12.4)
+  and a request that skips vendor accounts keep `routing.no_model_route`.
 - With the switch on the account keeps serving while GitHub permits overage, and the
   usage card shows the overage count. A cap, if wanted, is an ordinary §5.7 cost limit
   in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the
@@ -4115,7 +4133,9 @@ already tried is never retried, and a blocked one is not substituted.
 
 **No usable member.** If no member passes rules 1 to 3 (every share revoked, account disabled, subscription
 switched off or model missing), the group does **not serve** the name and resolution continues as if the group were
-unknown: the next group, then the own and shared accounts and the standard path, never a `500`.
+unknown: the next group, then the own and shared accounts and the standard path, never a `500`. A Copilot member
+whose included credits are used up is not usable either and is never the all-blocked fallback; when nothing else
+then serves the name, the request gets `429` `vendor_account.credits_exhausted` with the earliest reset (§5.8).
 
 **A usage pull is requested** for every usable member blocked by a threshold whose reset time is unknown, through
 the `routing.VendorUsagePuller` seam (§12.5); the call is a cheap in-memory check and never blocks the resolve.

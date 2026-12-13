@@ -425,9 +425,12 @@ func (s *Server) tryProxyNative(w http.ResponseWriter, r *http.Request, token *a
 		// surface the 503 here rather than returning false, otherwise the translate path
 		// would re-resolve and WAIT on the queue a second time (up to 2x the timeout). We
 		// record it exactly like the translate error path so the usage row + capture are
-		// consistent. Mark the request handled (true).
-		if errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {
-			slog.Warn("native passthrough admission rejected", "path", r.URL.Path, "api_flavor", apiFlavor, "model", model, "code", completionErrorCode(err), "status", completionHTTPStatus(err))
+		// consistent. Mark the request handled (true). A Copilot credits refusal
+		// (routing.VendorCreditsExhaustedError, #481) is terminal the same way: the
+		// translate path would only resolve and refuse again, and a rich Codex/Claude
+		// body it cannot parse would turn the 429 into a 400.
+		if _, credits := vendorCreditsExhausted(err); credits || errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {
+			slog.Warn("native passthrough refused at resolve", "path", r.URL.Path, "api_flavor", apiFlavor, "model", model, "code", completionErrorCode(err), "status", completionHTTPStatus(err))
 			s.failPassthrough(w, r, pr, start, routing.Target{}, err)
 			return true
 		}
