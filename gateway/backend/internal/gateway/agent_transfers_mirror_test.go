@@ -537,7 +537,7 @@ func TestMirrorSyncReportBounds(t *testing.T) {
 	}
 	long := res(strings.Repeat("p", portal.MaxMirrorSyncPeerIDLen+1))
 	longCode := res("srv_b")
-	longCode.Code = strings.Repeat("c", portal.MaxMirrorSyncPeerIDLen+1)
+	longCode.Code = strings.Repeat("c", portal.MaxMirrorSyncCodeLen+1)
 	got = report(portal.AgentMirrorReport{Fills: fills, Sync: []portal.AgentMirrorSyncResult{res("srv_ok"), long, longCode}})
 	if got == nil || len(got.Fills) != 1 || len(got.Sync) != 1 || got.Sync[0].PeerServerID != "srv_ok" {
 		t.Fatalf("over-long fields: only those results go: %+v", got)

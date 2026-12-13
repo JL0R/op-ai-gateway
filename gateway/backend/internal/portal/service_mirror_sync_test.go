@@ -164,10 +164,11 @@ func TestStorageMirrorSyncHiddenRowOrder(t *testing.T) {
 	m.features["srv_aaa"] = []string{AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorSync}
 	m.serve(t, "srv_aaa", true, StorageMirrorSourceRequest{SourceID: pypi.ID})
 	t0 := m.e.now
-	// started_at order is the reverse of the id order; both is visible.
+	// started_at order is the reverse of the id and name order (srv_aaa/aaa
+	// sort before srv_st2), so an order by either fails; both is visible.
 	m.svc.recordMirrorSyncResults(m.st.ID, []AgentMirrorSyncResult{
-		syncResult("pypi", m.st2.ID, "done", t0.Add(3*time.Second)),
-		syncResult("pypi", "srv_aaa", "done", t0.Add(1*time.Second)),
+		syncResult("pypi", m.st2.ID, "done", t0.Add(1*time.Second)),
+		syncResult("pypi", "srv_aaa", "done", t0.Add(3*time.Second)),
 		syncResult("pypi", m.both.ID, "done", t0.Add(9*time.Second)),
 	})
 	names := syncNames(m)

@@ -285,8 +285,9 @@ type AgentMirrorClientSectionDTO struct {
 	Sources         []AgentMirrorRouteSourceDTO `json:"sources"`
 }
 
-// AgentMirrorReport is the mirror's upward state: the prefill runs, fills and
-// cache deletes still in the document.
+// AgentMirrorReport is the mirror's upward state: the prefill runs, fills,
+// cache deletes and cache lists still in the document, and the storage
+// server's latest sync passes.
 type AgentMirrorReport struct {
 	Prefill      []AgentMirrorPrefillResult     `json:"prefill"`
 	Fills        []AgentMirrorFillResult        `json:"fills"`

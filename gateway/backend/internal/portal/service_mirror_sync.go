@@ -18,9 +18,13 @@ import (
 // The records of a deleted reporting server stay until a restart (at most 64
 // of them; they are never shown, as no server reads them).
 
-// MaxMirrorSyncPeerIDLen bounds a sync result's peer server id and code in
-// bytes; the gateway package bounds the report with it, too.
+// MaxMirrorSyncPeerIDLen bounds a sync result's peer server id in bytes;
+// the gateway package bounds the report with it, too.
 const MaxMirrorSyncPeerIDLen = 64
+
+// MaxMirrorSyncCodeLen bounds a sync result's code in bytes (the length
+// mirrorSyncCodeRE allows); the gateway package bounds the report with it.
+const MaxMirrorSyncCodeLen = 64
 
 const (
 	// maxMirrorSyncRecords bounds the records kept per server.
@@ -32,7 +36,8 @@ const (
 	mirrorSyncStaleAfter = 120 * time.Second
 )
 
-// mirrorSyncCodeRE is the code form of a sync result.
+// mirrorSyncCodeRE is the code form of a sync result (at most
+// MaxMirrorSyncCodeLen bytes).
 var mirrorSyncCodeRE = regexp.MustCompile(`^[a-z0-9_.]{0,64}$`)
 
 // mirrorSyncRecord is the latest result of one (source, peer) with the
