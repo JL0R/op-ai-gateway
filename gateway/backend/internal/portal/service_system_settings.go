@@ -987,6 +987,10 @@ type SystemSettingsDTO struct {
 	// minimal_client_version exceeds it, so raise it when OpenAI releases a newer
 	// Codex app and a new model is missing from discovery.
 	VendorOpenAICodexClientVersion string `json:"vendor_openai_codex_client_version"`
+	// VendorCopilotEditorVersion is the "<vscode>/<copilot-chat>" version pair every
+	// GitHub Copilot request announces (for example "1.150.0/0.78.0"); empty = the
+	// built-in defaults. VERIFY-LIVE: Copilot rejects a version it considers too old.
+	VendorCopilotEditorVersion string `json:"vendor_copilot_editor_version"`
 
 	// Energy-attribution defaults (purely additive — no engine consumes these
 	// yet; a later phase falls back to them when a per-mapping/per-server
@@ -1174,6 +1178,11 @@ type UpdateSystemSettingsRequest struct {
 	// (digit first, [0-9A-Za-z._+-], at most 64 characters) or the write is rejected
 	// with ErrVendorOpenAICodexClientVersionInvalid.
 	VendorOpenAICodexClientVersion *string `json:"vendor_openai_codex_client_version"`
+	// VendorCopilotEditorVersion: nil = keep the stored value. Trimmed; blank resets
+	// to the built-in defaults; otherwise "<vscode>/<copilot-chat>" (both
+	// version-shaped, at most 64 bytes) or the write is rejected with
+	// ErrVendorCopilotEditorVersionInvalid.
+	VendorCopilotEditorVersion *string `json:"vendor_copilot_editor_version"`
 
 	// Energy-attribution defaults; nil = keep the stored value. Must be >= 0
 	// when set (0 resets to "unset / no default").
@@ -1722,6 +1731,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
 			dto.VendorAccountRoutingMode = VendorAccountRoutingMode(values)
 			dto.VendorOpenAICodexClientVersion = VendorOpenAICodexClientVersion(values)
+			dto.VendorCopilotEditorVersion = VendorCopilotEditorVersion(values)
 
 			dto.EnergyDefaultPricePerKwh = EnergyDefaultPricePerKwh(values)
 			dto.EnergyDefaultPue = EnergyDefaultPue(values)
@@ -1947,6 +1957,13 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, ErrVendorOpenAICodexClientVersionInvalid
 		}
 		writes = append(writes, settingWrite{vendorOpenAICodexClientVersionKey, version})
+	}
+	if req.VendorCopilotEditorVersion != nil {
+		version := strings.TrimSpace(*req.VendorCopilotEditorVersion)
+		if _, _, ok := parseVendorCopilotEditorVersion(version); version != "" && !ok {
+			return SystemSettingsDTO{}, ErrVendorCopilotEditorVersionInvalid
+		}
+		writes = append(writes, settingWrite{vendorCopilotEditorVersionKey, version})
 	}
 	if req.EnergyDefaultPricePerKwh != nil {
 		if err := validateEnergyDefault(*req.EnergyDefaultPricePerKwh); err != nil {

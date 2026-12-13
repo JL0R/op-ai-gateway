@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// Device-code connect: the OPTIONAL second way to attach an OpenAI (Codex)
-// ChatGPT subscription, alongside the code-paste flow in
+// Device-code connect: the OPTIONAL second way to attach an OpenAI (Codex) or GitHub Copilot
+// subscription, alongside the code-paste flow in
 // service_vendor_connect.go. Unlike code-paste it needs no browser callback the
 // gateway can see, so it works for a REMOTE gateway too: begin shows the user a
 // short code and a verification page, the user approves it in any browser, and
@@ -27,7 +27,8 @@ import (
 //     repeatedly until it reports connected.
 //
 // The whole vendor OAuth path is reverse-engineered and experimental -- see
-// internal/vendorauth. This flow is OpenAI-only (Anthropic has no device login).
+// internal/vendorauth. This flow serves OpenAI and GitHub Copilot (Anthropic has
+// no device login).
 
 // vendorDeviceConnectPendingTTL is how long a begun device connect waits for the
 // user to approve the code at the vendor before the pending entry is dropped. The
@@ -38,17 +39,40 @@ const vendorDeviceConnectPendingTTL = 15 * time.Minute
 // holds only what a poll needs: the vendor's device_auth_id and the user_code to
 // present back on each poll. There is no PKCE secret here -- the device flow's
 // code_verifier is minted by the vendor and only arrives with the authorization.
+//
+// A GitHub Copilot entry carries the RFC 8628 device_code (deviceCode) instead, plus
+// the poll schedule: interval is the current poll interval (GitHub's, raised by 5 s
+// on every slow_down) and a poll before nextPollAt is answered without an upstream
+// call.
 type pendingVendorDeviceConnect struct {
+	vendor       string
 	deviceAuthID string
 	userCode     string
-	createdAt    time.Time
+	deviceCode   string
+	// githubToken is the GitHub token a Copilot poll already received while its
+	// token exchange failed transiently; the next poll retries the exchange with it
+	// instead of polling GitHub again (the device code is spent). Memory only: never
+	// logged, returned or stored.
+	githubToken string
+	interval    time.Duration
+	nextPollAt  time.Time
+	createdAt   time.Time
+}
+
+// key identifies the entry for clear/schedule: the Copilot device_code or the
+// OpenAI device_auth_id.
+func (p pendingVendorDeviceConnect) key() string {
+	if p.deviceCode != "" {
+		return p.deviceCode
+	}
+	return p.deviceAuthID
 }
 
 // vendorDeviceConnectState is the device flow's short-lived in-memory state. Like
 // vendorConnectState the entries are deliberately NOT persisted: a restart that
 // loses one costs the user a restart of the connect, nothing more. It holds no
-// endpoints or http client of its own -- the device methods read the OpenAI
-// endpoints and client from Service.vendorConnect. Held as a single non-pointer
+// endpoints or http client of its own -- the device methods read the OpenAI or Copilot
+// endpoints and the client from Service.vendorConnect. Held as a single non-pointer
 // field (Service.vendorDeviceConnect); Service is always used via pointer, so mu
 // is never copied.
 type vendorDeviceConnectState struct {
@@ -96,8 +120,45 @@ func (c *vendorDeviceConnectState) get(accountID string, now time.Time) (pending
 func (c *vendorDeviceConnectState) clear(accountID, deviceAuthID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if p, ok := c.pending[accountID]; ok && p.deviceAuthID == deviceAuthID {
+	if p, ok := c.pending[accountID]; ok && p.key() == deviceAuthID {
 		delete(c.pending, accountID)
+	}
+}
+
+// reserve is the poll slot gate: under the mutex it returns accountID's live entry
+// (still the one identified by key) and, when its nextPollAt has passed, books the
+// next slot one interval ahead and reports true. Two concurrent polls therefore
+// cannot both go upstream: the loser gets false and answers "not yet" itself.
+func (c *vendorDeviceConnectState) reserve(accountID, key string, now time.Time) (pendingVendorDeviceConnect, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.pending[accountID]
+	if !ok || p.key() != key || now.Before(p.nextPollAt) {
+		return pendingVendorDeviceConnect{}, false
+	}
+	p.nextPollAt = now.Add(p.interval)
+	c.pending[accountID] = p
+	return p, true
+}
+
+// holdGitHubToken keeps a received GitHub token on the entry for an exchange retry.
+func (c *vendorDeviceConnectState) holdGitHubToken(accountID, key, githubToken string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.pending[accountID]; ok && p.key() == key {
+		p.githubToken = githubToken
+		c.pending[accountID] = p
+	}
+}
+
+// reschedule sets the poll interval and next allowed poll time of accountID's
+// entry, but only while it is still the one identified by key.
+func (c *vendorDeviceConnectState) reschedule(accountID, key string, interval time.Duration, nextPollAt time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.pending[accountID]; ok && p.key() == key {
+		p.interval, p.nextPollAt = interval, nextPollAt
+		c.pending[accountID] = p
 	}
 }
 
@@ -113,8 +174,8 @@ func vendorDeviceConnectExpired(p pendingVendorDeviceConnect, now time.Time) boo
 }
 
 // deviceConnectableVendorAccount is connectableVendorAccount (master flag +
-// credential gate + subscription-only) plus the device flow's OpenAI-only gate: a
-// subscription account of any other vendor is ErrVendorAccountDeviceUnsupported.
+// credential gate + subscription-only) plus the device flow's OpenAI/Copilot-only
+// gate: a subscription account of any other vendor is ErrVendorAccountDeviceUnsupported.
 // The checks run flag -> credential gate -> subscription -> vendor, so a disabled
 // module is a 409, a stranger a 404, a CM of a `shared` account a 403, and a wrong
 // auth type or vendor a 400.
@@ -123,7 +184,7 @@ func (s *Service) deviceConnectableVendorAccount(ctx context.Context, principal 
 	if err != nil {
 		return routing.VendorAccount{}, err
 	}
-	if acc.Vendor != routing.VendorOpenAI {
+	if acc.Vendor != routing.VendorOpenAI && !routing.IsCopilotVendor(acc.Vendor) {
 		return routing.VendorAccount{}, ErrVendorAccountDeviceUnsupported
 	}
 	return acc, nil
@@ -156,7 +217,7 @@ func (s *Service) terminalDeviceError(accountID, deviceAuthID string, err error)
 	return mapped
 }
 
-// BeginVendorAccountDeviceConnect starts the Codex device login for an OpenAI
+// BeginVendorAccountDeviceConnect starts the device login (Codex for OpenAI, GitHub for Copilot) for a
 // subscription account and returns the user_code plus the verification page URL
 // for the UI to display. It runs the pre-flight seal probe first, so a store that
 // could not seal the eventual token set (a keyless disk store) fails here with
@@ -164,7 +225,7 @@ func (s *Service) terminalDeviceError(accountID, deviceAuthID string, err error)
 // user approves anything. A fresh begin replaces any previous pending entry for
 // the account. A vendor refusal is ErrVendorAccountConnectRejected, any other
 // vendor failure ErrVendorAccountConnectUpstream. Credential gate (owner, or a CM
-// of a `full` account); OpenAI-only; ErrVendorAccountsDisabled while the master flag
+// of a `full` account); OpenAI and GitHub Copilot only; ErrVendorAccountsDisabled while the master flag
 // is off and ErrVendorSubscriptionsDisabled while vendor_subscriptions_enabled is
 // off.
 func (s *Service) BeginVendorAccountDeviceConnect(ctx context.Context, principal auth.Token, accountID string) (userCode, verificationURL string, err error) {
@@ -175,6 +236,9 @@ func (s *Service) BeginVendorAccountDeviceConnect(ctx context.Context, principal
 	if err := s.requireVendorTokensSealable(); err != nil {
 		return "", "", err
 	}
+	if routing.IsCopilotVendor(acc.Vendor) {
+		return s.beginCopilotDeviceConnect(ctx, acc)
+	}
 	// The poll interval the vendor suggests is deliberately not surfaced: the
 	// frontend owns the poll cadence (it calls the poll endpoint, not this package).
 	deviceAuthID, code, verificationURL, _, err := vendorauth.OpenAIDeviceStart(ctx, s.vendorConnect.client, s.vendorConnect.openai)
@@ -183,6 +247,7 @@ func (s *Service) BeginVendorAccountDeviceConnect(ctx context.Context, principal
 	}
 	now := s.clock()
 	s.vendorDeviceConnect.put(acc.ID, pendingVendorDeviceConnect{
+		vendor:       acc.Vendor,
 		deviceAuthID: deviceAuthID,
 		userCode:     code,
 		createdAt:    now,
@@ -204,7 +269,7 @@ func (s *Service) BeginVendorAccountDeviceConnect(ctx context.Context, principal
 // a best-effort model discovery (see ConnectVendorAccountImport) before it
 // answers; it never fails the connect. The response never carries a token.
 // Credential gate (owner, or a CM of a `full` account), checked again after the
-// vendor round trips; OpenAI-only; ErrVendorAccountsDisabled while the master flag
+// vendor round trips; OpenAI and GitHub Copilot only; ErrVendorAccountsDisabled while the master flag
 // is off and ErrVendorSubscriptionsDisabled while vendor_subscriptions_enabled is
 // off.
 func (s *Service) PollVendorAccountDeviceConnect(ctx context.Context, principal auth.Token, accountID string) (connected bool, err error) {
@@ -213,8 +278,11 @@ func (s *Service) PollVendorAccountDeviceConnect(ctx context.Context, principal 
 		return false, err
 	}
 	pending, ok := s.vendorDeviceConnect.get(acc.ID, s.clock())
-	if !ok {
+	if !ok || pending.vendor != acc.Vendor {
 		return false, ErrVendorAccountDeviceConnectState
+	}
+	if routing.IsCopilotVendor(acc.Vendor) {
+		return s.pollCopilotDeviceConnect(ctx, principal, accountID, acc, pending)
 	}
 	// The authorization code a successful poll returns is single-use, so make sure
 	// the result can be sealed before the poll might spend it. A keyless store fails

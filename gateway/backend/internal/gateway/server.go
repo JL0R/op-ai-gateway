@@ -962,6 +962,13 @@ type Server struct {
 	// Kept separate from vendorAnthropicEndpoints so an OpenAI refresh token is
 	// NEVER sent to the Anthropic token endpoint, and vice versa.
 	vendorOpenAIEndpoints vendorauth.Endpoints
+
+	// vendorCopilotEndpoints are the GitHub endpoints a GitHub Copilot account's
+	// bearer is re-exchanged against at dispatch. Left zero it falls back to
+	// vendorauth.DefaultCopilotEndpoints() (copilotRefreshEndpoints); a test
+	// overrides TokenExchangeURL to an httptest server. The GitHub token goes only
+	// to these endpoints.
+	vendorCopilotEndpoints vendorauth.CopilotEndpoints
 }
 
 // portalProvisioningGate adapts portal.API's AllowedServerIDs onto the
@@ -2561,20 +2568,25 @@ const vendorTokenRefreshBuffer = 2 * time.Minute
 // subscriptionAuthCtx resolves (and refreshes when stale) the OAuth bearer for a
 // subscription target's vendor account and threads it — plus the target's static
 // extra headers (Anthropic: anthropic-version/anthropic-beta; OpenAI: OpenAI-Beta/
-// originator) — onto ctx. For an OpenAI subscription target it ALSO attaches the
-// per-account chatgpt-account-id header the ChatGPT backend needs, resolved from
-// the sealed tokens alongside the bearer. Fail-open: on any failure the request
-// proceeds WITHOUT a bearer (the upstream 401/403s) rather than crashing; a refresh
-// REJECTION additionally flips the account to needs_reconnect. The static headers
-// are attached even when no bearer is available, so the upstream's error is about
-// auth, not a missing API version; they carry no secret.
+// originator) — onto ctx. For an OpenAI subscription target (target.Vendor
+// VendorOpenAI) it ALSO attaches the per-account chatgpt-account-id header the
+// ChatGPT backend needs, resolved from the sealed tokens alongside the bearer.
+// Fail-open: on any failure the request proceeds WITHOUT a bearer (the upstream
+// 401/403s) rather than crashing; a refresh REJECTION additionally flips the
+// account to needs_reconnect. The static headers are attached even when no bearer
+// is available, so the upstream's error is about auth, not a missing API version;
+// they carry no secret. A GitHub Copilot target is the exception: it has no host
+// of its own and fails CLOSED (copilotAuthCtx).
 func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target) context.Context {
-	access, accountID, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
+	if target.Vendor == routing.VendorGitHubCopilot {
+		return s.copilotAuthCtx(ctx, target)
+	}
+	access, accountID, _, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
 	if !ok {
 		return provider.WithUpstreamAuthHeaders(ctx, "", "", target.ExtraHeaders)
 	}
 	extra := target.ExtraHeaders
-	if routing.IsOpenAIVendorProvider(target.Provider) {
+	if target.Vendor == routing.VendorOpenAI {
 		// COPY the shared target map before adding the per-account header — the
 		// resolved Target (and its ExtraHeaders) is shared across requests and must
 		// never be mutated. An empty account id is fail-open: the request goes
@@ -2587,6 +2599,40 @@ func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target)
 		}
 	}
 	return provider.WithUpstreamAuthHeaders(ctx, "", access, extra)
+}
+
+// copilotAuthCtx threads a GitHub Copilot target's credential onto ctx: the
+// account's Copilot bearer together with the account's validated API host as the
+// endpoint override (the target has no endpoint of its own; the provider
+// Multiplexer dispatches it to that host only), and the Copilot headers -- the
+// static set at the operator's editor/plugin versions (copilotHeaders, which win
+// over the routing defaults the target carries), an X-Request-Id and the
+// X-Initiator the handler put on ctx (withCopilotInitiator). The X-Request-Id is
+// minted once per dispatch context, i.e. per attempt: every re-selection and
+// failover builds a new context and so a new id. It would repeat only if a
+// provider client retried inside one call on the same ctx, which no client does
+// for a vendor target today (the OpenAI-compatible client's one retry is for
+// live-progress upstreams only). The Copilot headers
+// are laid over the target's ExtraHeaders, so a client-supplied entry there (the
+// forwarded anthropic-beta) never replaces one of them, and the bearer is set
+// after every extra header, so nothing replaces it either.
+//
+// Fail CLOSED: when no bearer and host can be resolved (the account needs
+// reconnecting, the re-exchange failed, or the stored host is not a Copilot host)
+// ctx gets a fresh value with neither -- replacing any credential or host it held
+// -- and the Multiplexer refuses the target with
+// provider.ErrUpstreamCredentialUnavailable before anything is dialed.
+func (s *Server) copilotAuthCtx(ctx context.Context, target routing.Target) context.Context {
+	headers := overlayHeaders(target.ExtraHeaders, s.copilotHeaders(ctx).Static())
+	bearer, _, host, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
+	if !ok || host == "" {
+		return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", "", headers), "")
+	}
+	headers = overlayHeaders(headers, map[string]string{
+		"X-Request-Id": newCopilotRequestID(),
+		"X-Initiator":  copilotInitiatorFromContext(ctx),
+	})
+	return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", bearer, headers), host)
 }
 
 // copyStringMap returns a shallow copy of m (nil → a fresh empty map, so the
@@ -2603,7 +2649,9 @@ func copyStringMap(m map[string]string) map[string]string {
 // resolveSubscriptionBearer loads accountID's sealed OAuth tokens, refreshes them
 // under the PER-ACCOUNT lock when they are near expiry, persists the resealed
 // blob through the narrow writer when they changed, and returns the usable access
-// token plus the account id (the chatgpt-account-id an OpenAI target sends). ok is
+// token plus the account id (the chatgpt-account-id an OpenAI target sends) and,
+// for a GitHub Copilot account only, the validated API host to send to (empty for
+// every other vendor). ok is
 // false (and no bearer is served) on every failure; a refresh rejection also marks
 // the account needs_reconnect. The refresh is VENDOR-AWARE — the Anthropic token
 // goes only to the Anthropic token endpoint and the OpenAI token only to the
@@ -2614,9 +2662,9 @@ func copyStringMap(m map[string]string) map[string]string {
 // default log level is info, and a subscription account that stops serving must
 // leave a trace -- naming only the account id and a token-free error; the other
 // no-bearer cases (account lookup, token open, unknown vendor) stay at Debug.
-func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string) (string, string, bool) {
+func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string) (bearer, accountIDHeader, apiHost string, ok bool) {
 	if s.Routes == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	unlock := s.lockVendorAccount(accountID)
 	defer unlock()
@@ -2624,37 +2672,34 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	acc, err := s.Routes.VendorAccountByID(ctx, accountID)
 	if err != nil {
 		slog.Debug("subscription account lookup failed; proceeding without bearer", "account", accountID, "err", err)
-		return "", "", false
+		return "", "", "", false
 	}
 	ts, err := vendorauth.OpenTokenSet(s.Cipher, acc.OAuthTokens)
 	if err != nil {
 		// A redacted log only — never the sealed blob or any token field.
 		slog.Debug("subscription token open failed; proceeding without bearer", "account", accountID)
-		return "", "", false
+		return "", "", "", false
 	}
 	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, acc, ts)
-	if errors.Is(err, errUnknownSubscriptionVendor) {
-		slog.Debug("subscription account has an unknown vendor; proceeding without bearer", "account", accountID, "vendor", acc.Vendor)
-		return "", "", false
-	}
-	if err != nil {
-		if errors.Is(err, vendorauth.ErrAuthRejected) {
-			// The refresh token is dead: the account must be reconnected. Flip the
-			// status (narrow writer) and serve no bearer, so the request fails cleanly.
-			if serr := s.Routes.SetVendorAccountStatus(ctx, accountID, routing.VendorAccountStatusNeedsReconnect); serr != nil {
-				slog.Warn("mark subscription account needs_reconnect failed", "account", accountID, "err", serr)
-			}
-			slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
-			return "", "", false
-		}
-		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
-		return "", "", false
+	if !s.subscriptionRefreshUsable(ctx, acc, err) {
+		return "", "", "", false
 	}
 	if changed {
 		s.persistRefreshedSubscriptionTokens(ctx, accountID, fresh)
 	}
 	if fresh.AccessToken == "" {
-		return "", "", false
+		return "", "", "", false
+	}
+	if routing.IsCopilotVendor(acc.Vendor) {
+		// Senders never trust a stored API host: whatever the set holds (stored or
+		// just exchanged) is re-validated, and a foreign one serves nothing. The
+		// account stays active: it is not the credentials that are wrong.
+		host, valid := vendorauth.ValidCopilotAPIHost(fresh.APIHost)
+		if !valid {
+			slog.Warn("copilot account has an API host that is not a Copilot host; proceeding without bearer", "account", accountID)
+			return "", "", "", false
+		}
+		return fresh.AccessToken, "", host, true
 	}
 	// The account id (sent as chatgpt-account-id for an OpenAI target) comes from
 	// the token set; when a refresh response omitted it, fall back to the claim
@@ -2666,11 +2711,34 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	if accID == "" {
 		accID = portal.OpenAIAccountIDClaim(fresh.AccessToken)
 	}
-	return fresh.AccessToken, accID, true
+	return fresh.AccessToken, accID, "", true
 }
 
-// errUnknownSubscriptionVendor marks a subscription account whose vendor is neither
-// OpenAI nor Anthropic. refreshSubscriptionTokenSet fails closed with it so the
+// subscriptionRefreshUsable reports whether the outcome err of
+// refreshSubscriptionTokenSet for acc leaves a bearer to serve, logging and (for
+// a rejected refresh) marking the account needs_reconnect on a failure.
+func (s *Server) subscriptionRefreshUsable(ctx context.Context, acc routing.VendorAccount, err error) bool {
+	accountID := acc.ID
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errUnknownSubscriptionVendor):
+		slog.Debug("subscription account has an unknown vendor; proceeding without bearer", "account", accountID, "vendor", acc.Vendor)
+	case errors.Is(err, vendorauth.ErrAuthRejected) || errors.Is(err, vendorauth.ErrCopilotNoSeat):
+		// The refresh token is dead: the account must be reconnected. Flip the
+		// status (narrow writer) and serve no bearer, so the request fails cleanly.
+		if serr := s.Routes.SetVendorAccountStatus(ctx, accountID, routing.VendorAccountStatusNeedsReconnect); serr != nil {
+			slog.Warn("mark subscription account needs_reconnect failed", "account", accountID, "err", serr)
+		}
+		slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
+	default:
+		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
+	}
+	return false
+}
+
+// errUnknownSubscriptionVendor marks a subscription account whose vendor is none of
+// OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet fails closed with it so the
 // caller logs the unknown vendor at Debug and serves no bearer, rather than the
 // generic refresh-failure Warn.
 var errUnknownSubscriptionVendor = errors.New("subscription account has an unknown vendor")
@@ -2686,6 +2754,8 @@ func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, acc routing.Ve
 		return vendorauth.EnsureFreshOpenAI(ctx, nil, s.openAIRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorAnthropic:
 		return vendorauth.EnsureFresh(ctx, nil, s.anthropicRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
+	case routing.VendorGitHubCopilot:
+		return vendorauth.EnsureFreshCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts, vendorTokenRefreshBuffer)
 	default:
 		return vendorauth.TokenSet{}, false, errUnknownSubscriptionVendor
 	}
@@ -2744,6 +2814,24 @@ func (s *Server) openAIRefreshEndpoints() vendorauth.Endpoints {
 		return vendorauth.DefaultOpenAIEndpoints()
 	}
 	return s.vendorOpenAIEndpoints
+}
+
+// copilotRefreshEndpoints returns the GitHub endpoints used to re-exchange a
+// Copilot bearer, defaulting to the live ones when unset.
+func (s *Server) copilotRefreshEndpoints() vendorauth.CopilotEndpoints {
+	if s.vendorCopilotEndpoints.TokenExchangeURL == "" {
+		return vendorauth.DefaultCopilotEndpoints()
+	}
+	return s.vendorCopilotEndpoints
+}
+
+// copilotHeaders is the operator-set Copilot editor/plugin version pair when the
+// portal is wired, else the vendorauth defaults.
+func (s *Server) copilotHeaders(ctx context.Context) vendorauth.CopilotHeaders {
+	if s.Portal == nil {
+		return vendorauth.CopilotHeaders{}
+	}
+	return s.Portal.VendorCopilotHeaders(ctx)
 }
 
 // serverName resolves a routing target's server ID to its human-readable

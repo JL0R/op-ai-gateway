@@ -300,20 +300,21 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 	existing := existingNamesForFlavor(views, idx, overlay, flavor)
 	// Fold in the token's vendor-account models (its principal's own and the shared
 	// ones it can route to) under the token-effective
-	// prefix (vendorModelFlavorSets → routing.TokenVendorPrefix, the same source
+	// prefix (vendorModelListing → routing.TokenVendorPrefix, the same source
 	// /v1/models and the resolver use, so a listed name equals a routable name).
 	// A model the resolver will dispatch for this token is reachable, so the
 	// unknown-model redirect must see it as callable and existing — otherwise it
 	// treats a routable vendor model (e.g. a bare name served under an empty
 	// prefix override) as unknown and reroutes it to the fallback. The server
 	// composition above cannot carry these: vendor-account models are not mapping
-	// views. vendorModelFlavorSets returns nil unless the vendor-accounts flag is
+	// views. vendorModelListing returns nothing unless the vendor-accounts flag is
 	// on, the principal is a user and a routing store is wired, so this is a
 	// no-op for every token with no vendor access. A vendor read error leaves the
 	// set nil or partial and is not acted on here (the completeness flag is for the
 	// generated-alias derivation, which fails closed on it); that is this fold's
 	// unchanged, best-effort behavior.
-	vendor, _ := s.vendorModelFlavorSets(ctx, token)
+	vendorListing, _ := s.vendorModelListing(ctx, token)
+	vendor := vendorListing.flavors
 	for name, flavors := range vendor {
 		if _, ok := flavors[flavor]; !ok {
 			continue
@@ -326,6 +327,7 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 		return emptyModelOffering()
 	}
 	addVendorDecisionCandidates(capable, callable, vendor, flavor, required)
+	addVendorImageCandidates(capable, callable, vendorListing, flavor, required)
 	return ModelOffering{
 		Callable: callable,
 		Capable:  capable,
@@ -341,10 +343,13 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 // request the resolver opts into the vendor path (ADR-100), and such a model is
 // served by either decision endpoint, so it is a redirect candidate for both.
 // capableNames cannot see it, because it folds mapping views and a vendor model
-// has none. Every other flavor or list adds nothing, as the resolver serves
-// none of them from a vendor account. Like the listing's flags
-// (overlayVendorDecisionFlags) it is ORed in, also for a name a self-hosted
-// model shares.
+// has none. That holds for a GitHub Copilot decision row too: a /v1/decisions
+// row serves /v1/systemone by translation and a /v1/systemone row serves
+// /v1/decisions by translation (routing's copilotDecisionTarget), so either is
+// a candidate for both endpoints. Every other flavor or list adds nothing, as
+// the resolver serves none of them from a vendor account. Like the listing's
+// flags (overlayVendorDecisionFlags) it is ORed in, also for a name a
+// self-hosted model shares.
 func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor map[string]map[string]struct{}, flavor string, required []string) {
 	if flavor != routing.APIFlavorDecisions || len(required) != 1 || required[0] != routing.CapabilityAnyDecision {
 		return
@@ -353,6 +358,36 @@ func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor m
 		if _, ok := flavors[routing.APIFlavorDecisions]; !ok {
 			continue
 		}
+		if _, ok := callable[name]; ok {
+			capable[name] = struct{}{}
+		}
+	}
+}
+
+// addVendorImageCandidates is addVendorDecisionCandidates' images twin: it adds
+// to capable the callable vendor image models for an images request -- flavor
+// is openai_images and required is exactly [image] (a generation) or
+// [image_edit] (an edit), the requests the resolver opts into the vendor path
+// (routing's isVendorImagesRequest) -- whose row serves that capability
+// (vendor.image, vendor.imageEdit: routing.IsVendorImageModel, a GitHub
+// Copilot row listing the endpoint). capableNames cannot see them, because it
+// folds mapping views and a vendor model has none. Every other flavor or list
+// adds nothing. Like the listing's flags (overlayVendorImageFlags) it is ORed
+// in, also for a name a self-hosted model shares.
+func addVendorImageCandidates(capable, callable map[string]struct{}, vendor vendorListing, flavor string, required []string) {
+	if flavor != routing.APIFlavorOpenAIImages || len(required) != 1 {
+		return
+	}
+	var serves map[string]bool
+	switch required[0] {
+	case routing.CapabilityImage:
+		serves = vendor.image
+	case routing.CapabilityImageEdit:
+		serves = vendor.imageEdit
+	default:
+		return
+	}
+	for name := range serves {
 		if _, ok := callable[name]; ok {
 			capable[name] = struct{}{}
 		}

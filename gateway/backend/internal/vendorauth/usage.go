@@ -73,6 +73,13 @@ type OpenAISubscriptionUsage struct {
 	// CreditStatus is the credit state the credits flags report: "unlimited",
 	// "has_credits" or "none", or "" when the vendor did not say.
 	CreditStatus string
+	// Overage is whether the vendor permits spending beyond the quota:
+	// "permitted", "not_permitted", or "" when unknown. Only GitHub Copilot
+	// reports it. (Same values as routing.VendorOverage*; vendorauth cannot
+	// import routing.)
+	Overage string
+	// OverageUsed is the vendor's raw overage-count string, or "" when unknown.
+	OverageUsed string
 }
 
 const (

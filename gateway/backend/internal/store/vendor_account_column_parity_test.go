@@ -81,8 +81,10 @@ func TestConformanceVendorAccountReadersAgreeOnEveryColumn(t *testing.T) {
 				DecisionEmulation: i == 2,
 				// Only row 0 turned the auto usage pull on (migration 122).
 				AutoUsageRefresh: i == 0,
-				CreatedAt:        now.Add(time.Duration(-10-i) * time.Minute),
-				UpdatedAt:        now.Add(time.Duration(-3-i) * time.Minute),
+				// Only row 1 opted in to billed overage (migration 136).
+				AllowOverage: i == 1,
+				CreatedAt:    now.Add(time.Duration(-10-i) * time.Minute),
+				UpdatedAt:    now.Add(time.Duration(-3-i) * time.Minute),
 			})
 		}
 		for _, acc := range want {
@@ -105,6 +107,9 @@ func TestConformanceVendorAccountReadersAgreeOnEveryColumn(t *testing.T) {
 			}
 			if err := s.SetVendorAccountAutoUsageRefresh(ctx, acc.ID, acc.AutoUsageRefresh); err != nil {
 				t.Fatalf("set auto usage refresh %s: %v", acc.ID, err)
+			}
+			if err := s.UpdateVendorAccountAllowOverage(ctx, acc.ID, acc.AllowOverage); err != nil {
+				t.Fatalf("set allow overage %s: %v", acc.ID, err)
 			}
 		}
 
@@ -187,7 +192,7 @@ func TestVendorAccountsSchemaColumnsAllCovered(t *testing.T) {
 		assertColumnCoverage(context.Background(), t, s, "vendor_accounts", columnCoverage{
 			bools: nil,
 			seeded: []string{
-				"api_key", "auth_type", "auto_usage_refresh", "base_url", "created_at", "decision_emulation", "id", "model_prefix", "name", "oauth_tokens",
+				"allow_overage", "api_key", "auth_type", "auto_usage_refresh", "base_url", "created_at", "decision_emulation", "id", "model_prefix", "name", "oauth_tokens",
 				"owner_user_id", "share_level", "share_usage_with_members", "status", "system_group_id", "updated_at", "vendor",
 			},
 			ignored: nil,

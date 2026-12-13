@@ -494,6 +494,7 @@ var vendorTargetMayBeZero = map[string]bool{
 	"DecisionsMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"SystemOneMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"VendorDecisionModel":         true, // set only on a decision request's target
+	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
 	"MessagesMode":                true, // zero == translate (the OpenAI shape has no messages passthrough)
@@ -524,6 +525,7 @@ var vendorAnthropicMessagesTargetMayBeZero = map[string]bool{
 	"DecisionsMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"SystemOneMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"VendorDecisionModel":         true, // set only on a decision request's target
+	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
 	"ResponsesMode":               true, // zero == translate; Anthropic has no Responses surface
@@ -552,6 +554,7 @@ var vendorOpenAICompatibleTargetMayBeZero = map[string]bool{
 	"DecisionsMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"SystemOneMode":               true, // only a decision request's target serves the decision endpoints (vendorDecisionTargetMayBeZero)
 	"VendorDecisionModel":         true, // set only on a decision request's target
+	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
 	"DecisionEmulated":            true, // only an OpenAI subscription account emulating decisions sets it (#380), never an api-key target
 	"ServerID":                    true, // a vendor target has no on-prem server
 	"ResponsesMode":               true, // zero == translate; the compat vendors never pass Responses through
@@ -576,6 +579,7 @@ var vendorOpenAICompatibleTargetMayBeZero = map[string]bool{
 // ResponsesMode is zero-OK (a decision request is no Responses request).
 var vendorDecisionTargetMayBeZero = map[string]bool{
 	"DecisionEmulated":            true, // the native ADR-100 decision target; emulation is subscription-only (#380)
+	"VendorSystemOneModel":        true, // api.openai.com has no System One endpoint; only a Copilot /v1/systemone row sets it
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member; an account-built target never carries it
 	"ServerID":                    true, // a vendor target has no on-prem server
 	"ResponsesMode":               true, // zero == translate; a decision request is no Responses request

@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway/internal/compat"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
+	"op-ai-gateway/internal/routing"
 	"strconv"
 	"strings"
 )
@@ -217,6 +218,12 @@ func decisionsInferenceUsage(u compat.DecisionsUsage) inference.Usage {
 // with its Content-Length, and recorded once, the capture holding the bytes the
 // client got. The memory exposure is that bound per in-flight request, paid
 // only by translated requests and tokens that opted into normalization.
+//
+// A GitHub Copilot target's body loses its top-level copilot_usage before
+// anything reads it (stripCopilotUsageField), as on the streaming relay's
+// copilotJSONFilter: the client never sees it, and the cost it states joins
+// the row's usage (provider.CopilotUsage.ApplyTo). The live decision answers
+// carry none, so the row then has no stated cost.
 func (s *Server) relayDecisionsResponse(w http.ResponseWriter, r *http.Request, ex nativeExchange, resp *provider.ProxyResponse, rw *decisionsRewrite) {
 	limit := s.decisionsBodyLimit()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -230,6 +237,10 @@ func (s *Server) relayDecisionsResponse(w http.ResponseWriter, r *http.Request, 
 		s.failDecisionsRelay(w, r, ex, resp, rw, rw.failCode(), "the decisions upstream's response is larger than the gateway buffers")
 		return
 	}
+	var stated copilotStatedUsage
+	if ex.target.Vendor == routing.VendorGitHubCopilot {
+		body, stated.usage, stated.ok = stripCopilotUsageField(body)
+	}
 	upstreamContentType := resp.Header.Get(contentTypeHeader)
 	if upstreamContentType == "" {
 		upstreamContentType = jsonContentType
@@ -239,15 +250,42 @@ func (s *Server) relayDecisionsResponse(w http.ResponseWriter, r *http.Request, 
 		if rw.translates() {
 			answer = decisionsAnswer{body: decisionsUpstreamErrorBody(rw.direction, resp.StatusCode, body), contentType: jsonContentType}
 		}
+		stated.applyTo(&answer.usage)
 		s.writeDecisionsAnswer(w, r, ex, resp, answer)
 		return
 	}
 	answer, err := rw.apply(body, upstreamContentType)
 	if err != nil {
-		s.failDecisionsTranslation(w, r, ex, resp, rw, body, err)
+		s.failDecisionsTranslation(w, r, ex, resp, rw, decisionsTranslationFailure{body: body, stated: stated, err: err})
 		return
 	}
+	stated.applyTo(&answer.usage)
 	s.writeDecisionsAnswer(w, r, ex, resp, answer)
+}
+
+// copilotStatedUsage is the copilot_usage a GitHub Copilot decision answer
+// stated, removed from its body by relayDecisionsResponse; ok is false when
+// there was none (or it did not parse).
+type copilotStatedUsage struct {
+	usage provider.CopilotUsage
+	ok    bool
+}
+
+// applyTo lays a stated usage onto dst (provider.CopilotUsage.ApplyTo); with
+// none it leaves dst unchanged.
+func (c copilotStatedUsage) applyTo(dst *inference.Usage) {
+	if c.ok {
+		c.usage.ApplyTo(dst)
+	}
+}
+
+// decisionsTranslationFailure is what failDecisionsTranslation needs to know
+// about the answer that could not be translated: the upstream body, the usage
+// a Copilot answer stated, and the translation error.
+type decisionsTranslationFailure struct {
+	body   []byte
+	stated copilotStatedUsage
+	err    error
 }
 
 // failDecisionsTranslation answers a 2xx upstream answer the translator could
@@ -255,11 +293,15 @@ func (s *Server) relayDecisionsResponse(w http.ResponseWriter, r *http.Request, 
 // one or more questions is the gateway's 422 systemone.refused naming their
 // keys, recorded with the tokens the upstream reports (it answered, and is paid
 // for); anything else is the gateway's 502 rw.failCode(). Either row carries
-// resp's headers, so a vendor account's rate-limit scrape still runs.
-func (s *Server) failDecisionsTranslation(w http.ResponseWriter, r *http.Request, ex nativeExchange, resp *provider.ProxyResponse, rw *decisionsRewrite, body []byte, err error) {
+// resp's headers, so a vendor account's rate-limit scrape still runs. stated is
+// a Copilot answer's stated usage (relayDecisionsResponse), which the refusal's
+// row records too: the upstream answered, and Copilot bills it.
+func (s *Server) failDecisionsTranslation(w http.ResponseWriter, r *http.Request, ex nativeExchange, resp *provider.ProxyResponse, rw *decisionsRewrite, fail decisionsTranslationFailure) {
+	body, stated, err := fail.body, fail.stated, fail.err
 	if rw.direction == decisionsReverse && errors.Is(err, compat.ErrSystemOneRefused) {
 		slog.Debug("decisions upstream refused to answer", "path", r.URL.Path, "model", ex.req.Model, "server", ex.serverName, "err", err)
 		usage := decisionsInferenceUsage(compat.ParseDecisionsUsage(body, compat.DialectOpenAI))
+		stated.applyTo(&usage)
 		s.writeDecisionsGatewayError(w, r, ex, resp.Header, decisionsGatewayError{
 			status:    http.StatusUnprocessableEntity,
 			code:      codeSystemOneRefused,

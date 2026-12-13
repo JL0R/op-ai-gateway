@@ -6,12 +6,15 @@ package provider
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/routing"
 	"sync"
 	"testing"
+
+	"github.com/coder/websocket"
 )
 
 func TestMultiplexerDispatchesByTargetProvider(t *testing.T) {
@@ -328,4 +331,103 @@ type nonStreamingClient struct{}
 
 func (nonStreamingClient) Complete(context.Context, routing.Target, inference.Request) (Response, error) {
 	return Response{}, nil
+}
+
+// endpointRecordingClient records the Endpoint of the target each dispatch
+// method was handed.
+type endpointRecordingClient struct {
+	endpoints []string
+}
+
+func (c *endpointRecordingClient) Complete(_ context.Context, target routing.Target, _ inference.Request) (Response, error) {
+	c.endpoints = append(c.endpoints, target.Endpoint)
+	return Response{}, nil
+}
+
+func (c *endpointRecordingClient) CompleteStream(_ context.Context, target routing.Target, _ inference.Request, _ StreamEmit) error {
+	c.endpoints = append(c.endpoints, target.Endpoint)
+	return nil
+}
+
+func (c *endpointRecordingClient) ProxyNative(_ context.Context, target routing.Target, _ string, _ []byte, _ string) (*ProxyResponse, error) {
+	c.endpoints = append(c.endpoints, target.Endpoint)
+	return &ProxyResponse{StatusCode: http.StatusOK}, nil
+}
+
+func (c *endpointRecordingClient) ProxyNativeDuplex(_ context.Context, target routing.Target, _ string, _ io.Reader, _ string) (*ProxyResponse, error) {
+	c.endpoints = append(c.endpoints, target.Endpoint)
+	return &ProxyResponse{StatusCode: http.StatusOK}, nil
+}
+
+func (c *endpointRecordingClient) DialWebSocket(_ context.Context, target routing.Target, _, _ string, _ http.Header) (*websocket.Conn, *http.Response, error) {
+	c.endpoints = append(c.endpoints, target.Endpoint)
+	return nil, nil, nil
+}
+
+// dispatchAll drives every target-taking dispatch method of mux once and
+// returns the errors in call order.
+func dispatchAll(ctx context.Context, mux *Multiplexer, target routing.Target) []error {
+	_, errComplete := mux.Complete(ctx, target, inference.Request{})
+	errStream := mux.CompleteStream(ctx, target, inference.Request{}, func(inference.StreamEvent) error { return nil })
+	_, errProxy := mux.ProxyNative(ctx, target, "/p", nil, "")
+	_, errDuplex := mux.ProxyNativeDuplex(ctx, target, "/p", nil, "")
+	_, _, errDial := mux.DialWebSocket(ctx, target, "/p", "", nil)
+	return []error{errComplete, errStream, errProxy, errDuplex, errDial}
+}
+
+// TestMultiplexerEndpointOverride: a GitHub Copilot target (no endpoint of its
+// own) is dispatched to the endpoint override its ctx carries, on every dispatch
+// method; without an override it is refused before its client is called. Every
+// other target keeps its own endpoint, an override on its ctx notwithstanding.
+func TestMultiplexerEndpointOverride(t *testing.T) {
+	const host = "https://api.business.githubcopilot.com"
+	rec := &endpointRecordingClient{}
+	mux := NewMultiplexer(map[string]Client{routing.ProviderVendorOpenAI: rec}, nil)
+	copilot := routing.Target{Provider: routing.ProviderVendorOpenAI, Vendor: routing.VendorGitHubCopilot, Subscription: true}
+	ctx := WithUpstreamAuthEndpoint(WithUpstreamAuthHeaders(context.Background(), "", "tid=fake-bearer", nil), host)
+
+	for i, err := range dispatchAll(ctx, mux, copilot) {
+		if err != nil {
+			t.Fatalf("dispatch %d with an override: %v", i, err)
+		}
+	}
+	if len(rec.endpoints) != 5 {
+		t.Fatalf("client calls = %d, want 5", len(rec.endpoints))
+	}
+	for i, got := range rec.endpoints {
+		if got != host {
+			t.Fatalf("dispatch %d endpoint = %q, want the override %q", i, got, host)
+		}
+	}
+	if copilot.Endpoint != "" {
+		t.Fatal("the caller's target was written to")
+	}
+
+	// No override: refused as unavailable, the client never sees the target.
+	rec.endpoints = nil
+	noHost := WithUpstreamAuthHeaders(context.Background(), "", "", map[string]string{"Editor-Version": "vscode/1"})
+	for i, err := range dispatchAll(noHost, mux, copilot) {
+		if !errors.Is(err, ErrUpstreamCredentialUnavailable) || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("dispatch %d without an override = %v, want ErrUpstreamCredentialUnavailable", i, err)
+		}
+	}
+	if len(rec.endpoints) != 0 {
+		t.Fatalf("a Copilot target without a host reached its client %d time(s)", len(rec.endpoints))
+	}
+
+	// Any other target keeps its own endpoint, with or without an override.
+	plain := routing.Target{Provider: routing.ProviderVendorOpenAI, Vendor: routing.VendorOpenAI, Endpoint: "https://api.openai.com"}
+	for _, c := range []context.Context{context.Background(), ctx} {
+		rec.endpoints = nil
+		for i, err := range dispatchAll(c, mux, plain) {
+			if err != nil {
+				t.Fatalf("dispatch %d of a plain target: %v", i, err)
+			}
+		}
+		for i, got := range rec.endpoints {
+			if got != plain.Endpoint {
+				t.Fatalf("dispatch %d endpoint = %q, want the target's own %q", i, got, plain.Endpoint)
+			}
+		}
+	}
 }

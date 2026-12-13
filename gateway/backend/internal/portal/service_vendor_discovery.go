@@ -190,6 +190,36 @@ type VendorModelDiscoverers struct {
 	// account (the preset's UsageVia picks the vendorauth function), run by the
 	// dedicated usage refresh and by the models refresh's trailing pull.
 	OpenAICompatibleUsage VendorOpenAICompatibleUsageFetcher
+	// CopilotModels lists a GitHub Copilot account's models with its exchanged
+	// bearer and API host. CopilotUsage is its quota pull (GET copilot_internal/user
+	// with the GitHub token, never the bearer).
+	CopilotModels VendorCopilotModelsDiscoverer
+	CopilotUsage  VendorCopilotUsageFetcher
+}
+
+// VendorCopilotModelsDiscoverer lists a Copilot account's models at apiHost with
+// bearer (vendorauth.DiscoverCopilotModels).
+type VendorCopilotModelsDiscoverer func(ctx context.Context, httpClient *http.Client, apiHost, bearer string, h vendorauth.CopilotHeaders) ([]vendorauth.DiscoveredModel, vendorauth.DiscoveryStatus)
+
+// VendorCopilotUsageFetcher reads a Copilot account's premium-interaction quota
+// with its GitHub token (vendorauth.FetchCopilotUsage).
+type VendorCopilotUsageFetcher func(ctx context.Context, httpClient *http.Client, ep vendorauth.CopilotEndpoints, h vendorauth.CopilotHeaders, githubToken string) (vendorauth.OpenAISubscriptionUsage, vendorauth.DiscoveryStatus)
+
+// copilotModelsDiscoverer is the Copilot model-list seam, the vendorauth fetcher
+// when none is injected (a test fake built field by field leaves it nil).
+func (s *Service) copilotModelsDiscoverer() VendorCopilotModelsDiscoverer {
+	if f := s.vendorDiscovery.discoverers.CopilotModels; f != nil {
+		return f
+	}
+	return vendorauth.DiscoverCopilotModels
+}
+
+// copilotUsageFetcher is the Copilot quota seam, defaulted like copilotModelsDiscoverer.
+func (s *Service) copilotUsageFetcher() VendorCopilotUsageFetcher {
+	if f := s.vendorDiscovery.discoverers.CopilotUsage; f != nil {
+		return f
+	}
+	return vendorauth.FetchCopilotUsage
 }
 
 // withDefaults returns d with every nil fetcher replaced by its vendorauth function.
@@ -211,6 +241,12 @@ func (d VendorModelDiscoverers) withDefaults() VendorModelDiscoverers {
 	}
 	if d.GeminiAPIKey == nil {
 		d.GeminiAPIKey = vendorauth.DiscoverGeminiModels
+	}
+	if d.CopilotModels == nil {
+		d.CopilotModels = vendorauth.DiscoverCopilotModels
+	}
+	if d.CopilotUsage == nil {
+		d.CopilotUsage = vendorauth.FetchCopilotUsage
 	}
 	if d.OpenAIUsage == nil {
 		d.OpenAIUsage = vendorauth.FetchOpenAISubscriptionUsage
@@ -364,9 +400,13 @@ func (s *Service) applyVendorModelDiscovery(ctx context.Context, principal auth.
 // withOpenAIDecisionModelRows returns rows plus a row for every OpenAI
 // Decisions model (routing.OpenAIDecisionModelIDs) it lacks, for an OpenAI
 // api-key account only (routing.IsVendorDecisionModel); every other account
-// gets rows unchanged. The decision models are seeded (VendorCatalog), and
-// whether api.openai.com's /v1/models lists them is not known, so a refresh
-// keeps them rather than letting an omission drop them. Like the discovered
+// gets rows unchanged. A GitHub Copilot account is a decision account too, but
+// it is excluded all the same: a Copilot row is a decision model by its catalog
+// endpoints, and the row synthesized here has no Endpoints, so the predicate
+// answers false for it (Copilot's own decision rows come from its catalog).
+// The decision models are seeded (VendorCatalog), and whether
+// api.openai.com's /v1/models lists them is not known, so a refresh keeps them
+// rather than letting an omission drop them. Like the discovered
 // rows they carry no prefix yet (GatewayModel = the slug); the store step
 // applies the account's current one. They do not count as discovered, and they
 // sit outside maxDiscoveredModels (vendorModelRows has already applied that cap
@@ -550,11 +590,33 @@ func (s *Service) currentSubscriptionTokens(ctx context.Context, acc routing.Ven
 	// with a refresh token to renew it is renewed first, by the gateway's locked
 	// refresher (see refreshedVendorTokenSet); one without can never heal, so it is
 	// simply tried.
-	if ts.RefreshToken != "" && ts.NeedsRefresh(s.clock(), 0) {
+	// A Copilot bearer has no refresh token: it is re-exchanged from the GitHub token
+	// whenever it is missing its host or expiry or is about to expire, again by the
+	// gateway's refresher (the one place that persists the exchange).
+	if (ts.RefreshToken != "" && ts.NeedsRefresh(s.clock(), 0)) || (acc.Vendor == routing.VendorGitHubCopilot && copilotBearerStale(ts, s.clock())) {
 		var refreshNote string
 		if ts, refreshNote, err = s.refreshedVendorTokenSet(ctx, acc); err != nil || refreshNote != "" {
 			return vendorauth.TokenSet{}, refreshNote, err
 		}
+	}
+	return ts, "", nil
+}
+
+// currentUsageTokens is currentSubscriptionTokens for a usage pull. A Copilot
+// quota read needs only the stored GitHub token, so it opens the set as it is: no
+// exchange is triggered and a stale or failing bearer cannot block the read. Every
+// other vendor's pull needs a current access token and goes through
+// currentSubscriptionTokens.
+func (s *Service) currentUsageTokens(ctx context.Context, acc routing.VendorAccount) (tokens vendorauth.TokenSet, note string, err error) {
+	if acc.Vendor != routing.VendorGitHubCopilot {
+		return s.currentSubscriptionTokens(ctx, acc)
+	}
+	ts, err := s.openVendorTokenSet(acc)
+	if err != nil {
+		return vendorauth.TokenSet{}, "", err
+	}
+	if ts.GitHubToken == "" {
+		return vendorauth.TokenSet{}, "the subscription is not connected", nil
 	}
 	return ts, "", nil
 }
@@ -571,9 +633,29 @@ func (s *Service) discoverSubscriptionModels(ctx context.Context, vendor string,
 	case routing.VendorAnthropic:
 		models, status := s.vendorDiscovery.discoverers.AnthropicSubscription(ctx, s.vendorDiscovery.client, ts.AccessToken)
 		return models, status, ""
+	case routing.VendorGitHubCopilot:
+		models, status := s.discoverCopilotModels(ctx, ts)
+		return models, status, ""
 	default:
 		return nil, 0, noVendorDiscoveryNote
 	}
+}
+
+// copilotBearerSkew is how close to its expiry a stored Copilot bearer is
+// re-exchanged before a discovery or usage pull uses it.
+const copilotBearerSkew = time.Minute
+
+// copilotBearerStale reports whether a Copilot token set needs its bearer
+// re-exchanged: no host, no known expiry, or at/near expiry.
+func copilotBearerStale(ts vendorauth.TokenSet, now time.Time) bool {
+	return ts.APIHost == "" || ts.ExpiresAt.IsZero() || ts.NeedsRefresh(now, copilotBearerSkew)
+}
+
+// discoverCopilotModels lists a Copilot account's models with the bearer and API
+// host of its (already current, see currentSubscriptionTokens) token set, through
+// the same seam connect-time and refresh-time discovery share.
+func (s *Service) discoverCopilotModels(ctx context.Context, ts vendorauth.TokenSet) ([]vendorauth.DiscoveredModel, vendorauth.DiscoveryStatus) {
+	return s.copilotModelsDiscoverer()(ctx, s.vendorDiscovery.client, ts.APIHost, ts.AccessToken, s.VendorCopilotHeaders(ctx))
 }
 
 // refreshVendorUsage is the best-effort usage pull the models refresh runs after
@@ -598,7 +680,7 @@ func (s *Service) refreshVendorUsage(ctx context.Context, acc routing.VendorAcco
 	_ = s.fetchVendorUsage(ctx, acc, ts)
 }
 
-// fetchVendorUsage pulls an OpenAI or Anthropic subscription account's usage snapshot (the
+// fetchVendorUsage pulls an OpenAI, Anthropic or GitHub Copilot subscription account's usage snapshot (the
 // five-hour and weekly windows, the credit balance and, for a Business plan, the
 // spend control and the credit state) and stores it MERGED over
 // the stored one (routing.MergeVendorAccountUsage: a field the pull does not know
@@ -606,8 +688,8 @@ func (s *Service) refreshVendorUsage(ctx context.Context, acc routing.VendorAcco
 // current token set; the caller opened (and, if it was expired, renewed) it, so
 // this never opens or renews a token itself.
 //
-// It runs ONLY for an OpenAI or Anthropic subscription account that has an access
-// token -- an OpenAI one asks the ChatGPT backend's usage endpoint, an Anthropic one
+// It runs ONLY for an OpenAI, Anthropic or Copilot subscription account that has
+// its credential (an access token; for Copilot the GitHub token) -- an OpenAI one asks the ChatGPT backend's usage endpoint, an Anthropic one
 // the Claude OAuth usage endpoint (vendorauth.AnthropicOAuthUsageURL) -- and never
 // for an api_key account (no fetcher is called; an OpenRouter/Kilo api-key account's
 // pull is fetchCompatibleVendorUsage). It is purely ADDITIVE and BEST EFFORT: it answers a status and never an
@@ -625,19 +707,31 @@ func (s *Service) refreshVendorUsage(ctx context.Context, acc routing.VendorAcco
 // context), so nothing is recorded: a pull that did not happen must not make the
 // next lazy call answer "fresh" without a snapshot for the whole TTL.
 func (s *Service) fetchVendorUsage(ctx context.Context, acc routing.VendorAccount, ts vendorauth.TokenSet) string {
-	if acc.AuthType != routing.VendorAuthSubscription || !hasActiveVendorUsagePull(acc) || ts.AccessToken == "" {
+	// A Copilot quota read needs the GitHub token only (checked below); every other
+	// vendor needs its access token.
+	if acc.AuthType != routing.VendorAuthSubscription || !hasActiveVendorUsagePull(acc) ||
+		(ts.AccessToken == "" && acc.Vendor != routing.VendorGitHubCopilot) {
 		return VendorUsageRefreshUnsupported
 	}
 	var (
 		usage  vendorauth.OpenAISubscriptionUsage
 		status vendorauth.DiscoveryStatus
 	)
-	if acc.Vendor == routing.VendorAnthropic {
+	switch acc.Vendor {
+	case routing.VendorAnthropic:
 		var err error
 		usage, err = s.vendorDiscovery.discoverers.AnthropicUsage(ctx, s.vendorDiscovery.client, ts.AccessToken)
 		status = s.noteAnthropicUsageOutcome(ctx, acc.ID, err)
-	} else {
+	case routing.VendorOpenAI:
 		usage, status = s.vendorDiscovery.discoverers.OpenAIUsage(ctx, s.vendorDiscovery.client, ts.AccessToken, chatGPTAccountID(ts))
+	case routing.VendorGitHubCopilot:
+		// The quota endpoint takes the GitHub token, not the Copilot bearer.
+		if ts.GitHubToken == "" {
+			return VendorUsageRefreshUnsupported
+		}
+		usage, status = s.copilotUsageFetcher()(ctx, s.vendorDiscovery.client, s.vendorConnect.copilot, s.VendorCopilotHeaders(ctx), ts.GitHubToken)
+	default:
+		return VendorUsageRefreshUnsupported
 	}
 	if ctx.Err() == nil {
 		s.vendorUsagePulls.record(acc.ID, s.clock())
@@ -700,6 +794,8 @@ func buildVendorUsageSnapshot(accountID string, usage vendorauth.OpenAISubscript
 		SpendUsedPct:    usage.SpendUsedPct,
 		SpendResetAt:    usage.SpendResetAt,
 		CreditStatus:    usage.CreditStatus,
+		Overage:         usage.Overage,
+		OverageUsed:     usage.OverageUsed,
 		UpdatedAt:       at,
 	}
 }
@@ -760,6 +856,10 @@ const vendorTokenRefreshPendingNote = "the access token has expired and its refr
 // renewed here because no refresher is wired.
 const noVendorTokenRefresherNote = "the access token has expired; it is refreshed automatically on the next request, then refresh the models again"
 
+// noCopilotTokenRefresherNote is noVendorTokenRefresherNote for a Copilot account,
+// whose bearer is re-exchanged from the stored GitHub token (there is no refresh token).
+const noCopilotTokenRefresherNote = "the Copilot token has expired; it is re-exchanged from the stored GitHub token when the gateway next serves or refreshes it"
+
 // refreshedVendorTokenSet renews acc's expired access token through the
 // VendorTokenRefresher and returns the token set after the refresh. The refresher
 // persists the renewed set, so the account is RE-LOADED and its tokens RE-OPENED:
@@ -776,6 +876,9 @@ const noVendorTokenRefresherNote = "the access token has expired; it is refreshe
 func (s *Service) refreshedVendorTokenSet(ctx context.Context, acc routing.VendorAccount) (ts vendorauth.TokenSet, note string, err error) {
 	refresh := s.vendorDiscovery.tokenRefresher
 	if refresh == nil {
+		if acc.Vendor == routing.VendorGitHubCopilot {
+			return vendorauth.TokenSet{}, noCopilotTokenRefresherNote, nil
+		}
 		return vendorauth.TokenSet{}, noVendorTokenRefresherNote, nil
 	}
 	switch outcome := runVendorTokenRefresh(ctx, refresh, acc.ID); outcome {
@@ -795,7 +898,8 @@ func (s *Service) refreshedVendorTokenSet(ctx context.Context, acc routing.Vendo
 	if err != nil {
 		return vendorauth.TokenSet{}, "", err
 	}
-	if ts.AccessToken == "" || (ts.RefreshToken != "" && ts.NeedsRefresh(s.clock(), 0)) {
+	if ts.AccessToken == "" || (ts.RefreshToken != "" && ts.NeedsRefresh(s.clock(), 0)) ||
+		(acc.Vendor == routing.VendorGitHubCopilot && ts.NeedsRefresh(s.clock(), 0)) {
 		return vendorauth.TokenSet{}, expiredVendorTokenNote, nil
 	}
 	return ts, "", nil
@@ -906,11 +1010,16 @@ func vendorModelRows(acc routing.VendorAccount, found []vendorauth.DiscoveredMod
 			continue
 		}
 		seen[slug] = struct{}{}
+		rowFlavor := flavor
+		if routing.IsCopilotVendor(acc.Vendor) {
+			rowFlavor = copilotAPIFlavor(m.Endpoints)
+		}
 		rows = append(rows, routing.VendorAccountModel{
 			GatewayModel:  slug,
 			UpstreamModel: slug,
-			APIFlavor:     flavor,
+			APIFlavor:     rowFlavor,
 			DisplayName:   vendorModelDisplayName(m.DisplayName),
+			Endpoints:     slices.Clone(m.Endpoints),
 		})
 	}
 	return rows, len(found) - len(rows)

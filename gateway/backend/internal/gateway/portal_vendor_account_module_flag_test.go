@@ -426,3 +426,49 @@ func TestSystemSettingsVendorOpenAICodexClientVersion(t *testing.T) {
 		t.Fatalf("PUT as a plain user = %d, want 403", rec.Code)
 	}
 }
+
+// vendor_copilot_editor_version round-trips through the system settings endpoint:
+// empty by default, a valid "<vscode>/<copilot-chat>" pair is kept, a malformed one
+// is a 400 with the stable code that stores nothing, and blank resets it.
+func TestSystemSettingsVendorCopilotEditorVersion(t *testing.T) {
+	srv, _, _ := newVendorAccountSettingsTestServer(t, true)
+	const key = "vendor_copilot_editor_version"
+
+	get := func() any {
+		t.Helper()
+		rec := vaDo(t, srv, http.MethodGet, "/api/system/settings", vaSystemSecret, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET settings = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return body[key]
+	}
+	if got := get(); got != "" {
+		t.Fatalf("default %s = %v, want empty", key, got)
+	}
+	if rec := vaDo(t, srv, http.MethodPut, "/api/system/settings", vaSystemSecret, `{"`+key+`":"1.107.0/0.33.0"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := get(); got != "1.107.0/0.33.0" {
+		t.Fatalf("GET %s = %v", key, got)
+	}
+	rec := vaDo(t, srv, http.MethodPut, "/api/system/settings", vaSystemSecret, `{"`+key+`":"vscode/1"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT malformed = %d, want 400, body = %s", rec.Code, rec.Body.String())
+	}
+	if code := perfErrorCode(t, rec.Body.Bytes()); code != "system.vendor_copilot_editor_version_invalid" {
+		t.Fatalf("code = %q", code)
+	}
+	if got := get(); got != "1.107.0/0.33.0" {
+		t.Fatalf("after rejected PUT %s = %v, want the earlier value kept", key, got)
+	}
+	if rec := vaDo(t, srv, http.MethodPut, "/api/system/settings", vaSystemSecret, `{"`+key+`":" "}`); rec.Code != http.StatusOK {
+		t.Fatalf("PUT blank = %d", rec.Code)
+	}
+	if got := get(); got != "" {
+		t.Fatalf("GET after blank %s = %v, want empty", key, got)
+	}
+}

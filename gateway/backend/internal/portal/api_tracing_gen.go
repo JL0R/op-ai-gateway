@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"op-ai-gateway/internal/vendorauth"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -3122,6 +3123,18 @@ func (_d *APIWithTracing) SetVendorAccountAdminGroups(ctx context.Context, t1 au
 	return _d.API.SetVendorAccountAdminGroups(ctx, t1, s1, sa1)
 }
 
+func (_d *APIWithTracing) SetVendorAccountAllowOverage(ctx context.Context, t1 auth.Token, s1 string, s2 SetVendorAccountAllowOverageRequest) (v1 VendorAccountDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountAllowOverage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetVendorAccountAllowOverage(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) SetVendorAccountDecisionEmulation(ctx context.Context, t1 auth.Token, s1 string, s2 SetVendorAccountDecisionEmulationRequest) (v1 VendorAccountDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetVendorAccountDecisionEmulation")
 	defer span.End()
@@ -3719,6 +3732,12 @@ func (_d *APIWithTracing) VendorAccountsForRouting(ctx context.Context, t1 auth.
 		}
 	}()
 	return _d.API.VendorAccountsForRouting(ctx, t1)
+}
+
+func (_d *APIWithTracing) VendorCopilotHeaders(ctx context.Context) (c2 vendorauth.CopilotHeaders) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorCopilotHeaders")
+	defer span.End()
+	return _d.API.VendorCopilotHeaders(ctx)
 }
 
 func (_d *APIWithTracing) VendorLimitsFor(ctx context.Context, t1 auth.Token, s1 string) (va1 []VendorLimitReading, err error) {

@@ -566,7 +566,7 @@ func (s *Service) vendorAccountGroupDTO(ctx context.Context, g routing.VendorAcc
 	}
 	active, hasActive := routing.SelectVendorGroupMember(cands, th, v.now, true)
 	for i := range dto.Members {
-		if !cands[i].Usable {
+		if !cands[i].Usable && !cands[i].CreditsExhausted {
 			continue
 		}
 		if err := s.settleVendorGroupMember(ctx, &dto.Members[i], cands[i], th, v.now, hasActive && i == active); err != nil {
@@ -613,6 +613,12 @@ func (s *Service) vendorGroupMemberBase(ctx context.Context, v vendorGroupView, 
 		return VendorAccountGroupMemberDTO{}, routing.VendorGroupCandidate{}, err
 	} else if found {
 		cand.Usage, cand.HasUsage = u, true
+	}
+	// A Copilot member whose included credits are used up is skipped by the
+	// resolver (routing.CopilotCreditsExhausted); the view shows it blocked on
+	// credits, not selectable, so the status matches what routing does.
+	if routing.CopilotCreditsExhausted(acc, cand.Usage, cand.HasUsage, v.now) {
+		cand.Usable, cand.CreditsExhausted = false, true
 	}
 	for _, c := range s.memberVendorCooldowns(accountID, cand.ThresholdsApply, v.now) {
 		member.Cooldowns = append(member.Cooldowns, VendorCooldownDTO{Model: c.UpstreamModel, Until: c.Until})

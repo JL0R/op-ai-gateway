@@ -127,13 +127,22 @@ func (r *Resolver) vendorGroupCandidate(ctx context.Context, g VendorAccountGrou
 	if err != nil || !serves {
 		return cand, Target{}, err
 	}
-	cand.Usable = true
 	cand.ThresholdsApply = acc.OwnerUserID == g.OwnerUserID || acc.ShareUsageWithMembers
-	if u, found, err := r.store.VendorAccountUsageByID(ctx, acc.ID); err != nil {
+	u, found, err := r.store.VendorAccountUsageByID(ctx, acc.ID)
+	if err != nil {
 		return cand, Target{}, fmt.Errorf("resolve vendor group member usage: %w", err)
-	} else if found {
+	}
+	if found {
 		cand.Usage, cand.HasUsage = u, true
 	}
+	// An exhausted Copilot member is not Usable (never a fallback pick), and
+	// carries its credits block so the group status reports why. Routing may use
+	// the snapshot; VendorGroupMemberBlocks reports it only where ThresholdsApply.
+	if CopilotCreditsExhausted(acc, u, found, vr.now) {
+		cand.CreditsExhausted = true
+		return cand, Target{}, nil
+	}
+	cand.Usable = true
 	if until, cooling := r.vendorCooldowns.Until(acc.ID, upstream, vr.now); cooling {
 		cand.CooldownUntil = until
 	}

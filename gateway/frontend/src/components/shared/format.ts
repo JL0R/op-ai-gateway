@@ -592,6 +592,12 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'vendor_account.admin_group_parent_mismatch': 'errorVendorAccountAdminGroupParentMismatch',
   'vendor_account.root_mismatch': 'errorVendorAccountRootMismatch',
   'vendor_account.not_shared': 'errorVendorAccountNotShared',
+  // GitHub Copilot: a personal seat is never shared, a connect needs a seat, the
+  // browser code paste does not exist for it, and allow-overage is Copilot-only.
+  'vendor_account.not_shareable': 'errorVendorAccountNotShareable',
+  'vendor_account.connect_no_copilot_seat': 'errorVendorAccountConnectNoCopilotSeat',
+  'vendor_account.code_flow_unsupported': 'errorVendorAccountCodeFlowUnsupported',
+  'vendor_account.allow_overage_unsupported': 'errorVendorAccountAllowOverageUnsupported',
   // The resource-group link of a shared account, from both sides (the owner's
   // self-service join and the group manager's add): the account's containment root
   // is not the group's. Mapped although both pickers pre-filter by root, because a
@@ -603,6 +609,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   // inline, so this is the backstop.
   'system.vendor_openai_codex_client_version_invalid':
     'errorSystemVendorOpenAICodexClientVersionInvalid',
+  'system.vendor_copilot_editor_version_invalid': 'errorSystemVendorCopilotEditorVersionInvalid',
   'system.price_overrides_invalid': 'errorSystemPriceOverridesInvalid',
   // The price-list routes (writePriceListError in gateway/price_list_endpoints.go),
   // including the strict price browser route's two 500s: the generic failure and

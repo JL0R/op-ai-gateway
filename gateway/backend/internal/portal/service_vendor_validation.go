@@ -56,6 +56,9 @@ const (
 	VendorConnectionValid        = "valid"
 	VendorConnectionInvalid      = "invalid"
 	VendorConnectionUnverifiable = "unverifiable"
+	// VendorConnectionNoSeat: the credential is accepted but the account holds no
+	// GitHub Copilot seat. It is never valid.
+	VendorConnectionNoSeat = "no_seat"
 )
 
 // VendorConnectionCheck is the result of TestVendorAccountConnection: the
@@ -75,6 +78,11 @@ type VendorConnectionCheck struct {
 // bounded client. The vendorauth.Validate* functions have exactly this shape.
 type VendorCredentialValidator func(ctx context.Context, httpClient *http.Client, credential string) vendorauth.CredentialCheck
 
+// VendorCopilotValidator is the Copilot credential probe: the token exchange of a
+// GitHub token against the given endpoints. vendorauth.ValidateCopilotGitHubToken
+// has exactly this shape.
+type VendorCopilotValidator func(ctx context.Context, httpClient *http.Client, ep vendorauth.CopilotEndpoints, h vendorauth.CopilotHeaders, githubToken string) vendorauth.CredentialCheck
+
 // VendorOpenAICompatibleValidator is the api-key probe of a preset provider (an
 // OpenAI-compatible one, or native Gemini). Unlike VendorCredentialValidator it
 // takes the probe URL: the portal composes it from the provider preset and the
@@ -91,6 +99,9 @@ type VendorCredentialValidators struct {
 	AnthropicSubscription VendorCredentialValidator
 	OpenAIAPIKey          VendorCredentialValidator
 	AnthropicAPIKey       VendorCredentialValidator
+	// CopilotSubscription probes the GitHub token of a Copilot account. nil means
+	// the real probe (also when a test replaces the struct wholesale).
+	CopilotSubscription VendorCopilotValidator
 	// OpenAICompatibleAPIKey probes the api key of every OpenAI-compatible vendor
 	// (x.ai, OpenRouter, Google's OpenAI shim, the Custom endpoint) at a
 	// preset-derived URL.
@@ -113,6 +124,9 @@ func (v VendorCredentialValidators) withDefaults() VendorCredentialValidators {
 	}
 	if v.AnthropicAPIKey == nil {
 		v.AnthropicAPIKey = vendorauth.ValidateAnthropicAPIKey
+	}
+	if v.CopilotSubscription == nil {
+		v.CopilotSubscription = vendorauth.ValidateCopilotGitHubToken
 	}
 	if v.OpenAICompatibleAPIKey == nil {
 		v.OpenAICompatibleAPIKey = vendorauth.ValidateOpenAICompatibleAPIKey
@@ -169,6 +183,15 @@ func (s *Service) validateSubscriptionToken(ctx context.Context, vendor, accessT
 // heal, so it is probed like any other. The one place this rule lives, shared by
 // the token import and TestVendorAccountConnection.
 func (s *Service) checkSubscriptionTokenSet(ctx context.Context, vendor string, ts vendorauth.TokenSet) vendorauth.CredentialCheck {
+	if routing.IsCopilotVendor(vendor) {
+		// The credential is the GitHub token; the short-lived bearer is never probed
+		// (the exchange is the probe, and mints a new one).
+		probe := s.vendorValidation.validators.CopilotSubscription
+		if probe == nil {
+			probe = vendorauth.ValidateCopilotGitHubToken
+		}
+		return probe(ctx, s.vendorValidation.client, s.vendorConnect.copilot, s.VendorCopilotHeaders(ctx), ts.GitHubToken)
+	}
 	if ts.RefreshToken != "" && ts.NeedsRefresh(s.clock(), 0) {
 		return unverifiableVendorCheck("the access token has expired; it is refreshed automatically on the next request")
 	}
@@ -306,6 +329,8 @@ func vendorConnectionStatus(status vendorauth.CredentialStatus) string {
 		return VendorConnectionValid
 	case vendorauth.StatusInvalid:
 		return VendorConnectionInvalid
+	case vendorauth.StatusNoEntitlement:
+		return VendorConnectionNoSeat
 	default:
 		return VendorConnectionUnverifiable
 	}
@@ -417,7 +442,13 @@ func (s *Service) checkVendorAccount(ctx context.Context, acc routing.VendorAcco
 		if ts.AccessToken == "" {
 			return unverifiableVendorCheck("the subscription is not connected"), "", nil
 		}
-		return s.checkSubscriptionTokenSet(ctx, acc.Vendor, ts), ts.AccessToken, nil
+		check := s.checkSubscriptionTokenSet(ctx, acc.Vendor, ts)
+		if routing.IsCopilotVendor(acc.Vendor) {
+			// Scrub both tokens: the detail must carry neither.
+			check.Detail = scrubCredential(check.Detail, ts.AccessToken)
+			return check, ts.GitHubToken, nil
+		}
+		return check, ts.AccessToken, nil
 	default:
 		return unverifiableVendorCheck("no credential check exists for this account type"), "", nil
 	}

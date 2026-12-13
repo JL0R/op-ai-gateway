@@ -3,7 +3,10 @@
 
 package portal
 
-import "op-ai-gateway/internal/routing"
+import (
+	"op-ai-gateway/internal/routing"
+	"slices"
+)
 
 // REVERSE-ENGINEERED / update as vendors change.
 //
@@ -101,5 +104,34 @@ func vendorAPIFlavor(vendor string) (flavor string, ok bool) {
 	if routing.IsPresetVendor(vendor) {
 		return routing.APIFlavorOpenAI, true
 	}
+	// A Copilot row's flavor is derived per model from its endpoints
+	// (copilotAPIFlavor); the static default is the chat-completions dialect.
+	if routing.IsCopilotVendor(vendor) {
+		return routing.APIFlavorOpenAI, true
+	}
 	return "", false
+}
+
+// copilotAPIFlavor is the stored flavor of a Copilot model, derived from the
+// endpoints it offers: anthropic when it takes /v1/messages, openai_responses when
+// it takes /responses, decisions for the System One decision endpoints,
+// openai_images for the image ones, else openai (chat completions). It is stored
+// metadata; which upstream endpoint serves a request is decided at dispatch.
+func copilotAPIFlavor(endpoints []string) string {
+	has := func(e string) bool { return slices.Contains(endpoints, e) }
+	switch {
+	case has("/v1/messages"):
+		return routing.APIFlavorAnthropic
+	case has("/responses"):
+		// The literal of inference.APIFlavorOpenAIResponses: portal's catalog layer
+		// does not import inference for one stored string.
+		return "openai_responses"
+	case has("/chat/completions"):
+		return routing.APIFlavorOpenAI
+	case has("/v1/decisions"), has("/v1/systemone"):
+		return routing.APIFlavorDecisions
+	case has("/v1/images/generations"), has("/v1/images/edits"):
+		return routing.APIFlavorOpenAIImages
+	}
+	return routing.APIFlavorOpenAI
 }

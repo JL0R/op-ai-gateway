@@ -44,6 +44,9 @@ type DiscoveredModel struct {
 	// DisplayName is the vendor's human-readable name. It is never empty: a vendor
 	// that sends none (the OpenAI /v1/models listing never does) gets the Slug.
 	DisplayName string
+	// Endpoints lists the upstream endpoints the model is served on, in the
+	// vendor's order. Only GitHub Copilot fills it; nil for every other vendor.
+	Endpoints []string
 }
 
 // DiscoveryStatus is the verdict of one discovery fetch.

@@ -52,9 +52,33 @@ func (m *Multiplexer) Complete(ctx context.Context, target routing.Target, req i
 	return res, err
 }
 
+// dispatchTarget is target as its client must see it. A GitHub Copilot target
+// has no endpoint of its own: its host is the account's, carried on ctx with
+// the account's bearer (WithUpstreamAuthEndpoint), and it is ALWAYS dispatched
+// there -- whatever Endpoint it names -- so the Copilot bearer can only reach the
+// host it was issued for. Without an override it is refused before its client
+// is called (ErrUpstreamCredentialUnavailable): nothing is dialed. Every other
+// target keeps its own endpoint; an override on its ctx is ignored. target is a
+// copy, so the caller's (shared, resolved) Target is never written to.
+func dispatchTarget(ctx context.Context, target routing.Target) (routing.Target, error) {
+	if target.Vendor != routing.VendorGitHubCopilot {
+		return target, nil
+	}
+	endpoint := upstreamEndpointFrom(ctx)
+	if endpoint == "" {
+		return routing.Target{}, fmt.Errorf("%w: github copilot account %s has no usable bearer or API host", ErrUpstreamCredentialUnavailable, target.VendorAccountID)
+	}
+	target.Endpoint = endpoint
+	return target, nil
+}
+
 func (m *Multiplexer) dispatchComplete(ctx context.Context, target routing.Target, req inference.Request) (Response, error) {
 	if m == nil {
 		return Response{}, ErrUnavailable
+	}
+	target, err := dispatchTarget(ctx, target)
+	if err != nil {
+		return Response{}, err
 	}
 	if client := m.clients[strings.TrimSpace(target.Provider)]; client != nil {
 		return client.Complete(ctx, target, req)
@@ -81,6 +105,10 @@ func (m *Multiplexer) CompleteStream(ctx context.Context, target routing.Target,
 func (m *Multiplexer) dispatchCompleteStream(ctx context.Context, target routing.Target, req inference.Request, emit StreamEmit) error {
 	if m == nil {
 		return ErrUnavailable
+	}
+	target, err := dispatchTarget(ctx, target)
+	if err != nil {
+		return err
 	}
 	client := m.clients[strings.TrimSpace(target.Provider)]
 	if client == nil {
@@ -179,6 +207,10 @@ func (m *Multiplexer) dispatchProxyNativeDuplex(ctx context.Context, target rout
 	if m == nil {
 		return nil, ErrUnavailable
 	}
+	target, err := dispatchTarget(ctx, target)
+	if err != nil {
+		return nil, err
+	}
 	client := m.clients[strings.TrimSpace(target.Provider)]
 	if client == nil {
 		client = m.fallback
@@ -211,6 +243,10 @@ func (m *Multiplexer) dispatchDialWebSocket(ctx context.Context, target routing.
 	if m == nil {
 		return nil, nil, ErrUnavailable
 	}
+	target, err := dispatchTarget(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
 	client := m.clients[strings.TrimSpace(target.Provider)]
 	if client == nil {
 		client = m.fallback
@@ -225,6 +261,10 @@ func (m *Multiplexer) dispatchDialWebSocket(ctx context.Context, target routing.
 func (m *Multiplexer) dispatchProxyNative(ctx context.Context, target routing.Target, path string, body []byte, contentType string) (*ProxyResponse, error) {
 	if m == nil {
 		return nil, ErrUnavailable
+	}
+	target, err := dispatchTarget(ctx, target)
+	if err != nil {
+		return nil, err
 	}
 	client := m.clients[strings.TrimSpace(target.Provider)]
 	if client == nil {

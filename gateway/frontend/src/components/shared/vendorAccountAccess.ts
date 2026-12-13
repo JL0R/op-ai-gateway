@@ -124,7 +124,8 @@ function vendorAccountLowerTargets(
  * lowering.
  */
 export function vendorAccountAccess(
-  account: Pick<VendorAccount, 'auth_type' | 'share_level' | 'is_owner'>,
+  account: Pick<VendorAccount, 'auth_type' | 'share_level' | 'is_owner'> &
+    Partial<Pick<VendorAccount, 'vendor'>>,
   viewerIsAdmin: boolean,
   subscriptionSharingEnabled = false,
 ): VendorAccountAccess {
@@ -137,15 +138,20 @@ export function vendorAccountAccess(
   const shared = level === 'shared' || level === 'full';
   const full = level === 'full';
   const apiKey = account.auth_type === 'api_key';
+  // A GitHub Copilot seat is personal: the backend refuses every raise (409
+  // vendor_account.not_shareable), so none is offered whatever the switches say.
+  const copilot = account.vendor === 'github_copilot';
 
-  const raiseTargets = vendorAccountRaiseTargets(
-    owner,
-    viewerIsAdmin,
-    level,
-    full,
-    apiKey,
-    subscriptionSharingEnabled,
-  );
+  const raiseTargets = copilot
+    ? []
+    : vendorAccountRaiseTargets(
+        owner,
+        viewerIsAdmin,
+        level,
+        full,
+        apiKey,
+        subscriptionSharingEnabled,
+      );
   const lowerTargets = vendorAccountLowerTargets(owner, shared, full);
 
   return {
@@ -157,6 +163,6 @@ export function vendorAccountAccess(
     canEditAdminGroups: (owner && shared) || full,
     raiseTargets,
     lowerTargets,
-    showSharePanel: raiseTargets.length > 0 || shared,
+    showSharePanel: !copilot && (raiseTargets.length > 0 || shared),
   };
 }

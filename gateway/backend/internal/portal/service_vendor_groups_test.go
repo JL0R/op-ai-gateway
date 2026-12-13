@@ -403,3 +403,41 @@ func TestVendorAccountGroupPrefixUpdateConflict(t *testing.T) {
 		t.Errorf("a refused update changed the prefix to %q", got.ModelPrefix)
 	}
 }
+
+// TestVendorAccountGroupReportsExhaustedCopilotMemberBlockedOnCredits: in the
+// owner's view (a Copilot member is always the owner's own, so its usage counts) a
+// member whose included credits are used up is blocked on credits until the reset
+// date and never the active one; the next member takes over.
+func TestVendorAccountGroupReportsExhaustedCopilotMemberBlockedOnCredits(t *testing.T) {
+	e := newVendorGroupEnv(t)
+	setVendorSetting(t, e.svc, vendorSubscriptionsEnabledKey, true)
+	for _, id := range []string{"vacc_g_cp1", "vacc_g_cp2"} {
+		if err := e.routes.CreateVendorAccount(e.ctx, routing.VendorAccount{
+			ID: id, OwnerUserID: grantDirect, Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+			Name: id, Status: routing.VendorAccountStatusActive, OAuthTokens: "enc:oauth-" + id, CreatedAt: e.now, UpdatedAt: e.now,
+		}); err != nil {
+			t.Fatalf("CreateVendorAccount(%s): %v", id, err)
+		}
+	}
+	reset := e.now.Add(48 * time.Hour)
+	if err := e.routes.UpsertVendorAccountUsage(e.ctx, routing.VendorAccountUsage{
+		AccountID: "vacc_g_cp1", FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: 100, SpendRemaining: "0",
+		CreditStatus: "none", SpendResetAt: &reset, UpdatedAt: e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := e.svc.CreateVendorAccountGroup(e.ctx, e.owner, CreateVendorAccountGroupRequest{
+		Name: "Copilot", Vendor: routing.VendorGitHubCopilot, AccountIDs: []string{"vacc_g_cp1", "vacc_g_cp2"},
+	})
+	if err != nil {
+		t.Fatalf("CreateVendorAccountGroup: %v", err)
+	}
+	m := requireMember(t, g, 1, "vacc_g_cp1", VendorGroupStateOverThreshold, routing.VendorBlockCredits)
+	if m.Pct == nil || *m.Pct != 100 || m.FreeAt == nil || !m.FreeAt.Equal(reset) {
+		t.Errorf("exhausted member = %+v, want credits 100%% freeing at %v", m, reset)
+	}
+	requireMember(t, g, 2, "vacc_g_cp2", VendorGroupStateActive, "")
+	if g.ActiveMemberID != "vacc_g_cp2" {
+		t.Errorf("active member = %q, want vacc_g_cp2", g.ActiveMemberID)
+	}
+}

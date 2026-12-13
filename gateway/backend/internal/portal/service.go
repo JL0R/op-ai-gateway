@@ -183,6 +183,10 @@ var (
 	ErrVendorAccountAPIKeyNotAllowed = errors.New("vendor_account.api_key_not_allowed")
 	ErrVendorAccountAPIKeyInvalid    = errors.New("vendor_account.api_key_invalid")
 
+	// ErrVendorAccountNotShareable refuses every raise of a GitHub Copilot account:
+	// a personal subscription is never shared.
+	ErrVendorAccountNotShareable = errors.New("vendor_account.not_shareable")
+
 	// ErrVendorAccountModelPrefixInvalid rejects a model prefix that is too long,
 	// holds "..", or holds anything but ASCII letters, digits and - _ . ~ : / @ +
 	// (the URL-path-safe characters of a model id).
@@ -249,11 +253,17 @@ var (
 	// ErrVendorAccountDecisionEmulationUnsupported: the account is not an OpenAI
 	// subscription account (a 409; nothing is written).
 	ErrVendorAccountDecisionEmulationUnsupported = errors.New("vendor_account.decision_emulation_unsupported")
-	ErrVendorAccountAdminGroupRequired           = errors.New("vendor_account.admin_group_required")
-	ErrVendorAccountAdminGroupInvalid            = errors.New("vendor_account.admin_group_invalid")
-	ErrVendorAccountAdminGroupParentMismatch     = errors.New("vendor_account.admin_group_parent_mismatch")
-	ErrVendorAccountRootMismatch                 = errors.New("vendor_account.root_mismatch")
-	ErrVendorAccountNotShared                    = errors.New("vendor_account.not_shared")
+	// ErrVendorAccountAllowOverageEnabledRequired: a PUT .../allow-overage body
+	// without `enabled` (a 400, answered after the 404/403 gate).
+	ErrVendorAccountAllowOverageEnabledRequired = errors.New("vendor_account.allow_overage_enabled_required")
+	// ErrVendorAccountAllowOverageUnsupported: the account is not a GitHub Copilot
+	// account (a 409; nothing is written).
+	ErrVendorAccountAllowOverageUnsupported  = errors.New("vendor_account.allow_overage_unsupported")
+	ErrVendorAccountAdminGroupRequired       = errors.New("vendor_account.admin_group_required")
+	ErrVendorAccountAdminGroupInvalid        = errors.New("vendor_account.admin_group_invalid")
+	ErrVendorAccountAdminGroupParentMismatch = errors.New("vendor_account.admin_group_parent_mismatch")
+	ErrVendorAccountRootMismatch             = errors.New("vendor_account.root_mismatch")
+	ErrVendorAccountNotShared                = errors.New("vendor_account.not_shared")
 
 	// Subscription connect (the OAuth code-paste flow and the token import).
 	// ErrVendorAccountNotSubscription: connect operates on an auth_type
@@ -280,8 +290,9 @@ var (
 	ErrVendorAccountConnectKeyRequired   = errors.New("vendor_account.connect_key_required")
 
 	// ErrVendorAccountConnectInvalidCredentials: a token import whose access token
-	// the vendor DEFINITIVELY rejected (the validation probe answered HTTP 401), so
-	// nothing was stored. An unreachable vendor or an unexpected answer never
+	// the vendor DEFINITIVELY rejected (the validation probe answered HTTP 401), or a
+	// GitHub Copilot import / device connect whose GitHub token the Copilot token
+	// exchange rejected (401/403), so nothing was stored. An unreachable vendor or an unexpected answer never
 	// raises it: validation is fail-soft and only a clear rejection blocks.
 	ErrVendorAccountConnectInvalidCredentials = errors.New("vendor_account.connect_invalid_credentials")
 
@@ -289,13 +300,21 @@ var (
 	// service_vendor_device_connect.go). It reuses the connect sentinels above for
 	// a vendor refusal / upstream failure / unsealable store, and adds two of its
 	// own.
-	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI only,
-	// so a begin/poll on any other vendor's subscription account is refused (a 400,
-	// the subscription-account equivalent of not_subscription).
+	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI and
+	// GitHub Copilot only, so a begin/poll on any other vendor's subscription
+	// account is refused (a 400, the subscription-account equivalent of
+	// not_subscription).
+	ErrVendorAccountDeviceUnsupported = errors.New("vendor_account.device_not_supported")
 	// ErrVendorAccountDeviceConnectState: a poll with no device connect in progress
 	// -- none was begun, or it outlived its TTL.
-	ErrVendorAccountDeviceUnsupported  = errors.New("vendor_account.device_not_supported")
 	ErrVendorAccountDeviceConnectState = errors.New("vendor_account.device_connect_state")
+
+	// ErrVendorAccountConnectNoCopilotSeat: the GitHub account is valid but has no
+	// Copilot seat (the token exchange answered 404). Nothing was stored.
+	// ErrVendorAccountCodeFlowUnsupported: the code-paste connect does not exist for
+	// this vendor (GitHub Copilot connects by device flow or token import only).
+	ErrVendorAccountConnectNoCopilotSeat = errors.New("vendor_account.connect_no_copilot_seat")
+	ErrVendorAccountCodeFlowUnsupported  = errors.New("vendor_account.code_flow_unsupported")
 
 	// ErrVendorAccountCredentialUnreadable: the account's stored credential cannot
 	// be OPENED, so the connection test has nothing to send -- the encryption key
@@ -791,6 +810,11 @@ type ServiceDeps struct {
 	// VendorHTTPClient performs the connect flow's token exchange. nil means a
 	// client with a 30s timeout.
 	VendorHTTPClient *http.Client
+	// VendorCopilotEndpoints are the GitHub endpoints of the Copilot device flow and
+	// token exchange. The zero value means vendorauth.DefaultCopilotEndpoints();
+	// tests inject httptest endpoints here. The Copilot API host is never
+	// configurable: it comes only from the exchange and must pass the host allowlist.
+	VendorCopilotEndpoints vendorauth.CopilotEndpoints
 	// VendorValidators are the credential-validation probes the token import and
 	// TestVendorAccountConnection run. A nil field means the real vendorauth
 	// probe; tests inject fakes so nothing reaches a vendor over the network.
@@ -1154,6 +1178,10 @@ func NewService(deps ServiceDeps) *Service {
 	if vendorOpenAI == (vendorauth.Endpoints{}) {
 		vendorOpenAI = vendorauth.DefaultOpenAIEndpoints()
 	}
+	vendorCopilot := deps.VendorCopilotEndpoints
+	if vendorCopilot == (vendorauth.CopilotEndpoints{}) {
+		vendorCopilot = vendorauth.DefaultCopilotEndpoints()
+	}
 	vendorClient := deps.VendorHTTPClient
 	if vendorClient == nil {
 		vendorClient = &http.Client{Timeout: vendorConnectHTTPTimeout}
@@ -1198,6 +1226,7 @@ func NewService(deps ServiceDeps) *Service {
 		vendorConnect: vendorConnectState{
 			anthropic: vendorAnthropic,
 			openai:    vendorOpenAI,
+			copilot:   vendorCopilot,
 			client:    vendorClient,
 		},
 		vendorValidation:            newVendorValidationState(deps.VendorValidators),
@@ -3580,15 +3609,17 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// listing fails open), the derivation also takes vendorLoaded and fails
 			// closed when the set is incomplete.
 			var (
-				generated map[string]claudeAlias
-				vendor    map[string]map[string]struct{}
+				generated     map[string]claudeAlias
+				vendor        map[string]map[string]struct{}
+				vendorListing vendorListing
 			)
 			if suppress {
 				var (
 					diagnostics  []string
 					vendorLoaded bool
 				)
-				vendor, vendorLoaded = s.vendorModelFlavorSets(ctx, token)
+				vendorListing, vendorLoaded = s.vendorModelListing(ctx, token)
+				vendor = vendorListing.flavors
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)
@@ -3692,9 +3723,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// gets a fresh row that the assembly below renders with the zero listing
 			// data (not loaded, offered-on 0, context unknown), Visibility "shown".
 			if suppress {
-				// The vendor decision models' Decision/DecisionOpenAI flags come from
-				// their route, not from a mapping's capability rows.
-				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendor)
+				// The vendor decision models' Decision/DecisionOpenAI flags and the
+				// vendor image models' Image/ImageEdit flags come from their route,
+				// not from a mapping's capability rows.
+				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendorListing)
+				overlayVendorImageFlags(imageOn, imageEditOn, vendorListing)
 				overlayVendorModels(flavors, vendor)
 			}
 			ids := make([]string, 0, len(flavors))

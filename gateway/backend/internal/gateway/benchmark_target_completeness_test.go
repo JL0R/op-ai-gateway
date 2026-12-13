@@ -65,10 +65,12 @@ var benchmarkOmits = map[string]bool{
 	"VendorAccountID":             true, // a benchmark measures on-prem server throughput, never a vendor account
 	"VendorGroupID":               true, // a benchmark never routes through a vendor account group
 	"VendorAccountOwnerUserID":    true, // a benchmark measures on-prem server throughput, never a vendor account
+	"Vendor":                      true, // a benchmark measures on-prem server throughput, never a vendor account
 	"VendorShareUsageWithMembers": true, // a benchmark measures on-prem server throughput, never a vendor account
 	"Subscription":                true, // a benchmark never dispatches a vendor subscription bearer
 	"OpenAIPathPrefix":            true, // a benchmark measures self-hosted servers on the default /v1 path
 	"VendorDecisionModel":         true, // a benchmark never runs against a vendor account, let alone a decision request
+	"VendorSystemOneModel":        true, // a benchmark never runs against a vendor account, let alone a decision request
 	"DecisionEmulated":            true, // a benchmark never runs against a vendor account, let alone an emulated decision request
 }
 

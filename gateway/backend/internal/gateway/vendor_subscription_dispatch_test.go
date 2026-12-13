@@ -377,6 +377,7 @@ func openAISubscriptionTarget(accountID, endpoint string) routing.Target {
 	return routing.Target{
 		RouteID:         "vendor:" + accountID + ":gpt-5-codex",
 		Provider:        routing.ProviderVendorOpenAISubscription,
+		Vendor:          routing.VendorOpenAI,
 		Endpoint:        endpoint,
 		Model:           "gpt-5-codex",
 		ProviderModel:   "gpt-5-codex-upstream",
@@ -609,7 +610,7 @@ func TestSubscriptionDispatchUnknownVendorServesNoBearer(t *testing.T) {
 	})
 	s := &Server{Cipher: cipher, Routes: store}
 
-	access, accountID, ok := s.resolveSubscriptionBearer(context.Background(), "acc_sub_x")
+	access, accountID, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_sub_x")
 	if ok || access != "" || accountID != "" {
 		t.Fatalf("resolveSubscriptionBearer(unknown vendor) = (%q, %q, %v), want (\"\", \"\", false) — fail-closed", access, accountID, ok)
 	}
@@ -730,7 +731,7 @@ func TestResolveSubscriptionBearerLogsGenuineFailuresAtWarn(t *testing.T) {
 		ep.TokenURL = oauth.URL
 		s := &Server{Cipher: cipher, Routes: store, vendorOpenAIEndpoints: ep}
 
-		if _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_rej"); ok {
+		if _, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_rej"); ok {
 			t.Fatal("a rejected refresh must serve no bearer")
 		}
 		recs := buf.Snapshot()
@@ -752,7 +753,7 @@ func TestResolveSubscriptionBearerLogsGenuineFailuresAtWarn(t *testing.T) {
 		ep.TokenURL = oauth.URL
 		s := &Server{Cipher: cipher, Routes: store, vendorOpenAIEndpoints: ep}
 
-		if _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_5xx"); ok {
+		if _, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_5xx"); ok {
 			t.Fatal("a failed refresh must serve no bearer")
 		}
 		recs := buf.Snapshot()
@@ -780,7 +781,7 @@ func TestResolveSubscriptionBearerLogsGenuineFailuresAtWarn(t *testing.T) {
 		ep.TokenURL = oauth.URL
 		s := &Server{Cipher: cipher, Routes: failingTokenWriteStore{Store: store}, vendorOpenAIEndpoints: ep}
 
-		access, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_persist")
+		access, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_warn_persist")
 		if !ok || access != "fresh-access-secret" {
 			t.Fatalf("resolveSubscriptionBearer = (%q, %v), want the refreshed bearer served even when persisting failed", access, ok)
 		}
@@ -798,7 +799,7 @@ func TestResolveSubscriptionBearerLogsGenuineFailuresAtWarn(t *testing.T) {
 		seedSubscriptionAccount(t, store, cipher, "acc_quiet", "mystery-vendor", staleTokens)
 		s := &Server{Cipher: cipher, Routes: store}
 
-		if _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_quiet"); ok {
+		if _, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_quiet"); ok {
 			t.Fatal("an unknown vendor must serve no bearer")
 		}
 		if recs := buf.Snapshot(); len(recs) != 0 {
@@ -917,7 +918,7 @@ func TestResolveSubscriptionBearerValidatesTheJWTAccountIDFallback(t *testing.T)
 	s := &Server{Cipher: cipher, Routes: store}
 	want := map[string]string{"acc_ok": "acct-good-1", "acc_long": "", "acc_control": ""}
 	for id, wantID := range want {
-		bearer, accID, ok := s.resolveSubscriptionBearer(context.Background(), id)
+		bearer, accID, _, ok := s.resolveSubscriptionBearer(context.Background(), id)
 		if !ok || bearer == "" {
 			t.Fatalf("%s: no bearer", id)
 		}

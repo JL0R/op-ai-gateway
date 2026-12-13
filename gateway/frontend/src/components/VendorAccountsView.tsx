@@ -34,6 +34,8 @@ import { VendorAccountReadOnlyDetail } from './VendorAccountReadOnlyDetail';
 import { VendorAccountGroupsSection } from './VendorAccountGroupsSection';
 import { VendorAccountResourceGroupsSection } from './VendorAccountResourceGroupsSection';
 import { VendorAccountDecisionEmulationPanel } from './VendorAccountDecisionEmulationPanel';
+import { VendorAccountAllowOveragePanel } from './VendorAccountAllowOveragePanel';
+import { VendorCopilotNotice } from './VendorCopilotNotice';
 import { VendorAccountSharePanel, VendorAccountSharingOffPanel } from './VendorAccountSharePanel';
 import { VendorAccountCostsPanel } from './VendorAccountCostsPanel';
 import { VendorAccountPricePanel } from './VendorAccountPricePanel';
@@ -50,8 +52,14 @@ type Mode = 'list' | 'create' | { kind: 'detail'; account: VendorAccount };
 // disconnected and connected from its detail view (VendorSubscriptionConnect).
 // openai and anthropic offer both; the configurable-root vendors (x.ai,
 // OpenRouter, Kilo, Gemini, native Gemini and Custom) are api-key only and carry a
-// base URL.
-const VENDORS: VendorAccount['vendor'][] = ['openai', 'anthropic', ...CONFIGURABLE_ROOT_VENDORS];
+// base URL. github_copilot is subscription-only (a personal seat, connected by the
+// GitHub device flow or a token import, never shared).
+const VENDORS: VendorAccount['vendor'][] = [
+  'openai',
+  'anthropic',
+  'github_copilot',
+  ...CONFIGURABLE_ROOT_VENDORS,
+];
 const AUTH_TYPES: VendorAccount['auth_type'][] = ['api_key', 'subscription'];
 
 // Whether the account holds a credential, whichever auth type it uses.
@@ -177,6 +185,7 @@ export function VendorAccountsView({
     | 'setVendorAccountShareLevel'
     | 'setVendorAccountShareUsage'
     | 'setVendorAccountDecisionEmulation'
+    | 'setVendorAccountAllowOverage'
     | 'setVendorAccountAdminGroups'
     | 'vendorAccountAdminGroupCandidates'
     | 'vendorAccountResourceGroups'
@@ -254,7 +263,10 @@ export function VendorAccountsView({
   // A configurable-root vendor is api-key only, whatever the select last said --
   // and so is every vendor while the subscriptions switch is off (a subscription
   // create would only be refused with a 409).
-  const createAuthType = rootVendor || !subscriptionsEnabled ? 'api_key' : authType;
+  // GitHub Copilot is subscription-only, whatever the select last said.
+  const copilotVendor = vendor === 'github_copilot';
+  let createAuthType = rootVendor || !subscriptionsEnabled ? 'api_key' : authType;
+  if (copilotVendor) createAuthType = 'subscription';
   const baseUrlNote =
     vendor === 'openai_compatible' ? t.vendorAccountBaseUrlCustomNote : t.vendorAccountBaseUrlNote;
 
@@ -611,11 +623,20 @@ export function VendorAccountsView({
                 </option>
               ))}
             </SelectField>
-            {rootVendor ? (
+            {copilotVendor && <VendorCopilotNotice t={t} />}
+            {rootVendor && (
               <Typography color="text.secondary" variant="body2">
                 {t.vendorAccountApiKeyOnlyNote}
               </Typography>
-            ) : (
+            )}
+            {copilotVendor && (
+              <Typography color="text.secondary" variant="body2">
+                {subscriptionsEnabled
+                  ? t.vendorAccountCopilotAuthNote
+                  : t.vendorAccountSubscriptionsUnavailableNote}
+              </Typography>
+            )}
+            {!rootVendor && !copilotVendor && (
               <SelectField
                 id="vendor-account-auth-type"
                 label={t.vendorAccountAuthTypeLabel}
@@ -795,6 +816,9 @@ export function VendorAccountsView({
             {t.vendorAccountSubscriptionsDisabledNotice}
           </Alert>
         )}
+        {account.vendor === 'github_copilot' && access.tier !== 'member' && (
+          <VendorCopilotNotice t={t} />
+        )}
         <Panel
           titleId="vendor-account-settings-heading"
           title={t.vendorAccountSettingsTitle}
@@ -946,6 +970,26 @@ export function VendorAccountsView({
             onChanged={accountRefreshed}
           />
         </Box>
+
+        {/* The owner's allow-overage switch; the panel renders only for the owner of a
+            GitHub Copilot account. */}
+        <Box sx={{ mt: 3 }}>
+          <VendorAccountAllowOveragePanel
+            key={`ao-${account.id}`}
+            t={t}
+            api={api}
+            account={account}
+            disabled={busy}
+            onChanged={accountRefreshed}
+          />
+        </Box>
+
+        {/* A Copilot seat is personal: say why there is no share area. */}
+        {account.vendor === 'github_copilot' && access.tier !== 'member' && (
+          <Alert severity="info" role="note" sx={{ mt: 3 }}>
+            {t.vendorAccountCopilotNotShareable}
+          </Alert>
+        )}
 
         {/* Sharing: the share level and the management groups, for the viewer who
             has anything to do or see there; while sharing is switched off, only the

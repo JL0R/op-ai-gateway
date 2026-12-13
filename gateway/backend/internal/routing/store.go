@@ -329,6 +329,10 @@ const (
 	VendorGoogleNative     = "google_native"
 	VendorOpenAICompatible = "openai_compatible"
 
+	// VendorGitHubCopilot is a personal GitHub Copilot subscription: a
+	// subscription-only, never-shared account (see IsCopilotVendor).
+	VendorGitHubCopilot = "github_copilot"
+
 	VendorAuthAPIKey       = "api_key"
 	VendorAuthSubscription = "subscription"
 
@@ -344,6 +348,9 @@ const (
 	VendorShareLevelShared = "shared"
 	VendorShareLevelFull   = "full"
 )
+
+// IsCopilotVendor reports whether v is the GitHub Copilot vendor id.
+func IsCopilotVendor(v string) bool { return v == VendorGitHubCopilot }
 
 // VendorAccount is a per-user external AI vendor account ("Anbieter"): either a
 // plain API key or a consumer-subscription OAuth connection. Credentials are
@@ -406,8 +413,14 @@ type VendorAccount struct {
 	// only by SetVendorAccountAutoUsageRefresh; CreateVendorAccount and
 	// UpdateVendorAccount never write it, so a new account starts off.
 	AutoUsageRefresh bool
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	// AllowOverage is the owner's opt-in (migration 136) to let a GitHub Copilot
+	// account keep serving once its included premium requests are spent (billed
+	// overage). Written only by UpdateVendorAccountAllowOverage;
+	// CreateVendorAccount and UpdateVendorAccount never write it, so a new
+	// account starts off.
+	AllowOverage bool
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // VendorAccountPrice is one entry of an account's subscription price history
@@ -462,6 +475,10 @@ type VendorAccountModel struct {
 	UpstreamModel string
 	APIFlavor     string
 	DisplayName   string
+	// Endpoints are the upstream paths the vendor lists for the model
+	// (migration 136, for example "/v1/messages", "/chat/completions"), in
+	// the vendor's order; nil = the vendor listed none.
+	Endpoints []string
 }
 
 // VendorAccountUsage is the latest rate-limit usage snapshot scraped from a
@@ -498,8 +515,20 @@ type VendorAccountUsage struct {
 	SpendUsedPct    float64    // 0..100 share of the spend-control limit used, or -1 = unknown
 	SpendResetAt    *time.Time // when the spend-control period resets; nil = unknown
 	CreditStatus    string     // "unlimited" | "has_credits" | "none"; "" = unknown
-	UpdatedAt       time.Time
+	// Overage is whether the vendor permits billed overage (migration 136):
+	// VendorOverageUnknown | VendorOveragePermitted | VendorOverageNotPermitted.
+	Overage string
+	// OverageUsed is the vendor's overage consumption as decimal text; "" = unknown.
+	OverageUsed string
+	UpdatedAt   time.Time
 }
+
+// The values of VendorAccountUsage.Overage.
+const (
+	VendorOverageUnknown      = ""
+	VendorOveragePermitted    = "permitted"
+	VendorOverageNotPermitted = "not_permitted"
+)
 
 // MergeVendorAccountUsage combines the stored usage snapshot (existing) with a
 // freshly obtained one (incoming) so a partial reading never blanks a field the
@@ -509,9 +538,10 @@ type VendorAccountUsage struct {
 // FiveHourPct/WeeklyPct are known when >= 0 (-1 = unknown; a real 0 is known),
 // FiveHourResetAt/WeeklyResetAt/SpendResetAt when non-nil, CreditBalance and the
 // other string fields (SpendUnit, SpendLimit, SpendUsed, SpendRemaining,
-// CreditStatus) when non-empty, SpendUsedPct when >= 0. AccountID and UpdatedAt
-// always come from incoming (it is the newer observation of the same account).
-// Pure: no I/O, and no unknown field is ever turned into a fabricated 0.
+// CreditStatus, Overage, OverageUsed) when non-empty, SpendUsedPct when >= 0.
+// AccountID and UpdatedAt always come from incoming (it is the newer observation
+// of the same account). Pure: no I/O, and no unknown field is ever turned into a
+// fabricated 0.
 func MergeVendorAccountUsage(existing, incoming VendorAccountUsage) VendorAccountUsage {
 	merged := incoming
 	if incoming.FiveHourPct < 0 {
@@ -549,6 +579,12 @@ func MergeVendorAccountUsage(existing, incoming VendorAccountUsage) VendorAccoun
 	}
 	if incoming.CreditStatus == "" {
 		merged.CreditStatus = existing.CreditStatus
+	}
+	if incoming.Overage == VendorOverageUnknown {
+		merged.Overage = existing.Overage
+	}
+	if incoming.OverageUsed == "" {
+		merged.OverageUsed = existing.OverageUsed
 	}
 	return merged
 }
@@ -3825,6 +3861,10 @@ type VendorAccountStore interface {
 	// left alone. Who may change it is the service's job. An unknown id is
 	// ErrNotFound.
 	UpdateVendorAccountDecisionEmulation(ctx context.Context, id string, enabled bool) error
+	// UpdateVendorAccountAllowOverage writes only allow_overage (migration 136)
+	// with a targeted UPDATE of that one column; updated_at is left alone. Who
+	// may change it is the service's job. An unknown id is ErrNotFound.
+	UpdateVendorAccountAllowOverage(ctx context.Context, id string, enabled bool) error
 	// SetVendorAccountAutoUsageRefresh writes only auto_usage_refresh (migration
 	// 122) with a targeted UPDATE of that one column; updated_at is left alone.
 	// An unknown id is ErrNotFound.

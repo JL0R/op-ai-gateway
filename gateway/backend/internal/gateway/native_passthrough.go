@@ -916,6 +916,11 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 
 	slog.Debug("inference request (native passthrough)", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "stream", rel.pfReq.Stream, "server", serverName, "upstream_path", rel.path, "token_id", rel.token.ID, "user_id", rel.token.UserID, "timings_per_token_injected", injectedLiveTimings, "reasoning_effort_requested", requestedEffort, "reasoning_effort_applied", appliedEffort)
 
+	// A GitHub Copilot target announces who started the request (X-Initiator),
+	// read from the client's own body; no other target pays for the parse.
+	if rel.target.Vendor == routing.VendorGitHubCopilot {
+		ctx = withCopilotInitiator(ctx, copilotInitiatorFromBody(rel.pfReq.APIFlavor, rel.raw))
+	}
 	// Attach the resolved application's per-app upstream credential (fail-open),
 	// plus -- for an Anthropic passthrough only -- the client's anthropic-beta
 	// merged with the target's own (anthropicPassthroughHeaderOverrides is nil
@@ -1367,7 +1372,13 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// agent's terminal error frame into the client flavor's error event (nil, and
 	// so inert, for every other relay); see agentStreamErrorFilter.
 	agentErrors := newAgentStreamErrorFilter(rel.target, rel.pfReq.APIFlavor, rel.pfReq.Stream, id)
-	copier := &nativeCopier{w: w, rc: rc, flusher: flusher, watchdog: watchdog, idle: idle, respBuf: teeBuf, capBytes: s.captureMaxBytes, scanner: scanner, imgCounter: imgCounter, transcript: transcriptScan, speech: speechScan, speechWav: speechTally, agentErrors: agentErrors}
+	// A GitHub Copilot target's answer loses what Copilot adds to the protocol --
+	// its copilot_usage (a top-level member of a stream event or of the body) and a Messages stream's
+	// trailing [DONE] -- before the client, the usage scan or the capture sees a
+	// byte; the usage it stated is merged below (nil, and so inert, for every
+	// other relay). See copilotStreamFilter.
+	copilotFilter := newCopilotResponseFilter(rel.target.Vendor == routing.VendorGitHubCopilot, rel.pfReq.APIFlavor, resp.Header.Get(contentTypeHeader), resp.StatusCode)
+	copier := &nativeCopier{w: w, rc: rc, flusher: flusher, watchdog: watchdog, idle: idle, respBuf: teeBuf, capBytes: s.captureMaxBytes, scanner: scanner, imgCounter: imgCounter, transcript: transcriptScan, speech: speechScan, speechWav: speechTally, agentErrors: agentErrors, copilot: copilotFilter}
 	// relayBody is resp.Body for every relay but the pcm strip, which already consumed the
 	// WAV header above and hands the copier only the data chunk (io.LimitReader).
 	copyErr := copier.run(relayBody)
@@ -1382,6 +1393,14 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	}
 
 	usg := scanner.usage()
+	// Copilot's stated usage joins the wire's own here, where the scan's merge
+	// ends: the cost always, tokens only where the wire reported none and the
+	// row is token-metered (applyCopilotStatedUsage).
+	if copilotFilter != nil {
+		if stated, ok := copilotFilter.usage(); ok {
+			applyCopilotStatedUsage(&usg, stated, rel.pfReq.APIFlavor)
+		}
+	}
 	meta := usageMeta{ReqPath: r.URL.Path, HTTPStatus: resp.StatusCode, ContentType: contentType, BillingUnit: billingUnitFor(rel.pfReq.APIFlavor), Endpoint: rel.endpoint}
 	// The images measure, for an images request that finished cleanly and for
 	// nothing else -- see setImagesBillingQuantity (images_handler.go) for why
@@ -1661,6 +1680,10 @@ type nativeCopier struct {
 	// the client flavor's error event (nil for every other relay); run passes each
 	// upstream chunk through it before writeChunk.
 	agentErrors *agentStreamErrorFilter
+	// copilot strips what a GitHub Copilot target adds to its answer (nil for
+	// every other relay); relayChunk passes each chunk through it after
+	// agentErrors and before writeChunk, and run flushes it at the body's end.
+	copilot copilotResponseFilter
 	// written counts every body byte the client's writer took, past the capture
 	// cap too (respBuf stops growing there), so a capture that does not store the
 	// body can still say how large it was.
@@ -1676,7 +1699,9 @@ type nativeCopier struct {
 // asks for it (speechStreamScan.endFrame), so every other relay's bytes are exactly
 // what proxyNative relayed before -- apart from a streamed relay to an agent-managed
 // target, whose chunks pass through its agentStreamErrorFilter (relayChunk) and whose
-// agent terminal error frame becomes the client flavor's error event. The deferred
+// agent terminal error frame becomes the client flavor's error event, and a relay to
+// a GitHub Copilot target, whose copilotResponseFilter drops what Copilot adds to the
+// protocol (copilot_usage, a Messages stream's [DONE]). The deferred
 // scanner.finish call runs exactly once no matter how run() returns, so the
 // final frame — which, for a buffered non-streaming response, normally never
 // gets its own trailing newline — is still scanned; see usageScanner.finish.
@@ -1698,8 +1723,17 @@ func (c *nativeCopier) run(body io.Reader) error {
 			// A partial event the agent filter still holds when the body ends is
 			// relayed as it stands, as the bytes before a read error always were.
 			if held := c.agentErrors.flush(); len(held) > 0 {
-				if writeErr := c.writeChunk(held); writeErr != nil {
+				if writeErr := c.relayCopilot(held); writeErr != nil {
 					return writeErr
+				}
+			}
+			// What the Copilot filter still holds at the body's end: a buffered
+			// one-shot body, stripped, or a partial event, unchanged.
+			if c.copilot != nil {
+				if held := c.copilot.flush(); len(held) > 0 {
+					if writeErr := c.writeChunk(held); writeErr != nil {
+						return writeErr
+					}
 				}
 			}
 			if readErr != io.EOF {
@@ -1720,20 +1754,40 @@ func (c *nativeCopier) run(body io.Reader) error {
 }
 
 // relayChunk forwards one upstream chunk: straight to writeChunk, or, on a relay
-// with an agent error filter, the bytes the filter releases. A chunk the filter
-// holds whole still counts as upstream activity for the idle watchdog.
+// with an agent error filter and/or a Copilot filter, the bytes they release. A
+// chunk a filter holds whole still counts as upstream activity for the idle
+// watchdog.
 func (c *nativeCopier) relayChunk(chunk []byte) error {
 	if c.agentErrors == nil {
-		return c.writeChunk(chunk)
+		return c.relayCopilot(chunk)
 	}
 	out := c.agentErrors.push(chunk)
 	if len(out) == 0 {
-		if c.watchdog != nil {
-			c.watchdog.Reset(c.idle)
-		}
+		c.heldActivity()
+		return nil
+	}
+	return c.relayCopilot(out)
+}
+
+// relayCopilot forwards bytes to writeChunk, through the Copilot filter on a
+// relay that has one. Bytes the filter holds still count as upstream activity.
+func (c *nativeCopier) relayCopilot(chunk []byte) error {
+	if c.copilot == nil {
+		return c.writeChunk(chunk)
+	}
+	out := c.copilot.push(chunk)
+	if len(out) == 0 {
+		c.heldActivity()
 		return nil
 	}
 	return c.writeChunk(out)
+}
+
+// heldActivity re-arms the idle watchdog for a chunk a filter held whole.
+func (c *nativeCopier) heldActivity() {
+	if c.watchdog != nil {
+		c.watchdog.Reset(c.idle)
+	}
 }
 
 // writeChunk forwards one chunk to the client -- an upstream chunk, or the end frame

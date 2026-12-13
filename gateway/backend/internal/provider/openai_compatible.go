@@ -147,6 +147,7 @@ func (c *OpenAICompatibleClient) Complete(ctx context.Context, target routing.Ta
 		usage.TokensPerSecond = decoded.Timings.PredictedPerSecond
 		usage.DraftTokens = decoded.Timings.DraftN
 	}
+	applyCopilotBodyUsage(target, respBytes, &usage)
 	return Response{
 		Text:         choice.Message.Content,
 		Usage:        usage,
@@ -735,12 +736,26 @@ func (c *OpenAICompatibleClient) completeStreamAttempt(ctx context.Context, targ
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(streamReader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	// A Copilot stream is read on past [DONE] only while its copilot_usage event,
+	// which may come on either side of it, has not been seen yet, and for at most
+	// copilotDrainDeadline (copilotStreamUsage.readOn); nothing after [DONE] is
+	// applied. Every other stream stops reading at [DONE], as before.
+	copilot := newCopilotStreamUsage(target, httpResp.Body)
+	defer copilot.stop()
+	done := false
 	for scanner.Scan() {
 		data, ok := streamLineData(strings.TrimSpace(scanner.Text()), activity)
 		if !ok {
 			continue
 		}
+		copilot.observe(data)
 		if data == "[DONE]" {
+			done = true
+		}
+		if done {
+			if copilot.readOn() {
+				continue
+			}
 			break
 		}
 		retryable, err := applyStreamChunk(data, st, emit)
@@ -748,7 +763,9 @@ func (c *OpenAICompatibleClient) completeStreamAttempt(ctx context.Context, targ
 			return retryable, err
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	// A read error after [DONE] can only come from a Copilot drain: the answer is
+	// whole, and only Copilot's stated usage is lost.
+	if err := scanner.Err(); err != nil && !done {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return false, ErrTimeout
 		}
@@ -757,7 +774,7 @@ func (c *OpenAICompatibleClient) completeStreamAttempt(ctx context.Context, targ
 	if err := emitToolCalls(st, emit); err != nil {
 		return false, err
 	}
-	return false, emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: st.usage, FinishReason: st.finishReason})
+	return false, emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: copilot.completed(st.usage), FinishReason: st.finishReason})
 }
 
 // streamLineData returns the trimmed payload of an SSE `data:` line and true, or

@@ -115,3 +115,84 @@ func TestRecorderVendorTokenSumsByLocalDay(t *testing.T) {
 		}
 	}
 }
+
+// TestRecorderVendorTokenSumsStatedCost mirrors the store's conformance test
+// TestVendorTokenSumsStatedCost.
+func TestRecorderVendorTokenSumsStatedCost(t *testing.T) {
+	r := NewRecorder()
+	now := time.Now().UTC()
+	cost := func(v float64) *float64 { return &v }
+	for _, e := range []Event{
+		{ID: "sc1", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 100, OutputTokens: 10, CreatedAt: now, VendorCostUSD: cost(0.01)},
+		{ID: "sc2", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 200, OutputTokens: 20, CreatedAt: now, VendorCostUSD: cost(0.02)},
+		{ID: "sc3", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 400, OutputTokens: 40, CreatedAt: now},
+	} {
+		if err := r.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := r.VendorTokenSums(context.Background(), Query{ScopeAll: true, AccountID: "acc-c"}, "")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("buckets = %+v, %v, want a stated and an unstated one", got, err)
+	}
+	st, un := got[0], got[1]
+	if st.StatedCostRows == 0 {
+		st, un = un, st
+	}
+	if st.StatedCostRows != 2 || st.Requests != 2 || st.InputTokens != 300 || st.OutputTokens != 30 || st.StatedCostUSD < 0.0299999 || st.StatedCostUSD > 0.0300001 {
+		t.Fatalf("stated bucket = %+v", st)
+	}
+	if un.StatedCostRows != 0 || un.StatedCostUSD != 0 || un.Requests != 1 || un.InputTokens != 400 {
+		t.Fatalf("unstated bucket = %+v", un)
+	}
+}
+
+// TestRecorderVendorTokenSumsCountsStatedNonTokenRows mirrors the store's
+// TestVendorTokenSumsCountsStatedNonTokenRows: a stated non-token row is a
+// stated row with zero tokens, an unstated one stays out.
+func TestRecorderVendorTokenSumsCountsStatedNonTokenRows(t *testing.T) {
+	r := NewRecorder()
+	now := time.Now()
+	cost := func(v float64) *float64 { return &v }
+	for _, e := range []Event{
+		{ID: "t1", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", InputTokens: 100, OutputTokens: 10, CreatedAt: now, VendorCostUSD: cost(0.01)},
+		{ID: "t2", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", InputTokens: 400, OutputTokens: 40, CreatedAt: now},
+		{ID: "i1", UserID: "u1", AccountID: "acc-c", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare", BillingUnit: BillingUnitImage, BillingQuantity: 1, CreatedAt: now, VendorCostUSD: cost(0.00594)},
+		{ID: "i2", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", BillingUnit: BillingUnitImage, BillingQuantity: 2, CreatedAt: now, VendorCostUSD: cost(0.5)},
+		{ID: "i3", UserID: "u1", AccountID: "acc-c", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare", BillingUnit: BillingUnitImage, BillingQuantity: 1, CreatedAt: now},
+	} {
+		_ = r.Record(e)
+	}
+	got, err := r.VendorTokenSums(context.Background(), Query{ScopeAll: true, AccountID: "acc-c"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("buckets = %+v, want stated gpt-5, unstated gpt-5 and stated gpt-image", got)
+	}
+	var total float64
+	requests := map[string]int{}
+	for _, b := range got {
+		total += b.StatedCostUSD
+		key := b.ProviderModel
+		if b.StatedCostRows > 0 {
+			key += "/stated"
+			if b.StatedCostRows != int64(b.Requests) {
+				t.Fatalf("bucket %+v mixes stated and unstated rows", b)
+			}
+		}
+		requests[key] += b.Requests
+		if b.ProviderModel == "gpt-image-2.5-flare" && (b.InputTokens != 0 || b.OutputTokens != 0) {
+			t.Fatalf("image bucket carries tokens: %+v", b)
+		}
+		if key == "gpt-5/stated" && (b.InputTokens != 100 || b.OutputTokens != 10) {
+			t.Fatalf("stated gpt-5 bucket tokens = %+v, want the token row's only", b)
+		}
+	}
+	if want := map[string]int{"gpt-5/stated": 2, "gpt-5": 1, "gpt-image-2.5-flare/stated": 1}; len(requests) != len(want) || requests["gpt-5/stated"] != 2 || requests["gpt-5"] != 1 || requests["gpt-image-2.5-flare/stated"] != 1 {
+		t.Fatalf("requests per bucket = %v, want %v", requests, want)
+	}
+	if total < 0.51594-1e-12 || total > 0.51594+1e-12 {
+		t.Fatalf("stated total = %v, want 0.51594 (each stated row once)", total)
+	}
+}

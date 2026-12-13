@@ -168,6 +168,7 @@ var migrations = []migration{
 	{version: 133, name: "storage_mirror", up: migration133Up},
 	{version: 134, name: "mirror_cache_delete_exact", up: migration134Up},
 	{version: 135, name: "mirror_profile_source_port_offset", up: migration135Up},
+	{version: 136, name: "github_copilot_vendor", up: migration136Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5896,4 +5897,29 @@ func migration134Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // profile write.
 func migration135Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "mirror_profile_sources", "port_offset integer not null default -1")
+}
+
+// migration136Up adds the storage for the GitHub Copilot vendor:
+//
+//	vendor_account_models.supported_endpoints  JSON array of the upstream paths the vendor lists per model ('' = none)
+//	vendor_accounts.allow_overage              the owner's opt-in to billed overage (off by default)
+//	vendor_account_usage.overage               the overage snapshot: permitted / not_permitted ('' = unknown)
+//	vendor_account_usage.overage_used          the overage consumed ('' = unknown)
+//	usage_events.vendor_cost_usd               the stored per-event vendor cost (NULL = the vendor reported none,
+//	                                           so every pre-upgrade row reads "none")
+//
+// addColumnIfMissing keeps it re-runnable.
+func migration136Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, c := range []struct{ table, col string }{
+		{"vendor_account_models", "supported_endpoints text not null default ''"},
+		{"vendor_accounts", "allow_overage integer not null default 0"},
+		{"vendor_account_usage", "overage text not null default ''"},
+		{"vendor_account_usage", "overage_used text not null default ''"},
+		{"usage_events", "vendor_cost_usd double precision null"},
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, c.table, c.col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

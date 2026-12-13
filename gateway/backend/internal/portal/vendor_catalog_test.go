@@ -5,6 +5,7 @@ package portal
 
 import (
 	"op-ai-gateway/internal/routing"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -123,7 +124,7 @@ func TestVendorCatalogReturnsAFreshSlice(t *testing.T) {
 		first := VendorCatalog(routing.VendorOpenAI, authType)
 		want := first[0]
 		first[0].GatewayModel = "scribbled"
-		if got := VendorCatalog(routing.VendorOpenAI, authType)[0]; got != want {
+		if got := VendorCatalog(routing.VendorOpenAI, authType)[0]; !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s catalog mutated through a returned slice: got %+v, want %+v", authType, got, want)
 		}
 	}

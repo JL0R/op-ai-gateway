@@ -93,7 +93,15 @@ export type UsageEvent = {
   api_equiv_usd?: number | null;
   vendor_cost?: number | null;
   vendor_cost_unit?: 'EUR' | 'USD' | '';
-  vendor_cost_method?: 'api_price' | 'learned' | 'fallback_learned' | 'manual' | 'none' | '';
+  vendor_cost_method?:
+    | 'api_price'
+    | 'learned'
+    | 'fallback_learned'
+    | 'manual'
+    // GitHub Copilot's own per-request cost, exact (never an estimate).
+    | 'stated'
+    | 'none'
+    | '';
   // The factor a learned/manual price used (window-% or credits per $1 API-equivalent)
   // and the USD of observed use it was learned from; null when none (list price rows,
   // a manual factor has no evidence).

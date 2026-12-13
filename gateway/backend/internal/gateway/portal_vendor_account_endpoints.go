@@ -49,6 +49,9 @@ const (
 	// codeVendorAccountDecisionEmulationFailed is the uncategorized fallback of the
 	// owner's decision-emulation opt-in (#380).
 	codeVendorAccountDecisionEmulationFailed = "vendor_account.decision_emulation_failed"
+	// codeVendorAccountAllowOverageFailed is the uncategorized fallback of the
+	// allow-overage endpoint.
+	codeVendorAccountAllowOverageFailed = "vendor_account.allow_overage_failed"
 
 	// codeVendorAccountAdminGroupsFailed is the uncategorized fallback of the
 	// management-group assignment (PUT .../admin-groups) and
@@ -255,6 +258,10 @@ func (s *Server) routeVendorAccountSubpath(w http.ResponseWriter, r *http.Reques
 	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "decision-emulation" {
 		s.handlePortalVendorAccountDecisionEmulation(w, r, token, parts[0])
+		return true
+	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "allow-overage" {
+		s.handlePortalVendorAccountAllowOverage(w, r, token, parts[0])
 		return true
 	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "admin-groups" {
@@ -566,6 +573,32 @@ func (s *Server) handlePortalVendorAccountDecisionEmulation(w http.ResponseWrite
 	dto, err := s.Portal.SetVendorAccountDecisionEmulation(r.Context(), token, id, req)
 	if err != nil {
 		writePortalVendorAccountError(w, err, codeVendorAccountDecisionEmulationFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalVendorAccountAllowOverage (PUT .../allow-overage) sets the owner's
+// switch to keep using a GitHub Copilot account past its included credits
+// ({"enabled": bool}; a body without `enabled` is a 400 request.invalid_json, any
+// other account kind a 409 vendor_account.allow_overage_unsupported). The service
+// decides who may: the owner alone.
+func (s *Server) handlePortalVendorAccountAllowOverage(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req portal.SetVendorAccountAllowOverageRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetVendorAccountAllowOverage(r.Context(), token, id, req)
+	if err != nil {
+		writePortalVendorAccountError(w, err, codeVendorAccountAllowOverageFailed)
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
@@ -921,6 +954,7 @@ var portalVendorAccountErrRows = []errRow{
 	// vendor_subscription_sharing_enabled is off is a 409 too.
 	{err: portal.ErrVendorAccountSharingDisabled, status: http.StatusConflict, code: codeVendorAccountsSharingDisabled, msg: msgVendorAccountsSharingDisabled},
 	{err: portal.ErrVendorSubscriptionSharingDisabled, status: http.StatusConflict, code: "vendor_accounts.subscription_sharing_disabled", msg: "sharing subscription accounts is not enabled"},
+	{err: portal.ErrVendorAccountNotShareable, status: http.StatusConflict, code: "vendor_account.not_shareable", msg: "this vendor account cannot be shared"},
 	{err: portal.ErrVendorAccountNotFound, status: http.StatusNotFound, code: portal.CodeVendorAccountNotFound, msg: msgVendorAccountNotFound},
 	{err: portal.ErrVendorAccountNameRequired, status: http.StatusBadRequest, code: "vendor_account.name_required", msg: "vendor account name is required"},
 	{err: portal.ErrVendorAccountVendorInvalid, status: http.StatusBadRequest, code: "vendor_account.vendor_invalid", msg: "vendor account vendor is invalid"},
@@ -948,6 +982,8 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountShareUsageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationUnsupported, status: http.StatusConflict, code: "vendor_account.decision_emulation_unsupported", msg: "decision emulation is available only on an OpenAI subscription account"},
+	{err: portal.ErrVendorAccountAllowOverageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
+	{err: portal.ErrVendorAccountAllowOverageUnsupported, status: http.StatusConflict, code: "vendor_account.allow_overage_unsupported", msg: "allow overage is available only on a GitHub Copilot account"},
 	{err: portal.ErrVendorAccountShareLevelUnchanged, status: http.StatusBadRequest, code: "vendor_account.share_level_unchanged", msg: "the request does not change the share level in the direction asked for; use a higher level to raise or a lower one to lower"},
 	{err: portal.ErrVendorAccountSubscriptionShareCapped, status: http.StatusBadRequest, code: "vendor_account.subscription_share_capped", msg: "a subscription account can be shared at most at the shared level, never full"},
 	{err: portal.ErrVendorAccountAdminGroupRequired, status: http.StatusBadRequest, code: "vendor_account.admin_group_required", msg: "at least one management group is required to share an account"},
@@ -979,9 +1015,11 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountConnectInvalidCredentials, status: http.StatusBadRequest, code: "vendor_account.connect_invalid_credentials", msg: "the vendor rejected the access token; check that it is current and was copied completely"},
 	{err: portal.ErrVendorAccountConnectUpstream, status: http.StatusBadGateway, code: "vendor_account.connect_upstream_failed", msg: "the vendor could not be reached or answered unexpectedly; try again later"},
 	{err: portal.ErrVendorAccountConnectKeyRequired, status: http.StatusBadRequest, code: "vendor_account.connect_key_required", msg: "an encryption key is required to store a vendor subscription on a disk-backed store"},
-	// Device-code connect (OpenAI only). Both are 400s, never a 401 (the portal
+	// Device-code connect (OpenAI and GitHub Copilot). Both are 400s, never a 401 (the portal
 	// treats a 401 from this API as an expired session).
-	{err: portal.ErrVendorAccountDeviceUnsupported, status: http.StatusBadRequest, code: "vendor_account.device_not_supported", msg: "the device connect flow is available for OpenAI accounts only"},
+	{err: portal.ErrVendorAccountDeviceUnsupported, status: http.StatusBadRequest, code: "vendor_account.device_not_supported", msg: "the device connect flow is available for OpenAI and GitHub Copilot accounts only"},
+	{err: portal.ErrVendorAccountConnectNoCopilotSeat, status: http.StatusBadRequest, code: "vendor_account.connect_no_copilot_seat", msg: "this GitHub account has no GitHub Copilot seat"},
+	{err: portal.ErrVendorAccountCodeFlowUnsupported, status: http.StatusBadRequest, code: "vendor_account.code_flow_unsupported", msg: "this vendor connects by device flow or token import, not by pasting a code"},
 	{err: portal.ErrVendorAccountDeviceConnectState, status: http.StatusBadRequest, code: "vendor_account.device_connect_state", msg: "no device connect is in progress for this account or it has expired; start the device connect again"},
 	// The connection test (POST .../check) could not OPEN the stored credential: the
 	// encryption key is lost, or the sealed blob no longer decrypts. A 409 -- the

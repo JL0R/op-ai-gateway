@@ -584,6 +584,17 @@ func (s *Server) relayImagesUpstreamError(w http.ResponseWriter, r *http.Request
 	} else {
 		slog.Warn("inference native passthrough upstream error", "path", r.URL.Path, "api_flavor", ex.req.APIFlavor, "model", ex.req.Model, "server", ex.serverName, "status", resp.StatusCode)
 	}
+	// A GitHub Copilot refusal loses its copilot_usage before anything reads the
+	// body (the streaming copier's Copilot filter never sees an error body: this
+	// relay reads it whole instead), and the cost it stated is recorded on the row.
+	var usg inference.Usage
+	if ex.target.Vendor == routing.VendorGitHubCopilot {
+		var stated provider.CopilotUsage
+		var ok bool
+		if upstreamBody, stated, ok = stripCopilotUsageField(upstreamBody); ok {
+			applyCopilotStatedUsage(&usg, stated, ex.req.APIFlavor)
+		}
+	}
 
 	var written []byte
 	var sentContentType string
@@ -606,8 +617,10 @@ func (s *Server) relayImagesUpstreamError(w http.ResponseWriter, r *http.Request
 	// BillingUnit is set unconditionally, as in relayImages above:
 	// relayImagesUpstreamError is images-only, so ex.req.APIFlavor is always
 	// apiFlavorImages. A non-2xx upstream response is still a non-token
-	// request -- BillingQuantity stays 0, nothing was produced.
-	s.recordUsage(ex.start, ex.token, ex.req, ex.target, provider.Response{}, errorCode, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: resp.StatusCode, ContentType: sentContentType, BillingUnit: usage.BillingUnitImage, Endpoint: ex.endpoint}, ex.id, buildCaptureInput(ex.capturing, ex.token.UserID, ex.token.Secret, r, ex.raw, w.Header(), written, resp.StatusCode, ex.req.APIFlavor), nil)
+	// request -- BillingQuantity stays 0, nothing was produced. usg carries only
+	// a cost a Copilot target stated (zero tokens: an image row is not
+	// token-metered).
+	s.recordUsage(ex.start, ex.token, ex.req, ex.target, provider.Response{Usage: usg}, errorCode, "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: resp.StatusCode, ContentType: sentContentType, BillingUnit: usage.BillingUnitImage, Endpoint: ex.endpoint}, ex.id, buildCaptureInput(ex.capturing, ex.token.UserID, ex.token.Secret, r, ex.raw, w.Header(), written, resp.StatusCode, ex.req.APIFlavor), nil)
 }
 
 // needsImagesErrorRelay reports whether a native-passthrough response must go

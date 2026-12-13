@@ -223,7 +223,8 @@ func vendorAccountUsageEqual(a, b routing.VendorAccountUsage) bool {
 		timePtrEq(na.FiveHourResetAt, nb.FiveHourResetAt) && timePtrEq(na.WeeklyResetAt, nb.WeeklyResetAt) &&
 		na.SpendUnit == nb.SpendUnit && na.SpendLimit == nb.SpendLimit && na.SpendUsed == nb.SpendUsed &&
 		na.SpendRemaining == nb.SpendRemaining && na.SpendUsedPct == nb.SpendUsedPct &&
-		timePtrEq(na.SpendResetAt, nb.SpendResetAt) && na.CreditStatus == nb.CreditStatus
+		timePtrEq(na.SpendResetAt, nb.SpendResetAt) && na.CreditStatus == nb.CreditStatus &&
+		na.Overage == nb.Overage && na.OverageUsed == nb.OverageUsed
 }
 
 // TestRoutingStoreVendorAccountUsageUpsertRoundTrip pins the rate-limit
@@ -272,6 +273,7 @@ func TestRoutingStoreVendorAccountUsageUpsertRoundTrip(t *testing.T) {
 			WeeklyPct: -1, WeeklyResetAt: nil, CreditBalance: "12.34", UpdatedAt: now,
 			SpendUnit: "credit", SpendLimit: "6000", SpendUsed: "1500.5", SpendRemaining: "4499.5",
 			SpendUsedPct: 25.008, SpendResetAt: &resetSpend, CreditStatus: "has_credits",
+			Overage: routing.VendorOveragePermitted, OverageUsed: "3.25",
 		}
 		if err := s.UpsertVendorAccountUsage(ctx, first); err != nil {
 			t.Fatalf("first upsert: %v", err)
@@ -292,6 +294,7 @@ func TestRoutingStoreVendorAccountUsageUpsertRoundTrip(t *testing.T) {
 			AccountID: "va_u", FiveHourPct: 0, FiveHourResetAt: nil,
 			WeeklyPct: 88.75, WeeklyResetAt: &resetWk, CreditBalance: "", UpdatedAt: now.Add(time.Minute),
 			SpendUsedPct: -1, CreditStatus: "unlimited",
+			Overage: routing.VendorOverageNotPermitted,
 		}
 		if err := s.UpsertVendorAccountUsage(ctx, second); err != nil {
 			t.Fatalf("second upsert: %v", err)

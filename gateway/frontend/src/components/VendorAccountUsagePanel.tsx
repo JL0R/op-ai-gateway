@@ -23,14 +23,19 @@ const API_KEY_USAGE_VENDORS: ReadonlySet<string> = new Set(['openrouter', 'kilo'
 
 // Vendors whose subscription usage endpoint the gateway pulls with the account's
 // token (mirrors the backend's hasActiveVendorUsagePull): the ChatGPT backend's for
-// OpenAI, the Claude OAuth usage endpoint for Anthropic.
-const SUBSCRIPTION_USAGE_VENDORS: ReadonlySet<string> = new Set(['openai', 'anthropic']);
+// OpenAI, the Claude OAuth usage endpoint for Anthropic, GitHub's quota endpoint
+// for Copilot.
+const SUBSCRIPTION_USAGE_VENDORS: ReadonlySet<string> = new Set([
+  'openai',
+  'anthropic',
+  'github_copilot',
+]);
 
 /**
  * Whether the gateway can ASK the vendor for this account's usage, as opposed to
- * only learning it passively from the responses it serves: a connected OpenAI or
- * Anthropic subscription (whose usage endpoint the gateway pulls with the account's
- * token) and an api-key account of a vendor with a usage/credits query (OpenRouter,
+ * only learning it passively from the responses it serves: a connected OpenAI,
+ * Anthropic or GitHub Copilot subscription (whose usage endpoint the gateway pulls
+ * with the account's token) and an api-key account of a vendor with a usage/credits query (OpenRouter,
  * Kilo) whose key is stored. Every other account -- another vendor's api key, a
  * subscription that is not connected -- has no active pull (the backend answers
  * "unsupported" for the former), so it gets neither the refresh button nor the
@@ -102,12 +107,15 @@ export function VendorAccountUsagePanel({
   now = Date.now(),
   pending = false,
   onRefresh,
+  vendor,
 }: Readonly<{
   t: Translation;
   usage: VendorAccountUsage | null | undefined;
   now?: number;
   pending?: boolean;
   onRefresh?: () => Promise<VendorUsageRefresh>;
+  /** The account's vendor: GitHub Copilot's credits read "AI credits" with an overage line. */
+  vendor?: string;
 }>) {
   const { showError } = useToast();
   const [running, setRunning] = useState(false);
@@ -186,7 +194,7 @@ export function VendorAccountUsagePanel({
             </Alert>
           )}
           {rowsUsage !== null ? (
-            <VendorAccountUsageRows t={t} usage={rowsUsage} now={now} />
+            <VendorAccountUsageRows t={t} usage={rowsUsage} now={now} vendor={vendor} />
           ) : (
             !pending && <Typography color="text.secondary">{t.vendorUsageEmpty}</Typography>
           )}
@@ -225,12 +233,14 @@ export function VendorAccountUsage({
   accountId,
   refreshKey = 0,
   onRefresh,
+  vendor,
 }: Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'vendorAccount' | 'refreshUsage'>;
   accountId: VendorAccount['id'];
   refreshKey?: number;
   onRefresh?: (id: VendorAccount['id']) => Promise<VendorUsageRefresh>;
+  vendor?: string;
 }>) {
   // Bumped when the lazy refresh stored a new snapshot, to read it again.
   const [lazyReads, setLazyReads] = useState(0);
@@ -264,6 +274,7 @@ export function VendorAccountUsage({
       usage={data}
       pending={data === null && (status === 'idle' || status === 'loading')}
       onRefresh={onRefresh && (() => onRefresh(accountId))}
+      vendor={vendor}
     />
   );
 }
@@ -273,11 +284,11 @@ export function VendorAccountUsage({
  * connected has served nothing, so it has no usage to show and renders nothing;
  * every other account (an api key, a connected subscription) gets the usage panel.
  * Only an account the gateway can actively ask (hasActiveUsagePull: a connected
- * OpenAI or Anthropic subscription, an OpenRouter or Kilo api key) is handed `onRefresh`, which
- * gives it the refresh button and the one on-view refresh; the others only learn
- * their usage from the requests they serve. The panel is keyed by the account id,
- * so another account never inherits the previous one's snapshot, outcome or
- * on-view refresh.
+ * OpenAI, Anthropic or GitHub Copilot subscription, an OpenRouter or Kilo api key) is
+ * handed `onRefresh`, which gives it the refresh button and the one on-view refresh;
+ * the others only learn their usage from the requests they serve. The panel is
+ * keyed by the account id, so another account never inherits the previous one's
+ * snapshot, outcome or on-view refresh.
  *
  * `canRefresh` is false for a viewer the backend would refuse the usage refresh (a
  * co-manager of a shared SUBSCRIPTION account: the pull opens the owner's single-use
@@ -309,6 +320,7 @@ export function VendorAccountUsageSection({
       accountId={account.id}
       refreshKey={refreshKey}
       onRefresh={canRefresh && hasActiveUsagePull(account) ? onRefresh : undefined}
+      vendor={account.vendor}
     />
   );
 }

@@ -662,3 +662,25 @@ func TestValidateMappingAudioMetrics(t *testing.T) {
 		}
 	}
 }
+
+// TestMergeVendorAccountUsageKeepsOverage pins the overage fields of migration
+// 136: an incoming snapshot that does not know them keeps the stored ones, and
+// one that does replaces them.
+func TestMergeVendorAccountUsageKeepsOverage(t *testing.T) {
+	existing := VendorAccountUsage{
+		AccountID: "acc", FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: -1,
+		Overage: VendorOveragePermitted, OverageUsed: "1.5",
+	}
+	unknown := VendorAccountUsage{
+		AccountID: "acc", FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: -1,
+		Overage: VendorOverageUnknown,
+	}
+	if got := MergeVendorAccountUsage(existing, unknown); got.Overage != VendorOveragePermitted || got.OverageUsed != "1.5" {
+		t.Fatalf("merged overage = %q/%q, want permitted/1.5", got.Overage, got.OverageUsed)
+	}
+	known := unknown
+	known.Overage, known.OverageUsed = VendorOverageNotPermitted, "9"
+	if got := MergeVendorAccountUsage(existing, known); got.Overage != VendorOverageNotPermitted || got.OverageUsed != "9" {
+		t.Fatalf("merged overage = %q/%q, want not_permitted/9", got.Overage, got.OverageUsed)
+	}
+}

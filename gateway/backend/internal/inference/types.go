@@ -167,6 +167,12 @@ type Usage struct {
 	// and an upstream that reuses a prefix cache without reporting it makes it
 	// read high. Not serialized.
 	PromptPerSecondGatewayMeasured bool `json:"-"`
+	// VendorCostUSD is the cost the vendor itself stated for this request, in
+	// USD (GitHub Copilot's copilot_usage: total_nano_aiu / 1e9 x 0.01, read by
+	// provider.ParseCopilotUsage). nil = none stated, never 0 for unknown.
+	// recordUsage stores it on the usage row (usage.Event.VendorCostUSD). Not
+	// serialized: it is accounting data, and no client-facing body may carry it.
+	VendorCostUSD *float64 `json:"-"`
 }
 
 type Error struct {

@@ -47,6 +47,7 @@ function makeVendorAccount(overrides: Partial<VendorAccount> = {}): VendorAccoun
     shared_by: '',
     share_usage_with_members: false,
     decision_emulation: false,
+    allow_overage: false,
     ...overrides,
   };
 }
@@ -262,6 +263,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       setVendorAccountDecisionEmulation: vi.fn<PortalApi['setVendorAccountDecisionEmulation']>(
         async (id, enabled) => ({ ...byId(id), decision_emulation: enabled }),
       ),
+      setVendorAccountAllowOverage: vi.fn<PortalApi['setVendorAccountAllowOverage']>(
+        async (id, enabled) => ({
+          ...byId(id),
+          allow_overage: enabled,
+        }),
+      ),
       vendorAccountAdminGroupCandidates: vi.fn<PortalApi['vendorAccountAdminGroupCandidates']>(
         async () => opts.candidates ?? [GROUP_A],
       ),
@@ -321,6 +328,79 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
   const shareRegion = () => screen.queryByRole('region', { name: t.vendorAccountShareTitle });
   const groupsRegion = () =>
     screen.queryByRole('region', { name: t.vendorAccountAdminGroupsSectionTitle });
+
+  describe(`VendorAccountsView GitHub Copilot seat [${locale}]`, () => {
+    const COPILOT: Partial<VendorAccount> = {
+      id: 'va_cp',
+      vendor: 'github_copilot',
+      auth_type: 'subscription',
+      name: 'My Copilot',
+      api_key_set: false,
+      subscription_connected: true,
+    };
+    const overageBox = () =>
+      screen.queryByRole('checkbox', { name: t.vendorAccountAllowOverageLabel });
+
+    it('says the seat is personal and offers no raise, even to an admin with sharing on', async () => {
+      renderView({ accounts: [makeVendorAccount(COPILOT)], isAdmin: true });
+      await openDetail();
+
+      expect(await screen.findByText(t.vendorAccountCopilotNotShareable)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: raiseTo('Shared') })).toBeNull();
+      expect(screen.queryByRole('button', { name: raiseTo('Full') })).toBeNull();
+      expect(shareRegion()).toBeNull();
+    });
+
+    it('shows the share area as before for an OpenAI subscription account', async () => {
+      renderView({ accounts: [makeVendorAccount(OPENAI_SUBSCRIPTION)], isAdmin: true });
+      await openDetail();
+
+      expect(await screen.findByRole('button', { name: raiseTo('Shared') })).toBeInTheDocument();
+      expect(screen.queryByText(t.vendorAccountCopilotNotShareable)).not.toBeInTheDocument();
+    });
+
+    it('lets the owner switch allow-overage on, unchecked by default', async () => {
+      const { fakeApi } = renderView({ accounts: [makeVendorAccount(COPILOT)] });
+      await openDetail();
+
+      const box = await screen.findByRole('checkbox', { name: t.vendorAccountAllowOverageLabel });
+      expect(box).not.toBeChecked();
+      expect(screen.getByText(t.vendorAccountAllowOverageHelp)).toBeInTheDocument();
+      fireEvent.click(box);
+
+      await waitFor(() =>
+        expect(fakeApi.setVendorAccountAllowOverage).toHaveBeenCalledWith('va_cp', true),
+      );
+      await waitFor(() => expect(overageBox()).toBeChecked());
+    });
+
+    it('shows a stored allow-overage as checked', async () => {
+      renderView({ accounts: [makeVendorAccount({ ...COPILOT, allow_overage: true })] });
+      await openDetail();
+
+      expect(
+        await screen.findByRole('checkbox', { name: t.vendorAccountAllowOverageLabel }),
+      ).toBeChecked();
+    });
+
+    it('is not offered to a non-owner', async () => {
+      renderView({
+        accounts: [makeVendorAccount({ ...COPILOT, is_owner: false, shared_by: 'Olga' })],
+      });
+      await openDetail();
+      await screen.findByLabelText(t.vendorAccountNameLabel);
+
+      expect(overageBox()).toBeNull();
+    });
+
+    it('is not offered on a non-Copilot account', async () => {
+      renderView({ accounts: [makeVendorAccount(OPENAI_SUBSCRIPTION)] });
+      await openDetail();
+      await screen.findByLabelText(t.vendorAccountNameLabel);
+
+      expect(overageBox()).toBeNull();
+    });
+  });
 
   describe(`VendorAccountsView decision emulation opt-in (#380) [${locale}]`, () => {
     const emulationBox = () =>

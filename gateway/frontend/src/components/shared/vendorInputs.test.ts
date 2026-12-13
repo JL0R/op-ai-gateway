@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isValidBaseUrl,
   isValidCodexClientVersion,
+  isValidCopilotEditorVersion,
   isValidModelPrefix,
   MODEL_PREFIX_MAX_LENGTH,
   normalizeModelPrefix,
@@ -116,5 +117,30 @@ describe('isValidBaseUrl', () => {
     ['a newline inside', 'https://x.test/a\nb'],
   ])('rejects a URL with %s', (_why, value) => {
     expect(isValidBaseUrl(value)).toBe(false);
+  });
+});
+
+describe('isValidCopilotEditorVersion', () => {
+  it.each(['', '  ', '1.150.0/0.77.0', ' 1.107.0/0.33.0 ', '1.150.0-insider/0.77.0-pre.1'])(
+    'accepts %j',
+    (value) => {
+      expect(isValidCopilotEditorVersion(value)).toBe(true);
+    },
+  );
+
+  it.each([
+    ['one part only', '1.150.0'],
+    ['a second slash', '1.150.0/0.77.0/1'],
+    ['a leading v', 'v1.150.0/0.77.0'],
+    ['a space inside', '1.150.0 /0.77.0'],
+    ['an empty part', '1.150.0/'],
+    ['a leading letter', 'abc/0.77.0'],
+  ])('rejects %s', (_why, value) => {
+    expect(isValidCopilotEditorVersion(value)).toBe(false);
+  });
+
+  it('limits the pair to 64 characters', () => {
+    expect(isValidCopilotEditorVersion(`1${'0'.repeat(30)}/1${'0'.repeat(31)}`)).toBe(true);
+    expect(isValidCopilotEditorVersion(`1${'0'.repeat(31)}/1${'0'.repeat(31)}`)).toBe(false);
   });
 });

@@ -158,7 +158,7 @@ func (s *Server) beginStream(w http.ResponseWriter, r *http.Request, token auth.
 	}
 	ss.baseCtx = ss.withCaptureSink(ss.ctx)
 	// Attach the resolved application's per-app upstream credential (fail-open).
-	ss.ctx = s.upstreamAuthCtx(ss.baseCtx, target)
+	ss.ctx = s.upstreamAuthCtx(copilotInitiatorCtx(ss.baseCtx, target, ss.providerReq), target)
 	return ss, true
 }
 
@@ -327,7 +327,7 @@ func (ss *streamSession) reselect(err error) bool {
 	slog.Info("inference stream: the routed instance is gone; re-selected once", "path", ss.r.URL.Path, "model", ss.req.Model, "lost", ss.target.InstanceKey, "instance", target.InstanceKey)
 	ss.req, ss.token, ss.target = req, token, target
 	ss.providerReq = ss.s.upstreamRequest(ss.r.Context(), target, req)
-	ss.ctx = ss.s.upstreamAuthCtx(ss.baseCtx, target)
+	ss.ctx = ss.s.upstreamAuthCtx(copilotInitiatorCtx(ss.baseCtx, target, ss.providerReq), target)
 	ss.register()
 	return true
 }
@@ -360,7 +360,7 @@ func (ss *streamSession) vendorFailover(err error) bool {
 	ss.req, ss.token, ss.target = req, token, target
 	ss.providerReq = ss.s.upstreamRequest(ss.r.Context(), target, req)
 	ss.baseCtx = ss.withCaptureSink(ss.baseCtx)
-	ss.ctx = ss.s.upstreamAuthCtx(ss.baseCtx, target)
+	ss.ctx = ss.s.upstreamAuthCtx(copilotInitiatorCtx(ss.baseCtx, target, ss.providerReq), target)
 	ss.register()
 	return true
 }

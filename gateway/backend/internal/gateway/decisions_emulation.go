@@ -96,7 +96,7 @@ func (s *Server) relayDecisionEmulation(w http.ResponseWriter, r *http.Request, 
 	s.Active.Add(ActiveRequest{ID: id, UserID: c.token.UserID, TokenID: c.token.ID, TokenName: c.token.Name, ServiceID: c.token.ServiceID, ServiceName: c.token.ServiceName, ServerName: s.serverName(target.ServerID), ServerID: target.ServerID, InstanceKey: target.InstanceKey, Model: c.req.Model, RequestedModel: c.req.RequestedModel, APIFlavor: c.req.APIFlavor, BillingUnit: billingUnitFor(c.req.APIFlavor), ReqPath: r.URL.Path, ProviderPath: upstreamPath(target, c.req.APIFlavor, c.endpoint), ProviderModel: effectiveProviderModel(target, c.req.Model), SessionID: c.req.ClientSessionID, SessionSource: c.req.SessionSource, AgentID: c.req.AgentID, Stream: false, StartedAt: c.start})
 	defer s.Active.Remove(id)
 	providerReq := s.upstreamRequest(r.Context(), target, emuReq)
-	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target)
+	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target, providerReq)
 	resp, err := s.completeProvider(r.Context(), provCtx, target, providerReq)
 	if err != nil && reselectsLostInstance(target, c.req, err) {
 		// The instance is gone (instance_reselect.go): nothing has been written to

@@ -44,6 +44,7 @@ var vendorDTOAllowedFields = map[string]string{
 	"usage":                    "rate-limit snapshot",
 	"share_usage_with_members": "management (the owner's opt-in to show usage to members; a member's view never sets it)",
 	"decision_emulation":       "management (the owner's opt-in to the decision emulation, #380; a member's view never sets it)",
+	"allow_overage":            "management (the owner's switch to keep routing to a Copilot account past its included credits; a member's view never sets it)",
 	"created_at":               "metadata",
 	"updated_at":               "metadata",
 	"share_level":              "management",

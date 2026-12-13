@@ -221,6 +221,7 @@ func TestOpenAICompatibleClientUsesOpenAIPathPrefix(t *testing.T) {
 		{"gemini shim", "/v1beta/openai", "/v1beta/openai/chat/completions", "/v1beta/openai/models"},
 		{"kilo gateway", "/gateway", "/gateway/chat/completions", "/gateway/models"},
 		{"trailing slash normalised", "/v1/", "/v1/chat/completions", "/v1/models"},
+		{"none prefix (copilot)", routing.OpenAIPathPrefixNone, "/chat/completions", "/models"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1530,5 +1531,21 @@ func TestOpenAICompatibleCompleteOutputSchema(t *testing.T) {
 	}
 	if _, ok := got["response_format"]; ok {
 		t.Fatalf("response_format present without an OutputSchema: %#v", got["response_format"])
+	}
+}
+
+// TestOpenAICompatibleClientNoPrefix pins the explicit "no prefix" target a
+// Copilot chat-completions row uses: the request path is /chat/completions.
+func TestOpenAICompatibleClientNoPrefix(t *testing.T) {
+	var got string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.Path
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+	target := routing.Target{Endpoint: upstream.URL, ProviderModel: "m", Timeout: 5 * time.Second, OpenAIPathPrefix: routing.OpenAIPathPrefixNone}
+	_, _ = NewOpenAICompatibleClient(http.DefaultClient).Complete(context.Background(), target, inference.Request{Model: "m"})
+	if got != "/chat/completions" {
+		t.Fatalf("path = %q, want /chat/completions", got)
 	}
 }

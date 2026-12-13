@@ -3543,6 +3543,7 @@ func (m *MemoryStore) CreateVendorAccount(_ context.Context, a VendorAccount) er
 	a.SystemGroupID = ""
 	a.DecisionEmulation = false
 	a.AutoUsageRefresh = false
+	a.AllowOverage = false
 	m.vendorAccounts[a.ID] = copyVendorAccount(a)
 	return nil
 }
@@ -3747,6 +3748,20 @@ func (m *MemoryStore) UpdateVendorAccountDecisionEmulation(_ context.Context, id
 	return nil
 }
 
+// UpdateVendorAccountAllowOverage writes ONLY the allow-overage opt-in of an
+// existing account. An unknown id is ErrNotFound.
+func (m *MemoryStore) UpdateVendorAccountAllowOverage(_ context.Context, id string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.vendorAccounts[id]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	cur.AllowOverage = enabled
+	m.vendorAccounts[id] = copyVendorAccount(cur)
+	return nil
+}
+
 // SetVendorAccountAutoUsageRefresh writes ONLY the auto-pull switch of an
 // existing account. An unknown id is ErrNotFound.
 func (m *MemoryStore) SetVendorAccountAutoUsageRefresh(_ context.Context, accountID string, on bool) error {
@@ -3869,9 +3884,21 @@ func (m *MemoryStore) VendorAccountModels(_ context.Context, accountID string) (
 	defer m.mu.RUnlock()
 	rows := m.vendorAccountModels[accountID]
 	out := make([]VendorAccountModel, len(rows))
-	copy(out, rows)
+	for i, r := range rows {
+		r.Endpoints = cloneEndpoints(r.Endpoints)
+		out[i] = r
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GatewayModel < out[j].GatewayModel })
 	return out, nil
+}
+
+// cloneEndpoints copies an endpoint list so stored state never aliases a
+// caller's slice; an empty list becomes nil, as the SQL drivers read ” and [].
+func cloneEndpoints(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return append([]string(nil), in...)
 }
 
 // SetVendorAccountModels atomically replaces accountID's whole model set
@@ -3894,6 +3921,7 @@ func (m *MemoryStore) SetVendorAccountModels(_ context.Context, accountID string
 		}
 		seen[model.GatewayModel] = struct{}{}
 		model.AccountID = accountID
+		model.Endpoints = cloneEndpoints(model.Endpoints)
 		stored = append(stored, model)
 	}
 	m.vendorAccountModels[accountID] = stored

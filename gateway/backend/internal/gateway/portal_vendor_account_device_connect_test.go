@@ -223,3 +223,16 @@ func TestVendorAccountDeviceConnectRejectsNonPost(t *testing.T) {
 		}
 	}
 }
+
+func TestVendorAccountCopilotCodeFlowUnsupported(t *testing.T) {
+	srv, _, _ := newVendorDeviceConnectTestServer(t)
+	acc := vaCreateSubscription(t, srv, vaOwnerSecret, "github_copilot", "Copilot")
+
+	rec := vaDo(t, srv, http.MethodPost, vaConnectPath(acc.ID, "begin"), vaOwnerSecret, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("begin status = %d, want 400, body = %s", rec.Code, rec.Body.String())
+	}
+	if code := perfErrorCode(t, rec.Body.Bytes()); code != "vendor_account.code_flow_unsupported" {
+		t.Fatalf("code = %q, want vendor_account.code_flow_unsupported", code)
+	}
+}

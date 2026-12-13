@@ -152,6 +152,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vendor_openai_codex_client_version_invalid", "codex client version must be 1-64 characters of letters, digits, '.', '_', '+' or '-', starting with a digit", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrVendorCopilotEditorVersionInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vendor_copilot_editor_version_invalid", "copilot editor version must be <vscode>/<copilot-chat>, for example 1.150.0/0.78.0 (letters, digits, '.', '_', '+' or '-', each starting with a digit, at most 64 characters)", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrPriceOverridesInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.price_overrides_invalid", "model price list is invalid: each model needs non-negative input and output prices", ""))
 				return

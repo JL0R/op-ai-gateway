@@ -127,15 +127,15 @@ func vendorUsagePreset(acc routing.VendorAccount) (routing.VendorPreset, bool) {
 	return preset, ok && preset.UsageVia != ""
 }
 
-// hasActiveVendorUsagePull reports whether acc has an active usage pull at all: an
-// OpenAI subscription (the ChatGPT backend's usage endpoint), an Anthropic
-// subscription (the Claude OAuth usage endpoint, see vendorauth.AnthropicOAuthUsageURL)
-// or an api_key account of a provider whose preset names a usage strategy
+// hasActiveVendorUsagePull reports whether acc has an active usage pull at all: a
+// GitHub Copilot subscription (the quota endpoint), an OpenAI subscription (the
+// ChatGPT backend's usage endpoint), an Anthropic subscription (the Claude OAuth
+// usage endpoint, see vendorauth.AnthropicOAuthUsageURL) or an api_key account of a provider whose preset names a usage strategy
 // (OpenRouter, Kilo; see vendorUsagePreset). A native openai/anthropic api_key
 // account and the other OpenAI-compatible providers have none.
 func hasActiveVendorUsagePull(acc routing.VendorAccount) bool {
 	if acc.AuthType == routing.VendorAuthSubscription {
-		return acc.Vendor == routing.VendorOpenAI || acc.Vendor == routing.VendorAnthropic
+		return acc.Vendor == routing.VendorOpenAI || acc.Vendor == routing.VendorAnthropic || acc.Vendor == routing.VendorGitHubCopilot
 	}
 	_, ok := vendorUsagePreset(acc)
 	return ok
@@ -169,12 +169,13 @@ func hasActiveVendorUsagePull(acc routing.VendorAccount) bool {
 //     undocumented, so a miss there is expected), or a snapshot that could not be
 //     stored. The stored snapshot is kept; Detail says why for a token or key
 //     problem.
-//   - unsupported: neither an OpenAI or Anthropic subscription nor an
-//     OpenRouter/Kilo api-key account. No credential is opened.
+//   - unsupported: neither an OpenAI, Anthropic or GitHub Copilot subscription nor
+//     an OpenRouter/Kilo api-key account. No credential is opened.
 //
-// A subscription's expired-but-refreshable token is renewed first through the
-// VendorTokenRefresher (the gateway's locked refresh); the portal never refreshes by
-// itself. An api-key account has no token to renew: its stored key is opened and
+// An OpenAI or Anthropic subscription's expired-but-refreshable token is renewed
+// first through the VendorTokenRefresher (the gateway's locked refresh); the portal
+// never refreshes by itself. A Copilot pull reads the stored GitHub token as it is
+// and never triggers a bearer exchange. An api-key account has no token to renew: its stored key is opened and
 // sent to the provider's usage endpoint (composed from the preset and the account's
 // base URL).
 //
@@ -236,7 +237,7 @@ func (s *Service) pullVendorAccountUsage(ctx context.Context, acc routing.Vendor
 		}
 		return s.fetchCompatibleVendorUsage(ctx, acc, apiKey), "", nil
 	}
-	ts, note, err := s.currentSubscriptionTokens(ctx, acc)
+	ts, note, err := s.currentUsageTokens(ctx, acc)
 	if err != nil {
 		return "", "", err
 	}

@@ -73,7 +73,12 @@ type VendorAccountUsageDTO struct {
 	SpendUsedPct    float64    `json:"spend_used_pct"`
 	SpendResetAt    *time.Time `json:"spend_reset_at"`
 	CreditStatus    string     `json:"credit_status"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// Overage / OverageUsed are GitHub Copilot's: whether the vendor permits billed
+	// overage ("permitted" | "not_permitted" | "" = unknown) and its consumption as
+	// the vendor's decimal text ("" = unknown).
+	Overage     string    `json:"overage"`
+	OverageUsed string    `json:"overage_used"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // VendorAccountDTO is the portal view of a routing.VendorAccount. It carries NO
@@ -148,15 +153,19 @@ type VendorAccountDTO struct {
 	// DecisionEmulation is the owner's opt-in (#380) to let tokens that opted in answer
 	// /v1/decisions through a chat model of this OpenAI subscription account. Only the
 	// management views carry it; a member's view leaves it false.
-	DecisionEmulation bool          `json:"decision_emulation"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
-	ShareLevel        string        `json:"share_level"`
-	AdminGroups       []GroupRefDTO `json:"admin_groups"`
-	SystemGroupID     string        `json:"system_group_id"`
-	SystemGroupName   string        `json:"system_group_name"`
-	IsOwner           bool          `json:"is_owner"`
-	SharedBy          string        `json:"shared_by"`
+	DecisionEmulation bool `json:"decision_emulation"`
+	// AllowOverage is the owner's switch (GitHub Copilot accounts) to keep routing to
+	// the account after its included credits are used up, where GitHub permits billed
+	// overage. Management views only; a member's view leaves it false.
+	AllowOverage    bool          `json:"allow_overage"`
+	CreatedAt       time.Time     `json:"created_at"`
+	UpdatedAt       time.Time     `json:"updated_at"`
+	ShareLevel      string        `json:"share_level"`
+	AdminGroups     []GroupRefDTO `json:"admin_groups"`
+	SystemGroupID   string        `json:"system_group_id"`
+	SystemGroupName string        `json:"system_group_name"`
+	IsOwner         bool          `json:"is_owner"`
+	SharedBy        string        `json:"shared_by"`
 }
 
 // VendorAccountListResponse is the {data:[...]} envelope of the list endpoint.
@@ -258,6 +267,7 @@ func (s *Service) vendorAccountDTO(ctx context.Context, principal auth.Token, ac
 		SharedBy:              sharedBy,
 		ShareUsageWithMembers: acc.ShareUsageWithMembers,
 		DecisionEmulation:     acc.DecisionEmulation,
+		AllowOverage:          acc.AllowOverage,
 	}, nil
 }
 
@@ -450,6 +460,8 @@ func (s *Service) vendorAccountUsageDTO(ctx context.Context, accountID string) (
 		SpendUsedPct:    usage.SpendUsedPct,
 		SpendResetAt:    usage.SpendResetAt,
 		CreditStatus:    usage.CreditStatus,
+		Overage:         usage.Overage,
+		OverageUsed:     usage.OverageUsed,
 		UpdatedAt:       usage.UpdatedAt,
 	}, nil
 }
@@ -458,7 +470,8 @@ func normalizeVendorAccountVendor(raw string) (string, error) {
 	switch vendor := strings.TrimSpace(raw); vendor {
 	case routing.VendorOpenAI, routing.VendorAnthropic,
 		routing.VendorXAI, routing.VendorOpenRouter, routing.VendorKilo,
-		routing.VendorGoogle, routing.VendorGoogleNative, routing.VendorOpenAICompatible:
+		routing.VendorGoogle, routing.VendorGoogleNative, routing.VendorOpenAICompatible,
+		routing.VendorGitHubCopilot:
 		return vendor, nil
 	default:
 		return "", ErrVendorAccountVendorInvalid
@@ -803,7 +816,8 @@ func vendorAccountSharedLevel(level string) bool {
 // share-level lower), and the listings and the routing grant that follow
 // must do the same.
 func (s *Service) effectiveVendorAccountShareLevel(ctx context.Context, acc routing.VendorAccount) string {
-	if !s.vendorAccountSharingEnabledCached(ctx) {
+	// A Copilot account is never shared, whatever is stored.
+	if routing.IsCopilotVendor(acc.Vendor) || !s.vendorAccountSharingEnabledCached(ctx) {
 		return routing.VendorShareLevelNone
 	}
 	return acc.ShareLevel
@@ -1306,6 +1320,10 @@ func (s *Service) CreateVendorAccount(ctx context.Context, principal auth.Token,
 	// anthropic keep their fixed hosts: a supplied base_url is ignored and BaseURL
 	// stays "".
 	baseURL := ""
+	// GitHub Copilot is subscription-only (a device-flow connection, no API key).
+	if routing.IsCopilotVendor(vendor) && authType != routing.VendorAuthSubscription {
+		return VendorAccountDTO{}, ErrVendorAccountAuthTypeInvalid
+	}
 	if routing.IsPresetVendor(vendor) {
 		if authType != routing.VendorAuthAPIKey {
 			return VendorAccountDTO{}, ErrVendorAccountAuthTypeInvalid

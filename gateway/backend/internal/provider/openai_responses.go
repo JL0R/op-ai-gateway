@@ -4,7 +4,6 @@
 package provider
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -146,7 +145,9 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 		streamReader = io.TeeReader(httpResp.Body, rw)
 	}
 	st := &openaiResponsesStreamState{tools: map[int]*openaiResponsesStreamTool{}}
-	if err := c.scanStream(ctx, streamReader, st, emit); err != nil {
+	copilot := newCopilotStreamUsage(target, httpResp.Body)
+	defer copilot.stop()
+	if err := c.scanStream(ctx, streamReader, st, emit, copilot); err != nil {
 		return err
 	}
 	// A stream that ends without a terminal event was cut off (a dropped
@@ -166,6 +167,7 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 		u := st.usage
 		usage = &u
 	}
+	usage = copilot.completed(usage)
 	return emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: usage, FinishReason: st.finishReason()})
 }
 
@@ -175,29 +177,14 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 // lines (keepalives) are reported to the activity hook by streamLineData. A scanner
 // error is mapped to the canonical provider error (ErrTimeout when ctx's deadline
 // elapsed, ErrUnavailable otherwise).
-func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit) error {
-	activity := StreamActivityFrom(ctx)
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		data, ok := streamLineData(strings.TrimSpace(scanner.Text()), activity)
-		if !ok {
-			continue
-		}
-		if err := st.apply(data, emit); err != nil {
-			return err
-		}
-		if st.stopped {
-			break
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrTimeout
-		}
-		return fmt.Errorf("%w: read stream: %v", ErrUnavailable, err)
-	}
-	return nil
+//
+// A Copilot stream (copilot non-nil) is read on past the terminal event only
+// while its copilot_usage has not been seen yet, and for at most
+// copilotDrainDeadline (copilotStreamUsage.readOn); nothing after the terminal
+// event is applied. Every other stream stops reading at its terminal event, as
+// before.
+func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
+	return scanSSEData(ctx, r, copilot, func() bool { return st.stopped }, func(data string) error { return st.apply(data, emit) })
 }
 
 // post sends the rendered body to {endpoint}/responses and returns the 2xx

@@ -122,6 +122,18 @@ describe('visibleUsageRows', () => {
   });
 });
 
+// A GitHub Copilot quota snapshot: monthly AI credits, no rate-limit window.
+function makeCopilotUsage(overrides: Partial<VendorAccountUsage> = {}): VendorAccountUsage {
+  return makeEmptyUsage({
+    spend_unit: 'credits',
+    spend_limit: '1900',
+    spend_remaining: '1900',
+    spend_reset_at: at(12 * DAY),
+    overage: 'permitted',
+    ...overrides,
+  });
+}
+
 for (const locale of ['de', 'en'] as readonly Locale[]) {
   const t = messages[locale];
   // The retired "no data yet" wording, per locale: it must not come back.
@@ -219,6 +231,61 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
       expect(screen.getByRole('progressbar', { name: t.vendorUsageWeekly })).toBeInTheDocument();
       expect(parseFloat(dense)).toBeLessThan(parseFloat(normal));
+    });
+  });
+
+  describe(`VendorAccountUsageRows GitHub Copilot [${locale}]`, () => {
+    function renderCopilot(usage: VendorAccountUsage) {
+      return render(
+        <VendorAccountUsageRows t={t} usage={usage} now={NOW} vendor="github_copilot" />,
+      );
+    }
+
+    it('shows the monthly allowance as "used / limit AI credits" with the reset date', () => {
+      renderCopilot(makeCopilotUsage());
+
+      expect(screen.getByText(t.vendorUsageAiCredits)).toBeInTheDocument();
+      expect(
+        screen.getByText(new RegExp(`^0 / 1900 ${t.vendorUsageAiCredits}`)),
+      ).toBeInTheDocument();
+      expect(screen.getByText(t.vendorUsageResetsIn('12 d'))).toBeInTheDocument();
+    });
+
+    it('uses the stated used amount and percentage when the vendor sent them', () => {
+      renderCopilot(
+        makeCopilotUsage({ spend_used: '95', spend_remaining: '1805', spend_used_pct: 5 }),
+      );
+
+      expect(
+        screen.getByText(t.vendorUsageSpendLine(`95 / 1900 ${t.vendorUsageAiCredits}`, 5)),
+      ).toBeInTheDocument();
+    });
+
+    it.each([
+      ['permitted', t.vendorUsageOveragePermitted],
+      ['not_permitted', t.vendorUsageOverageNotPermitted],
+    ] as const)('shows an overage line for %s', (overage, text) => {
+      renderCopilot(makeCopilotUsage({ overage }));
+      expect(screen.getByText(text)).toBeInTheDocument();
+    });
+
+    it('adds the overage consumption when the vendor reported one', () => {
+      renderCopilot(makeCopilotUsage({ overage_used: '3.5' }));
+      expect(
+        screen.getByText(`${t.vendorUsageOveragePermitted} · ${t.vendorUsageOverageUsed('3.5')}`),
+      ).toBeInTheDocument();
+    });
+
+    it('shows no overage line when the permission is unknown', () => {
+      renderCopilot(makeCopilotUsage({ overage: '' }));
+      expect(screen.queryByText(t.vendorUsageOveragePermitted)).not.toBeInTheDocument();
+      expect(screen.queryByText(t.vendorUsageOverageNotPermitted)).not.toBeInTheDocument();
+    });
+
+    it('does not rename the credits of another vendor', () => {
+      renderRows(makeBusinessUsage());
+      expect(screen.queryByText(t.vendorUsageAiCredits)).not.toBeInTheDocument();
+      expect(screen.queryByText(t.vendorUsageOveragePermitted)).not.toBeInTheDocument();
     });
   });
 }

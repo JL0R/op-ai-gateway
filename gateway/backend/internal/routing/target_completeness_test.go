@@ -26,6 +26,7 @@ var targetFromMayLeaveZero = map[string]bool{
 	// extra headers, and resolve their credential from APIToken rather than a
 	// vendor account. Each is legitimately zero here.
 	"ExtraHeaders":                true, // static upstream headers only a vendor subscription target carries
+	"Vendor":                      true, // the vendor id of a vendor-account target; targetFrom builds self-hosted targets
 	"Masquerade":                  true, // "" (no disguise) for every self-hosted target
 	"VendorAccountID":             true, // non-empty only for a vendor target (usage attribution); a self-hosted target carries none
 	"VendorGroupID":               true, // non-empty only when a vendor account group routed a vendor target (usage attribution)
@@ -34,6 +35,7 @@ var targetFromMayLeaveZero = map[string]bool{
 	"Subscription":                true, // false for every self-hosted target (OAuth-bearer trigger, subscription-only)
 	"OpenAIPathPrefix":            true, // empty => /v1; only an OpenAI-compatible vendor-account target sets it
 	"VendorDecisionModel":         true, // only a vendor target built for a decision request sets it (routing.IsVendorDecisionModel)
+	"VendorSystemOneModel":        true, // only a Copilot decision row's target sets it (routing.IsVendorSystemOneModel)
 	"DecisionEmulated":            true, // only a vendor target emulating a decision request sets it (#380, withVendorDecisionEmulation)
 }
 

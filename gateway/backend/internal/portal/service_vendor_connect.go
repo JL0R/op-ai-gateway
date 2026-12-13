@@ -59,6 +59,7 @@ type pendingVendorConnect struct {
 type vendorConnectState struct {
 	anthropic vendorauth.Endpoints
 	openai    vendorauth.Endpoints
+	copilot   vendorauth.CopilotEndpoints
 	client    *http.Client
 
 	mu sync.Mutex
@@ -240,6 +241,10 @@ type ConnectVendorAccountImportRequest struct {
 // discovered models when the discovery produced any). ErrVendorAccountsDisabled
 // while the master flag is off and ErrVendorSubscriptionsDisabled while
 // vendor_subscriptions_enabled is off.
+//
+// A GitHub Copilot import pastes the GitHub token, which is exchanged at once (see
+// exchangeCopilotGitHubToken): the exchange is the gate (no seat, a rejected token
+// or a failed exchange stores nothing) and only the exchanged set is stored.
 func (s *Service) ConnectVendorAccountImport(ctx context.Context, principal auth.Token, accountID string, req ConnectVendorAccountImportRequest) (VendorAccountDTO, error) {
 	acc, err := s.connectableVendorAccount(ctx, principal, accountID)
 	if err != nil {
@@ -254,13 +259,22 @@ func (s *Service) ConnectVendorAccountImport(ctx context.Context, principal auth
 	if err := s.requireVendorTokensSealable(); err != nil {
 		return VendorAccountDTO{}, err
 	}
-	ts := importedTokenSet(acc.Vendor, access, req)
-	check := s.checkSubscriptionTokenSet(ctx, acc.Vendor, ts)
-	if check.Status == vendorauth.StatusInvalid {
-		return VendorAccountDTO{}, fmt.Errorf("%w: %s", ErrVendorAccountConnectInvalidCredentials, scrubCredential(scrubCredential(check.Detail, access), ts.RefreshToken))
-	}
-	if acc.Vendor == routing.VendorOpenAI {
-		backfillOpenAIIdentity(&ts, check)
+	var ts vendorauth.TokenSet
+	if routing.IsCopilotVendor(acc.Vendor) {
+		// The pasted token is the GitHub token. The exchange is the gate: only the
+		// exchanged set (GitHub token + Copilot bearer + API host) is ever stored.
+		if ts, err = s.exchangeCopilotGitHubToken(ctx, access); err != nil {
+			return VendorAccountDTO{}, err
+		}
+	} else {
+		ts = importedTokenSet(acc.Vendor, access, req)
+		check := s.checkSubscriptionTokenSet(ctx, acc.Vendor, ts)
+		if check.Status == vendorauth.StatusInvalid {
+			return VendorAccountDTO{}, fmt.Errorf("%w: %s", ErrVendorAccountConnectInvalidCredentials, scrubCredential(scrubCredential(check.Detail, access), ts.RefreshToken))
+		}
+		if acc.Vendor == routing.VendorOpenAI {
+			backfillOpenAIIdentity(&ts, check)
+		}
 	}
 	// The probe is a network round trip; re-load the account so a rename or a
 	// status change made meanwhile is not overwritten by the copy loaded above.
@@ -311,6 +325,9 @@ func (s *Service) BeginVendorAccountConnect(ctx context.Context, principal auth.
 	acc, err := s.connectableVendorAccount(ctx, principal, accountID)
 	if err != nil {
 		return "", err
+	}
+	if routing.IsCopilotVendor(acc.Vendor) {
+		return "", ErrVendorAccountCodeFlowUnsupported
 	}
 	ep, ok := s.vendorConnect.endpoints(acc.Vendor)
 	if !ok {

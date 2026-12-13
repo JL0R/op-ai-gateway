@@ -131,6 +131,10 @@ type Event struct {
 	VendorWindowResetAt     *time.Time `json:"vendor_window_reset_at,omitempty"`
 	VendorWindowMinutes     int        `json:"vendor_window_minutes"`
 	VendorWindowFamilyOther bool       `json:"vendor_window_family_other"`
+	// VendorCostUSD is the cost the vendor itself reported for this request
+	// (migration 136; GitHub Copilot: total_nano_aiu / 1e9 x 0.01), in USD. nil
+	// = the vendor reported none, also on every row recorded before migration 136.
+	VendorCostUSD *float64 `json:"vendor_cost_usd,omitempty"`
 	// CostEUR is a TRANSIENT, derived display field: (EnergyWh/1000) *
 	// price(Host), where price is the serving AI-server's own price_per_kwh
 	// when set (>0) else the system-wide energy_default_price_per_kwh
@@ -255,9 +259,11 @@ type Store interface {
 	// cluster requests in an aggregate filtered by that server, passing the
 	// filtered query itself. No hosts reads nothing.
 	MemberPartEnergy(ctx context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error)
-	// VendorTokenSums sums the token-metered vendor rows (account_id set,
-	// billing_unit empty) of the filtered set per (groupBy value, account,
-	// effective provider model, long-context flag). groupBy "" leaves Key empty;
+	// VendorTokenSums sums the vendor spend rows (account_id set, and
+	// IsVendorSpendRow: billing_unit empty, or a non-token row with a
+	// vendor-stated cost, summed as a stated row with zero tokens) of the
+	// filtered set per (groupBy value, account, effective provider model,
+	// long-context flag, window, stated). groupBy "" leaves Key empty;
 	// VendorGroupDay keys by the local day at q.TZOffsetMinutes; otherwise it
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
@@ -273,7 +279,9 @@ type Store interface {
 	CompareTokenSums(ctx context.Context, q Query, groupBy string) ([]CompareBucket, error)
 	// VendorAccountEvents lists the token-metered rows (billing_unit empty) of
 	// one vendor account whose created_at lies in [from, to], oldest first.
-	// The window-based subscription share derives its factor from them.
+	// The window-based subscription share derives its factor from them: it is
+	// a calibration input priced by tokens, not a spend sum, so a stated-cost
+	// non-token row (which has no tokens to calibrate with) is not listed.
 	VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]Event, error)
 }
 
@@ -725,7 +733,7 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 	return append(out, r.memberPartBucketsLocked(q, groupBy, nil)...), nil
 }
 
-// VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
+// VendorTokenSums mirrors the SQL store: vendor spend rows (IsVendorSpendRow) summed per
 // (group value, account, effective provider model, long-context flag, window
 // reset, window minutes), each bucket with its rows' created_at span. groupBy
 // "day" keys by the local day (VendorDayKey) at q.TZOffsetMinutes.
@@ -740,7 +748,7 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 	acc := make(map[vendorBucketID]*VendorTokenBucket)
 	var order []vendorBucketID
 	for _, e := range r.events {
-		if e.AccountID == "" || e.BillingUnit != BillingUnitTokens || !matchUsage(q, e, nil) {
+		if e.AccountID == "" || !IsVendorSpendRow(e) || !matchUsage(q, e, nil) {
 			continue
 		}
 		id := newVendorBucketID(vendorGroupKey(groupBy, e, q.TZOffsetMinutes), e)
@@ -888,6 +896,7 @@ type vendorBucketID struct {
 	window              time.Time // zero when the row carries no window reset
 	hasWindow           bool
 	minutes             int
+	stated              bool // the row carries a vendor-stated cost
 }
 
 // vendorGroupKey is e's group value for VendorTokenSums: "" without a
@@ -912,7 +921,7 @@ func newVendorBucketID(key string, e Event) vendorBucketID {
 	}
 	id := vendorBucketID{
 		key: key, account: e.AccountID, model: model, minutes: e.VendorWindowMinutes,
-		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens,
+		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens, stated: e.VendorCostUSD != nil,
 	}
 	if e.VendorWindowResetAt != nil {
 		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
@@ -946,6 +955,10 @@ func (b *VendorTokenBucket) add(e Event) {
 	b.OutputTokens += int64(e.OutputTokens)
 	b.CachedTokens += int64(e.CachedTokens)
 	b.CacheWriteTokens += int64(e.CacheWriteTokens)
+	if e.VendorCostUSD != nil {
+		b.StatedCostUSD += *e.VendorCostUSD
+		b.StatedCostRows++
+	}
 }
 
 // VendorAccountEvents mirrors the SQL stores: the account's token-metered rows

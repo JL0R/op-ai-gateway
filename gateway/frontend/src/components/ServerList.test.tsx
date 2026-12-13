@@ -67,6 +67,7 @@ function makeSystemSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemS
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
     vendor_openai_codex_client_version: '26.930.61225',
+    vendor_copilot_editor_version: '',
     energy_default_price_per_kwh: 0,
     energy_default_pue: 0,
     energy_default_wh_per_token: 0,

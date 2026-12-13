@@ -40,21 +40,47 @@ func OpenAIDecisionModelIDs() []string {
 }
 
 // IsVendorDecisionModel reports whether model row m of vendor account acc is a
-// decision model: the account is an OpenAI API-KEY account (api.openai.com, the
-// one vendor backend with an OpenAI Decisions endpoint; a subscription account
-// talks to the ChatGPT backend, which has none, and an Anthropic, Gemini or
-// OpenAI-compatible preset account is another vendor's API, never the openai
-// vendor id), and the row's UPSTREAM model, the id sent to OpenAI, is an OpenAI
-// Decisions model (IsOpenAIDecisionModel). The gateway name never decides: a
-// prefix renames a model, it does not make one.
+// decision model, one a decision request (either endpoint) may be routed to:
+// a row that answers OpenAI Decisions natively (IsVendorOpenAIDecisionsModel)
+// or System One natively (IsVendorSystemOneModel). The gateway name never
+// decides: a prefix renames a model, it does not make one.
 func IsVendorDecisionModel(acc VendorAccount, m VendorAccountModel) bool {
+	return IsVendorOpenAIDecisionsModel(acc, m) || IsVendorSystemOneModel(acc, m)
+}
+
+// IsVendorOpenAIDecisionsModel reports whether model row m of vendor account
+// acc answers OpenAI Decisions (POST /v1/decisions) natively. Two backends do:
+// an OpenAI API-KEY account (api.openai.com; a subscription account talks to
+// the ChatGPT backend, which has none, and an Anthropic, Gemini or
+// OpenAI-compatible preset account is another vendor's API, never the openai
+// vendor id) whose row's UPSTREAM model, the id sent to OpenAI, is an OpenAI
+// Decisions model (IsOpenAIDecisionModel); and a GitHub Copilot row whose
+// catalog endpoints name /v1/decisions (a Copilot row is a decision model by
+// its endpoints, not by an allowlist). It is the decision_openai verdict the
+// resolver marks a target with (Target.VendorDecisionModel) and the listing
+// flags (DecisionOpenAI).
+func IsVendorOpenAIDecisionsModel(acc VendorAccount, m VendorAccountModel) bool {
+	if IsCopilotVendor(acc.Vendor) {
+		return slices.Contains(m.Endpoints, CopilotEndpointDecisions)
+	}
 	return isVendorDecisionAccount(acc) && IsOpenAIDecisionModel(m.UpstreamModel)
 }
 
-// isVendorDecisionAccount reports whether acc can serve a decision model at
-// all: an OpenAI api-key account.
+// IsVendorSystemOneModel reports whether model row m of vendor account acc
+// answers System One (POST /v1/systemone) natively: a GitHub Copilot row whose
+// catalog endpoints name /v1/systemone. No other vendor has a System One
+// endpoint. It is the decision verdict the resolver marks a target with
+// (Target.VendorSystemOneModel).
+func IsVendorSystemOneModel(acc VendorAccount, m VendorAccountModel) bool {
+	return IsCopilotVendor(acc.Vendor) && slices.Contains(m.Endpoints, CopilotEndpointSystemOne)
+}
+
+// isVendorDecisionAccount reports whether acc can serve a decision request at
+// all, before its rows are read: an OpenAI api-key account (its decision
+// models are an allowlist) or a GitHub Copilot account (its decision rows say
+// so by their endpoints).
 func isVendorDecisionAccount(acc VendorAccount) bool {
-	return acc.Vendor == VendorOpenAI && acc.AuthType == VendorAuthAPIKey
+	return (acc.Vendor == VendorOpenAI && acc.AuthType == VendorAuthAPIKey) || IsCopilotVendor(acc.Vendor)
 }
 
 // isVendorDecisionEmulationAccount reports whether acc may serve a decision
@@ -92,13 +118,14 @@ func isVendorDecisionRequest(req inference.Request, apiFlavor string) bool {
 
 // vendorCapabilitiesEligible is the capability half of
 // vendorAccountRoutingEligible: a request without a capability list, unless it
-// is on the decisions flavor (a decision endpoint always carries its
-// requirement), or a decision request (isVendorDecisionRequest).
+// is on the decisions or the images flavor (a decision or images endpoint
+// always carries its requirement), a decision request
+// (isVendorDecisionRequest) or an images request (isVendorImagesRequest).
 func vendorCapabilitiesEligible(req inference.Request, apiFlavor string) bool {
 	if len(req.RequiredCapabilities) == 0 {
-		return apiFlavor != APIFlavorDecisions
+		return apiFlavor != APIFlavorDecisions && apiFlavor != APIFlavorOpenAIImages
 	}
-	return isVendorDecisionRequest(req, apiFlavor)
+	return isVendorDecisionRequest(req, apiFlavor) || isVendorImagesRequest(req, apiFlavor)
 }
 
 // withVendorDecisionRoute turns an OpenAI api-key account's target into the

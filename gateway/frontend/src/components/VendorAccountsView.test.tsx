@@ -42,6 +42,7 @@ function makeVendorAccount(overrides: Partial<VendorAccount> = {}): VendorAccoun
     shared_by: '',
     share_usage_with_members: false,
     decision_emulation: false,
+    allow_overage: false,
     ...overrides,
   };
 }
@@ -284,6 +285,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         async (id, enabled) => ({
           ...(accounts.find((a) => a.id === id) ?? accounts[0]),
           decision_emulation: enabled,
+        }),
+      ),
+      setVendorAccountAllowOverage: vi.fn<PortalApi['setVendorAccountAllowOverage']>(
+        async (id, enabled) => ({
+          ...(accounts.find((a) => a.id === id) ?? accounts[0]),
+          allow_overage: enabled,
         }),
       ),
       vendorAccountAdminGroupCandidates: vi.fn<PortalApi['vendorAccountAdminGroupCandidates']>(
@@ -2527,9 +2534,29 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(verdict()).not.toHaveClass('MuiAlert-colorError');
     });
 
-    it('words the three verdicts differently, so none reads as another', () => {
-      const texts = [t.vendorCheckValid, t.vendorCheckInvalid, t.vendorCheckUnverifiable];
-      expect(new Set(texts).size).toBe(3);
+    it('shows a no_seat verdict as its own error, neither valid nor unverifiable', async () => {
+      renderView({
+        testConnection: async () =>
+          makeCheck({ status: 'no_seat', detail: 'the GitHub account has no Copilot seat' }),
+      });
+      await openDetail();
+
+      fireEvent.click(testButton());
+
+      expect(await screen.findByText(t.vendorCheckNoSeat)).toBeInTheDocument();
+      expect(verdict()).toHaveClass('MuiAlert-colorError');
+      expect(screen.queryByText(t.vendorCheckValid)).not.toBeInTheDocument();
+      expect(screen.queryByText(t.vendorCheckUnverifiable)).not.toBeInTheDocument();
+    });
+
+    it('words the four verdicts differently, so none reads as another', () => {
+      const texts = [
+        t.vendorCheckValid,
+        t.vendorCheckInvalid,
+        t.vendorCheckUnverifiable,
+        t.vendorCheckNoSeat,
+      ];
+      expect(new Set(texts).size).toBe(4);
     });
 
     it('leads with the localized verdict and keeps the English detail as secondary technical text', async () => {
@@ -4429,6 +4456,169 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`VendorAccountsView GitHub Copilot [${locale}]`, () => {
+    const COPILOT: Partial<VendorAccount> = {
+      id: 'va_cp',
+      vendor: 'github_copilot',
+      auth_type: 'subscription',
+      name: 'My Copilot',
+      api_key_set: false,
+      subscription_connected: false,
+    };
+
+    async function openDetail() {
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.vendorAccountSettingsTitle);
+    }
+
+    async function chooseVendor(label: string) {
+      fireEvent.mouseDown(screen.getByLabelText(t.vendorAccountVendorLabel));
+      fireEvent.click(await screen.findByRole('option', { name: label }));
+      await waitFor(() => expect(screen.queryByRole('listbox', { hidden: true })).toBeNull());
+    }
+
+    it('hides the authentication choice, shows the notice and creates a subscription account', async () => {
+      const { fakeApi } = renderView({ accounts: [] });
+      fireEvent.click(await screen.findByRole('button', { name: t.vendorAccountCreate }));
+      await screen.findByLabelText(t.vendorAccountApiKeyLabel);
+
+      await chooseVendor(t.vendorGitHubCopilot);
+
+      expect(screen.queryByLabelText(t.vendorAccountAuthTypeLabel)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(t.vendorAccountApiKeyLabel)).not.toBeInTheDocument();
+      expect(screen.getByText(t.vendorCopilotNoticeTitle)).toBeInTheDocument();
+      expect(screen.getByText(t.vendorCopilotNoticeBody)).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText(t.vendorAccountNameLabel), {
+        target: { value: 'My Copilot' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.vendorAccountCreate }));
+
+      await waitFor(() => expect(fakeApi.createVendorAccount).toHaveBeenCalledTimes(1));
+      expect(fakeApi.createVendorAccount).toHaveBeenCalledWith({
+        vendor: 'github_copilot',
+        auth_type: 'subscription',
+        name: 'My Copilot',
+        share_usage_with_members: true,
+      });
+    });
+
+    it('shows no notice for another vendor, and drops it when the vendor is switched back', async () => {
+      renderView({ accounts: [] });
+      fireEvent.click(await screen.findByRole('button', { name: t.vendorAccountCreate }));
+      await screen.findByLabelText(t.vendorAccountApiKeyLabel);
+      expect(screen.queryByText(t.vendorCopilotNoticeTitle)).not.toBeInTheDocument();
+
+      await chooseVendor(t.vendorGitHubCopilot);
+      expect(screen.getByText(t.vendorCopilotNoticeTitle)).toBeInTheDocument();
+      await chooseVendor(t.vendorOpenAI);
+      expect(screen.queryByText(t.vendorCopilotNoticeTitle)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(t.vendorAccountAuthTypeLabel)).toBeInTheDocument();
+    });
+
+    it('offers the device panel and the token import, not the code paste or the file picker', async () => {
+      renderView({ accounts: [makeVendorAccount(COPILOT)] });
+      await openDetail();
+
+      // The notice on the account detail.
+      expect(screen.getByText(t.vendorCopilotNoticeTitle)).toBeInTheDocument();
+      // Device flow, as for OpenAI.
+      expect(screen.getByRole('heading', { name: t.vendorConnectDeviceTitle })).toBeVisible();
+      expect(screen.getByText(t.vendorConnectDeviceIntroCopilot)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: t.vendorConnectDeviceStartAction })).toBeEnabled();
+      // The import form takes the GitHub token only.
+      expect(screen.getByLabelText(t.vendorConnectCopilotTokenLabel)).toBeInTheDocument();
+      expect(screen.queryByLabelText(t.vendorConnectRefreshTokenLabel)).not.toBeInTheDocument();
+      // No browser code paste, no credential-file picker, no Claude/Codex guide.
+      expect(screen.queryByText(t.vendorConnectBrowserTitle)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: t.vendorConnectBeginAction })).toBeNull();
+      expect(screen.queryByRole('button', { name: t.vendorConnectFileAction })).toBeNull();
+      expect(screen.queryByText(t.vendorConnectGuideClaudeTitle)).not.toBeInTheDocument();
+    });
+
+    it('imports a GitHub token as access_token only', async () => {
+      const { fakeApi } = renderView({ accounts: [makeVendorAccount(COPILOT)] });
+      await openDetail();
+
+      fireEvent.change(screen.getByLabelText(t.vendorConnectCopilotTokenLabel), {
+        target: { value: 'gho_fake-token' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.vendorConnectImportAction }));
+
+      await waitFor(() =>
+        expect(fakeApi.connectVendorAccountImport).toHaveBeenCalledWith('va_cp', {
+          access_token: 'gho_fake-token',
+        }),
+      );
+    });
+
+    it('shows a missing Copilot seat as its localized message', async () => {
+      renderView({
+        accounts: [makeVendorAccount(COPILOT)],
+        connectVendorAccountImport: async () => {
+          throw new PortalApiError(
+            400,
+            'vendor_account.connect_no_copilot_seat',
+            'raw server text',
+          );
+        },
+      });
+      await openDetail();
+
+      fireEvent.change(screen.getByLabelText(t.vendorConnectCopilotTokenLabel), {
+        target: { value: 'gho_fake-token' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.vendorConnectImportAction }));
+
+      expect(
+        await screen.findByText(
+          `vendor_account.connect_no_copilot_seat: ${t.errorVendorAccountConnectNoCopilotSeat}`,
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it('keeps the code paste and the file picker for the other subscription vendors', async () => {
+      renderView({ accounts: [makeVendorAccount({ ...COPILOT, vendor: 'anthropic' })] });
+      await openDetail();
+
+      expect(screen.getByRole('button', { name: t.vendorConnectBeginAction })).toBeEnabled();
+      expect(screen.getByRole('button', { name: t.vendorConnectFileAction })).toBeEnabled();
+      expect(screen.queryByText(t.vendorCopilotNoticeTitle)).not.toBeInTheDocument();
+    });
+
+    it('shows the monthly AI credits, the reset and the overage line, with the refresh button', async () => {
+      const resetAt = new Date(Date.now() + 5 * 24 * 3_600_000 + 30_000).toISOString();
+      renderView({
+        accounts: [makeVendorAccount({ ...COPILOT, subscription_connected: true })],
+        vendorAccount: async (id) =>
+          makeVendorAccount({
+            ...COPILOT,
+            id,
+            subscription_connected: true,
+            usage: makeUsage({
+              five_hour_pct: -1,
+              five_hour_reset_at: null,
+              weekly_pct: -1,
+              weekly_reset_at: null,
+              spend_limit: '1900',
+              spend_remaining: '1900',
+              spend_unit: 'credits',
+              spend_reset_at: resetAt,
+              overage: 'permitted',
+            }),
+          }),
+      });
+      await openDetail();
+
+      expect(
+        await screen.findByText(new RegExp(`^0 / 1900 ${t.vendorUsageAiCredits}`)),
+      ).toBeInTheDocument();
+      expect(screen.getByText(t.vendorUsageResetsIn('5 d'))).toBeInTheDocument();
+      expect(screen.getByText(t.vendorUsageOveragePermitted)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: t.vendorUsageRefreshAction })).toBeEnabled();
+    });
+  });
+
   describe(`VendorAccountsView configurable-root providers [${locale}]`, () => {
     async function openCreate() {
       fireEvent.click(await screen.findByRole('button', { name: t.vendorAccountCreate }));
@@ -4460,7 +4650,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.change(keyField(), { target: { value: key } });
     }
 
-    it('lists the eight providers in order: OpenAI, Anthropic, then the compatible ones', async () => {
+    it('lists the nine providers in order: OpenAI, Anthropic, GitHub Copilot, then the compatible ones', async () => {
       renderView({ accounts: [] });
       await openCreate();
 
@@ -4473,6 +4663,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       ).toEqual([
         t.vendorOpenAI,
         t.vendorAnthropic,
+        t.vendorGitHubCopilot,
         t.vendorXAI,
         t.vendorOpenRouter,
         t.vendorKilo,

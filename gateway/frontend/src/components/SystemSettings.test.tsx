@@ -70,6 +70,7 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
     vendor_openai_codex_client_version: '26.930.61225',
+    vendor_copilot_editor_version: '',
     energy_default_price_per_kwh: 0,
     energy_default_pue: 0,
     energy_default_wh_per_token: 0,
@@ -694,6 +695,106 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           (screen.getByLabelText(t.settingsAnthropicPromptCaching) as HTMLInputElement).checked,
         ).toBe(true),
       );
+    });
+  });
+
+  describe(`SystemSettings vendor Copilot editor version [${locale}]`, () => {
+    const versionField = async () =>
+      (await screen.findByLabelText(t.systemVendorCopilotEditorVersionLabel)) as HTMLInputElement;
+    const saveButton = () => screen.getByRole('button', { name: t.save });
+
+    it('shows the stored pair, with a note naming the VS Code and Copilot Chat versions', async () => {
+      renderSystemSettings(makeSettings({ vendor_copilot_editor_version: '1.150.0/0.78.0' }));
+
+      const field = await versionField();
+      expect(field.value).toBe('1.150.0/0.78.0');
+      expect(field).toHaveAttribute('aria-invalid', 'false');
+      expect(screen.getByText(t.systemVendorCopilotEditorVersionNote)).toBeInTheDocument();
+      expect(t.systemVendorCopilotEditorVersionNote).toMatch(/Copilot/);
+    });
+
+    it('does not send the field on a save that does not touch it', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+      await versionField();
+      await waitFor(() => expect(saveButton()).not.toBeDisabled());
+
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect('vendor_copilot_editor_version' in updateSystemSettings.mock.calls[0][0]).toBe(false);
+    });
+
+    it('round-trips an edited pair, trimmed', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+      const field = await versionField();
+
+      fireEvent.change(field, { target: { value: ' 1.151.0/0.78.0 ' } });
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        vendor_copilot_editor_version: '1.151.0/0.78.0',
+      });
+    });
+
+    it('sends a blank value as "" so the backend resets to its defaults', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ vendor_copilot_editor_version: '1.150.0/0.78.0' }),
+      );
+      const field = await versionField();
+
+      fireEvent.change(field, { target: { value: '' } });
+      expect(field).toHaveAttribute('aria-invalid', 'false');
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        vendor_copilot_editor_version: '',
+      });
+    });
+
+    it.each([
+      ['a single version', '1.150.0'],
+      ['a leading v', 'v1.150.0/0.78.0'],
+      ['a space inside', '1.150.0 / 0.78.0'],
+    ])('flags %s inline and does not save it', async (_why, bad) => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+      const field = await versionField();
+
+      fireEvent.change(field, { target: { value: bad } });
+
+      expect(field).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByText(t.errorSystemVendorCopilotEditorVersionInvalid)).toBeInTheDocument();
+      expect(saveButton()).toBeDisabled();
+      expect(updateSystemSettings).not.toHaveBeenCalled();
+
+      fireEvent.change(field, { target: { value: '1.150.0/0.78.0' } });
+      expect(field).toHaveAttribute('aria-invalid', 'false');
+      expect(saveButton()).toBeEnabled();
+    });
+
+    it('shows a pair the backend still refuses as the localized toast', async () => {
+      const updateSystemSettings = vi.fn(async () => {
+        throw new PortalApiError(
+          400,
+          'system.vendor_copilot_editor_version_invalid',
+          'editor version must be <vscode>/<copilot-chat>',
+        );
+      });
+      renderSystemSettings(makeSettings(), {
+        updateSystemSettings: updateSystemSettings as unknown as PortalApi['updateSystemSettings'],
+      });
+      const field = await versionField();
+
+      fireEvent.change(field, { target: { value: '1.150.0/0.78.0' } });
+      fireEvent.click(saveButton());
+
+      expect(
+        await screen.findByText(
+          `system.vendor_copilot_editor_version_invalid: ${t.errorSystemVendorCopilotEditorVersionInvalid}`,
+        ),
+      ).toBeInTheDocument();
+      expect(field.value).toBe('1.150.0/0.78.0');
     });
   });
 

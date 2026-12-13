@@ -97,9 +97,12 @@ function formatSpendAmount(t: Translation, raw: string): string {
 
 // "credit"/"credits" (what the vendor reports today) and an unreported unit both
 // read "Credits"; any other unit is shown as the vendor named it.
-function spendUnit(t: Translation, raw: string): string {
+function spendUnit(t: Translation, raw: string, copilot: boolean): string {
   const unit = raw.trim();
-  return unit === '' || /^credits?$/i.test(unit) ? t.vendorUsageCredits : unit;
+  if (unit === '' || /^credits?$/i.test(unit)) {
+    return copilot ? t.vendorUsageAiCredits : t.vendorUsageCredits;
+  }
+  return unit;
 }
 
 /**
@@ -115,12 +118,24 @@ export function hasSpendControl(usage: VendorAccountUsage): boolean {
   );
 }
 
+// The used amount as shown: the vendor's, formatted; for a Copilot snapshot that
+// sent only the limit and the remainder, the difference (limit - remaining).
+function spendUsedText(t: Translation, usage: VendorAccountUsage, copilot: boolean): string {
+  if (usage.spend_used.trim() !== '') return formatSpendAmount(t, usage.spend_used);
+  const limit = usage.spend_limit.trim();
+  const remaining = usage.spend_remaining.trim();
+  if (copilot && PLAIN_DECIMAL.test(limit) && PLAIN_DECIMAL.test(remaining)) {
+    return formatSpendAmount(t, String(Math.max(0, Number(limit) - Number(remaining))));
+  }
+  return '';
+}
+
 // "42,5 / 6000 Credits (1 %)". The used amount is formatted for display; the
 // limit is shown as the vendor sent it. A missing half degrades to "N Credits used"
 // / "Limit: N Credits", and an unknown percentage leaves off the parenthesis.
-function spendLine(t: Translation, usage: VendorAccountUsage): string {
-  const unit = spendUnit(t, usage.spend_unit);
-  const used = usage.spend_used.trim() === '' ? '' : formatSpendAmount(t, usage.spend_used);
+function spendLine(t: Translation, usage: VendorAccountUsage, copilot: boolean): string {
+  const unit = spendUnit(t, usage.spend_unit, copilot);
+  const used = spendUsedText(t, usage, copilot);
   const limit = usage.spend_limit.trim();
   let amount = '';
   if (used !== '' && limit !== '') amount = `${used} / ${limit} ${unit}`;
@@ -162,24 +177,26 @@ function CreditState({
   kind,
   now,
   dense,
+  copilot,
 }: Readonly<{
   t: Translation;
   usage: VendorAccountUsage;
   kind: CreditKind;
   now: number;
   dense: boolean;
+  copilot: boolean;
 }>) {
   switch (kind) {
     case 'spend':
       return (
         <UsageWindow
           t={t}
-          label={t.vendorUsageSpendLabel}
+          label={copilot ? t.vendorUsageAiCredits : t.vendorUsageSpendLabel}
           pct={usage.spend_used_pct}
           resetAt={usage.spend_reset_at}
           now={now}
           dense={dense}
-          valueText={spendLine(t, usage)}
+          valueText={spendLine(t, usage, copilot)}
         />
       );
     case 'unlimited':
@@ -189,6 +206,24 @@ function CreditState({
     case 'none':
       return <CreditRow label={t.vendorUsageSpendLabel} value={t.vendorUsageNoCredits} />;
   }
+}
+
+// GitHub Copilot's overage permission, with the consumption when the vendor sent
+// one; null when the permission is unknown (nothing to say).
+function overageLine(t: Translation, usage: VendorAccountUsage): string | null {
+  const used = (usage.overage_used ?? '').trim();
+  let text: string;
+  switch (usage.overage) {
+    case 'permitted':
+      text = t.vendorUsageOveragePermitted;
+      break;
+    case 'not_permitted':
+      text = t.vendorUsageOverageNotPermitted;
+      break;
+    default:
+      return null;
+  }
+  return used === '' ? text : `${text} · ${t.vendorUsageOverageUsed(used)}`;
 }
 
 /** The rows a snapshot can show, in display order. */
@@ -235,15 +270,20 @@ export function VendorAccountUsageRows({
   usage,
   now = Date.now(),
   dense = false,
+  vendor,
 }: Readonly<{
   t: Translation;
   usage: VendorAccountUsage;
   now?: number;
   dense?: boolean;
+  /** GitHub Copilot's credits read "AI credits"; its snapshot may carry an overage line. */
+  vendor?: string;
 }>) {
   const rows = visibleUsageRows(usage);
   if (rows.length === 0) return null;
   const credit = creditKind(usage);
+  const copilot = vendor === 'github_copilot';
+  const overage = overageLine(t, usage);
   const updatedAt = new Date(usage.updated_at).getTime();
   return (
     <Box
@@ -273,7 +313,14 @@ export function VendorAccountUsageRows({
           dense={dense}
         />
       )}
-      {credit !== null && <CreditState t={t} usage={usage} kind={credit} now={now} dense={dense} />}
+      {credit !== null && (
+        <CreditState t={t} usage={usage} kind={credit} now={now} dense={dense} copilot={copilot} />
+      )}
+      {overage !== null && (
+        <Typography variant="body2" color="text.secondary">
+          {overage}
+        </Typography>
+      )}
       {!Number.isNaN(updatedAt) && (
         <Typography variant="caption" color="text.secondary">
           {t.vendorUsageUpdatedAt(t.activityRelativeTime((now - updatedAt) / 1000))}

@@ -212,7 +212,7 @@ func TestRefreshVendorSubscriptionTokensSharesTheDispatchRefreshLock(t *testing.
 		}()
 		go func() {
 			defer wg.Done()
-			access, _, _ := s.resolveSubscriptionBearer(context.Background(), "acc_oai")
+			access, _, _, _ := s.resolveSubscriptionBearer(context.Background(), "acc_oai")
 			bearers <- access
 		}()
 	}
