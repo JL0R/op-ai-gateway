@@ -949,6 +949,16 @@ type Server struct {
 	vendorRefreshMu    sync.Mutex
 	vendorRefreshLocks map[string]*sync.Mutex
 
+	// copilotExchangeFailed is the per-account negative cache of the last failed
+	// (non-terminal) Copilot token exchange, guarded by copilotExchangeFailedMu and
+	// lazily created. Entries are written and read only while the account's
+	// lockVendorAccount is held, so the check and the exchange are one step.
+	copilotExchangeFailedMu sync.Mutex
+	copilotExchangeFailed   map[string]time.Time
+
+	// now is the clock of the Copilot exchange backoff; nil means time.Now.
+	now func() time.Time
+
 	// vendorAnthropicEndpoints are the OAuth endpoints used to refresh an Anthropic
 	// subscription account's access token at dispatch. Left zero it falls back to
 	// vendorauth.DefaultAnthropicEndpoints() (anthropicRefreshEndpoints); a test
@@ -2681,7 +2691,7 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 		return "", "", "", false
 	}
 	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, acc, ts)
-	if !s.subscriptionRefreshUsable(ctx, acc, err) {
+	if !s.subscriptionRefreshUsable(ctx, accountID, acc, err) {
 		return "", "", "", false
 	}
 	if changed {
@@ -2717,11 +2727,12 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 // subscriptionRefreshUsable reports whether the outcome err of
 // refreshSubscriptionTokenSet for acc leaves a bearer to serve, logging and (for
 // a rejected refresh) marking the account needs_reconnect on a failure.
-func (s *Server) subscriptionRefreshUsable(ctx context.Context, acc routing.VendorAccount, err error) bool {
-	accountID := acc.ID
+func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string, acc routing.VendorAccount, err error) bool {
 	switch {
 	case err == nil:
 		return true
+	case errors.Is(err, errCopilotExchangeBackoff):
+		slog.Debug("copilot token exchange skipped: it failed recently; proceeding without bearer", "account", accountID)
 	case errors.Is(err, errUnknownSubscriptionVendor):
 		slog.Debug("subscription account has an unknown vendor; proceeding without bearer", "account", accountID, "vendor", acc.Vendor)
 	case errors.Is(err, vendorauth.ErrAuthRejected) || errors.Is(err, vendorauth.ErrCopilotNoSeat):
@@ -2732,6 +2743,9 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, acc routing.Vend
 		}
 		slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
 	default:
+		if routing.IsCopilotVendor(acc.Vendor) {
+			s.noteCopilotExchangeFailure(accountID)
+		}
 		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
 	}
 	return false
@@ -2755,10 +2769,60 @@ func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, acc routing.Ve
 	case routing.VendorAnthropic:
 		return vendorauth.EnsureFresh(ctx, nil, s.anthropicRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorGitHubCopilot:
-		return vendorauth.EnsureFreshCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts, vendorTokenRefreshBuffer)
+		if vendorauth.CopilotNeedsExchange(ts, vendorTokenRefreshBuffer) && s.copilotExchangeBackedOff(acc.ID) {
+			return vendorauth.TokenSet{}, false, errCopilotExchangeBackoff
+		}
+		fresh, changed, err := vendorauth.EnsureFreshCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts, vendorTokenRefreshBuffer)
+		if err == nil {
+			s.clearCopilotExchangeFailure(acc.ID)
+		}
+		return fresh, changed, err
 	default:
 		return vendorauth.TokenSet{}, false, errUnknownSubscriptionVendor
 	}
+}
+
+// copilotExchangeBackoff is how long after a failed (non-terminal) Copilot token
+// exchange the account's requests skip the exchange and fail closed, so a
+// persistent bad answer (a disallowed API host, a malformed body, an outage) is
+// not re-run against GitHub on every request.
+const copilotExchangeBackoff = 30 * time.Second
+
+// errCopilotExchangeBackoff is the outcome of a Copilot exchange skipped because
+// the previous one failed inside copilotExchangeBackoff.
+var errCopilotExchangeBackoff = errors.New("copilot token exchange skipped: it failed recently")
+
+func (s *Server) clockNow() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// copilotExchangeBackedOff reports whether accountID's last exchange failed less
+// than copilotExchangeBackoff ago. The caller holds lockVendorAccount(accountID).
+func (s *Server) copilotExchangeBackedOff(accountID string) bool {
+	s.copilotExchangeFailedMu.Lock()
+	defer s.copilotExchangeFailedMu.Unlock()
+	at, ok := s.copilotExchangeFailed[accountID]
+	return ok && s.clockNow().Sub(at) < copilotExchangeBackoff
+}
+
+// noteCopilotExchangeFailure starts accountID's backoff window.
+func (s *Server) noteCopilotExchangeFailure(accountID string) {
+	s.copilotExchangeFailedMu.Lock()
+	defer s.copilotExchangeFailedMu.Unlock()
+	if s.copilotExchangeFailed == nil {
+		s.copilotExchangeFailed = map[string]time.Time{}
+	}
+	s.copilotExchangeFailed[accountID] = s.clockNow()
+}
+
+// clearCopilotExchangeFailure ends accountID's backoff after a successful exchange.
+func (s *Server) clearCopilotExchangeFailure(accountID string) {
+	s.copilotExchangeFailedMu.Lock()
+	defer s.copilotExchangeFailedMu.Unlock()
+	delete(s.copilotExchangeFailed, accountID)
 }
 
 // persistRefreshedSubscriptionTokens reseals the refreshed token set and writes it

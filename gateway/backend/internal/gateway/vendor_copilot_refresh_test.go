@@ -168,3 +168,96 @@ func TestCopilotStoredForeignHostFailsClosed(t *testing.T) {
 		t.Fatalf("status = %q, want active", acc.Status)
 	}
 }
+
+// copilotExchangeSwitch is an exchange stand-in whose answer can change between
+// calls, so one test can show a bad answer, the backoff and a later success.
+type copilotExchangeSwitch struct {
+	srv   *httptest.Server
+	calls int32
+	good  atomic.Bool
+}
+
+func newCopilotExchangeSwitch(t *testing.T, badHost string) *copilotExchangeSwitch {
+	t.Helper()
+	e := &copilotExchangeSwitch{}
+	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&e.calls, 1)
+		host := badHost
+		if e.good.Load() {
+			host = copilotRefreshHost
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, copilotExchangeBody(copilotRefreshNewBearer, host, time.Now().Add(25*time.Minute)))
+	}))
+	t.Cleanup(e.srv.Close)
+	return e
+}
+
+func TestCopilotExchangeBackoff(t *testing.T) {
+	e := newCopilotExchangeSwitch(t, "https://evil.example.com")
+	ep := vendorauth.DefaultCopilotEndpoints()
+	ep.TokenExchangeURL = e.srv.URL
+	ts := staleCopilotTokens()
+	ts.ExpiresAt = time.Now().Add(-time.Minute) // expired: the stored bearer is not usable
+	s, store := newCopilotRefreshServer(t, ts, ep)
+	clock := time.Now()
+	s.now = func() time.Time { return clock }
+	resolve := func() bool {
+		b, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_cp")
+		if ok || b != "" {
+			t.Fatalf("resolve = (%q, %v), want fail closed", b, ok)
+		}
+		return ok
+	}
+	calls := func() int { return int(atomic.LoadInt32(&e.calls)) }
+
+	for i := 0; i < 10; i++ {
+		resolve()
+		clock = clock.Add(time.Second)
+	}
+	if got := calls(); got != 1 {
+		t.Fatalf("exchange called %d times for a burst inside the window, want 1", got)
+	}
+	if acc, _ := store.VendorAccountByID(context.Background(), "acc_cp"); acc.Status != routing.VendorAccountStatusActive {
+		t.Fatalf("status = %q, want active", acc.Status)
+	}
+
+	clock = clock.Add(copilotExchangeBackoff)
+	resolve()
+	if got := calls(); got != 2 {
+		t.Fatalf("exchange called %d times after the window, want 2", got)
+	}
+
+	// A success clears the entry: the next failure is not suppressed by the old one.
+	clock = clock.Add(copilotExchangeBackoff)
+	e.good.Store(true)
+	if b, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_cp"); !ok || b != copilotRefreshNewBearer {
+		t.Fatalf("resolve after recovery = (%q, %v), want the new bearer", b, ok)
+	}
+	if got := calls(); got != 3 {
+		t.Fatalf("exchange called %d times, want 3", got)
+	}
+	s.copilotExchangeFailedMu.Lock()
+	n := len(s.copilotExchangeFailed)
+	s.copilotExchangeFailedMu.Unlock()
+	if n != 0 {
+		t.Fatalf("backoff entries after success = %d, want 0", n)
+	}
+}
+
+func TestCopilotExchangeBackoffKeepsUsableBearer(t *testing.T) {
+	e := newCopilotExchangeSwitch(t, "https://evil.example.com")
+	ep := vendorauth.DefaultCopilotEndpoints()
+	ep.TokenExchangeURL = e.srv.URL
+	ts := staleCopilotTokens() // near expiry (inside the refresh buffer) but not expired
+	ts.ExpiresAt = time.Now().Add(time.Hour)
+	s, _ := newCopilotRefreshServer(t, ts, ep)
+	s.now = time.Now
+	s.noteCopilotExchangeFailure("acc_cp")
+	if b, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_cp"); !ok || b != copilotRefreshOldBearer {
+		t.Fatalf("resolve = (%q, %v), want the still-valid stored bearer", b, ok)
+	}
+	if got := atomic.LoadInt32(&e.calls); got != 0 {
+		t.Fatalf("exchange called %d times, want 0", got)
+	}
+}

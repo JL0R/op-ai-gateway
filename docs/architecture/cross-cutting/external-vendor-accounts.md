@@ -618,7 +618,14 @@ expiry or is within the 2-minute buffer of it, the stored GitHub token is exchan
 again, under the per-account lock and the narrow writer, and the fresh set (with the
 fresh host) replaces the stored one. An exchange answered `401`/`403` (the grant was
 revoked, the token is dead) or `404` (the seat is gone) flips the account to
-`needs_reconnect`; a transient failure leaves the status alone. Unlike the other
+`needs_reconnect`; a transient failure leaves the status alone. A failed
+non-terminal exchange (an unusable answer such as a host outside the allowlist or a
+malformed body, an outage) starts a **30-second per-account backoff** (an in-memory
+negative cache, guarded by the same per-account lock): inside it a request that would
+need an exchange does not call GitHub and has the failed exchange's outcome, no
+bearer; a still-usable stored bearer is served as before. A successful exchange
+clears the entry, a terminal answer still flips the account, and the failure itself
+logs at Warn once per window while the skips log at Debug. Unlike the other
 vendors the path is **fail-closed**: a Copilot target has no host of its own, so
 without a bearer and a validated host nothing is sent at all (§4.8). The model
 refresh and a discovery use a bearer within one minute of its expiry only after the
