@@ -31,6 +31,13 @@ type TokenSet struct {
 	PlanType string `json:"plan_type,omitempty"`
 	// Scope is the space-separated scope list the vendor granted, if reported.
 	Scope string `json:"scope,omitempty"`
+	// GitHubToken is the long-lived GitHub OAuth token of a GitHub Copilot
+	// account (no refresh token, no expiry); AccessToken is then the short-lived
+	// Copilot bearer it is exchanged for. Never logged.
+	GitHubToken string `json:"github_token,omitempty"`
+	// APIHost is the validated Copilot API root ("https://host") the exchange
+	// reported for a GitHub Copilot account.
+	APIHost string `json:"api_host,omitempty"`
 }
 
 // NeedsRefresh reports whether the access token has expired or will within
@@ -93,9 +100,9 @@ func jwtClaims(token string) (map[string]any, bool) {
 // bearer or refresh token into a log. (TokenSet deliberately has no MarshalJSON:
 // sealing needs the real fields; structured loggers are covered by LogValue.)
 func (ts TokenSet) String() string {
-	return fmt.Sprintf("TokenSet{access:%s refresh:%s expires_at:%s account_id:%q plan_type:%q scope:%q}",
-		redacted(ts.AccessToken), redacted(ts.RefreshToken), ts.ExpiresAt.Format(time.RFC3339),
-		ts.AccountID, ts.PlanType, ts.Scope)
+	return fmt.Sprintf("TokenSet{access:%s refresh:%s github:%s expires_at:%s account_id:%q plan_type:%q scope:%q api_host:%q}",
+		redacted(ts.AccessToken), redacted(ts.RefreshToken), redacted(ts.GitHubToken), ts.ExpiresAt.Format(time.RFC3339),
+		ts.AccountID, ts.PlanType, ts.Scope, ts.APIHost)
 }
 
 // GoString makes %#v redact the same way String does.

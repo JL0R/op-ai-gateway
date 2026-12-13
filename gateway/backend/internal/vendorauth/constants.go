@@ -287,3 +287,64 @@ func DefaultOpenAIEndpoints() Endpoints {
 		DeviceCallbackRedirect: OpenAIDeviceCallbackRedirect,
 	}
 }
+
+// GitHub Copilot (Copilot subscription via GitHub's OAuth device flow plus the
+// internal Copilot token exchange).
+//
+// REVERSE-ENGINEERED / VERIFY-LIVE. The device-flow URLs are GitHub's documented
+// RFC 8628 endpoints; the client id, the copilot_internal exchange and user URLs
+// and the 404 "no seat" mapping were observed live in a spike on 2026-12-13 but
+// are undocumented and may change.
+const (
+	// CopilotClientID is the public OAuth client id of the Copilot editor plugins.
+	// REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotClientID = "Iv1.b507a08c87ecfe98"
+	// CopilotDeviceCodeURL starts the device flow.
+	CopilotDeviceCodeURL = "https://github.com/login/device/code"
+	// CopilotAccessTokenURL is polled until the user approves the device code.
+	CopilotAccessTokenURL = "https://github.com/login/oauth/access_token"
+	// CopilotTokenExchangeURL trades the long-lived GitHub token for a short-lived
+	// Copilot bearer and the account's API host. REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotTokenExchangeURL = "https://api.github.com/copilot_internal/v2/token"
+	// CopilotUserURL reports the plan and quota snapshots.
+	// REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotUserURL = "https://api.github.com/copilot_internal/user"
+	// CopilotScope is the OAuth scope requested; the GitHub token has no refresh
+	// token and no expiry.
+	CopilotScope = "read:user"
+	// CopilotIntegrationID and CopilotOpenAIIntent are static request headers
+	// (Copilot-Integration-Id, Openai-Intent). REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotIntegrationID = "vscode-chat"
+	CopilotOpenAIIntent  = "conversation-panel"
+	// CopilotEditorVersionDefault and CopilotPluginVersionDefault are the
+	// editor and Copilot Chat versions sent when the operator sets none. An old
+	// version draws a "please update" warning (the spike's 1.99.3 / 0.26.7 did).
+	// Looked up 2026-12-13: VS Code stable 1.150 (released 2026-12-09); the
+	// Copilot Chat version is the last one confirmed (0.48.1, seen with VS Code
+	// 1.145) and may lag the true current release. REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotEditorVersionDefault = "1.150.0"
+	CopilotPluginVersionDefault = "0.48.1"
+	// CopilotDefaultAPIHost is used when the exchange reports no endpoints.api.
+	CopilotDefaultAPIHost = "https://api.githubcopilot.com"
+)
+
+// CopilotEndpoints bundles the Copilot URLs and client id so tests and operators
+// can redirect them.
+type CopilotEndpoints struct {
+	ClientID         string
+	DeviceCodeURL    string
+	AccessTokenURL   string
+	TokenExchangeURL string
+	UserURL          string
+}
+
+// DefaultCopilotEndpoints returns the production Copilot endpoints.
+func DefaultCopilotEndpoints() CopilotEndpoints {
+	return CopilotEndpoints{
+		ClientID:         CopilotClientID,
+		DeviceCodeURL:    CopilotDeviceCodeURL,
+		AccessTokenURL:   CopilotAccessTokenURL,
+		TokenExchangeURL: CopilotTokenExchangeURL,
+		UserURL:          CopilotUserURL,
+	}
+}
