@@ -127,6 +127,8 @@ func TestValidCopilotAPIHost(t *testing.T) {
 		"http://api.githubcopilot.com", "https://evil.test", "https://api.githubcopilot.com.evil.test",
 		"https://u:p@api.githubcopilot.com", "https://api.githubcopilot.com/v1", "https://api.githubcopilot.com?x=1",
 		"https://proxy.business.githubcopilot.com", "",
+		"https://api.githubcopilot.com:443", "https://api.githubcopilot.com.", "https://API.githubcopilot.com",
+		"https://api.githubcopilot.com#x", "https://api.a.b.githubcopilot.com",
 	} {
 		if got, valid := ValidCopilotAPIHost(in); valid {
 			t.Errorf("%q accepted as %q", in, got)
@@ -197,5 +199,82 @@ func TestCopilotHeadersStatic(t *testing.T) {
 		h["Editor-Plugin-Version"] != "copilot-chat/"+CopilotPluginVersionDefault ||
 		h["User-Agent"] != "GitHubCopilotChat/"+CopilotPluginVersionDefault || len(h) != 5 {
 		t.Fatalf("headers = %v", h)
+	}
+}
+
+func TestEnsureFreshCopilotCarriesPlanType(t *testing.T) {
+	c, _ := newProbeClient(t, respondWith(200, `{"token":"n","expires_at":4102444800}`))
+	ts := TokenSet{AccessToken: "a", GitHubToken: "gho_x", PlanType: "old_sku", ExpiresAt: time.Now().Add(-time.Minute)}
+	got, changed, err := EnsureFreshCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, ts, time.Minute)
+	if err != nil || !changed || got.PlanType != "old_sku" || got.AccessToken != "n" {
+		t.Fatalf("%#v changed=%v err=%v", got, changed, err)
+	}
+}
+
+func TestExchangeCopilotTokenRefreshInFallback(t *testing.T) {
+	for _, body := range []string{
+		`{"token":"t","refresh_in":1500}`,
+		`{"token":"t","expires_at":0,"refresh_in":1500}`,
+		`{"token":"t","expires_at":"soon","refresh_in":1500}`,
+	} {
+		c, _ := newProbeClient(t, respondWith(200, body))
+		ts, err := ExchangeCopilotToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Until(ts.ExpiresAt); d < 1400*time.Second || d > 1501*time.Second {
+			t.Errorf("%s: expiry in %v", body, d)
+		}
+	}
+}
+
+func TestCopilotEmptyGitHubTokenIsRejectedLocally(t *testing.T) {
+	calls := 0
+	c, _ := newProbeClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		writeJSON(w, 200, copilotExchangeBody("https://api.githubcopilot.com"))
+	})
+	ep := DefaultCopilotEndpoints()
+	if _, err := ExchangeCopilotToken(context.Background(), c, ep, CopilotHeaders{}, ""); !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("exchange err = %v", err)
+	}
+	if _, _, err := EnsureFreshCopilot(context.Background(), c, ep, CopilotHeaders{}, TokenSet{}, time.Minute); !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("ensure err = %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("calls = %d", calls)
+	}
+}
+
+func TestExchangeCopilotTokenDoesNotFollowRedirect(t *testing.T) {
+	target, targetRec := newProbeClient(t, respondWith(200, `{}`))
+	_ = target
+	// A second server that redirects to the first one's URL is reached through
+	// the rewrite client; the redirect target must never be requested.
+	hits := 0
+	c, _ := newProbeClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		http.Redirect(w, &http.Request{}, "https://api.github.com/elsewhere", http.StatusFound)
+	})
+	_, err := ExchangeCopilotToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_x")
+	if err == nil || hits != 1 || len(targetRec.all()) != 0 {
+		t.Fatalf("err=%v hits=%d", err, hits)
+	}
+}
+
+func TestEnsureFreshCopilotExchangesOnMissingState(t *testing.T) {
+	for name, ts := range map[string]TokenSet{
+		"empty access token": {GitHubToken: "gho_x", ExpiresAt: time.Now().Add(time.Hour)},
+		"zero expiry":        {AccessToken: "a", GitHubToken: "gho_x"},
+	} {
+		calls := 0
+		c, _ := newProbeClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			writeJSON(w, 200, copilotExchangeBody("https://api.githubcopilot.com"))
+		})
+		_, changed, err := EnsureFreshCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, ts, time.Minute)
+		if err != nil || !changed || calls != 1 {
+			t.Errorf("%s: changed=%v err=%v calls=%d", name, changed, err, calls)
+		}
 	}
 }

@@ -319,11 +319,13 @@ const (
 	// CopilotEditorVersionDefault and CopilotPluginVersionDefault are the
 	// editor and Copilot Chat versions sent when the operator sets none. An old
 	// version draws a "please update" warning (the spike's 1.99.3 / 0.26.7 did).
-	// Looked up 2026-12-13: VS Code stable 1.150 (released 2026-12-09); the
-	// Copilot Chat version is the last one confirmed (0.48.1, seen with VS Code
-	// 1.145) and may lag the true current release. REVERSE-ENGINEERED / VERIFY-LIVE.
+	// Looked up 2026-12-13: VS Code stable 1.150 (released 2026-12-09). The
+	// Copilot Chat version could not be confirmed; 0.77.0 is DERIVED from the
+	// lockstep pattern (minor tracks VS Code's minor at offset 73, as 0.26.x <->
+	// 1.99) and is to be verified in live acceptance. Keep the two as a matched
+	// pair. REVERSE-ENGINEERED / VERIFY-LIVE.
 	CopilotEditorVersionDefault = "1.150.0"
-	CopilotPluginVersionDefault = "0.48.1"
+	CopilotPluginVersionDefault = "0.77.0"
 	// CopilotDefaultAPIHost is used when the exchange reports no endpoints.api.
 	CopilotDefaultAPIHost = "https://api.githubcopilot.com"
 )

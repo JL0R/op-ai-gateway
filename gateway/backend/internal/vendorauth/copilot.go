@@ -92,7 +92,9 @@ const (
 // CopilotDevicePoll performs one poll. GitHub reports pending, slow_down,
 // expired_token and access_denied inside an HTTP 200 JSON body; expired_token
 // and access_denied are returned as errors matching ErrAuthRejected. The caller
-// owns the cadence.
+// owns the cadence. On CopilotPollSlowDown the caller must add 5 seconds to its
+// polling interval (RFC 8628 section 3.5). Any non-nil error is terminal for the
+// device flow: the caller must stop polling and start a new device flow.
 func CopilotDevicePoll(ctx context.Context, c *http.Client, ep CopilotEndpoints, deviceCode string) (githubToken string, state CopilotPollState, err error) {
 	form := url.Values{
 		"client_id":   {ep.ClientID},
@@ -123,11 +125,8 @@ func CopilotDevicePoll(ctx context.Context, c *http.Client, ep CopilotEndpoints,
 	case "expired_token", "access_denied":
 		return "", 0, fmt.Errorf("%w: %s", ErrAuthRejected, resp.Error)
 	}
-	se := newStatusError(status, body)
-	if se.Status >= 200 && se.Status <= 299 {
-		se.Status = http.StatusBadRequest
-	}
-	return "", 0, se
+	// Unknown error code: keep the real HTTP status (GitHub answers 200).
+	return "", 0, newStatusError(status, body)
 }
 
 // ValidCopilotAPIHost reports whether raw is an acceptable Copilot API root and
@@ -173,6 +172,9 @@ func validDNSLabel(s string) bool {
 // fails ValidCopilotAPIHost is ErrBadTokenResponse (no token is returned); an
 // absent one falls back to CopilotDefaultAPIHost. Redirects are not followed.
 func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, githubToken string) (TokenSet, error) {
+	if githubToken == "" {
+		return TokenSet{}, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.TokenExchangeURL, nil)
 	if err != nil {
 		return TokenSet{}, fmt.Errorf("vendorauth: build request: %w", err)
@@ -193,9 +195,10 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 		return TokenSet{}, newStatusError(status, body)
 	}
 	var resp struct {
-		Token     string      `json:"token"`
-		ExpiresAt json.Number `json:"expires_at"`
-		SKU       string      `json:"sku"`
+		Token     string `json:"token"`
+		ExpiresAt any    `json:"expires_at"`
+		RefreshIn any    `json:"refresh_in"`
+		SKU       string `json:"sku"`
 		Endpoints struct {
 			API string `json:"api"`
 		} `json:"endpoints"`
@@ -214,8 +217,12 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 		}
 	}
 	ts := TokenSet{AccessToken: resp.Token, PlanType: resp.SKU, GitHubToken: githubToken, APIHost: host}
-	if secs, convErr := resp.ExpiresAt.Int64(); convErr == nil && secs > 0 {
-		ts.ExpiresAt = time.Unix(secs, 0).UTC()
+	if secs, ok := resp.ExpiresAt.(float64); ok && secs > 0 {
+		ts.ExpiresAt = time.Unix(int64(secs), 0).UTC()
+	} else if rs, ok := resp.RefreshIn.(float64); ok && rs > 0 {
+		// No usable expires_at: fall back to refresh_in so the bearer is not
+		// re-exchanged on every call.
+		ts.ExpiresAt = time.Now().Add(time.Duration(rs * float64(time.Second))).UTC()
 	}
 	return ts, nil
 }
@@ -225,6 +232,9 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 // token is kept. (An unknown expiry re-exchanges because the bearer is only
 // minutes old by design; unlike a refresh token the GitHub token is not burned.)
 func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, ts TokenSet, buffer time.Duration) (TokenSet, bool, error) {
+	if ts.GitHubToken == "" {
+		return TokenSet{}, false, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
+	}
 	if ts.AccessToken != "" && !ts.ExpiresAt.IsZero() && !ts.NeedsRefresh(time.Now(), buffer) {
 		return ts, false, nil
 	}
@@ -234,6 +244,9 @@ func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints
 	}
 	if fresh.AccountID == "" {
 		fresh.AccountID = ts.AccountID
+	}
+	if fresh.PlanType == "" {
+		fresh.PlanType = ts.PlanType
 	}
 	return fresh, true, nil
 }
