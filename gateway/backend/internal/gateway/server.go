@@ -2606,8 +2606,13 @@ func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target)
 // endpoint override (the target has no endpoint of its own; the provider
 // Multiplexer dispatches it to that host only), and the Copilot headers -- the
 // static set at the operator's editor/plugin versions (copilotHeaders, which win
-// over the routing defaults the target carries), a fresh X-Request-Id and the
-// X-Initiator the handler put on ctx (withCopilotInitiator). The Copilot headers
+// over the routing defaults the target carries), an X-Request-Id and the
+// X-Initiator the handler put on ctx (withCopilotInitiator). The X-Request-Id is
+// minted once per dispatch context, i.e. per attempt: every re-selection and
+// failover builds a new context and so a new id. It would repeat only if a
+// provider client retried inside one call on the same ctx, which no client does
+// for a vendor target today (the OpenAI-compatible client's one retry is for
+// live-progress upstreams only). The Copilot headers
 // are laid over the target's ExtraHeaders, so a client-supplied entry there (the
 // forwarded anthropic-beta) never replaces one of them, and the bearer is set
 // after every extra header, so nothing replaces it either.

@@ -49,159 +49,358 @@ func copilotInitiatorCtx(ctx context.Context, target routing.Target, req inferen
 	return withCopilotInitiator(ctx, copilotInitiatorFromRequest(req))
 }
 
-// copilotInitiatorFromRequest is the X-Initiator of a neutral (translated)
-// request: "agent" iff the client's last turn feeds tool results back, else
-// "user". The inbound dialect (req.APIFlavor) decides what the last turn is:
+// The X-Initiator rule. A request is "agent" only when the client's last turn
+// feeds tool results back and nothing in it was typed by a person: the turn may
+// carry injected context beside the results (Claude Code's <system-reminder>
+// blocks, Codex's <environment_context> messages), but any other user text --
+// a prompt typed after an interrupt, say -- makes it "user". When in doubt the
+// answer is "user": the header must never make a request look cheaper than it is.
 //
-//   - Messages and Responses: everything after the last assistant message. A
-//     Messages user turn holding tool_result blocks next to injected context
-//     (<system-reminder>) parses into tool messages followed by a user message,
-//     and Codex appends context messages after its function_call_output items;
-//     both stay one turn, so a tool message anywhere after the last assistant
-//     message makes it "agent".
-//   - Chat Completions: the last user or tool message, whichever comes last.
-//
-// Declared tools alone never make a request "agent".
-func copilotInitiatorFromRequest(req inference.Request) string {
-	chat := req.APIFlavor != inference.APIFlavorAnthropicMessages && req.APIFlavor != inference.APIFlavorOpenAIResponses
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		msg := req.Messages[i]
-		switch {
-		case neutralToolResult(msg):
+// Both readings -- of a client body relayed by passthrough, and of the neutral
+// request the translate path sends -- reduce the conversation to a sequence of
+// turnKinds and share one decision, initiatorOf, so the two paths agree.
+
+// turnKind is what one conversation item means for the X-Initiator rule.
+type turnKind int
+
+const (
+	// turnSkip is an item that does not count: a system or developer message,
+	// an empty or unparseable item.
+	turnSkip turnKind = iota
+	// turnAssistant is the assistant's side: a message, a tool call, reasoning.
+	turnAssistant
+	// turnTool is a tool result, alone or beside injected context only.
+	turnTool
+	// turnContext is a user message holding injected context only.
+	turnContext
+	// turnHuman is a user message holding anything a person may have written:
+	// free text, an image, a file.
+	turnHuman
+)
+
+// initiatorOf decides the X-Initiator of a conversation. It walks back from the
+// end: a typed user message decides "user", a tool result "agent", and injected
+// context is passed over. An assistant item AFTER the last user-side item (a
+// prefill) is passed over too; one BEFORE it ends the turn, and a turn of
+// injected context alone is "user".
+func initiatorOf(kinds []turnKind) string {
+	seenUserSide := false
+	for i := len(kinds) - 1; i >= 0; i-- {
+		switch kinds[i] {
+		case turnTool:
 			return copilotInitiatorAgent
-		case msg.Role == inference.RoleAssistant && !chat:
+		case turnHuman:
 			return copilotInitiatorUser
-		case msg.Role == inference.RoleUser && chat:
-			return copilotInitiatorUser
+		case turnContext:
+			seenUserSide = true
+		case turnAssistant:
+			if seenUserSide {
+				return copilotInitiatorUser
+			}
 		}
 	}
 	return copilotInitiatorUser
 }
 
-// neutralToolResult reports whether msg is a tool result: a tool-role message or
-// one holding a tool_result part.
-func neutralToolResult(msg inference.Message) bool {
-	if msg.Role == inference.RoleTool {
-		return true
+// userTurnKind classifies a user message from its text parts, how many tool
+// results it holds, and whether it holds anything else a person may have added
+// (an image, a file). Any such part, or any text that is not injected context,
+// makes it turnHuman; tool results beside injected context only make it
+// turnTool; injected context alone turnContext; nothing at all turnSkip.
+func userTurnKind(texts []string, toolResults int, other bool) turnKind {
+	if other {
+		return turnHuman
 	}
-	for _, part := range msg.Content {
-		if part.Type == inference.ContentToolResult {
-			return true
+	for _, text := range texts {
+		if !isInjectedContext(text) {
+			return turnHuman
 		}
 	}
-	return false
+	switch {
+	case toolResults > 0:
+		return turnTool
+	case len(texts) > 0:
+		return turnContext
+	default:
+		return turnSkip
+	}
+}
+
+// isInjectedContext reports whether text is context a client injects rather
+// than words a person typed: one or more tag-wrapped blocks such as
+// <system-reminder>...</system-reminder>, <environment_context>...</environment_context>
+// or <turn_aborted>...</turn_aborted>, separated by whitespace only, with no
+// text outside them. Each block must close with its own tag; blocks are not
+// parsed further (an inner tag is part of the block's content).
+func isInjectedContext(text string) bool {
+	rest := strings.TrimSpace(text)
+	if rest == "" {
+		return false
+	}
+	for rest != "" {
+		if !strings.HasPrefix(rest, "<") {
+			return false
+		}
+		end := strings.IndexByte(rest, '>')
+		if end < 0 {
+			return false
+		}
+		name := rest[1:end]
+		if i := strings.IndexAny(name, " \t\r\n"); i >= 0 {
+			name = name[:i]
+		}
+		if !isTagName(name) {
+			return false
+		}
+		closing := "</" + name + ">"
+		at := strings.Index(rest[end+1:], closing)
+		if at < 0 {
+			return false
+		}
+		rest = strings.TrimSpace(rest[end+1+at+len(closing):])
+	}
+	return true
+}
+
+// isTagName reports whether s is a plausible tag name: a letter first, then
+// letters, digits, '_' or '-'.
+func isTagName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		letter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		if !letter && (i == 0 || (r < '0' || r > '9') && r != '_' && r != '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// copilotInitiatorFromRequest is the X-Initiator of a neutral (translated)
+// request. A tool-role message is a tool result (compat turns a Messages
+// tool_result block, a Responses *_call_output item and a chat tool message
+// into one); a user message is classified by userTurnKind.
+func copilotInitiatorFromRequest(req inference.Request) string {
+	kinds := make([]turnKind, 0, len(req.Messages))
+	for _, msg := range req.Messages {
+		kinds = append(kinds, neutralTurnKind(msg))
+	}
+	return initiatorOf(kinds)
+}
+
+func neutralTurnKind(msg inference.Message) turnKind {
+	switch msg.Role {
+	case inference.RoleTool:
+		return turnTool
+	case inference.RoleAssistant:
+		return turnAssistant
+	case inference.RoleUser:
+		var texts []string
+		toolResults, other := 0, false
+		for _, part := range msg.Content {
+			switch part.Type {
+			case inference.ContentText:
+				texts = append(texts, part.Text)
+			case inference.ContentToolResult:
+				toolResults++
+			default:
+				other = true
+			}
+		}
+		return userTurnKind(texts, toolResults, other)
+	default:
+		return turnSkip
+	}
 }
 
 // copilotInitiatorFromBody is the X-Initiator of a client body relayed by
-// passthrough, read in the body's own dialect (fineFlavor) under the same rule
-// copilotInitiatorFromRequest applies to a neutral request:
-//
-//   - Messages: "agent" iff the last user message has a tool_result block.
-//   - Responses: "agent" iff a *_call_output item (function_call_output,
-//     custom_tool_call_output, ...) follows the last assistant-side item (an
-//     assistant message, a *_call or a reasoning item); user and system context
-//     messages between it and the end do not count.
-//   - Chat Completions: "agent" iff a tool message follows the last user message.
-//
-// A body that does not parse, or whose conversation is not the expected shape,
-// is "user".
+// passthrough, read in the body's own dialect (fineFlavor) and decided by the
+// same rule as copilotInitiatorFromRequest. A body that does not parse, or
+// whose conversation is not the expected shape, is "user".
 func copilotInitiatorFromBody(fineFlavor string, body []byte) string {
+	var kinds []turnKind
 	switch fineFlavor {
 	case inference.APIFlavorAnthropicMessages:
-		return messagesBodyInitiator(body)
+		kinds = messagesBodyTurns(body)
 	case inference.APIFlavorOpenAIResponses:
-		return responsesBodyInitiator(body)
+		kinds = responsesBodyTurns(body)
 	default:
-		return chatBodyInitiator(body)
+		// Passthrough relays only the two dialects above today (chat completions
+		// is always translated); a chat-completions body is read in its own
+		// dialect should one ever be relayed.
+		kinds = chatBodyTurns(body)
 	}
+	return initiatorOf(kinds)
 }
 
-func messagesBodyInitiator(body []byte) string {
+// messagesBodyTurns reads a Messages body: an assistant message is the
+// assistant's side; a user message's text blocks (or string content), its
+// tool_result blocks and its image/document blocks feed userTurnKind.
+func messagesBodyTurns(body []byte) []turnKind {
 	var req struct {
 		Messages []json.RawMessage `json:"messages"`
 	}
 	if json.Unmarshal(body, &req) != nil {
-		return copilotInitiatorUser
+		return nil
 	}
-	for i := len(req.Messages) - 1; i >= 0; i-- {
+	kinds := make([]turnKind, 0, len(req.Messages))
+	for _, raw := range req.Messages {
 		var msg struct {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(req.Messages[i], &msg) != nil || msg.Role != "user" {
+		if json.Unmarshal(raw, &msg) != nil {
+			kinds = append(kinds, turnSkip)
 			continue
 		}
-		var blocks []struct {
-			Type string `json:"type"`
+		switch msg.Role {
+		case "assistant":
+			kinds = append(kinds, turnAssistant)
+		case "user":
+			texts, toolResults, other := messagesUserContent(msg.Content)
+			kinds = append(kinds, userTurnKind(texts, toolResults, other))
+		default:
+			kinds = append(kinds, turnSkip)
 		}
-		if json.Unmarshal(msg.Content, &blocks) != nil {
-			return copilotInitiatorUser // a string content: plain text
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_result" {
-				return copilotInitiatorAgent
-			}
-		}
-		return copilotInitiatorUser
 	}
-	return copilotInitiatorUser
+	return kinds
 }
 
-func responsesBodyInitiator(body []byte) string {
+func messagesUserContent(content json.RawMessage) (texts []string, toolResults int, other bool) {
+	var s string
+	if json.Unmarshal(content, &s) == nil {
+		return []string{s}, 0, false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &blocks) != nil {
+		return nil, 0, true // unreadable: count it as a person's
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			texts = append(texts, b.Text)
+		case "tool_result":
+			toolResults++
+		case "image", "document":
+			other = true
+		}
+	}
+	return texts, toolResults, other
+}
+
+// responsesBodyTurns reads a Responses body: a *_call_output item is a tool
+// result; a *_call or reasoning item, or an assistant message, the assistant's
+// side; a user message (or a bare top-level text block) is classified by its
+// text and input_image/input_file parts. A string input is a typed prompt.
+func responsesBodyTurns(body []byte) []turnKind {
 	var req struct {
 		Input json.RawMessage `json:"input"`
 	}
 	if json.Unmarshal(body, &req) != nil {
-		return copilotInitiatorUser
+		return nil
+	}
+	var input string
+	if json.Unmarshal(req.Input, &input) == nil {
+		return []turnKind{userTurnKind([]string{input}, 0, false)}
 	}
 	var items []json.RawMessage
 	if json.Unmarshal(req.Input, &items) != nil {
-		return copilotInitiatorUser // a string input, or none
+		return nil
 	}
-	for i := len(items) - 1; i >= 0; i-- {
+	kinds := make([]turnKind, 0, len(items))
+	for _, raw := range items {
 		var item struct {
-			Type string `json:"type"`
-			Role string `json:"role"`
+			Type    string          `json:"type"`
+			Role    string          `json:"role"`
+			Text    string          `json:"text"`
+			Content json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(items[i], &item) != nil {
+		if json.Unmarshal(raw, &item) != nil {
+			kinds = append(kinds, turnSkip)
 			continue
 		}
 		switch {
 		case strings.HasSuffix(item.Type, "_call_output"):
-			return copilotInitiatorAgent
+			kinds = append(kinds, turnTool)
 		case strings.HasSuffix(item.Type, "_call"), item.Type == "reasoning", item.Role == "assistant":
-			return copilotInitiatorUser
+			kinds = append(kinds, turnAssistant)
+		case item.Type == "input_text", item.Type == "text", item.Type == "output_text":
+			kinds = append(kinds, userTurnKind([]string{item.Text}, 0, false))
+		case item.Role == "user":
+			texts, other := responsesUserContent(item.Content)
+			kinds = append(kinds, userTurnKind(texts, 0, other))
+		default:
+			kinds = append(kinds, turnSkip)
 		}
 	}
-	return copilotInitiatorUser
+	return kinds
 }
 
-func chatBodyInitiator(body []byte) string {
+func responsesUserContent(content json.RawMessage) (texts []string, other bool) {
+	var s string
+	if json.Unmarshal(content, &s) == nil {
+		return []string{s}, false
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &parts) != nil {
+		return nil, true // unreadable: count it as a person's
+	}
+	for _, p := range parts {
+		switch p.Type {
+		case "input_text", "text", "output_text":
+			texts = append(texts, p.Text)
+		case "":
+		default:
+			other = true // input_image, input_file, input_audio, ...
+		}
+	}
+	return texts, other
+}
+
+// chatBodyTurns reads a chat-completions body: a tool (or legacy function)
+// message is a tool result, an assistant message the assistant's side, a user
+// message is classified by its text and other content parts.
+func chatBodyTurns(body []byte) []turnKind {
 	var req struct {
 		Messages []json.RawMessage `json:"messages"`
 	}
 	if json.Unmarshal(body, &req) != nil {
-		return copilotInitiatorUser
+		return nil
 	}
-	for i := len(req.Messages) - 1; i >= 0; i-- {
+	kinds := make([]turnKind, 0, len(req.Messages))
+	for _, raw := range req.Messages {
 		var msg struct {
-			Role string `json:"role"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(req.Messages[i], &msg) != nil {
+		if json.Unmarshal(raw, &msg) != nil {
+			kinds = append(kinds, turnSkip)
 			continue
 		}
 		switch msg.Role {
 		case "tool", "function":
-			return copilotInitiatorAgent
+			kinds = append(kinds, turnTool)
+		case "assistant":
+			kinds = append(kinds, turnAssistant)
 		case "user":
-			return copilotInitiatorUser
+			texts, other := responsesUserContent(msg.Content)
+			kinds = append(kinds, userTurnKind(texts, 0, other))
+		default:
+			kinds = append(kinds, turnSkip)
 		}
 	}
-	return copilotInitiatorUser
+	return kinds
 }
 
-// newCopilotRequestID is a random (version 4) UUID, the per-request X-Request-Id
-// a Copilot request carries.
+// newCopilotRequestID is a random (version 4) UUID, the X-Request-Id a Copilot
+// dispatch carries (copilotAuthCtx mints one per dispatch context).
 func newCopilotRequestID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:]) // crypto/rand.Read never fails (Go 1.24+)

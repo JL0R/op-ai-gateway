@@ -11,7 +11,72 @@ import (
 )
 
 const (
+	// copilotFlavorChat is the fine flavor compat.ParseOpenAIChatCompletions
+	// stamps; package inference has no constant for it.
 	copilotFlavorChat = "openai_chat_completions"
+
+	// Claude Code's interrupt: the aborted tool's result plus the new prompt the
+	// person typed, in one user message.
+	initMessagesInterrupt = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ls","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"[Request interrupted by user for tool use]","is_error":true},{"type":"text","text":"fix X instead"}]}]}`
+	// A tool result beside two injected-context blocks only.
+	initMessagesToolResultTwoReminders = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ls","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.go"},{"type":"text","text":"<system-reminder>one</system-reminder>"},{"type":"text","text":"  <system-reminder>two</system-reminder>\n"}]}]}`
+	// Two consecutive user messages: the tool result, then a typed prompt.
+	initMessagesConsecutiveHuman = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ls","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.go"}]},` +
+		`{"role":"user","content":[{"type":"text","text":"now delete it"}]}]}`
+	// Two consecutive user messages: the tool result, then injected context.
+	initMessagesConsecutiveContext = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ls","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.go"}]},` +
+		`{"role":"user","content":"<system-reminder>be brief</system-reminder>"}]}`
+	// A tool-result turn followed by an assistant prefill.
+	initMessagesPrefillAfterTool = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ls","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.go"}]},` +
+		`{"role":"assistant","content":[{"type":"text","text":"The files are"}]}]}`
+
+	// A tool output, then a prompt the person typed.
+	initResponsesToolOutputThenPrompt = `{"model":"m","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"list the files"}]},` +
+		`{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c1","output":"a.go"},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"fix X instead"}]}]}`
+	// Codex after an Esc interrupt: the missing output filled with "aborted",
+	// the environment context, then the person's new prompt.
+	initResponsesCodexInterrupt = `{"model":"m","input":[` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"list the files"}]},` +
+		`{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c1","output":"aborted"},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd=/w</environment_context>"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"fix X instead"}]}]}`
+	// A context message whose text is a tag block followed by free text.
+	initResponsesToolOutputThenMixed = `{"model":"m","input":[` +
+		`{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"c1","output":"a.go"},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>x</turn_aborted> please stop"}]}]}`
+
+	// A tool message followed by injected context only.
+	initChatToolThenContext = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"ls","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"c1","content":"a.go"},` +
+		`{"role":"user","content":"<system-reminder>be brief</system-reminder>"}]}`
+	// A tool message followed by a typed prompt.
+	initChatToolThenPrompt = `{"model":"m","messages":[` +
+		`{"role":"user","content":"list the files"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"ls","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"c1","content":"a.go"},` +
+		`{"role":"user","content":"fix X instead"}]}`
 
 	// A Messages turn whose last user message is plain text.
 	initMessagesUserText = `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`
@@ -84,6 +149,16 @@ func initiatorCases() []initiatorCase {
 		{"responses string input", inference.APIFlavorOpenAIResponses, initResponsesStringInput, copilotInitiatorUser},
 		{"chat ends with a tool message", copilotFlavorChat, initChatToolLast, copilotInitiatorAgent},
 		{"chat ends with the user", copilotFlavorChat, initChatUserLast, copilotInitiatorUser},
+		{"messages claude code interrupt", inference.APIFlavorAnthropicMessages, initMessagesInterrupt, copilotInitiatorUser},
+		{"messages tool_result beside two reminders", inference.APIFlavorAnthropicMessages, initMessagesToolResultTwoReminders, copilotInitiatorAgent},
+		{"messages consecutive users, typed prompt last", inference.APIFlavorAnthropicMessages, initMessagesConsecutiveHuman, copilotInitiatorUser},
+		{"messages consecutive users, context last", inference.APIFlavorAnthropicMessages, initMessagesConsecutiveContext, copilotInitiatorAgent},
+		{"messages assistant prefill after tool_result", inference.APIFlavorAnthropicMessages, initMessagesPrefillAfterTool, copilotInitiatorAgent},
+		{"responses tool output then typed prompt", inference.APIFlavorOpenAIResponses, initResponsesToolOutputThenPrompt, copilotInitiatorUser},
+		{"responses codex interrupt", inference.APIFlavorOpenAIResponses, initResponsesCodexInterrupt, copilotInitiatorUser},
+		{"responses tag block plus free text", inference.APIFlavorOpenAIResponses, initResponsesToolOutputThenMixed, copilotInitiatorUser},
+		{"chat tool then injected context", copilotFlavorChat, initChatToolThenContext, copilotInitiatorAgent},
+		{"chat tool then typed prompt", copilotFlavorChat, initChatToolThenPrompt, copilotInitiatorUser},
 	}
 }
 
@@ -132,6 +207,27 @@ func TestCopilotInitiatorFromRequest(t *testing.T) {
 	}
 	if got := copilotInitiatorFromRequest(inference.Request{}); got != copilotInitiatorUser {
 		t.Fatalf("empty request = %q, want user", got)
+	}
+}
+
+func TestCopilotInjectedContext(t *testing.T) {
+	for text, want := range map[string]bool{
+		"<system-reminder>be brief</system-reminder>":                     true,
+		"  <environment_context>\n<cwd>/w</cwd>\n</environment_context> ": true,
+		`<turn_aborted reason="esc">x</turn_aborted>`:                     true,
+		"<a>x</a>\n<b>y</b>": true,
+		"fix X instead":      false,
+		"<system-reminder>x</system-reminder> and more": false,
+		"intro <system-reminder>x</system-reminder>":    false,
+		"<a>x</b>": false,
+		"<a>x":     false,
+		"<>x</>":   false,
+		"":         false,
+		"   ":      false,
+	} {
+		if got := isInjectedContext(text); got != want {
+			t.Errorf("isInjectedContext(%q) = %v, want %v", text, got, want)
+		}
 	}
 }
 
