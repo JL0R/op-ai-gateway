@@ -2919,7 +2919,8 @@ only, §8.1).
 - With the switch on the account keeps serving while GitHub permits overage, and the
   usage card shows the overage count. A cap, if wanted, is an ordinary §5.7 cost limit
   in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the
-  portal still offers it and shows GitHub's overage state on the usage card.
+  portal shows it disabled with that reason (a switch already on stays operable, so
+  the owner can still turn it off) and GitHub's overage state on the usage card.
 - A store error while reading the snapshot fails the request (like the model-row read
   next to it) rather than failing open, because failing open could route into billed
   overage the owner did not allow.

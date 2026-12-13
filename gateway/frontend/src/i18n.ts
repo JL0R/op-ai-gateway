@@ -3805,6 +3805,8 @@ const de = {
   vendorAccountAllowOverageHelp:
     'Ist das Kontingent des Platzes aufgebraucht, wird das Konto nur weiter genutzt, wenn dies eingeschaltet ist und GitHub Mehrverbrauch erlaubt. Dafür kann GitHub Kosten berechnen.',
   vendorAccountAllowOverageSaved: 'Einstellung gespeichert.',
+  vendorAccountAllowOverageNotPermitted:
+    'GitHub erlaubt für diesen Platz keinen Mehrverbrauch, daher hat die Einstellung keine Wirkung.',
   vendorAccountDecisionEmulationTitle: 'Entscheidungs-Emulation',
   vendorAccountDecisionEmulationLabel: 'Entscheidungen per Chat-Modell emulieren',
   vendorAccountDecisionEmulationHelp:
@@ -8990,6 +8992,8 @@ const en: PortalMessages = {
   vendorAccountAllowOverageHelp:
     "When the seat's included credits are used up, the account keeps being used only if this is on and GitHub permits overage. GitHub may charge for it.",
   vendorAccountAllowOverageSaved: 'Setting saved.',
+  vendorAccountAllowOverageNotPermitted:
+    'GitHub does not permit overage for this seat, so this setting has no effect.',
   vendorAccountDecisionEmulationTitle: 'Decision emulation',
   vendorAccountDecisionEmulationLabel: 'Emulate decisions with the chat model',
   vendorAccountDecisionEmulationHelp:

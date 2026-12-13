@@ -14,6 +14,10 @@ import { useToast } from './shared/ToastProvider';
  * keeps routing to the account after its included credits are used up, where GitHub
  * permits billed overage. Off by default. Offered only to the owner of a Copilot
  * account: the backend refuses every other vendor and caller.
+ *
+ * When the account's usage snapshot says GitHub does not permit overage, the switch
+ * has no effect (the resolver ignores it) and is shown disabled with that reason; a
+ * switch already on stays operable so the owner can still turn it off.
  */
 export function VendorAccountAllowOveragePanel({
   t,
@@ -32,6 +36,8 @@ export function VendorAccountAllowOveragePanel({
   const [busy, setBusy] = useState(false);
 
   if (!account.is_owner || account.vendor !== 'github_copilot') return null;
+
+  const overageNotPermitted = account.usage?.overage === 'not_permitted';
 
   async function toggle(enabled: boolean) {
     setBusy(true);
@@ -53,7 +59,7 @@ export function VendorAccountAllowOveragePanel({
           control={
             <Checkbox
               checked={account.allow_overage}
-              disabled={disabled || busy}
+              disabled={disabled || busy || (overageNotPermitted && !account.allow_overage)}
               onChange={(e) => void toggle(e.target.checked)}
             />
           }
@@ -62,6 +68,11 @@ export function VendorAccountAllowOveragePanel({
         <Typography variant="body2" color="text.secondary">
           {t.vendorAccountAllowOverageHelp}
         </Typography>
+        {overageNotPermitted && (
+          <Typography variant="body2" color="text.secondary">
+            {t.vendorAccountAllowOverageNotPermitted}
+          </Typography>
+        )}
       </Box>
     </Panel>
   );
