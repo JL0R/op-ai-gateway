@@ -973,7 +973,10 @@ key order:
   the peer states in `X-OP-Mirror-Content-Type` is stored with the entry (1 to 255 bytes of
   printable ASCII, else none), so a synced OCI manifest by digest is served with its media type.
 - A blob the peer no longer holds (`404 mirror.not_held`, gone since the listing) is skipped.
-  Any other refusal ends the pass (that pair's only: the other pairs keep their schedule).
+  A blob the peer cannot read (a `5xx` answer with code `mirror.io_failed`, such as a blob file
+  removed on the holder at runtime) fails the entry: the failure cap applies and the pass goes on
+  to the later keys. Any other refusal ends the pass (that pair's only: the other pairs keep their
+  schedule).
 
 A pass counts the entries `listed`, `pulled` (and `pulled_bytes`), `skipped` and `failed`. Its
 **bounds**:
@@ -984,9 +987,10 @@ A pass counts the entries `listed`, `pulled` (and `pulled_bytes`), `skipped` and
 | Entries listed | 200 000 per pass | The same |
 | Running time | 10 min per pass, checked between entries | The same; a pull running then is cut only by the rule below |
 | Entries failed | 16 per pass | The pass ends `failed` **and keeps its cursor**: the next pass goes on past the failing keys, which wait for the next pass from the start |
-| One index page (request and body), one refusal body | 2 min | `failed`, `mirror.peer_unreachable` |
+| One index page (request and body) | 2 min | `failed`, `mirror.peer_unreachable` |
+| A refusal body | 2 min | `failed`, `mirror.peer_failed` (the peer's code when its JSON arrived whole) |
 | A body (index or blob) that sends nothing | 2 min | The same |
-| An index page | At most 1000 entries and 2 MiB; keys valid and ascending after the cursor, SHA-256 64 lower-case hex, sizes 0 to 1 TiB, `next` empty or the last key | Otherwise `failed`, `mirror.peer_failed` |
+| An index page | At most 1000 entries and 2 MiB (twice the 1 MiB a holder sends, [§3.1](#31-routes-and-authorization)); keys valid and ascending after the cursor, SHA-256 64 lower-case hex, sizes 0 to 1 TiB, `next` empty or the last key | Otherwise `failed`, `mirror.peer_failed` |
 
 **A pull past the pass's running time.** A pull is cut only once it is past both the pass's
 10 min bound and its own allowance, 2 min plus the time its received bytes take at
@@ -1018,7 +1022,7 @@ the room between the check and the reservation, the reservation is refused and t
 | The peer's own code | A refusal whose body names a mirror code (`mirror.` and 1 to 48 of `[a-z_]`), such as `mirror.sync_off` (the peer's document does not have sync on yet), `mirror.unauthorized` or `mirror.source_unknown` |
 | `mirror.space_exhausted` | The next pull would pass 90 % of the effective limit |
 | `mirror.sync_disk_low` | The next pull would leave less than 1 GiB free on the volume |
-| `mirror.io_failed` | A local store error |
+| `mirror.io_failed` | A local store error, or the peer's own (its store could not read the blob; this fails the entry, not the pass) |
 | `mirror.integrity_failed`, `mirror.peer_unreachable` | The failure cap: the last failed entry's code |
 
 A failed pass is logged with the source, the peer's server id and the code only; the peer key is
@@ -1751,8 +1755,10 @@ so the holder's copy, stored with its digest copy and served with the holder's
 against its digest. A path may carry a query (a Hugging Face tree page key): it is split at the
 first `?` and sent as the query. A path already stored as **meta** (a revision document, tree
 page or tag manifest) is taken from the holder again, so the fill replicates the holder's copy;
-without a holder, or when the holder fails, the local copy counts. Paths the holder does not
-have count as the fill's failures, and the next run fills them again.
+without a holder, or when the holder fails, the local copy counts. An entry a sync pass stored
+(origin `sync`, [§3.14](#314-sync-between-storage-servers)) counts only once the adapter served
+the path: under a metadata path it is no document and is taken like an absent path. Paths the
+holder does not have count as the fill's failures, and the next run fills them again.
 
 **States and codes.** A run moves `queued → resolving → filling → done | failed`. Codes:
 `mirror.resolver_lost` (the resolver lost eligibility), `mirror.prefill_too_large` (more than
@@ -1814,7 +1820,7 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
   and every
   other server serving a source it serves with sync on, whose `sync_peers` list it), like one of
   `mirror_serve`; a change of a source's `sync` flag is a mirror write and republishes every
-  server's document.
+  mirror server's document.
 - **`mirror`** to an AI server that declares `mirror_client`: `read_key`, `container_access`,
   `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`). For an
   agent that also declares `mirror_oci_ports` a route source carries its `port_offset` (an `oci`
@@ -1991,9 +1997,12 @@ the portal adds no toggle for them.
 The phase 5 additions: the source editor has a **"Sync between storage servers"** checkbox (the
 source's `sync` flag) with a help text: the storage servers serving the source pull the files they
 lack from each other every 30 minutes, also without internet; both ends need agent 0.33.0; only
-files are synced, not package indexes or other metadata, so a server serves a synced file once it
-holds the matching metadata itself ([§3.14](#314-sync-between-storage-servers) has the per-type
-detail); synced files only use free room up to 90 % of the cache limit and never evict other cache
+files are synced, never package indexes or other metadata, which each server gets itself (offline
+only through prefill or an earlier online fetch); a server serves a synced pypi, Hugging Face or
+apt file only once it holds the matching metadata itself, other types are served as stored, but
+clients still read the index first (for OCI, a pull by tag needs the tag;
+[§3.14](#314-sync-between-storage-servers) has the per-type detail); synced files only use room up
+to 90 % of the cache limit, always leave 1 GiB free on the disk, and never evict other cache
 entries. The sources table's column is "Sync". A storage server's mirror view
 (`GET .../storage-servers/{id}/mirror`) carries `sync` on each served-source row,
 `agent.sync_declared` (the agent declares `mirror_sync`) and **`sync`**, the server's latest pass
@@ -2007,10 +2016,12 @@ only for the sources the server serves with sync on (in the settings' order), an
 not refreshed for 120 s (twice the report's 60 s linger) is dropped, so a pass whose agent stopped
 reporting does not stay running for good, while `done`, `partial` and `failed` rows stay; visible
 peers sort by name, then id. When the server serves a source with sync on, its mirror section
-shows a **sync table** (source, peer or "server not visible", state, last pass (the finish time,
-else the start time), pulled count and bytes, skipped, failed, the code's label), the note "No sync
-pass reported yet" without rows, and the note that the agent needs 0.33.0 when it reported but does
-not declare `mirror_sync`.
+shows, under the heading "Sync between storage servers", a **sync table** (source, peer or "server
+not visible", state, last pass (the finish time, else the start time), pulled count and bytes,
+skipped, failed, the code's label; `mirror.space_exhausted` reads as the 90 % sync headroom reached
+and `mirror.unauthorized` as the peer refusing this server's peer key), the note "No sync pass
+reported yet" without rows (unless the agent-version note shows), and the note that the agent needs
+0.33.0 when it reported but does not declare `mirror_sync`.
 
 **The cache browser** lists one of the sources the server serves, filtered by a key prefix, page
 by page (Next, Back), with each entry's key, size, origin, kind and an "unverified" mark, and the
