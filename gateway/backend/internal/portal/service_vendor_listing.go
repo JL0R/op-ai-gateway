@@ -347,13 +347,12 @@ func vendorModelServedFlavors(acc routing.VendorAccount, m routing.VendorAccount
 	return flavors
 }
 
-// vendorAccountServedFlavors is the dialects an account's models are dispatched
-// under. An OpenAI subscription account serves the openai dialect only (the ChatGPT
-// backend speaks Responses only); every other account serves both via translate.
+// vendorAccountServedFlavors is the dialects a non-Copilot account's models are
+// dispatched under. An OpenAI subscription account serves the openai dialect only
+// (the ChatGPT backend speaks Responses only); every other account serves both via
+// translate. A Copilot account never reaches it: its flavors are per row, and
+// vendorModelServedFlavors answers those (routing.CopilotRowServedFlavors) first.
 func vendorAccountServedFlavors(acc routing.VendorAccount) []string {
-	// A Copilot account's flavors are per row (routing.CopilotRowServedFlavors,
-	// applied by vendorModelServedFlavors); the account-level answer is the
-	// chat dialects.
 	if acc.AuthType == routing.VendorAuthSubscription && acc.Vendor == routing.VendorOpenAI {
 		return []string{routing.APIFlavorOpenAI}
 	}
