@@ -976,7 +976,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// has changed and the refusal is relayed below as it came, header allowlist and
 	// entitlement included.
 	if provider.IsLimitStatus(resp.StatusCode) {
-		s.noteVendorLimitAnswer(rel.target, resp.StatusCode)
+		s.noteNativeLimitAnswer(rel.target, resp)
 	}
 	if rel.vendorFailover != nil && rel.target.VendorGroupID != "" && provider.IsLimitStatus(resp.StatusCode) {
 		release := func() {

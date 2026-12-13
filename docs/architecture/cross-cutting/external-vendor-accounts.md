@@ -2974,10 +2974,19 @@ only, §8.1).
   is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
   asks the portal for an immediate usage pull of that account (the throttled,
   non-blocking `RequestVendorUsagePull`), on a single account and on a group member
-  alike and on every dispatch path; the answer itself is relayed or fails over as
-  before (§12.4) and is logged once at Info with its status. The pulled snapshot then
+  alike, on the inference dispatch paths that reach vendor accounts: the buffered and
+  streamed translate paths, the native passthrough (`/v1/messages`, `/v1/responses`)
+  and the emulated decisions route. Realtime and benchmark runs never route to vendor
+  accounts (realtime's capability filter keeps it off them), so they have no hook. The
+  answer itself is relayed or fails over as before (§12.4). The pulled snapshot then
   lets the resolver skip the account and answer `429 credits_exhausted` for the
-  requests that follow. Other vendors are unchanged. Capturing the real answer
+  requests that follow. Other vendors are unchanged. Each Copilot limit answer is
+  logged at Info (at most once a minute per account) with its status and, where the
+  body was read anyway, its JSON `error.code` and `error.type` (each cut to 100
+  characters; never the message, the body or a header): the native passthrough peeks
+  at most 2 KiB of the unread body and gives it back to the client whole, and the
+  translate clients that already read the error body fill the fields on the
+  `LimitError`; a path without a body logs the status only. Capturing the real answer
   remains open (#482).
 
 ## 6. Dynamic model discovery and the model prefix
