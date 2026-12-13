@@ -3,7 +3,10 @@
 
 package routing
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // VendorGroupThresholds are the used-percent values (1..100) at which a group
 // moves on from a member, per limit category.
@@ -75,8 +78,15 @@ func VendorGroupMemberBlocks(c VendorGroupCandidate, t VendorGroupThresholds, no
 		add(VendorBlockWeekly, c.Usage.WeeklyPct, t.WeeklyPct, c.Usage.WeeklyResetAt)
 		add(VendorBlockCredits, c.Usage.SpendUsedPct, t.CreditsPct, c.Usage.SpendResetAt)
 	}
-	if c.CreditsExhausted {
-		blocks = append(blocks, VendorMemberBlock{Category: VendorBlockCredits, Pct: c.Usage.SpendUsedPct, FreeAt: c.Usage.SpendResetAt})
+	if c.CreditsExhausted && !slices.ContainsFunc(blocks, func(b VendorMemberBlock) bool { return b.Category == VendorBlockCredits }) {
+		// The block itself is routing's and always reported; the figures behind it
+		// (percent, scraped reset) only where the member's usage counts for the
+		// group owner (ThresholdsApply, spec section 9), as for the threshold blocks.
+		b := VendorMemberBlock{Category: VendorBlockCredits}
+		if c.ThresholdsApply {
+			b.Pct, b.FreeAt = c.Usage.SpendUsedPct, c.Usage.SpendResetAt
+		}
+		blocks = append(blocks, b)
 	}
 	if c.CooldownUntil.After(now) {
 		until := c.CooldownUntil

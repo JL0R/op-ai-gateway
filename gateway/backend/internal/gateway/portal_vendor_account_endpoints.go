@@ -581,7 +581,7 @@ func (s *Server) handlePortalVendorAccountDecisionEmulation(w http.ResponseWrite
 // handlePortalVendorAccountAllowOverage (PUT .../allow-overage) sets the owner's
 // switch to keep using a GitHub Copilot account past its included credits
 // ({"enabled": bool}; a body without `enabled` is a 400 request.invalid_json, any
-// other account kind a 400 vendor_account.allow_overage_unsupported). The service
+// other account kind a 409 vendor_account.allow_overage_unsupported). The service
 // decides who may: the owner alone.
 func (s *Server) handlePortalVendorAccountAllowOverage(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
 	if !requireMethod(w, r, http.MethodPut) {
@@ -983,7 +983,7 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountDecisionEmulationEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationUnsupported, status: http.StatusConflict, code: "vendor_account.decision_emulation_unsupported", msg: "decision emulation is available only on an OpenAI subscription account"},
 	{err: portal.ErrVendorAccountAllowOverageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
-	{err: portal.ErrVendorAccountAllowOverageUnsupported, status: http.StatusBadRequest, code: "vendor_account.allow_overage_unsupported", msg: "allow overage is available only on a GitHub Copilot account"},
+	{err: portal.ErrVendorAccountAllowOverageUnsupported, status: http.StatusConflict, code: "vendor_account.allow_overage_unsupported", msg: "allow overage is available only on a GitHub Copilot account"},
 	{err: portal.ErrVendorAccountShareLevelUnchanged, status: http.StatusBadRequest, code: "vendor_account.share_level_unchanged", msg: "the request does not change the share level in the direction asked for; use a higher level to raise or a lower one to lower"},
 	{err: portal.ErrVendorAccountSubscriptionShareCapped, status: http.StatusBadRequest, code: "vendor_account.subscription_share_capped", msg: "a subscription account can be shared at most at the shared level, never full"},
 	{err: portal.ErrVendorAccountAdminGroupRequired, status: http.StatusBadRequest, code: "vendor_account.admin_group_required", msg: "at least one management group is required to share an account"},

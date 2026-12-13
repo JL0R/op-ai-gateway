@@ -59,7 +59,7 @@ func TestVendorAccountAllowOverageOverHTTP(t *testing.T) {
 	}
 
 	openai := vaCreateSubscription(t, srv, vaOwnerSecret, "openai", "Plus")
-	requireStatusCode(t, "openai account", vaDo(t, srv, http.MethodPut, allowOveragePath(openai.ID), vaOwnerSecret, `{"enabled":true}`), http.StatusBadRequest, "vendor_account.allow_overage_unsupported")
+	requireStatusCode(t, "openai account", vaDo(t, srv, http.MethodPut, allowOveragePath(openai.ID), vaOwnerSecret, `{"enabled":true}`), http.StatusConflict, "vendor_account.allow_overage_unsupported")
 }
 
 // A share-level raise of a Copilot account answers 409 vendor_account.not_shareable

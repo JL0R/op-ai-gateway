@@ -193,8 +193,14 @@ func TestResolveSkipsExhaustedCopilot(t *testing.T) {
 		store := NewMemoryStore()
 		copilotAccountServing(t, store, now, "acc_a")
 		copilotAccountServing(t, store, now, "acc_b")
+		resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+		// Control: unexhausted, acc_a is the first pick, so skipping it is what the
+		// exhaustion check does and not the enumeration order.
+		if first, err := resolver.Resolve(ctx, ownerToken(), req); err != nil || first.VendorAccountID != "acc_a" {
+			t.Fatalf("control Resolve = %+v, %v, want account acc_a first", first, err)
+		}
 		exhaustCopilot(t, store, now, "acc_a", &reset)
-		target, err := vendorResolver(store, now, true, vendorRoutingModeVendorFirst).Resolve(ctx, ownerToken(), req)
+		target, err := resolver.Resolve(ctx, ownerToken(), req)
 		if err != nil || target.VendorAccountID != "acc_b" {
 			t.Fatalf("Resolve = %+v, %v, want account acc_b", target, err)
 		}
@@ -291,5 +297,52 @@ func TestResolveVendorGroupPicksSecondWhenFirstCopilotExhausted(t *testing.T) {
 	target, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"})
 	if err != nil || target.VendorAccountID != "cpB" {
 		t.Fatalf("Resolve = %+v, %v, want member cpB", target, err)
+	}
+}
+
+// A credits block of a member whose usage does not count for the group owner
+// (ThresholdsApply false) is reported without the figures behind it: no percent,
+// no scraped reset date (spec section 9).
+func TestVendorGroupCreditsBlockHidesFiguresWithoutThresholdsApply(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(24 * time.Hour)
+	c := VendorGroupCandidate{
+		AccountID: "cp", CreditsExhausted: true, HasUsage: true,
+		Usage: VendorAccountUsage{SpendUsedPct: 100, SpendResetAt: &reset},
+	}
+	th := VendorGroupThresholds{FiveHourPct: 99, WeeklyPct: 99, CreditsPct: 99}
+
+	blocks := VendorGroupMemberBlocks(c, th, now)
+	if len(blocks) != 1 || blocks[0].Category != VendorBlockCredits || blocks[0].Pct != 0 || blocks[0].FreeAt != nil {
+		t.Errorf("blocks without ThresholdsApply = %+v, want one bare credits block", blocks)
+	}
+	c.ThresholdsApply = true
+	blocks = VendorGroupMemberBlocks(c, th, now)
+	if len(blocks) != 1 || blocks[0].Pct != 100 || blocks[0].FreeAt == nil || !blocks[0].FreeAt.Equal(reset) {
+		t.Errorf("blocks with ThresholdsApply = %+v, want credits 100%% freeing at %v", blocks, reset)
+	}
+}
+
+// Every member of a Copilot group exhausted: the group serves nothing and the
+// request falls through to the account loop, which skips the same accounts, so the
+// client gets the ordinary no-route answer (a 4xx, never a 500) until a reset.
+func TestResolveVendorGroupAllCopilotMembersExhausted(t *testing.T) {
+	ctx := context.Background()
+	f := newGroupFixture(t)
+	reset := f.now.Add(24 * time.Hour)
+	for _, id := range []string{"cpA", "cpB"} {
+		copilotAccountServing(t, f.store, f.now, id)
+		exhaustCopilot(t, f.store, f.now, id, &reset)
+	}
+	must(t, f.store.CreateVendorAccountGroup(ctx, VendorAccountGroup{
+		ID: "vag_cp", OwnerUserID: groupTestOwner, Vendor: VendorGitHubCopilot, Name: "cp",
+		Status:               VendorAccountGroupStatusActive,
+		ThresholdFiveHourPct: 99, ThresholdWeeklyPct: 99, ThresholdCreditsPct: 99,
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}))
+	must(t, f.store.SetVendorAccountGroupMembers(ctx, "vag_cp", []string{"cpA", "cpB"}))
+	target, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"})
+	if !errors.Is(err, ErrNoModelRoute) {
+		t.Fatalf("Resolve = %+v, %v, want ErrNoModelRoute", target, err)
 	}
 }

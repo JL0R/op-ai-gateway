@@ -141,6 +141,10 @@ func CopilotCreditsExhausted(acc VendorAccount, u VendorAccountUsage, hasUsage b
 	return !acc.AllowOverage || u.Overage == VendorOverageNotPermitted
 }
 
+// A usage-store error here fails the request (as the adjacent model-row read
+// does) and is deliberately NOT fail-open: treating an unreadable snapshot as "not
+// exhausted" could route into billed overage the owner did not allow.
+//
 // copilotAccountExhausted reads the account's usage snapshot and applies
 // CopilotCreditsExhausted; only a Copilot account costs a store read.
 func (r *Resolver) copilotAccountExhausted(ctx context.Context, acc VendorAccount, now time.Time) (VendorAccountUsage, bool, error) {

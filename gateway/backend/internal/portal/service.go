@@ -257,7 +257,7 @@ var (
 	// without `enabled` (a 400, answered after the 404/403 gate).
 	ErrVendorAccountAllowOverageEnabledRequired = errors.New("vendor_account.allow_overage_enabled_required")
 	// ErrVendorAccountAllowOverageUnsupported: the account is not a GitHub Copilot
-	// account (a 400; nothing is written).
+	// account (a 409; nothing is written).
 	ErrVendorAccountAllowOverageUnsupported  = errors.New("vendor_account.allow_overage_unsupported")
 	ErrVendorAccountAdminGroupRequired       = errors.New("vendor_account.admin_group_required")
 	ErrVendorAccountAdminGroupInvalid        = errors.New("vendor_account.admin_group_invalid")
