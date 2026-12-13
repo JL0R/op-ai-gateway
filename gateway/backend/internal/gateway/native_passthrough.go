@@ -975,6 +975,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// answers and records in this attempt's place. When no member can take it, nothing
 	// has changed and the refusal is relayed below as it came, header allowlist and
 	// entitlement included.
+	if provider.IsLimitStatus(resp.StatusCode) {
+		s.noteVendorLimitAnswer(rel.target, resp.StatusCode)
+	}
 	if rel.vendorFailover != nil && rel.target.VendorGroupID != "" && provider.IsLimitStatus(resp.StatusCode) {
 		release := func() {
 			_ = resp.Body.Close()

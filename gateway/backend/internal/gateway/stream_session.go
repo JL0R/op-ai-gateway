@@ -342,6 +342,8 @@ func (ss *streamSession) reselect(err error) bool {
 // attempt's, and it is registered again under its id; the usage row finish records
 // is that attempt's.
 func (ss *streamSession) vendorFailover(err error) bool {
+	// Every limit answer of a Copilot account, grouped or not, asks for a usage pull.
+	ss.s.noteVendorLimitError(ss.target, err)
 	var limit *provider.LimitError
 	if ss.target.VendorGroupID == "" || !errors.As(err, &limit) {
 		return false

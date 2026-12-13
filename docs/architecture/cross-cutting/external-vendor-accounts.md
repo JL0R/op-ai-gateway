@@ -2970,8 +2970,15 @@ only, §8.1).
   rather than failing open, because failing open could route into billed overage the
   owner did not allow.
 - The block is read from the pulled snapshot only. No answer shape that reports the
-  allowance exhausted is recognized (none has been observed), and a Copilot `429` or
-  `402` takes the generic limit-error failover of §12.4.
+  allowance exhausted is recognized (none has been observed), so no Copilot error body
+  is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
+  asks the portal for an immediate usage pull of that account (the throttled,
+  non-blocking `RequestVendorUsagePull`), on a single account and on a group member
+  alike and on every dispatch path; the answer itself is relayed or fails over as
+  before (§12.4) and is logged once at Info with its status. The pulled snapshot then
+  lets the resolver skip the account and answer `429 credits_exhausted` for the
+  requests that follow. Other vendors are unchanged. Capturing the real answer
+  remains open (#482).
 
 ## 6. Dynamic model discovery and the model prefix
 

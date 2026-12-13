@@ -193,6 +193,7 @@ type emulationOutcome struct {
 // cooldown (noteVendorGroupLimit), so the next request goes to another member;
 // this request itself is not retried.
 func (s *Server) failDecisionEmulationProvider(w http.ResponseWriter, r *http.Request, ex emulationExchange, dialect compat.DecisionsDialect, err error) {
+	s.noteVendorLimitError(ex.target, err)
 	if limit, ok := groupLimitError(ex.target, err); ok {
 		s.noteVendorGroupLimit(ex.target, limit.Header, limit.RetryAfter)
 	}

@@ -89,6 +89,7 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 		s.complete(w, r, token, withLostInstance(req, target), raw, render)
 		return
 	}
+	s.noteVendorLimitError(target, err)
 	if limit, ok := groupLimitError(target, err); ok {
 		// A group member answered a limit (vendor_group_failover.go): nothing has been
 		// written to the client and nothing recorded. The request moves to the next
