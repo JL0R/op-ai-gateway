@@ -65,6 +65,13 @@ type SetVendorAccountDecisionEmulationRequest struct {
 	Enabled *bool `json:"enabled"`
 }
 
+// SetVendorAccountAllowOverageRequest is the body of PUT
+// /api/portal/vendor-accounts/{id}/allow-overage. Enabled is a pointer so a body
+// without it is told apart from an explicit false.
+type SetVendorAccountAllowOverageRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
 // vendorShareLevelRank orders the share levels: none < shared < full. A level the
 // service does not know (a corrupt row) ranks with `none`: private, fail closed.
 func vendorShareLevelRank(level string) int {
@@ -180,6 +187,40 @@ func (s *Service) SetVendorAccountDecisionEmulation(ctx context.Context, princip
 		return VendorAccountDTO{}, err
 	}
 	acc.DecisionEmulation = *req.Enabled
+	return s.vendorAccountDTO(ctx, principal, acc)
+}
+
+// SetVendorAccountAllowOverage sets the owner's switch that lets the router keep
+// using a GitHub Copilot account whose included credits are used up (billed
+// overage, only where GitHub permits it). Owner only, like decision emulation:
+// a CM with operate rights is ErrVendorAccountForbidden, a stranger
+// ErrVendorAccountNotFound; a body without enabled is
+// ErrVendorAccountAllowOverageEnabledRequired and any account that is not a
+// Copilot account ErrVendorAccountAllowOverageUnsupported. Default off.
+func (s *Service) SetVendorAccountAllowOverage(ctx context.Context, principal auth.Token, id string, req SetVendorAccountAllowOverageRequest) (VendorAccountDTO, error) {
+	if err := s.requireVendorAccountsEnabled(ctx); err != nil {
+		return VendorAccountDTO{}, err
+	}
+	acc, err := s.loadVendorAccount(ctx, id)
+	if err != nil {
+		return VendorAccountDTO{}, err
+	}
+	if !isVendorAccountOwner(principal, acc) {
+		if err := s.authorizeVendorAccountOperate(ctx, principal, acc); err != nil {
+			return VendorAccountDTO{}, err
+		}
+		return VendorAccountDTO{}, ErrVendorAccountForbidden
+	}
+	if req.Enabled == nil {
+		return VendorAccountDTO{}, ErrVendorAccountAllowOverageEnabledRequired
+	}
+	if !routing.IsCopilotVendor(acc.Vendor) {
+		return VendorAccountDTO{}, ErrVendorAccountAllowOverageUnsupported
+	}
+	if err := s.routes.UpdateVendorAccountAllowOverage(ctx, acc.ID, *req.Enabled); err != nil {
+		return VendorAccountDTO{}, err
+	}
+	acc.AllowOverage = *req.Enabled
 	return s.vendorAccountDTO(ctx, principal, acc)
 }
 

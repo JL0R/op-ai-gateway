@@ -4,8 +4,13 @@
 package routing
 
 import (
+	"context"
+	"fmt"
+	"math/big"
 	"op-ai-gateway/internal/inference"
 	"slices"
+	"strings"
+	"time"
 )
 
 // The Copilot upstream endpoints the gateway can serve. These are literal
@@ -107,4 +112,44 @@ func copilotChatTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor
 		return Target{}, false
 	}
 	return t, true
+}
+
+// CopilotCreditsExhausted reports whether a Copilot account's included credits
+// are used up, so the resolver must skip it. It is true iff the account is a
+// Copilot account with a usage snapshot (hasUsage) whose spend is at or past the
+// limit (SpendUsedPct >= 100, or SpendRemaining parsing to <= 0), whose credit
+// status is not "unlimited", whose reset date has not passed (a snapshot older
+// than its reset counts as renewed until the next pull replaces it; an unknown
+// reset keeps the block), and for which billed overage is not an option: the
+// owner has not allowed it, or GitHub does not permit it.
+func CopilotCreditsExhausted(acc VendorAccount, u VendorAccountUsage, hasUsage bool, now time.Time) bool {
+	if !IsCopilotVendor(acc.Vendor) || !hasUsage || u.CreditStatus == "unlimited" {
+		return false
+	}
+	if u.SpendResetAt != nil && !now.Before(*u.SpendResetAt) {
+		return false
+	}
+	spent := u.SpendUsedPct >= 100
+	if !spent {
+		if rem, ok := new(big.Rat).SetString(strings.TrimSpace(u.SpendRemaining)); ok && rem.Sign() <= 0 {
+			spent = true
+		}
+	}
+	if !spent {
+		return false
+	}
+	return !acc.AllowOverage || u.Overage == VendorOverageNotPermitted
+}
+
+// copilotAccountExhausted reads the account's usage snapshot and applies
+// CopilotCreditsExhausted; only a Copilot account costs a store read.
+func (r *Resolver) copilotAccountExhausted(ctx context.Context, acc VendorAccount, now time.Time) (VendorAccountUsage, bool, error) {
+	if !IsCopilotVendor(acc.Vendor) {
+		return VendorAccountUsage{}, false, nil
+	}
+	u, found, err := r.store.VendorAccountUsageByID(ctx, acc.ID)
+	if err != nil {
+		return VendorAccountUsage{}, false, fmt.Errorf("resolve copilot account usage: %w", err)
+	}
+	return u, CopilotCreditsExhausted(acc, u, found, now), nil
 }

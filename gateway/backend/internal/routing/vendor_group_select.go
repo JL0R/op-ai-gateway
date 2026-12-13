@@ -32,6 +32,10 @@ type VendorGroupCandidate struct {
 	HasUsage        bool
 	ThresholdsApply bool
 	CooldownUntil   time.Time
+	// CreditsExhausted marks a Copilot member skipped because its included
+	// credits are used up (CopilotCreditsExhausted); it is then not Usable and
+	// reports a credits block freeing at Usage.SpendResetAt.
+	CreditsExhausted bool
 }
 
 // Block categories reported by VendorGroupMemberBlocks.
@@ -70,6 +74,9 @@ func VendorGroupMemberBlocks(c VendorGroupCandidate, t VendorGroupThresholds, no
 		add(VendorBlockFiveHour, c.Usage.FiveHourPct, t.FiveHourPct, c.Usage.FiveHourResetAt)
 		add(VendorBlockWeekly, c.Usage.WeeklyPct, t.WeeklyPct, c.Usage.WeeklyResetAt)
 		add(VendorBlockCredits, c.Usage.SpendUsedPct, t.CreditsPct, c.Usage.SpendResetAt)
+	}
+	if c.CreditsExhausted {
+		blocks = append(blocks, VendorMemberBlock{Category: VendorBlockCredits, Pct: c.Usage.SpendUsedPct, FreeAt: c.Usage.SpendResetAt})
 	}
 	if c.CooldownUntil.After(now) {
 		until := c.CooldownUntil

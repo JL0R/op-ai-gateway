@@ -49,6 +49,9 @@ const (
 	// codeVendorAccountDecisionEmulationFailed is the uncategorized fallback of the
 	// owner's decision-emulation opt-in (#380).
 	codeVendorAccountDecisionEmulationFailed = "vendor_account.decision_emulation_failed"
+	// codeVendorAccountAllowOverageFailed is the uncategorized fallback of the
+	// allow-overage endpoint.
+	codeVendorAccountAllowOverageFailed = "vendor_account.allow_overage_failed"
 
 	// codeVendorAccountAdminGroupsFailed is the uncategorized fallback of the
 	// management-group assignment (PUT .../admin-groups) and
@@ -255,6 +258,10 @@ func (s *Server) routeVendorAccountSubpath(w http.ResponseWriter, r *http.Reques
 	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "decision-emulation" {
 		s.handlePortalVendorAccountDecisionEmulation(w, r, token, parts[0])
+		return true
+	}
+	if len(parts) == 2 && parts[0] != "" && parts[1] == "allow-overage" {
+		s.handlePortalVendorAccountAllowOverage(w, r, token, parts[0])
 		return true
 	}
 	if len(parts) == 2 && parts[0] != "" && parts[1] == "admin-groups" {
@@ -566,6 +573,32 @@ func (s *Server) handlePortalVendorAccountDecisionEmulation(w http.ResponseWrite
 	dto, err := s.Portal.SetVendorAccountDecisionEmulation(r.Context(), token, id, req)
 	if err != nil {
 		writePortalVendorAccountError(w, err, codeVendorAccountDecisionEmulationFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalVendorAccountAllowOverage (PUT .../allow-overage) sets the owner's
+// switch to keep using a GitHub Copilot account past its included credits
+// ({"enabled": bool}; a body without `enabled` is a 400 request.invalid_json, any
+// other account kind a 400 vendor_account.allow_overage_unsupported). The service
+// decides who may: the owner alone.
+func (s *Server) handlePortalVendorAccountAllowOverage(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req portal.SetVendorAccountAllowOverageRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetVendorAccountAllowOverage(r.Context(), token, id, req)
+	if err != nil {
+		writePortalVendorAccountError(w, err, codeVendorAccountAllowOverageFailed)
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
@@ -949,6 +982,8 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountShareUsageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
 	{err: portal.ErrVendorAccountDecisionEmulationUnsupported, status: http.StatusConflict, code: "vendor_account.decision_emulation_unsupported", msg: "decision emulation is available only on an OpenAI subscription account"},
+	{err: portal.ErrVendorAccountAllowOverageEnabledRequired, status: http.StatusBadRequest, code: codeRequestInvalidJSON, msg: "enabled is required"},
+	{err: portal.ErrVendorAccountAllowOverageUnsupported, status: http.StatusBadRequest, code: "vendor_account.allow_overage_unsupported", msg: "allow overage is available only on a GitHub Copilot account"},
 	{err: portal.ErrVendorAccountShareLevelUnchanged, status: http.StatusBadRequest, code: "vendor_account.share_level_unchanged", msg: "the request does not change the share level in the direction asked for; use a higher level to raise or a lower one to lower"},
 	{err: portal.ErrVendorAccountSubscriptionShareCapped, status: http.StatusBadRequest, code: "vendor_account.subscription_share_capped", msg: "a subscription account can be shared at most at the shared level, never full"},
 	{err: portal.ErrVendorAccountAdminGroupRequired, status: http.StatusBadRequest, code: "vendor_account.admin_group_required", msg: "at least one management group is required to share an account"},

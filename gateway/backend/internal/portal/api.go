@@ -309,6 +309,7 @@ type API interface {
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
 	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)
 	SetVendorAccountDecisionEmulation(context.Context, auth.Token, string, SetVendorAccountDecisionEmulationRequest) (VendorAccountDTO, error)
+	SetVendorAccountAllowOverage(context.Context, auth.Token, string, SetVendorAccountAllowOverageRequest) (VendorAccountDTO, error)
 	SyncApplicationModels(context.Context, auth.Token, string) (SyncResultDTO, error)
 	SyncApplicationModelsForApp(context.Context, routing.AIServer, routing.Application) (SyncResultDTO, error)
 	SystemAdminModeRequirePassword(context.Context) bool

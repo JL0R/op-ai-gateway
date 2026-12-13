@@ -253,11 +253,17 @@ var (
 	// ErrVendorAccountDecisionEmulationUnsupported: the account is not an OpenAI
 	// subscription account (a 409; nothing is written).
 	ErrVendorAccountDecisionEmulationUnsupported = errors.New("vendor_account.decision_emulation_unsupported")
-	ErrVendorAccountAdminGroupRequired           = errors.New("vendor_account.admin_group_required")
-	ErrVendorAccountAdminGroupInvalid            = errors.New("vendor_account.admin_group_invalid")
-	ErrVendorAccountAdminGroupParentMismatch     = errors.New("vendor_account.admin_group_parent_mismatch")
-	ErrVendorAccountRootMismatch                 = errors.New("vendor_account.root_mismatch")
-	ErrVendorAccountNotShared                    = errors.New("vendor_account.not_shared")
+	// ErrVendorAccountAllowOverageEnabledRequired: a PUT .../allow-overage body
+	// without `enabled` (a 400, answered after the 404/403 gate).
+	ErrVendorAccountAllowOverageEnabledRequired = errors.New("vendor_account.allow_overage_enabled_required")
+	// ErrVendorAccountAllowOverageUnsupported: the account is not a GitHub Copilot
+	// account (a 400; nothing is written).
+	ErrVendorAccountAllowOverageUnsupported  = errors.New("vendor_account.allow_overage_unsupported")
+	ErrVendorAccountAdminGroupRequired       = errors.New("vendor_account.admin_group_required")
+	ErrVendorAccountAdminGroupInvalid        = errors.New("vendor_account.admin_group_invalid")
+	ErrVendorAccountAdminGroupParentMismatch = errors.New("vendor_account.admin_group_parent_mismatch")
+	ErrVendorAccountRootMismatch             = errors.New("vendor_account.root_mismatch")
+	ErrVendorAccountNotShared                = errors.New("vendor_account.not_shared")
 
 	// Subscription connect (the OAuth code-paste flow and the token import).
 	// ErrVendorAccountNotSubscription: connect operates on an auth_type

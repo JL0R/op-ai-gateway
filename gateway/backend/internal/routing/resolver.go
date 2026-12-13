@@ -1280,6 +1280,13 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 		if !allowed {
 			continue
 		}
+		// A Copilot account whose included credits are used up (and that may not
+		// run into billed overage) is skipped like an unusable one.
+		if _, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock()); err != nil {
+			return Target{}, false, err
+		} else if exhausted {
+			continue
+		}
 		models, err := r.store.VendorAccountModels(ctx, acc.ID)
 		if err != nil {
 			return Target{}, false, fmt.Errorf("resolve vendor account models: %w", err)

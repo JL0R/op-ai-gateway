@@ -148,15 +148,19 @@ type VendorAccountDTO struct {
 	// DecisionEmulation is the owner's opt-in (#380) to let tokens that opted in answer
 	// /v1/decisions through a chat model of this OpenAI subscription account. Only the
 	// management views carry it; a member's view leaves it false.
-	DecisionEmulation bool          `json:"decision_emulation"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
-	ShareLevel        string        `json:"share_level"`
-	AdminGroups       []GroupRefDTO `json:"admin_groups"`
-	SystemGroupID     string        `json:"system_group_id"`
-	SystemGroupName   string        `json:"system_group_name"`
-	IsOwner           bool          `json:"is_owner"`
-	SharedBy          string        `json:"shared_by"`
+	DecisionEmulation bool `json:"decision_emulation"`
+	// AllowOverage is the owner's switch (GitHub Copilot accounts) to keep routing to
+	// the account after its included credits are used up, where GitHub permits billed
+	// overage. Management views only; a member's view leaves it false.
+	AllowOverage    bool          `json:"allow_overage"`
+	CreatedAt       time.Time     `json:"created_at"`
+	UpdatedAt       time.Time     `json:"updated_at"`
+	ShareLevel      string        `json:"share_level"`
+	AdminGroups     []GroupRefDTO `json:"admin_groups"`
+	SystemGroupID   string        `json:"system_group_id"`
+	SystemGroupName string        `json:"system_group_name"`
+	IsOwner         bool          `json:"is_owner"`
+	SharedBy        string        `json:"shared_by"`
 }
 
 // VendorAccountListResponse is the {data:[...]} envelope of the list endpoint.
@@ -258,6 +262,7 @@ func (s *Service) vendorAccountDTO(ctx context.Context, principal auth.Token, ac
 		SharedBy:              sharedBy,
 		ShareUsageWithMembers: acc.ShareUsageWithMembers,
 		DecisionEmulation:     acc.DecisionEmulation,
+		AllowOverage:          acc.AllowOverage,
 	}, nil
 }
 

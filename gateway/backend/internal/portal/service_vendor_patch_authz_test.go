@@ -646,6 +646,8 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"SetVendorAccountShareUsage": "share-usage",
 		// The decision-emulation opt-in (#380) has the same owner gate.
 		"SetVendorAccountDecisionEmulation": "decision-emulation",
+		// The Copilot allow-overage switch has the same owner gate.
+		"SetVendorAccountAllowOverage": "allow-overage",
 		// Management-group assignment (service_vendor_sharing.go) is the spec's
 		// "owner-only at `shared`, owner + CM at `full`" row: the credential gate's
 		// shape, but not a credential write (it opens no credential and sends nothing

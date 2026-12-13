@@ -127,6 +127,14 @@ func (r *Resolver) vendorGroupCandidate(ctx context.Context, g VendorAccountGrou
 	if err != nil || !serves {
 		return cand, Target{}, err
 	}
+	// An exhausted Copilot member is not Usable (never a fallback pick), and
+	// carries its credits block so the group status reports why and until when.
+	if u, exhausted, err := r.copilotAccountExhausted(ctx, acc, vr.now); err != nil {
+		return cand, Target{}, err
+	} else if exhausted {
+		cand.Usage, cand.HasUsage, cand.CreditsExhausted = u, true, true
+		return cand, Target{}, nil
+	}
 	cand.Usable = true
 	cand.ThresholdsApply = acc.OwnerUserID == g.OwnerUserID || acc.ShareUsageWithMembers
 	if u, found, err := r.store.VendorAccountUsageByID(ctx, acc.ID); err != nil {
