@@ -1884,6 +1884,10 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	if err := s.checkDirectClusterSwitches(ctx, req); err != nil {
 		return SystemSettingsDTO{}, err
 	}
+	storageBefore, err := s.checkStorageModuleSwitches(ctx, req)
+	if err != nil {
+		return SystemSettingsDTO{}, err
+	}
 	if req.Theme != nil {
 		if !s.isKnownTheme(ctx, *req.Theme) {
 			return SystemSettingsDTO{}, ErrThemeInvalid
@@ -2617,6 +2621,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	if err := s.persistSystemSettings(ctx, writes); err != nil {
 		return SystemSettingsDTO{}, err
 	}
+	s.applyStorageModuleFlip(ctx, req, storageBefore)
 	// The NetBird policy settings decide whether a direct mesh cluster may be
 	// pushed; every cluster is re-derived (a no-op where nothing moved).
 	s.notifyAllClusterServers(ctx)

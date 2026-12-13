@@ -6,7 +6,11 @@ package portal
 import (
 	"context"
 	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"sort"
 	"testing"
+	"time"
 )
 
 func TestParseStorageModuleFlags(t *testing.T) {
@@ -140,5 +144,146 @@ func TestSystemSettingsStorageModuleRoundTrip(t *testing.T) {
 	got = svc.SystemSettingsView(ctx)
 	if !got.StorageEnabled || !got.MirrorEnabled {
 		t.Fatalf("GET after nil PUT = %+v, want both kept", got)
+	}
+}
+
+type switchEnv struct {
+	svc     *Service
+	store   *flakySettings
+	routes  *routing.MemoryStore
+	changed []string
+	ctx     context.Context
+	admin   auth.Token
+}
+
+func newSwitchEnv(t *testing.T, storage, mirror bool) *switchEnv {
+	t.Helper()
+	store := &flakySettings{MemorySystemSettings: NewMemorySystemSettings(), err: errors.New("settings store down")}
+	routes := routing.NewMemoryStore()
+	e := &switchEnv{store: store, routes: routes, ctx: context.Background(), admin: token("usr_s", "system", "admin")}
+	e.svc = NewService(ServiceDeps{SystemSettings: store, Routes: routes, Clock: fixedClock()})
+	e.svc.SetTransferDocumentChangedHook(func(id string) { e.changed = append(e.changed, id) })
+	for _, id := range []string{"srv_a", "srv_b"} {
+		if err := routes.CreateAIServer(e.ctx, routing.AIServer{ID: id, Name: id, Domain: id + ".test", Status: routing.ServerStatusActive, CreatedAt: time.Unix(1, 0), UpdatedAt: time.Unix(1, 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.set(t, storageEnabledKey, storage)
+	e.set(t, mirrorEnabledKey, mirror)
+	return e
+}
+
+func (e *switchEnv) set(t *testing.T, key string, v bool) {
+	t.Helper()
+	if err := e.store.SetSystemSetting(e.ctx, key, map[bool]string{true: "true", false: "false"}[v], fixedClock()()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *switchEnv) put(req UpdateSystemSettingsRequest) error {
+	_, err := e.svc.UpdateSystemSettings(e.ctx, e.admin, req)
+	e.svc.waitPolicySideEffects()
+	return err
+}
+
+func (e *switchEnv) queueCopy(t *testing.T) {
+	t.Helper()
+	if err := e.routes.CreateStorageJob(e.ctx, routing.StorageJob{ID: "sjb_1", Kind: routing.StorageJobUpload, State: routing.StorageJobQueued, SourceServerID: "srv_a", CreatedAt: time.Unix(1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *switchEnv) queuePrefill(t *testing.T) {
+	t.Helper()
+	if err := e.routes.CreateMirrorPrefillRun(e.ctx, routing.MirrorPrefillRun{ID: "mpfr_1", State: routing.MirrorPrefillQueued, TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: time.Unix(1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *switchEnv) stored(key string) string {
+	v, _ := e.store.SystemSettings(e.ctx)
+	return v[key]
+}
+
+func TestStorageSwitchOffRefusedWhileJobActive(t *testing.T) {
+	e := newSwitchEnv(t, true, false)
+	e.queueCopy(t)
+	off := false
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &off}); !errors.Is(err, ErrStorageModuleInUse) {
+		t.Fatalf("err = %v, want ErrStorageModuleInUse", err)
+	}
+	if e.stored(storageEnabledKey) != "true" {
+		t.Fatalf("stored storage_enabled = %q, want true", e.stored(storageEnabledKey))
+	}
+}
+
+func TestMirrorSwitchOffRefusedWhilePrefillActive(t *testing.T) {
+	e := newSwitchEnv(t, true, true)
+	e.queuePrefill(t)
+	off := false
+	if err := e.put(UpdateSystemSettingsRequest{MirrorEnabled: &off}); !errors.Is(err, ErrMirrorModuleInUse) {
+		t.Fatalf("mirror off = %v, want ErrMirrorModuleInUse", err)
+	}
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &off}); !errors.Is(err, ErrMirrorModuleInUse) {
+		t.Fatalf("storage off with active prefill = %v, want ErrMirrorModuleInUse", err)
+	}
+	if e.stored(mirrorEnabledKey) != "true" || e.stored(storageEnabledKey) != "true" {
+		t.Fatal("a refused PUT changed a stored switch")
+	}
+}
+
+func TestStorageSwitchOffAllowedWhenIdle(t *testing.T) {
+	e := newSwitchEnv(t, true, true)
+	off := false
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &off}); err != nil {
+		t.Fatalf("idle switch off = %v", err)
+	}
+	if e.stored(storageEnabledKey) != "false" {
+		t.Fatalf("stored = %q, want false", e.stored(storageEnabledKey))
+	}
+}
+
+func TestStorageSwitchUnrelatedPutDoesNotReadFlags(t *testing.T) {
+	e := newSwitchEnv(t, true, true)
+	e.queueCopy(t)
+	e.store.failing = true
+	if _, err := e.svc.checkStorageModuleSwitches(e.ctx, UpdateSystemSettingsRequest{}); err != nil {
+		t.Fatalf("empty request read the store: %v", err)
+	}
+	off := false
+	if _, err := e.svc.checkStorageModuleSwitches(e.ctx, UpdateSystemSettingsRequest{StorageEnabled: &off}); !errors.Is(err, e.store.err) {
+		t.Fatalf("read failure = %v, want the read error", err)
+	}
+}
+
+func TestStorageModuleFlipRepublishesDocuments(t *testing.T) {
+	e := newSwitchEnv(t, false, false)
+	on := true
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(e.changed)
+	if len(e.changed) != 2 || e.changed[0] != "srv_a" || e.changed[1] != "srv_b" {
+		t.Fatalf("republished = %v, want both servers", e.changed)
+	}
+	e.changed = nil
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	// Mirror flips while storage is on change the effective mirror: republish.
+	mir := true
+	if err := e.put(UpdateSystemSettingsRequest{MirrorEnabled: &mir}); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.changed) != 2 {
+		t.Fatalf("effective mirror flip republished %v, want 2 servers", e.changed)
+	}
+	e.changed = nil
+	theme := "default"
+	if err := e.put(UpdateSystemSettingsRequest{Theme: &theme}); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.changed) != 0 {
+		t.Fatalf("unrelated PUT republished %v", e.changed)
 	}
 }

@@ -115,6 +115,88 @@ func (s *Service) RequireMirrorModule(ctx context.Context) error {
 	return nil
 }
 
+// requestedStorageModuleFlags overlays the non-nil request switches on the current ones.
+func requestedStorageModuleFlags(cur StorageModuleFlags, req UpdateSystemSettingsRequest) StorageModuleFlags {
+	if req.StorageEnabled != nil {
+		cur.Storage = *req.StorageEnabled
+	}
+	if req.MirrorEnabled != nil {
+		cur.Mirror = *req.MirrorEnabled
+	}
+	return cur
+}
+
+// checkStorageModuleSwitches refuses a request that turns the storage module (or the
+// effective mirror) off while its work is queued or running (ErrStorageModuleInUse,
+// ErrMirrorModuleInUse; storage first). It returns the flags before the write for
+// applyStorageModuleFlip. A request touching neither switch reads nothing. The current
+// flags are read strictly: a failed read is returned, never guessed.
+func (s *Service) checkStorageModuleSwitches(ctx context.Context, req UpdateSystemSettingsRequest) (StorageModuleFlags, error) {
+	if req.StorageEnabled == nil && req.MirrorEnabled == nil {
+		return StorageModuleFlags{}, nil
+	}
+	before, err := s.StorageModuleFlags(ctx)
+	if err != nil {
+		return StorageModuleFlags{}, err
+	}
+	after := requestedStorageModuleFlags(before, req)
+	if s.routes == nil {
+		return before, nil
+	}
+	if before.Storage && !after.Storage {
+		jobs, err := s.routes.ActiveStorageJobs(ctx)
+		if err != nil {
+			return before, err
+		}
+		if len(jobs) > 0 {
+			return before, ErrStorageModuleInUse
+		}
+	}
+	if before.MirrorEffective() && !after.MirrorEffective() {
+		busy, err := s.mirrorWorkActive(ctx)
+		if err != nil {
+			return before, err
+		}
+		if busy {
+			return before, ErrMirrorModuleInUse
+		}
+	}
+	return before, nil
+}
+
+// mirrorWorkActive reports whether any prefill run or cache delete is still active.
+func (s *Service) mirrorWorkActive(ctx context.Context) (bool, error) {
+	runs, err := s.routes.ActiveMirrorPrefillRuns(ctx)
+	if err != nil || len(runs) > 0 {
+		return len(runs) > 0, err
+	}
+	deletes, err := s.routes.ActiveMirrorCacheDeletes(ctx)
+	return len(deletes) > 0, err
+}
+
+// applyStorageModuleFlip runs after a successful settings write. When the storage
+// switch or the effective mirror changed it republishes every server's transfer
+// document (best effort: agents also poll) and reconciles both policy families. A
+// request touching neither switch does nothing (and reads nothing).
+func (s *Service) applyStorageModuleFlip(ctx context.Context, req UpdateSystemSettingsRequest, before StorageModuleFlags) {
+	if req.StorageEnabled == nil && req.MirrorEnabled == nil {
+		return
+	}
+	after, err := s.StorageModuleFlags(ctx)
+	if err != nil || (after.Storage == before.Storage && after.MirrorEffective() == before.MirrorEffective()) {
+		return
+	}
+	if s.routes != nil {
+		if servers, err := s.routes.AIServers(ctx); err == nil {
+			for _, srv := range servers {
+				s.transferDocumentChanged(srv.ID)
+			}
+		}
+	}
+	s.reconcileStoragePoliciesAsync()
+	s.reconcileMirrorPoliciesAsync()
+}
+
 // appendStorageModuleWrites adds the module switches a settings update carries.
 func appendStorageModuleWrites(writes []settingWrite, req UpdateSystemSettingsRequest) []settingWrite {
 	if req.StorageEnabled != nil {
