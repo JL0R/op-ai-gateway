@@ -256,7 +256,7 @@ func (s *Server) relayDecisionsResponse(w http.ResponseWriter, r *http.Request, 
 	}
 	answer, err := rw.apply(body, upstreamContentType)
 	if err != nil {
-		s.failDecisionsTranslation(w, r, ex, resp, rw, body, stated, err)
+		s.failDecisionsTranslation(w, r, ex, resp, rw, decisionsTranslationFailure{body: body, stated: stated, err: err})
 		return
 	}
 	stated.applyTo(&answer.usage)
@@ -279,6 +279,15 @@ func (c copilotStatedUsage) applyTo(dst *inference.Usage) {
 	}
 }
 
+// decisionsTranslationFailure is what failDecisionsTranslation needs to know
+// about the answer that could not be translated: the upstream body, the usage
+// a Copilot answer stated, and the translation error.
+type decisionsTranslationFailure struct {
+	body   []byte
+	stated copilotStatedUsage
+	err    error
+}
+
 // failDecisionsTranslation answers a 2xx upstream answer the translator could
 // not express in the client's dialect. A reverse answer whose upstream refused
 // one or more questions is the gateway's 422 systemone.refused naming their
@@ -287,7 +296,8 @@ func (c copilotStatedUsage) applyTo(dst *inference.Usage) {
 // resp's headers, so a vendor account's rate-limit scrape still runs. stated is
 // a Copilot answer's stated usage (relayDecisionsResponse), which the refusal's
 // row records too: the upstream answered, and Copilot bills it.
-func (s *Server) failDecisionsTranslation(w http.ResponseWriter, r *http.Request, ex nativeExchange, resp *provider.ProxyResponse, rw *decisionsRewrite, body []byte, stated copilotStatedUsage, err error) {
+func (s *Server) failDecisionsTranslation(w http.ResponseWriter, r *http.Request, ex nativeExchange, resp *provider.ProxyResponse, rw *decisionsRewrite, fail decisionsTranslationFailure) {
+	body, stated, err := fail.body, fail.stated, fail.err
 	if rw.direction == decisionsReverse && errors.Is(err, compat.ErrSystemOneRefused) {
 		slog.Debug("decisions upstream refused to answer", "path", r.URL.Path, "model", ex.req.Model, "server", ex.serverName, "err", err)
 		usage := decisionsInferenceUsage(compat.ParseDecisionsUsage(body, compat.DialectOpenAI))

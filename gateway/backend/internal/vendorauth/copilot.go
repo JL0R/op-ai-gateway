@@ -220,14 +220,21 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 		}
 	}
 	ts := TokenSet{AccessToken: resp.Token, PlanType: resp.SKU, GitHubToken: githubToken, APIHost: host}
-	if secs, ok := resp.ExpiresAt.(float64); ok && secs > 0 {
-		ts.ExpiresAt = time.Unix(int64(secs), 0).UTC()
-	} else if rs, ok := resp.RefreshIn.(float64); ok && rs > 0 {
-		// No usable expires_at: fall back to refresh_in so the bearer is not
-		// re-exchanged on every call.
-		ts.ExpiresAt = time.Now().Add(time.Duration(rs * float64(time.Second))).UTC()
-	}
+	ts.ExpiresAt = copilotTokenExpiry(resp.ExpiresAt, resp.RefreshIn)
 	return ts, nil
+}
+
+// copilotTokenExpiry is the bearer's expiry: expires_at when it is a positive
+// number of Unix seconds, else now plus refresh_in so the bearer is not
+// re-exchanged on every call, else the zero time.
+func copilotTokenExpiry(expiresAt, refreshIn any) time.Time {
+	if secs, ok := expiresAt.(float64); ok && secs > 0 {
+		return time.Unix(int64(secs), 0).UTC()
+	}
+	if rs, ok := refreshIn.(float64); ok && rs > 0 {
+		return time.Now().Add(time.Duration(rs * float64(time.Second))).UTC()
+	}
+	return time.Time{}
 }
 
 // EnsureFreshCopilot re-exchanges the GitHub token when the Copilot bearer is
@@ -413,35 +420,59 @@ func parseCopilotUsage(body []byte) (OpenAISubscriptionUsage, bool) {
 	if pct, ok := readJSONNumber(p.PercentRemaining); ok && pct >= 0 {
 		usage.SpendUsedPct = math.Max(0, maxUsagePct-math.Min(pct, maxUsagePct))
 	}
-	if t, err := time.Parse(time.RFC3339, env.ResetDateUTC); err == nil {
-		t = t.UTC()
-		usage.SpendResetAt = &t
-	} else if t, err := time.Parse(time.DateOnly, env.ResetDate); err == nil {
-		usage.SpendResetAt = &t
-	}
-	var permitted *bool
-	if json.Unmarshal(p.OveragePermitted, &permitted) == nil && permitted != nil {
-		if *permitted {
-			usage.Overage = copilotOveragePermitted
-		} else {
-			usage.Overage = copilotOverageNotPermitted
-		}
-	}
+	usage.SpendResetAt = copilotResetAt(env.ResetDateUTC, env.ResetDate)
+	usage.Overage = copilotOverage(p.OveragePermitted, usage.Overage)
 	if n, ok := readJSONNumber(p.OverageCount); ok && n >= 0 {
 		usage.OverageUsed = formatCopilotNumber(n)
 	}
 	var unlimited bool
 	_ = json.Unmarshal(p.Unlimited, &unlimited)
-	switch {
-	case unlimited:
-		usage.CreditStatus = creditStatusUnlimited
-	case remOK && rem > 0:
-		usage.CreditStatus = creditStatusHasCredits
-	case remOK:
-		usage.CreditStatus = creditStatusNone
+	if status := copilotCreditStatus(unlimited, rem, remOK); status != "" {
+		usage.CreditStatus = status
 	}
 	known := entOK || remOK || usage.SpendUsedPct >= 0 || usage.CreditStatus != ""
 	return usage, known
+}
+
+// copilotResetAt is the quota reset instant: the RFC 3339 utc stamp when it
+// parses, else the date-only one, else nil.
+func copilotResetAt(utc, dateOnly string) *time.Time {
+	if t, err := time.Parse(time.RFC3339, utc); err == nil {
+		t = t.UTC()
+		return &t
+	}
+	if t, err := time.Parse(time.DateOnly, dateOnly); err == nil {
+		return &t
+	}
+	return nil
+}
+
+// copilotOverage maps the overage_permitted member to the permitted or
+// not-permitted constant; when it is absent or not a boolean it answers
+// current unchanged.
+func copilotOverage(raw json.RawMessage, current string) string {
+	var permitted *bool
+	if json.Unmarshal(raw, &permitted) != nil || permitted == nil {
+		return current
+	}
+	if *permitted {
+		return copilotOveragePermitted
+	}
+	return copilotOverageNotPermitted
+}
+
+// copilotCreditStatus classifies the premium quota: unlimited, credits left,
+// none left, or "" when the remaining count is unknown.
+func copilotCreditStatus(unlimited bool, rem float64, remOK bool) string {
+	switch {
+	case unlimited:
+		return creditStatusUnlimited
+	case remOK && rem > 0:
+		return creditStatusHasCredits
+	case remOK:
+		return creditStatusNone
+	}
+	return ""
 }
 
 // formatCopilotNumber renders a quota number without a trailing ".0".

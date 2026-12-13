@@ -2681,21 +2681,7 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 		return "", "", "", false
 	}
 	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, acc, ts)
-	if errors.Is(err, errUnknownSubscriptionVendor) {
-		slog.Debug("subscription account has an unknown vendor; proceeding without bearer", "account", accountID, "vendor", acc.Vendor)
-		return "", "", "", false
-	}
-	if err != nil {
-		if errors.Is(err, vendorauth.ErrAuthRejected) || errors.Is(err, vendorauth.ErrCopilotNoSeat) {
-			// The refresh token is dead: the account must be reconnected. Flip the
-			// status (narrow writer) and serve no bearer, so the request fails cleanly.
-			if serr := s.Routes.SetVendorAccountStatus(ctx, accountID, routing.VendorAccountStatusNeedsReconnect); serr != nil {
-				slog.Warn("mark subscription account needs_reconnect failed", "account", accountID, "err", serr)
-			}
-			slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
-			return "", "", "", false
-		}
-		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
+	if !s.subscriptionRefreshUsable(ctx, acc, err) {
 		return "", "", "", false
 	}
 	if changed {
@@ -2726,6 +2712,29 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 		accID = portal.OpenAIAccountIDClaim(fresh.AccessToken)
 	}
 	return fresh.AccessToken, accID, "", true
+}
+
+// subscriptionRefreshUsable reports whether the outcome err of
+// refreshSubscriptionTokenSet for acc leaves a bearer to serve, logging and (for
+// a rejected refresh) marking the account needs_reconnect on a failure.
+func (s *Server) subscriptionRefreshUsable(ctx context.Context, acc routing.VendorAccount, err error) bool {
+	accountID := acc.ID
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errUnknownSubscriptionVendor):
+		slog.Debug("subscription account has an unknown vendor; proceeding without bearer", "account", accountID, "vendor", acc.Vendor)
+	case errors.Is(err, vendorauth.ErrAuthRejected) || errors.Is(err, vendorauth.ErrCopilotNoSeat):
+		// The refresh token is dead: the account must be reconnected. Flip the
+		// status (narrow writer) and serve no bearer, so the request fails cleanly.
+		if serr := s.Routes.SetVendorAccountStatus(ctx, accountID, routing.VendorAccountStatusNeedsReconnect); serr != nil {
+			slog.Warn("mark subscription account needs_reconnect failed", "account", accountID, "err", serr)
+		}
+		slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
+	default:
+		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
+	}
+	return false
 }
 
 // errUnknownSubscriptionVendor marks a subscription account whose vendor is none of

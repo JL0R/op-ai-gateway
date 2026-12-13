@@ -306,30 +306,36 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool)}
 	for _, am := range owned {
 		for _, m := range am.Models {
-			flavors := vendorModelServedFlavors(am.Account, m, token)
-			if len(flavors) == 0 {
-				continue // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
-			}
-			set := listing.flavors[m.GatewayModel]
-			if set == nil {
-				set = make(map[string]struct{}, len(flavors))
-				listing.flavors[m.GatewayModel] = set
-			}
-			for _, f := range flavors {
-				set[f] = struct{}{}
-			}
-			if vendorModelDecisionOpenAI(am.Account, m, token) {
-				listing.decisionOpenAI[m.GatewayModel] = true
-			}
-			if routing.IsVendorImageModel(am.Account, m, routing.CapabilityImage) {
-				listing.image[m.GatewayModel] = true
-			}
-			if routing.IsVendorImageModel(am.Account, m, routing.CapabilityImageEdit) {
-				listing.imageEdit[m.GatewayModel] = true
-			}
+			listing.addModel(am.Account, m, token)
 		}
 	}
 	return listing, loaded
+}
+
+// addModel records model m of account acc for token: its served flavors and its
+// decision and image verdicts.
+func (l *vendorListing) addModel(acc routing.VendorAccount, m routing.VendorAccountModel, token auth.Token) {
+	flavors := vendorModelServedFlavors(acc, m, token)
+	if len(flavors) == 0 {
+		return // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
+	}
+	set := l.flavors[m.GatewayModel]
+	if set == nil {
+		set = make(map[string]struct{}, len(flavors))
+		l.flavors[m.GatewayModel] = set
+	}
+	for _, f := range flavors {
+		set[f] = struct{}{}
+	}
+	if vendorModelDecisionOpenAI(acc, m, token) {
+		l.decisionOpenAI[m.GatewayModel] = true
+	}
+	if routing.IsVendorImageModel(acc, m, routing.CapabilityImage) {
+		l.image[m.GatewayModel] = true
+	}
+	if routing.IsVendorImageModel(acc, m, routing.CapabilityImageEdit) {
+		l.imageEdit[m.GatewayModel] = true
+	}
 }
 
 // vendorModelDecisionOpenAI is the listing's DecisionOpenAI verdict of model m

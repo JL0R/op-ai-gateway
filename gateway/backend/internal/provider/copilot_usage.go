@@ -4,8 +4,12 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/routing"
@@ -221,4 +225,53 @@ func (c *copilotStreamUsage) completed(wire *inference.Usage) *inference.Usage {
 	}
 	c.usage.ApplyTo(&u)
 	return &u
+}
+
+// scanSSEData is the read loop the Anthropic and OpenAI Responses scanStream
+// share: it hands each `data:` line to apply until stopped reports the stream's
+// terminal event or the stream ends. A Copilot stream (copilot non-nil) is read
+// on past the terminal event, observed but not applied, while
+// copilotStreamUsage.readOn allows; every other stream stops at the terminal
+// event. A scanner error is mapped to the canonical provider error (ErrTimeout
+// when ctx's deadline elapsed, ErrUnavailable otherwise).
+func scanSSEData(ctx context.Context, r io.Reader, copilot *copilotStreamUsage, stopped func() bool, apply func(data string) error) error {
+	activity := StreamActivityFrom(ctx)
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		data, ok := streamLineData(strings.TrimSpace(scanner.Text()), activity)
+		if !ok {
+			continue
+		}
+		copilot.observe(data)
+		done, err := scanSSEStep(data, copilot, stopped, apply)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
+		}
+	}
+	// A read error after the terminal event can only come from a Copilot drain:
+	// the answer is whole, and only Copilot's stated usage is lost.
+	if err := scanner.Err(); err != nil && !stopped() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ErrTimeout
+		}
+		return fmt.Errorf("%w: read stream: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// scanSSEStep applies one data payload and reports whether reading is done.
+func scanSSEStep(data string, copilot *copilotStreamUsage, stopped func() bool, apply func(data string) error) (done bool, err error) {
+	if stopped() {
+		// Only a Copilot drain reads past the terminal event; nothing after it
+		// is applied.
+		return !copilot.readOn(), nil
+	}
+	if err := apply(data); err != nil {
+		return false, err
+	}
+	return stopped() && !copilot.readOn(), nil
 }

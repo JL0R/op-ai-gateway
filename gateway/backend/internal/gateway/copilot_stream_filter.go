@@ -272,38 +272,58 @@ func copilotUsageMemberSpans(body []byte) (spans [][2]int, raw json.RawMessage, 
 	cutEnd := 0
 	for dec.More() {
 		start := max(int(dec.InputOffset()), cutEnd) // after '{', the previous value or the previous cut
-		key, err := dec.Token()
-		if err != nil {
+		key, value, end, ok := readJSONMember(dec)
+		if !ok {
 			return nil, nil, false
 		}
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return nil, nil, false
-		}
-		end := int(dec.InputOffset())
-		if key == provider.CopilotUsageField {
-			if first {
-				// The first member has no leading comma: cut the one that follows it,
-				// which leaves the next member first.
-				rest := bytes.TrimLeft(body[end:], " \t\r\n")
-				if len(rest) > 0 && rest[0] == ',' {
-					end = len(body) - len(rest) + 1
-				}
-			}
-			spans = append(spans, [2]int{start, end})
-			cutEnd = end
-			raw, found = value, true
+		if key != provider.CopilotUsageField {
+			first = false
 			continue
 		}
-		first = false
+		if first {
+			end = endAfterFollowingComma(body, end)
+		}
+		spans = append(spans, [2]int{start, end})
+		cutEnd = end
+		raw, found = value, true
 	}
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
-		return nil, nil, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	if !closesAsSingleObject(dec) {
 		return nil, nil, false
 	}
 	return spans, raw, found
+}
+
+// readJSONMember reads the next object member from dec: its key token, its
+// raw value and the input offset just after the value.
+func readJSONMember(dec *json.Decoder) (key json.Token, value json.RawMessage, end int, ok bool) {
+	key, err := dec.Token()
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	if err := dec.Decode(&value); err != nil {
+		return nil, nil, 0, false
+	}
+	return key, value, int(dec.InputOffset()), true
+}
+
+// endAfterFollowingComma moves end past the comma that follows the first
+// member, which has no leading comma to cut; the next member becomes first.
+func endAfterFollowingComma(body []byte, end int) int {
+	rest := bytes.TrimLeft(body[end:], " \t\r\n")
+	if len(rest) > 0 && rest[0] == ',' {
+		return len(body) - len(rest) + 1
+	}
+	return end
+}
+
+// closesAsSingleObject reports whether dec is at the closing brace of the
+// top-level object with nothing after it.
+func closesAsSingleObject(dec *json.Decoder) bool {
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
 }
 
 // copilotJSONTailMaxBytes bounds the trailing top-level member copilotJSONFilter
@@ -342,30 +362,42 @@ type copilotJSONFilter struct {
 
 func (f *copilotJSONFilter) push(chunk []byte) []byte {
 	if !f.tail {
-		if len(f.buf) == 0 {
-			f.member = -1
+		return f.pushHeld(chunk)
+	}
+	return f.pushTail(chunk)
+}
+
+// pushHeld takes a chunk while the body is still held whole, and releases it
+// (all but the trailing member) once it has outgrown the hold.
+func (f *copilotJSONFilter) pushHeld(chunk []byte) []byte {
+	if len(f.buf) == 0 {
+		f.member = -1
+	}
+	base := len(f.buf)
+	f.buf = append(f.buf, chunk...)
+	for i, b := range chunk {
+		if f.scan.step(b) {
+			f.member = base + i
 		}
-		base := len(f.buf)
-		f.buf = append(f.buf, chunk...)
-		for i, b := range chunk {
-			if f.scan.step(b) {
-				f.member = base + i
-			}
-		}
-		if len(f.buf) <= copilotJSONBodyMaxBytes {
-			return nil
-		}
-		// Past the hold: release all but the trailing member, if it is in bounds.
-		f.tail = true
-		if f.member >= 0 && len(f.buf)-f.member <= copilotJSONTailMaxBytes {
-			out := f.buf[:f.member]
-			f.buf, f.holding = bytes.Clone(f.buf[f.member:]), true
-			return out
-		}
-		out := f.buf
-		f.buf = nil
+	}
+	if len(f.buf) <= copilotJSONBodyMaxBytes {
+		return nil
+	}
+	// Past the hold: release all but the trailing member, if it is in bounds.
+	f.tail = true
+	if f.member >= 0 && len(f.buf)-f.member <= copilotJSONTailMaxBytes {
+		out := f.buf[:f.member]
+		f.buf, f.holding = bytes.Clone(f.buf[f.member:]), true
 		return out
 	}
+	out := f.buf
+	f.buf = nil
+	return out
+}
+
+// pushTail takes a chunk once the body has outgrown the hold: it relays
+// everything except the current trailing member.
+func (f *copilotJSONFilter) pushTail(chunk []byte) []byte {
 	var out []byte
 	from := 0 // first byte of chunk not yet released or held
 	for i, b := range chunk {

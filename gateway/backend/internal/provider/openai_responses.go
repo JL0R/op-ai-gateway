@@ -4,7 +4,6 @@
 package provider
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -185,39 +184,7 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 // event is applied. Every other stream stops reading at its terminal event, as
 // before.
 func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
-	activity := StreamActivityFrom(ctx)
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		data, ok := streamLineData(strings.TrimSpace(scanner.Text()), activity)
-		if !ok {
-			continue
-		}
-		copilot.observe(data)
-		if st.stopped {
-			// Only a Copilot drain reads past the terminal event; nothing after it
-			// is applied.
-			if copilot.readOn() {
-				continue
-			}
-			break
-		}
-		if err := st.apply(data, emit); err != nil {
-			return err
-		}
-		if st.stopped && !copilot.readOn() {
-			break
-		}
-	}
-	// A read error after the terminal event can only come from a Copilot drain:
-	// the answer is whole, and only Copilot's stated usage is lost.
-	if err := scanner.Err(); err != nil && !st.stopped {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrTimeout
-		}
-		return fmt.Errorf("%w: read stream: %v", ErrUnavailable, err)
-	}
-	return nil
+	return scanSSEData(ctx, r, copilot, func() bool { return st.stopped }, func(data string) error { return st.apply(data, emit) })
 }
 
 // post sends the rendered body to {endpoint}/responses and returns the 2xx
