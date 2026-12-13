@@ -329,6 +329,10 @@ const (
 	VendorGoogleNative     = "google_native"
 	VendorOpenAICompatible = "openai_compatible"
 
+	// VendorGitHubCopilot is a personal GitHub Copilot subscription: a
+	// subscription-only, never-shared account (see IsCopilotVendor).
+	VendorGitHubCopilot = "github_copilot"
+
 	VendorAuthAPIKey       = "api_key"
 	VendorAuthSubscription = "subscription"
 
@@ -344,6 +348,9 @@ const (
 	VendorShareLevelShared = "shared"
 	VendorShareLevelFull   = "full"
 )
+
+// IsCopilotVendor reports whether v is the GitHub Copilot vendor id.
+func IsCopilotVendor(v string) bool { return v == VendorGitHubCopilot }
 
 // VendorAccount is a per-user external AI vendor account ("Anbieter"): either a
 // plain API key or a consumer-subscription OAuth connection. Credentials are

@@ -921,6 +921,7 @@ var portalVendorAccountErrRows = []errRow{
 	// vendor_subscription_sharing_enabled is off is a 409 too.
 	{err: portal.ErrVendorAccountSharingDisabled, status: http.StatusConflict, code: codeVendorAccountsSharingDisabled, msg: msgVendorAccountsSharingDisabled},
 	{err: portal.ErrVendorSubscriptionSharingDisabled, status: http.StatusConflict, code: "vendor_accounts.subscription_sharing_disabled", msg: "sharing subscription accounts is not enabled"},
+	{err: portal.ErrVendorAccountNotShareable, status: http.StatusConflict, code: "vendor_account.not_shareable", msg: "this vendor account cannot be shared"},
 	{err: portal.ErrVendorAccountNotFound, status: http.StatusNotFound, code: portal.CodeVendorAccountNotFound, msg: msgVendorAccountNotFound},
 	{err: portal.ErrVendorAccountNameRequired, status: http.StatusBadRequest, code: "vendor_account.name_required", msg: "vendor account name is required"},
 	{err: portal.ErrVendorAccountVendorInvalid, status: http.StatusBadRequest, code: "vendor_account.vendor_invalid", msg: "vendor account vendor is invalid"},

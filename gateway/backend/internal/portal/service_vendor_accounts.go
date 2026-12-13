@@ -458,7 +458,8 @@ func normalizeVendorAccountVendor(raw string) (string, error) {
 	switch vendor := strings.TrimSpace(raw); vendor {
 	case routing.VendorOpenAI, routing.VendorAnthropic,
 		routing.VendorXAI, routing.VendorOpenRouter, routing.VendorKilo,
-		routing.VendorGoogle, routing.VendorGoogleNative, routing.VendorOpenAICompatible:
+		routing.VendorGoogle, routing.VendorGoogleNative, routing.VendorOpenAICompatible,
+		routing.VendorGitHubCopilot:
 		return vendor, nil
 	default:
 		return "", ErrVendorAccountVendorInvalid
@@ -803,7 +804,8 @@ func vendorAccountSharedLevel(level string) bool {
 // share-level lower), and the listings and the routing grant that follow
 // must do the same.
 func (s *Service) effectiveVendorAccountShareLevel(ctx context.Context, acc routing.VendorAccount) string {
-	if !s.vendorAccountSharingEnabledCached(ctx) {
+	// A Copilot account is never shared, whatever is stored.
+	if routing.IsCopilotVendor(acc.Vendor) || !s.vendorAccountSharingEnabledCached(ctx) {
 		return routing.VendorShareLevelNone
 	}
 	return acc.ShareLevel
@@ -1306,6 +1308,10 @@ func (s *Service) CreateVendorAccount(ctx context.Context, principal auth.Token,
 	// anthropic keep their fixed hosts: a supplied base_url is ignored and BaseURL
 	// stays "".
 	baseURL := ""
+	// GitHub Copilot is subscription-only (a device-flow connection, no API key).
+	if routing.IsCopilotVendor(vendor) && authType != routing.VendorAuthSubscription {
+		return VendorAccountDTO{}, ErrVendorAccountAuthTypeInvalid
+	}
 	if routing.IsPresetVendor(vendor) {
 		if authType != routing.VendorAuthAPIKey {
 			return VendorAccountDTO{}, ErrVendorAccountAuthTypeInvalid

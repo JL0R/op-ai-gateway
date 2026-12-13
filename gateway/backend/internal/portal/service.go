@@ -183,6 +183,10 @@ var (
 	ErrVendorAccountAPIKeyNotAllowed = errors.New("vendor_account.api_key_not_allowed")
 	ErrVendorAccountAPIKeyInvalid    = errors.New("vendor_account.api_key_invalid")
 
+	// ErrVendorAccountNotShareable refuses every raise of a GitHub Copilot account:
+	// a personal subscription is never shared.
+	ErrVendorAccountNotShareable = errors.New("vendor_account.not_shareable")
+
 	// ErrVendorAccountModelPrefixInvalid rejects a model prefix that is too long,
 	// holds "..", or holds anything but ASCII letters, digits and - _ . ~ : / @ +
 	// (the URL-path-safe characters of a model id).

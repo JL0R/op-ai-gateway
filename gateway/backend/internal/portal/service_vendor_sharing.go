@@ -357,6 +357,9 @@ func (s *Service) principalIsCurrentAdmin(ctx context.Context, principal auth.To
 // must not slip past the cap). The cap is a property of the request and answers
 // before the flag, which is a property of the system.
 func (s *Service) checkVendorAccountSubscriptionRaise(ctx context.Context, acc routing.VendorAccount, target string) error {
+	if routing.IsCopilotVendor(acc.Vendor) {
+		return ErrVendorAccountNotShareable
+	}
 	if acc.AuthType == routing.VendorAuthAPIKey {
 		return nil
 	}
