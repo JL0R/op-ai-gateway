@@ -956,7 +956,10 @@ type Server struct {
 	copilotExchangeFailedMu sync.Mutex
 	copilotExchangeFailed   map[string]time.Time
 
-	// now is the clock of the Copilot exchange backoff; nil means time.Now.
+	// now is the clock of the Copilot exchange backoff window only (nil means
+	// time.Now); token expiry in vendorauth always uses wall time. The
+	// copilotExchangeFailed map is bounded by the number of Copilot accounts and
+	// prunes an entry when it is touched after expiring or on a success.
 	now func() time.Time
 
 	// vendorAnthropicEndpoints are the OAuth endpoints used to refresh an Anthropic
@@ -2690,7 +2693,7 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 		slog.Debug("subscription token open failed; proceeding without bearer", "account", accountID)
 		return "", "", "", false
 	}
-	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, acc, ts)
+	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, accountID, acc, ts)
 	if !s.subscriptionRefreshUsable(ctx, accountID, acc, err) {
 		return "", "", "", false
 	}
@@ -2743,7 +2746,9 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string
 		}
 		slog.Warn("subscription token refresh rejected; the account needs reconnecting", "account", accountID, "err", err)
 	default:
-		if routing.IsCopilotVendor(acc.Vendor) {
+		// A client cancel or deadline is not GitHub's fault: the next request
+		// must exchange at once, so it never starts a backoff window.
+		if routing.IsCopilotVendor(acc.Vendor) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			s.noteCopilotExchangeFailure(accountID)
 		}
 		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
@@ -2762,19 +2767,19 @@ var errUnknownSubscriptionVendor = errors.New("subscription account has an unkno
 // being exchanged against the wrong host (which would leak it and always fail).
 // FAIL-CLOSED: an unknown vendor returns errUnknownSubscriptionVendor rather than
 // defaulting to one vendor's endpoint.
-func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, acc routing.VendorAccount, ts vendorauth.TokenSet) (vendorauth.TokenSet, bool, error) {
+func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, accountID string, acc routing.VendorAccount, ts vendorauth.TokenSet) (vendorauth.TokenSet, bool, error) {
 	switch acc.Vendor {
 	case routing.VendorOpenAI:
 		return vendorauth.EnsureFreshOpenAI(ctx, nil, s.openAIRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorAnthropic:
 		return vendorauth.EnsureFresh(ctx, nil, s.anthropicRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorGitHubCopilot:
-		if vendorauth.CopilotNeedsExchange(ts, vendorTokenRefreshBuffer) && s.copilotExchangeBackedOff(acc.ID) {
+		if vendorauth.CopilotNeedsExchange(ts, vendorTokenRefreshBuffer) && s.copilotExchangeBackedOff(accountID) {
 			return vendorauth.TokenSet{}, false, errCopilotExchangeBackoff
 		}
 		fresh, changed, err := vendorauth.EnsureFreshCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts, vendorTokenRefreshBuffer)
 		if err == nil {
-			s.clearCopilotExchangeFailure(acc.ID)
+			s.clearCopilotExchangeFailure(accountID)
 		}
 		return fresh, changed, err
 	default:
@@ -2805,7 +2810,14 @@ func (s *Server) copilotExchangeBackedOff(accountID string) bool {
 	s.copilotExchangeFailedMu.Lock()
 	defer s.copilotExchangeFailedMu.Unlock()
 	at, ok := s.copilotExchangeFailed[accountID]
-	return ok && s.clockNow().Sub(at) < copilotExchangeBackoff
+	if !ok {
+		return false
+	}
+	if s.clockNow().Sub(at) >= copilotExchangeBackoff {
+		delete(s.copilotExchangeFailed, accountID) // expired: prune on touch
+		return false
+	}
+	return true
 }
 
 // noteCopilotExchangeFailure starts accountID's backoff window.

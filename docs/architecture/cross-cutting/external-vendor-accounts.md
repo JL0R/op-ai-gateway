@@ -624,7 +624,8 @@ malformed body, an outage) starts a **30-second per-account backoff** (an in-mem
 negative cache, guarded by the same per-account lock): inside it a request that would
 need an exchange does not call GitHub and has the failed exchange's outcome, no
 bearer; a still-usable stored bearer is served as before. A successful exchange
-clears the entry, a terminal answer still flips the account, and the failure itself
+clears the entry, a terminal answer still flips the account, a client cancel or
+deadline never starts a window, and the failure itself
 logs at Warn once per window while the skips log at Debug. Unlike the other
 vendors the path is **fail-closed**: a Copilot target has no host of its own, so
 without a bearer and a validated host nothing is sent at all (§4.8). The model
@@ -1756,7 +1757,8 @@ vendor path.
 host (§3.6) and puts both on the request context; the provider `Multiplexer`
 (`dispatchTarget`) sends a Copilot target to that host and nowhere else, whatever
 endpoint it names. Without a bearer and a valid host (the account needs reconnecting,
-the re-exchange failed, the stored host is not a Copilot host) the context carries
+the re-exchange failed or was skipped inside the 30-second backoff after a failed one,
+the stored host is not a Copilot host) the context carries
 neither, the target is refused with `provider.ErrUpstreamCredentialUnavailable` before
 anything is dialed, and the client reads "the vendor account's credentials are
 unavailable; reconnect the account or retry". This is the one subscription target that

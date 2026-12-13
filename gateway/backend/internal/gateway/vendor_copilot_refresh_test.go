@@ -227,6 +227,10 @@ func TestCopilotExchangeBackoff(t *testing.T) {
 	if got := calls(); got != 2 {
 		t.Fatalf("exchange called %d times after the window, want 2", got)
 	}
+	resolve() // the post-window failure opened a new window
+	if got := calls(); got != 2 {
+		t.Fatalf("exchange called %d times inside the new window, want 2", got)
+	}
 
 	// A success clears the entry: the next failure is not suppressed by the old one.
 	clock = clock.Add(copilotExchangeBackoff)
@@ -249,7 +253,7 @@ func TestCopilotExchangeBackoffKeepsUsableBearer(t *testing.T) {
 	e := newCopilotExchangeSwitch(t, "https://evil.example.com")
 	ep := vendorauth.DefaultCopilotEndpoints()
 	ep.TokenExchangeURL = e.srv.URL
-	ts := staleCopilotTokens() // near expiry (inside the refresh buffer) but not expired
+	ts := staleCopilotTokens() // fresh: outside the refresh buffer, so it is served during a backoff
 	ts.ExpiresAt = time.Now().Add(time.Hour)
 	s, _ := newCopilotRefreshServer(t, ts, ep)
 	s.now = time.Now
@@ -259,5 +263,47 @@ func TestCopilotExchangeBackoffKeepsUsableBearer(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&e.calls); got != 0 {
 		t.Fatalf("exchange called %d times, want 0", got)
+	}
+}
+
+func TestCopilotExchangeBackoffNotStartedByCancel(t *testing.T) {
+	release := make(chan struct{})
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, copilotExchangeBody(copilotRefreshNewBearer, copilotRefreshHost, time.Now().Add(25*time.Minute)))
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	ep := vendorauth.DefaultCopilotEndpoints()
+	ep.TokenExchangeURL = srv.URL
+	ts := staleCopilotTokens()
+	ts.ExpiresAt = time.Now().Add(time.Minute) // inside the refresh buffer
+	s, _ := newCopilotRefreshServer(t, ts, ep)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool)
+	go func() {
+		_, _, _, ok := s.resolveSubscriptionBearer(ctx, "acc_cp")
+		done <- ok
+	}()
+	for atomic.LoadInt32(&calls) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if <-done {
+		t.Fatal("a cancelled exchange served a bearer")
+	}
+	if b, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_cp"); !ok || b != copilotRefreshNewBearer {
+		t.Fatalf("next resolve = (%q, %v), want an immediate fresh exchange", b, ok)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("exchange called %d times, want 2", got)
 	}
 }
