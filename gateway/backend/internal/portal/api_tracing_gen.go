@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"op-ai-gateway/internal/vendorauth"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -3719,6 +3720,12 @@ func (_d *APIWithTracing) VendorAccountsForRouting(ctx context.Context, t1 auth.
 		}
 	}()
 	return _d.API.VendorAccountsForRouting(ctx, t1)
+}
+
+func (_d *APIWithTracing) VendorCopilotHeaders(ctx context.Context) (c2 vendorauth.CopilotHeaders) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VendorCopilotHeaders")
+	defer span.End()
+	return _d.API.VendorCopilotHeaders(ctx)
 }
 
 func (_d *APIWithTracing) VendorLimitsFor(ctx context.Context, t1 auth.Token, s1 string) (va1 []VendorLimitReading, err error) {

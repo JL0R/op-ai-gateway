@@ -43,6 +43,8 @@ type copilotStub struct {
 	exchangeCalls  int
 	modelsCalls    int
 	modelsAuth     string
+	// modelsBody, when set, replaces the default one-model /models answer.
+	modelsBody string
 }
 
 func newCopilotStub(t *testing.T) *copilotStub {
@@ -80,7 +82,12 @@ func newCopilotStub(t *testing.T) *copilotStub {
 		stub.mu.Lock()
 		stub.modelsCalls++
 		stub.modelsAuth = r.Header.Get("Authorization")
+		body := stub.modelsBody
 		stub.mu.Unlock()
+		if body != "" {
+			_, _ = io.WriteString(w, body)
+			return
+		}
 		_, _ = io.WriteString(w, `{"data":[{"id":"gpt-4.1","name":"GPT 4.1","capabilities":{"type":"chat"},"supported_endpoints":["/chat/completions","/responses"]}]}`)
 	})
 	stub.srv = httptest.NewServer(mux)

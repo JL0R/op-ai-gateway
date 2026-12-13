@@ -127,15 +127,15 @@ func vendorUsagePreset(acc routing.VendorAccount) (routing.VendorPreset, bool) {
 	return preset, ok && preset.UsageVia != ""
 }
 
-// hasActiveVendorUsagePull reports whether acc has an active usage pull at all: an
-// OpenAI subscription (the ChatGPT backend's usage endpoint), an Anthropic
+// hasActiveVendorUsagePull reports whether acc has an active usage pull at all: a
+// GitHub Copilot subscription (the quota endpoint), an OpenAI subscription (the ChatGPT backend's usage endpoint), an Anthropic
 // subscription (the Claude OAuth usage endpoint, see vendorauth.AnthropicOAuthUsageURL)
 // or an api_key account of a provider whose preset names a usage strategy
 // (OpenRouter, Kilo; see vendorUsagePreset). A native openai/anthropic api_key
 // account and the other OpenAI-compatible providers have none.
 func hasActiveVendorUsagePull(acc routing.VendorAccount) bool {
 	if acc.AuthType == routing.VendorAuthSubscription {
-		return acc.Vendor == routing.VendorOpenAI || acc.Vendor == routing.VendorAnthropic
+		return acc.Vendor == routing.VendorOpenAI || acc.Vendor == routing.VendorAnthropic || acc.Vendor == routing.VendorGitHubCopilot
 	}
 	_, ok := vendorUsagePreset(acc)
 	return ok

@@ -32,7 +32,7 @@ var errVendorSubscriptionRefreshFailed = errors.New("the subscription access tok
 // the caller re-reads the account to see what is stored. Any failure to produce a
 // bearer is errVendorSubscriptionRefreshFailed, which names no credential.
 func (s *Server) RefreshVendorSubscriptionTokens(ctx context.Context, accountID string) error {
-	if access, _, ok := s.resolveSubscriptionBearer(ctx, accountID); !ok || access == "" {
+	if access, _, _, ok := s.resolveSubscriptionBearer(ctx, accountID); !ok || access == "" {
 		return errVendorSubscriptionRefreshFailed
 	}
 	return nil

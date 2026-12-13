@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"op-ai-gateway/internal/vendorauth"
 	"time"
 )
 
@@ -352,6 +353,7 @@ type API interface {
 	MyVendorLimits(context.Context, auth.Token) ([]VendorLimitReadingDTO, error)
 	VendorAccountLimits(context.Context, auth.Token, string) (VendorAccountLimitsDTO, error)
 	SetVendorAccountLimits(context.Context, auth.Token, string, VendorAccountLimitsInput) (VendorAccountLimitsDTO, error)
+	VendorCopilotHeaders(context.Context) vendorauth.CopilotHeaders
 	VendorSubscriptionSharingEnabled(context.Context) bool
 	VendorSubscriptionsEnabled(context.Context) bool
 	VisibleUserIDs(context.Context, auth.Token) (map[string]bool, error)
