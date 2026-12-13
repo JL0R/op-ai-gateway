@@ -46,6 +46,9 @@ const (
 	// unreachable, rate limited, an unexpected answer). It is NOT a statement
 	// about the credential and must never be treated as one.
 	StatusUnverifiable
+	// StatusNoEntitlement means the credential is genuine but the account has no
+	// entitlement for the service (a GitHub account without a Copilot seat).
+	StatusNoEntitlement
 )
 
 // authBearerPrefix is the Authorization-header scheme every bearer probe uses
@@ -62,6 +65,8 @@ func (s CredentialStatus) String() string {
 		return "invalid"
 	case StatusUnverifiable:
 		return "unverifiable"
+	case StatusNoEntitlement:
+		return "no_entitlement"
 	default:
 		return "unknown"
 	}

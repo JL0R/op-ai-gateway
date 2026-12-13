@@ -278,3 +278,160 @@ func TestEnsureFreshCopilotExchangesOnMissingState(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateCopilotGitHubToken(t *testing.T) {
+	cases := []struct {
+		status int
+		body   string
+		want   CredentialStatus
+	}{
+		{200, copilotExchangeBody("https://api.business.githubcopilot.com"), StatusValid},
+		{401, `{"message":"Bad credentials"}`, StatusInvalid},
+		{404, `{"message":"Not Found"}`, StatusNoEntitlement},
+		{502, `{"message":"bad gateway"}`, StatusUnverifiable},
+	}
+	for _, tc := range cases {
+		c, _ := newProbeClient(t, respondWith(tc.status, tc.body))
+		got := ValidateCopilotGitHubToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+		if got.Status != tc.want {
+			t.Errorf("status %d: got %v (%s), want %v", tc.status, got.Status, got.Detail, tc.want)
+		}
+		if strings.Contains(got.Detail, "gho_fake") {
+			t.Errorf("detail leaks token: %q", got.Detail)
+		}
+		if tc.want == StatusValid && got.PlanType != "copilot_for_business_seat_quota" {
+			t.Errorf("PlanType = %q", got.PlanType)
+		}
+	}
+}
+
+const copilotModelsFixture = `{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/v1/messages","/chat/completions"]},
+ {"id":"gpt-5.3-codex","name":"GPT-5.3 Codex","capabilities":{"type":"chat"},"model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/responses","ws:/responses"]},
+ {"id":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen","capabilities":{"type":"chat"},"supported_endpoints":["/chat/completions"]},
+ {"id":"gpt-6-luna-decisions","name":"GPT-6 Luna Decisions","capabilities":{"type":"decisions"},"supported_endpoints":["/v1/decisions"]},
+ {"id":"microsoft-decision-1-1","name":"Microsoft Decision 1.1","capabilities":{"type":"decisions"},"supported_endpoints":["/v1/systemone"]},
+ {"id":"gpt-image-2.5-flare","name":"GPT Image 2.5 Flare","capabilities":{"type":"image"},"supported_endpoints":["/v1/images/generations","/v1/images/edits"]},
+ {"id":"claude-opus-5","name":"Claude Opus 5","capabilities":{"type":"chat"},"model_picker_enabled":false,"policy":{"state":"enabled"},"supported_endpoints":["/v1/messages"]},
+ {"id":"text-embedding-3-small","name":"Embedding","capabilities":{"type":"embeddings"},"supported_endpoints":["/embeddings"]},
+ {"id":"gpt-4.1","name":"GPT 4.1","capabilities":{"type":"chat"}},
+ {"id":"disabled-model","name":"Disabled","capabilities":{"type":"chat"},"policy":{"state":"disabled"},"supported_endpoints":["/chat/completions"]},
+ {"id":"ws-only","name":"WS only","capabilities":{"type":"chat"},"supported_endpoints":["ws:/responses"]}
+]}`
+
+func TestDiscoverCopilotModelsFilters(t *testing.T) {
+	c, rec := newProbeClient(t, respondWith(200, copilotModelsFixture))
+	got, st := DiscoverCopilotModels(context.Background(), c, "https://api.business.githubcopilot.com", "bearer_fake", CopilotHeaders{})
+	if st != DiscoveryOK {
+		t.Fatalf("status = %v", st)
+	}
+	want := map[string][]string{
+		"claude-sonnet-5.5":      {"/v1/messages", "/chat/completions"},
+		"gpt-5.3-codex":          {"/responses"},
+		"gemini-4-hydrogen":      {"/chat/completions"},
+		"gpt-6-luna-decisions":   {"/v1/decisions"},
+		"microsoft-decision-1-1": {"/v1/systemone"},
+		"gpt-image-2.5-flare":    {"/v1/images/generations", "/v1/images/edits"},
+		"claude-opus-5":          {"/v1/messages"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d models: %+v", len(got), got)
+	}
+	for _, m := range got {
+		eps, ok := want[m.Slug]
+		if !ok || strings.Join(eps, ",") != strings.Join(m.Endpoints, ",") {
+			t.Errorf("model %q endpoints %v, want %v (known=%v)", m.Slug, m.Endpoints, eps, ok)
+		}
+	}
+	if got[0].DisplayName != "Claude Sonnet 5.5" {
+		t.Errorf("DisplayName = %q", got[0].DisplayName)
+	}
+	r := rec.all()[0]
+	if r.Host != "api.business.githubcopilot.com" || r.Path != "/models" ||
+		r.Header.Get("Authorization") != "Bearer bearer_fake" || !strings.HasPrefix(r.Header.Get("Editor-Version"), "vscode/") {
+		t.Fatalf("request = %+v", r)
+	}
+}
+
+func TestDiscoverCopilotModelsEmptyIsUnverifiable(t *testing.T) {
+	c, _ := newProbeClient(t, respondWith(200, `{"data":[]}`))
+	got, st := DiscoverCopilotModels(context.Background(), c, "https://api.githubcopilot.com", "b", CopilotHeaders{})
+	if st != DiscoveryUnverifiable || len(got) != 0 {
+		t.Fatalf("got=%v st=%v", got, st)
+	}
+}
+
+func TestDiscoverCopilotModelsInvalidHostSendsNothing(t *testing.T) {
+	c, rec := newProbeClient(t, respondWith(200, copilotModelsFixture))
+	for _, host := range []string{"https://evil.test", "http://api.githubcopilot.com", ""} {
+		got, st := DiscoverCopilotModels(context.Background(), c, host, "bearer_fake", CopilotHeaders{})
+		if st != DiscoveryUnverifiable || len(got) != 0 {
+			t.Errorf("%q: got=%v st=%v", host, got, st)
+		}
+	}
+	if n := len(rec.all()); n != 0 {
+		t.Fatalf("%d requests sent", n)
+	}
+}
+
+func TestFetchCopilotUsageBusiness(t *testing.T) {
+	body := `{"quota_snapshots":{"premium_interactions":{"entitlement":1900,"remaining":1900,"percent_remaining":100,"overage_permitted":true,"overage_count":0,"unlimited":false}},"quota_reset_date":"2027-01-01","quota_reset_date_utc":"2027-01-01T00:00:00.000Z"}`
+	c, rec := newProbeClient(t, respondWith(200, body))
+	u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+	if st != DiscoveryOK {
+		t.Fatalf("st = %v", st)
+	}
+	wantReset := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if u.SpendUnit != "credits" || u.SpendLimit != "1900" || u.SpendRemaining != "1900" || u.SpendUsed != "0" ||
+		u.SpendUsedPct != 0 || u.SpendResetAt == nil || !u.SpendResetAt.Equal(wantReset) ||
+		u.Overage != "permitted" || u.OverageUsed != "0" || u.CreditStatus != "has_credits" ||
+		u.FiveHourPct != -1 || u.WeeklyPct != -1 || u.FiveHourResetAt != nil {
+		t.Fatalf("usage = %+v", u)
+	}
+	r := rec.all()[0]
+	if r.Host != "api.github.com" || r.Path != "/copilot_internal/user" || r.Header.Get("Authorization") != "token gho_fake" {
+		t.Fatalf("request = %+v", r)
+	}
+}
+
+func TestFetchCopilotUsageDateOnlyFallbackAndFloats(t *testing.T) {
+	body := `{"quota_snapshots":{"premium_interactions":{"entitlement":300.0,"remaining":120.5,"percent_remaining":40.17,"overage_permitted":false,"overage_count":2.0,"unlimited":false}},"quota_reset_date":"2027-02-01"}`
+	c, _ := newProbeClient(t, respondWith(200, body))
+	u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+	if st != DiscoveryOK || u.SpendResetAt == nil || !u.SpendResetAt.Equal(time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("st=%v usage=%+v", st, u)
+	}
+	if u.SpendLimit != "300" || u.SpendRemaining != "120.5" || u.SpendUsed != "179.5" || u.OverageUsed != "2" || u.Overage != "not_permitted" {
+		t.Fatalf("usage = %+v", u)
+	}
+	if u.SpendUsedPct < 59.82 || u.SpendUsedPct > 59.84 {
+		t.Fatalf("pct = %v", u.SpendUsedPct)
+	}
+}
+
+func TestFetchCopilotUsageExhausted(t *testing.T) {
+	body := `{"quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":0,"percent_remaining":0,"overage_permitted":false,"overage_count":0,"unlimited":false}},"quota_reset_date":"2027-01-01"}`
+	c, _ := newProbeClient(t, respondWith(200, body))
+	u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+	if st != DiscoveryOK || u.SpendUsedPct != 100 || u.Overage != "not_permitted" || u.CreditStatus != "none" {
+		t.Fatalf("st=%v usage=%+v", st, u)
+	}
+}
+
+func TestFetchCopilotUsageUnlimitedAndUnusable(t *testing.T) {
+	c, _ := newProbeClient(t, respondWith(200, `{"quota_snapshots":{"premium_interactions":{"unlimited":true,"entitlement":0,"remaining":0,"percent_remaining":100}}}`))
+	u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+	if st != DiscoveryOK || u.CreditStatus != "unlimited" || u.Overage != "" {
+		t.Fatalf("st=%v usage=%+v", st, u)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{{200, `{}`}, {200, `not json`}, {401, `{}`}} {
+		c, _ := newProbeClient(t, respondWith(tc.status, tc.body))
+		u, st := FetchCopilotUsage(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_fake")
+		if st != DiscoveryUnverifiable || u.SpendUsedPct != -1 {
+			t.Errorf("%d %q: st=%v usage=%+v", tc.status, tc.body, st, u)
+		}
+	}
+}

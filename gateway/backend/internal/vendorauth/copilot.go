@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -249,4 +252,199 @@ func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints
 		fresh.PlanType = ts.PlanType
 	}
 	return fresh, true, nil
+}
+
+// Overage values reported by FetchCopilotUsage. They mirror routing.VendorOverage*,
+// which vendorauth cannot import.
+const (
+	copilotOveragePermitted    = "permitted"
+	copilotOverageNotPermitted = "not_permitted"
+)
+
+// CopilotServableEndpoints are the Copilot upstream endpoints the gateway can
+// serve; a model is kept only if it offers at least one. "ws:/responses" and
+// other non-HTTP endpoints are deliberately absent. REVERSE-ENGINEERED / VERIFY-LIVE.
+var CopilotServableEndpoints = []string{
+	"/v1/messages", "/responses", "/chat/completions", "/v1/decisions",
+	"/v1/systemone", "/v1/images/generations", "/v1/images/edits",
+}
+
+// ValidateCopilotGitHubToken uses the token exchange as the probe: success is
+// Valid (PlanType is the seat sku), 401/403 Invalid, 404 (no seat)
+// NoEntitlement, anything else Unverifiable. Detail never contains the token.
+func ValidateCopilotGitHubToken(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, githubToken string) CredentialCheck {
+	ts, err := ExchangeCopilotToken(ctx, c, ep, h, githubToken)
+	switch {
+	case err == nil:
+		return CredentialCheck{Status: StatusValid, Detail: "credential accepted", PlanType: ts.PlanType}
+	case errors.Is(err, ErrAuthRejected):
+		return CredentialCheck{Status: StatusInvalid, Detail: "credential rejected"}
+	case errors.Is(err, ErrCopilotNoSeat):
+		return CredentialCheck{Status: StatusNoEntitlement, Detail: "GitHub account has no Copilot seat"}
+	default:
+		return CredentialCheck{Status: StatusUnverifiable, Detail: "could not verify credential"}
+	}
+}
+
+// DiscoverCopilotModels lists GET <apiHost>/models with the Copilot bearer. The
+// apiHost must pass ValidCopilotAPIHost, else nothing is sent and the answer is
+// DiscoveryUnverifiable (it cannot be verified, and the bearer must not leave).
+// A model is kept iff capabilities.type is chat, decisions or image, it offers at
+// least one CopilotServableEndpoints entry, and policy.state is absent or
+// "enabled". Endpoints is the servable subset in Copilot's order.
+func DiscoverCopilotModels(ctx context.Context, c *http.Client, apiHost, bearer string, h CopilotHeaders) ([]DiscoveredModel, DiscoveryStatus) {
+	host, ok := ValidCopilotAPIHost(apiHost)
+	if !ok {
+		return nil, DiscoveryUnverifiable
+	}
+	headers := h.Static()
+	headers["Authorization"] = authBearerPrefix + bearer
+	body, ok := fetchModelList(ctx, c, modelListSpec{url: host + "/models", headers: headers})
+	if !ok {
+		return nil, DiscoveryUnverifiable
+	}
+	return discoveryResult(parseCopilotModels(body))
+}
+
+func parseCopilotModels(body []byte) []DiscoveredModel {
+	var env struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	_ = json.Unmarshal(body, &env)
+	var out []DiscoveredModel
+	for _, raw := range env.Data {
+		var m struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Capabilities struct {
+				Type string `json:"type"`
+			} `json:"capabilities"`
+			Policy struct {
+				State string `json:"state"`
+			} `json:"policy"`
+			SupportedEndpoints []string `json:"supported_endpoints"`
+		}
+		_ = json.Unmarshal(raw, &m)
+		if m.ID == "" || (m.Policy.State != "" && m.Policy.State != "enabled") {
+			continue
+		}
+		switch m.Capabilities.Type {
+		case "chat", "decisions", "image":
+		default:
+			continue
+		}
+		var eps []string
+		for _, e := range m.SupportedEndpoints {
+			if slices.Contains(CopilotServableEndpoints, e) {
+				eps = append(eps, e)
+			}
+		}
+		if len(eps) == 0 {
+			continue
+		}
+		dm := newDiscoveredModel(m.ID, m.Name)
+		dm.Endpoints = eps
+		out = append(out, dm)
+	}
+	return out
+}
+
+// FetchCopilotUsage reads the premium-interaction quota with GET ep.UserURL and
+// the GitHub token (scheme "token"). Mapping: SpendUnit "credits", SpendLimit =
+// entitlement, SpendRemaining = remaining, SpendUsed = entitlement - remaining,
+// SpendUsedPct = 100 - percent_remaining, SpendResetAt = quota_reset_date_utc
+// (else quota_reset_date at 00:00 UTC), Overage / OverageUsed from
+// overage_permitted / overage_count, CreditStatus "unlimited" or by remaining.
+// The five-hour and weekly windows are unknown (-1). Numbers may be integers or
+// floats. REVERSE-ENGINEERED / VERIFY-LIVE.
+func FetchCopilotUsage(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, githubToken string) (OpenAISubscriptionUsage, DiscoveryStatus) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.UserURL, nil)
+	if err != nil {
+		return unknownOpenAISubscriptionUsage(), DiscoveryUnverifiable
+	}
+	for k, v := range h.Static() {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Authorization", "token "+githubToken)
+	req.Header.Set("Accept", "application/json")
+	status, body, err := sendCapped(withoutRedirects(c), req, maxUsageResponseBytes)
+	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return unknownOpenAISubscriptionUsage(), DiscoveryUnverifiable
+	}
+	usage, known := parseCopilotUsage(body)
+	if !known {
+		return unknownOpenAISubscriptionUsage(), DiscoveryUnverifiable
+	}
+	return usage, DiscoveryOK
+}
+
+func parseCopilotUsage(body []byte) (OpenAISubscriptionUsage, bool) {
+	var env struct {
+		Snapshots struct {
+			Premium *struct {
+				Entitlement      json.RawMessage `json:"entitlement"`
+				Remaining        json.RawMessage `json:"remaining"`
+				PercentRemaining json.RawMessage `json:"percent_remaining"`
+				OveragePermitted json.RawMessage `json:"overage_permitted"`
+				OverageCount     json.RawMessage `json:"overage_count"`
+				Unlimited        json.RawMessage `json:"unlimited"`
+			} `json:"premium_interactions"`
+		} `json:"quota_snapshots"`
+		ResetDate    string `json:"quota_reset_date"`
+		ResetDateUTC string `json:"quota_reset_date_utc"`
+	}
+	usage := unknownOpenAISubscriptionUsage()
+	if json.Unmarshal(body, &env) != nil || env.Snapshots.Premium == nil {
+		return usage, false
+	}
+	p := env.Snapshots.Premium
+	usage.SpendUnit = "credits"
+	ent, entOK := readJSONNumber(p.Entitlement)
+	rem, remOK := readJSONNumber(p.Remaining)
+	if entOK {
+		usage.SpendLimit = formatCopilotNumber(ent)
+	}
+	if remOK {
+		usage.SpendRemaining = formatCopilotNumber(rem)
+	}
+	if entOK && remOK {
+		usage.SpendUsed = formatCopilotNumber(ent - rem)
+	}
+	if pct, ok := readJSONNumber(p.PercentRemaining); ok && pct >= 0 {
+		usage.SpendUsedPct = math.Max(0, maxUsagePct-math.Min(pct, maxUsagePct))
+	}
+	if t, err := time.Parse(time.RFC3339, env.ResetDateUTC); err == nil {
+		t = t.UTC()
+		usage.SpendResetAt = &t
+	} else if t, err := time.Parse(time.DateOnly, env.ResetDate); err == nil {
+		usage.SpendResetAt = &t
+	}
+	var permitted *bool
+	if json.Unmarshal(p.OveragePermitted, &permitted) == nil && permitted != nil {
+		if *permitted {
+			usage.Overage = copilotOveragePermitted
+		} else {
+			usage.Overage = copilotOverageNotPermitted
+		}
+	}
+	if n, ok := readJSONNumber(p.OverageCount); ok && n >= 0 {
+		usage.OverageUsed = formatCopilotNumber(n)
+	}
+	var unlimited bool
+	_ = json.Unmarshal(p.Unlimited, &unlimited)
+	switch {
+	case unlimited:
+		usage.CreditStatus = creditStatusUnlimited
+	case remOK && rem > 0:
+		usage.CreditStatus = creditStatusHasCredits
+	case remOK:
+		usage.CreditStatus = creditStatusNone
+	}
+	known := entOK || remOK || usage.SpendUsedPct >= 0 || usage.CreditStatus != ""
+	return usage, known
+}
+
+// formatCopilotNumber renders a quota number without a trailing ".0".
+func formatCopilotNumber(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
