@@ -789,13 +789,6 @@ func usageProviderModel(target routing.Target, requested string) string {
 	return routing.InstanceBase(effectiveProviderModel(target, requested), target.Instance())
 }
 
-// recordUsage persists the usage_events row for a completed request and runs the
-// fire-and-forget epilogue (capture, opportunistic metrics, vendor usage scrape).
-// upstreamHeaders are the UPSTREAM provider response headers when available (the
-// native-passthrough path has resp.Header directly; the translate path reads them
-// off the request's capture sink), nil on an error path that never reached an
-// upstream. They are used ONLY for the best-effort vendor rate-limit scrape; a nil
-// value or a non-vendor target simply skips it.
 // copyFloatPtr answers a fresh pointer to *p's value, or nil for nil, so a
 // recorded row never aliases the usage it was built from.
 func copyFloatPtr(p *float64) *float64 {
@@ -806,6 +799,13 @@ func copyFloatPtr(p *float64) *float64 {
 	return &v
 }
 
+// recordUsage persists the usage_events row for a completed request and runs the
+// fire-and-forget epilogue (capture, opportunistic metrics, vendor usage scrape).
+// upstreamHeaders are the UPSTREAM provider response headers when available (the
+// native-passthrough path has resp.Header directly; the translate path reads them
+// off the request's capture sink), nil on an error path that never reached an
+// upstream. They are used ONLY for the best-effort vendor rate-limit scrape; a nil
+// value or a non-vendor target simply skips it.
 func (s *Server) recordUsage(start time.Time, token auth.Token, req inference.Request, target routing.Target, resp provider.Response, errorCode, status string, meta usageMeta, id string, capture *captureInput, upstreamHeaders http.Header) {
 	// Gateway-wide accounting convention: the stored usage event splits the prompt
 	// tokens into three DISJOINT buckets so they map cleanly onto Anthropic-style

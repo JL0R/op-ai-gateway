@@ -248,7 +248,8 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 		streamReader = io.TeeReader(httpResp.Body, rw)
 	}
 	st := &anthropicStreamState{tools: map[int]*anthropicStreamTool{}}
-	copilot := newCopilotStreamUsage(target)
+	copilot := newCopilotStreamUsage(target, httpResp.Body)
+	defer copilot.stop()
 	if err := c.scanStream(ctx, streamReader, st, emit, copilot); err != nil {
 		return err
 	}
@@ -277,11 +278,11 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 // A scanner error is mapped to the canonical provider error (ErrTimeout when ctx's
 // deadline elapsed, ErrUnavailable otherwise).
 //
-// A Copilot stream (copilot non-nil) is read on past message_stop to the end of
-// the body, bounded by the same scanner limits and ctx, for the copilot_usage
-// event Copilot sends around the terminal event; nothing after message_stop is
-// applied (Copilot's trailing [DONE] included). Every other stream stops reading
-// at message_stop, as before.
+// A Copilot stream (copilot non-nil) is read on past message_stop only while its
+// copilot_usage event has not been seen yet, and for at most copilotDrainDeadline
+// (copilotStreamUsage.readOn); nothing after message_stop is applied (Copilot's
+// trailing [DONE] included). Every other stream stops reading at message_stop, as
+// before.
 func (c *AnthropicClient) scanStream(ctx context.Context, r io.Reader, st *anthropicStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(r)
@@ -293,12 +294,17 @@ func (c *AnthropicClient) scanStream(ctx context.Context, r io.Reader, st *anthr
 		}
 		copilot.observe(data)
 		if st.stopped {
-			continue // only a Copilot drain reads past message_stop
+			// Only a Copilot drain reads past the terminal event; nothing after it
+			// is applied.
+			if copilot.readOn() {
+				continue
+			}
+			break
 		}
 		if err := st.apply(data, emit); err != nil {
 			return err
 		}
-		if st.stopped && !copilot.drains() {
+		if st.stopped && !copilot.readOn() {
 			break
 		}
 	}

@@ -20,7 +20,12 @@ const copilotEventMaxBytes = 64 << 10
 
 // copilotJSONBodyMaxBytes bounds the non-stream body copilotJSONFilter buffers
 // to strip its top-level copilot_usage. A larger body is relayed as it streams,
-// unchanged (and its stated cost is not read).
+// unchanged (and its stated cost is not read): availability over hygiene. Unlike
+// relayDecisionsResponse, which must rewrite its body and so refuses one past its
+// bound, this filter only removes an accounting field Copilot adds; failing a
+// complete, already-paid answer to keep that field from the caller would cost the
+// client far more than the field leaks. No Copilot one-shot answer seen comes near
+// the bound.
 const copilotJSONBodyMaxBytes = 16 << 20
 
 // copilotStreamFilter sits between a GitHub Copilot target's SSE body and the
@@ -129,7 +134,7 @@ func (f *copilotStreamFilter) finishEvent() []byte {
 	if f.dropDone && strings.TrimSpace(data) == "[DONE]" {
 		return nil
 	}
-	if !strings.Contains(data, provider.CopilotUsageField) {
+	if !provider.MayCarryCopilotUsage(data) {
 		return event
 	}
 	var obj map[string]json.RawMessage

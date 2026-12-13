@@ -146,7 +146,8 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 		streamReader = io.TeeReader(httpResp.Body, rw)
 	}
 	st := &openaiResponsesStreamState{tools: map[int]*openaiResponsesStreamTool{}}
-	copilot := newCopilotStreamUsage(target)
+	copilot := newCopilotStreamUsage(target, httpResp.Body)
+	defer copilot.stop()
 	if err := c.scanStream(ctx, streamReader, st, emit, copilot); err != nil {
 		return err
 	}
@@ -178,10 +179,11 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 // error is mapped to the canonical provider error (ErrTimeout when ctx's deadline
 // elapsed, ErrUnavailable otherwise).
 //
-// A Copilot stream (copilot non-nil) is read on past the terminal event to the end
-// of the body, bounded by the same scanner limits and ctx, for Copilot's
-// copilot_usage event; nothing after the terminal event is applied. Every other
-// stream stops reading at its terminal event, as before.
+// A Copilot stream (copilot non-nil) is read on past the terminal event only
+// while its copilot_usage event has not been seen yet, and for at most
+// copilotDrainDeadline (copilotStreamUsage.readOn); nothing after the terminal
+// event is applied. Every other stream stops reading at its terminal event, as
+// before.
 func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st *openaiResponsesStreamState, emit StreamEmit, copilot *copilotStreamUsage) error {
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(r)
@@ -193,12 +195,17 @@ func (c *OpenAIResponsesClient) scanStream(ctx context.Context, r io.Reader, st 
 		}
 		copilot.observe(data)
 		if st.stopped {
-			continue // only a Copilot drain reads past the terminal event
+			// Only a Copilot drain reads past the terminal event; nothing after it
+			// is applied.
+			if copilot.readOn() {
+				continue
+			}
+			break
 		}
 		if err := st.apply(data, emit); err != nil {
 			return err
 		}
-		if st.stopped && !copilot.drains() {
+		if st.stopped && !copilot.readOn() {
 			break
 		}
 	}

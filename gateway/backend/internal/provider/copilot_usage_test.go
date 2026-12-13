@@ -61,7 +61,9 @@ func TestParseCopilotUsage(t *testing.T) {
 }
 
 // TestCopilotUsageApplyTo: the stated cost always lands on the usage; the
-// tokens fill in only where the wire's own usage has none.
+// tokens fill in only when the wire reported no usage at all. A wire that did
+// is never touched -- in particular no cache count is added, so the fresh input
+// recordUsage derives (input - cached - written) is never reduced.
 func TestCopilotUsageApplyTo(t *testing.T) {
 	cu := CopilotUsage{InputTokens: 7, OutputTokens: 9, CacheReadTokens: 100, CacheWriteTokens: 20, CostUSD: 0.5}
 
@@ -75,61 +77,56 @@ func TestCopilotUsageApplyTo(t *testing.T) {
 		t.Fatalf("filled usage = %+v", empty)
 	}
 
-	wire := inference.Usage{InputTokens: 200, OutputTokens: 5, TotalTokens: 205}
-	cu.ApplyTo(&wire)
-	if wire.InputTokens != 200 || wire.OutputTokens != 5 || wire.TotalTokens != 205 {
-		t.Fatalf("wire tokens overwritten: %+v", wire)
-	}
-	if wire.CachedTokens != 100 || wire.CacheWriteTokens != 20 {
-		t.Fatalf("cache counts not added where the wire lacks them: %+v", wire)
-	}
-
-	// A wire that reports its own cache counts keeps them; a cache total larger
-	// than the wire's input is not added (it would break input >= cached).
-	own := inference.Usage{InputTokens: 50, OutputTokens: 5, TotalTokens: 55, CachedTokens: 10}
-	cu.ApplyTo(&own)
-	if own.CachedTokens != 10 || own.CacheWriteTokens != 0 {
-		t.Fatalf("wire cache counts replaced: %+v", own)
-	}
-	small := inference.Usage{InputTokens: 50, OutputTokens: 5, TotalTokens: 55}
-	cu.ApplyTo(&small)
-	if small.CachedTokens != 0 || small.CacheWriteTokens != 0 {
-		t.Fatalf("cache counts above the wire's input were added: %+v", small)
+	// An Anthropic-wire usage (canonical() already folded its cache counts into
+	// InputTokens) and an OpenAI-wire usage without cache counts: tokens kept
+	// exactly as the wire reported them, cost added.
+	for _, wire := range []inference.Usage{
+		{InputTokens: 200, OutputTokens: 5, TotalTokens: 205},
+		{InputTokens: 50, OutputTokens: 5, TotalTokens: 55, CachedTokens: 10},
+		{InputTokens: 0, OutputTokens: 5, TotalTokens: 5},
+	} {
+		got := wire
+		cu.ApplyTo(&got)
+		if got.VendorCostUSD == nil || *got.VendorCostUSD != 0.5 {
+			t.Fatalf("VendorCostUSD = %v, want 0.5", got.VendorCostUSD)
+		}
+		got.VendorCostUSD = nil
+		if got != wire {
+			t.Fatalf("wire usage %+v changed to %+v", wire, got)
+		}
 	}
 }
 
-// copilotTail is the bytes a stub writes after the protocol's terminal event:
-// Copilot's extra usage event.
-const copilotTail = "data: {\"copilot_usage\":" + copilotUsageSpikeCodex + "}\n\n"
+// copilotUsageEvent is Copilot's extra stream event carrying its usage.
+const copilotUsageEvent = "data: {\"copilot_usage\":" + copilotUsageSpikeCodex + "}\n\n"
 
-// terminalStreams are the three translate wires' minimal streams up to and
-// including their terminal event.
-var terminalStreams = map[string]struct {
+// translateWires are the three translate wires' minimal streams: body is
+// everything up to the terminal event, terminal the terminal event itself (chat:
+// the finish chunk is in body, [DONE] is the terminal).
+var translateWires = map[string]struct {
 	provider string
-	head     string
-	// after is what Copilot sends after copilotTail (Messages: [DONE]).
-	after string
+	body     string
+	terminal string
 }{
 	"anthropic": {
 		provider: routing.ProviderVendorAnthropic,
-		head: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n" +
+		body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n" +
 			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
 			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" +
 			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
-			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n" +
-			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-		after: "data: [DONE]\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n",
+		terminal: "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 	},
 	"responses": {
 		provider: routing.ProviderVendorOpenAISubscription,
-		head: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n" +
-			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}}\n\n",
+		body:     "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+		terminal: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":6,\"total_tokens\":18}}}\n\n",
 	},
 	"chat": {
 		provider: routing.ProviderVendorOpenAI,
-		head: "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
-			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n\n" +
-			"data: [DONE]\n\n",
+		body: "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6,\"total_tokens\":18}}\n\n",
+		terminal: "data: [DONE]\n\n",
 	},
 }
 
@@ -167,52 +164,93 @@ func streamFor(t *testing.T, wire string, target routing.Target) *inference.Usag
 	return completed
 }
 
+// holdingStub writes stream, flushes, and then -- when hold is set -- keeps the
+// connection open until the client goes away or the test ends, as a Copilot
+// host or a proxy that never closes the body would.
+func holdingStub(t *testing.T, stream string, hold bool) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+		w.(http.Flusher).Flush()
+		if !hold {
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // runs first: frees a held handler
+	return srv
+}
+
+// setCopilotDrainDeadline shortens or lengthens the post-terminal drain bound
+// for one test.
+func setCopilotDrainDeadline(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := copilotDrainDeadline
+	copilotDrainDeadline = d
+	t.Cleanup(func() { copilotDrainDeadline = prev })
+}
+
 // TestCopilotTranslateReadsUsageAfterTerminal: for a Copilot target each of the
-// three translate clients keeps reading past the terminal event to the end of
-// the body and carries Copilot's stated cost on the Completed usage. A
-// non-Copilot target still stops at the terminal event: its stub holds the
-// connection open after it, and the client returns anyway, without the cost.
+// three translate clients captures copilot_usage on either side of the
+// terminal event, and never makes the client wait on a body Copilot (or a
+// proxy) keeps open: reading stops once the terminal event and the usage have
+// both been seen, and a terminal event with no usage yet is followed only up to
+// copilotDrainDeadline. A non-Copilot target still stops at the terminal event.
 func TestCopilotTranslateReadsUsageAfterTerminal(t *testing.T) {
-	for wire, s := range terminalStreams {
-		t.Run(wire+"/copilot", func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.Copy(io.Discard, r.Body)
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, s.head+copilotTail+s.after)
-			}))
-			defer srv.Close()
-			target := routing.Target{Provider: s.provider, Endpoint: srv.URL, Model: "m", Vendor: routing.VendorGitHubCopilot, OpenAIPathPrefix: routing.OpenAIPathPrefixNone}
-			u := streamFor(t, wire, target)
-			if u == nil || u.VendorCostUSD == nil || *u.VendorCostUSD != 0.000105 {
-				t.Fatalf("Completed usage = %+v, want VendorCostUSD 0.000105", u)
-			}
-			if u.InputTokens != 12 || u.OutputTokens != 6 {
-				t.Fatalf("Completed usage tokens = %+v, want the wire's 12/6", u)
-			}
-		})
-		t.Run(wire+"/not-copilot", func(t *testing.T) {
-			release := make(chan struct{})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.Copy(io.Discard, r.Body)
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, s.head)
-				w.(http.Flusher).Flush()
-				// Held open: a client that reads past the terminal event blocks here
-				// until the test's own deadline.
-				select {
-				case <-release:
-				case <-r.Context().Done():
+	// Long enough that a case which should not wait for it fails the timing check.
+	const slow = 30 * time.Second
+	for wire, s := range translateWires {
+		for _, tc := range []struct {
+			name     string
+			stream   string
+			hold     bool
+			copilot  bool
+			deadline time.Duration
+			wantCost bool
+			within   time.Duration
+		}{
+			// Copilot closes the body: the usage after the terminal event is read.
+			{"after terminal, closed", s.body + s.terminal + copilotUsageEvent, false, true, slow, true, 2 * time.Second},
+			// (1) usage before the terminal event (the Messages spike order): done at
+			// the terminal event, the held body is not waited on.
+			{"before terminal, held", s.body + copilotUsageEvent + s.terminal, true, true, slow, true, 2 * time.Second},
+			// (2) usage right after the terminal event: captured, then done.
+			{"after terminal, held", s.body + s.terminal + copilotUsageEvent, true, true, slow, true, 2 * time.Second},
+			// (3) no usage and a held body: done at the drain deadline, no cost.
+			{"no usage, held", s.body + s.terminal, true, true, 200 * time.Millisecond, false, 2 * time.Second},
+			// (4) not Copilot: stops at the terminal event, the usage after it unread.
+			{"not copilot, held", s.body + s.terminal + copilotUsageEvent, true, false, slow, false, 2 * time.Second},
+		} {
+			t.Run(wire+"/"+tc.name, func(t *testing.T) {
+				setCopilotDrainDeadline(t, tc.deadline)
+				srv := holdingStub(t, tc.stream, tc.hold)
+				target := routing.Target{Provider: s.provider, Endpoint: srv.URL, Model: "m", OpenAIPathPrefix: routing.OpenAIPathPrefixNone}
+				if tc.copilot {
+					target.Vendor = routing.VendorGitHubCopilot
 				}
-				_, _ = io.WriteString(w, copilotTail+s.after)
-			}))
-			defer srv.Close()
-			defer close(release)
-			target := routing.Target{Provider: s.provider, Endpoint: srv.URL, Model: "m"}
-			u := streamFor(t, wire, target)
-			if u != nil && u.VendorCostUSD != nil {
-				t.Fatalf("non-Copilot target got a vendor cost %v", *u.VendorCostUSD)
-			}
-		})
+				began := time.Now()
+				u := streamFor(t, wire, target)
+				if took := time.Since(began); took > tc.within {
+					t.Fatalf("Completed after %v, want within %v", took, tc.within)
+				}
+				if u == nil || u.InputTokens != 12 || u.OutputTokens != 6 {
+					t.Fatalf("Completed usage = %+v, want the wire's 12/6", u)
+				}
+				switch {
+				case tc.wantCost && (u.VendorCostUSD == nil || *u.VendorCostUSD != 0.000105):
+					t.Fatalf("VendorCostUSD = %v, want 0.000105", u.VendorCostUSD)
+				case !tc.wantCost && u.VendorCostUSD != nil:
+					t.Fatalf("VendorCostUSD = %v, want nil", *u.VendorCostUSD)
+				}
+			})
+		}
 	}
 }
 

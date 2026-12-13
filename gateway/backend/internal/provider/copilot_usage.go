@@ -6,9 +6,11 @@ package provider
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/routing"
 	"strings"
+	"time"
 )
 
 // CopilotUsageField is the key under which GitHub Copilot states a request's
@@ -29,6 +31,13 @@ const CopilotUsageField = "copilot_usage"
 // an exactly representable 1e11 rounds once, so 10 500 000 nano-AIU is exactly
 // the float64 nearest 0.000105.
 const copilotNanoAIUPerUSD = 1e11
+
+// CopilotDrainTimeout bounds how long a translate scan keeps reading a Copilot
+// stream past its terminal event while waiting for copilot_usage.
+const CopilotDrainTimeout = 3 * time.Second
+
+// copilotDrainDeadline is CopilotDrainTimeout; tests shorten it.
+var copilotDrainDeadline = CopilotDrainTimeout
 
 // CopilotUsage is one copilot_usage object, read: the token counts its
 // token_details state per token type (summed over entries; unknown types are
@@ -71,28 +80,24 @@ func ParseCopilotUsage(raw json.RawMessage) (CopilotUsage, bool) {
 	return u, true
 }
 
-// ApplyTo lays the stated usage onto the wire's own: VendorCostUSD is always
-// set; the token counts only fill in what the wire lacks, since the protocol's
-// own usage stays authoritative for tokens. A dst with no input and no output
-// tokens takes all of Copilot's counts (InputTokens OpenAI-canonical, i.e. with
-// both cache buckets included). Otherwise the cache counts are added only when
-// the wire reported neither and they fit inside its input (input >= cached +
-// written is what recordUsage's split relies on).
+// ApplyTo lays the stated usage onto the wire's own. VendorCostUSD is always
+// set. The token counts are taken only when the wire reported no usage at all
+// (no input and no output tokens), with InputTokens OpenAI-canonical, i.e. with
+// both cache buckets included; a wire that reported usage is left exactly as it
+// is -- the protocol's own usage is authoritative for tokens, and adding cache
+// counts to it would shrink the fresh input recordUsage derives (an Anthropic
+// wire's canonical InputTokens already folds its cache counts in).
 func (u CopilotUsage) ApplyTo(dst *inference.Usage) {
 	cost := u.CostUSD
 	dst.VendorCostUSD = &cost
-	cache := int(u.CacheReadTokens + u.CacheWriteTokens)
-	switch {
-	case dst.InputTokens == 0 && dst.OutputTokens == 0:
-		dst.InputTokens = int(u.InputTokens) + cache
-		dst.OutputTokens = int(u.OutputTokens)
-		dst.CachedTokens = int(u.CacheReadTokens)
-		dst.CacheWriteTokens = int(u.CacheWriteTokens)
-		dst.TotalTokens = dst.InputTokens + dst.OutputTokens
-	case dst.CachedTokens == 0 && dst.CacheWriteTokens == 0 && cache > 0 && cache <= dst.InputTokens:
-		dst.CachedTokens = int(u.CacheReadTokens)
-		dst.CacheWriteTokens = int(u.CacheWriteTokens)
+	if dst.InputTokens != 0 || dst.OutputTokens != 0 {
+		return
 	}
+	dst.InputTokens = int(u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens)
+	dst.OutputTokens = int(u.OutputTokens)
+	dst.CachedTokens = int(u.CacheReadTokens)
+	dst.CacheWriteTokens = int(u.CacheWriteTokens)
+	dst.TotalTokens = dst.InputTokens + dst.OutputTokens
 }
 
 // isCopilotTarget reports whether target is a GitHub Copilot target, the one
@@ -101,10 +106,17 @@ func isCopilotTarget(target routing.Target) bool {
 	return target.Vendor == routing.VendorGitHubCopilot
 }
 
+// MayCarryCopilotUsage is the cheap pre-check shared by every reader of
+// Copilot's extras (the translate scans here, the passthrough filter in the
+// gateway): false means data has no copilot_usage key, and a JSON decode can be
+// skipped. A key spelled with JSON escapes is not recognized.
+func MayCarryCopilotUsage(data string) bool {
+	return strings.Contains(data, `"`+CopilotUsageField+`"`)
+}
+
 // copilotUsageInData reads the copilot_usage an SSE data payload carries, if any.
-// The substring test keeps every other event from a second JSON decode.
 func copilotUsageInData(data string) (CopilotUsage, bool) {
-	if !strings.Contains(data, `"`+CopilotUsageField+`"`) {
+	if !MayCarryCopilotUsage(data) {
 		return CopilotUsage{}, false
 	}
 	return copilotUsageInBody([]byte(data))
@@ -134,26 +146,54 @@ func applyCopilotBodyUsage(target routing.Target, body []byte, dst *inference.Us
 	}
 }
 
-// copilotStreamUsage is what a translate scan keeps of Copilot's stream extras:
-// the last copilot_usage seen. Its zero value holds none.
+// copilotStreamUsage is what a translate scan keeps of Copilot's stream extras
+// (the last copilot_usage seen), and the bound on reading for it past the
+// terminal event. A nil *copilotStreamUsage -- every non-Copilot stream -- makes
+// every method a no-op and the scan stop at the terminal event, as always.
 type copilotStreamUsage struct {
 	usage CopilotUsage
 	seen  bool
+	// body is closed by drainTimer when the post-terminal drain outlives
+	// copilotDrainDeadline, which ends the scanner's blocked Read.
+	body       io.Closer
+	drainTimer *time.Timer
 }
 
-// newCopilotStreamUsage answers the tracker for a Copilot target's stream, and
-// nil (every method a no-op) for any other target.
-func newCopilotStreamUsage(target routing.Target) *copilotStreamUsage {
+// newCopilotStreamUsage answers the tracker for a Copilot target's stream read
+// from body, and nil for any other target. The caller defers stop.
+func newCopilotStreamUsage(target routing.Target, body io.Closer) *copilotStreamUsage {
 	if !isCopilotTarget(target) {
 		return nil
 	}
-	return &copilotStreamUsage{}
+	return &copilotStreamUsage{body: body}
 }
 
-// drains reports whether the scan must read on past the protocol's terminal
-// event to the end of the body: only a Copilot stream, whose copilot_usage
-// event may follow it.
-func (c *copilotStreamUsage) drains() bool { return c != nil }
+// readOn is asked once the terminal event has been seen, before every further
+// read, and reports whether to keep reading. Copilot's copilot_usage event may
+// come on either side of the terminal event (Messages: before message_stop;
+// Responses: after response.completed), so a Copilot stream is read on only
+// while none has been seen yet, and then for at most copilotDrainDeadline: on
+// the first call a timer is armed that closes the body, so a host or proxy that
+// keeps the body open delays the client's final event by no more than that. Its
+// read error is the drain's end, not a failure (the answer is complete). Always
+// false for a non-Copilot stream.
+func (c *copilotStreamUsage) readOn() bool {
+	if c == nil || c.seen {
+		return false
+	}
+	if c.drainTimer == nil && c.body != nil {
+		body := c.body
+		c.drainTimer = time.AfterFunc(copilotDrainDeadline, func() { _ = body.Close() })
+	}
+	return true
+}
+
+// stop disarms the drain timer, if one was armed.
+func (c *copilotStreamUsage) stop() {
+	if c != nil && c.drainTimer != nil {
+		c.drainTimer.Stop()
+	}
+}
 
 // observe records the copilot_usage data carries, if any.
 func (c *copilotStreamUsage) observe(data string) {

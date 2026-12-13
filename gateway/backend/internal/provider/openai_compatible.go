@@ -736,11 +736,12 @@ func (c *OpenAICompatibleClient) completeStreamAttempt(ctx context.Context, targ
 	activity := StreamActivityFrom(ctx)
 	scanner := bufio.NewScanner(streamReader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	// A Copilot stream is read on past [DONE] to the end of the body (bounded by
-	// the same scanner limits and ctx) for Copilot's copilot_usage event, which may
-	// come on either side of it; nothing after [DONE] is applied. Every other
-	// stream stops reading at [DONE], as before.
-	copilot := newCopilotStreamUsage(target)
+	// A Copilot stream is read on past [DONE] only while its copilot_usage event,
+	// which may come on either side of it, has not been seen yet, and for at most
+	// copilotDrainDeadline (copilotStreamUsage.readOn); nothing after [DONE] is
+	// applied. Every other stream stops reading at [DONE], as before.
+	copilot := newCopilotStreamUsage(target, httpResp.Body)
+	defer copilot.stop()
 	done := false
 	for scanner.Scan() {
 		data, ok := streamLineData(strings.TrimSpace(scanner.Text()), activity)
@@ -748,15 +749,14 @@ func (c *OpenAICompatibleClient) completeStreamAttempt(ctx context.Context, targ
 			continue
 		}
 		copilot.observe(data)
-		if done {
-			continue
-		}
 		if data == "[DONE]" {
-			if !copilot.drains() {
-				break
-			}
 			done = true
-			continue
+		}
+		if done {
+			if copilot.readOn() {
+				continue
+			}
+			break
 		}
 		retryable, err := applyStreamChunk(data, st, emit)
 		if err != nil {
