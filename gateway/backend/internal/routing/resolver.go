@@ -319,14 +319,24 @@ type Target struct {
 	// vendorAccountTarget and every self-hosted target.
 	Subscription bool
 	// VendorDecisionModel marks the target of a DECISION request for a vendor
-	// decision model (IsVendorDecisionModel: an OpenAI api-key account's
-	// gpt-6-luna, ADR-100). A vendor target has no mapping and so no capability
-	// rows; this mark is where the gateway's decisionVerdicts reads its one
-	// verdict from (decision_openai yes, decision no). Only vendorAccountModelTarget
+	// row that answers OpenAI Decisions natively (IsVendorOpenAIDecisionsModel:
+	// an OpenAI api-key account's gpt-6-luna, ADR-100, or a GitHub Copilot
+	// /v1/decisions row). A vendor target has no mapping and so no capability
+	// rows; this mark is where the gateway's decisionVerdicts reads its
+	// decision_openai verdict from (VendorSystemOneModel below is the decision
+	// one). Only vendorAccountModelTarget
 	// sets it, and only for a decision request (isVendorDecisionRequest), so a
 	// chat request for the same model keeps its target unchanged; false on every
 	// other target.
 	VendorDecisionModel bool
+	// VendorSystemOneModel is VendorDecisionModel's System One twin: it marks
+	// the target of a DECISION request for a vendor row that answers System One
+	// natively (IsVendorSystemOneModel: a GitHub Copilot row whose endpoints
+	// name /v1/systemone). decisionVerdicts reads it as the decision verdict,
+	// as it reads VendorDecisionModel as the decision_openai one. Only
+	// vendorAccountModelTarget sets it, and only for a decision request; false
+	// on every other target.
+	VendorSystemOneModel bool
 	// DecisionEmulated marks the target of a DECISION request served by an
 	// opted-in OpenAI subscription account through its chat model (#380,
 	// withVendorDecisionEmulation: account DecisionEmulation and token
@@ -1233,7 +1243,8 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 //     verdicts, so such a request skips the branch entirely. The ONE opt-in is a
 //     decision request (isVendorDecisionRequest: the decisions flavor with
 //     exactly [any_decision], ADR-100), and for it only an OpenAI api-key
-//     account's decision models are considered (IsVendorDecisionModel) or, with
+//     account's or a GitHub Copilot account's decision models are considered
+//     (IsVendorDecisionModel) or, with
 //     both opt-ins, an OpenAI subscription account by emulation (#380,
 //     isVendorDecisionEmulationAccount), so an Anthropic, Gemini or
 //     OpenAI-compatible account, or a subscription account without both
@@ -1304,7 +1315,7 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 // TokenVendorPrefix afterwards; the group step needs no token prefix per
 // member). token is read for one thing only, its decision-emulation opt-in.
 // decision is isVendorDecisionRequest for the request; for a decision request
-// only an OpenAI api-key account (isVendorDecisionAccount) or an OpenAI
+// only an OpenAI api-key or GitHub Copilot account (isVendorDecisionAccount) or an OpenAI
 // subscription account emulating decisions for this token
 // (isVendorDecisionEmulationAccount) serves, the model row then decides
 // (vendorAccountModelTarget).
@@ -1338,8 +1349,9 @@ func (r *Resolver) vendorAccountUsable(acc VendorAccount, token auth.Token, apiF
 	// both dialects and are unaffected: translate, apart from an OpenAI api_key
 	// account's openai_responses passthrough.)
 	//
-	// A decision request (ADR-100) is served by an OpenAI api-key account, the
-	// one vendor backend with an OpenAI /v1/decisions, or by an OpenAI
+	// A decision request (ADR-100) is served by an OpenAI api-key account, a
+	// GitHub Copilot account (whose decision rows answer /v1/decisions or
+	// /v1/systemone; isVendorDecisionAccount), or by an OpenAI
 	// subscription account emulating decisions for this token (#380, both
 	// opt-ins). It is decided here, before the flavor guard (its coarse flavor is
 	// decisions, never openai) and before the model read, so no other account is
@@ -1423,7 +1435,9 @@ func (r *Resolver) routableVendorAccounts(ctx context.Context, token auth.Token)
 // sealed OAuth token. An api_key account builds a target, except a preset-vendor
 // one (OpenAI-compatible or native Gemini) with no stored root URL, which fails
 // closed the same way. A decision request (isVendorDecisionRequest) builds one
-// only for a decision model (IsVendorDecisionModel), with the decision route
+// only for a decision model: a GitHub Copilot decision row with its own route
+// (copilotDecisionTarget), an OpenAI api-key account's decision model
+// (IsVendorDecisionModel) with the decision route
 // (withVendorDecisionRoute), or -- on an OpenAI subscription account emulating
 // decisions for token (isVendorDecisionEmulationAccount, #380) -- for a row
 // whose upstream is an OpenAI Decisions model, with the emulated route
@@ -1432,6 +1446,10 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 	if isVendorDecisionRequest(req, apiFlavor) {
 		// A decision request builds a target for a decision model only, and fails
 		// closed for every other row (the caller then tries the next account).
+		// A Copilot row's endpoints pick its decision route (copilotDecisionTarget).
+		if IsCopilotVendor(acc.Vendor) {
+			return copilotDecisionTarget(acc, m, req.Model, apiFlavor)
+		}
 		if IsVendorDecisionModel(acc, m) {
 			return withVendorDecisionRoute(vendorAccountTarget(acc, m, req.Model, apiFlavor, req.APIFlavor)), true
 		}

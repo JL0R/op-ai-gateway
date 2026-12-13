@@ -341,7 +341,10 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 // request the resolver opts into the vendor path (ADR-100), and such a model is
 // served by either decision endpoint, so it is a redirect candidate for both.
 // capableNames cannot see it, because it folds mapping views and a vendor model
-// has none. Every other flavor or list adds nothing, as the resolver serves
+// has none. That holds for a GitHub Copilot decision row too: a /v1/decisions
+// row serves /v1/systemone by translation and a /v1/systemone row serves
+// /v1/decisions by translation (routing's copilotDecisionTarget), so either is
+// a candidate for both endpoints. Every other flavor or list adds nothing, as the resolver serves
 // none of them from a vendor account. Like the listing's flags
 // (overlayVendorDecisionFlags) it is ORed in, also for a name a self-hosted
 // model shares.

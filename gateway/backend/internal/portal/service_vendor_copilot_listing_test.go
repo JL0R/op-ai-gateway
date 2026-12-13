@@ -70,3 +70,64 @@ func TestCopilotListingParity(t *testing.T) {
 		t.Error("gpt-5.3-codex missing under anthropic")
 	}
 }
+
+// TestCopilotDecisionListing: the two Copilot decision rows are listed under
+// the decisions flavor only (the shared per-row rule), both carry the
+// decision flag (each has a System One route: passthrough on the /v1/systemone
+// row, translate on the /v1/decisions row), and decision_openai -- the native
+// /v1/decisions verdict -- is set on the /v1/decisions row only. Both are
+// redirect candidates for either decision endpoint, as the resolver serves
+// each on both.
+func TestCopilotDecisionListing(t *testing.T) {
+	e := newVendorListingEnv(t)
+	acc := routing.VendorAccount{
+		ID: "acc_cop", OwnerUserID: grantOwner, Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+		Name: "cop", Status: routing.VendorAccountStatusActive, OAuthTokens: "enc:oauth-cop", CreatedAt: e.now, UpdatedAt: e.now,
+	}
+	if err := e.routes.CreateVendorAccount(e.ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	rows := []routing.VendorAccountModel{
+		{AccountID: acc.ID, GatewayModel: "gpt-6-luna-decisions", UpstreamModel: "gpt-6-luna-decisions", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointDecisions}},
+		{AccountID: acc.ID, GatewayModel: "microsoft-decision-1-1", UpstreamModel: "microsoft-decision-1-1", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointSystemOne}},
+		{AccountID: acc.ID, GatewayModel: "gpt-5.3-codex", UpstreamModel: "gpt-5.3-codex", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointResponses}},
+	}
+	if err := e.routes.SetVendorAccountModels(e.ctx, acc.ID, rows); err != nil {
+		t.Fatal(err)
+	}
+	principal := userPrincipal(grantOwner)
+	for _, m := range rows[:2] {
+		if got := e.flavorsOf(principal, m.GatewayModel); !slices.Equal(got, []string{routing.APIFlavorDecisions}) {
+			t.Errorf("%s flavors = %v, want [decisions]", m.GatewayModel, got)
+		}
+	}
+	want := map[string][2]bool{
+		"gpt-6-luna-decisions":   {true, true},
+		"microsoft-decision-1-1": {true, false},
+		"gpt-5.3-codex":          {false, false},
+	}
+	for _, m := range e.svc.Models(e.ctx, principal).Data {
+		flags, ok := want[m.ID]
+		if !ok {
+			continue
+		}
+		delete(want, m.ID)
+		if m.Decision != flags[0] || m.DecisionOpenAI != flags[1] {
+			t.Errorf("%s decision/decision_openai = %v/%v, want %v/%v", m.ID, m.Decision, m.DecisionOpenAI, flags[0], flags[1])
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("Models() misses %v", want)
+	}
+	for _, flavor := range []string{routing.APIFlavorOpenAIDecisions, routing.APIFlavorDecisions} {
+		offering := e.svc.ModelOfferingFor(e.ctx, principal, flavor, []string{routing.CapabilityAnyDecision})
+		for _, name := range []string{"gpt-6-luna-decisions", "microsoft-decision-1-1"} {
+			if _, ok := offering.Capable[name]; !ok {
+				t.Errorf("%s: %s not a redirect candidate", flavor, name)
+			}
+		}
+		if _, ok := offering.Capable["gpt-5.3-codex"]; ok {
+			t.Errorf("%s: the chat row is a decision redirect candidate", flavor)
+		}
+	}
+}

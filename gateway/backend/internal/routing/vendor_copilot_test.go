@@ -346,3 +346,150 @@ func TestResolveVendorGroupAllCopilotMembersExhausted(t *testing.T) {
 		t.Fatalf("Resolve = %+v, %v, want ErrNoModelRoute", target, err)
 	}
 }
+
+// The two Copilot decision rows the live catalog lists: one answering OpenAI
+// Decisions (/v1/decisions), one answering System One (/v1/systemone).
+func copilotDecisionRows(accountID string) []VendorAccountModel {
+	return []VendorAccountModel{
+		{AccountID: accountID, GatewayModel: "gpt-6-luna-decisions", UpstreamModel: "gpt-6-luna-decisions", APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointDecisions}},
+		{AccountID: accountID, GatewayModel: "microsoft-decision-1-1", UpstreamModel: "microsoft-decision-1-1", APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointSystemOne}},
+	}
+}
+
+// TestCopilotDecisionTargets: a decision request (either endpoint's flavor) for
+// a Copilot decision row builds the Copilot target with the row's route. The
+// /v1/decisions row passes OpenAI Decisions through and translates System One
+// to it (withVendorDecisionRoute); the /v1/systemone row passes System One
+// through and translates OpenAI Decisions to it (ADR-098's translator). Both
+// sit on the OpenAI-compatible client with no path prefix and carry the Copilot
+// common fields; the verdict marks say which wire the row answers natively.
+func TestCopilotDecisionTargets(t *testing.T) {
+	rows := copilotDecisionRows("acc_cop")
+	cases := []struct {
+		name                 string
+		row                  VendorAccountModel
+		wantDecisions        EndpointMode
+		wantSystemOne        EndpointMode
+		wantDecisionModel    bool
+		wantSystemOneModel   bool
+		wantDecisionsRoute   EndpointMode
+		wantSystemOneRoute   EndpointMode
+		wantRoutesForVerdict bool
+	}{
+		{"decisions row", rows[0], EndpointModePassthrough, EndpointModeTranslate, true, false, EndpointModePassthrough, EndpointModeTranslate, true},
+		{"systemone row", rows[1], EndpointModeTranslate, EndpointModePassthrough, false, true, EndpointModeTranslate, EndpointModePassthrough, true},
+	}
+	for _, tc := range cases {
+		for _, flavor := range decisionFlavors {
+			t.Run(tc.name+"/"+flavor, func(t *testing.T) {
+				target, ok := vendorAccountModelTarget(copilotTestAccount(), tc.row, ownerToken(), decisionRequest(tc.row.GatewayModel, flavor), NormalizeAPIFlavor(flavor))
+				if !ok {
+					t.Fatal("vendorAccountModelTarget ok = false, want the Copilot decision target")
+				}
+				if target.Provider != ProviderVendorOpenAI || target.OpenAIPathPrefix != OpenAIPathPrefixNone {
+					t.Errorf("Provider/OpenAIPathPrefix = %q/%q, want %q/%q", target.Provider, target.OpenAIPathPrefix, ProviderVendorOpenAI, OpenAIPathPrefixNone)
+				}
+				if !target.Subscription || target.Vendor != VendorGitHubCopilot || target.VendorAccountID != "acc_cop" || target.APIToken != "" || target.Endpoint != "" || target.Masquerade != "" {
+					t.Errorf("common fields wrong: %+v", target)
+				}
+				if target.ExtraHeaders["Copilot-Integration-Id"] == "" || len(target.ExtraHeaders) != 5 {
+					t.Errorf("ExtraHeaders = %v, want the five static Copilot headers", target.ExtraHeaders)
+				}
+				if target.ProviderModel != tc.row.UpstreamModel || target.Model != tc.row.GatewayModel {
+					t.Errorf("Model/ProviderModel = %q/%q, want %q/%q", target.Model, target.ProviderModel, tc.row.GatewayModel, tc.row.UpstreamModel)
+				}
+				if !slices.Equal(target.APIFlavors, []string{APIFlavorDecisions}) {
+					t.Errorf("APIFlavors = %v, want [decisions]", target.APIFlavors)
+				}
+				if target.DecisionsMode != tc.wantDecisions || target.SystemOneMode != tc.wantSystemOne {
+					t.Errorf("DecisionsMode/SystemOneMode = %q/%q, want %q/%q", target.DecisionsMode, target.SystemOneMode, tc.wantDecisions, tc.wantSystemOne)
+				}
+				if target.VendorDecisionModel != tc.wantDecisionModel || target.VendorSystemOneModel != tc.wantSystemOneModel {
+					t.Errorf("VendorDecisionModel/VendorSystemOneModel = %v/%v, want %v/%v", target.VendorDecisionModel, target.VendorSystemOneModel, tc.wantDecisionModel, tc.wantSystemOneModel)
+				}
+				if target.DecisionEmulated {
+					t.Error("DecisionEmulated = true, want a native route")
+				}
+				// The gateway's post-resolve route over the target's own modes and
+				// verdict marks settles to the row's route on both endpoints.
+				kind := target.EffectiveKind()
+				if route, ok := EffectiveDecisionsRoute(kind, target.DecisionsMode, target.VendorSystemOneModel, target.VendorDecisionModel); route != tc.wantDecisionsRoute || ok != tc.wantRoutesForVerdict {
+					t.Errorf("EffectiveDecisionsRoute = %q/%v, want %q/true", route, ok, tc.wantDecisionsRoute)
+				}
+				if route, ok := EffectiveSystemOneRoute(kind, target.SystemOneMode, target.VendorSystemOneModel, target.VendorDecisionModel); route != tc.wantSystemOneRoute || ok != tc.wantRoutesForVerdict {
+					t.Errorf("EffectiveSystemOneRoute = %q/%v, want %q/true", route, ok, tc.wantSystemOneRoute)
+				}
+			})
+		}
+	}
+	// A chat request for a decision row builds no target, and a decision request
+	// for a chat row builds none either.
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), rows[0], ownerToken(), inference.Request{Model: rows[0].GatewayModel, APIFlavor: "openai_chat_completions"}, APIFlavorOpenAI); ok {
+		t.Error("a chat request for the decisions row built a target")
+	}
+	chat := VendorAccountModel{GatewayModel: "gpt-5.3-codex", UpstreamModel: "gpt-5.3-codex", Endpoints: []string{CopilotEndpointResponses}}
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), chat, ownerToken(), decisionRequest(chat.GatewayModel, APIFlavorOpenAIDecisions), APIFlavorDecisions); ok {
+		t.Error("a decision request for a chat row built a target")
+	}
+}
+
+// TestCopilotDecisionRowServedFlavors: the shared per-row rule lists a decision
+// row under the decisions flavor only, and the decision-model predicates read
+// the same endpoints.
+func TestCopilotDecisionRowServedFlavors(t *testing.T) {
+	acc := copilotTestAccount()
+	rows := copilotDecisionRows(acc.ID)
+	for _, m := range rows {
+		if got := CopilotRowServedFlavors(m); !slices.Equal(got, []string{APIFlavorDecisions}) {
+			t.Errorf("CopilotRowServedFlavors(%s) = %v, want [decisions]", m.GatewayModel, got)
+		}
+		if !IsVendorDecisionModel(acc, m) {
+			t.Errorf("IsVendorDecisionModel(%s) = false, want true", m.GatewayModel)
+		}
+	}
+	if IsVendorSystemOneModel(acc, rows[0]) || !IsVendorSystemOneModel(acc, rows[1]) {
+		t.Error("IsVendorSystemOneModel must be true for the /v1/systemone row only")
+	}
+	chat := VendorAccountModel{UpstreamModel: "gpt-6-luna", Endpoints: []string{CopilotEndpointResponses}}
+	if IsVendorDecisionModel(acc, chat) || IsVendorSystemOneModel(acc, chat) {
+		t.Error("a Copilot chat row named like the OpenAI decision model is not a decision model")
+	}
+	// Endpoints decide only for Copilot: an OpenAI api-key row carrying them is
+	// still judged by the allowlist.
+	oai := VendorAccount{ID: "acc_oai", Vendor: VendorOpenAI, AuthType: VendorAuthAPIKey, Status: VendorAccountStatusActive}
+	if IsVendorDecisionModel(oai, rows[1]) || IsVendorSystemOneModel(oai, rows[1]) {
+		t.Error("a non-Copilot row became a decision model by its endpoints")
+	}
+}
+
+// TestCopilotDecisionRequestAdmitted: a decision request reaches a Copilot
+// account's decision rows end to end through Resolve, while an OpenAI
+// subscription account without the emulation opt-ins is still refused.
+func TestCopilotDecisionRequestAdmitted(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	acc := copilotTestAccount()
+	acc.CreatedAt, acc.UpdatedAt = now, now
+	must(t, store.CreateVendorAccount(ctx, acc))
+	must(t, store.SetVendorAccountModels(ctx, acc.ID, copilotDecisionRows(acc.ID)))
+	seedDecisionVendorAccount(t, store, now, "acc_openai_sub", VendorOpenAI, VendorAuthSubscription, "", vendorDecisionModel)
+	resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+
+	for _, model := range []string{"gpt-6-luna-decisions", "microsoft-decision-1-1"} {
+		for _, flavor := range decisionFlavors {
+			target, err := resolver.Resolve(ctx, ownerToken(), decisionRequest(model, flavor))
+			if err != nil {
+				t.Fatalf("Resolve(%s, %s) = %v, want the Copilot decision target", model, flavor, err)
+			}
+			if target.Vendor != VendorGitHubCopilot || target.VendorAccountID != acc.ID || !slices.Contains(target.APIFlavors, APIFlavorDecisions) {
+				t.Fatalf("Resolve(%s, %s) = %+v, want the Copilot decision target", model, flavor, target)
+			}
+		}
+	}
+	for _, flavor := range decisionFlavors {
+		if target, err := resolver.Resolve(ctx, ownerToken(), decisionRequest(vendorDecisionModel, flavor)); !errors.Is(err, ErrNoModelRoute) {
+			t.Fatalf("Resolve(%s, OpenAI subscription) = %+v, %v; want ErrNoModelRoute without emulation", flavor, target, err)
+		}
+	}
+}

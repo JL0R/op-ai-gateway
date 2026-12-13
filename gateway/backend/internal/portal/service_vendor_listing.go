@@ -239,7 +239,9 @@ func vendorGroupMemberListable(g routing.VendorAccountGroup, acc routing.VendorA
 //     decisions flavor (vendorModelServedFlavors): the resolver routes a chat
 //     request for it exactly as for any other model of the account, and opts a
 //     decision request into the vendor path for it, so each of those flavors is
-//     routable and advertised.
+//     routable and advertised. A GitHub Copilot decision row (a /v1/decisions
+//     or /v1/systemone endpoint) is listed under the decisions flavor alone
+//     (routing.CopilotRowServedFlavors).
 //
 // A name several accounts serve is advertised under the UNION of the dialects they
 // serve it on, because the resolver chooses an account per (name, dialect), not per
@@ -266,28 +268,64 @@ func vendorGroupMemberListable(g routing.VendorAccountGroup, acc routing.VendorA
 // resolver). The listing overlay uses the map either way (fail-open); the alias
 // derivation refuses an incomplete one (fail-closed).
 func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (sets map[string]map[string]struct{}, loaded bool) {
+	listing, loaded := s.vendorModelListing(ctx, token)
+	return listing.flavors, loaded
+}
+
+// vendorListing is one read of the principal's vendor models for the
+// listings: flavors is vendorModelFlavorSets's per-name flavor set, and
+// decisionOpenAI the names listed under the decisions flavor whose row answers
+// OpenAI Decisions natively (vendorModelDecisionOpenAI), the source of their
+// DecisionOpenAI flag (overlayVendorDecisionFlags). Both are nil exactly when
+// no vendor model was read.
+type vendorListing struct {
+	flavors        map[string]map[string]struct{}
+	decisionOpenAI map[string]bool
+}
+
+// vendorModelListing is vendorModelFlavorSets with the per-name native
+// /v1/decisions verdict beside the flavor sets, from the same one vendor store
+// read (the flag cannot be derived from a name's flavor set: a Copilot
+// /v1/systemone row and a /v1/decisions row both list under decisions).
+// loaded is vendorModelFlavorSets's.
+func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (listing vendorListing, loaded bool) {
 	owned, loaded := s.ownVendorAccountModels(ctx, token)
 	if owned == nil {
-		return nil, loaded
+		return vendorListing{}, loaded
 	}
-	out := make(map[string]map[string]struct{})
+	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool)}
 	for _, am := range owned {
 		for _, m := range am.Models {
 			flavors := vendorModelServedFlavors(am.Account, m, token)
 			if len(flavors) == 0 {
 				continue // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
 			}
-			set := out[m.GatewayModel]
+			set := listing.flavors[m.GatewayModel]
 			if set == nil {
 				set = make(map[string]struct{}, len(flavors))
-				out[m.GatewayModel] = set
+				listing.flavors[m.GatewayModel] = set
 			}
 			for _, f := range flavors {
 				set[f] = struct{}{}
 			}
+			if vendorModelDecisionOpenAI(am.Account, m, token) {
+				listing.decisionOpenAI[m.GatewayModel] = true
+			}
 		}
 	}
-	return out, loaded
+	return listing, loaded
+}
+
+// vendorModelDecisionOpenAI is the listing's DecisionOpenAI verdict of model m
+// of account acc for token: the row answers POST /v1/decisions natively
+// (routing.IsVendorOpenAIDecisionsModel: an OpenAI api-key account's decision
+// model, a GitHub Copilot /v1/decisions row), or the account emulates
+// decisions on it for this token (routing.IsVendorDecisionEmulationModel,
+// #380), which has always listed both decision flags. A Copilot /v1/systemone
+// row answers System One natively and /v1/decisions only by translation, so it
+// is not.
+func vendorModelDecisionOpenAI(acc routing.VendorAccount, m routing.VendorAccountModel, token auth.Token) bool {
+	return routing.IsVendorOpenAIDecisionsModel(acc, m) || routing.IsVendorDecisionEmulationModel(acc, m, token)
 }
 
 // vendorDashboardRoutes is the dashboard half of the vendor overlay: one row per
@@ -326,7 +364,9 @@ func (s *Service) vendorDashboardRoutes(ctx context.Context, token auth.Token) [
 }
 
 // vendorModelServedFlavors is the flavors model m of account acc is listed
-// under for token: its account's dialects (vendorAccountServedFlavors), plus
+// under for token. A GitHub Copilot row is listed by its own endpoints
+// (routing.CopilotRowServedFlavors: chat dialects, and decisions for a
+// /v1/decisions or /v1/systemone row). Any other row: its account's dialects (vendorAccountServedFlavors), plus
 // the decisions flavor for a decision model (routing.IsVendorDecisionModel,
 // served by /v1/decisions via passthrough and by /v1/systemone via translate,
 // ADR-100) and for a model the account emulates decisions on for this token
@@ -362,19 +402,24 @@ func vendorAccountServedFlavors(acc routing.VendorAccount) []string {
 // overlayVendorDecisionFlags sets the Decision and DecisionOpenAI listing flags
 // of the vendor decision models in vendor (the names it lists under the
 // decisions flavor, vendorModelServedFlavors) as their route implies (ADR-100):
-// /v1/decisions passes through to the vendor (decision_openai) and
-// /v1/systemone translates to it (decision). The flags are ORed in: a name a
-// self-hosted model shares is a decision model of the vendor too, and under
-// vendor_first the vendor serves it, so it is listed as one. The offering's
-// Capable makes the same choice (addVendorDecisionCandidates), so the listing
-// and the redirect agree.
-func overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn map[string]bool, vendor map[string]map[string]struct{}) {
-	for name, flavors := range vendor {
+// every such name has a System One route (decision) -- passed through to a
+// Copilot /v1/systemone row, translated to an OpenAI Decisions row, or
+// emulated -- and DecisionOpenAI is the native /v1/decisions verdict
+// (vendor.decisionOpenAI, vendorModelDecisionOpenAI), so a Copilot
+// /v1/systemone row, which serves /v1/decisions only by translation, does not
+// carry it. The flags are ORed in: a name a self-hosted model shares is a
+// decision model of the vendor too, and under vendor_first the vendor serves
+// it, so it is listed as one. The offering's Capable makes the same choice
+// (addVendorDecisionCandidates), so the listing and the redirect agree.
+func overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn map[string]bool, vendor vendorListing) {
+	for name, flavors := range vendor.flavors {
 		if _, ok := flavors[routing.APIFlavorDecisions]; !ok {
 			continue
 		}
 		decisionOn[name] = true
-		decisionOpenAIOn[name] = true
+		if vendor.decisionOpenAI[name] {
+			decisionOpenAIOn[name] = true
+		}
 	}
 }
 

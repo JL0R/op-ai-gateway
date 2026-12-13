@@ -3609,15 +3609,17 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// listing fails open), the derivation also takes vendorLoaded and fails
 			// closed when the set is incomplete.
 			var (
-				generated map[string]claudeAlias
-				vendor    map[string]map[string]struct{}
+				generated     map[string]claudeAlias
+				vendor        map[string]map[string]struct{}
+				vendorListing vendorListing
 			)
 			if suppress {
 				var (
 					diagnostics  []string
 					vendorLoaded bool
 				)
-				vendor, vendorLoaded = s.vendorModelFlavorSets(ctx, token)
+				vendorListing, vendorLoaded = s.vendorModelListing(ctx, token)
+				vendor = vendorListing.flavors
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)
@@ -3723,7 +3725,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			if suppress {
 				// The vendor decision models' Decision/DecisionOpenAI flags come from
 				// their route, not from a mapping's capability rows.
-				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendor)
+				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendorListing)
 				overlayVendorModels(flavors, vendor)
 			}
 			ids := make([]string, 0, len(flavors))

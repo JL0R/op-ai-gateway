@@ -45,14 +45,27 @@ func CopilotStaticHeaders() map[string]string {
 // CopilotRowServedFlavors is the one rule the resolver and the model listing
 // share for the flavors a Copilot model row is served under. A row with any
 // chat endpoint (messages, responses, chat completions) serves both inbound
-// dialects, the other one by translation; decision and image endpoints add
-// their own flavors. A row with no servable endpoint serves nothing.
+// dialects, the other one by translation; a decision endpoint (/v1/decisions
+// or /v1/systemone) adds the decisions flavor, under which both decision
+// endpoints are served, the other one by translation (copilotDecisionTarget);
+// image endpoints add their own flavors. A row with no servable endpoint
+// serves nothing.
 func CopilotRowServedFlavors(m VendorAccountModel) []string {
 	var flavors []string
 	if copilotHasChatEndpoint(m) {
 		flavors = append(flavors, APIFlavorOpenAI, APIFlavorAnthropic)
 	}
+	if copilotHasDecisionEndpoint(m) {
+		flavors = append(flavors, APIFlavorDecisions)
+	}
 	return flavors
+}
+
+// copilotHasDecisionEndpoint reports whether a Copilot row answers either
+// decision wire natively. It reads the same endpoints IsVendorDecisionModel
+// does for a Copilot account, so the listing and the resolver agree.
+func copilotHasDecisionEndpoint(m VendorAccountModel) bool {
+	return slices.Contains(m.Endpoints, CopilotEndpointDecisions) || slices.Contains(m.Endpoints, CopilotEndpointSystemOne)
 }
 
 func copilotHasChatEndpoint(m VendorAccountModel) bool {
@@ -80,20 +93,8 @@ func copilotChatWire(m VendorAccountModel) string {
 // is the account's, substituted at dispatch. ok is false for a row with no
 // chat endpoint (copilotChatWire, the rule the listing shares).
 func copilotChatTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor, fineFlavor string) (Target, bool) {
-	t := Target{
-		RouteID:                     vendorRoutePrefix + acc.ID + ":" + model,
-		Model:                       model,
-		ProviderModel:               m.UpstreamModel,
-		Timeout:                     vendorAccountDefaultTimeout,
-		APIFlavor:                   apiFlavor,
-		Vendor:                      VendorGitHubCopilot,
-		VendorAccountID:             acc.ID,
-		VendorAccountOwnerUserID:    acc.OwnerUserID,
-		VendorShareUsageWithMembers: acc.ShareUsageWithMembers,
-		Subscription:                true,
-		ExtraHeaders:                CopilotStaticHeaders(),
-		APIFlavors:                  []string{APIFlavorOpenAI, APIFlavorAnthropic},
-	}
+	t := copilotCommonTarget(acc, m, model, apiFlavor)
+	t.APIFlavors = []string{APIFlavorOpenAI, APIFlavorAnthropic}
 	switch copilotChatWire(m) {
 	case CopilotEndpointMessages:
 		t.Provider = ProviderVendorAnthropic
@@ -110,6 +111,59 @@ func copilotChatTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor
 		t.OpenAIPathPrefix = OpenAIPathPrefixNone
 	default:
 		return Target{}, false
+	}
+	return t, true
+}
+
+// copilotCommonTarget is the part every Copilot target shares: the route and
+// model names, the account's attribution, the subscription mark (the bearer and
+// the API host are resolved at dispatch) and the static Copilot headers. No
+// Endpoint, no APIToken, no masquerade.
+func copilotCommonTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor string) Target {
+	return Target{
+		RouteID:                     vendorRoutePrefix + acc.ID + ":" + model,
+		Model:                       model,
+		ProviderModel:               m.UpstreamModel,
+		Timeout:                     vendorAccountDefaultTimeout,
+		APIFlavor:                   apiFlavor,
+		Vendor:                      VendorGitHubCopilot,
+		VendorAccountID:             acc.ID,
+		VendorAccountOwnerUserID:    acc.OwnerUserID,
+		VendorShareUsageWithMembers: acc.ShareUsageWithMembers,
+		Subscription:                true,
+		ExtraHeaders:                CopilotStaticHeaders(),
+	}
+}
+
+// copilotDecisionTarget builds the dispatch target of a Copilot decision row
+// for a decision request (either endpoint), on the OpenAI-compatible client
+// with no path prefix (the decision paths are absolute: {api}/v1/decisions and
+// {api}/v1/systemone). A row that answers OpenAI Decisions natively
+// (IsVendorOpenAIDecisionsModel) takes the OpenAI api-key account's decision
+// route (withVendorDecisionRoute: /v1/decisions passed through, /v1/systemone
+// translated to it, ADR-100); a row that answers System One natively
+// (IsVendorSystemOneModel) passes /v1/systemone through (ADR-097) and
+// translates /v1/decisions to it with ADR-098's translator. The two verdict
+// marks are what the gateway's decisionVerdicts reads, so its post-resolve
+// route settles to exactly these modes. ok is false for a row with neither
+// decision endpoint.
+func copilotDecisionTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor string) (Target, bool) {
+	decisions, systemOne := IsVendorOpenAIDecisionsModel(acc, m), IsVendorSystemOneModel(acc, m)
+	if !decisions && !systemOne {
+		return Target{}, false
+	}
+	t := copilotCommonTarget(acc, m, model, apiFlavor)
+	t.Provider = ProviderVendorOpenAI
+	t.OpenAIPathPrefix = OpenAIPathPrefixNone
+	if decisions {
+		t = withVendorDecisionRoute(t)
+	} else {
+		t.APIFlavors = []string{APIFlavorDecisions}
+		t.DecisionsMode = EndpointModeTranslate
+	}
+	if systemOne {
+		t.SystemOneMode = EndpointModePassthrough
+		t.VendorSystemOneModel = true
 	}
 	return t, true
 }
