@@ -131,6 +131,10 @@ type Event struct {
 	VendorWindowResetAt     *time.Time `json:"vendor_window_reset_at,omitempty"`
 	VendorWindowMinutes     int        `json:"vendor_window_minutes"`
 	VendorWindowFamilyOther bool       `json:"vendor_window_family_other"`
+	// VendorCostUSD is the cost the vendor itself reported for this request
+	// (migration 136; GitHub Copilot: total_nano_aiu / 1e9 x 0.01), in USD. nil
+	// = the vendor reported none, also on every row recorded before migration 136.
+	VendorCostUSD *float64 `json:"vendor_cost_usd,omitempty"`
 	// CostEUR is a TRANSIENT, derived display field: (EnergyWh/1000) *
 	// price(Host), where price is the serving AI-server's own price_per_kwh
 	// when set (>0) else the system-wide energy_default_price_per_kwh

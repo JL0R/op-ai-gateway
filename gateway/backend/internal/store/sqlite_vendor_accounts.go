@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
@@ -30,7 +31,7 @@ const vendorAccountCreateColumns = vendorAccountInsertColumns + `, share_usage_w
 // vendorAccountColumns is the single column list every vendor_accounts reader
 // selects, in the order scanVendorAccount scans them: the insert columns, then
 // the three sharing columns the narrow writers own.
-const vendorAccountColumns = vendorAccountInsertColumns + `, share_level, system_group_id, share_usage_with_members, decision_emulation, auto_usage_refresh`
+const vendorAccountColumns = vendorAccountInsertColumns + `, share_level, system_group_id, share_usage_with_members, decision_emulation, auto_usage_refresh, allow_overage`
 
 // CreateVendorAccount inserts a new account. The credential columns are stored
 // exactly as given -- the caller seals them first. ShareLevel and SystemGroupID
@@ -200,6 +201,17 @@ func (s *SQLiteStore) UpdateVendorAccountDecisionEmulation(ctx context.Context, 
 	return requireAffected(result)
 }
 
+// UpdateVendorAccountAllowOverage writes only allow_overage (migration 136)
+// with a targeted UPDATE of that one column (updated_at is left alone). An
+// unknown id is ErrNotFound.
+func (s *SQLiteStore) UpdateVendorAccountAllowOverage(ctx context.Context, id string, enabled bool) error {
+	result, err := s.exec(ctx, `update vendor_accounts set allow_overage = ? where id = ?`, enabled, id)
+	if err != nil {
+		return fmt.Errorf("update vendor account allow overage: %w", err)
+	}
+	return requireAffected(result)
+}
+
 // SetVendorAccountAutoUsageRefresh writes only auto_usage_refresh (migration 122)
 // with a targeted UPDATE of that one column (updated_at is left alone). An
 // unknown id is ErrNotFound.
@@ -341,7 +353,7 @@ func (s *SQLiteStore) ClearVendorAccountSharing(ctx context.Context, accountID s
 // gateway_model. The slice is always non-nil.
 func (s *SQLiteStore) VendorAccountModels(ctx context.Context, accountID string) ([]routing.VendorAccountModel, error) {
 	rows, err := s.query(ctx, `
-		select account_id, gateway_model, upstream_model, api_flavor, display_name
+		select account_id, gateway_model, upstream_model, api_flavor, display_name, supported_endpoints
 		from vendor_account_models where account_id = ? order by gateway_model`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("list vendor account models: %w", err)
@@ -350,8 +362,17 @@ func (s *SQLiteStore) VendorAccountModels(ctx context.Context, accountID string)
 	out := make([]routing.VendorAccountModel, 0)
 	for rows.Next() {
 		var m routing.VendorAccountModel
-		if err := rows.Scan(&m.AccountID, &m.GatewayModel, &m.UpstreamModel, &m.APIFlavor, &m.DisplayName); err != nil {
+		var endpoints string
+		if err := rows.Scan(&m.AccountID, &m.GatewayModel, &m.UpstreamModel, &m.APIFlavor, &m.DisplayName, &endpoints); err != nil {
 			return nil, fmt.Errorf("scan vendor account model: %w", err)
+		}
+		if endpoints != "" {
+			if err := json.Unmarshal([]byte(endpoints), &m.Endpoints); err != nil {
+				return nil, fmt.Errorf("decode vendor account model endpoints: %w", err)
+			}
+			if len(m.Endpoints) == 0 {
+				m.Endpoints = nil
+			}
 		}
 		out = append(out, m)
 	}
@@ -386,10 +407,18 @@ func (s *SQLiteStore) SetVendorAccountModels(ctx context.Context, accountID stri
 		return fmt.Errorf("clear vendor account models: %w", err)
 	}
 	for _, m := range models {
+		endpoints := ""
+		if len(m.Endpoints) > 0 {
+			raw, err := json.Marshal(m.Endpoints)
+			if err != nil {
+				return fmt.Errorf("encode vendor account model endpoints: %w", err)
+			}
+			endpoints = string(raw)
+		}
 		if _, err := tx.ExecContext(ctx, s.dl.rebind(`
-			insert into vendor_account_models (account_id, gateway_model, upstream_model, api_flavor, display_name)
-			values (?, ?, ?, ?, ?)`),
-			accountID, m.GatewayModel, m.UpstreamModel, m.APIFlavor, m.DisplayName); err != nil {
+			insert into vendor_account_models (account_id, gateway_model, upstream_model, api_flavor, display_name, supported_endpoints)
+			values (?, ?, ?, ?, ?, ?)`),
+			accountID, m.GatewayModel, m.UpstreamModel, m.APIFlavor, m.DisplayName, endpoints); err != nil {
 			// accountID was existence-checked above and no other column is an
 			// FK, so a failed insert is a duplicate (account_id, gateway_model).
 			if s.dl.isUniqueViolation(err) {
@@ -418,8 +447,8 @@ func (s *SQLiteStore) UpsertVendorAccountUsage(ctx context.Context, u routing.Ve
 		insert into vendor_account_usage (
 			account_id, five_hour_pct, five_hour_reset_at, weekly_pct, weekly_reset_at, credit_balance,
 			spend_unit, spend_limit, spend_used, spend_remaining, spend_used_pct, spend_reset_at, credit_status,
-			updated_at
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			overage, overage_used, updated_at
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		on conflict(account_id) do update set
 			five_hour_pct = excluded.five_hour_pct,
 			five_hour_reset_at = excluded.five_hour_reset_at,
@@ -433,10 +462,12 @@ func (s *SQLiteStore) UpsertVendorAccountUsage(ctx context.Context, u routing.Ve
 			spend_used_pct = excluded.spend_used_pct,
 			spend_reset_at = excluded.spend_reset_at,
 			credit_status = excluded.credit_status,
+			overage = excluded.overage,
+			overage_used = excluded.overage_used,
 			updated_at = excluded.updated_at`,
 		u.AccountID, u.FiveHourPct, u.FiveHourResetAt, u.WeeklyPct, u.WeeklyResetAt, u.CreditBalance,
 		u.SpendUnit, u.SpendLimit, u.SpendUsed, u.SpendRemaining, u.SpendUsedPct, u.SpendResetAt, u.CreditStatus,
-		u.UpdatedAt)
+		u.Overage, u.OverageUsed, u.UpdatedAt)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
@@ -452,7 +483,7 @@ func (s *SQLiteStore) VendorAccountUsageByID(ctx context.Context, accountID stri
 	row := s.queryRow(ctx, `
 		select account_id, five_hour_pct, five_hour_reset_at, weekly_pct, weekly_reset_at, credit_balance,
 			spend_unit, spend_limit, spend_used, spend_remaining, spend_used_pct, spend_reset_at, credit_status,
-			updated_at
+			overage, overage_used, updated_at
 		from vendor_account_usage where account_id = ?`, accountID)
 	u, err := scanVendorAccountUsage(row)
 	if errors.Is(err, ErrNotFound) {
@@ -469,7 +500,7 @@ func scanVendorAccountUsage(row rowScanner) (routing.VendorAccountUsage, error) 
 	var fiveHourReset, weeklyReset, spendReset sql.NullTime
 	err := row.Scan(&u.AccountID, &u.FiveHourPct, &fiveHourReset, &u.WeeklyPct, &weeklyReset, &u.CreditBalance,
 		&u.SpendUnit, &u.SpendLimit, &u.SpendUsed, &u.SpendRemaining, &u.SpendUsedPct, &spendReset, &u.CreditStatus,
-		&u.UpdatedAt)
+		&u.Overage, &u.OverageUsed, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.VendorAccountUsage{}, ErrNotFound
 	}
@@ -490,7 +521,7 @@ func scanVendorAccountUsage(row rowScanner) (routing.VendorAccountUsage, error) 
 
 func scanVendorAccount(row rowScanner) (routing.VendorAccount, error) {
 	var a routing.VendorAccount
-	err := row.Scan(&a.ID, &a.OwnerUserID, &a.Vendor, &a.AuthType, &a.Name, &a.Status, &a.APIKey, &a.OAuthTokens, &a.ModelPrefix, &a.BaseURL, &a.CreatedAt, &a.UpdatedAt, &a.ShareLevel, &a.SystemGroupID, &a.ShareUsageWithMembers, &a.DecisionEmulation, &a.AutoUsageRefresh)
+	err := row.Scan(&a.ID, &a.OwnerUserID, &a.Vendor, &a.AuthType, &a.Name, &a.Status, &a.APIKey, &a.OAuthTokens, &a.ModelPrefix, &a.BaseURL, &a.CreatedAt, &a.UpdatedAt, &a.ShareLevel, &a.SystemGroupID, &a.ShareUsageWithMembers, &a.DecisionEmulation, &a.AutoUsageRefresh, &a.AllowOverage)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.VendorAccount{}, ErrNotFound
 	}

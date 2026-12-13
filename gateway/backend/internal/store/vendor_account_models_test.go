@@ -137,9 +137,57 @@ func TestVendorAccountModelsSchemaColumnsAllCovered(t *testing.T) {
 		assertColumnCoverage(context.Background(), t, s, "vendor_account_models", columnCoverage{
 			bools: nil,
 			seeded: []string{
-				"account_id", "api_flavor", "display_name", "gateway_model", "upstream_model",
+				"account_id", "api_flavor", "display_name", "gateway_model", "supported_endpoints", "upstream_model",
 			},
 			ignored: map[string]string{},
 		})
+	})
+}
+
+// TestRoutingStoreVendorAccountModelsEndpointsRoundTrip pins the per-model
+// upstream endpoint list of migration 136 on every driver: a list reads back
+// equal with its order preserved, a nil list reads back nil, and an empty list
+// reads back nil too (the SQL drivers store ” for both).
+func TestRoutingStoreVendorAccountModelsEndpointsRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	seedSQL := func(t *testing.T, s *SQLStore) {
+		if err := s.CreateUser(context.Background(), newTestUser("u_vamep", "vamep@example.test", now)); err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+	}
+	forEachRoutingStoreSeeded(t, seedSQL, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		if err := s.CreateVendorAccount(ctx, routing.VendorAccount{
+			ID: "va_ep", OwnerUserID: "u_vamep", Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+			Name: "ep", Status: routing.VendorAccountStatusActive, OAuthTokens: "enc:t", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		in := []routing.VendorAccountModel{
+			{GatewayModel: "a-both", UpstreamModel: "a-both", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{"/v1/messages", "/chat/completions"}},
+			{GatewayModel: "b-none", UpstreamModel: "b-none", APIFlavor: routing.APIFlavorOpenAI},
+			{GatewayModel: "c-empty", UpstreamModel: "c-empty", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{}},
+		}
+		if err := s.SetVendorAccountModels(ctx, "va_ep", in); err != nil {
+			t.Fatalf("set: %v", err)
+		}
+		got, err := s.VendorAccountModels(ctx, "va_ep")
+		if err != nil || len(got) != 3 {
+			t.Fatalf("read: err=%v got=%+v", err, got)
+		}
+		if want := []string{"/v1/messages", "/chat/completions"}; !reflect.DeepEqual(got[0].Endpoints, want) {
+			t.Errorf("a-both endpoints = %v, want %v (order preserved)", got[0].Endpoints, want)
+		}
+		if got[1].Endpoints != nil {
+			t.Errorf("b-none endpoints = %#v, want nil", got[1].Endpoints)
+		}
+		if got[2].Endpoints != nil {
+			t.Errorf("c-empty endpoints = %#v, want nil", got[2].Endpoints)
+		}
+		// The reader hands back a copy of the list too.
+		got[0].Endpoints[0] = "scribbled"
+		if again, _ := s.VendorAccountModels(ctx, "va_ep"); again[0].Endpoints[0] != "/v1/messages" {
+			t.Fatalf("reader aliased the stored endpoint list: %v", again[0].Endpoints)
+		}
 	})
 }

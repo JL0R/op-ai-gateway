@@ -67,8 +67,9 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 			http_status, content_type, req_path, provider_path, provider_model, stream, token_name,
 			server_name, service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
 			billing_unit, billing_quantity, decision_emulated,
-			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
+			vendor_cost_usd
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		event.ID,
 		event.ID,
 		event.UserID,
@@ -117,6 +118,7 @@ func (s *SQLiteStore) Record(event usage.Event) error {
 		event.VendorWindowResetAt,
 		event.VendorWindowMinutes,
 		event.VendorWindowFamilyOther,
+		event.VendorCostUSD,
 	)
 	s.setLastUsageError("record", err)
 	if err != nil {
@@ -229,7 +231,8 @@ func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
 			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
 			billing_unit, billing_quantity, decision_emulated,
-			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
+			vendor_cost_usd
 		from usage_events
 		where user_id = ?
 		order by created_at, id`, userID)
@@ -254,7 +257,8 @@ func (s *SQLiteStore) All() []usage.Event {
 			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
 			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
 			billing_unit, billing_quantity, decision_emulated,
-			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other
+			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
+			vendor_cost_usd
 		from usage_events
 		order by created_at, id`)
 	if err != nil {
@@ -383,6 +387,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 		var event usage.Event
 		var streamInt int64
 		var decisionEmulatedInt, windowFamilyOtherInt int64
+		var vendorCost sql.NullFloat64
 		var windowReset sql.NullTime
 		if err := rows.Scan(
 			&event.ID,
@@ -432,12 +437,16 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 			&windowReset,
 			&event.VendorWindowMinutes,
 			&windowFamilyOtherInt,
+			&vendorCost,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage event: %w", err)
 		}
 		event.Stream = streamInt != 0
 		event.DecisionEmulated = decisionEmulatedInt != 0
 		event.VendorWindowFamilyOther = windowFamilyOtherInt != 0
+		if vendorCost.Valid {
+			event.VendorCostUSD = &vendorCost.Float64
+		}
 		if windowReset.Valid {
 			event.VendorWindowResetAt = &windowReset.Time
 		}
@@ -457,7 +466,8 @@ const usageEventColumns = `e.id, e.user_id, e.token_id, e.session_id, e.session_
 	e.content_type, e.req_path, e.provider_path, e.provider_model, e.stream, e.token_name, e.server_name,
 	e.service_id, e.service_name, e.project_id, e.project_name, e.energy_wh, e.energy_marginal_wh, e.energy_source, e.created_at,
 	e.billing_unit, e.billing_quantity, e.decision_emulated,
-	e.vendor_window_pct, e.vendor_window_reset_at, e.vendor_window_minutes, e.vendor_window_family_other`
+	e.vendor_window_pct, e.vendor_window_reset_at, e.vendor_window_minutes, e.vendor_window_family_other,
+	e.vendor_cost_usd`
 
 var usageSortColumns = map[string]string{
 	"created_at":        "e.created_at",
@@ -749,6 +759,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 		var row usage.Row
 		var streamInt int64
 		var decisionEmulatedInt, windowFamilyOtherInt int64
+		var vendorCost sql.NullFloat64
 		var windowReset sql.NullTime
 		if err := rows.Scan(
 			&row.ID,
@@ -798,6 +809,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 			&windowReset,
 			&row.VendorWindowMinutes,
 			&windowFamilyOtherInt,
+			&vendorCost,
 			&row.UserName,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage row: %w", err)
@@ -805,6 +817,9 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 		row.Stream = streamInt != 0
 		row.DecisionEmulated = decisionEmulatedInt != 0
 		row.VendorWindowFamilyOther = windowFamilyOtherInt != 0
+		if vendorCost.Valid {
+			row.VendorCostUSD = &vendorCost.Float64
+		}
 		if windowReset.Valid {
 			row.VendorWindowResetAt = &windowReset.Time
 		}

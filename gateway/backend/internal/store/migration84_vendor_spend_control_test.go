@@ -115,6 +115,7 @@ func TestVendorAccountUsageSchemaColumnsAllCovered(t *testing.T) {
 			bools: nil,
 			seeded: []string{
 				"account_id", "credit_balance", "credit_status", "five_hour_pct", "five_hour_reset_at",
+				"overage", "overage_used",
 				"spend_limit", "spend_remaining", "spend_reset_at", "spend_unit", "spend_used",
 				"spend_used_pct", "updated_at", "weekly_pct", "weekly_reset_at",
 			},

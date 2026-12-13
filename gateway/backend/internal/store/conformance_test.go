@@ -9650,6 +9650,107 @@ func TestConformanceDecisionEmulationRoundTrip(t *testing.T) {
 	})
 }
 
+// TestConformanceAllowOverageRoundTrip pins vendor_accounts.allow_overage
+// (migration 136) on the SQL drivers: a create always starts it off, only the
+// narrow writer turns it on, the full-row UpdateVendorAccount never resets it,
+// and an unknown id is ErrNotFound.
+func TestConformanceAllowOverageRoundTrip(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := s.CreateUser(ctx, newTestUser("usr_ao", "ao@example.test", now)); err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+		acc := routing.VendorAccount{
+			ID: "va_ao", OwnerUserID: "usr_ao", Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+			Name: "ao", Status: routing.VendorAccountStatusActive, AllowOverage: true, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := s.CreateVendorAccount(ctx, acc); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if got, err := s.VendorAccountByID(ctx, "va_ao"); err != nil || got.AllowOverage {
+			t.Fatalf("new account: err=%v AllowOverage=%v, want false even when the struct says true", err, got.AllowOverage)
+		}
+		if err := s.UpdateVendorAccountAllowOverage(ctx, "va_ao", true); err != nil {
+			t.Fatalf("enable: %v", err)
+		}
+		if got, err := s.VendorAccountByID(ctx, "va_ao"); err != nil || !got.AllowOverage {
+			t.Fatalf("after enabling: err=%v AllowOverage=%v, want true", err, got.AllowOverage)
+		}
+		acc.AllowOverage = false
+		acc.Name = "renamed"
+		acc.UpdatedAt = now.Add(time.Minute)
+		if err := s.UpdateVendorAccount(ctx, acc); err != nil {
+			t.Fatalf("full-row update: %v", err)
+		}
+		if got, err := s.VendorAccountByID(ctx, "va_ao"); err != nil || !got.AllowOverage || got.Name != "renamed" {
+			t.Fatalf("after full-row update: err=%v %+v, want AllowOverage kept and Name renamed", err, got)
+		}
+		if err := s.UpdateVendorAccountAllowOverage(ctx, "va_ao", false); err != nil {
+			t.Fatalf("disable: %v", err)
+		}
+		if got, _ := s.VendorAccountByID(ctx, "va_ao"); got.AllowOverage {
+			t.Fatalf("after disabling AllowOverage = true, want false")
+		}
+		if err := s.UpdateVendorAccountAllowOverage(ctx, "nope", true); err != ErrNotFound {
+			t.Fatalf("unknown id = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// TestConformanceUsageEventVendorCostUSD pins usage_events.vendor_cost_usd
+// (migration 136): a set cost and a nil cost both read back unchanged through
+// Query, All and VendorAccountEvents.
+func TestConformanceUsageEventVendorCostUSD(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Second)
+		cost := 0.000105
+		for _, e := range []usage.Event{
+			{ID: "evt_vc_set", UserID: "usr_vc", AccountID: "acc_vc", Model: "m", Provider: "p", Status: "ok", HTTPStatus: 200, CreatedAt: now, VendorCostUSD: &cost},
+			{ID: "evt_vc_nil", UserID: "usr_vc", AccountID: "acc_vc", Model: "m", Provider: "p", Status: "ok", HTTPStatus: 200, CreatedAt: now.Add(-time.Second)},
+		} {
+			if err := s.Record(e); err != nil {
+				t.Fatalf("Record(%s): %v", e.ID, err)
+			}
+		}
+		check := func(where string, events []usage.Event) {
+			t.Helper()
+			if len(events) != 2 {
+				t.Fatalf("%s: %d events, want 2", where, len(events))
+			}
+			for _, e := range events {
+				switch e.ID {
+				case "evt_vc_set":
+					if e.VendorCostUSD == nil || *e.VendorCostUSD != cost {
+						t.Errorf("%s: %s VendorCostUSD = %v, want %v", where, e.ID, e.VendorCostUSD, cost)
+					}
+				case "evt_vc_nil":
+					if e.VendorCostUSD != nil {
+						t.Errorf("%s: %s VendorCostUSD = %v, want nil", where, e.ID, *e.VendorCostUSD)
+					}
+				}
+			}
+		}
+		page, err := s.Query(usage.Query{UserID: "usr_vc", Page: 1, Limit: 25})
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		rowEvents := make([]usage.Event, 0, len(page.Data))
+		for _, r := range page.Data {
+			rowEvents = append(rowEvents, r.Event)
+		}
+		check("Query", rowEvents)
+		check("All", s.All())
+		check("ByUser", s.ByUser("usr_vc"))
+		evs, err := s.VendorAccountEvents(ctx, "acc_vc", now.Add(-time.Hour), now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("VendorAccountEvents: %v", err)
+		}
+		check("VendorAccountEvents", evs)
+	})
+}
+
 func TestConformanceTelemetrySamplesDisks(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
