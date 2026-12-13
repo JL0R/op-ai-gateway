@@ -61,43 +61,54 @@ func (s *Service) beginCopilotDeviceConnect(ctx context.Context, acc routing.Ven
 		deviceCode: dev.DeviceCode,
 		userCode:   dev.UserCode,
 		interval:   interval,
+		nextPollAt: now.Add(interval), // the first poll waits one interval (RFC 8628)
 		createdAt:  now,
 	}, now)
 	return dev.UserCode, dev.VerificationURI, nil
 }
 
 // pollCopilotDeviceConnect is one Copilot poll (see PollVendorAccountDeviceConnect).
-// A poll before the entry's nextPollAt answers false without an upstream call; a
-// pending answer schedules the next one one interval ahead and slow_down first adds
-// 5 s to the interval. ANY poll error is terminal for the device flow (an unknown
-// error code can arrive as a 200), so it clears the entry. Once GitHub hands over
-// the token the device code is spent, so a failed exchange clears the entry too and
-// the user starts again.
+// The poll slot is reserved atomically first (vendorDeviceConnectState.reserve), so a
+// poll before nextPollAt, or one racing another poll, answers false without an
+// upstream call. A pending answer leaves the next slot one interval ahead and
+// slow_down first adds 5 s to the interval. ANY poll error is terminal for the
+// device flow (an unknown error code can arrive as a 200), so it clears the entry.
+// Once GitHub hands over the token the device code is spent: a no-seat or rejected
+// exchange clears the entry, but a transient exchange failure keeps the GitHub token
+// on the entry (memory only) and the next poll retries just the exchange.
 func (s *Service) pollCopilotDeviceConnect(ctx context.Context, principal auth.Token, accountID string, acc routing.VendorAccount, pending pendingVendorDeviceConnect) (bool, error) {
-	now := s.clock()
-	if now.Before(pending.nextPollAt) {
-		return false, nil
-	}
 	if err := s.requireVendorTokensSealable(); err != nil {
 		return false, err
 	}
-	githubToken, state, err := vendorauth.CopilotDevicePoll(ctx, s.vendorConnect.client, s.vendorConnect.copilot, pending.deviceCode)
-	if err != nil {
-		s.vendorDeviceConnect.clear(acc.ID, pending.key())
-		return false, classifyVendorDeviceError(err)
+	now := s.clock()
+	pending, ok := s.vendorDeviceConnect.reserve(acc.ID, pending.key(), now)
+	if !ok {
+		return false, nil
 	}
-	switch state {
-	case vendorauth.CopilotPollPending:
-		s.vendorDeviceConnect.reschedule(acc.ID, pending.key(), pending.interval, now.Add(pending.interval))
-		return false, nil
-	case vendorauth.CopilotPollSlowDown:
-		interval := pending.interval + copilotSlowDownStep
-		s.vendorDeviceConnect.reschedule(acc.ID, pending.key(), interval, now.Add(interval))
-		return false, nil
+	githubToken := pending.githubToken
+	if githubToken == "" {
+		token, state, err := vendorauth.CopilotDevicePoll(ctx, s.vendorConnect.client, s.vendorConnect.copilot, pending.deviceCode)
+		if err != nil {
+			s.vendorDeviceConnect.clear(acc.ID, pending.key())
+			return false, classifyVendorDeviceError(err)
+		}
+		switch state {
+		case vendorauth.CopilotPollPending:
+			return false, nil
+		case vendorauth.CopilotPollSlowDown:
+			interval := pending.interval + copilotSlowDownStep
+			s.vendorDeviceConnect.reschedule(acc.ID, pending.key(), interval, now.Add(interval))
+			return false, nil
+		}
+		githubToken = token
 	}
 	ts, err := s.exchangeCopilotGitHubToken(ctx, githubToken)
 	if err != nil {
-		s.vendorDeviceConnect.clear(acc.ID, pending.key())
+		if errors.Is(err, ErrVendorAccountConnectUpstream) {
+			s.vendorDeviceConnect.holdGitHubToken(acc.ID, pending.key(), githubToken)
+		} else {
+			s.vendorDeviceConnect.clear(acc.ID, pending.key())
+		}
 		return false, err
 	}
 	acc, err = s.deviceConnectableVendorAccount(ctx, principal, accountID)

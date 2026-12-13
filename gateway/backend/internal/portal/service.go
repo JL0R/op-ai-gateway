@@ -284,8 +284,9 @@ var (
 	ErrVendorAccountConnectKeyRequired   = errors.New("vendor_account.connect_key_required")
 
 	// ErrVendorAccountConnectInvalidCredentials: a token import whose access token
-	// the vendor DEFINITIVELY rejected (the validation probe answered HTTP 401), so
-	// nothing was stored. An unreachable vendor or an unexpected answer never
+	// the vendor DEFINITIVELY rejected (the validation probe answered HTTP 401), or a
+	// GitHub Copilot import / device connect whose GitHub token the Copilot token
+	// exchange rejected (401/403), so nothing was stored. An unreachable vendor or an unexpected answer never
 	// raises it: validation is fail-soft and only a clear rejection blocks.
 	ErrVendorAccountConnectInvalidCredentials = errors.New("vendor_account.connect_invalid_credentials")
 
@@ -293,12 +294,14 @@ var (
 	// service_vendor_device_connect.go). It reuses the connect sentinels above for
 	// a vendor refusal / upstream failure / unsealable store, and adds two of its
 	// own.
-	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI and GitHub Copilot only,
-	// so a begin/poll on any other vendor's subscription account is refused (a 400,
-	// the subscription-account equivalent of not_subscription).
+	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI and
+	// GitHub Copilot only, so a begin/poll on any other vendor's subscription
+	// account is refused (a 400, the subscription-account equivalent of
+	// not_subscription).
+	ErrVendorAccountDeviceUnsupported = errors.New("vendor_account.device_not_supported")
 	// ErrVendorAccountDeviceConnectState: a poll with no device connect in progress
 	// -- none was begun, or it outlived its TTL.
-	ErrVendorAccountDeviceUnsupported = errors.New("vendor_account.device_not_supported")
+	ErrVendorAccountDeviceConnectState = errors.New("vendor_account.device_connect_state")
 
 	// ErrVendorAccountConnectNoCopilotSeat: the GitHub account is valid but has no
 	// Copilot seat (the token exchange answered 404). Nothing was stored.
@@ -306,7 +309,6 @@ var (
 	// this vendor (GitHub Copilot connects by device flow or token import only).
 	ErrVendorAccountConnectNoCopilotSeat = errors.New("vendor_account.connect_no_copilot_seat")
 	ErrVendorAccountCodeFlowUnsupported  = errors.New("vendor_account.code_flow_unsupported")
-	ErrVendorAccountDeviceConnectState   = errors.New("vendor_account.device_connect_state")
 
 	// ErrVendorAccountCredentialUnreadable: the account's stored credential cannot
 	// be OPENED, so the connection test has nothing to send -- the encryption key

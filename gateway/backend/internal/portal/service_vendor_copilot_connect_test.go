@@ -35,6 +35,7 @@ type copilotStub struct {
 	mu             sync.Mutex
 	pollStatus     int
 	pollBody       string
+	pollDelay      time.Duration
 	exchangeStatus int
 	exchangeBody   string
 	deviceCalls    int
@@ -63,8 +64,9 @@ func newCopilotStub(t *testing.T) *copilotStub {
 	mux.HandleFunc("/login/oauth/access_token", func(w http.ResponseWriter, _ *http.Request) {
 		stub.mu.Lock()
 		stub.pollCalls++
-		status, body := stub.pollStatus, stub.pollBody
+		status, body, delay := stub.pollStatus, stub.pollBody, stub.pollDelay
 		stub.mu.Unlock()
+		time.Sleep(delay)
 		writeDeviceJSON(w, status, body)
 	})
 	mux.HandleFunc("/copilot_internal/v2/token", func(w http.ResponseWriter, _ *http.Request) {
@@ -147,13 +149,20 @@ func TestCopilotDeviceConnectHappyPath(t *testing.T) {
 	if err != nil || userCode != "ABCD-1234" || verificationURL != "https://github.com/login/device" {
 		t.Fatalf("begin = (%q, %q, %v)", userCode, verificationURL, err)
 	}
+	// The first poll waits one interval (RFC 8628): too early it is not sent.
+	if connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil || connected {
+		t.Fatalf("early poll = (%v, %v), want (false, nil)", connected, err)
+	}
+	if _, poll, _ := stub.counts(); poll != 0 {
+		t.Fatalf("upstream polls = %d, want 0 before the first interval", poll)
+	}
+	advanceClock(svc, 6*time.Second)
 	connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID)
 	if err != nil || connected {
 		t.Fatalf("pending poll = (%v, %v), want (false, nil)", connected, err)
 	}
-	// Past the interval GitHub now reports the token.
-	now := svc.clock().Add(10 * time.Second)
-	svc.clock = func() time.Time { return now }
+	// Past the next interval GitHub now reports the token.
+	advanceClock(svc, 6*time.Second)
 	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`","token_type":"bearer"}`)
 	connected, err = svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID)
 	if err != nil || !connected {
@@ -190,6 +199,7 @@ func TestCopilotDeviceConnectHonoursInterval(t *testing.T) {
 	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	advanceClock(svc, 6*time.Second)
 	for i := 0; i < 3; i++ {
 		if connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil || connected {
 			t.Fatalf("poll %d = (%v, %v)", i, connected, err)
@@ -215,6 +225,7 @@ func TestCopilotDeviceConnectSlowDown(t *testing.T) {
 	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	advanceClock(svc, 6*time.Second)
 	start := svc.clock()
 	stub.setPoll(http.StatusOK, `{"error":"slow_down"}`)
 	if connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil || connected {
@@ -242,6 +253,7 @@ func TestCopilotDeviceConnectPollErrorIsTerminal(t *testing.T) {
 	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	advanceClock(svc, 6*time.Second)
 	// An unknown error code arrives as HTTP 200.
 	stub.setPoll(http.StatusOK, `{"error":"incorrect_device_code"}`)
 	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, ErrVendorAccountConnectUpstream) {
@@ -249,6 +261,90 @@ func TestCopilotDeviceConnectPollErrorIsTerminal(t *testing.T) {
 	}
 	if svc.vendorDeviceConnect.count() != 0 {
 		t.Fatal("a poll error must clear the pending entry")
+	}
+}
+
+// advanceClock moves the service's injected clock forward by d.
+func advanceClock(svc *Service, d time.Duration) {
+	now := svc.clock().Add(d)
+	svc.clock = func() time.Time { return now }
+}
+
+func TestCopilotDeviceConnectConcurrentPollsHitUpstreamOnce(t *testing.T) {
+	svc, _, stub := newCopilotConnectTestService(t)
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	advanceClock(svc, 6*time.Second)
+	stub.mu.Lock()
+	stub.pollDelay = 150 * time.Millisecond
+	stub.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil || connected {
+				t.Errorf("poll = (%v, %v)", connected, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if _, poll, _ := stub.counts(); poll != 1 {
+		t.Fatalf("upstream polls = %d, want 1 for two concurrent polls", poll)
+	}
+}
+
+func TestCopilotDeviceConnectRetriesExchangeAfterTransientFailure(t *testing.T) {
+	svc, routeStore, stub := newCopilotConnectTestService(t)
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	advanceClock(svc, 6*time.Second)
+	okExchange := stub.exchangeBody
+	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`"}`)
+	stub.setExchange(http.StatusBadGateway, `oops`)
+
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, ErrVendorAccountConnectUpstream) {
+		t.Fatalf("first poll err = %v, want ErrVendorAccountConnectUpstream", err)
+	}
+	if svc.vendorDeviceConnect.count() != 1 {
+		t.Fatal("a transient exchange failure must keep the pending entry")
+	}
+	advanceClock(svc, 6*time.Second)
+	stub.setExchange(http.StatusOK, okExchange)
+	connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID)
+	if err != nil || !connected {
+		t.Fatalf("retry poll = (%v, %v), want (true, nil)", connected, err)
+	}
+	if _, poll, _ := stub.counts(); poll != 1 {
+		t.Fatalf("device polls = %d, want 1 (the retry must not poll GitHub again)", poll)
+	}
+	if _, ts := storedTokenSet(t, routeStore, svc, acc.ID); ts.GitHubToken != copilotTestGitHubToken {
+		t.Fatalf("stored set = %+v", ts)
+	}
+}
+
+func TestCopilotDeviceConnectNoSeatClearsPending(t *testing.T) {
+	svc, _, stub := newCopilotConnectTestService(t)
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	advanceClock(svc, 6*time.Second)
+	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`"}`)
+	stub.setExchange(http.StatusNotFound, `{}`)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, ErrVendorAccountConnectNoCopilotSeat) {
+		t.Fatalf("err = %v, want ErrVendorAccountConnectNoCopilotSeat", err)
+	}
+	if svc.vendorDeviceConnect.count() != 0 {
+		t.Fatal("a no-seat result must clear the pending entry")
 	}
 }
 
@@ -386,6 +482,21 @@ func TestVendorCopilotEditorVersionSetting(t *testing.T) {
 	}
 	if h := svc.VendorCopilotHeaders(ctx); h.EditorVersion != "1.107.0" || h.PluginVersion != "0.33.0" {
 		t.Fatalf("headers = %+v", h)
+	}
+	// Exactly 64 bytes is accepted, 65 rejected.
+	at64 := "1." + strings.Repeat("0", 58) + "/1.0"
+	if len(at64) != 64 {
+		t.Fatalf("fixture length = %d", len(at64))
+	}
+	if _, err := svc.UpdateSystemSettings(ctx, principal, UpdateSystemSettingsRequest{VendorCopilotEditorVersion: &at64}); err != nil {
+		t.Fatalf("64-byte value: %v", err)
+	}
+	at65 := at64 + "0"
+	if _, err := svc.UpdateSystemSettings(ctx, principal, UpdateSystemSettingsRequest{VendorCopilotEditorVersion: &at65}); !errors.Is(err, ErrVendorCopilotEditorVersionInvalid) {
+		t.Fatalf("65-byte value: err = %v, want invalid", err)
+	}
+	if _, err := svc.UpdateSystemSettings(ctx, principal, UpdateSystemSettingsRequest{VendorCopilotEditorVersion: &value}); err != nil {
+		t.Fatalf("restore: %v", err)
 	}
 	for _, bad := range []string{"vscode/1", "1.107.0", "1.0/", "/1.0", "1.0/2.0/3.0", "1.0 /2.0", "1." + strings.Repeat("0", 63) + "/1.0"} {
 		if _, err := svc.UpdateSystemSettings(ctx, principal, UpdateSystemSettingsRequest{VendorCopilotEditorVersion: &bad}); !errors.Is(err, ErrVendorCopilotEditorVersionInvalid) {

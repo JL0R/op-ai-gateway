@@ -980,7 +980,7 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountConnectInvalidCredentials, status: http.StatusBadRequest, code: "vendor_account.connect_invalid_credentials", msg: "the vendor rejected the access token; check that it is current and was copied completely"},
 	{err: portal.ErrVendorAccountConnectUpstream, status: http.StatusBadGateway, code: "vendor_account.connect_upstream_failed", msg: "the vendor could not be reached or answered unexpectedly; try again later"},
 	{err: portal.ErrVendorAccountConnectKeyRequired, status: http.StatusBadRequest, code: "vendor_account.connect_key_required", msg: "an encryption key is required to store a vendor subscription on a disk-backed store"},
-	// Device-code connect (OpenAI only). Both are 400s, never a 401 (the portal
+	// Device-code connect (OpenAI and GitHub Copilot). Both are 400s, never a 401 (the portal
 	// treats a 401 from this API as an expired session).
 	{err: portal.ErrVendorAccountDeviceUnsupported, status: http.StatusBadRequest, code: "vendor_account.device_not_supported", msg: "the device connect flow is available for OpenAI and GitHub Copilot accounts only"},
 	{err: portal.ErrVendorAccountConnectNoCopilotSeat, status: http.StatusBadRequest, code: "vendor_account.connect_no_copilot_seat", msg: "this GitHub account has no GitHub Copilot seat"},
