@@ -988,7 +988,7 @@ type SystemSettingsDTO struct {
 	// Codex app and a new model is missing from discovery.
 	VendorOpenAICodexClientVersion string `json:"vendor_openai_codex_client_version"`
 	// VendorCopilotEditorVersion is the "<vscode>/<copilot-chat>" version pair every
-	// GitHub Copilot request announces (for example "1.107.0/0.33.0"); empty = the
+	// GitHub Copilot request announces (for example "1.150.0/0.78.0"); empty = the
 	// built-in defaults. VERIFY-LIVE: Copilot rejects a version it considers too old.
 	VendorCopilotEditorVersion string `json:"vendor_copilot_editor_version"`
 

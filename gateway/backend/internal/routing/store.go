@@ -538,9 +538,10 @@ const (
 // FiveHourPct/WeeklyPct are known when >= 0 (-1 = unknown; a real 0 is known),
 // FiveHourResetAt/WeeklyResetAt/SpendResetAt when non-nil, CreditBalance and the
 // other string fields (SpendUnit, SpendLimit, SpendUsed, SpendRemaining,
-// CreditStatus) when non-empty, SpendUsedPct when >= 0. AccountID and UpdatedAt
-// always come from incoming (it is the newer observation of the same account).
-// Pure: no I/O, and no unknown field is ever turned into a fabricated 0.
+// CreditStatus, Overage, OverageUsed) when non-empty, SpendUsedPct when >= 0.
+// AccountID and UpdatedAt always come from incoming (it is the newer observation
+// of the same account). Pure: no I/O, and no unknown field is ever turned into a
+// fabricated 0.
 func MergeVendorAccountUsage(existing, incoming VendorAccountUsage) VendorAccountUsage {
 	merged := incoming
 	if incoming.FiveHourPct < 0 {

@@ -14,9 +14,11 @@ import (
 )
 
 // CopilotUsageField is the key under which GitHub Copilot states a request's
-// usage and cost: a top-level field of a non-stream JSON answer, and the only
-// key of an extra SSE event's data object on a stream (Messages, Responses and
-// Chat Completions alike). No other vendor sends it, and no client expects it.
+// usage and cost: a top-level member of a non-stream JSON answer (the last one
+// on an images answer) and, on a stream, a top-level member of one protocol
+// event's data object -- live, message_delta on Messages and response.completed
+// on Responses (where it sits on a Chat Completions stream was not observed).
+// No other vendor sends it, and no client expects it.
 //
 // Its value, as observed live on 2026-12-13 (REVERSE-ENGINEERED / VERIFY-LIVE):
 //
@@ -169,11 +171,11 @@ func newCopilotStreamUsage(target routing.Target, body io.Closer) *copilotStream
 }
 
 // readOn is asked once the terminal event has been seen, before every further
-// read, and reports whether to keep reading. Copilot's copilot_usage rides inside
-// a protocol event (Messages: message_delta, before message_stop; Responses:
-// response.completed) but a chat stream may state it in a separate event on
-// either side of [DONE], so a Copilot stream is read on only while none has
-// been seen yet, and then for at most copilotDrainDeadline: on
+// read, and reports whether to keep reading. Live, Copilot's copilot_usage rides
+// inside a protocol event (Messages: message_delta, before message_stop;
+// Responses: response.completed); where a Chat Completions stream states it was
+// not observed, so a Copilot stream is read on past its terminal event only
+// while none has been seen yet, and then for at most copilotDrainDeadline: on
 // the first call a timer is armed that closes the body, so a host or proxy that
 // keeps the body open delays the client's final event by no more than that. Its
 // read error is the drain's end, not a failure (the answer is complete). Always

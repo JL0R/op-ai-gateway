@@ -5900,14 +5900,13 @@ func migration135Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 }
 
 // migration136Up adds the storage for the GitHub Copilot vendor:
-//   - vendor_account_models.supported_endpoints, the JSON array of upstream
-//     paths the vendor lists per model (” = none);
-//   - vendor_accounts.allow_overage, the owner's opt-in to billed overage
-//     (off by default);
-//   - vendor_account_usage.overage / overage_used, the overage snapshot
-//     (” = unknown);
-//   - usage_events.vendor_cost_usd, the stored per-event vendor cost (NULL =
-//     the vendor reported none), so every pre-upgrade row reads "none".
+//
+//	vendor_account_models.supported_endpoints  JSON array of the upstream paths the vendor lists per model ('' = none)
+//	vendor_accounts.allow_overage              the owner's opt-in to billed overage (off by default)
+//	vendor_account_usage.overage               the overage snapshot: permitted / not_permitted ('' = unknown)
+//	vendor_account_usage.overage_used          the overage consumed ('' = unknown)
+//	usage_events.vendor_cost_usd               the stored per-event vendor cost (NULL = the vendor reported none,
+//	                                           so every pre-upgrade row reads "none")
 //
 // addColumnIfMissing keeps it re-runnable.
 func migration136Up(ctx context.Context, tx *sql.Tx, dl dialect) error {

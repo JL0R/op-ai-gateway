@@ -46,8 +46,9 @@ function isTransientPollError(err: unknown): boolean {
 }
 
 /**
- * The "device code" connect method of a subscription account (OpenAI only --
- * Anthropic has no device login; the parent only mounts this for `openai`).
+ * The "device code" connect method of a subscription account (OpenAI and
+ * GitHub Copilot, whose only connect method it is; Anthropic has no device login,
+ * and the parent mounts this for neither it nor any other vendor).
  * Unlike the code-paste flow it needs no browser callback the gateway can see,
  * so it works for a REMOTE gateway too:
  *

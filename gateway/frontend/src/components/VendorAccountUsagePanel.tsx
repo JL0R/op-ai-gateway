@@ -33,9 +33,9 @@ const SUBSCRIPTION_USAGE_VENDORS: ReadonlySet<string> = new Set([
 
 /**
  * Whether the gateway can ASK the vendor for this account's usage, as opposed to
- * only learning it passively from the responses it serves: a connected OpenAI or
- * Anthropic subscription (whose usage endpoint the gateway pulls with the account's
- * token) and an api-key account of a vendor with a usage/credits query (OpenRouter,
+ * only learning it passively from the responses it serves: a connected OpenAI,
+ * Anthropic or GitHub Copilot subscription (whose usage endpoint the gateway pulls
+ * with the account's token) and an api-key account of a vendor with a usage/credits query (OpenRouter,
  * Kilo) whose key is stored. Every other account -- another vendor's api key, a
  * subscription that is not connected -- has no active pull (the backend answers
  * "unsupported" for the former), so it gets neither the refresh button nor the
@@ -284,11 +284,11 @@ export function VendorAccountUsage({
  * connected has served nothing, so it has no usage to show and renders nothing;
  * every other account (an api key, a connected subscription) gets the usage panel.
  * Only an account the gateway can actively ask (hasActiveUsagePull: a connected
- * OpenAI or Anthropic subscription, an OpenRouter or Kilo api key) is handed `onRefresh`, which
- * gives it the refresh button and the one on-view refresh; the others only learn
- * their usage from the requests they serve. The panel is keyed by the account id,
- * so another account never inherits the previous one's snapshot, outcome or
- * on-view refresh.
+ * OpenAI, Anthropic or GitHub Copilot subscription, an OpenRouter or Kilo api key) is
+ * handed `onRefresh`, which gives it the refresh button and the one on-view refresh;
+ * the others only learn their usage from the requests they serve. The panel is
+ * keyed by the account id, so another account never inherits the previous one's
+ * snapshot, outcome or on-view refresh.
  *
  * `canRefresh` is false for a viewer the backend would refuse the usage refresh (a
  * co-manager of a shared SUBSCRIPTION account: the pull opens the owner's single-use

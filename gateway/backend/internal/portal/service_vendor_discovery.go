@@ -400,9 +400,13 @@ func (s *Service) applyVendorModelDiscovery(ctx context.Context, principal auth.
 // withOpenAIDecisionModelRows returns rows plus a row for every OpenAI
 // Decisions model (routing.OpenAIDecisionModelIDs) it lacks, for an OpenAI
 // api-key account only (routing.IsVendorDecisionModel); every other account
-// gets rows unchanged. The decision models are seeded (VendorCatalog), and
-// whether api.openai.com's /v1/models lists them is not known, so a refresh
-// keeps them rather than letting an omission drop them. Like the discovered
+// gets rows unchanged. A GitHub Copilot account is a decision account too, but
+// it is excluded all the same: a Copilot row is a decision model by its catalog
+// endpoints, and the row synthesized here has no Endpoints, so the predicate
+// answers false for it (Copilot's own decision rows come from its catalog).
+// The decision models are seeded (VendorCatalog), and whether
+// api.openai.com's /v1/models lists them is not known, so a refresh keeps them
+// rather than letting an omission drop them. Like the discovered
 // rows they carry no prefix yet (GatewayModel = the slug); the store step
 // applies the account's current one. They do not count as discovered, and they
 // sit outside maxDiscoveredModels (vendorModelRows has already applied that cap

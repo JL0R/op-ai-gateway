@@ -52,6 +52,17 @@ func ValidBillingUnit(unit string) bool {
 	}
 }
 
+// IsVendorSpendRow reports whether e, a row of a vendor account, counts in the
+// vendor spend sums (VendorTokenSums): a token-metered row, priced by its
+// tokens or its stated cost, or a row of another unit (an image) that carries
+// a vendor-stated cost (VendorCostUSD, GitHub Copilot). Such a row is summed
+// as a stated row with zero tokens, so its cost counts exactly once and the
+// token sums are unchanged. A non-token row without a stated cost has nothing
+// to price and stays out, as before.
+func IsVendorSpendRow(e Event) bool {
+	return e.BillingUnit == BillingUnitTokens || e.VendorCostUSD != nil
+}
+
 // ValidateBillingXOR reports whether ev's measure is self-consistent.
 //
 // A token-metered row (BillingUnit == "") must carry no BillingQuantity. A
@@ -64,17 +75,6 @@ func ValidBillingUnit(unit string) bool {
 // This is the enforcement half of the contract. Without it, the energy engine's
 // unit guard only picks a different wrong answer for a violating row instead of
 // catching the violation.
-// IsVendorSpendRow reports whether e, a row of a vendor account, counts in the
-// vendor spend sums (VendorTokenSums): a token-metered row, priced by its
-// tokens or its stated cost, or a row of another unit (an image) that carries
-// a vendor-stated cost (VendorCostUSD, GitHub Copilot). Such a row is summed
-// as a stated row with zero tokens, so its cost counts exactly once and the
-// token sums are unchanged. A non-token row without a stated cost has nothing
-// to price and stays out, as before.
-func IsVendorSpendRow(e Event) bool {
-	return e.BillingUnit == BillingUnitTokens || e.VendorCostUSD != nil
-}
-
 func ValidateBillingXOR(ev Event) error {
 	if !ValidBillingUnit(ev.BillingUnit) {
 		return fmt.Errorf("%w: %q", ErrBillingUnitUnknown, ev.BillingUnit)

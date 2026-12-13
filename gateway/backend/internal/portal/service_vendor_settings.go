@@ -48,7 +48,7 @@ const (
 	vendorOpenAICodexClientVersionKey    = "vendor_openai_codex_client_version"
 	maxVendorOpenAICodexClientVersionLen = 64
 	// vendorCopilotEditorVersionKey holds "<vscode>/<copilot-chat>" (for example
-	// "1.107.0/0.33.0"): the editor and Copilot Chat versions every Copilot request
+	// "1.150.0/0.78.0"): the editor and Copilot Chat versions every Copilot request
 	// announces. Empty = the vendorauth defaults.
 	vendorCopilotEditorVersionKey    = "vendor_copilot_editor_version"
 	maxVendorCopilotEditorVersionLen = 64

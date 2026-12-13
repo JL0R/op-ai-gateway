@@ -346,10 +346,10 @@ func (s *Service) ModelOfferingFor(ctx context.Context, token auth.Token, flavor
 // has none. That holds for a GitHub Copilot decision row too: a /v1/decisions
 // row serves /v1/systemone by translation and a /v1/systemone row serves
 // /v1/decisions by translation (routing's copilotDecisionTarget), so either is
-// a candidate for both endpoints. Every other flavor or list adds nothing, as the resolver serves
-// none of them from a vendor account. Like the listing's flags
-// (overlayVendorDecisionFlags) it is ORed in, also for a name a self-hosted
-// model shares.
+// a candidate for both endpoints. Every other flavor or list adds nothing, as
+// the resolver serves none of them from a vendor account. Like the listing's
+// flags (overlayVendorDecisionFlags) it is ORed in, also for a name a
+// self-hosted model shares.
 func addVendorDecisionCandidates(capable, callable map[string]struct{}, vendor map[string]map[string]struct{}, flavor string, required []string) {
 	if flavor != routing.APIFlavorDecisions || len(required) != 1 || required[0] != routing.CapabilityAnyDecision {
 		return

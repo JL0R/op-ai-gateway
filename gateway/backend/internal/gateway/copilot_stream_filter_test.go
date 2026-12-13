@@ -232,7 +232,8 @@ func TestStripCopilotUsageField(t *testing.T) {
 	}
 }
 
-// copilotMessageDeltaUsage is the 2026-12-13 live message_delta event: the
+// copilotLiveTokenDetails and copilotLiveRest are the 2026-12-13 live
+// message_delta event's copilot_usage value and its other members: the
 // copilot_usage member comes first, inside the protocol's own event.
 const (
 	copilotLiveTokenDetails = `{"token_details":[` +

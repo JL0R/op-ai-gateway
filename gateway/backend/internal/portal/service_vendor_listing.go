@@ -382,7 +382,8 @@ func (s *Service) vendorDashboardRoutes(ctx context.Context, token auth.Token) [
 // vendorModelServedFlavors is the flavors model m of account acc is listed
 // under for token. A GitHub Copilot row is listed by its own endpoints
 // (routing.CopilotRowServedFlavors: chat dialects, decisions for a
-// /v1/decisions or /v1/systemone row, openai_images for an images row). Any other row: its account's dialects (vendorAccountServedFlavors), plus
+// /v1/decisions or /v1/systemone row, openai_images for an images row). Any
+// other row: its account's dialects (vendorAccountServedFlavors), plus
 // the decisions flavor for a decision model (routing.IsVendorDecisionModel,
 // served by /v1/decisions via passthrough and by /v1/systemone via translate,
 // ADR-100) and for a model the account emulates decisions on for this token

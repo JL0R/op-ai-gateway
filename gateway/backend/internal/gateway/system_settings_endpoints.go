@@ -153,7 +153,7 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if errors.Is(err, portal.ErrVendorCopilotEditorVersionInvalid) {
-				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vendor_copilot_editor_version_invalid", "copilot editor version must be <vscode>/<copilot-chat>, for example 1.107.0/0.33.0 (letters, digits, '.', '_', '+' or '-', each starting with a digit, at most 64 characters)", ""))
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vendor_copilot_editor_version_invalid", "copilot editor version must be <vscode>/<copilot-chat>, for example 1.150.0/0.78.0 (letters, digits, '.', '_', '+' or '-', each starting with a digit, at most 64 characters)", ""))
 				return
 			}
 			if errors.Is(err, portal.ErrPriceOverridesInvalid) {
