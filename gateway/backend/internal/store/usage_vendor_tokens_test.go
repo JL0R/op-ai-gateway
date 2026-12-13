@@ -195,3 +195,96 @@ func TestVendorTokenSumsStatedCost(t *testing.T) {
 		}
 	})
 }
+
+// statedNonTokenEvents are acc-c's rows for the stated non-token case: a stated
+// and an unstated token row of gpt-5, a stated image row of the image model, a
+// stated image row of gpt-5 (it joins the stated gpt-5 bucket), and an
+// unstated image row (never counted).
+func statedNonTokenEvents(now time.Time) []usage.Event {
+	cost := func(v float64) *float64 { return &v }
+	return []usage.Event{
+		{ID: "t1", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", InputTokens: 100, OutputTokens: 10, CreatedAt: now, VendorCostUSD: cost(0.01)},
+		{ID: "t2", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", InputTokens: 400, OutputTokens: 40, CreatedAt: now},
+		{ID: "i1", UserID: "u1", AccountID: "acc-c", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare", BillingUnit: usage.BillingUnitImage, BillingQuantity: 1, CreatedAt: now, VendorCostUSD: cost(0.00594)},
+		{ID: "i2", UserID: "u1", AccountID: "acc-c", Model: "gpt-5", ProviderModel: "gpt-5", BillingUnit: usage.BillingUnitImage, BillingQuantity: 2, CreatedAt: now, VendorCostUSD: cost(0.5)},
+		{ID: "i3", UserID: "u1", AccountID: "acc-c", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare", BillingUnit: usage.BillingUnitImage, BillingQuantity: 1, CreatedAt: now},
+	}
+}
+
+// TestVendorTokenSumsCountsStatedNonTokenRows: a non-token vendor row (an
+// image) that carries a vendor-stated cost is summed as a stated row with zero
+// tokens -- its cost counted exactly once, in a stated bucket (all stated or
+// none) -- while a non-token row without one stays out, and the token sums are
+// unchanged. The row's own billing quantity is untouched.
+func TestVendorTokenSumsCountsStatedNonTokenRows(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		now := time.Now().UTC().Truncate(time.Second)
+		for _, e := range statedNonTokenEvents(now) {
+			s.Record(e)
+			if err := s.LastUsageError(); err != nil {
+				t.Fatalf("record %s: %v", e.ID, err)
+			}
+		}
+		got, err := s.VendorTokenSums(context.Background(), usage.Query{ScopeAll: true, AccountID: "acc-c"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireStatedNonTokenBuckets(t, got)
+		byModel, err := s.VendorTokenSums(context.Background(), usage.Query{ScopeAll: true, AccountID: "acc-c"}, "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		img := 0
+		for _, b := range byModel {
+			if b.Key == "gpt-image-2.5-flare" {
+				img += b.Requests
+			}
+		}
+		if img != 1 {
+			t.Fatalf("gpt-image-2.5-flare requests by model = %d, want 1 (the stated row only)", img)
+		}
+		page, err := s.Query(usage.Query{ScopeAll: true, AccountID: "acc-c", Limit: 50, Page: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range page.Data {
+			if r.ID == "i2" && (r.BillingUnit != usage.BillingUnitImage || r.BillingQuantity != 2) {
+				t.Fatalf("i2 stored as %q x %v, want image x 2", r.BillingUnit, r.BillingQuantity)
+			}
+		}
+	})
+}
+
+// requireStatedNonTokenBuckets checks the buckets of statedNonTokenEvents.
+func requireStatedNonTokenBuckets(t *testing.T, got []usage.VendorTokenBucket) {
+	t.Helper()
+	if len(got) != 3 {
+		t.Fatalf("buckets = %+v, want stated gpt-5, unstated gpt-5 and stated gpt-image", got)
+	}
+	var total float64
+	var statedGPT, unstatedGPT, image *usage.VendorTokenBucket
+	for i := range got {
+		b := &got[i]
+		total += b.StatedCostUSD
+		switch {
+		case b.ProviderModel == "gpt-5" && b.StatedCostRows > 0:
+			statedGPT = b
+		case b.ProviderModel == "gpt-5":
+			unstatedGPT = b
+		case b.ProviderModel == "gpt-image-2.5-flare":
+			image = b
+		}
+	}
+	if statedGPT == nil || statedGPT.Requests != 2 || statedGPT.StatedCostRows != 2 || statedGPT.InputTokens != 100 || statedGPT.OutputTokens != 10 || math.Abs(statedGPT.StatedCostUSD-0.51) > 1e-12 {
+		t.Fatalf("stated gpt-5 bucket = %+v, want the token row and the image row, tokens of the token row only", statedGPT)
+	}
+	if unstatedGPT == nil || unstatedGPT.Requests != 1 || unstatedGPT.StatedCostRows != 0 || unstatedGPT.InputTokens != 400 {
+		t.Fatalf("unstated gpt-5 bucket = %+v", unstatedGPT)
+	}
+	if image == nil || image.Requests != 1 || image.StatedCostRows != 1 || image.InputTokens != 0 || image.OutputTokens != 0 || math.Abs(image.StatedCostUSD-0.00594) > 1e-12 {
+		t.Fatalf("image bucket = %+v, want the stated image row alone with zero tokens", image)
+	}
+	if math.Abs(total-0.51594) > 1e-12 {
+		t.Fatalf("stated total = %v, want 0.51594 (each stated row once)", total)
+	}
+}

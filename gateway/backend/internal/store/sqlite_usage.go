@@ -1238,8 +1238,10 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 	return append(out, members...), nil
 }
 
-// VendorTokenSums sums the token-metered vendor rows (account_id set,
-// billing_unit empty) of the set usageWhere(q) selects, per (groupBy value,
+// VendorTokenSums sums the vendor spend rows (account_id set, and either
+// token-metered -- billing_unit empty -- or a non-token row with a
+// vendor-stated cost, usage.IsVendorSpendRow) of the set usageWhere(q)
+// selects, per (groupBy value,
 // account, effective provider model, long-context flag). The flag is decided
 // per row in SQL so a bucket never moves a request across the tier boundary.
 // groupBy "" leaves Key empty. The window reset (vendor_window_reset_at, nil
@@ -1248,7 +1250,9 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 // buckets; FirstAt/LastAt are the min/max created_at of a bucket's rows.
 // Whether a row carries a vendor-stated cost (vendor_cost_usd) is part of the
 // GROUP BY too: a bucket is all stated (StatedCostUSD sums them) or none, so
-// the portal prices only the unstated tokens.
+// the portal prices only the unstated tokens. A stated non-token row (a GitHub
+// Copilot image) carries zero tokens, so it adds its request and its stated
+// cost to a stated bucket and nothing to any token sum.
 // groupBy usage.VendorGroupDay keys by the local calendar day of created_at at
 // q.TZOffsetMinutes (dialect.localDayExpr), "2006-01-02" like
 // usage.VendorDayKey.
@@ -1274,7 +1278,7 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	} else {
 		where += " and "
 	}
-	where += "e.account_id <> '' and e.billing_unit = ''"
+	where += "e.account_id <> '' and (e.billing_unit = '' or e.vendor_cost_usd is not null)"
 	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
 	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
 	statedExpr := "case when e.vendor_cost_usd is null then 0 else 1 end"

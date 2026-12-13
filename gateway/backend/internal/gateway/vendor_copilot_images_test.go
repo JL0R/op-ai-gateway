@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
@@ -272,5 +273,74 @@ func TestCopilotImageModelsListing(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("/api/portal/models misses %v", want)
+	}
+}
+
+// TestCopilotImageSpendAloneTripsCostLimit (R20): two real Copilot image
+// generations are the account's only spend. Their stated cost shows in the
+// account's cost report (as the image model's cost) and in its total limit
+// reading, and once that spend is past the cap the next generation, edit and
+// chat request are all refused with the cost limit's 429.
+func TestCopilotImageSpendAloneTripsCostLimit(t *testing.T) {
+	e := newCopilotImagesE2E(t)
+	ctx := context.Background()
+	answer, _ := copilotImageAnswer()
+	e.up.setReply(replyByPath(map[string]string{routing.CopilotEndpointImagesGenerations: answer}))
+	gen := `{"model":"` + copilotModelImage + `","prompt":"a lighthouse at dusk"}`
+	for i := range 2 {
+		if rec := e.post(t, "/v1/images/generations", gen, nil); rec.Code != http.StatusOK {
+			t.Fatalf("generation %d: status = %d body = %.300s", i, rec.Code, rec.Body.String())
+		}
+	}
+	spent := 2 * copilotImageUsageCost
+	owner := ownerBearerToken(t, e)
+
+	report, err := e.srv.Portal.VendorAccountCosts(ctx, owner, copilotDispatchAccountID, portal.VendorCostQuery{Period: "month", By: "model"})
+	if err != nil {
+		t.Fatalf("VendorAccountCosts: %v", err)
+	}
+	var image *portal.VendorCostBreakdownDTO
+	for i := range report.Breakdown {
+		if report.Breakdown[i].Key == copilotModelImage {
+			image = &report.Breakdown[i]
+		}
+	}
+	if image == nil || image.Requests != 2 || image.CostUnit != "USD" || math.Abs(image.Cost-spent) > 1e-12 || image.InputTokens != 0 || image.OutputTokens != 0 {
+		t.Fatalf("cost report breakdown = %+v, want %s: 2 requests, %v USD, no tokens", report.Breakdown, copilotModelImage, spent)
+	}
+	var rowsCost float64
+	for _, r := range report.Rows {
+		rowsCost += r.Cost
+	}
+	if math.Abs(rowsCost-spent) > 1e-12 {
+		t.Fatalf("cost report rows = %v USD, want %v", rowsCost, spent)
+	}
+
+	// A total cap of 0.01 $ (10 % tolerance: 0.011 $) is below the 0.01188 $ the
+	// two images cost.
+	tol := 10.0
+	limits, err := e.srv.Portal.SetVendorAccountLimits(ctx, owner, copilotDispatchAccountID, portal.VendorAccountLimitsInput{
+		Total: &portal.VendorCostLimitDTO{Amount: 0.01, Currency: "USD", Period: routing.LimitPeriodMonth, TolerancePct: &tol},
+	})
+	if err != nil {
+		t.Fatalf("SetVendorAccountLimits: %v", err)
+	}
+	if r := limits.TotalReading; r == nil || r.Spend == nil || math.Abs(*r.Spend-spent) > 1e-12 || r.Status != string(portal.VendorLimitBlocked) {
+		t.Fatalf("total reading = %+v, want the images' %v $ blocked", r, spent)
+	}
+
+	editBody, editCT := buildEditMultipart(t, validEditParts(copilotModelImage))
+	refusals := map[string]*httptest.ResponseRecorder{
+		"generation": e.post(t, "/v1/images/generations", gen, nil),
+		"edit":       postCopilotEdit(t, e, editBody, editCT),
+		"chat":       e.post(t, "/v1/chat/completions", `{"model":"`+copilotModelGemini+`","messages":[{"role":"user","content":"hi"}]}`, nil),
+	}
+	for name, rec := range refusals {
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), codeLimitVendorCostExceeded) {
+			t.Errorf("%s: status = %d body = %s, want the vendor cost limit's 429", name, rec.Code, rec.Body.String())
+		}
+	}
+	if n := len(e.up.requests()); n != 2 {
+		t.Fatalf("Copilot calls = %d, want only the 2 generations before the cap", n)
 	}
 }

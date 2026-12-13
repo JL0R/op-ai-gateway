@@ -164,3 +164,70 @@ func TestCopilotCostLimitBlocks(t *testing.T) {
 		t.Fatalf("reading = %+v, want total spend 0.03 blocked", r)
 	}
 }
+
+// TestCopilotImageRowCostIsStated: a Copilot image row (non-token) with a
+// stated cost gets that cost as its vendor cost, and no API-equivalent (it has
+// no tokens to price); an image row without a stated cost stays unpriced, as
+// every non-token row was.
+func TestCopilotImageRowCostIsStated(t *testing.T) {
+	stated := 0.00594
+	svc := copilotCostService(t, 0)
+	img := copilotRow("x-model", &stated)
+	img.InputTokens, img.OutputTokens = 0, 0
+	img.BillingUnit, img.BillingQuantity = usage.BillingUnitImage, 1
+	bare := img
+	bare.VendorCostUSD = nil
+	rows := []usage.Row{img, bare}
+	svc.attachVendorCost(context.Background(), vendorStatsPrincipal, rows)
+	r := rows[0]
+	if r.VendorCost == nil || !near(*r.VendorCost, stated) || r.VendorCostUnit != "USD" || r.VendorCostMethod != "stated" {
+		t.Fatalf("image cost = %v %q %q, want %v USD stated", r.VendorCost, r.VendorCostUnit, r.VendorCostMethod, stated)
+	}
+	if r.APIEquivUSD != nil {
+		t.Fatalf("image APIEquivUSD = %v, want nil (no tokens)", *r.APIEquivUSD)
+	}
+	if r.BillingUnit != usage.BillingUnitImage || r.BillingQuantity != 1 {
+		t.Fatalf("image billing = %q x %v, want image x 1", r.BillingUnit, r.BillingQuantity)
+	}
+	if b := rows[1]; b.VendorCost != nil || b.APIEquivUSD != nil || b.VendorCostMethod != "" {
+		t.Fatalf("unstated image row priced: cost %v equiv %v method %q", b.VendorCost, b.APIEquivUSD, b.VendorCostMethod)
+	}
+}
+
+// TestCopilotImageCostLimitBlocks: an image row's stated cost counts toward the
+// account's total cost limit, alone and beside a token row, once each.
+func TestCopilotImageCostLimitBlocks(t *testing.T) {
+	e := newVendorLimitsEnv(t)
+	if err := e.routes.CreateVendorAccount(e.ctx, routing.VendorAccount{
+		ID: "acc_cop", OwnerUserID: vendorAuthzOwnerID, Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+		Name: "copilot", Status: routing.VendorAccountStatusActive, CreatedAt: e.now, UpdatedAt: e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.accountLimit("acc_cop", routing.VendorCostLimitTotal, 0.02, "USD")
+	for _, ev := range []usage.Event{
+		{
+			ID: "i1", UserID: vendorAuthzOwnerID, AccountID: "acc_cop", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare",
+			BillingUnit: usage.BillingUnitImage, BillingQuantity: 1, CreatedAt: e.now.Add(-time.Hour), VendorWindowPct: -1, VendorCostUSD: f64(0.025),
+		},
+		{
+			ID: "i2", UserID: vendorAuthzOwnerID, AccountID: "acc_cop", Model: "gpt-image-2.5-flare", ProviderModel: "gpt-image-2.5-flare",
+			BillingUnit: usage.BillingUnitImage, BillingQuantity: 1, CreatedAt: e.now.Add(-time.Hour), VendorWindowPct: -1,
+		},
+		{
+			ID: "t1", UserID: vendorAuthzOwnerID, AccountID: "acc_cop", Model: "m", ProviderModel: "not-in-the-table",
+			InputTokens: 10, OutputTokens: 10, CreatedAt: e.now.Add(-time.Hour), VendorWindowPct: -1, VendorCostUSD: f64(0.01),
+		},
+	} {
+		if err := e.rec.Record(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readings, err := e.svc.VendorLimitsFor(e.ctx, token(vendorAuthzOwnerID), "acc_cop")
+	if err != nil || len(readings) != 1 {
+		t.Fatalf("VendorLimitsFor = %+v, %v", readings, err)
+	}
+	if r := readings[0]; r.Kind != VendorLimitTotal || !near(r.Spend, 0.035) || r.Status != VendorLimitBlocked {
+		t.Fatalf("reading = %+v, want total spend 0.035 (image 0.025 + chat 0.01) blocked", r)
+	}
+}

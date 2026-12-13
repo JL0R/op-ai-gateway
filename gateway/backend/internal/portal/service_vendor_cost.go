@@ -56,8 +56,10 @@ type vendorAccountInfo struct {
 	found bool
 }
 
-// attachVendorCost prices each token-metered vendor row (non-empty AccountID)
-// at read time, right after attachUsageCost: APIEquivUSD is the row's tokens
+// attachVendorCost prices each vendor spend row (non-empty AccountID and
+// usage.IsVendorSpendRow: token-metered, or a non-token row such as a GitHub
+// Copilot image that carries a vendor-stated cost) at read time, right after
+// attachUsageCost: APIEquivUSD is the row's tokens
 // at the list price of its model, and an api-key account's request costs
 // exactly that (VendorCost, converted to EUR when currency_usd_per_eur is
 // set; otherwise it stays USD). A subscription account's request costs its
@@ -71,7 +73,7 @@ func (s *Service) attachVendorCost(ctx context.Context, viewer auth.Token, rows 
 	vp.viewer = viewer
 	for i := range rows {
 		row := &rows[i]
-		if row.AccountID == "" || row.BillingUnit != usage.BillingUnitTokens {
+		if row.AccountID == "" || !usage.IsVendorSpendRow(row.Event) {
 			continue
 		}
 		vp.priceRow(row)
@@ -89,11 +91,17 @@ type rowCost struct {
 }
 
 // priceRow sets row's API-equivalent and, when the account prices it, its
-// vendor cost and tooltip evidence. Method is none until a cost is set.
+// vendor cost and tooltip evidence. Method is none until a cost is set. A
+// non-token row (a stated-cost image) has no tokens to price: it gets no
+// API-equivalent, only the cost its vendor stated.
 func (vp *vendorPricer) priceRow(row *usage.Row) {
 	info := vp.account(row.AccountID)
 	row.VendorCostMethod = string(vendorCostNone)
-	price, priced := vp.price(info, vendorModel(row.Event))
+	var price pricing.Price
+	priced := false
+	if row.BillingUnit == usage.BillingUnitTokens {
+		price, priced = vp.price(info, vendorModel(row.Event))
+	}
 	if priced {
 		equiv := price.CostUSD(vendorTokens(row.Event))
 		row.APIEquivUSD = &equiv

@@ -259,9 +259,11 @@ type Store interface {
 	// cluster requests in an aggregate filtered by that server, passing the
 	// filtered query itself. No hosts reads nothing.
 	MemberPartEnergy(ctx context.Context, q Query, hosts []string, groupBy string) ([]GroupBucket, error)
-	// VendorTokenSums sums the token-metered vendor rows (account_id set,
-	// billing_unit empty) of the filtered set per (groupBy value, account,
-	// effective provider model, long-context flag). groupBy "" leaves Key empty;
+	// VendorTokenSums sums the vendor spend rows (account_id set, and
+	// IsVendorSpendRow: billing_unit empty, or a non-token row with a
+	// vendor-stated cost, summed as a stated row with zero tokens) of the
+	// filtered set per (groupBy value, account, effective provider model,
+	// long-context flag, window, stated). groupBy "" leaves Key empty;
 	// VendorGroupDay keys by the local day at q.TZOffsetMinutes; otherwise it
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
@@ -277,7 +279,9 @@ type Store interface {
 	CompareTokenSums(ctx context.Context, q Query, groupBy string) ([]CompareBucket, error)
 	// VendorAccountEvents lists the token-metered rows (billing_unit empty) of
 	// one vendor account whose created_at lies in [from, to], oldest first.
-	// The window-based subscription share derives its factor from them.
+	// The window-based subscription share derives its factor from them: it is
+	// a calibration input priced by tokens, not a spend sum, so a stated-cost
+	// non-token row (which has no tokens to calibrate with) is not listed.
 	VendorAccountEvents(ctx context.Context, accountID string, from, to time.Time) ([]Event, error)
 }
 
@@ -729,7 +733,7 @@ func (r *Recorder) UsageGroups(_ context.Context, q Query, groupBy string) ([]Gr
 	return append(out, r.memberPartBucketsLocked(q, groupBy, nil)...), nil
 }
 
-// VendorTokenSums mirrors the SQL store: token-metered vendor rows summed per
+// VendorTokenSums mirrors the SQL store: vendor spend rows (IsVendorSpendRow) summed per
 // (group value, account, effective provider model, long-context flag, window
 // reset, window minutes), each bucket with its rows' created_at span. groupBy
 // "day" keys by the local day (VendorDayKey) at q.TZOffsetMinutes.
@@ -744,7 +748,7 @@ func (r *Recorder) VendorTokenSums(_ context.Context, q Query, groupBy string) (
 	acc := make(map[vendorBucketID]*VendorTokenBucket)
 	var order []vendorBucketID
 	for _, e := range r.events {
-		if e.AccountID == "" || e.BillingUnit != BillingUnitTokens || !matchUsage(q, e, nil) {
+		if e.AccountID == "" || !IsVendorSpendRow(e) || !matchUsage(q, e, nil) {
 			continue
 		}
 		id := newVendorBucketID(vendorGroupKey(groupBy, e, q.TZOffsetMinutes), e)
