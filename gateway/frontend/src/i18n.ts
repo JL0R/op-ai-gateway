@@ -5404,11 +5404,14 @@ const de = {
   mirrorColSync: 'Sync',
   mirrorSourceSync: 'Zwischen Storage-Servern synchronisieren',
   mirrorSourceSyncHelp:
-    'Storage-Server, die diese Quelle bedienen, holen sich alle 30 Minuten die Dateien voneinander, die ihnen fehlen, auch ohne Internet. Beide Seiten brauchen Agent 0.33.0. Es werden nur Dateien synchronisiert, keine Paketindizes oder andere Metadaten: Ein Server liefert eine synchronisierte Datei erst aus, wenn er die passenden Metadaten selbst hat. Synchronisierte Dateien nutzen nur freien Platz bis 90 % des Cache-Limits und verdrängen nie andere Cache-Einträge.',
+    'Storage-Server, die diese Quelle bedienen, holen sich alle 30 Minuten die Dateien voneinander, die ihnen fehlen, auch ohne Internet. Beide Seiten brauchen Agent 0.33.0. Es werden nur Dateien synchronisiert, nie Paketindizes oder andere Metadaten; die holt sich jeder Server selbst (offline nur per Prefill oder aus einem früheren Online-Abruf). Eine synchronisierte pypi-, Hugging-Face- oder apt-Datei liefert ein Server erst aus, wenn er die passenden Metadaten selbst hat; andere Typen liefert er so aus, wie sie gespeichert sind, doch Clients lesen zuerst den Index (bei OCI braucht ein Pull per Tag den Tag). Synchronisierte Dateien nutzen höchstens 90 % des Cache-Limits, lassen immer 1 GiB auf der Platte frei und verdrängen nie andere Cache-Einträge.',
   mirrorSyncTitle: 'Sync zwischen Storage-Servern',
   mirrorSyncAgentOld:
     'Der Agent dieses Storage-Servers synchronisiert nicht (benötigt Agent 0.33.0).',
   mirrorSyncNone: 'Noch kein Sync-Durchlauf gemeldet.',
+  mirrorSyncCodeSpaceExhausted:
+    'Der Mirror-Speicher hat 90 % seines Limits erreicht; den Rest lässt der Sync für Abrufe bei Bedarf frei',
+  mirrorSyncCodeUnauthorized: 'Der Partner hat den Peer-Schlüssel dieses Servers abgelehnt',
   mirrorSyncColPeer: 'Partner',
   mirrorSyncColLastPass: 'Letzter Durchlauf',
   mirrorSyncColPulled: 'Geholt',
@@ -10514,10 +10517,13 @@ const en: PortalMessages = {
   mirrorColSync: 'Sync',
   mirrorSourceSync: 'Sync between storage servers',
   mirrorSourceSyncHelp:
-    'Storage servers that serve this source pull the files they are missing from each other every 30 minutes, also without internet. Both ends need agent 0.33.0. Only files are synced, not package indexes or other metadata: a server serves a synced file once it holds the matching metadata itself. Synced files only use free room up to 90 % of the cache limit and never evict other cache entries.',
+    'Storage servers that serve this source pull the files they are missing from each other every 30 minutes, also without internet. Both ends need agent 0.33.0. Only files are synced, never package indexes or other metadata; each server gets those itself (offline only through prefill or an earlier online fetch). A server serves a synced pypi, Hugging Face or apt file only once it holds the matching metadata itself; other types are served as stored, but clients still read the index first (for OCI, a pull by tag needs the tag). Synced files only use room up to 90 % of the cache limit, always leave 1 GiB free on the disk, and never evict other cache entries.',
   mirrorSyncTitle: 'Sync between storage servers',
   mirrorSyncAgentOld: "This storage server's agent does not sync (needs agent 0.33.0).",
   mirrorSyncNone: 'No sync pass reported yet.',
+  mirrorSyncCodeSpaceExhausted:
+    'The mirror store reached 90 % of its limit; sync leaves the rest for on-demand fetches',
+  mirrorSyncCodeUnauthorized: "The peer refused this server's peer key",
   mirrorSyncColPeer: 'Peer',
   mirrorSyncColLastPass: 'Last pass',
   mirrorSyncColPulled: 'Pulled',

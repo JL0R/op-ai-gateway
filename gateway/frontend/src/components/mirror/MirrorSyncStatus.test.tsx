@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { cleanup, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MirrorSyncStatus } from './MirrorSyncStatus';
 import { messages } from '../../i18n';
 import type { StorageMirror, StorageMirrorSync } from '../../api';
@@ -93,10 +93,45 @@ describe('MirrorSyncStatus', () => {
   });
 
   it('renders two hidden peers of one source as separate rows', () => {
-    const hidden = { peer_server_id: '', peer_name: '' };
-    render(<MirrorSyncStatus t={t} mirror={mirror({ sync: [row(hidden), row(hidden)] })} />);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const hidden = { peer_server_id: '', peer_name: '' };
+      render(<MirrorSyncStatus t={t} mirror={mirror({ sync: [row(hidden), row(hidden)] })} />);
+      const table = screen.getByRole('table', { name: t.mirrorSyncTitle });
+      expect(within(table).getAllByText(t.mirrorServerHidden)).toHaveLength(2);
+      const duplicateKey = errors.mock.calls.filter((args) =>
+        args.some((a) => typeof a === 'string' && /same key/.test(a)),
+      );
+      expect(duplicateKey).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('labels the sync outcomes that differ from the generic mirror codes', () => {
+    render(
+      <MirrorSyncStatus
+        t={t}
+        mirror={mirror({
+          sync: [
+            row({ state: 'partial', code: 'mirror.space_exhausted' }),
+            row({ peer_server_id: 'st3', state: 'failed', code: 'mirror.unauthorized' }),
+          ],
+        })}
+      />,
+    );
     const table = screen.getByRole('table', { name: t.mirrorSyncTitle });
-    expect(within(table).getAllByText(t.mirrorServerHidden)).toHaveLength(2);
+    expect(within(table).getByText(t.mirrorSyncCodeSpaceExhausted)).toBeInTheDocument();
+    expect(within(table).getByText(t.mirrorSyncCodeUnauthorized)).toBeInTheDocument();
+    expect(within(table).queryByText(t.errorMirrorSpaceExhausted)).toBeNull();
+    expect(within(table).queryByText(t.errorMirrorUnauthorized)).toBeNull();
+  });
+
+  it('shows a visible heading that names the table', () => {
+    render(<MirrorSyncStatus t={t} mirror={mirror({ sync: [row()] })} />);
+    const heading = screen.getByText(t.mirrorSyncTitle);
+    const table = screen.getByRole('table', { name: t.mirrorSyncTitle });
+    expect(table).toHaveAttribute('aria-labelledby', heading.id);
   });
 
   it('shows the old-agent alert together with existing rows', () => {
@@ -118,6 +153,7 @@ describe('MirrorSyncStatus', () => {
       />,
     );
     expect(screen.getByText(t.mirrorSyncAgentOld)).toBeInTheDocument();
+    expect(screen.queryByText(t.mirrorSyncNone)).toBeNull();
   });
 
   it('says no pass was reported for a sync source without rows', () => {
