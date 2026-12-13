@@ -1394,11 +1394,11 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 
 	usg := scanner.usage()
 	// Copilot's stated usage joins the wire's own here, where the scan's merge
-	// ends: the cost always, tokens only where the wire reported none
-	// (provider.CopilotUsage.ApplyTo).
+	// ends: the cost always, tokens only where the wire reported none and the
+	// row is token-metered (applyCopilotStatedUsage).
 	if copilotFilter != nil {
 		if stated, ok := copilotFilter.usage(); ok {
-			stated.ApplyTo(&usg)
+			applyCopilotStatedUsage(&usg, stated, rel.pfReq.APIFlavor)
 		}
 	}
 	meta := usageMeta{ReqPath: r.URL.Path, HTTPStatus: resp.StatusCode, ContentType: contentType, BillingUnit: billingUnitFor(rel.pfReq.APIFlavor), Endpoint: rel.endpoint}

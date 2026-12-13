@@ -131,3 +131,88 @@ func TestCopilotDecisionListing(t *testing.T) {
 		}
 	}
 }
+
+// TestCopilotImageListing: the Copilot image row is listed under openai_images
+// only (the shared per-row rule) with image and image_edit set from its two
+// endpoints, a generations-only row with image alone, and neither flag on a
+// chat row or on an OpenAI api-key account's row (only Copilot serves images on
+// the vendor path). The image row is a redirect candidate for the capability
+// its endpoints serve.
+func TestCopilotImageListing(t *testing.T) {
+	e := newVendorListingEnv(t)
+	acc := routing.VendorAccount{
+		ID: "acc_cop", OwnerUserID: grantOwner, Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription,
+		Name: "cop", Status: routing.VendorAccountStatusActive, OAuthTokens: "enc:oauth-cop", CreatedAt: e.now, UpdatedAt: e.now,
+	}
+	oai := routing.VendorAccount{
+		ID: "acc_a_oai", OwnerUserID: grantOwner, Vendor: routing.VendorOpenAI, AuthType: routing.VendorAuthAPIKey,
+		Name: "oai", Status: routing.VendorAccountStatusActive, APIKey: "enc:key", CreatedAt: e.now, UpdatedAt: e.now,
+	}
+	for _, a := range []routing.VendorAccount{acc, oai} {
+		if err := e.routes.CreateVendorAccount(e.ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := []routing.VendorAccountModel{
+		{AccountID: acc.ID, GatewayModel: "gpt-image-2.5-flare", UpstreamModel: "gpt-image-2.5-flare", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointImagesGenerations, routing.CopilotEndpointImagesEdits}},
+		{AccountID: acc.ID, GatewayModel: "gen-only", UpstreamModel: "gen-only", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointImagesGenerations}},
+		{AccountID: acc.ID, GatewayModel: "gpt-5.3-codex", UpstreamModel: "gpt-5.3-codex", APIFlavor: routing.APIFlavorOpenAI, Endpoints: []string{routing.CopilotEndpointResponses}},
+	}
+	if err := e.routes.SetVendorAccountModels(e.ctx, acc.ID, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.routes.SetVendorAccountModels(e.ctx, oai.ID, []routing.VendorAccountModel{
+		{AccountID: oai.ID, GatewayModel: "gpt-image-1", UpstreamModel: "gpt-image-1", APIFlavor: routing.APIFlavorOpenAI},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	principal := userPrincipal(grantOwner)
+	for _, name := range []string{"gpt-image-2.5-flare", "gen-only"} {
+		if got := e.flavorsOf(principal, name); !slices.Equal(got, []string{routing.APIFlavorOpenAIImages}) {
+			t.Errorf("%s flavors = %v, want [openai_images]", name, got)
+		}
+		if !slices.Contains(e.svc.ModelsForFlavor(e.ctx, principal, routing.APIFlavorOpenAIImages), name) {
+			t.Errorf("%s missing under openai_images", name)
+		}
+	}
+	if slices.Contains(e.svc.ModelsForFlavor(e.ctx, principal, routing.APIFlavorOpenAIImages), "gpt-image-1") {
+		t.Error("the OpenAI api-key account's row is listed under openai_images")
+	}
+	want := map[string][2]bool{
+		"gpt-image-2.5-flare": {true, true},
+		"gen-only":            {true, false},
+		"gpt-5.3-codex":       {false, false},
+		"gpt-image-1":         {false, false},
+	}
+	for _, m := range e.svc.Models(e.ctx, principal).Data {
+		flags, ok := want[m.ID]
+		if !ok {
+			continue
+		}
+		delete(want, m.ID)
+		if m.Image != flags[0] || m.ImageEdit != flags[1] {
+			t.Errorf("%s image/image_edit = %v/%v, want %v/%v", m.ID, m.Image, m.ImageEdit, flags[0], flags[1])
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("Models() misses %v", want)
+	}
+	gen := e.svc.ModelOfferingFor(e.ctx, principal, routing.APIFlavorOpenAIImages, []string{routing.CapabilityImage})
+	edit := e.svc.ModelOfferingFor(e.ctx, principal, routing.APIFlavorOpenAIImages, []string{routing.CapabilityImageEdit})
+	for name, wantCapable := range map[string][2]bool{"gpt-image-2.5-flare": {true, true}, "gen-only": {true, false}} {
+		if _, ok := gen.Capable[name]; ok != wantCapable[0] {
+			t.Errorf("generation candidate %s = %v, want %v", name, ok, wantCapable[0])
+		}
+		if _, ok := edit.Capable[name]; ok != wantCapable[1] {
+			t.Errorf("edit candidate %s = %v, want %v", name, ok, wantCapable[1])
+		}
+	}
+	for _, off := range []ModelOffering{gen, edit} {
+		if _, ok := off.Capable["gpt-5.3-codex"]; ok {
+			t.Error("the chat row is an image redirect candidate")
+		}
+		if _, ok := off.Callable["gpt-image-1"]; ok {
+			t.Error("the OpenAI api-key account's row is callable for images")
+		}
+	}
+}

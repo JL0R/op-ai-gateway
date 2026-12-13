@@ -48,7 +48,9 @@ func CopilotStaticHeaders() map[string]string {
 // dialects, the other one by translation; a decision endpoint (/v1/decisions
 // or /v1/systemone) adds the decisions flavor, under which both decision
 // endpoints are served, the other one by translation (copilotDecisionTarget);
-// image endpoints add their own flavors. A row with no servable endpoint
+// an image endpoint (/v1/images/generations or /v1/images/edits) adds the
+// openai_images flavor, under which each images endpoint is served only for
+// a row that lists it (copilotImageEndpoint). A row with no servable endpoint
 // serves nothing.
 func CopilotRowServedFlavors(m VendorAccountModel) []string {
 	var flavors []string
@@ -58,7 +60,73 @@ func CopilotRowServedFlavors(m VendorAccountModel) []string {
 	if copilotHasDecisionEndpoint(m) {
 		flavors = append(flavors, APIFlavorDecisions)
 	}
+	if copilotRowServesImages(m, CapabilityImage) || copilotRowServesImages(m, CapabilityImageEdit) {
+		flavors = append(flavors, APIFlavorOpenAIImages)
+	}
 	return flavors
+}
+
+// copilotImageEndpoint is the Copilot endpoint that serves an images request
+// of capability: /v1/images/generations for image (a generation),
+// /v1/images/edits for image_edit (an edit), "" for any other capability.
+func copilotImageEndpoint(capability string) string {
+	switch capability {
+	case CapabilityImage:
+		return CopilotEndpointImagesGenerations
+	case CapabilityImageEdit:
+		return CopilotEndpointImagesEdits
+	default:
+		return ""
+	}
+}
+
+// copilotRowServesImages reports whether a Copilot row lists the images
+// endpoint of capability (copilotImageEndpoint). A Copilot image row's
+// capabilities are its endpoints: an edit is served only by a row that lists
+// /v1/images/edits, never derived from the generation endpoint.
+func copilotRowServesImages(m VendorAccountModel, capability string) bool {
+	ep := copilotImageEndpoint(capability)
+	return ep != "" && slices.Contains(m.Endpoints, ep)
+}
+
+// IsVendorImageModel reports whether model row m of vendor account acc serves
+// an images request of capability (image: POST /v1/images/generations,
+// image_edit: POST /v1/images/edits) on the vendor path. Only a GitHub Copilot
+// row does, and only for the images endpoint its catalog lists
+// (copilotRowServesImages); no other vendor account serves images on the
+// vendor path. It is the one rule the resolver (vendorAccountModelTarget,
+// copilotImageTarget) and the listing's image and image_edit flags share.
+func IsVendorImageModel(acc VendorAccount, m VendorAccountModel, capability string) bool {
+	return IsCopilotVendor(acc.Vendor) && copilotRowServesImages(m, capability)
+}
+
+// isVendorImagesRequest reports whether req is an images request the vendor
+// path may serve: the openai_images flavor (both images endpoints fold to it)
+// with exactly one images capability, the one each images endpoint derives
+// from its own identity -- image for /v1/images/generations, image_edit for
+// /v1/images/edits. Any other list on the images flavor stays self-hosted.
+func isVendorImagesRequest(req inference.Request, apiFlavor string) bool {
+	return apiFlavor == APIFlavorOpenAIImages &&
+		len(req.RequiredCapabilities) == 1 &&
+		copilotImageEndpoint(req.RequiredCapabilities[0]) != ""
+}
+
+// copilotImageTarget builds the dispatch target of a Copilot image row for an
+// images request of capability, on the OpenAI-compatible client with no path
+// prefix (the images paths are absolute: {api}/v1/images/generations and
+// {api}/v1/images/edits, chosen by the gateway's images endpoint). It serves
+// the openai_images flavor only, by passthrough: the images relay has no
+// endpoint mode and no translation. ok is false for a row that does not list
+// the capability's endpoint (IsVendorImageModel).
+func copilotImageTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor, capability string) (Target, bool) {
+	if !IsVendorImageModel(acc, m, capability) {
+		return Target{}, false
+	}
+	t := copilotCommonTarget(acc, m, model, apiFlavor)
+	t.Provider = ProviderVendorOpenAI
+	t.OpenAIPathPrefix = OpenAIPathPrefixNone
+	t.APIFlavors = []string{APIFlavorOpenAIImages}
+	return t, true
 }
 
 // copilotHasDecisionEndpoint reports whether a Copilot row answers either

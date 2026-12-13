@@ -493,3 +493,181 @@ func TestCopilotDecisionRequestAdmitted(t *testing.T) {
 		}
 	}
 }
+
+// copilotImageModel is the image model of the 2026-12-13 live catalog: type
+// image, endpoints /v1/images/generations and /v1/images/edits.
+const copilotImageModel = "gpt-image-2.5-flare"
+
+// imageRequest is the request an images endpoint hands Resolve: the
+// openai_images flavor and the endpoint's one capability (image for
+// generations, image_edit for edits).
+func imageRequest(model, capability string) inference.Request {
+	return inference.Request{Model: model, APIFlavor: APIFlavorOpenAIImages, RequiredCapabilities: []string{capability}}
+}
+
+// TestVendorImagesOnlyCopilot: an images request (generation or edit) reaches
+// a GitHub Copilot image row and no other vendor account. An OpenAI api-key, an
+// OpenAI subscription and an Anthropic account that all serve the same name
+// and come first in the account order are passed over; with only them, the
+// request has no vendor route at all.
+func TestVendorImagesOnlyCopilot(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	seedDecisionVendorAccount(t, store, now, "acc_a_openai", VendorOpenAI, VendorAuthAPIKey, "", copilotImageModel, "gpt-image-1")
+	seedDecisionVendorAccount(t, store, now, "acc_b_anthropic", VendorAnthropic, VendorAuthAPIKey, "", copilotImageModel, "gpt-image-1")
+	seedDecisionVendorAccount(t, store, now, "acc_b_oaisub", VendorOpenAI, VendorAuthSubscription, "", copilotImageModel, "gpt-image-1")
+	acc := copilotTestAccount()
+	acc.CreatedAt, acc.UpdatedAt = now, now
+	must(t, store.CreateVendorAccount(ctx, acc))
+	must(t, store.SetVendorAccountModels(ctx, acc.ID, []VendorAccountModel{
+		{AccountID: acc.ID, GatewayModel: copilotImageModel, UpstreamModel: copilotImageModel, APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointImagesGenerations, CopilotEndpointImagesEdits}},
+	}))
+	resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+
+	for _, capability := range []string{CapabilityImage, CapabilityImageEdit} {
+		target, err := resolver.Resolve(ctx, ownerToken(), imageRequest(copilotImageModel, capability))
+		if err != nil {
+			t.Fatalf("Resolve(%s, %s) = %v, want the Copilot image target", copilotImageModel, capability, err)
+		}
+		if target.VendorAccountID != acc.ID || target.Vendor != VendorGitHubCopilot {
+			t.Fatalf("Resolve(%s, %s) = account %q vendor %q, want only the Copilot account", copilotImageModel, capability, target.VendorAccountID, target.Vendor)
+		}
+		// A name only the other vendors serve has no vendor route for images.
+		if target, err := resolver.Resolve(ctx, ownerToken(), imageRequest("gpt-image-1", capability)); !errors.Is(err, ErrNoModelRoute) {
+			t.Fatalf("Resolve(gpt-image-1, %s) = %+v, %v; want ErrNoModelRoute (no non-Copilot account serves images)", capability, target, err)
+		}
+	}
+	// Each non-Copilot account is refused by the per-account gate itself.
+	for _, id := range []string{"acc_a_openai", "acc_b_anthropic", "acc_b_oaisub"} {
+		other, err := store.VendorAccountByID(ctx, id)
+		must(t, err)
+		if resolver.vendorAccountUsable(other, ownerToken(), APIFlavorOpenAIImages, false) {
+			t.Errorf("vendorAccountUsable(%s, openai_images) = true, want only Copilot accounts", id)
+		}
+	}
+	if !resolver.vendorAccountUsable(acc, ownerToken(), APIFlavorOpenAIImages, false) {
+		t.Error("vendorAccountUsable(Copilot, openai_images) = false, want true")
+	}
+}
+
+// TestCopilotImageTarget: an images request for a Copilot image row builds the
+// image target -- OpenAI-compatible client, no path prefix (the images paths
+// are absolute), the openai_images flavor only, the Copilot common fields --
+// for the capability whose endpoint the row lists, and nothing otherwise.
+func TestCopilotImageTarget(t *testing.T) {
+	both := VendorAccountModel{AccountID: "acc_cop", GatewayModel: copilotImageModel, UpstreamModel: copilotImageModel, Endpoints: []string{CopilotEndpointImagesGenerations, CopilotEndpointImagesEdits}}
+	genOnly := VendorAccountModel{AccountID: "acc_cop", GatewayModel: "gen-only", UpstreamModel: "gen-only", Endpoints: []string{CopilotEndpointImagesGenerations}}
+	chat := VendorAccountModel{AccountID: "acc_cop", GatewayModel: "gpt-5.3-codex", UpstreamModel: "gpt-5.3-codex", Endpoints: []string{CopilotEndpointResponses}}
+	for _, capability := range []string{CapabilityImage, CapabilityImageEdit} {
+		target, ok := vendorAccountModelTarget(copilotTestAccount(), both, ownerToken(), imageRequest(copilotImageModel, capability), APIFlavorOpenAIImages)
+		if !ok {
+			t.Fatalf("%s: vendorAccountModelTarget ok = false, want the Copilot image target", capability)
+		}
+		if target.Provider != ProviderVendorOpenAI || target.OpenAIPathPrefix != OpenAIPathPrefixNone {
+			t.Errorf("%s: Provider/OpenAIPathPrefix = %q/%q, want %q/%q", capability, target.Provider, target.OpenAIPathPrefix, ProviderVendorOpenAI, OpenAIPathPrefixNone)
+		}
+		if !slices.Equal(target.APIFlavors, []string{APIFlavorOpenAIImages}) {
+			t.Errorf("%s: APIFlavors = %v, want [openai_images]", capability, target.APIFlavors)
+		}
+		if !target.Subscription || target.Vendor != VendorGitHubCopilot || target.VendorAccountID != "acc_cop" || target.APIToken != "" || target.Endpoint != "" || target.Masquerade != "" {
+			t.Errorf("%s: common fields wrong: %+v", capability, target)
+		}
+		if target.ExtraHeaders["Copilot-Integration-Id"] == "" || len(target.ExtraHeaders) != 5 {
+			t.Errorf("%s: ExtraHeaders = %v, want the five static Copilot headers", capability, target.ExtraHeaders)
+		}
+		if target.ProviderModel != copilotImageModel || target.Model != copilotImageModel || target.APIFlavor != APIFlavorOpenAIImages {
+			t.Errorf("%s: Model/ProviderModel/APIFlavor = %q/%q/%q", capability, target.Model, target.ProviderModel, target.APIFlavor)
+		}
+		if target.MessagesMode != "" || target.ResponsesMode != "" || target.DecisionsMode != "" || target.SystemOneMode != "" {
+			t.Errorf("%s: endpoint modes set on an image target: %+v", capability, target)
+		}
+	}
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), genOnly, ownerToken(), imageRequest("gen-only", CapabilityImage), APIFlavorOpenAIImages); !ok {
+		t.Error("a generations row refused a generation")
+	}
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), genOnly, ownerToken(), imageRequest("gen-only", CapabilityImageEdit), APIFlavorOpenAIImages); ok {
+		t.Error("a generations-only row built an edit target")
+	}
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), chat, ownerToken(), imageRequest(chat.GatewayModel, CapabilityImage), APIFlavorOpenAIImages); ok {
+		t.Error("an images request for a chat row built a target")
+	}
+	// A chat or decision request for the image row builds none either.
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), both, ownerToken(), inference.Request{Model: copilotImageModel, APIFlavor: "openai_chat_completions"}, APIFlavorOpenAI); ok {
+		t.Error("a chat request for the image row built a target")
+	}
+	if _, ok := vendorAccountModelTarget(copilotTestAccount(), both, ownerToken(), decisionRequest(copilotImageModel, APIFlavorOpenAIDecisions), APIFlavorDecisions); ok {
+		t.Error("a decision request for the image row built a target")
+	}
+}
+
+// TestCopilotImageRowServedFlavors: the shared per-row rule lists an image row
+// under openai_images only, a chat row never under it, and the per-capability
+// image verdict reads the same endpoints (Copilot accounts only).
+func TestCopilotImageRowServedFlavors(t *testing.T) {
+	acc := copilotTestAccount()
+	both := VendorAccountModel{UpstreamModel: copilotImageModel, Endpoints: []string{CopilotEndpointImagesGenerations, CopilotEndpointImagesEdits}}
+	editOnly := VendorAccountModel{UpstreamModel: "edit-only", Endpoints: []string{CopilotEndpointImagesEdits}}
+	chat := VendorAccountModel{UpstreamModel: "gpt-5.3-codex", Endpoints: []string{CopilotEndpointResponses}}
+	for _, m := range []VendorAccountModel{both, editOnly} {
+		if got := CopilotRowServedFlavors(m); !slices.Equal(got, []string{APIFlavorOpenAIImages}) {
+			t.Errorf("CopilotRowServedFlavors(%s) = %v, want [openai_images]", m.UpstreamModel, got)
+		}
+	}
+	if got := CopilotRowServedFlavors(chat); slices.Contains(got, APIFlavorOpenAIImages) {
+		t.Errorf("CopilotRowServedFlavors(chat row) = %v, want no openai_images", got)
+	}
+	cases := []struct {
+		m             VendorAccountModel
+		image, edited bool
+	}{{both, true, true}, {editOnly, false, true}, {chat, false, false}}
+	for _, tc := range cases {
+		if got := IsVendorImageModel(acc, tc.m, CapabilityImage); got != tc.image {
+			t.Errorf("IsVendorImageModel(%s, image) = %v, want %v", tc.m.UpstreamModel, got, tc.image)
+		}
+		if got := IsVendorImageModel(acc, tc.m, CapabilityImageEdit); got != tc.edited {
+			t.Errorf("IsVendorImageModel(%s, image_edit) = %v, want %v", tc.m.UpstreamModel, got, tc.edited)
+		}
+	}
+	oai := VendorAccount{ID: "acc_oai", Vendor: VendorOpenAI, AuthType: VendorAuthAPIKey, Status: VendorAccountStatusActive}
+	if IsVendorImageModel(oai, both, CapabilityImage) || IsVendorImageModel(oai, both, CapabilityImageEdit) {
+		t.Error("a non-Copilot row became an image model by its endpoints")
+	}
+}
+
+// TestVendorImagesRequestShape: only an images request carrying exactly one
+// images capability opts into the vendor path; the images flavor without it,
+// or with anything beside it, and an images capability on another flavor stay
+// self-hosted.
+func TestVendorImagesRequestShape(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+	acc := copilotTestAccount()
+	acc.CreatedAt, acc.UpdatedAt = now, now
+	must(t, store.CreateVendorAccount(ctx, acc))
+	must(t, store.SetVendorAccountModels(ctx, acc.ID, []VendorAccountModel{
+		{AccountID: acc.ID, GatewayModel: copilotImageModel, UpstreamModel: copilotImageModel, APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointImagesGenerations, CopilotEndpointImagesEdits}},
+	}))
+	resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+	cases := []struct {
+		name   string
+		flavor string
+		caps   []string
+	}{
+		{"images without a capability", APIFlavorOpenAIImages, nil},
+		{"image plus vision", APIFlavorOpenAIImages, []string{CapabilityImage, CapabilityVision}},
+		{"image and image_edit", APIFlavorOpenAIImages, []string{CapabilityImage, CapabilityImageEdit}},
+		{"image on chat", "openai_chat_completions", []string{CapabilityImage}},
+		{"image_edit on chat", "openai_chat_completions", []string{CapabilityImageEdit}},
+		{"speech on images", APIFlavorOpenAIImages, []string{CapabilitySpeech}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := inference.Request{Model: copilotImageModel, APIFlavor: tc.flavor, RequiredCapabilities: tc.caps}
+			if target, err := resolver.Resolve(ctx, ownerToken(), req); err == nil || target.VendorAccountID != "" {
+				t.Fatalf("Resolve = %+v, %v; want no vendor target", target, err)
+			}
+		})
+	}
+}

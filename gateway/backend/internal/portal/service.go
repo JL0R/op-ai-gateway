@@ -3723,9 +3723,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// gets a fresh row that the assembly below renders with the zero listing
 			// data (not loaded, offered-on 0, context unknown), Visibility "shown".
 			if suppress {
-				// The vendor decision models' Decision/DecisionOpenAI flags come from
-				// their route, not from a mapping's capability rows.
+				// The vendor decision models' Decision/DecisionOpenAI flags and the
+				// vendor image models' Image/ImageEdit flags come from their route,
+				// not from a mapping's capability rows.
 				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendorListing)
+				overlayVendorImageFlags(imageOn, imageEditOn, vendorListing)
 				overlayVendorModels(flavors, vendor)
 			}
 			ids := make([]string, 0, len(flavors))

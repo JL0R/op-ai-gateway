@@ -240,7 +240,9 @@ func vendorGroupMemberListable(g routing.VendorAccountGroup, acc routing.VendorA
 //     request for it exactly as for any other model of the account, and opts a
 //     decision request into the vendor path for it, so each of those flavors is
 //     routable and advertised. A GitHub Copilot decision row (a /v1/decisions
-//     or /v1/systemone endpoint) is listed under the decisions flavor alone
+//     or /v1/systemone endpoint) is listed under the decisions flavor alone,
+//     and a Copilot image row (a /v1/images/generations or /v1/images/edits
+//     endpoint) under the openai_images flavor alone
 //     (routing.CopilotRowServedFlavors).
 //
 // A name several accounts serve is advertised under the UNION of the dialects they
@@ -273,27 +275,35 @@ func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (
 }
 
 // vendorListing is one read of the principal's vendor models for the
-// listings: flavors is vendorModelFlavorSets's per-name flavor set, and
+// listings: flavors is vendorModelFlavorSets's per-name flavor set,
 // decisionOpenAI the names listed under the decisions flavor whose row answers
 // OpenAI Decisions natively (vendorModelDecisionOpenAI), the source of their
-// DecisionOpenAI flag (overlayVendorDecisionFlags). Both are nil exactly when
-// no vendor model was read.
+// DecisionOpenAI flag (overlayVendorDecisionFlags), and image / imageEdit the
+// names a row serves image generations / edits for on the vendor path
+// (routing.IsVendorImageModel: a GitHub Copilot row listing the endpoint), the
+// source of their Image and ImageEdit flags (overlayVendorImageFlags) and of
+// their image redirect candidacy (addVendorImageCandidates). All are nil
+// exactly when no vendor model was read.
 type vendorListing struct {
 	flavors        map[string]map[string]struct{}
 	decisionOpenAI map[string]bool
+	image          map[string]bool
+	imageEdit      map[string]bool
 }
 
 // vendorModelListing is vendorModelFlavorSets with the per-name native
-// /v1/decisions verdict beside the flavor sets, from the same one vendor store
-// read (the flag cannot be derived from a name's flavor set: a Copilot
-// /v1/systemone row and a /v1/decisions row both list under decisions).
+// /v1/decisions verdict and the per-name image verdicts beside the flavor
+// sets, from the same one vendor store read (neither can be derived from a
+// name's flavor set: a Copilot /v1/systemone row and a /v1/decisions row both
+// list under decisions, a generations-only and an edits-capable image row
+// both under openai_images).
 // loaded is vendorModelFlavorSets's.
 func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (listing vendorListing, loaded bool) {
 	owned, loaded := s.ownVendorAccountModels(ctx, token)
 	if owned == nil {
 		return vendorListing{}, loaded
 	}
-	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool)}
+	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool)}
 	for _, am := range owned {
 		for _, m := range am.Models {
 			flavors := vendorModelServedFlavors(am.Account, m, token)
@@ -310,6 +320,12 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 			}
 			if vendorModelDecisionOpenAI(am.Account, m, token) {
 				listing.decisionOpenAI[m.GatewayModel] = true
+			}
+			if routing.IsVendorImageModel(am.Account, m, routing.CapabilityImage) {
+				listing.image[m.GatewayModel] = true
+			}
+			if routing.IsVendorImageModel(am.Account, m, routing.CapabilityImageEdit) {
+				listing.imageEdit[m.GatewayModel] = true
 			}
 		}
 	}
@@ -365,8 +381,8 @@ func (s *Service) vendorDashboardRoutes(ctx context.Context, token auth.Token) [
 
 // vendorModelServedFlavors is the flavors model m of account acc is listed
 // under for token. A GitHub Copilot row is listed by its own endpoints
-// (routing.CopilotRowServedFlavors: chat dialects, and decisions for a
-// /v1/decisions or /v1/systemone row). Any other row: its account's dialects (vendorAccountServedFlavors), plus
+// (routing.CopilotRowServedFlavors: chat dialects, decisions for a
+// /v1/decisions or /v1/systemone row, openai_images for an images row). Any other row: its account's dialects (vendorAccountServedFlavors), plus
 // the decisions flavor for a decision model (routing.IsVendorDecisionModel,
 // served by /v1/decisions via passthrough and by /v1/systemone via translate,
 // ADR-100) and for a model the account emulates decisions on for this token
@@ -420,6 +436,23 @@ func overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn map[string]bool, ve
 		if vendor.decisionOpenAI[name] {
 			decisionOpenAIOn[name] = true
 		}
+	}
+}
+
+// overlayVendorImageFlags sets the Image and ImageEdit listing flags of the
+// vendor image models in vendor (vendor.image, vendor.imageEdit: a GitHub
+// Copilot row's images endpoints, routing.IsVendorImageModel), which is what
+// the resolver serves an images request of either capability on. Like the
+// decision flags they are ORed in: a name a self-hosted model shares is an
+// image model of the vendor too, and under vendor_first the vendor serves it.
+// The offering's Capable makes the same choice (addVendorImageCandidates), so
+// the listing and the redirect agree.
+func overlayVendorImageFlags(imageOn, imageEditOn map[string]bool, vendor vendorListing) {
+	for name := range vendor.image {
+		imageOn[name] = true
+	}
+	for name := range vendor.imageEdit {
+		imageEditOn[name] = true
 	}
 }
 

@@ -118,13 +118,14 @@ func isVendorDecisionRequest(req inference.Request, apiFlavor string) bool {
 
 // vendorCapabilitiesEligible is the capability half of
 // vendorAccountRoutingEligible: a request without a capability list, unless it
-// is on the decisions flavor (a decision endpoint always carries its
-// requirement), or a decision request (isVendorDecisionRequest).
+// is on the decisions or the images flavor (a decision or images endpoint
+// always carries its requirement), a decision request
+// (isVendorDecisionRequest) or an images request (isVendorImagesRequest).
 func vendorCapabilitiesEligible(req inference.Request, apiFlavor string) bool {
 	if len(req.RequiredCapabilities) == 0 {
-		return apiFlavor != APIFlavorDecisions
+		return apiFlavor != APIFlavorDecisions && apiFlavor != APIFlavorOpenAIImages
 	}
-	return isVendorDecisionRequest(req, apiFlavor)
+	return isVendorDecisionRequest(req, apiFlavor) || isVendorImagesRequest(req, apiFlavor)
 }
 
 // withVendorDecisionRoute turns an OpenAI api-key account's target into the

@@ -1249,9 +1249,13 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 //     isVendorDecisionEmulationAccount), so an Anthropic, Gemini or
 //     OpenAI-compatible account, or a subscription account without both
 //     opt-ins, is never chosen for one, whatever its rows are named. A request
-//     on the decisions flavor WITHOUT that requirement is declined too.
-//   - apiFlavor != APIFlavorOpenAIImages: the images relay has no vendor path in
-//     this milestone (the Target serves the text flavors via translate only).
+//     on the decisions flavor WITHOUT that requirement is declined too. The
+//     other opt-in is an images request (isVendorImagesRequest: the
+//     openai_images flavor with exactly [image] or [image_edit]), and for it
+//     only a GitHub Copilot account's image rows are considered
+//     (IsVendorImageModel, the row lists the endpoint), so no other vendor
+//     account is ever chosen for one. A request on the images flavor WITHOUT
+//     that requirement is declined.
 //
 // The matched Target is built BY HAND (not via targetFrom, which only knows
 // self-hosted mappings): the sealed account API key is carried as APIToken (the
@@ -1318,7 +1322,9 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 // only an OpenAI api-key or GitHub Copilot account (isVendorDecisionAccount) or an OpenAI
 // subscription account emulating decisions for this token
 // (isVendorDecisionEmulationAccount) serves, the model row then decides
-// (vendorAccountModelTarget).
+// (vendorAccountModelTarget). An images request (the openai_images flavor,
+// which only an images request reaches here on: vendorCapabilitiesEligible) is
+// served by a GitHub Copilot account only.
 func (r *Resolver) vendorAccountUsable(acc VendorAccount, token auth.Token, apiFlavor string, decision bool) bool {
 	// Only an ACTIVE account serves; needs_reconnect (a dead refresh token) and
 	// disabled accounts are skipped and fall through to the standard path.
@@ -1359,6 +1365,13 @@ func (r *Resolver) vendorAccountUsable(acc VendorAccount, token auth.Token, apiF
 	if decision {
 		return isVendorDecisionAccount(acc) || isVendorDecisionEmulationAccount(acc, token)
 	}
+	// An images request is served by a GitHub Copilot account alone (its image
+	// rows say so by their endpoints, IsVendorImageModel); an OpenAI api-key or
+	// subscription, Anthropic, Gemini or OpenAI-compatible account is never asked
+	// for its rows, so an image never reaches another vendor's account.
+	if apiFlavor == APIFlavorOpenAIImages {
+		return IsCopilotVendor(acc.Vendor)
+	}
 	if acc.AuthType == VendorAuthSubscription && acc.Vendor == VendorOpenAI && apiFlavor != APIFlavorOpenAI {
 		return false
 	}
@@ -1389,16 +1402,17 @@ func vendorAccountModelMatch(acc VendorAccount, models []VendorAccountModel, tok
 
 // vendorAccountRoutingEligible reports whether the request is one the vendor-account
 // path may serve at all, before any store lookup. A request that overrides the
-// server, demands capabilities, or is the images flavor (none of which a vendor
-// account models) is left to the standard path. The one capability list it
-// admits is a decision request's [any_decision] (vendorCapabilitiesEligible,
-// ADR-100), which the decision model of an OpenAI api-key account answers.
+// server or demands capabilities (which a vendor account does not model) is left
+// to the standard path. The capability lists it admits are a decision request's
+// [any_decision] (ADR-100), which an OpenAI api-key or GitHub Copilot decision
+// model answers, and an images request's [image] or [image_edit], which only a
+// GitHub Copilot image row answers (vendorCapabilitiesEligible); the decisions
+// and images flavors without their requirement are left to the standard path.
 func (r *Resolver) vendorAccountRoutingEligible(token auth.Token, req inference.Request, apiFlavor string) bool {
 	return r.vendorOn() &&
 		vendorPrincipalEligible(token) &&
 		req.ServerOverrideID == "" &&
-		vendorCapabilitiesEligible(req, apiFlavor) &&
-		apiFlavor != APIFlavorOpenAIImages
+		vendorCapabilitiesEligible(req, apiFlavor)
 }
 
 // vendorPrincipalEligible reports whether the token carries an identity the vendor
@@ -1441,8 +1455,14 @@ func (r *Resolver) routableVendorAccounts(ctx context.Context, token auth.Token)
 // (withVendorDecisionRoute), or -- on an OpenAI subscription account emulating
 // decisions for token (isVendorDecisionEmulationAccount, #380) -- for a row
 // whose upstream is an OpenAI Decisions model, with the emulated route
-// (withVendorDecisionEmulation); it fails closed for any other row.
+// (withVendorDecisionEmulation); it fails closed for any other row. An images
+// request (isVendorImagesRequest) builds one only for a GitHub Copilot row
+// that lists the request's images endpoint (copilotImageTarget) and fails
+// closed for every other row and account.
 func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token auth.Token, req inference.Request, apiFlavor string) (Target, bool) {
+	if isVendorImagesRequest(req, apiFlavor) {
+		return copilotImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
+	}
 	if isVendorDecisionRequest(req, apiFlavor) {
 		// A decision request builds a target for a decision model only, and fails
 		// closed for every other row (the caller then tries the next account).

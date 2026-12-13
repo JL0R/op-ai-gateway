@@ -9,6 +9,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
+	"op-ai-gateway/internal/usage"
 	"strings"
 )
 
@@ -327,6 +328,22 @@ func (f *copilotJSONFilter) flush() []byte {
 
 func (f *copilotJSONFilter) usage() (provider.CopilotUsage, bool) {
 	return f.stated, f.statedOK
+}
+
+// applyCopilotStatedUsage merges the usage a Copilot answer stated into usg for
+// a request of fineFlavor. A token-metered row takes it whole
+// (provider.CopilotUsage.ApplyTo: the cost, and the token counts where the wire
+// reported none). A row billed in another unit (an image: billingUnitFor) takes
+// the cost alone: its token columns must stay zero (usage.ValidateBillingXOR),
+// and the token_details Copilot states for an image are its price breakdown,
+// not the request's measure.
+func applyCopilotStatedUsage(usg *inference.Usage, stated provider.CopilotUsage, fineFlavor string) {
+	if billingUnitFor(fineFlavor) == usage.BillingUnitTokens {
+		stated.ApplyTo(usg)
+		return
+	}
+	cost := stated.CostUSD
+	usg.VendorCostUSD = &cost
 }
 
 // copilotResponseFilter is the copier's view of either Copilot filter.

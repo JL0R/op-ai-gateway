@@ -733,7 +733,15 @@ func (s *Server) relayImageEdit(w http.ResponseWriter, r *http.Request, token au
 		reselect:    relayAgain(req, func(again inference.Request) { s.relayImageEdit(w, r, token, again, form, raw, maskPNG) }),
 	}
 	sent := len(raw)
-	rebuild := imageEditRebuild{mask: maskPNG, canonical: omni}
+	// The converted mask is sd-server's luminance mask. A GitHub Copilot target
+	// is an OpenAI-native images API, which reads the client's own alpha mask,
+	// so the form reaches it as the client sent it (rebuilt only for a model
+	// name to change).
+	sendMask := maskPNG
+	if target.Vendor == routing.VendorGitHubCopilot {
+		sendMask = nil
+	}
+	rebuild := imageEditRebuild{mask: sendMask, canonical: omni}
 	if imageEditNeedsModelRewrite(target, form.model) {
 		rebuild.model = target.ProviderModel
 	}
