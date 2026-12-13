@@ -1372,3 +1372,39 @@ func TestPrefillRunnerGetsTheEndpointsRecords(t *testing.T) {
 		t.Fatalf("prefill result %+v", p)
 	}
 }
+
+// TestFillCountsServableSyncedArtifactOffline: offline and without a holder,
+// a fill path whose entry a sync pass stored still goes through the adapter;
+// an artifact the adapter serves as stored (an OCI blob by digest) counts as
+// done without asking the upstream.
+func TestFillCountsServableSyncedArtifactOffline(t *testing.T) {
+	blob := []byte("synced layer bytes")
+	blobKey := oci.BlobKey("library/ubuntu", "sha256:"+hexSum(blob))
+	e := newSvc(t, func(o *Options) { o.Adapters = []mirror.Adapter{oci.New()} })
+	none := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(none.Close)
+	m := ociFillSection(t, none)
+	m.Fills = nil
+	e.s.Apply(docOf(m))
+	w, err := e.s.st.BeginNoEvict("hub", blobKey, store.KindArtifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(blob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Commit(nil, store.OriginSync, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	m = ociFillSection(t, none, blobKey)
+	m.Fills[0].Holder = transfer.MirrorEndpoint{}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, fillDone("run-oci"))
+	if f := fillOf(r, "run-oci"); f.State != "done" || f.Done != 1 || f.Failed != 0 {
+		t.Fatalf("holderless offline fill of a servable synced artifact: %+v", f)
+	}
+	if n := e.up.total(); n != 0 {
+		t.Fatalf("the filling server asked the upstream %d times", n)
+	}
+}
