@@ -51,7 +51,8 @@ Why: an installation that does not use storage should not show it; a storage ins
 
 ### Agent behaviour this relies on (existing, documented)
 - Without a client mirror section, the AI server's forwarder stops, the agent-owned package-manager files are removed and the environment is cleared (storage-mirror §6).
-- Without a mirror serve section, the storage server serves no source; its store stays on disk. Without a storage section, no storage work runs; the catalog stays on disk. **The plan verifies both in the agent code before relying on them**; if the agent deletes anything on absence, the design changes (stop and report).
+- Without a mirror serve section, the storage server serves no source; sources that leave keep their store entries until a cache delete (`server-agent/internal/mirror/serve/service.go` `Apply`, verified 2026-12-13).
+- Without a storage section, no upload, import, list or delete runs; the catalog and packages on disk are untouched — only the staging of jobs that left the document is removed (`internal/storage/server.go` `Apply`, verified). Without a target section, copy and installed-delete jobs are cancelled and their staging removed; installed packages stay (`internal/install/lifecycle.go` `Apply`, verified). The in-use refusal guarantees no such job is active at the flip.
 
 ### NetBird
 - Storage off: the storage policy family's desired rules are empty, so its managed policies are removed; mirror off (effective): the mirror family's likewise. Switching on restores them via the same reconcile.
