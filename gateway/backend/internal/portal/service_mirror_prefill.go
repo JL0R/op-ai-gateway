@@ -505,6 +505,8 @@ func (s *Service) recordMirrorReport(ctx context.Context, serverID string, rep *
 	}
 	// Cache listings live in memory only: no prefill lock, no store.
 	s.recordMirrorCacheListResults(serverID, rep.CacheLists)
+	// Sync results too: in memory only, no prefill lock.
+	s.recordMirrorSyncResults(serverID, rep.Sync)
 	if len(rep.Prefill) == 0 && len(rep.Fills) == 0 && len(rep.CacheDeletes) == 0 {
 		return nil
 	}

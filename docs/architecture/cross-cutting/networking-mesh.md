@@ -615,7 +615,10 @@ as for RPC members.
 
 An AI server's mirror forwarder, and a storage server routing a prefill run or taking a fill
 from a peer, dial a storage server's listener for `/v1/mirror/`
-([Storage Mirror](storage-mirror.md#13-netbird-and-the-trust-model)). While `manage_policies`
+([Storage Mirror](storage-mirror.md#13-netbird-and-the-trust-model)). A storage server syncing a
+source dials its peers' listeners for `/v1/mirror-sync/`
+([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)) under the existing
+storage-to-storage rules below, so sync adds no rule and no change to this family. While `manage_policies`
 is on, the pass in `service_netbird_mirror_policies.go` reconciles one policy per storage server
 that serves a mirror source, `op-gw-mirror-<storage server id>`, against the same
 `ListPolicies` snapshot and under the same lock as the other families. It shares the rule
@@ -636,7 +639,7 @@ derivation, drift check and naming code of the `op-gw-storage` family
 - **Triggers.** The end of Loop B, the synchronous server reconcile, every mirror config write
   (sources, profiles, a storage server's settings, an AI server's assignment),
   `NotifyMirrorDependents` (a change of a storage server's listener block or of its
-  `mirror_serve` declaration) and a server delete start a pass. Role and group changes apply at the next full sync,
+  `mirror_serve` or `mirror_sync` declaration) and a server delete start a pass. Role and group changes apply at the next full sync,
   the same as the storage family.
 - **Naming and errors.** As for `op-gw-storage`: only policies with the `op-gw-mirror-` prefix
   are read, rewritten or deleted; a policy whose storage server needs no rule any more is

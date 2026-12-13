@@ -73,6 +73,10 @@ type mirrorRuntime struct {
 	// of its last running report (guarded by prefillMu; dropped when the run
 	// leaves resolving): a report whose count grew is progress.
 	prefillPaths map[string]int
+	// sync holds, per storage server id, the latest sync pass it reported
+	// per source+"\x00"+peer (guarded by mu; in memory only, at most
+	// maxMirrorSyncRecords per server).
+	sync map[string]map[string]mirrorSyncRecord
 }
 
 // noteMirrorCaps records the agent's latest mirror (serve) and mirror_client

@@ -179,6 +179,11 @@ type AgentMirrorSourceSpecDTO struct {
 	Config        map[string]string `json:"config"`
 	RedirectHosts []string          `json:"redirect_hosts"`
 	CredentialEnv string            `json:"credential_env,omitempty"`
+	// Sync and SyncPeers are sent only to an agent declaring mirror_sync
+	// (addMirrorSyncPeers): the source syncs, and the other servers serving
+	// it that declare mirror_sync, as this server reaches them.
+	Sync      bool                     `json:"sync,omitempty"`
+	SyncPeers []AgentMirrorEndpointDTO `json:"sync_peers,omitempty"`
 }
 
 // AgentMirrorKeyGrantDTO authorises one read key by its SHA-256 for the
@@ -280,13 +285,35 @@ type AgentMirrorClientSectionDTO struct {
 	Sources         []AgentMirrorRouteSourceDTO `json:"sources"`
 }
 
-// AgentMirrorReport is the mirror's upward state: the prefill runs, fills and
-// cache deletes still in the document.
+// AgentMirrorReport is the mirror's upward state: the prefill runs, fills,
+// cache deletes and cache lists still in the document, and the storage
+// server's latest sync passes.
 type AgentMirrorReport struct {
 	Prefill      []AgentMirrorPrefillResult     `json:"prefill"`
 	Fills        []AgentMirrorFillResult        `json:"fills"`
 	CacheDeletes []AgentMirrorCacheDeleteResult `json:"cache_deletes"`
 	CacheLists   []AgentMirrorCacheListResult   `json:"cache_lists"`
+	// Sync are the latest sync passes per (source, peer) the agent reports
+	// (mirror_sync; omitted when none, like the agent's report); in memory only on the gateway.
+	Sync []AgentMirrorSyncResult `json:"sync,omitempty"`
+}
+
+// AgentMirrorSyncResult is one (source, peer) sync pass; it mirrors the
+// agent's transfer.MirrorSyncResult field for field. State is running, done,
+// partial or failed (Code says why a pass failed); the times are the agent's
+// clock; FinishedAt is absent (zero) while the pass runs.
+type AgentMirrorSyncResult struct {
+	Source       string    `json:"source"`
+	PeerServerID string    `json:"peer_server_id"`
+	State        string    `json:"state"`
+	Code         string    `json:"code,omitempty"`
+	StartedAt    time.Time `json:"started_at"`
+	FinishedAt   time.Time `json:"finished_at,omitzero"`
+	Listed       int       `json:"listed"`
+	Pulled       int       `json:"pulled"`
+	PulledBytes  int64     `json:"pulled_bytes"`
+	Skipped      int       `json:"skipped"`
+	Failed       int       `json:"failed"`
 }
 
 // AgentMirrorPrefillResult is one prefill run's progress or outcome.
@@ -446,6 +473,29 @@ type StorageMirrorSourceDTO struct {
 	Type          string `json:"type"`
 	Priority      int    `json:"priority"`
 	CredentialEnv string `json:"credential_env"`
+	// Sync is the source's sync switch (storage servers pull its missing
+	// immutable artifacts from peers serving it).
+	Sync bool `json:"sync"`
+}
+
+// StorageMirrorSyncDTO is the latest sync pass of one source against one
+// peer, as this storage server reported it. PeerServerID and PeerName are
+// blank when the caller may not view the peer. FinishedAt is nil while the
+// pass runs; ReceivedAt is the gateway's clock.
+type StorageMirrorSyncDTO struct {
+	Source       string     `json:"source"`
+	PeerServerID string     `json:"peer_server_id"`
+	PeerName     string     `json:"peer_name"`
+	State        string     `json:"state"`
+	Code         string     `json:"code"`
+	StartedAt    time.Time  `json:"started_at"`
+	FinishedAt   *time.Time `json:"finished_at"`
+	Listed       int        `json:"listed"`
+	Pulled       int        `json:"pulled"`
+	PulledBytes  int64      `json:"pulled_bytes"`
+	Skipped      int        `json:"skipped"`
+	Failed       int        `json:"failed"`
+	ReceivedAt   time.Time  `json:"received_at"`
 }
 
 // StorageMirrorAgentDTO is what the storage agent reports about its mirror:
@@ -465,10 +515,13 @@ type StorageMirrorAgentDTO struct {
 	Usage          []MirrorSourceUsage `json:"usage"`
 	UsedBytes      int64               `json:"used_bytes"`
 	SpaceExhausted bool                `json:"space_exhausted"`
+	// SyncDeclared: the agent declared mirror_sync.
+	SyncDeclared bool `json:"sync_declared"`
 }
 
 // StorageMirrorDTO is a storage server's mirror: its portal settings, the
-// sources it serves, the agent's report, the effective internet switch
+// sources it serves, the agent's report, its latest sync passes (Sync, never
+// null), the effective internet switch
 // (portal AND local) and when its peer key was issued (nil: none).
 type StorageMirrorDTO struct {
 	ServerID          string                   `json:"server_id"`
@@ -478,6 +531,7 @@ type StorageMirrorDTO struct {
 	MaxBytes          int64                    `json:"max_bytes"`
 	Sources           []StorageMirrorSourceDTO `json:"sources"`
 	Agent             StorageMirrorAgentDTO    `json:"agent"`
+	Sync              []StorageMirrorSyncDTO   `json:"sync"`
 	PeerKeyCreatedAt  *time.Time               `json:"peer_key_created_at"`
 	CanManage         bool                     `json:"can_manage"`
 }

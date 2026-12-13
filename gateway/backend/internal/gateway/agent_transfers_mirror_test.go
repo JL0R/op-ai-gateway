@@ -504,6 +504,46 @@ func TestMirrorReportBoundsCacheLists(t *testing.T) {
 	}
 }
 
+// Sync results: at most maxTransferReportMirrorSync per report (more drop the
+// sync results only), and a result over a length bound drops alone. The field
+// rules are the portal's (recordMirrorSyncResults).
+func TestMirrorSyncReportBounds(t *testing.T) {
+	srv := NewTestServer()
+	fake := &fakePortalTransfers{}
+	srv.Portal = fake
+	ctx := context.Background()
+	report := func(m portal.AgentMirrorReport) *portal.AgentMirrorReport {
+		t.Helper()
+		raw, _ := json.Marshal(portal.AgentTransferReport{Mirror: &m})
+		if err := srv.ingestTransferReport(ctx, transfersServerID, raw); err != nil {
+			t.Fatalf("report: %v", err)
+		}
+		return fake.reports[len(fake.reports)-1].Mirror
+	}
+	res := func(peer string) portal.AgentMirrorSyncResult {
+		return portal.AgentMirrorSyncResult{Source: "pypi", PeerServerID: peer, State: "done", StartedAt: time.Now()}
+	}
+	fills := []portal.AgentMirrorFillResult{{RunID: "r", Source: "a", State: "done"}}
+	many := make([]portal.AgentMirrorSyncResult, maxTransferReportMirrorSync)
+	for i := range many {
+		many[i] = res("srv_a")
+	}
+	if got := report(portal.AgentMirrorReport{Sync: many}); got == nil || len(got.Sync) != maxTransferReportMirrorSync {
+		t.Fatalf("results at the bound: %+v", got)
+	}
+	got := report(portal.AgentMirrorReport{Fills: fills, Sync: append(many, res("srv_a"))})
+	if got == nil || len(got.Sync) != 0 || len(got.Fills) != 1 {
+		t.Fatalf("65 results: sync must go, fills stay: %+v", got)
+	}
+	long := res(strings.Repeat("p", portal.MaxMirrorSyncPeerIDLen+1))
+	longCode := res("srv_b")
+	longCode.Code = strings.Repeat("c", portal.MaxMirrorSyncCodeLen+1)
+	got = report(portal.AgentMirrorReport{Fills: fills, Sync: []portal.AgentMirrorSyncResult{res("srv_ok"), long, longCode}})
+	if got == nil || len(got.Fills) != 1 || len(got.Sync) != 1 || got.Sync[0].PeerServerID != "srv_ok" {
+		t.Fatalf("over-long fields: only those results go: %+v", got)
+	}
+}
+
 // mirror_oci_ports decides whether the client section's route sources carry
 // their port offsets and client config (portal mirrorClientRoutes), so a
 // flip of it pushes the transfer document, both ways.
@@ -540,6 +580,52 @@ func TestOCIPortsFeatureFlipPushesDocument(t *testing.T) {
 	}
 	if portal.AgentFeatureMirrorOCIPorts != "mirror_oci_ports" {
 		t.Fatalf("AgentFeatureMirrorOCIPorts = %q", portal.AgentFeatureMirrorOCIPorts)
+	}
+}
+
+// mirror_sync decides whether the source specs carry sync and sync_peers and
+// whether the server is listed as a peer, so a flip pushes its own transfer
+// document and publishes the servers that list it (NotifyMirrorDependents).
+func TestMirrorSyncFeatureFlipPushesDocument(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	fp := &mirrorFlipPortal{API: srv.Portal}
+	srv.Portal = fp
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(transfersServerID, conn)
+	sample := func(features string) {
+		t.Helper()
+		raw := `{"host":{"cpu_util_pct":1},"capabilities":{"features":` + features + `}}`
+		req, body := ingestReq(t, raw)
+		if err := srv.ingestTelemetrySample(ctx, transfersServerID, req, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(`["storage_role","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("the first known declaration did not push")
+	}
+	notified := len(fp.notified)
+	sample(`["storage_role","mirror_serve","mirror_sync"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_sync flip did not push")
+	}
+	if len(fp.notified) != notified+1 || fp.notified[notified] != transfersServerID {
+		t.Fatalf("a mirror_sync flip notified %v, want %s once more", fp.notified, transfersServerID)
+	}
+	sample(`["storage_role","mirror_serve","mirror_sync"]`)
+	if raw, ok := confirmNoFrameArrives(conn); ok || len(fp.notified) != notified+1 {
+		t.Fatalf("an unchanged declaration pushed (%s) or notified %v", raw, fp.notified)
+	}
+	sample(`["storage_role","mirror_serve"]`)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("a mirror_sync drop did not push")
+	}
+	if len(fp.notified) != notified+2 {
+		t.Fatalf("a mirror_sync drop notified %v", fp.notified)
+	}
+	if portal.AgentFeatureMirrorSync != "mirror_sync" {
+		t.Fatalf("AgentFeatureMirrorSync = %q", portal.AgentFeatureMirrorSync)
 	}
 }
 

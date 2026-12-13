@@ -2468,6 +2468,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadMirrorClient := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorClient)
 	hadMirrorCacheList := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorCacheList)
 	hadMirrorOCIPorts := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorOCIPorts)
+	hadMirrorSync := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorSync)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2502,21 +2503,25 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	// whether its mirror section carries cache lists and exact cache deletes
 	// (cache_entry_deletes) on mirror_cache_list, and whether its client
 	// section's route sources carry port offsets and client config on
-	// mirror_oci_ports. So a sample that makes the declaration known pushes
-	// it, and so does one that flips any of them.
+	// mirror_oci_ports, and whether its sources carry sync and sync_peers on
+	// mirror_sync (the peers' documents list it as a peer by the same
+	// declaration, see NotifyMirrorDependents below). So a sample that makes
+	// the declaration known pushes it, and so does one that flips any of them.
 	// An unreadable sample pushes nothing: it holds the document.
 	mirrorServeFlip := slices.Contains(caps, portal.AgentFeatureMirrorServe) != hadMirrorServe
+	mirrorSyncFlip := slices.Contains(caps, portal.AgentFeatureMirrorSync) != hadMirrorSync
 	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureStorageRole) != hadStorageRole ||
 		slices.Contains(caps, portal.AgentFeatureStorageTarget) != hadStorageTarget ||
 		mirrorServeFlip || slices.Contains(caps, portal.AgentFeatureMirrorClient) != hadMirrorClient ||
 		slices.Contains(caps, portal.AgentFeatureMirrorCacheList) != hadMirrorCacheList ||
-		slices.Contains(caps, portal.AgentFeatureMirrorOCIPorts) != hadMirrorOCIPorts) {
+		slices.Contains(caps, portal.AgentFeatureMirrorOCIPorts) != hadMirrorOCIPorts || mirrorSyncFlip) {
 		s.PushTransferDocument(serverID)
 	}
 	// The AI servers routing to this server's mirror list it as an endpoint
 	// unless it is known to lack mirror_serve, so the same two moves of that
-	// feature publish their documents too.
-	if capsReadable && s.Portal != nil && (!knewFeatures || mirrorServeFlip) {
+	// feature publish their documents too; so do the sync peers, which list
+	// it only while it declares mirror_sync.
+	if capsReadable && s.Portal != nil && (!knewFeatures || mirrorServeFlip || mirrorSyncFlip) {
 		s.Portal.NotifyMirrorDependents(ctx, serverID)
 	}
 	// A cluster is pushed only while every agent of it declares rpc_cluster

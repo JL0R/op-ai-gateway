@@ -112,6 +112,13 @@ type MirrorSourceSpec struct {
 	Config        map[string]string `json:"config"`
 	RedirectHosts []string          `json:"redirect_hosts"`
 	CredentialEnv string            `json:"credential_env,omitempty"`
+	// Sync: the source syncs between storage servers. Sent only to an agent
+	// declaring mirror_sync.
+	Sync bool `json:"sync,omitempty"`
+	// SyncPeers are the other servers serving the source that declare
+	// mirror_sync, as this server reaches their listeners (reachable ones
+	// only, at most 16, failover order).
+	SyncPeers []MirrorEndpoint `json:"sync_peers,omitempty"`
 }
 
 // MirrorKeyGrant authorises one read key: only its SHA-256 travels. Kind is
@@ -342,6 +349,28 @@ type MirrorReport struct {
 	Fills        []MirrorFillResult        `json:"fills"`
 	CacheDeletes []MirrorCacheDeleteResult `json:"cache_deletes"`
 	CacheLists   []MirrorCacheListResult   `json:"cache_lists"`
+	Sync         []MirrorSyncResult        `json:"sync,omitempty"`
+}
+
+// MaxSyncResults bounds the sync results of one report (the agent's cap on
+// (source, peer) pairs).
+const MaxSyncResults = 64
+
+// MirrorSyncResult is one (source, peer) pass: State "running", "done",
+// "partial" or "failed" (Code says why a pass failed), the agent-clock times,
+// and its counts.
+type MirrorSyncResult struct {
+	Source       string    `json:"source"`
+	PeerServerID string    `json:"peer_server_id"`
+	State        string    `json:"state"`
+	Code         string    `json:"code,omitempty"`
+	StartedAt    time.Time `json:"started_at"`
+	FinishedAt   time.Time `json:"finished_at,omitzero"`
+	Listed       int       `json:"listed"`
+	Pulled       int       `json:"pulled"`
+	PulledBytes  int64     `json:"pulled_bytes"`
+	Skipped      int       `json:"skipped"`
+	Failed       int       `json:"failed"`
 }
 
 // MirrorPrefillResult is one prefill run's progress or outcome: State

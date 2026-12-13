@@ -255,6 +255,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/copies/{job}/files/{index}", s.handleCopy)
 	if s.opts.Mirror != nil {
 		mux.Handle("/v1/mirror/", s.opts.Mirror)
+		mux.Handle("/v1/mirror-sync/", s.opts.Mirror)
 	}
 	return mux
 }

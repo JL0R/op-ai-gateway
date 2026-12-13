@@ -6442,7 +6442,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Twenty-nine
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-one
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6452,7 +6452,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
-`mirror_client`, `mirror_cache_list` and `mirror_oci_ports`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`mirror_client`, `mirror_cache_list`, `mirror_oci_ports` and `mirror_sync`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6510,7 +6510,8 @@ all `Since: "0.28.0"`, and `install_scripts` and `install_wsl_targets`
 both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`, and
 `mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`, and
-`mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`
+`mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`, and
+`mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6601,6 +6602,18 @@ client config on the route sources only for an agent that declares it, so an old
 document is unchanged, and the AI server page's `oci_routes` show port `0` and the setup commands
 carry no `--oci` without it; a flip of the feature pushes the document
 ([Storage Mirror §5](storage-mirror.md#5-the-forwarder), [§11](storage-mirror.md#11-documents-reports-and-budgets)).
+
+The **agent's** `mirror_sync` says this storage server syncs the sources whose document spec has
+`sync` on: it runs the sync worker over the spec's `sync_peers`, reports each (source, peer) pass
+in the report's `mirror.sync`, and serves `GET` and `HEAD /v1/mirror-sync/{source}/index` and
+`/blob` to other storage servers' peer keys. It is declared with `mirror_serve`, only while
+`mirror_dir` is set (constant `sinceMirrorPhase5`). The gateway reads it as positive evidence on
+both ends: it puts `sync` and `sync_peers` on the source specs only for an agent that declares it,
+and lists a server as a sync peer only while that server is known to declare it (a declaration not
+yet known after a gateway restart leaves the peer out until it is). A flip pushes the agent's own
+document and publishes its mirror dependents', which now include every other server serving a
+source it serves with sync on ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers),
+[§11](storage-mirror.md#11-documents-reports-and-budgets)).
 
 `realtime_proxy` ([ADR-104](../09-architecture-decisions.md#adr-104--v1realtime-a-websocket-relayed-through-a-new-agent-realtimemodel-route-that-holds-the-spec-admitted-for-the-session-meters-one-usage-row-and-is-served-only-by-an-agent-that-declared-realtime_proxy)) is, like `fullduplex_proxy`, on the **agent's list
 only**: the agent gates nothing on it (the route is there or not), and the gateway reads it as positive
@@ -7629,6 +7642,20 @@ joins the client config subset behind the existing `mirror_oci_ports` gate, so n
 needed. An older agent refuses a version 4 state, `--remove` included, so a downgrade below
 0.32.2 first runs `mirror-setup --remove` with the newer binary
 ([Storage Mirror](storage-mirror.md), [ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)).
+
+**`0.32.2` → `0.33.0` (storage mirror phase 5: sync between storage servers) is MINOR, and one
+bump for the whole branch.** `agent.Features` gained `mirror_sync` (§7, declared with
+`mirror_serve`, constant `sinceMirrorPhase5`); the transfer document's served sources gained `sync`
+and `sync_peers`, the report's mirror part `sync`; the storage listener gained `GET` and
+`HEAD /v1/mirror-sync/{source}/index` and `/blob` for peer keys; the store gained artifact index
+pages from a sorted snapshot, a non-evicting no-replace writer and blob reads that leave last
+access alone, and the agent a sync worker that pulls the artifacts a source lacks from its peers,
+never metadata and never evicting. No setting was added, and the gateway needs no migration (the
+`sync` column of `mirror_sources` existed). The gateway sends the sync fields only to an agent
+declaring `mirror_sync` and lists only such agents as peers, so no upgrade order is needed; an
+older agent is sent nothing new, and a sync source between a 0.33.0 server and an older
+one simply has no pair ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers),
+[ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

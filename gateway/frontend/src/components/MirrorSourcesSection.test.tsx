@@ -50,7 +50,56 @@ function choosePreset(label: string) {
 }
 
 describe('MirrorSourcesSection', () => {
-  it('lists name, type, upstream, served by and the sync flag read-only', () => {
+  it('shows the Sync column header', () => {
+    renderIt({}, [existing]);
+    expect(screen.getByRole('columnheader', { name: 'Sync' })).toBeInTheDocument();
+  });
+
+  it('ticks the sync checkbox in the editor and sends sync: true', async () => {
+    const { api } = renderIt({}, [{ ...existing, sync: false }]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(/90 %/)).toBeInTheDocument();
+    const box = within(dialog).getByLabelText(t.mirrorSourceSync);
+    expect(box).toHaveAttribute('id', 'mirror-source-sync');
+    expect(box).not.toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorSource).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorSource).toHaveBeenCalledWith(
+      'msrc_1',
+      expect.objectContaining({ sync: true }),
+    );
+  });
+
+  it('unticks sync on edit and sends sync: false', async () => {
+    const { api } = renderIt({}, [existing]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    const box = within(dialog).getByLabelText(t.mirrorSourceSync);
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.updateMirrorSource).toHaveBeenCalledTimes(1));
+    expect(api.updateMirrorSource).toHaveBeenCalledWith(
+      'msrc_1',
+      expect.objectContaining({ sync: false }),
+    );
+  });
+
+  it('ticks sync on create and sends sync: true', async () => {
+    const { api } = renderIt();
+    choosePreset('pypi (pypi)');
+    const dialog = screen.getByRole('dialog');
+    const box = within(dialog).getByLabelText(t.mirrorSourceSync);
+    expect(box).not.toBeChecked();
+    fireEvent.click(box);
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorSource).toHaveBeenCalledTimes(1));
+    expect(api.createMirrorSource).toHaveBeenCalledWith(expect.objectContaining({ sync: true }));
+  });
+
+  it('lists name, type, upstream, served by and the sync flag', () => {
     renderIt({}, [existing]);
     const row = screen.getByRole('row', { name: /Store A/ });
     expect(within(row).getByText('https://pypi.org/simple')).toBeInTheDocument();

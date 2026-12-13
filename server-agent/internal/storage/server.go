@@ -54,8 +54,9 @@ type Options struct {
 	// ReloadLeaf re-reads the gateway-issued leaf from cert_dir; ReloadCert
 	// calls it first (nil = nothing to reload).
 	ReloadLeaf func() error
-	// Mirror, when set, serves /v1/mirror/ on the listener (the storage
-	// mirror; it gets the full request path).
+	// Mirror, when set, serves /v1/mirror/ and /v1/mirror-sync/ on the
+	// listener (the storage mirror's read and sync routes; it gets the full
+	// request path).
 	Mirror http.Handler
 	Now    func() time.Time
 	// Reservations, when set, is the space tracker shared with the other

@@ -233,12 +233,12 @@ func (h *handler) tarballSums(ctx context.Context, name, file string) (sums, boo
 
 // packumentIndex returns the parsed packument of name tarballs are checked
 // against, with its key and entry: the local abbreviated form, else the
-// local full form (Env.LocalEntry: Held, else Stored on a fill's refetch
+// local full form (Env.LocalMeta: Held, else Stored on a fill's refetch
 // cache), else the full form through Meta (fetched only when none is
 // stored).
 func (h *handler) packumentIndex(ctx context.Context, name string) (string, store.Entry, *packIndex, error) {
 	for _, key := range [2]string{CorgiPrefix + name, name} {
-		if e, ok := h.env.LocalEntry(key); ok {
+		if e, ok := h.env.LocalMeta(key); ok {
 			if idx := h.st.storedIndex(ctx, h.env, key, e, h.packumentURL(name)); idx != nil {
 				return key, e, idx, nil
 			}

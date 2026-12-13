@@ -2054,8 +2054,10 @@ transfer document of [§8](#8-the-transfer-document-and-reports) (sections `stor
 `mirror`, a report part `mirror`), uses the listener of [§9](#9-the-storage-listener) and the WSL
 helper of [§20.4](#204-wsl-install-targets), and has its own NetBird family
 (`op-gw-mirror-<storage server id>`). Everything else, from keys and the forwarder to
-`mirror-setup`, the cache browser and the limits, is in [Storage Mirror](storage-mirror.md),
+`mirror-setup`, the cache browser, the optional sync between the storage servers serving a source
+(`/v1/mirror-sync/{source}/...` on the same listener) and the limits, is in [Storage Mirror](storage-mirror.md),
 [ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command),
 [ADR-141](../09-architecture-decisions.md#adr-141--hugging-face-and-plain-files-join-the-storage-mirror-the-mirror-answers-hugging-face-resolve-itself-files-may-be-stored-unverified-only-through-a-descriptor-gated-core-path-and-the-cache-browser-is-a-requestresult-pair-of-the-transfer-document)
 [ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)
-and [ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved).
+[ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
+and [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts).

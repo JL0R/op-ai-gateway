@@ -246,3 +246,24 @@ func TestReportMergesCacheLists(t *testing.T) {
 		}
 	}
 }
+
+func TestReportMergesSync(t *testing.T) {
+	open := func(context.Context) bool { return true }
+	res := MirrorSyncResult{Source: "pypi", PeerServerID: "s2", State: "partial", Listed: 3, Pulled: 2, Failed: 1}
+	a := &fakeConsumer{}
+	b := &fakeConsumer{report: Report{Mirror: &MirrorReport{Sync: []MirrorSyncResult{res}}}}
+	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b).Report()
+	if !ok {
+		t.Fatal("a sync-only report must not be empty")
+	}
+	var got Report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Mirror == nil || len(got.Mirror.Sync) != 1 || got.Mirror.Sync[0].PeerServerID != "s2" || got.Mirror.Sync[0].Pulled != 2 {
+		t.Fatalf("merged = %s", raw)
+	}
+	if _, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a).Report(); ok {
+		t.Error("no consumer with anything must report nothing")
+	}
+}

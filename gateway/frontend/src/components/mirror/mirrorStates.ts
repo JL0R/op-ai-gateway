@@ -27,6 +27,7 @@ const STATE_LABEL: Record<string, MessageKey> = {
   filling: 'mirrorStateFilling',
   running: 'mirrorStateRunning',
   done: 'mirrorStateDone',
+  partial: 'mirrorStatePartial',
   failed: 'mirrorStateFailed',
 };
 
@@ -45,6 +46,7 @@ const STATE_STATUS: Record<string, BadgeStatus> = {
   resolving: 'watch',
   filling: 'watch',
   running: 'watch',
+  partial: 'watch',
   down: 'error',
   failed: 'error',
 };

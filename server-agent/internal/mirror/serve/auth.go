@@ -86,9 +86,14 @@ func (c *config) authorize(header string) *keyGrant {
 // mirror.source_forbidden), in that order. The source's adapter answers the
 // rest, recording fetches as prefill only for a storage key that sends
 // X-OP-Mirror-Origin: prefill; such a request also upgrades an on-demand
-// entry it is served from to prefill (Cache.MarkPrefill).
+// entry it is served from to prefill (Cache.MarkPrefill). Every path below
+// /v1/mirror-sync/ goes to the sync routes (serveSync).
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, syncPrefix) {
+			s.serveSync(w, r)
+			return
+		}
 		if !methodAllowed(w, r) {
 			return
 		}

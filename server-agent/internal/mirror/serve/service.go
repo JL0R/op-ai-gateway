@@ -3,10 +3,14 @@
 
 // Package serve is the storage side of the mirror: it serves the sources the
 // transfer document assigns to this server on the storage listener
-// (/v1/mirror/<source>/..., read keys checked in auth.go), runs prefill runs
+// (/v1/mirror/<source>/..., read keys checked in auth.go) and, to other
+// storage servers, the sync index and blob routes of its sync sources
+// (/v1/mirror-sync/<source>/..., syncserve.go), runs prefill runs
 // against a per-run internal endpoint (internal.go), takes fills from peer
 // mirror servers (fills.go, over the peer clients of peer.go) and performs
-// cache deletes (deletes.go). It is a transfer.Consumer.
+// cache deletes (deletes.go). Its sync worker (syncworker.go) pulls, one
+// pass at a time, the artifacts its sync sources miss from their sync peers
+// (syncpass.go). It is a transfer.Consumer.
 package serve
 
 import (
@@ -47,6 +51,10 @@ const (
 	codeIOFailed           = "mirror.io_failed"
 	codePrefillToolMissing = "mirror.prefill_tool_missing"
 	codeConfigInvalid      = "mirror.config_invalid"
+	codeSyncForbidden      = "mirror.sync_forbidden"
+	codeSyncOff            = "mirror.sync_off"
+	codeNotHeld            = "mirror.not_held"
+	codeBadRequest         = "mirror.bad_request"
 )
 
 // Key kinds of a MirrorKeyGrant.
@@ -97,7 +105,12 @@ type Options struct {
 	// Prefill resolves prefill runs (Task 6's prefill.Runner); nil means
 	// every run fails with mirror.prefill_tool_missing.
 	Prefill PrefillRunner
+	// FreeSpace reports the free bytes of the mirror directory's volume; nil
+	// means no check. A sync pull needs its size plus syncDiskFloor free.
+	FreeSpace func() (uint64, error)
 
+	// sync tunes the sync worker (tests); zero fields take the defaults.
+	sync syncTuning
 	// upstream replaces the upstream fetcher's transport (tests).
 	upstream http.RoundTripper
 }
@@ -139,6 +152,9 @@ type Service struct {
 	// fetcher and the store without the service lock.
 	docInternet atomic.Bool
 	retention   atomic.Pointer[store.Retention]
+	// freeProbe: an Options.FreeSpace call is still running (at most one
+	// at a time).
+	freeProbe atomic.Bool
 	// cfg is what the listener serves; replaced whole by Apply.
 	cfg atomic.Pointer[config]
 
@@ -153,6 +169,10 @@ type Service struct {
 	fills   *results[transfer.MirrorFillResult]
 	deletes *results[transfer.MirrorCacheDeleteResult]
 	lists   *results[transfer.MirrorCacheListResult]
+	// syncs are the scheduled sync pairs by pair id; syncWake (1-buffered)
+	// wakes the sync worker after an Apply.
+	syncs    map[string]*syncState
+	syncWake chan struct{}
 }
 
 var _ transfer.Consumer = (*Service)(nil)
@@ -160,8 +180,15 @@ var _ transfer.Consumer = (*Service)(nil)
 // config is the served state derived from one document.
 type config struct {
 	sources map[string]*served
-	keys    []keyGrant
-	peerKey string
+	// syncOn names the served sources whose document spec has Sync, and
+	// syncSpecs are those specs in document order (the sync worker's pairs
+	// come from their SyncPeers). Both are taken from the document on every
+	// Apply, not from a reused served.spec (sameSpec ignores Sync and
+	// SyncPeers).
+	syncOn    map[string]bool
+	syncSpecs []transfer.MirrorSourceSpec
+	keys      []keyGrant
+	peerKey   string
 }
 
 // served is one source this server serves, with its adapter handlers for
@@ -186,6 +213,7 @@ func New(o Options) (*Service, error) {
 	if o.DebianFamily == nil {
 		o.DebianFamily = mirror.DebianFamily
 	}
+	o.sync = o.sync.withDefaults()
 	adapters := map[string]mirror.Adapter{}
 	for _, a := range o.Adapters {
 		t := a.Type().Type
@@ -207,6 +235,8 @@ func New(o Options) (*Service, error) {
 		fills:    newResults[transfer.MirrorFillResult](),
 		deletes:  newResults[transfer.MirrorCacheDeleteResult](),
 		lists:    newResults[transfer.MirrorCacheListResult](),
+		syncs:    map[string]*syncState{},
+		syncWake: make(chan struct{}, 1),
 	}
 	s.retention.Store(&store.Retention{Mode: "keep"})
 	s.cfg.Store(&config{sources: map[string]*served{}})
@@ -217,6 +247,9 @@ func New(o Options) (*Service, error) {
 	}
 	s.st = st
 	s.cache = mirror.NewCache(st, mirror.NewFetcher(mirror.FetcherOptions{Internet: s.effectiveInternet, Transport: o.upstream}))
+	s.mu.Lock()
+	s.goLocked(s.runSyncWorker)
+	s.mu.Unlock()
 	return s, nil
 }
 
@@ -229,8 +262,8 @@ func (s *Service) effectiveInternet() bool {
 func (s *Service) currentRetention() store.Retention { return *s.retention.Load() }
 
 // Apply adopts a transfer document: the sources, keys, internet flag and
-// retention of its storage mirror section, and the prefill runs, fills and
-// cache deletes it holds. A document without that section serves nothing
+// retention of its storage mirror section, its sync pairs, and the prefill
+// runs, fills and cache deletes it holds. A document without that section serves nothing
 // (keys that left must stop opening anything). Sources that leave stop
 // being served but keep their store entries until a cache delete.
 func (s *Service) Apply(doc transfer.Document) {
@@ -245,7 +278,9 @@ func (s *Service) Apply(doc transfer.Document) {
 	}
 	s.docInternet.Store(m.Internet)
 	s.retention.Store(&store.Retention{Mode: m.Retention.Mode, MaxBytes: m.Retention.MaxBytes})
-	s.cfg.Store(s.buildConfigLocked(m))
+	c := s.buildConfigLocked(m)
+	s.cfg.Store(c)
+	s.applySyncLocked(c)
 	s.applyPrefillLocked(m.Prefill)
 	s.applyFillsLocked(m.Fills)
 	s.applyDeletesLocked(m.CacheDeletes, m.CacheEntryDeletes)
@@ -253,16 +288,17 @@ func (s *Service) Apply(doc transfer.Document) {
 }
 
 // buildConfigLocked derives the served state from m, reusing the handlers of
-// unchanged sources. Called with s.mu held.
+// unchanged sources; each served source's sync toggle comes from its spec in
+// m. Called with s.mu held.
 func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 	prev := s.cfg.Load()
-	c := &config{sources: map[string]*served{}, peerKey: m.PeerKey, keys: parseKeys(m.Keys)}
+	c := &config{sources: map[string]*served{}, syncOn: map[string]bool{}, peerKey: m.PeerKey, keys: parseKeys(m.Keys)}
 	for _, spec := range m.Sources {
 		if _, dup := c.sources[spec.Name]; dup {
 			continue
 		}
 		if old := prev.sources[spec.Name]; old != nil && sameSpec(old.spec, spec) {
-			c.sources[spec.Name] = old
+			c.serve(spec, old)
 			continue
 		}
 		a := s.adapters[spec.Type]
@@ -281,13 +317,23 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 			BaseURLField:    a.BaseURLField(),
 			AllowUnverified: a.Type().Unverified,
 		}
-		c.sources[spec.Name] = &served{
+		c.serve(spec, &served{
 			spec: spec, src: src, adapter: a,
 			onDemand: a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginOnDemand}),
 			prefill:  a.Handler(mirror.Env{Source: src, Cache: s.cache, Origin: store.OriginPrefill}),
-		}
+		})
 	}
 	return c
+}
+
+// serve takes sv as the served source of spec, the document spec of its
+// name that is served, with the spec's sync toggle and sync peers.
+func (c *config) serve(spec transfer.MirrorSourceSpec, sv *served) {
+	c.sources[spec.Name] = sv
+	c.syncOn[spec.Name] = spec.Sync
+	if spec.Sync {
+		c.syncSpecs = append(c.syncSpecs, spec)
+	}
 }
 
 func sameSpec(a, b transfer.MirrorSourceSpec) bool {
@@ -297,20 +343,26 @@ func sameSpec(a, b transfer.MirrorSourceSpec) bool {
 
 // Report is the mirror part of the transfer report: every prefill run, fill
 // and cache delete still in the document, in document order; a terminal
-// result repeats until its entry leaves the document. The prefill results
-// are bounded (transfer.BoundPrefillReport) by what remains of their budget
-// after the cache list results, each bounded itself, so the report fits one
+// result repeats until its entry leaves the document. The sync results are
+// the running and recently ended passes (syncReportLocked). The prefill
+// results are bounded (transfer.BoundPrefillReport) by what remains of
+// their budget after the cache list results, each bounded itself, and the
+// sync results, at most transfer.MaxSyncResults, so the report fits one
 // frame.
 func (s *Service) Report() transfer.Report {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lists := s.lists.list()
-	budget := max(transfer.MaxPrefillReportBytes-transfer.EncodedLen(lists), 0)
+	lists, syncs := s.lists.list(), s.syncReportLocked(s.opts.Now())
+	budget := transfer.MaxPrefillReportBytes - transfer.EncodedLen(lists)
+	if len(syncs) > 0 {
+		budget -= transfer.EncodedLen(syncs)
+	}
+	budget = max(budget, 0)
 	pre, fills, dels := transfer.BoundPrefillReport(s.prefill.list(), budget), s.fills.list(), s.deletes.list()
-	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 {
+	if len(pre) == 0 && len(fills) == 0 && len(dels) == 0 && len(lists) == 0 && len(syncs) == 0 {
 		return transfer.Report{}
 	}
-	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels, CacheLists: lists}}
+	return transfer.Report{Mirror: &transfer.MirrorReport{Prefill: pre, Fills: fills, CacheDeletes: dels, CacheLists: lists, Sync: syncs}}
 }
 
 // Caps reports the mirror's capabilities and store usage. Listening is left
@@ -367,8 +419,9 @@ func regularFileAt(p string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// Close stops the prefill runs, fills and deletes, waits for them and closes
-// the store. It is idempotent.
+// Close stops the prefill runs, fills, deletes and the sync worker (its
+// running pass is cancelled with the service context), waits for them and
+// closes the store. It is idempotent.
 func (s *Service) Close() error {
 	s.mu.Lock()
 	if s.closed {

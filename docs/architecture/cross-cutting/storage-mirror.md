@@ -15,7 +15,9 @@ administrator defines **sources** (an upstream of a source type) and **profiles*
 AI server uses, their order and a prefill list); a **prefill run** resolves the list once and
 fills every storage server serving the profile's sources, so an AI server can install offline
 what was prefetched for it. A storage server's viewers can **browse its cache**, and its managers
-delete single entries or everything below a prefix.
+delete single entries or everything below a prefix. For a source with its **sync** flag on, the
+storage servers serving it pull the immutable artifacts they lack from each other, also with the
+internet off ([§3.14](#314-sync-between-storage-servers)).
 
 Eight source types ship: `pypi` (a PEP 503/691 simple index, [§3.2](#32-source-types-and-the-pypi-adapter)),
 `huggingface` (the Hugging Face Hub as `huggingface_hub` uses it, [§3.6](#36-the-huggingface-adapter)),
@@ -45,7 +47,10 @@ itself) and
 [ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
 (conda, npm and Maven: npm packuments are rewritten to a sentinel base and absolutized per
 request, Maven artifacts are verified against their published sidecars, conda packages against a
-bounded index of the held repodata, and prefill reads what the tools resolved). They build on
+bounded index of the held repodata, and prefill reads what the tools resolved) and
+[ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)
+(storage servers sync a source's artifacts by pulling from their peers over the storage listener
+with the existing per-server peer keys; metadata is never synced and sync never evicts). They build on
 [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 (desired-state documents, results reported upward) and
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger)
@@ -90,6 +95,7 @@ The design treats these as failures even if everything else works:
 | How Maven and conda files are checked | **Maven against the published `.sha1` (else `.sha256`) sidecar, conda against the `sha256` of the held repodata** through a bounded in-memory index ([§3.12](#312-the-maven-adapter), [§3.13](#313-the-conda-adapter)) | Probing every sidecar: Central publishes `.sha1` for every artifact and rarely more; scanning a repodata of hundreds of megabytes per request |
 | How system tools are pointed at it | **A one-time manual `sudo` command** that the portal prints ([§8](#8-system-setup-mirror-setup)) | The agent writing `/etc`: the agent must not run as root ([ADR-139](../09-architecture-decisions.md#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper)); a privileged helper doing it on the gateway's word: the gateway would then write system files |
 | How work reaches agents | **Sections of the existing transfer document** and parts of its report ([§11](#11-documents-reports-and-budgets)) | A second document and frame: a second delivery and acknowledgement path for the same agents |
+| How storage servers share a source's artifacts | **Each server pulls** the artifacts it lacks from every peer serving the source, paging the peer's artifact index over the storage listener with its existing peer key; local entries win, metadata is never synced and sync never evicts ([§3.14](#314-sync-between-storage-servers)) | A key per ordered pair: grows quadratically and adds nothing a scoped per-server key does not; push: the sender cannot know the receiver's room; comparing whole-index digests: still needs a key walk to find the difference; syncing metadata: a peer's page could replace a fresher local one |
 
 The whole feature ships behind feature flags ([§11](#11-documents-reports-and-budgets)): an
 agent that does not declare them is delivered nothing, and the portal hides what it cannot do.
@@ -99,13 +105,18 @@ agent that does not declare them is delivered nothing, and the portal hides what
 - **Gateway** (`portal/service_mirror*.go`): sources, profiles, per-storage-server settings,
   per-AI-server assignment and keys, prefill runs, fills, cache deletes and cache listings, the
   documents, the NetBird family `op-gw-mirror-<storage server id>`, the port offsets of the
-  profiles' OCI sources. Persisted by migrations 133 to 135
-  ([data model](../reference/data-model.md#storage-mirror)); cache listings live in memory only.
+  profiles' OCI sources, the sync peers of each storage server (`service_mirror_document.go`) and
+  its reported sync passes (`service_mirror_sync.go`). Persisted by migrations 133 to 135
+  ([data model](../reference/data-model.md#storage-mirror)); cache listings and sync results live
+  in memory only.
 - **Storage agent** (`server-agent/internal/mirror/...`): the store, the upstream fetcher, the
   `pypi`, `huggingface`, `files`, `apt`, `oci`, `npm`, `maven` and `conda` adapters, the
   `/v1/mirror/` routes on the storage listener, the prefill runner (with `uv`, `apt-get`, `npm`,
-  `micromamba` and `mvn`), fills, cache deletes and cache listings. Active while `mirror_dir` is
-  set; it then declares `mirror_serve` and `mirror_cache_list`.
+  `micromamba` and `mvn`), fills, cache deletes and cache listings, and for sources with sync on
+  the `/v1/mirror-sync/` routes and the **sync worker** (`serve/syncserve.go`,
+  `serve/syncworker.go`, `serve/syncpass.go`, [§3.14](#314-sync-between-storage-servers)). Active
+  while `mirror_dir` is set; it then declares `mirror_serve`, `mirror_cache_list` and
+  `mirror_sync`.
 - **AI server agent** (`server-agent/internal/mirror/forward`, `.../clientcfg`): the forwarder
   and its per-source OCI listeners, the user-level pip, uv, conda, npm and Maven files, the
   environment for install scripts and runtime children, the WSL distros' files through the
@@ -114,9 +125,9 @@ agent that does not declare them is delivered nothing, and the portal hides what
 - **`mirror-setup`**, a subcommand of the agent binary that an operator runs once with `sudo`
   on a Linux AI server: the system-wide pip, uv, Hugging Face, conda, npm and Maven settings,
   apt's sources and the Docker daemon's `daemon.json` ([§8](#8-system-setup-mirror-setup)).
-- **Portal**: the Mirror area (sources, profiles with structured prefill editors, prefill runs),
-  the mirror settings and the cache browser of a storage server, and the mirror status of an AI
-  server ([§12](#12-rights-and-the-portal)).
+- **Portal**: the Mirror area (sources with their sync flag, profiles with structured prefill
+  editors, prefill runs), the mirror settings, the cache browser and the sync passes of a storage
+  server, and the mirror status of an AI server ([§12](#12-rights-and-the-portal)).
 
 ## 2. Local hard switches
 
@@ -170,6 +181,30 @@ on-demand. Two more request headers are read by the adapters: `X-OP-Mirror-Base`
 client-visible base URL of the source, which the forwarder and the internal prefill endpoint set,
 [§3.6](#36-the-huggingface-adapter), [§3.11](#311-the-npm-adapter)), and, only with prefill origin, `X-OP-Mirror-Expect-SHA256`
 (the hash a files prefill entry names, [§3.7](#37-the-files-adapter)).
+
+**The sync routes.** The same listener serves, to other storage servers only, two routes per
+source below `/v1/mirror-sync/` ([§3.14](#314-sync-between-storage-servers)); every path there
+goes to them, never to an adapter:
+
+| Route | Answer |
+|---|---|
+| `GET`, `HEAD /v1/mirror-sync/{source}/index?after=<key>&limit=<n>` | One page of the source's stored **artifacts** (never a meta entry) after `after` in byte order of the key: `{"entries":[{key, sha256, size, unverified?}], "next"}`, `next` the key to ask after for the following page, empty on the last. `limit` is decimal 1 to 1000 (absent: 500), `after` at most 1024 bytes of valid key text; a key that cannot be listed ([§3.8](#38-cache-listings)) is left out. A page is at most 1 MiB of JSON (encoded without HTML escaping): a page that would outgrow it ends early, with `next` its last key, and always holds its first entry. `Content-Type: application/json`, `Cache-Control: no-store`; `HEAD` sends the headers only |
+| `GET`, `HEAD /v1/mirror-sync/{source}/blob?key=<key>` | The stored bytes of the artifact `key` (1 to 1024 bytes of valid key text), whole (no `Range`), with `Content-Length`, `Content-Type: application/octet-stream`, `X-OP-Mirror-SHA256`, `X-OP-Mirror-Unverified: 1` for an unverified entry and **`X-OP-Mirror-Content-Type`**, the content type stored with the entry (an OCI manifest's media type). The read leaves the entry's last access alone ([§3.4](#34-store-and-retention)). A key not held as an artifact is `404 mirror.not_held` |
+
+Any method but `GET` and `HEAD` is `405`. The checks then run in this order:
+
+1. no key, or a key that matches no grant: `401 mirror.unauthorized` with `WWW-Authenticate: Bearer`;
+2. a key that is not a `storage` (peer) key: `403 mirror.sync_forbidden`, **before any source
+   check**, so an AI server's read key learns nothing about the sources;
+3. a source the server does not serve: `404 mirror.source_unknown`;
+4. a served source whose document spec does not have `sync` on: `404 mirror.sync_off`;
+5. a key whose scope does not include the source: `403 mirror.source_forbidden`.
+
+Only then is the path checked: anything but `index` and `blob` below the source is a plain `404`,
+so no route is discoverable without a key. A malformed `after`, `limit` or `key` is
+`400 mirror.bad_request`. Neither route ever calls an upstream or an adapter: both read the local
+store only. The sync toggle comes from each document's spec, not from the cached handlers of a
+source (whose rebuild ignores it), so turning sync off closes the routes with the next document.
 
 ### 3.2 Source types and the pypi adapter
 
@@ -330,6 +365,16 @@ included. A prefill request served from an on-demand entry marks it prefill, as 
 prefill run reports or a fill takes, so a copy stored on demand becomes part of the prefill that
 found it; prefill and sync entries keep their origin.
 
+**Synced entries are never metadata.** A sync pass stores artifacts only, with origin sync
+([§3.14](#314-sync-between-storage-servers)). Such an entry is never read as a metadata
+document, also when it sits under a key the adapter reads as one (a peer could list any key): the
+cache's metadata reads (`Meta`, `MetaStream`) and the adapters' **`HeldMeta`** and
+**`LocalMeta`** report it absent without touching it, and the next document fetched for the key
+removes it before it is stored. Artifact reads (`Held`, `LocalEntry`, held artifacts) serve
+synced artifacts as any other. So an adapter that reads a metadata document directly (an apt
+release, a conda repodata, an npm packument) must use `LocalMeta` or `HeldMeta`, never `Held`,
+`Stored` or `LocalEntry`.
+
 **One download per key.** Concurrent misses share one fetch, and every caller streams the bytes
 as they arrive. A caller with a hash joins a download only when it verifies exactly what that
 caller asks for (an equal check) and never joins an unverified one; otherwise it waits for that
@@ -359,6 +404,26 @@ clears it; a smaller file that still fits without one does not). The volume is r
 kind `storage_mirror`. The portal's storage mirror view shows
 `used_bytes` against the effective cap ("Used X of cap") and, under `keep`, warns that the store
 is full when the agent reports `space_exhausted` or `used_bytes` reached the cap.
+
+**What sync adds to the store.** Synced entries count as on-demand entries for retention: `lru`
+evicts them first, by last access, and a prefill or fill does not change their origin. Three
+store entry points serve sync ([§3.14](#314-sync-between-storage-servers)):
+
+- **`ListArtifacts`** pages a source's artifact keys in byte order (1 to 1000 per page, default
+  500) from a per-source **sorted key snapshot**. Taking a snapshot costs one O(n) copy of the
+  listable keys under the store lock, at most once a minute while the source's artifact keys
+  change; the sort runs outside the lock, and a page then costs O(log n + limit) under it, each
+  key looked up in the live index. A key added after the snapshot is missing until the next one
+  (a later pass finds it); a key removed since, or now a meta entry, is skipped. A snapshot unused
+  for 10 minutes is dropped, and so is every snapshot on `Close` and a source's on a delete of the
+  whole source.
+- **`BeginNoEvict`** is the sync writer: its reservations **never evict**, under `lru` as under
+  `keep`; a write that does not fit the effective limit as the store stands fails with
+  `mirror.space_exhausted`, which latches the store's `space_exhausted` only under `keep` (under
+  `lru` an on-demand fetch can still make room). Its commit **never replaces** an entry: any entry
+  (artifact or meta) held under the key at commit time keeps it and the commit is refused.
+- **`OpenBlobQuiet`** opens a blob for the sync blob route without touching its last access, so a
+  peer copying a whole source does not make every entry look recently used to `lru`.
 
 ### 3.5 Cache deletes
 
@@ -860,6 +925,136 @@ subdir optional. **Preset `conda-forge`:** `base_url` `https://conda.anaconda.or
 `channel` `conda-forge`, no redirect host. There is no preset for Anaconda's `defaults`
 channels, whose terms do not allow a one-click mirror ([§14](#14-limits)).
 
+### 3.14 Sync between storage servers
+
+A source's **`sync`** flag (off by default, set in the source editor, [§12](#12-rights-and-the-portal))
+makes every storage server serving the source pull the **immutable artifacts** it lacks from the
+other servers serving it, over the storage listener's sync routes
+([§3.1](#31-routes-and-authorization)) and with the existing peer keys
+([§4](#4-keys-and-scopes)), also while effective internet is off on both ends. **Metadata is
+never synced**: each server refreshes its own.
+
+**Pairs.** The gateway gives a storage server that declares `mirror_sync` each served source's
+`sync` flag and, for a source with sync on, its **`sync_peers`**: the other servers serving the
+source, in failover order, that are known to declare `mirror_sync`, each as this server reaches
+its listener (the endpoint rule of [§10](#10-endpoints-and-the-network-path); a peer without a
+path is left out), at most 16 ([§11](#11-documents-reports-and-budgets)). A peer whose
+declaration is not known yet (after a gateway restart, until its first telemetry sample) is left
+out until it is known. The agent's **sync worker** turns the document into **pairs**, one per
+(source, peer): the sources with sync on in document order, each peer once per server id and only
+with a host and a port in 1..65535, at most **64 pairs** per agent (further pairs are not
+scheduled, logged as a warning). A pair that leaves the document is cancelled and forgotten with
+its result; one whose peer endpoint changed starts over. A source with sync on and no peer still
+answers its peers' sync requests.
+
+**Schedule.** One worker per agent runs one pass at a time, the earliest due pair first (ties by
+document order):
+
+| Event | Next pass of the pair |
+|---|---|
+| The pair appears (a new or changed pair, every pair after an agent start) | After 1 min plus 0 to 30 s of jitter, from the start |
+| A pass ends `done`, or `failed` | After 30 min plus 0 to 5 min of jitter, from the start; after a failure-cap end from its cursor (below) |
+| A pass ends `partial` | After 1 min, from its cursor |
+
+Durations are monotonic, so a wall-clock jump neither starts nor stalls a pass.
+
+**A pass** pages the peer's index from its cursor, 1000 entries a page, and handles the entries in
+key order:
+
+- A key the local store holds, **under any kind or hash, is skipped: local wins** and is never
+  replaced. The commit makes the same check (a no-replace commit, [§3.4](#34-store-and-retention)),
+  so a key stored meanwhile by a client's fetch is kept and counted skipped too.
+- Otherwise, after the room checks (below), the blob is pulled. The answer must state the listed
+  SHA-256 in `X-OP-Mirror-SHA256` and the listed size as its length, else the entry fails
+  `mirror.integrity_failed` with its body unread. The bytes go through a non-evicting writer
+  reserved for the listed size, are hashed as they arrive and are committed with origin `sync`
+  only when they match the listed SHA-256 and size; a body of another length or hash fails the
+  entry and leaves nothing behind. The listed `unverified` mark is copied, and the content type
+  the peer states in `X-OP-Mirror-Content-Type` is stored with the entry (1 to 255 bytes of
+  printable ASCII, else none), so a synced OCI manifest by digest is served with its media type.
+- A blob the peer no longer holds (`404 mirror.not_held`, gone since the listing) is skipped.
+  A blob the peer cannot read (a `5xx` answer with code `mirror.io_failed`, such as a blob file
+  removed on the holder at runtime) fails the entry: the failure cap applies and the pass goes on
+  to the later keys. Any other refusal ends the pass (that pair's only: the other pairs keep their
+  schedule).
+
+A pass counts the entries `listed`, `pulled` (and `pulled_bytes`), `skipped` and `failed`. Its
+**bounds**:
+
+| Bound | Value | When reached |
+|---|---|---|
+| Entries pulled | 10 000 per pass | The pass ends `partial` and continues from its cursor |
+| Entries listed | 200 000 per pass | The same |
+| Running time | 10 min per pass, checked between entries | The same; a pull running then is cut only by the rule below |
+| Entries failed | 16 per pass | The pass ends `failed` **and keeps its cursor**: the next pass goes on past the failing keys, which wait for the next pass from the start |
+| One index page (request and body) | 2 min | `failed`, `mirror.peer_unreachable` |
+| A refusal body | 2 min | `failed`, `mirror.peer_failed` (the peer's code when its JSON arrived whole) |
+| A body (index or blob) that sends nothing | 2 min | `failed`, `mirror.peer_unreachable` |
+| An index page | At most 1000 entries and 2 MiB (twice the 1 MiB a holder sends, [§3.1](#31-routes-and-authorization)); keys valid and ascending after the cursor, SHA-256 64 lower-case hex, sizes 0 to 1 TiB, `next` empty or the last key | Otherwise `failed`, `mirror.peer_failed` |
+
+**A pull past the pass's running time.** A pull is cut only once it is past both the pass's
+10 min bound and its own allowance, 2 min plus the time its received bytes take at
+**64 KiB/s**: a large artifact arriving at least that fast finishes whatever its size, a
+trickling one is cut. A cut pull ends the pass `partial` before that entry (it is listed again by
+the next pass); a key cut in **3 passes of the pair in a row** is counted failed by the next pass
+(`mirror.peer_unreachable`), which moves on past it, and the next pass from the start tries it
+again.
+
+**Room: sync never evicts.** A pull starts only while the store's used bytes (its blobs plus the
+reservations of unfinished writers) and the listed size stay within **90 % of the effective
+limit** (the smaller of the portal's `max_bytes` and `mirror_max_bytes`; without a limit there is
+no such check), else the pass ends `failed` with `mirror.space_exhausted`; and only while the
+mirror volume keeps at least **1 GiB** free beyond the listed size, else `mirror.sync_disk_low`
+(so too when the free-space probe fails or does not answer within 5 s). The first check protects
+the quota, the second the disk, and both apply. The remaining 10 % stays for on-demand fetches and
+prefill, so under `keep` a sync never fills the store for them, and under `lru` sync never evicts
+to make room for itself. The writer's reservation never evicts either; should another writer take
+the room between the check and the reservation, the reservation is refused and the pass ends
+`mirror.space_exhausted` (latched in the store's `space_exhausted` under `keep` only).
+
+**States and codes.** A pass's result is `running` while it runs (updated after every entry), then
+`done` (the peer's index was walked to its end), `partial` (a bound) or `failed` with a code:
+
+| Code | Meaning |
+|---|---|
+| `mirror.peer_unreachable` | A transport error, a timeout, a body that broke off or stalled |
+| `mirror.peer_failed` | A malformed index page, a refusal without a mirror code, or no peer key in the document |
+| The peer's own code | A refusal whose body names a mirror code (`mirror.` and 1 to 48 of `[a-z_]`), such as `mirror.sync_off` (the peer's document does not have sync on yet), `mirror.unauthorized` or `mirror.source_unknown` |
+| `mirror.space_exhausted` | The next pull would pass 90 % of the effective limit |
+| `mirror.sync_disk_low` | The next pull would leave less than 1 GiB free on the volume |
+| `mirror.io_failed` | A local store error, or the peer's own (its store could not read the blob; this fails the entry, not the pass) |
+| `mirror.integrity_failed`, `mirror.peer_unreachable`, `mirror.io_failed` | The failure cap: the last failed entry's code |
+
+A failed pass is logged with the source, the peer's server id and the code only; the peer key is
+never logged, put in an error or reported. A pass cancelled because its pair left the document, or
+because the service closes, reports nothing.
+
+**Internet off and stopping.** Neither the sync routes nor a pass ever contact an upstream, so
+sync works with effective internet off on both ends. A server whose document has no mirror
+section, no source with sync on or no peer runs no pass; with `mirror_dir` unset the agent
+declares neither `mirror_serve` nor `mirror_sync` and is never listed as a peer.
+
+**Metadata is never synced, and what that means per type.** The index lists artifacts only, never
+a meta entry, and an entry a pass stored is never read as metadata
+([§3.4](#34-store-and-retention)). A server's index lists the artifacts it synced too, so they
+travel on to its other peers. Whether a synced artifact is served before the server holds its own
+metadata depends on what the adapter reads to serve it:
+
+| Type | Synced | Served from a synced copy |
+|---|---|---|
+| `pypi` | Wheels, sdists, `.metadata` files | Once the server holds the project page that lists the file |
+| `huggingface` | Files at a commit (`resolve` keys) | Once it holds the tree page of the file's directory at the commit (and, for a branch or tag, the revision document) |
+| `files` | Every file, with its unverified mark | As stored |
+| `apt` | By-hash index files and pool files | Once it holds the suite's release (an index file by a hash the release lists, a pool file listed by a held `Packages` file) |
+| `oci` | Manifests by digest and blobs | By digest, as stored; a pull by tag needs the server's own tag manifest, which is metadata |
+| `npm` | Tarballs | As stored (a held artifact); the packument a client reads first is metadata |
+| `maven` | Artifacts | As stored (a held artifact); the sidecars and `maven-metadata.xml` are metadata, so a client's `.sha1` request to a server holding only the synced jar is a miss (offline `miss-offline`, so the forwarder fails over) |
+| `conda` | Packages | As stored (a held artifact); the repodata a client reads first is metadata |
+
+Online, a server fetches the metadata it lacks itself on the first request. Offline, it has it only
+from a fill or an earlier online refresh; until then a client's metadata request is a miss offline
+and the forwarder fails over to a server that holds it ([§5](#5-the-forwarder)).
+
 ## 4. Keys and scopes
 
 Keys are 32 random bytes in hex, stored sealed in the gateway (a disk store without the secret
@@ -872,8 +1067,13 @@ WebSocket, and the agent seals it in its on-disk document cache (`transfer/cache
 | `ai` (the AI server's **read key**, `mirror.read_key`) | On the server's first profile assignment; kept on reassignment | On unassignment | On each storage server, the profile's sources that server serves |
 | `storage` (the storage server's **peer key**, `storage.mirror.peer_key`) | When the server first serves a source | When it serves none | On every **other** storage server, every source that server serves |
 
-The peer key is what a storage server uses for peer routing during prefill and for fills
-([§9](#9-prefill)). `POST .../servers/{id}/mirror/rotate-key` rotates every identity the
+The peer key is what a storage server uses for peer routing during prefill, for fills
+([§9](#9-prefill)) and for sync ([§3.14](#314-sync-between-storage-servers)): it is the one key
+that opens the sync routes, on every other storage server, for the sources that server serves
+with sync on. It is **per server, not per pair** of servers
+([ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)):
+a key per ordered pair would grow quadratically with the storage servers and open nothing the
+scoped per-server key does not. `POST .../servers/{id}/mirror/rotate-key` rotates every identity the
 server holds (`404 mirror.not_found` when it holds none); the new grants reach the storage
 servers with their next document.
 
@@ -1555,8 +1755,10 @@ so the holder's copy, stored with its digest copy and served with the holder's
 against its digest. A path may carry a query (a Hugging Face tree page key): it is split at the
 first `?` and sent as the query. A path already stored as **meta** (a revision document, tree
 page or tag manifest) is taken from the holder again, so the fill replicates the holder's copy;
-without a holder, or when the holder fails, the local copy counts. Paths the holder does not
-have count as the fill's failures, and the next run fills them again.
+without a holder, or when the holder fails, the local copy counts. An entry a sync pass stored
+(origin `sync`, [§3.14](#314-sync-between-storage-servers)) counts only once the adapter served
+the path: under a metadata path it is no document and is taken like an absent path. Paths the
+holder does not have count as the fill's failures, and the next run fills them again.
 
 **States and codes.** A run moves `queued → resolving → filling → done | failed`. Codes:
 `mirror.resolver_lost` (the resolver lost eligibility), `mirror.prefill_too_large` (more than
@@ -1588,6 +1790,9 @@ the mesh, else the LAN with TLS, or between loopback addresses; for the AI serve
 there is a plaintext `127.0.0.1` fallback only when that listener is plaintext. A TLS LAN
 endpoint needs the client's LAN identity in the certificate rules, the same as copies. An
 endpoint without a path is left out; a source left with none is sent as `endpoints: []`.
+A storage server's `sync_peers` ([§3.14](#314-sync-between-storage-servers)) follow the same rule,
+with the syncing server as the client: each peer as that server reaches its listener, a peer
+without a path left out (a source may then sync with fewer peers, or none).
 A change of a storage server's address or certificate does **not** push the AI servers'
 documents; their poll interval bounds the delay, the same gap copies have.
 
@@ -1605,7 +1810,17 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
   prefill runs only), `fills`, `cache_deletes` (id, source, prefix), `cache_entry_deletes` (id,
   source, key: exact one-entry deletes, only to a server declaring `mirror_cache_list`,
   [§3.5](#35-cache-deletes)) and `cache_lists` (id, source, prefix, after, limit). A flip of
-  `mirror_cache_list` pushes the document, like one of `mirror_serve`.
+  `mirror_cache_list` pushes the document, like one of `mirror_serve`. For a server that
+  declares **`mirror_sync`**, each source also carries **`sync`** (`true` when the source syncs,
+  omitted otherwise) and, with sync on, **`sync_peers`**: the endpoints (`{server_id, host, port,
+  tls, server_name}`) of the other servers serving it that are known to declare `mirror_sync`, in
+  failover order, at most 16 ([§3.14](#314-sync-between-storage-servers)); an older agent's
+  document carries neither. A flip of `mirror_sync` pushes the server's own document and
+  publishes its dependents' (the AI servers routing to it, the servers with an open fill it holds,
+  and every
+  other server serving a source it serves with sync on, whose `sync_peers` list it), like one of
+  `mirror_serve`; a change of a source's `sync` flag is a mirror write and republishes every
+  mirror server's document.
 - **`mirror`** to an AI server that declares `mirror_client`: `read_key`, `container_access`,
   `sources` (name, type, primary, endpoints `{server_id, host, port, tls, server_name}`). For an
   agent that also declares `mirror_oci_ports` a route source carries its `port_offset` (an `oci`
@@ -1620,7 +1835,13 @@ lists the feature `storage_mirror`; without it the agent applies no mirror secti
 - **Report `mirror`**: `prefill` (run state, entry results, artifacts per source and holder),
   `fills` (done, failed counts), `cache_deletes` (entries, bytes; the results of both delete
   arrays, by id), `cache_lists` (per request: its
-  state `done` or `failed` with a code, the entries, `next` and `matched`, [§3.8](#38-cache-listings)).
+  state `done` or `failed` with a code, the entries, `next` and `matched`, [§3.8](#38-cache-listings)),
+  and `sync` (per pair: `source`, `peer_server_id`, `state` `running`, `done`, `partial` or
+  `failed`, `code`, `started_at`, `finished_at` (absent while running, both on the agent's clock),
+  `listed`, `pulled`, `pulled_bytes`, `skipped`, `failed`, [§3.14](#314-sync-between-storage-servers)).
+  The agent posts its transfer report every second while it is non-empty, so a pair's result is
+  carried **only while its pass runs and for 60 s after it ended** (a dropped report is repaired by
+  the next), in document order, at most 64; the part is omitted when no pair has one.
 
 **Port offsets and profile rules.** The gateway gives every profile source of a type whose
 descriptor sets `own_port` (today `oci`) a **port offset** (`mirror_profile_sources.port_offset`,
@@ -1649,13 +1870,16 @@ most 640 KiB of work; the first item always fits. Work already delivered (with p
 first, then the rest, each oldest first. Cache list requests are outside the work budget: at most
 two pending per storage server, each a few KiB at most. The agent caps a prefill run's artifacts at
 512 KiB (beyond, the run fails `mirror.prefill_too_large` without paths) and the report's prefill
-part at 640 KiB **less the encoded size of the cache list results** it carries (at most two of up
-to 64 KiB each), deferring what does not fit as a bare `running`, so the mirror part stays within
+part at 640 KiB **less the encoded size of the cache list results and the sync results** it
+carries (at most two list results of up to 64 KiB each, at most 64 sync results of a few hundred
+bytes each), deferring what does not fit as a bare `running`, so the mirror part stays within
 640 KiB. The gateway drops an over-bound report mirror part on its own (64 runs, 256 fills,
 64 deletes, 500 entries and 256 artifact groups per run) and still ingests the jobs. The cache
 list results are bounded apart: one over its bounds (more than 200 entries, a key or cursor over
 1024 bytes) fails its listing `mirror.bad_response` and the rest of the part stays; more than 2
-results drop the list results only ([§3.8](#38-cache-listings)). A frame is 1 MiB: the
+results drop the list results only ([§3.8](#38-cache-listings)). The sync results are bounded
+apart too: more than 64 drop the sync results only, and a result whose peer id or code is over
+64 bytes is dropped alone. A frame is 1 MiB: the
 rest of a report is assumed to fit in about 380 KiB, which 1024 job rows do well.
 
 **Cache listings on the gateway.** A list request is recorded in gateway memory only, for
@@ -1669,6 +1893,17 @@ ignored. A result outside the wire contract (an unknown state, more entries than
 malformed cursor, `matched` below the entries listed) fails the listing `mirror.bad_response`; an
 unusable entry is left out of the page instead ([§3.8](#38-cache-listings)); a failure keeps the agent's code when it is one of `[a-z0-9_.]`, at most 64
 bytes. A request the agent leaves unanswered stays pending until it expires.
+
+**Sync results on the gateway.** The gateway keeps the latest result per (storage server, source,
+peer) in memory only, stamped with its own receive time (`received_at`): a result replaces the
+earlier one of its pair, and a report that lacks a pair's result never clears it, since the agent
+carries a result only while its pass runs and for 60 s after. A result is recorded only when it is
+well-formed (a valid source name, a peer id of 1 to 64 printable ASCII bytes without a space, a
+known state, a code of at most 64 of `[a-z0-9_.]`, a start time, no negative count); an invalid one
+is skipped alone. At most 64 results are kept per server, the oldest received leaving first. A
+gateway restart loses them: the storage server's view shows no pass until each pair's next pass
+reports (at most about 35 min). The results of a deleted server stay until a restart and are never
+shown. Which results the view shows is decided when it is built ([§12](#12-rights-and-the-portal)).
 
 **Aging and emission.** Stalls and delivery stamps count for a server with the storage role that
 is not known to lack `mirror_serve`; a document carries the section only when the feature is
@@ -1692,9 +1927,9 @@ serves sources.
 | Action | Who |
 |---|---|
 | Read types, sources, profiles, prefill runs | System scope, or a manager of at least one storage server |
-| Write sources and profiles, a storage server's mirror settings, an AI server's assignment, rotate a key | System scope only (`403 portal.principal_forbidden` otherwise) |
+| Write sources (their `sync` flag included) and profiles, a storage server's mirror settings, an AI server's assignment, rotate a key | System scope only (`403 portal.principal_forbidden` otherwise) |
 | Start a prefill run | System scope, or a manager of a storage server serving one of the profile's sources |
-| Read a storage server's mirror | Its viewers and managers (`can_manage` tells which) |
+| Read a storage server's mirror (its sync passes included) | Its viewers and managers (`can_manage` tells which) |
 | List a storage server's cache (the cache browser) | Its viewers and managers |
 | Delete a storage server's cache (by prefix, or one entry exactly) | Its managers (`403 storage.manage_forbidden` for a viewer) |
 | Read an AI server's mirror | Who may view the server |
@@ -1705,8 +1940,11 @@ no-leak rule: for a caller without system scope, a source's `served_by` and a pr
 resolver, fill server or fill holder with a blank id and name (the fill's progress stays; the
 portal labels it "server not visible"). An AI server's mirror blanks a source's
 `active_server_id` (the storage server its forwarder last used) when the caller cannot view that
-server; the portal then shows `-`. A manager of one storage server thus learns nothing about
-the rest of the fleet.
+server; the portal then shows `-`. A storage server's sync rows show a peer the caller cannot
+view with a blank id and name (the portal labels it "server not visible"), and such rows sort
+after the visible ones by values that do not derive from the hidden identity (start time, state,
+receive time, counts, code), so neither the name nor the id leaks through the order. A manager of
+one storage server thus learns nothing about the rest of the fleet.
 
 **Cache listings over the API.** `POST .../storage-servers/{id}/mirror/cache-listings` with
 `{source, prefix, after, limit}` answers `202` with a pending listing; `GET
@@ -1756,6 +1994,35 @@ own (the gateway fills the descriptor's defaults into a target). The setup comma
 `--conda`, `--npm` and `--maven` flags the gateway builds ([§8](#8-system-setup-mirror-setup));
 the portal adds no toggle for them.
 
+The phase 5 additions: the source editor has a **"Sync between storage servers"** checkbox (the
+source's `sync` flag) with a help text: the storage servers serving the source pull the files they
+lack from each other every 30 minutes, also without internet; both ends need agent 0.33.0; only
+files are synced, never package indexes or other metadata, which each server gets itself (offline
+only through prefill or an earlier online fetch); a server serves a synced pypi, Hugging Face or
+apt file only once it holds the matching metadata itself, other types are served as stored, but
+clients still read the index first (for OCI, a pull by tag needs the tag;
+[§3.14](#314-sync-between-storage-servers) has the per-type detail); synced files only use room up
+to 90 % of the cache limit, always leave 1 GiB free on the disk, and never evict other cache
+entries. The sources table's column is "Sync". A storage server's mirror view
+(`GET .../storage-servers/{id}/mirror`) carries `sync` on each served-source row,
+`agent.sync_declared` (the agent declares `mirror_sync`) and **`sync`**, the server's latest pass
+per (source, peer): `source`, `peer_server_id`, `peer_name`, `state`, `code`, `started_at`,
+`finished_at` (null while running), `listed`, `pulled`, `pulled_bytes`, `skipped`, `failed` and
+`received_at`, the gateway's receive time, so staleness can be judged without trusting the agent's
+clock. The rows are built from the in-memory results ([§11](#11-documents-reports-and-budgets)):
+only for the sources the server serves with sync on (in the settings' order), and only for the
+**current** sync peers of each, the other servers that serve the source, are known to declare
+`mirror_sync` and still exist (reachability is left to the agent's own passes); a `running` row
+not refreshed for 120 s (twice the report's 60 s linger) is dropped, so a pass whose agent stopped
+reporting does not stay running for good, while `done`, `partial` and `failed` rows stay; visible
+peers sort by name, then id. When the server serves a source with sync on, its mirror section
+shows, under the heading "Sync between storage servers", a **sync table** (source, peer or "server
+not visible", state, last pass (the finish time, else the start time), pulled count and bytes,
+skipped, failed, the code's label; `mirror.space_exhausted` reads as the 90 % sync headroom reached
+and `mirror.unauthorized` as the peer refusing this server's peer key), the note "No sync pass
+reported yet" without rows (unless the agent-version note shows), and the note that the agent needs
+0.33.0 when it reported but does not declare `mirror_sync`.
+
 **The cache browser** lists one of the sources the server serves, filtered by a key prefix, page
 by page (Next, Back), with each entry's key, size, origin, kind and an "unverified" mark, and the
 count of matching entries. It requests a listing and polls it every second, at most 30 times,
@@ -1773,7 +2040,9 @@ that serves a source, `op-gw-mirror-<storage server id>`
 ([Networking §14](networking-mesh.md#14-storage-mirror-policies-op-gw-mirror)): accept, TCP,
 unidirectional rules on its listen port, from each AI server whose profile holds a source it
 serves (and is not known to lack `mirror_client`), and from every other storage server that
-serves a source. There is no linger.
+serves a source. There is no linger. Sync uses these storage-to-storage rules unchanged: every
+storage server serving a source already has a rule into every other one's listen port, both
+directions, so a sync pass needs no rule of its own (pinned by the existing NetBird rule test).
 
 **Trust model.** The mirror guarantees completeness and integrity, not trust:
 
@@ -1795,6 +2064,26 @@ serves a source. There is no linger.
 - A fill trusts the holder's metadata (its project page, its tree page, its stated SHA-256 and
   unverified mark); the holder is a storage server the administrator configured, reached with a
   peer key.
+- **A synced file is trusted on the peer's listed SHA-256**, the fill rule extended to sync
+  ([§3.14](#314-sync-between-storage-servers)): the pass verifies the bytes against the hash and
+  size the peer's index lists while they arrive and copies the listed unverified mark, but checks
+  them against no hash an upstream published. A verified synced entry is then served like any
+  verified artifact: on a hit **without a later comparison** with the hash the server's own
+  metadata publishes (and for an npm tarball, a Maven artifact, a conda package or an OCI object by
+  digest without any metadata). **Local wins** bounds it: a peer can add an artifact under a key a
+  server does not hold, never replace an entry it holds.
+- **Sync exposes the artifact keys and some room to the peers.** A peer key opens the index of
+  every source the other server serves with sync on, so storage servers can enumerate each other's
+  artifact keys of those sources (only storage servers hold peer keys). A peer that lists more makes
+  its peers spend room, up to 90 % of their limit and their 1 GiB disk floor, never more. An
+  artifact planted under a key a server reads as metadata is never read as metadata (it costs only
+  space, and travels on to further peers as an artifact). An authenticated peer streaming at
+  64 KiB/s or more can hold the single sequential sync worker for one artifact's size divided by
+  64 KiB/s, delaying the other pairs; a slower one is cut within the pass's bounds.
+- An AI server's read key on a sync route is `403 mirror.sync_forbidden` before any source check,
+  so it learns nothing about the sources. A peer key whose scope does not cover a source still
+  learns whether the source is served there and has sync on (the `404`s come before the scope's
+  `403`, the order of `/v1/mirror/`).
 - The Hugging Face `X-Error-Message` reaches the client's answer as the hub sent it (bounded to
   256 printable ASCII bytes); it is never logged or reported.
 - **apt signatures** are checked by the clients only, against their own keyrings: the mirror
@@ -1917,9 +2206,21 @@ serves a source. There is no linger.
 - **Setup:** a profile holds at most 16 `apt`, 16 `oci` and 16 `conda` sources, one `conda`
   source per channel. `mirror-setup` never restarts
   Docker, and a `daemon.json` that is not a plain JSON object file is not changed.
-- No sync between storage servers: the `sync` column of `mirror_sources` exists unused (the
-  portal shows it read-only as "phase 5, inactive"), and peers share artifacts only through
-  prefill fills.
+- **Sync between storage servers** ([§3.14](#314-sync-between-storage-servers)): metadata is
+  not synced, so a server serves a synced pypi, Hugging Face or apt file to a client only once it
+  holds its own metadata, offline only from a fill or an earlier online refresh, and the forwarder
+  fails over meanwhile; npm, Maven and conda artifacts are served as stored, but their clients ask
+  for the metadata first (a Maven sidecar is metadata too). An OCI tag manifest is metadata, so only
+  digest pulls of a synced image work offline on a server that never fetched the tag. Sync never
+  evicts or overwrites, so a store at 90 % of its limit, or a volume with less than 1 GiB free,
+  stops it (`mirror.space_exhausted`, `mirror.sync_disk_low`) until room is made. At most 64 pairs
+  per agent and 16 peers per source are synced. A pass reads an index snapshot up to a minute old,
+  so a key added since is found by a later pass. One worker runs the passes one at a time, so many
+  pairs or a slow peer delay the others. The gateway keeps the results in memory only: a gateway
+  restart loses them until each pair's next pass, and leaves out a peer whose `mirror_sync`
+  declaration it does not know yet until its first telemetry sample, which drops and re-adds the
+  pair (a partial pass's cursor is lost and its next pass waits about a minute). Both ends need
+  agent 0.33.0: an older storage server is never listed as a peer and is never given a peer.
 - No per-AI-server usage view: the read key identifies the AI server to the storage agent, but
   store entries do not record which key fetched them, and the portal shows usage per source and
   storage server only.
@@ -1949,7 +2250,8 @@ serves a source. There is no linger.
 
 **Known residuals.** An address or certificate change reaches AI servers only at their next
 poll ([§10](#10-endpoints-and-the-network-path)). A fill's integrity rests on the holder's
-metadata, and one holder serves a fill ([§9](#9-prefill)). The report budget assumes the
+metadata, and one holder serves a fill ([§9](#9-prefill)); a synced file's rests on the peer's
+listed hash ([§13](#13-netbird-and-the-trust-model)). The report budget assumes the
 non-mirror part of a report stays under about 380 KiB ([§11](#11-documents-reports-and-budgets)).
 The key grants are outside the storage document's work budget, so a storage server with a few
 thousand mirror clients would outgrow the 1 MiB frame. A cache delete does not stop a fetch
@@ -1979,4 +2281,12 @@ their prefill entries use the existing entry codes ([§9](#9-prefill)). Prefill,
 fills and deletes: see [§9](#9-prefill) (among them `mirror.prefill_host_unsupported` and
 `mirror.prefill_no_platform`) and [§3.5](#35-cache-deletes); cache listings:
 `mirror.config_invalid` and `mirror.bad_response` ([§11](#11-documents-reports-and-budgets)).
+Sync routes ([§3.1](#31-routes-and-authorization)): `mirror.unauthorized`,
+`mirror.sync_forbidden` (`403`, a key that is not a peer key), `mirror.source_unknown`,
+`mirror.sync_off` (`404`, the source does not sync on this server), `mirror.source_forbidden`,
+`mirror.not_held` (`404`, a blob not held as an artifact), `mirror.bad_request` (`400`, a
+malformed `after`, `limit` or `key`), `mirror.io_failed`. Sync pass results
+([§3.14](#314-sync-between-storage-servers)): `mirror.peer_unreachable`, `mirror.peer_failed`,
+`mirror.space_exhausted`, `mirror.sync_disk_low`, `mirror.integrity_failed`, `mirror.io_failed`,
+or the peer's own mirror code.
 Portal API: see [API surface](../reference/api-surface.md#storage-mirror).

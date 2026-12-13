@@ -82,6 +82,8 @@ type Cache struct {
 	refetchMeta bool
 	// commitHook, when set (tests), runs just before an artifact commit.
 	commitHook func(key string)
+	// metaCommitHook, when set (tests), runs just before putMeta's commit.
+	metaCommitHook func(key string)
 
 	mu          sync.Mutex
 	flights     map[flightKey]*flight
@@ -527,7 +529,7 @@ func (c *Cache) download(ctx context.Context, fl *flight, src Source, upstreamUR
 	if err != nil {
 		return nil, err
 	}
-	body := newIdleBody(ctx, resp.Body)
+	body := NewIdleBody(ctx, resp.Body, idleTimeout)
 	defer body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, c.statusError(src, resp)
@@ -716,7 +718,7 @@ func (c *Cache) meta(ctx context.Context, r metaRequest) (store.Entry, []byte, e
 // reads then.
 func (c *Cache) lookMeta(r metaRequest) (heldMeta, bool) {
 	if r.stream {
-		e, ok := c.st.Lookup(r.src.Name, r.key)
+		e, ok := c.lookupMeta(r.src.Name, r.key)
 		return heldMeta{entry: e, ok: ok, lazy: ok}, ok && c.Fresh(e, r.ttl) && !c.refetchMeta
 	}
 	e, body, ok := c.storedMeta(r.src.Name, r.key)
@@ -776,7 +778,7 @@ func (c *Cache) joinMetaFlight(ctx context.Context, r metaRequest, attempt int, 
 	if mf == nil && attempt == 0 {
 		// Look again (outside the lock) before fetching anew.
 		c.mu.Unlock()
-		if e, ok := c.st.Lookup(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
+		if e, ok := c.lookupMeta(r.src.Name, r.key); ok && c.Fresh(e, r.ttl) && !c.refetchMeta {
 			return nil, true
 		}
 		c.mu.Lock()
@@ -890,9 +892,21 @@ func (c *Cache) held(source, key string, origin store.Origin) (store.Entry, bool
 	return e, true
 }
 
-// storedMeta reads the stored document of key, if any.
-func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+// lookupMeta returns the stored document of key, if any. Metadata is never
+// synced: an entry of origin sync (an artifact a sync pass stored under the
+// key) is no document and reads as absent, so it is never served as one;
+// the next fetched document replaces it (putMeta).
+func (c *Cache) lookupMeta(source, key string) (store.Entry, bool) {
 	e, ok := c.st.Lookup(source, key)
+	if !ok || e.Origin == store.OriginSync {
+		return store.Entry{}, false
+	}
+	return e, true
+}
+
+// storedMeta reads the stored document of key, if any (lookupMeta).
+func (c *Cache) storedMeta(source, key string) (store.Entry, []byte, bool) {
+	e, ok := c.lookupMeta(source, key)
 	if !ok {
 		return store.Entry{}, nil, false
 	}
@@ -925,7 +939,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	if err != nil {
 		return store.Entry{}, nil, err
 	}
-	body := newIdleBody(ctx, resp.Body)
+	body := NewIdleBody(ctx, resp.Body, idleTimeout)
 	defer body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotModified && job.held.ok:
@@ -1039,8 +1053,36 @@ func (c *Cache) runTransform(transform func([]byte, *http.Response) ([]byte, map
 	return transform(raw, resp)
 }
 
-// putMeta stores body as the KindMeta entry of key.
+// errMetaSyncRace: a sync commit took a document's key twice while
+// putMeta stored it; the caller drops the fetched bytes and serves its
+// held stale copy where allowed, else returns the error.
+var errMetaSyncRace = errors.New("mirror: a synced entry kept taking a metadata key")
+
+// putMeta stores body as the KindMeta entry of key. A synced entry under
+// the key (no document, see lookupMeta) is removed first: the store keeps
+// an artifact over a later commit, which would answer with it. A sync
+// commit landing between that removal and the commit wins the same way, so
+// a synced entry returned by the commit is removed and the document
+// committed once more; a second loss is errMetaSyncRace, never the synced
+// entry returned as the document.
 func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	for range 2 {
+		if old, ok := c.st.Lookup(source, key); ok && old.Origin == store.OriginSync {
+			if _, _, err := c.st.Remove(source, key); err != nil {
+				return store.Entry{}, err
+			}
+		}
+		e, err := c.commitMeta(source, key, body, meta, origin)
+		if err != nil || e.Origin != store.OriginSync {
+			return e, err
+		}
+	}
+	return store.Entry{}, errMetaSyncRace
+}
+
+// commitMeta writes body as a KindMeta entry of key and commits it,
+// returning what the store holds under key afterwards.
+func (c *Cache) commitMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
 	w, err := c.st.Begin(source, key, store.KindMeta)
 	if err != nil {
 		return store.Entry{}, err
@@ -1052,6 +1094,9 @@ func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string,
 	if _, err := w.Write(body); err != nil {
 		w.Abort()
 		return store.Entry{}, err
+	}
+	if c.metaCommitHook != nil {
+		c.metaCommitHook(key)
 	}
 	return w.Commit(meta, origin, "")
 }
@@ -1197,20 +1242,24 @@ func (s *tailStream) Close() error {
 	return err
 }
 
-// idleBody ends ctx's request when the body sends nothing for idleTimeout,
-// and closes the body when ctx ends, so a cancelled download stops even with
-// a transport that does not watch the context.
+// idleBody closes its body when the body sends nothing for its idle time
+// or when its context ends, so a stalled or cancelled download stops even
+// with a transport that does not watch the context.
 type idleBody struct {
 	io.ReadCloser
+	idle   time.Duration
 	timer  *time.Timer
 	stop   func() bool
 	cancel context.CancelFunc
 }
 
-func newIdleBody(ctx context.Context, body io.ReadCloser) *idleBody {
+// NewIdleBody wraps body (an HTTP answer's) so that a read fails once the
+// body has sent nothing for idle, and the body is closed when ctx ends. The
+// caller closes the returned body.
+func NewIdleBody(ctx context.Context, body io.ReadCloser, idle time.Duration) io.ReadCloser {
 	ictx, cancel := context.WithCancel(ctx)
-	b := &idleBody{ReadCloser: body, cancel: cancel}
-	b.timer = time.AfterFunc(idleTimeout, cancel)
+	b := &idleBody{ReadCloser: body, idle: idle, cancel: cancel}
+	b.timer = time.AfterFunc(idle, cancel)
 	b.stop = context.AfterFunc(ictx, func() { _ = body.Close() })
 	return b
 }
@@ -1218,7 +1267,7 @@ func newIdleBody(ctx context.Context, body io.ReadCloser) *idleBody {
 func (b *idleBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.timer.Reset(idleTimeout)
+		b.timer.Reset(b.idle)
 	}
 	return n, err
 }

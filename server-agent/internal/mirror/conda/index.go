@@ -188,7 +188,7 @@ func (h *handler) lookup(ctx context.Context, subdir, fn string) (string, error)
 }
 
 // heldRepodata returns the key, upstream URL and entry of the first held
-// repodata variant of subdir (Env.LocalEntry, so a fill's refetch handler
+// repodata variant of subdir (Env.LocalMeta, so a fill's refetch handler
 // reads what the store holds); none held, the first variant MetaStream
 // gets, each asked only after the previous one's upstream 404 (or 410) or
 // its refusal as over the metadata bound (mirror.ErrMetaTooLarge: a plain
@@ -197,7 +197,7 @@ func (h *handler) lookup(ctx context.Context, subdir, fn string) (string, error)
 func (h *handler) heldRepodata(ctx context.Context, subdir string) (key, upstream string, e store.Entry, err error) {
 	prefix := h.channel + "/" + subdir + "/"
 	for _, v := range indexVariants {
-		if e, ok := h.env.LocalEntry(prefix + v); ok {
+		if e, ok := h.env.LocalMeta(prefix + v); ok {
 			return prefix + v, h.base + subdir + "/" + v, e, nil
 		}
 	}

@@ -212,6 +212,11 @@ func (s *Service) mirrorServeSection(ctx context.Context, srv routing.AIServer, 
 		sec.Internet, sec.Retention = set.Internet, AgentMirrorRetentionDTO{Mode: set.Retention, MaxBytes: set.MaxBytes}
 	}
 	served, specs := mirrorServedSources(in, set)
+	if s.agentHas(serverID, AgentFeatureMirrorSync) {
+		if err := s.addMirrorSyncPeers(ctx, srv, in, served, specs); err != nil {
+			return nil, err
+		}
+	}
 	sec.Sources = append(sec.Sources, specs...)
 	if err := s.addMirrorWork(ctx, sec, srv, in); err != nil {
 		return nil, err
@@ -246,6 +251,73 @@ func mirrorServedSources(in mirrorDocInputs, set routing.StorageMirrorSettings) 
 		})
 	}
 	return served, specs
+}
+
+// maxMirrorSyncPeers bounds the peers of one source spec.
+const maxMirrorSyncPeers = 16
+
+// addMirrorSyncPeers sets Sync and SyncPeers on the specs (parallel to
+// served) of the sources with sync on, for a server declaring mirror_sync.
+// The peers are the other servers serving the source in failover order, that
+// are known to declare mirror_sync (a declaration not yet known after a
+// gateway restart leaves the peer out until it is), each as srv reaches it;
+// one without a path is left out; at most maxMirrorSyncPeers. Sync is set
+// even when no peer remains.
+func (s *Service) addMirrorSyncPeers(ctx context.Context, srv routing.AIServer, in mirrorDocInputs, served []routing.MirrorSource, specs []AgentMirrorSourceSpecDTO) error {
+	var serving map[string][]mirrorServing
+	memo := map[string]*AgentMirrorEndpointDTO{}
+	for i, src := range served {
+		if !src.Sync {
+			continue
+		}
+		specs[i].Sync = true
+		if serving == nil {
+			serving = s.mirrorServers(in)
+		}
+		peers, err := s.syncPeersOf(ctx, memo, srv, serving[src.ID])
+		if err != nil {
+			return err
+		}
+		specs[i].SyncPeers = peers
+	}
+	return nil
+}
+
+// syncPeersOf is the sync peers of srv among the servers serving one source
+// (failover order): not srv itself, known to declare mirror_sync, with a
+// path from srv, at most maxMirrorSyncPeers. nil when none remains.
+func (s *Service) syncPeersOf(ctx context.Context, memo map[string]*AgentMirrorEndpointDTO, srv routing.AIServer, serving []mirrorServing) ([]AgentMirrorEndpointDTO, error) {
+	var peers []AgentMirrorEndpointDTO
+	for _, sv := range serving {
+		if len(peers) >= maxMirrorSyncPeers {
+			break
+		}
+		if sv.srv.ID == srv.ID || !s.agentHas(sv.srv.ID, AgentFeatureMirrorSync) {
+			continue
+		}
+		ep, err := s.memoMirrorEndpoint(ctx, memo, sv.srv, srv)
+		if err != nil {
+			return nil, err
+		}
+		if ep != nil {
+			peers = append(peers, *ep)
+		}
+	}
+	return peers, nil
+}
+
+// memoMirrorEndpoint is mirrorEndpoint(storage, client) memoized per storage
+// server in memo (a nil entry: no path).
+func (s *Service) memoMirrorEndpoint(ctx context.Context, memo map[string]*AgentMirrorEndpointDTO, storage, client routing.AIServer) (*AgentMirrorEndpointDTO, error) {
+	if ep, seen := memo[storage.ID]; seen {
+		return ep, nil
+	}
+	ep, err := s.mirrorEndpoint(ctx, storage, client)
+	if err != nil {
+		return nil, err
+	}
+	memo[storage.ID] = ep
+	return ep, nil
 }
 
 // addMirrorKey adds the grant of identity id to sec: the server's own storage
@@ -689,13 +761,9 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 		}
 		route := newMirrorClientRoute(src, ps, in.configs[src.ID], ociPorts)
 		for _, sv := range serving[src.ID] {
-			ep, seen := paths[sv.srv.ID]
-			if !seen {
-				var err error
-				if ep, err = s.mirrorEndpoint(ctx, sv.srv, srv); err != nil {
-					return nil, err
-				}
-				paths[sv.srv.ID] = ep
+			ep, err := s.memoMirrorEndpoint(ctx, paths, sv.srv, srv)
+			if err != nil {
+				return nil, err
 			}
 			if ep != nil {
 				route.Endpoints = append(route.Endpoints, *ep)
@@ -842,6 +910,7 @@ func (s *Service) mirrorDependents(ctx context.Context, serverID string) []strin
 		return nil
 	}
 	addProfileDependents(out, st, serverID)
+	addSyncDependents(out, st, serverID)
 	runs, err := s.routes.ActiveMirrorPrefillRuns(ctx)
 	if err != nil {
 		slog.Debug("mirror: reading the prefill runs to notify dependents failed", "server_id", serverID, "err", err)
@@ -869,6 +938,25 @@ func addProfileDependents(out map[string]bool, st mirrorState, serverID string) 
 			return slices.ContainsFunc(prof.Sources, func(ps routing.MirrorProfileSource) bool { return ps.SourceID == ss.SourceID })
 		}) {
 			out[id.ServerID] = true
+		}
+	}
+}
+
+// addSyncDependents adds to out every other server serving a source serverID
+// serves with sync on: their specs list serverID as a sync peer.
+func addSyncDependents(out map[string]bool, st mirrorState, serverID string) {
+	set, ok := st.settingsOf(serverID)
+	if !ok {
+		return
+	}
+	for _, ss := range set.Sources {
+		if src, ok := st.byID[ss.SourceID]; !ok || !src.Sync {
+			continue
+		}
+		for _, other := range st.settings {
+			if other.ServerID != serverID && slices.ContainsFunc(other.Sources, func(o routing.StorageMirrorSource) bool { return o.SourceID == ss.SourceID }) {
+				out[other.ServerID] = true
+			}
 		}
 	}
 }

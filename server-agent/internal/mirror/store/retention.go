@@ -25,15 +25,35 @@ func (s *Store) limit() (int64, string) {
 	return lim, r.Mode
 }
 
+// Space returns the bytes the store uses (its blobs plus the reservations of
+// unfinished writers) and the effective limit (0 = none), the figures a
+// writer's reservation is checked against. A caller that must leave room
+// for others (sync keeps a headroom below the limit) checks them before it
+// begins.
+func (s *Store) Space() (used, limit int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	limit, _ = s.limit()
+	return s.blobBytes + s.reserved, limit
+}
+
 // reserve reserves n more bytes for an unfinished writer. Under lru it evicts
-// to make room; it fails with ErrSpaceExhausted when the bytes do not fit.
-func (s *Store) reserve(n int64) error {
+// to make room unless noEvict is set; it fails with ErrSpaceExhausted when
+// the bytes do not fit. A refusal latches SpaceExhausted, except a noEvict
+// refusal under lru, where a plain writer could still make room by evicting.
+func (s *Store) reserve(n int64, noEvict bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errClosed
 	}
 	if lim, mode := s.limit(); lim > 0 && s.blobBytes+s.reserved+n > lim {
+		if noEvict {
+			if mode != modeLRU {
+				s.exhausted, s.exhaustedAt = true, lim
+			}
+			return ErrSpaceExhausted
+		}
 		if mode != modeLRU {
 			s.exhausted, s.exhaustedAt = true, lim
 			return ErrSpaceExhausted

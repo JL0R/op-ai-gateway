@@ -84,6 +84,9 @@ var (
 	ErrIntegrity = errors.New("mirror store: integrity check failed")
 	// ErrNotFound: no such entry.
 	ErrNotFound = errors.New("mirror store: entry not found")
+	// ErrKeyHeld: a no-replace commit (a BeginNoEvict writer) found an entry
+	// of any kind already held under its key and left it as it was.
+	ErrKeyHeld = errors.New("mirror store: key already held")
 
 	errClosed      = errors.New("mirror store: closed")
 	errInvalidName = errors.New("mirror store: invalid source, key or hash")
@@ -363,6 +366,118 @@ func (s *Store) List(source, prefix, after string, limit int) (entries []Entry, 
 	return entries, next, matched
 }
 
+// Limits of ListArtifacts and the lifetime of its per-source key snapshot.
+const (
+	defaultArtifactPage     = 500
+	maxArtifactPage         = 1000
+	artifactSnapshotMaxAge  = time.Minute      // a changed source rebuilds at most this often
+	artifactSnapshotIdleTTL = 10 * time.Minute // an unused snapshot is dropped
+)
+
+// testHookArtifactSnapshot, when set (tests), runs on every snapshot build.
+var testHookArtifactSnapshot func(source string)
+
+// ListArtifacts returns the KindArtifact entries of source whose key sorts
+// after after (byte order), at most limit (1..1000, 0 = 500), skipping keys
+// over 1024 bytes and keys that are not ValidKeyText; next is the last
+// returned key when more such entries follow, else "". It reads a sorted key
+// snapshot of the source that may be up to artifactSnapshotMaxAge old: a key
+// added since is missing, a key removed since is skipped. An unknown source
+// lists nothing.
+//
+// A page binary-searches the snapshot and costs O(log n + limit) under the
+// store lock. Building a snapshot costs one O(n) copy of the listable keys
+// under the lock, at most once a minute while the source changes; the sort
+// runs outside it. Every call drops the snapshots unused for
+// artifactSnapshotIdleTTL; Close and a whole-source Delete drop them too.
+func (s *Store) ListArtifacts(source, after string, limit int) (entries []Entry, next string) {
+	if limit <= 0 {
+		limit = defaultArtifactPage
+	}
+	limit = min(limit, maxArtifactPage)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ""
+	}
+	now := s.opts.Now()
+	s.dropIdleArtifactSnapshots(now)
+	src := s.sources[source]
+	if src == nil {
+		return nil, ""
+	}
+	if src.sorted == nil || (src.artGen != src.sortedGen && now.Sub(src.sortedAt) >= artifactSnapshotMaxAge) {
+		s.buildArtifactSnapshot(src, now)
+	}
+	src.sortedUsed = now
+	return src.artifactPage(after, limit)
+}
+
+// dropIdleArtifactSnapshots drops the snapshots last read at least
+// artifactSnapshotIdleTTL before now. Called with s.mu held.
+func (s *Store) dropIdleArtifactSnapshots(now time.Time) {
+	for _, src := range s.sources {
+		if src.sorted != nil && now.Sub(src.sortedUsed) >= artifactSnapshotIdleTTL {
+			src.dropArtifactSnapshot()
+		}
+	}
+}
+
+// buildArtifactSnapshot copies src's listable artifact keys, sorts them with
+// s.mu released and installs the result unless a snapshot of a later
+// generation was installed meanwhile. Called with s.mu held; returns with it
+// held.
+func (s *Store) buildArtifactSnapshot(src *sourceIndex, now time.Time) {
+	gen := src.artGen
+	keys := make([]string, 0, len(src.entries))
+	for k, e := range src.entries {
+		if e.Kind == KindArtifact && len(k) <= maxListKeyBytes && ValidKeyText(k) {
+			keys = append(keys, k)
+		}
+	}
+	s.mu.Unlock()
+	if hook := testHookArtifactSnapshot; hook != nil {
+		hook(src.name)
+	}
+	slices.Sort(keys)
+	s.mu.Lock()
+	if s.closed || (src.sorted != nil && src.sortedGen > gen) {
+		return
+	}
+	src.sorted, src.sortedGen, src.sortedAt = keys, gen, now
+}
+
+// artifactPage reads one ListArtifacts page from src's snapshot, looking
+// every key up in the live index: a key removed since the snapshot, or now a
+// meta entry, is skipped. Called with s.mu held.
+func (src *sourceIndex) artifactPage(after string, limit int) ([]Entry, string) {
+	i, found := slices.BinarySearch(src.sorted, after)
+	if found {
+		i++
+	}
+	hits := make([]*Entry, 0, limit+1)
+	for ; i < len(src.sorted) && len(hits) <= limit; i++ {
+		if e := src.entries[src.sorted[i]]; e != nil && e.Kind == KindArtifact {
+			hits = append(hits, e)
+		}
+	}
+	if len(hits) == 0 {
+		return nil, ""
+	}
+	more := len(hits) > limit
+	if more {
+		hits = hits[:limit]
+	}
+	entries := make([]Entry, len(hits))
+	for j, e := range hits {
+		entries[j] = e.clone()
+	}
+	if more {
+		return entries, entries[len(entries)-1].Key
+	}
+	return entries, ""
+}
+
 // maxFindLimit bounds Find's result.
 const maxFindLimit = 4096
 
@@ -417,6 +532,16 @@ func (b *Blob) Close() error {
 // LastAccess. The entry must still name that blob. The caller must Close the
 // returned Blob; until then retention never evicts the entry.
 func (s *Store) OpenBlob(e Entry) (*Blob, error) {
+	return s.openBlob(e, true)
+}
+
+// OpenBlobQuiet is OpenBlob without touching the entry's LastAccess: a read
+// on behalf of another store (a sync peer) does not make the entry recent.
+func (s *Store) OpenBlobQuiet(e Entry) (*Blob, error) {
+	return s.openBlob(e, false)
+}
+
+func (s *Store) openBlob(e Entry, touch bool) (*Blob, error) {
 	if !validSource(e.Source) || !validHash(e.SHA256) {
 		return nil, errInvalidName
 	}
@@ -438,13 +563,29 @@ func (s *Store) OpenBlob(e Entry) (*Blob, error) {
 		return nil, err
 	}
 	s.pins[cur.SHA256]++
-	cur.LastAccess = s.opts.Now()
-	src.dirty = true
+	if touch {
+		cur.LastAccess = s.opts.Now()
+		src.dirty = true
+	}
 	return &Blob{File: f, s: s, sum: cur.SHA256}, nil
 }
 
 // Begin starts writing the content for key in source into a temp file.
 func (s *Store) Begin(source, key string, kind Kind) (*Writer, error) {
+	return s.begin(source, key, kind, false)
+}
+
+// BeginNoEvict is Begin for a writer whose reservations never evict: a write
+// that does not fit the effective limit as the store stands fails with
+// ErrSpaceExhausted under lru as under keep. Such a refusal latches
+// SpaceExhausted only under keep. Its commits never replace an entry: when
+// any entry (artifact or meta) is held under the key at commit time, the
+// commit fails with ErrKeyHeld and keeps that entry.
+func (s *Store) BeginNoEvict(source, key string, kind Kind) (*Writer, error) {
+	return s.begin(source, key, kind, true)
+}
+
+func (s *Store) begin(source, key string, kind Kind, noEvict bool) (*Writer, error) {
 	if !validSource(source) || key == "" || kind > KindMeta {
 		return nil, errInvalidName
 	}
@@ -464,8 +605,8 @@ func (s *Store) Begin(source, key string, kind Kind) (*Writer, error) {
 	}
 	return &Writer{
 		s: s, source: source, key: key, kind: kind,
-		name: name,
-		f:    f, h: sha256.New(),
+		name: name, noEvict: noEvict, noReplace: noEvict,
+		f: f, h: sha256.New(),
 	}, nil
 }
 
@@ -481,11 +622,14 @@ type Writer struct {
 	h           hash.Hash
 	n, reserved int64
 	done        bool
+	noEvict     bool // reservations never evict (BeginNoEvict)
+	noReplace   bool // commit refuses an existing entry (BeginNoEvict)
 }
 
 // Write appends p to the temp file, reserving space against the effective
 // limit first. Under keep, or under lru when eviction cannot make room, it
-// fails with ErrSpaceExhausted.
+// fails with ErrSpaceExhausted. A writer from BeginNoEvict never evicts,
+// under lru too: it fails with ErrSpaceExhausted when the room is not free.
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -507,8 +651,9 @@ func (w *Writer) Write(p []byte) (int, error) {
 // Expect reserves room for a download of size bytes up front, so a write
 // that cannot fit fails before any byte is fetched. Under lru it evicts what
 // is needed, and nothing when even full eviction would not make room; the
-// error is then ErrSpaceExhausted. Writes up to size need no further
-// reservation.
+// error is then ErrSpaceExhausted. A writer from BeginNoEvict never evicts
+// (lru does not apply to it) and fails the same way when the room is not
+// free. Writes up to size need no further reservation.
 func (w *Writer) Expect(size int64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -525,7 +670,7 @@ func (w *Writer) reserveLocked(total int64) error {
 	if need <= 0 {
 		return nil
 	}
-	if err := w.s.reserve(need); err != nil {
+	if err := w.s.reserve(need, w.noEvict); err != nil {
 		return err
 	}
 	w.reserved += need
@@ -549,7 +694,8 @@ func (w *Writer) OpenReader() (*os.File, error) {
 // Commit verifies the content against expectSHA256 (skipped when empty),
 // moves it to its content address and indexes it. A mismatch gives
 // ErrIntegrity and leaves neither an entry nor the temp file. A second commit
-// of a KindArtifact key keeps and returns the first entry.
+// of a KindArtifact key keeps and returns the first entry; a BeginNoEvict
+// writer's commit over any held entry is ErrKeyHeld instead.
 func (w *Writer) Commit(meta map[string]string, origin Origin, expectSHA256 string) (Entry, error) {
 	return w.finish(meta, origin, expectSHA256, false)
 }
@@ -624,6 +770,10 @@ func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Ori
 	}
 	src := s.source(w.source)
 	old := src.entries[w.key]
+	if old != nil && w.noReplace {
+		_ = s.root.Remove(w.name)
+		return Entry{}, ErrKeyHeld
+	}
 	if old != nil && old.Kind == KindArtifact {
 		_ = s.root.Remove(w.name)
 		return old.clone(), nil
@@ -664,6 +814,10 @@ func (s *Store) commit(w *Writer, sum string, meta map[string]string, origin Ori
 		s.unref(old.SHA256)
 	}
 	src.entries[w.key] = e
+	if e.Kind == KindArtifact {
+		// A new artifact key (an artifact is never committed over another).
+		src.artGen++
+	}
 	return e.clone(), nil
 }
 
@@ -690,6 +844,9 @@ func (s *Store) Delete(source, keyPrefix string) (entries int, bytes int64, err 
 	}
 	if err := s.removeEntries(src, victims); err != nil {
 		return 0, 0, err
+	}
+	if keyPrefix == "" {
+		src.dropArtifactSnapshot()
 	}
 	for _, e := range victims {
 		bytes += e.Size
@@ -844,6 +1001,7 @@ func (s *Store) Close() error {
 	s.closed = true
 	var errs []error
 	for _, src := range s.sources {
+		src.dropArtifactSnapshot()
 		if src.dirty || src.records != len(src.entries) {
 			errs = append(errs, s.compact(src))
 		}
@@ -893,6 +1051,9 @@ func (s *Store) removeEntries(src *sourceIndex, victims []*Entry) error {
 	for _, e := range victims {
 		delete(src.entries, e.Key)
 		s.unref(e.SHA256)
+		if e.Kind == KindArtifact {
+			src.artGen++
+		}
 	}
 	return nil
 }

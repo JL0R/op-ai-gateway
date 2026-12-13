@@ -2,20 +2,23 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // The Mirror area's sources: a table of every source (name, type, upstream,
-// the storage servers serving it, the sync flag read-only), add / edit /
-// delete dialogs whose config form comes from the type descriptors the
-// storage agents report, and "Add from preset" that fills the form from a
-// type's preset.
+// the storage servers serving it, the sync flag), add / edit / delete dialogs
+// whose config form comes from the type descriptors the storage agents report
+// (the editor also sets the sync flag), and "Add from preset" that fills the
+// form from a type's preset.
 
 import { useState } from 'react';
 import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
+  FormHelperText,
   Stack,
   Table,
   TableBody,
@@ -317,6 +320,19 @@ export function MirrorSourcesSection({
                 onChange={(e) => setDraft({ ...draft, variantGroup: e.target.value })}
                 helperText={t.mirrorSourceVariantGroupHelp}
               />
+              <Box>
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      id="mirror-source-sync"
+                      checked={draft.sync}
+                      onChange={(e) => setDraft({ ...draft, sync: e.target.checked })}
+                    />
+                  }
+                  label={t.mirrorSourceSync}
+                />
+                <FormHelperText sx={{ ml: 4 }}>{t.mirrorSourceSyncHelp}</FormHelperText>
+              </Box>
             </Stack>
           </DialogContent>
         )}

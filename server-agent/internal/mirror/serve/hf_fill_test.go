@@ -194,6 +194,54 @@ func TestFillRefreshesMetaFromHolder(t *testing.T) {
 	}
 }
 
+// TestFillRetakesSyncedEntryUnderMetaPath: an entry a sync pass stored
+// under a metadata path is no document (metadata is never synced), so a
+// fill does not count it as stored: the holder's document replaces it, and
+// without a holder an offline fill fails the path.
+func TestFillRetakesSyncedEntryUnderMetaPath(t *testing.T) {
+	revKey := huggingface.RevisionKey("models", "org/m", "main")
+	otherKey := huggingface.RevisionKey("models", "org/other", "main")
+	holder := newHFHolder(t, map[string]func(http.ResponseWriter){
+		"/v1/mirror/hf/" + revKey: jsonReply(`{"id":"org/m","sha":"` + hfSHA2 + `"}`),
+	})
+	e := newHFSvc(t, holder.srv)
+	empty := hfSection(t, holder.srv)
+	empty.Fills = nil
+	e.s.Apply(docOf(empty))
+	for _, k := range []string{revKey, otherKey} {
+		w, err := e.s.st.BeginNoEvict("hf", k, store.KindArtifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, `{"planted":true}`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Commit(nil, store.OriginSync, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e.s.Apply(docOf(hfSection(t, holder.srv, revKey)))
+	r := waitReport(t, e.s, fillDone("run-hf"))
+	if f := fillOf(r, "run-hf"); f.State != "done" || f.Done != 1 || f.Failed != 0 {
+		t.Fatalf("fill result %+v", f)
+	}
+	if ent, _ := e.s.st.Lookup("hf", revKey); ent.Kind != store.KindMeta || ent.Origin == store.OriginSync {
+		t.Fatalf("stored revision %+v, want the holder's document", ent)
+	}
+	if got := e.body(t, "hf", revKey); !strings.Contains(got, hfSHA2) {
+		t.Fatalf("stored revision %q, want the holder's copy", got)
+	}
+
+	m := hfSection(t, holder.srv, otherKey)
+	m.Fills[0].RunID, m.Fills[0].Holder = "run-local", transfer.MirrorEndpoint{}
+	e.s.Apply(docOf(m))
+	r = waitReport(t, e.s, fillDone("run-local"))
+	if f := fillOf(r, "run-local"); f.State != "done" || f.Done != 0 || f.Failed != 1 {
+		t.Fatalf("holderless fill of a synced entry under a metadata path: %+v", f)
+	}
+}
+
 // TestPeerFillStoresTreePagesWithCursor: a fill of a resolve path takes the
 // parent directory's pages from the holder, following its relative Link to
 // the second page, and stores the file verified by its git blob id.

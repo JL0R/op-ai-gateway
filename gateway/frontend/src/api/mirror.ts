@@ -164,11 +164,34 @@ export interface StorageMirrorSource {
   type: string;
   priority: number;
   credential_env: string;
+  // The source is synced between the storage servers serving it.
+  sync: boolean;
+}
+
+// One storage server's latest sync pass against one peer, per source.
+// state: running, done, partial or failed; peer_server_id is '' when the
+// peer is hidden from the caller; finished_at is null while unfinished.
+export interface StorageMirrorSync {
+  source: string;
+  peer_server_id: string;
+  peer_name: string;
+  state: string;
+  code: string;
+  started_at: string;
+  finished_at: string | null;
+  listed: number;
+  pulled: number;
+  pulled_bytes: number;
+  skipped: number;
+  failed: number;
+  received_at: string;
 }
 
 export interface StorageMirrorAgent {
   declared: boolean;
   reported: boolean;
+  // The agent declares the mirror_sync feature (agent 0.33.0 and later).
+  sync_declared: boolean;
   local_internet: boolean;
   local_max_bytes: number;
   tools: Record<string, boolean> | null;
@@ -190,6 +213,7 @@ export interface StorageMirror {
   retention: string;
   max_bytes: number;
   sources: StorageMirrorSource[];
+  sync: StorageMirrorSync[];
   agent: StorageMirrorAgent;
   peer_key_created_at: string | null;
   can_manage: boolean;

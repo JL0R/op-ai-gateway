@@ -27,11 +27,14 @@ function mirror(over: Partial<StorageMirror> = {}): StorageMirror {
         type: 'pypi',
         priority: 1,
         credential_env: 'OP_MIRROR_CRED_PYPI',
+        sync: false,
       },
     ],
+    sync: [],
     agent: {
       declared: true,
       reported: true,
+      sync_declared: true,
       local_internet: true,
       local_max_bytes: 0,
       tools: { uv: true },
@@ -115,6 +118,35 @@ function renderIt(m: StorageMirror, isSystemAdmin = false, extra: Record<string,
 }
 
 describe('StorageMirrorSection', () => {
+  it('shows the sync status table for a sync source with a pass row', async () => {
+    const base = mirror();
+    renderIt(
+      mirror({
+        sources: [{ ...base.sources[0], sync: true }],
+        sync: [
+          {
+            source: 'pypi',
+            peer_server_id: 'st2',
+            peer_name: 'Store B',
+            state: 'done',
+            code: '',
+            started_at: '2026-12-12T10:00:00Z',
+            finished_at: '2026-12-12T10:05:00Z',
+            listed: 10,
+            pulled: 4,
+            pulled_bytes: 2048,
+            skipped: 6,
+            failed: 0,
+            received_at: '2026-12-12T10:05:01Z',
+          },
+        ],
+      }),
+    );
+    const table = await screen.findByRole('table', { name: t.mirrorSyncTitle });
+    expect(within(table).getByText('Store B')).toBeInTheDocument();
+    expect(within(table).getByText('4 (2.00 KiB)')).toBeInTheDocument();
+  });
+
   it('shows a viewer the sources and usage only', async () => {
     const api = renderIt(mirror());
     const table = await screen.findByRole('table', { name: t.mirrorStorageServedSources });

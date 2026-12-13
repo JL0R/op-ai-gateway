@@ -180,6 +180,27 @@ func (e Env) LocalEntry(key string) (store.Entry, bool) {
 	return e.Stored(key)
 }
 
+// HeldMeta is Held for a key the adapter reads as a metadata document: an
+// entry a sync pass stored (see LocalMeta) is not held, and not touched.
+func (e Env) HeldMeta(key string) (store.Entry, bool) {
+	if ent, ok := e.Stored(key); ok && ent.Origin == store.OriginSync {
+		return store.Entry{}, false
+	}
+	return e.Held(key)
+}
+
+// LocalMeta is LocalEntry for a key the adapter reads as a metadata
+// document. Metadata is never synced, so an entry a sync pass stored (origin
+// sync, always an artifact) is no such document: LocalMeta reports it
+// absent without touching it. Artifact reads keep LocalEntry, which serves
+// synced artifacts (apt by-hash index files among them).
+func (e Env) LocalMeta(key string) (store.Entry, bool) {
+	if ent, ok := e.Stored(key); ok && ent.Origin == store.OriginSync {
+		return store.Entry{}, false
+	}
+	return e.LocalEntry(key)
+}
+
 // MetaStream is Meta without a transform whose answer is a stream of the
 // stored blob: the fresh path opens the blob without reading it; a refresh
 // (single flight, If-None-Match from the stored etag, stale copy on failure,
