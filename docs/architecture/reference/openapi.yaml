@@ -81,8 +81,9 @@ paths:
         accounts whose included credits are used up (billed overage not
         allowed) and nothing else serves it, the answer is a 429 with the Error
         envelope, code `vendor_account.credits_exhausted`, `X-Should-Retry:
-        false` and, with a known reset, Retry-After (seconds until it) and the
-        reset in RFC 3339 in the message (#481); an unknown model stays 404.
+        false` and, with a reset the caller may see, Retry-After (seconds until
+        it) and the reset in RFC 3339 in the message (#481); an unknown model
+        stays 404.
       security: [{ bearerAuth: [] }, { sessionCookie: [], csrfHeader: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -135,10 +136,11 @@ paths:
             in the same body shape with `code` `limit.vendor_cost_exceeded`,
             a sentence per limit kind and the promo `OP AI Gateway: ` plus
             that sentence. GitHub Copilot credits used up on the only accounts
-            serving the model (#481): the Error envelope with code
-            `vendor_account.credits_exhausted`, `X-Should-Retry: false` and,
-            with a known reset, Retry-After and the RFC 3339 reset in the
-            message.
+            serving the model (#481): code `vendor_account.credits_exhausted`
+            and `X-Should-Retry: false`; with a reset the caller may see, the
+            same usage_limit_reached body (`resets_at`, the RFC 3339 reset in
+            `message`, the promo `OP AI Gateway: ` plus that message) with
+            Retry-After, otherwise the Error envelope without Retry-After.
           content:
             application/json:
               schema: { type: object }
@@ -169,10 +171,11 @@ paths:
             in the same body shape with `code` `limit.vendor_cost_exceeded`,
             a sentence per limit kind and the promo `OP AI Gateway: ` plus
             that sentence. GitHub Copilot credits used up on the only accounts
-            serving the model (#481): the Error envelope with code
-            `vendor_account.credits_exhausted`, `X-Should-Retry: false` and,
-            with a known reset, Retry-After and the RFC 3339 reset in the
-            message.
+            serving the model (#481): code `vendor_account.credits_exhausted`
+            and `X-Should-Retry: false`; with a reset the caller may see, the
+            same usage_limit_reached body (`resets_at`, the RFC 3339 reset in
+            `message`, the promo `OP AI Gateway: ` plus that message) with
+            Retry-After, otherwise the Error envelope without Retry-After.
           content:
             application/json:
               schema: { type: object }
@@ -211,10 +214,11 @@ paths:
         window carries the true utilization (1 or more) with allowed_warning.
         Where the only vendor accounts serving the model are GitHub Copilot
         accounts whose included credits are used up (billed overage not
-        allowed) and nothing else serves it, the answer is a 429 with the Error
-        envelope, code `vendor_account.credits_exhausted`, `X-Should-Retry:
-        false` and, with a known reset, Retry-After (seconds until it) and the
-        reset in RFC 3339 in the message (#481); an unknown model stays 404.
+        allowed) and nothing else serves it, the answer is a 429 with code
+        `vendor_account.credits_exhausted` and `X-Should-Retry: false` (#481):
+        with a reset the caller may see, the same billing_error block with
+        Retry-After and the reset in RFC 3339 in the message, otherwise the
+        Error envelope without Retry-After; an unknown model stays 404.
       security: [{ bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

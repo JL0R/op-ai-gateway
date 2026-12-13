@@ -608,7 +608,9 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 // relay -- an admission refusal, or a re-selection off a gone instance that found
 // nothing it can relay to -- with the gateway's error for err, and records its usage row
 // against target (routing.Target{} when routing resolved none). A vendor cost limit
-// refusal is answered in the request's flavor and records no row.
+// refusal is answered in the request's flavor and records no row; a Copilot credits
+// refusal is answered in the request's flavor too (writeResolveErrorCaptured) and
+// records its row.
 func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr passthroughRequest, start time.Time, target routing.Target, err error) {
 	token, req, raw, apiFlavor := *pr.token, pr.pf.Req, pr.raw, pr.apiFlavor
 	if writeVendorCostRefusal(w, token, apiFlavor, err) {
@@ -616,7 +618,7 @@ func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr pass
 	}
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
-	body := writeCompletionErrorCaptured(w, err)
+	body := writeResolveErrorCaptured(w, token, apiFlavor, err)
 	s.recordUsage(start, token, req, target, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: jsonContentType}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), apiFlavor), nil)
 }
 

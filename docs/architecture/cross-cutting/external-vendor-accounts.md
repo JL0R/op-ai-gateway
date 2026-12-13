@@ -2934,18 +2934,31 @@ only, §8.1).
   (`routing.VendorCreditsExhaustedError`, #481): a used-up allowance is a temporary
   limit, not a missing model. Only the final no-route answer changes, never the
   routing order: another account, a group member or a self-hosted route that serves
-  the name still wins, and a model no account serves still gets the `404`. The
-  answer carries the **earliest known reset** of the skipped accounts (their
-  `spend_reset_at`): `Retry-After` with the seconds until it (rounded up, at least 1)
-  and the reset in RFC 3339 (UTC) in the error message; with no known reset there is
-  no `Retry-After` and the message says the reset is not known yet. `X-Should-Retry:
-  false` is always set, since a retry before the reset cannot help. The body is the
-  gateway's ordinary error envelope (`{"error":{"code","message"}}`) on every inference
-  path, the OpenAI and Anthropic dialects alike; `/v1/messages` and `/v1/responses`
-  answer it already on the native-passthrough resolve, so a client body the translate
-  path cannot parse still gets the `429`. It is recorded as a usage row with that code
-  and status, and the portal chat shows its own label for it. A probe resolve (§12.4)
-  and a request that skips vendor accounts keep `routing.no_model_route`.
+  the name still wins, and a model no account serves still gets the `404`.
+  - **The reset.** The answer carries the **earliest known reset** (`spend_reset_at`)
+    of the skipped accounts whose figures the caller may see: the account's owner, or
+    anyone when the owner shares usage with members (`share_usage_with_members`, the
+    rule of §12.2's `ThresholdsApply`; a community manager is not asked and gets no
+    reset). Copilot accounts are never shared today, so only the owner reaches one;
+    the gate is defense in depth. The reset is a known date, not a promise: a skipped
+    account with an unknown or hidden reset may be freed earlier. With a reset,
+    `Retry-After` carries the seconds until it (rounded up, at least 1) and the
+    message states it in RFC 3339 (UTC); without one there is no `Retry-After` and the
+    message says the reset is not known yet. `X-Should-Retry: false` is always set,
+    since a retry before the reset cannot help.
+  - **The body.** With a reset, `/v1/messages` answers Claude Code's `billing_error`
+    block and `/v1/responses` the Codex `usage_limit_reached` block with `resets_at`
+    and `x-codex-promo-message` (`OP AI Gateway: ` plus the message), both with code
+    `vendor_account.credits_exhausted`, as the vendor cost refusal does (§5.7); their
+    unified and `x-codex` window headers go out only for a token with
+    `send_usage_limits`. Every other path, and these two without a reset, answer the
+    gateway's ordinary error envelope (`{"error":{"code","message"}}`), which the Codex
+    CLI shows only as a 429 after its retries. `/v1/messages` and `/v1/responses`
+    answer it already on the native-passthrough resolve, so a client body the
+    translate path cannot parse still gets the `429`.
+  - It is recorded as a usage row with that code and status, and the portal chat
+    shows its own label for it. A probe resolve (§12.4) and a request that skips
+    vendor accounts keep `routing.no_model_route`.
 - With the switch on the account keeps serving while GitHub permits overage, and the
   usage card shows the overage count. A cap, if wanted, is an ordinary §5.7 cost limit
   in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the

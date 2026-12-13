@@ -361,8 +361,57 @@ func TestResolveVendorGroupExhaustedMembersAnswerCreditsRefusal(t *testing.T) {
 		CreatedAt: f.now, UpdatedAt: f.now,
 	}))
 	must(t, f.store.SetVendorAccountGroupMembers(ctx, "vag_cp", []string{"cpA", "cpB"}))
+	for _, mode := range []string{vendorRoutingModeVendorFirst, vendorRoutingModeFallbackOnly} {
+		r := vendorResolver(f.store, f.now, true, mode)
+		_, err := r.Resolve(ctx, groupToken(), inference.Request{Model: "grp/gpt-5.3-codex", APIFlavor: "openai_chat"})
+		assertCreditsExhausted(t, err, &early)
+	}
+}
+
+// The reset is a figure of the account's usage snapshot, so the refusal carries it
+// only for a principal entitled to that account's figures: its owner, or anyone when
+// the owner shares usage with members. A borrower of an account whose owner has not
+// opted in still gets the refusal, without the reset. Copilot accounts are never
+// shared today (ADR-145), so the borrower case is defense in depth.
+func TestResolveCreditsRefusalHidesResetFromBorrower(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(24 * time.Hour)
+	req := inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"}
+	for _, share := range []bool{false, true} {
+		store := NewMemoryStore()
+		acc := copilotAccountServing(t, store, now, "acc_a")
+		acc.ShareUsageWithMembers = share
+		exhaustCopilot(t, store, now, "acc_a", &reset)
+		resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+		resolver.SetVendorAccountEnumerator(&fakeVendorEnumerator{accounts: []VendorAccount{acc}})
+		_, err := resolver.Resolve(ctx, borrowerToken("acc_a"), req)
+		if share {
+			assertCreditsExhausted(t, err, &reset)
+		} else {
+			assertCreditsExhausted(t, err, nil)
+		}
+	}
+	// A group member owned by someone else: the same rule.
+	f := newGroupFixture(t)
+	acc := copilotTestAccount()
+	acc.ID, acc.Name, acc.OwnerUserID, acc.CreatedAt, acc.UpdatedAt = "cp_foreign", "cp_foreign", "usr_other", f.now, f.now
+	must(t, f.store.CreateVendorAccount(ctx, acc))
+	must(t, f.store.SetVendorAccountModels(ctx, "cp_foreign", []VendorAccountModel{
+		{AccountID: "cp_foreign", GatewayModel: "gpt-5.3-codex", UpstreamModel: "gpt-5.3-codex", APIFlavor: APIFlavorOpenAI, Endpoints: []string{CopilotEndpointResponses}},
+	}))
+	freset := f.now.Add(24 * time.Hour)
+	exhaustCopilot(t, f.store, f.now, "cp_foreign", &freset)
+	must(t, f.store.CreateVendorAccountGroup(ctx, VendorAccountGroup{
+		ID: "vag_cp", OwnerUserID: groupTestOwner, Vendor: VendorGitHubCopilot, Name: "cp", ModelPrefix: "grp/",
+		Status:               VendorAccountGroupStatusActive,
+		ThresholdFiveHourPct: 99, ThresholdWeeklyPct: 99, ThresholdCreditsPct: 99,
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}))
+	must(t, f.store.SetVendorAccountGroupMembers(ctx, "vag_cp", []string{"cp_foreign"}))
+	f.r.SetVendorAccountEnumerator(&fakeVendorEnumerator{accounts: []VendorAccount{acc}})
 	_, err := f.r.Resolve(ctx, groupToken(), inference.Request{Model: "grp/gpt-5.3-codex", APIFlavor: "openai_chat"})
-	assertCreditsExhausted(t, err, &early)
+	assertCreditsExhausted(t, err, nil)
 }
 
 // assertCreditsExhausted fails unless err is a *VendorCreditsExhaustedError whose

@@ -1320,7 +1320,7 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 		if u, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock()); err != nil {
 			return Target{}, false, err
 		} else if exhausted {
-			credits.note(u)
+			credits.note(u, vendorUsageFiguresVisible(token, acc))
 			continue
 		}
 		return t, true, nil

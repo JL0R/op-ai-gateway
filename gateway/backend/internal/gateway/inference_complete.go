@@ -45,7 +45,7 @@ func (s *Server) complete(w http.ResponseWriter, r *http.Request, token auth.Tok
 			return
 		}
 		slog.Warn("inference resolve failed", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "code", completionErrorCode(err), "status", completionHTTPStatus(err), "err", err)
-		body := writeCompletionErrorCaptured(w, err)
+		body := writeResolveErrorCaptured(w, token, req.APIFlavor, err)
 		s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: "application/json"}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), req.APIFlavor), nil)
 		return
 	}

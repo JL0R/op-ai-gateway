@@ -141,10 +141,11 @@ func (r *Resolver) vendorGroupCandidate(ctx context.Context, g VendorAccountGrou
 	// carries its credits block so the group status reports why. Routing may use
 	// the snapshot; VendorGroupMemberBlocks reports it only where ThresholdsApply.
 	// The skip is noted for the credits refusal Resolve answers when nothing else
-	// serves the request.
+	// serves the request, with its reset only for a principal entitled to the
+	// member's figures (vendorUsageFiguresVisible).
 	if CopilotCreditsExhausted(acc, u, found, vr.now) {
 		cand.CreditsExhausted = true
-		vr.credits.note(u)
+		vr.credits.note(u, vendorUsageFiguresVisible(vr.token, acc))
 		return cand, Target{}, nil
 	}
 	cand.Usable = true

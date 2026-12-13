@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/inference"
 	"slices"
 	"strings"
@@ -294,9 +295,11 @@ const CodeVendorCreditsExhausted = "vendor_account.credits_exhausted"
 // model: the gateway answers it 429 with the reset. It deliberately does not wrap
 // ErrNoModelRoute, so no caller reads it as "no such model".
 //
-// ResetAt is the earliest known reset date of the skipped accounts (the usage
-// snapshot's SpendResetAt), the first moment one of them may serve again; nil when
-// none of them knows its reset.
+// ResetAt is the earliest KNOWN reset date (the usage snapshot's SpendResetAt) of
+// the skipped accounts whose figures the principal may see
+// (vendorUsageFiguresVisible); nil when none of them has one. It is not a promise:
+// a skipped account with an unknown reset, or one hidden from the principal, may be
+// freed earlier (its block lifts with the next snapshot that shows credits).
 type VendorCreditsExhaustedError struct {
 	ResetAt *time.Time
 }
@@ -318,13 +321,15 @@ type copilotCreditsSkips struct {
 }
 
 // note records one skipped account with its usage snapshot u, keeping the
-// earliest known reset.
-func (s *copilotCreditsSkips) note(u VendorAccountUsage) {
+// earliest known reset among the accounts whose figures are visible to the
+// principal (vendorUsageFiguresVisible). A hidden account still counts as skipped
+// (the refusal is a status, not a figure), but its reset is never read.
+func (s *copilotCreditsSkips) note(u VendorAccountUsage, visible bool) {
 	if s == nil {
 		return
 	}
 	s.skipped = true
-	if u.SpendResetAt != nil && (s.resetAt == nil || u.SpendResetAt.Before(*s.resetAt)) {
+	if visible && u.SpendResetAt != nil && (s.resetAt == nil || u.SpendResetAt.Before(*s.resetAt)) {
 		reset := *u.SpendResetAt
 		s.resetAt = &reset
 	}
@@ -339,4 +344,16 @@ func (s *copilotCreditsSkips) refusal(err error) error {
 		return err
 	}
 	return &VendorCreditsExhaustedError{ResetAt: s.resetAt}
+}
+
+// vendorUsageFiguresVisible reports whether token's principal may see the usage
+// figures of acc -- here the reset date of its credits: the account's owner, or
+// anyone when the owner shares usage with members (ShareUsageWithMembers). It is
+// the routing-side form of the gateway's rateLimitFiguresEntitled and of a group
+// member's ThresholdsApply, without the portal lookup for a community manager, so a
+// community manager fails closed. GitHub Copilot accounts are never shared today
+// (ADR-145), so only the owner reaches one; the gate is defense in depth should a
+// borrower ever reach one.
+func vendorUsageFiguresVisible(token auth.Token, acc VendorAccount) bool {
+	return TokenOwnsVendorAccount(token, acc) || acc.ShareUsageWithMembers
 }
