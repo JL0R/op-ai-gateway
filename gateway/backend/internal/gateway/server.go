@@ -2689,8 +2689,8 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	return fresh.AccessToken, accID, "", true
 }
 
-// errUnknownSubscriptionVendor marks a subscription account whose vendor is neither
-// OpenAI nor Anthropic. refreshSubscriptionTokenSet fails closed with it so the
+// errUnknownSubscriptionVendor marks a subscription account whose vendor is none of
+// OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet fails closed with it so the
 // caller logs the unknown vendor at Debug and serves no bearer, rather than the
 // generic refresh-failure Warn.
 var errUnknownSubscriptionVendor = errors.New("subscription account has an unknown vendor")

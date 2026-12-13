@@ -170,7 +170,7 @@ func (s *Service) runVendorGroupPull(ctx context.Context, accountID string) {
 	var ts vendorauth.TokenSet
 	if acc.AuthType == routing.VendorAuthSubscription {
 		var note string
-		if ts, note, err = s.currentSubscriptionTokens(ctx, acc); err != nil || note != "" {
+		if ts, note, err = s.currentUsageTokens(ctx, acc); err != nil || note != "" {
 			slog.Debug("vendor group usage pull skipped: no usable token", "account", accountID, "note", note)
 			return
 		}

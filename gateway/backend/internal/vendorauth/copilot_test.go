@@ -168,7 +168,7 @@ func TestEnsureFreshCopilot(t *testing.T) {
 		writeJSON(w, 200, copilotExchangeBody("https://api.githubcopilot.com"))
 	})
 	ep := DefaultCopilotEndpoints()
-	fresh := TokenSet{AccessToken: "a", GitHubToken: "gho_x", ExpiresAt: time.Now().Add(time.Hour)}
+	fresh := TokenSet{AccessToken: "a", GitHubToken: "gho_x", APIHost: "https://api.githubcopilot.com", ExpiresAt: time.Now().Add(time.Hour)}
 	got, changed, err := EnsureFreshCopilot(context.Background(), c, ep, CopilotHeaders{}, fresh, 2*time.Minute)
 	if err != nil || changed || got.AccessToken != "a" || calls != 0 {
 		t.Fatalf("fresh: %#v changed=%v err=%v calls=%d", got, changed, err, calls)
@@ -433,5 +433,18 @@ func TestFetchCopilotUsageUnlimitedAndUnusable(t *testing.T) {
 		if st != DiscoveryUnverifiable || u.SpendUsedPct != -1 {
 			t.Errorf("%d %q: st=%v usage=%+v", tc.status, tc.body, st, u)
 		}
+	}
+}
+
+func TestEnsureFreshCopilotReexchangesWithoutAPIHost(t *testing.T) {
+	calls := 0
+	c, _ := newProbeClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		writeJSON(w, 200, copilotExchangeBody("https://api.githubcopilot.com"))
+	})
+	ts := TokenSet{AccessToken: "a", GitHubToken: "gho_x", ExpiresAt: time.Now().Add(time.Hour)}
+	got, changed, err := EnsureFreshCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, ts, 2*time.Minute)
+	if err != nil || !changed || calls != 1 || got.APIHost == "" {
+		t.Fatalf("%#v changed=%v err=%v calls=%d, want a re-exchange that fills the host", got, changed, err, calls)
 	}
 }

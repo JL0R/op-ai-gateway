@@ -231,14 +231,14 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 }
 
 // EnsureFreshCopilot re-exchanges the GitHub token when the Copilot bearer is
-// missing, has no known expiry, or is within buffer of expiring. The GitHub
+// missing, has no API host, has no known expiry, or is within buffer of expiring. The GitHub
 // token is kept. (An unknown expiry re-exchanges because the bearer is only
 // minutes old by design; unlike a refresh token the GitHub token is not burned.)
 func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, ts TokenSet, buffer time.Duration) (TokenSet, bool, error) {
 	if ts.GitHubToken == "" {
 		return TokenSet{}, false, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
 	}
-	if ts.AccessToken != "" && !ts.ExpiresAt.IsZero() && !ts.NeedsRefresh(time.Now(), buffer) {
+	if ts.AccessToken != "" && ts.APIHost != "" && !ts.ExpiresAt.IsZero() && !ts.NeedsRefresh(time.Now(), buffer) {
 		return ts, false, nil
 	}
 	fresh, err := ExchangeCopilotToken(ctx, c, ep, h, ts.GitHubToken)

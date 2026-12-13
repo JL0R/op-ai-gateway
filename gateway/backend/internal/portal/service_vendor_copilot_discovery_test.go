@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/vendorauth"
@@ -100,8 +101,8 @@ func TestCopilotDiscoveryEmptyKeepsOldRows(t *testing.T) {
 	stub.modelsBody = `{"data":[]}`
 	stub.mu.Unlock()
 	_, res, err := svc.RefreshVendorAccountModels(context.Background(), ownerToken(), acc.ID)
-	if err != nil || res.Status == VendorRefreshOK {
-		t.Fatalf("empty refresh = %+v, %v, want not ok", res, err)
+	if err != nil || res.Status != VendorRefreshUnverifiable {
+		t.Fatalf("empty refresh = %+v, %v, want unverifiable", res, err)
 	}
 	if after := storedModels(t, routeStore, acc.ID); !reflect.DeepEqual(before, after) {
 		t.Fatalf("rows changed on an unverifiable discovery:\nbefore %+v\nafter  %+v", before, after)
@@ -141,5 +142,76 @@ func TestCopilotUsagePullWritesSnapshot(t *testing.T) {
 	}
 	if snap.SpendLimit != "1900" || snap.Overage != routing.VendorOveragePermitted || snap.OverageUsed != "3" {
 		t.Fatalf("snapshot = %+v, want limit 1900, overage permitted / 3", snap)
+	}
+}
+
+func staleCopilotSet() vendorauth.TokenSet {
+	return vendorauth.TokenSet{
+		GitHubToken: copilotTestGitHubToken, AccessToken: "tid=stale-bearer", APIHost: copilotTestAPIHost,
+		ExpiresAt: time.Date(2026, 10, 7, 11, 0, 0, 0, time.UTC),
+	}
+}
+
+// The quota read needs only the GitHub token: a stale bearer neither triggers an
+// exchange (the refresher) nor blocks the read when that exchange would fail.
+func TestCopilotUsagePullIgnoresBearerState(t *testing.T) {
+	svc, routeStore, _ := newCopilotConnectTestService(t)
+	svc.vendorDiscovery.discoverers.CopilotUsage = func(context.Context, *http.Client, vendorauth.CopilotEndpoints, vendorauth.CopilotHeaders, string) (vendorauth.OpenAISubscriptionUsage, vendorauth.DiscoveryStatus) {
+		return vendorauth.OpenAISubscriptionUsage{FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: -1, SpendLimit: "1900"}, vendorauth.DiscoveryOK
+	}
+	acc := connectedCopilotAccount(t, svc, routeStore, "cp/")
+	setDiscoveryTokens(t, svc, routeStore, acc.ID, staleCopilotSet())
+	refresher := &fakeTokenRefresher{t: t, svc: svc, routeStore: routeStore, err: errors.New("exchange down")}
+	svc.vendorDiscovery.tokenRefresher = refresher.refresh
+
+	_, res, err := svc.RefreshVendorAccountUsage(context.Background(), ownerToken(), acc.ID, 0)
+	if err != nil || res.Status != VendorUsageRefreshOK {
+		t.Fatalf("usage refresh = %+v, %v, want ok", res, err)
+	}
+	if calls := refresher.recorded(); len(calls) != 0 {
+		t.Fatalf("refresher called %v by a usage pull, want none", calls)
+	}
+	if snap, found, _ := routeStore.VendorAccountUsageByID(context.Background(), acc.ID); !found || snap.SpendLimit != "1900" {
+		t.Fatalf("snapshot = %+v, %v", snap, found)
+	}
+}
+
+func TestCopilotStaleSetIsRefreshedThroughTheRefresher(t *testing.T) {
+	svc, routeStore, _ := newCopilotConnectTestService(t)
+	acc := connectedCopilotAccount(t, svc, routeStore, "cp/")
+	setDiscoveryTokens(t, svc, routeStore, acc.ID, staleCopilotSet())
+	row, _ := routeStore.VendorAccountByID(context.Background(), acc.ID)
+
+	refresher := &fakeTokenRefresher{t: t, svc: svc, routeStore: routeStore}
+	fresh := staleCopilotSet()
+	fresh.AccessToken, fresh.ExpiresAt = "tid=fresh-bearer", svc.clock().Add(20*time.Minute)
+	refresher.fresh = &fresh
+	svc.vendorDiscovery.tokenRefresher = refresher.refresh
+
+	ts, note, err := svc.currentSubscriptionTokens(context.Background(), row)
+	if err != nil || note != "" || ts.AccessToken != "tid=fresh-bearer" {
+		t.Fatalf("tokens = %+v, %q, %v, want the refreshed set", ts, note, err)
+	}
+	if calls := refresher.recorded(); len(calls) != 1 {
+		t.Fatalf("refresher calls = %v, want 1", calls)
+	}
+
+	// A refresher that leaves the set expired is not believed.
+	setDiscoveryTokens(t, svc, routeStore, acc.ID, staleCopilotSet())
+	refresher.fresh = nil
+	if ts, note, err = svc.currentSubscriptionTokens(context.Background(), row); err != nil || note == "" || ts.AccessToken != "" {
+		t.Fatalf("tokens = %+v, %q, %v, want a note and no tokens", ts, note, err)
+	}
+}
+
+func TestCopilotNoRefresherNoteNamesTheGitHubToken(t *testing.T) {
+	svc, routeStore, _ := newCopilotConnectTestService(t)
+	acc := connectedCopilotAccount(t, svc, routeStore, "cp/")
+	setDiscoveryTokens(t, svc, routeStore, acc.ID, staleCopilotSet())
+	row, _ := routeStore.VendorAccountByID(context.Background(), acc.ID)
+	svc.vendorDiscovery.tokenRefresher = nil
+	_, note, err := svc.currentSubscriptionTokens(context.Background(), row)
+	if err != nil || note != noCopilotTokenRefresherNote {
+		t.Fatalf("note = %q, %v, want the Copilot note", note, err)
 	}
 }

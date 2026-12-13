@@ -598,6 +598,25 @@ func (s *Service) currentSubscriptionTokens(ctx context.Context, acc routing.Ven
 	return ts, "", nil
 }
 
+// currentUsageTokens is currentSubscriptionTokens for a usage pull. A Copilot
+// quota read needs only the stored GitHub token, so it opens the set as it is: no
+// exchange is triggered and a stale or failing bearer cannot block the read. Every
+// other vendor's pull needs a current access token and goes through
+// currentSubscriptionTokens.
+func (s *Service) currentUsageTokens(ctx context.Context, acc routing.VendorAccount) (tokens vendorauth.TokenSet, note string, err error) {
+	if acc.Vendor != routing.VendorGitHubCopilot {
+		return s.currentSubscriptionTokens(ctx, acc)
+	}
+	ts, err := s.openVendorTokenSet(acc)
+	if err != nil {
+		return vendorauth.TokenSet{}, "", err
+	}
+	if ts.GitHubToken == "" {
+		return vendorauth.TokenSet{}, "the subscription is not connected", nil
+	}
+	return ts, "", nil
+}
+
 // discoverSubscriptionModels runs the model-list fetcher of vendor for a
 // subscription account with its current token set ts. Same note/status contract as
 // discoverAPIKeyModels (the note is only the no-discovery one here: the credential
@@ -665,8 +684,8 @@ func (s *Service) refreshVendorUsage(ctx context.Context, acc routing.VendorAcco
 // current token set; the caller opened (and, if it was expired, renewed) it, so
 // this never opens or renews a token itself.
 //
-// It runs ONLY for an OpenAI, Anthropic or Copilot subscription account that has an access
-// token -- an OpenAI one asks the ChatGPT backend's usage endpoint, an Anthropic one
+// It runs ONLY for an OpenAI, Anthropic or Copilot subscription account that has
+// its credential (an access token; for Copilot the GitHub token) -- an OpenAI one asks the ChatGPT backend's usage endpoint, an Anthropic one
 // the Claude OAuth usage endpoint (vendorauth.AnthropicOAuthUsageURL) -- and never
 // for an api_key account (no fetcher is called; an OpenRouter/Kilo api-key account's
 // pull is fetchCompatibleVendorUsage). It is purely ADDITIVE and BEST EFFORT: it answers a status and never an
@@ -684,7 +703,10 @@ func (s *Service) refreshVendorUsage(ctx context.Context, acc routing.VendorAcco
 // context), so nothing is recorded: a pull that did not happen must not make the
 // next lazy call answer "fresh" without a snapshot for the whole TTL.
 func (s *Service) fetchVendorUsage(ctx context.Context, acc routing.VendorAccount, ts vendorauth.TokenSet) string {
-	if acc.AuthType != routing.VendorAuthSubscription || !hasActiveVendorUsagePull(acc) || ts.AccessToken == "" {
+	// A Copilot quota read needs the GitHub token only (checked below); every other
+	// vendor needs its access token.
+	if acc.AuthType != routing.VendorAuthSubscription || !hasActiveVendorUsagePull(acc) ||
+		(ts.AccessToken == "" && acc.Vendor != routing.VendorGitHubCopilot) {
 		return VendorUsageRefreshUnsupported
 	}
 	var (
@@ -830,6 +852,10 @@ const vendorTokenRefreshPendingNote = "the access token has expired and its refr
 // renewed here because no refresher is wired.
 const noVendorTokenRefresherNote = "the access token has expired; it is refreshed automatically on the next request, then refresh the models again"
 
+// noCopilotTokenRefresherNote is noVendorTokenRefresherNote for a Copilot account,
+// whose bearer is re-exchanged from the stored GitHub token (there is no refresh token).
+const noCopilotTokenRefresherNote = "the Copilot token has expired; it is re-exchanged from the stored GitHub token when the gateway next serves or refreshes it"
+
 // refreshedVendorTokenSet renews acc's expired access token through the
 // VendorTokenRefresher and returns the token set after the refresh. The refresher
 // persists the renewed set, so the account is RE-LOADED and its tokens RE-OPENED:
@@ -846,6 +872,9 @@ const noVendorTokenRefresherNote = "the access token has expired; it is refreshe
 func (s *Service) refreshedVendorTokenSet(ctx context.Context, acc routing.VendorAccount) (ts vendorauth.TokenSet, note string, err error) {
 	refresh := s.vendorDiscovery.tokenRefresher
 	if refresh == nil {
+		if acc.Vendor == routing.VendorGitHubCopilot {
+			return vendorauth.TokenSet{}, noCopilotTokenRefresherNote, nil
+		}
 		return vendorauth.TokenSet{}, noVendorTokenRefresherNote, nil
 	}
 	switch outcome := runVendorTokenRefresh(ctx, refresh, acc.ID); outcome {

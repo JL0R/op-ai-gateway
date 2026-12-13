@@ -123,6 +123,8 @@ func copilotAPIFlavor(endpoints []string) string {
 	case has("/v1/messages"):
 		return routing.APIFlavorAnthropic
 	case has("/responses"):
+		// The literal of inference.APIFlavorOpenAIResponses: portal's catalog layer
+		// does not import inference for one stored string.
 		return "openai_responses"
 	case has("/chat/completions"):
 		return routing.APIFlavorOpenAI
