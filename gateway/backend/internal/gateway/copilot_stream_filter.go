@@ -12,11 +12,14 @@ import (
 	"strings"
 )
 
-// copilotEventMaxBytes bounds the one SSE event copilotStreamFilter buffers. An
-// event that grows past it (a Responses response.completed that embeds a long
-// output and carries copilot_usage) is released as it streams, unchanged: its
-// copilot_usage is neither stripped nor read.
-const copilotEventMaxBytes = 64 << 10
+// copilotEventMaxBytes bounds the one SSE event copilotStreamFilter buffers: the
+// same bound as the one-shot JSON hold (copilotJSONBodyMaxBytes). A Responses
+// response.completed carries the whole response object, so a long answer makes
+// the event, with its copilot_usage, far larger than a usage object; it must be
+// held to be stripped. An event past the bound is released as it streams,
+// unchanged (its copilot_usage is neither stripped nor read): availability over
+// hygiene, as for the one-shot body.
+const copilotEventMaxBytes = copilotJSONBodyMaxBytes
 
 // copilotJSONBodyMaxBytes bounds the non-stream body copilotJSONFilter buffers
 // to strip its top-level copilot_usage. A larger body is relayed as it streams,
@@ -140,12 +143,16 @@ func (f *copilotStreamFilter) finishEvent() []byte {
 	if !provider.MayCarryCopilotUsage(data) {
 		return event
 	}
-	stripped, u, ok := stripCopilotUsageField([]byte(data))
-	if !ok {
-		// Not a JSON object with a parseable top-level copilot_usage: relayed as is.
+	stripped, u, ok, found := stripCopilotUsage([]byte(data))
+	if !found {
+		// Not a JSON object, or no top-level copilot_usage: relayed as is.
 		return event
 	}
-	f.stated, f.statedOK = u, true
+	// The member is vendor-internal and never reaches the client; a stated
+	// cost is recorded only when it parses.
+	if ok {
+		f.stated, f.statedOK = u, true
+	}
 	var rest map[string]json.RawMessage
 	if json.Unmarshal(stripped, &rest) == nil && len(rest) == 0 {
 		return nil // Copilot's own usage event: copilot_usage was its only member
@@ -215,19 +222,26 @@ func sseEventData(event []byte) (string, bool) {
 // without one is removed all the same. A body that is not a JSON object, or has
 // no such member, is answered unchanged with ok false.
 func stripCopilotUsageField(body []byte) ([]byte, provider.CopilotUsage, bool) {
+	out, u, ok, _ := stripCopilotUsage(body)
+	return out, u, ok
+}
+
+// stripCopilotUsage is stripCopilotUsageField that also reports whether the
+// member was present (found).
+func stripCopilotUsage(body []byte) (out []byte, u provider.CopilotUsage, ok, found bool) {
 	spans, raw, found := copilotUsageMemberSpans(body)
 	if !found {
-		return body, provider.CopilotUsage{}, false
+		return body, provider.CopilotUsage{}, false, false
 	}
-	out := make([]byte, 0, len(body))
+	out = make([]byte, 0, len(body))
 	prev := 0
 	for _, s := range spans {
 		out = append(out, body[prev:s[0]]...)
 		prev = s[1]
 	}
 	out = append(out, body[prev:]...)
-	u, ok := provider.ParseCopilotUsage(raw)
-	return out, u, ok
+	u, ok = provider.ParseCopilotUsage(raw)
+	return out, u, ok, true
 }
 
 // copilotUsageMemberSpans walks body's top-level object and answers the byte

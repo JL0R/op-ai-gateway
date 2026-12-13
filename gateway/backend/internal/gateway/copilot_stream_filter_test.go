@@ -304,13 +304,12 @@ func TestCopilotStreamFilterStripsEmbeddedUsagePositions(t *testing.T) {
 }
 
 // TestCopilotStreamFilterEmbeddedUsageEdgeCases: a nested copilot_usage is not
-// touched; non-JSON data and an unparseable copilot_usage pass unchanged.
+// touched; non-JSON data passes unchanged.
 func TestCopilotStreamFilterEmbeddedUsageEdgeCases(t *testing.T) {
 	for _, in := range []string{
 		"data: {\"response\":{\"copilot_usage\":" + copilotLiveTokenDetails + "},\"type\":\"x\"}\n\n",
 		"data: {\"copilot_usage\":" + copilotLiveTokenDetails + ",\"a\":\n\n",
 		"data: not json copilot_usage\n\n",
-		"data: {\"copilot_usage\":\"junk\",\"a\":1}\n\n",
 	} {
 		got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, in, 0)
 		if got != in {
@@ -319,5 +318,48 @@ func TestCopilotStreamFilterEmbeddedUsageEdgeCases(t *testing.T) {
 		if u, ok := f.usage(); ok {
 			t.Fatalf("usage() = %+v, want none for %q", u, in)
 		}
+	}
+}
+
+// TestCopilotStreamFilterUnparseableUsageNeverReachesClient: a top-level
+// copilot_usage that does not parse is vendor-internal all the same: stripped
+// when embedded, the event dropped when it is the only member; no cost recorded.
+func TestCopilotStreamFilterUnparseableUsageNeverReachesClient(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"data: {\"copilot_usage\":\"junk\",\"a\":1}\n\n", "data: {\"a\":1}\n\n"},
+		{"data: {\"a\":1,\"copilot_usage\":[1]}\n\n", "data: {\"a\":1}\n\n"},
+		{"event: x\ndata: {\"copilot_usage\":\"junk\"}\n\n", ""},
+	} {
+		got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, tc.in, 0)
+		if got != tc.want {
+			t.Fatalf("got %q want %q", got, tc.want)
+		}
+		if u, ok := f.usage(); ok {
+			t.Fatalf("usage() = %+v, want none", u)
+		}
+	}
+}
+
+// TestCopilotStreamFilterHoldsLargeEvent: a response.completed event far past
+// 64 KiB (a long answer) is still held whole, its copilot_usage stripped and
+// recorded; one past the hold bound is released unchanged.
+func TestCopilotStreamFilterHoldsLargeEvent(t *testing.T) {
+	text := strings.Repeat("x", 200<<10)
+	rest := `"response":{"id":"r","output":[{"text":"` + text + `"}]},"type":"response.completed"}`
+	in := "event: response.completed\ndata: {\"copilot_usage\":" + copilotLiveTokenDetails + "," + rest + "\n\n"
+	want := "event: response.completed\ndata: {" + rest + "\n\n"
+	got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, in, 30000)
+	if got != want {
+		t.Fatalf("large event not stripped: len got %d want %d", len(got), len(want))
+	}
+	assertEmbeddedUsage(t, f, 2.9e-05)
+
+	huge := "data: {\"copilot_usage\":" + copilotLiveTokenDetails + ",\"t\":\"" + strings.Repeat("y", copilotEventMaxBytes+1) + "\"}\n\n"
+	got, f = runCopilotFilter(t, inference.APIFlavorOpenAIResponses, huge, 1<<20)
+	if got != huge {
+		t.Fatal("event past the hold bound must be released unchanged")
+	}
+	if _, ok := f.usage(); ok {
+		t.Fatal("usage read from a released event")
 	}
 }
