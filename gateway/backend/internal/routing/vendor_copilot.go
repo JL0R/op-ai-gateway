@@ -130,10 +130,11 @@ func copilotImageTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavo
 }
 
 // copilotHasDecisionEndpoint reports whether a Copilot row answers either
-// decision wire natively. It reads the same endpoints IsVendorDecisionModel
-// does for a Copilot account, so the listing and the resolver agree.
+// decision wire natively: IsVendorDecisionModel for a Copilot account, the one
+// predicate the resolver's decision verdicts are made of, so the listing and
+// the resolver cannot disagree.
 func copilotHasDecisionEndpoint(m VendorAccountModel) bool {
-	return slices.Contains(m.Endpoints, CopilotEndpointDecisions) || slices.Contains(m.Endpoints, CopilotEndpointSystemOne)
+	return IsVendorDecisionModel(VendorAccount{Vendor: VendorGitHubCopilot}, m)
 }
 
 func copilotHasChatEndpoint(m VendorAccountModel) bool {
@@ -263,12 +264,12 @@ func CopilotCreditsExhausted(acc VendorAccount, u VendorAccountUsage, hasUsage b
 	return !acc.AllowOverage || u.Overage == VendorOverageNotPermitted
 }
 
+// copilotAccountExhausted reads the account's usage snapshot and applies
+// CopilotCreditsExhausted; only a Copilot account costs a store read.
+//
 // A usage-store error here fails the request (as the adjacent model-row read
 // does) and is deliberately NOT fail-open: treating an unreadable snapshot as "not
 // exhausted" could route into billed overage the owner did not allow.
-//
-// copilotAccountExhausted reads the account's usage snapshot and applies
-// CopilotCreditsExhausted; only a Copilot account costs a store read.
 func (r *Resolver) copilotAccountExhausted(ctx context.Context, acc VendorAccount, now time.Time) (VendorAccountUsage, bool, error) {
 	if !IsCopilotVendor(acc.Vendor) {
 		return VendorAccountUsage{}, false, nil

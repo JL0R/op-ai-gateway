@@ -671,3 +671,67 @@ func TestVendorImagesRequestShape(t *testing.T) {
 		})
 	}
 }
+
+// copilotUsageFailingStore is a MemoryStore whose usage-snapshot read fails and
+// counts its calls.
+type copilotUsageFailingStore struct {
+	*MemoryStore
+	usageReads int
+}
+
+func (s *copilotUsageFailingStore) VendorAccountUsageByID(context.Context, string) (VendorAccountUsage, bool, error) {
+	s.usageReads++
+	return VendorAccountUsage{}, false, errors.New("usage store down")
+}
+
+// TestResolveReadsCopilotUsageOnlyForMatch: the exhaustion check runs for the
+// Copilot account whose row matched the request only. A request for a model
+// the Copilot account does not carry costs no usage read and is not failed by
+// an unreadable snapshot; a request it does match still fails closed (R12).
+func TestResolveReadsCopilotUsageOnlyForMatch(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := &copilotUsageFailingStore{MemoryStore: NewMemoryStore()}
+	copilotAccountServing(t, store.MemoryStore, now, "acc_a")
+	seedVendorAccount(t, store.MemoryStore, now, "acc_openai", vendorOwner, VendorOpenAI, vendorKey, "", "gpt-4o", APIFlavorOpenAI)
+	resolver := vendorResolver(store, now, true, vendorRoutingModeVendorFirst)
+
+	target, err := resolver.Resolve(ctx, ownerToken(), inference.Request{Model: "gpt-4o", APIFlavor: "openai_chat"})
+	if err != nil || target.VendorAccountID != "acc_openai" {
+		t.Fatalf("Resolve(gpt-4o) = %+v, %v; want account acc_openai", target, err)
+	}
+	if store.usageReads != 0 {
+		t.Fatalf("usage reads = %d for a model the Copilot account does not carry, want 0", store.usageReads)
+	}
+
+	if _, err := resolver.Resolve(ctx, ownerToken(), inference.Request{Model: "gpt-5.3-codex", APIFlavor: "openai_chat"}); err == nil {
+		t.Fatal("Resolve(gpt-5.3-codex) with an unreadable snapshot succeeded, want the store error (fail closed)")
+	}
+	if store.usageReads != 1 {
+		t.Fatalf("usage reads = %d for the matching Copilot account, want 1", store.usageReads)
+	}
+}
+
+// TestCopilotDecisionEndpointIsTheDecisionPredicate: the listing's
+// decision-endpoint rule for a Copilot row is IsVendorDecisionModel, the
+// predicate the resolver's decision verdicts are made of, for every endpoint mix.
+func TestCopilotDecisionEndpointIsTheDecisionPredicate(t *testing.T) {
+	acc := copilotTestAccount()
+	for _, endpoints := range [][]string{
+		nil,
+		{CopilotEndpointChat},
+		{CopilotEndpointDecisions},
+		{CopilotEndpointSystemOne},
+		{CopilotEndpointDecisions, CopilotEndpointSystemOne},
+		{CopilotEndpointResponses, CopilotEndpointSystemOne},
+	} {
+		m := VendorAccountModel{UpstreamModel: "m", Endpoints: endpoints}
+		want := IsVendorOpenAIDecisionsModel(acc, m) || IsVendorSystemOneModel(acc, m)
+		if got := copilotHasDecisionEndpoint(m); got != want {
+			t.Errorf("copilotHasDecisionEndpoint(%v) = %v, resolver predicates say %v", endpoints, got, want)
+		}
+		if got := slices.Contains(CopilotRowServedFlavors(m), APIFlavorDecisions); got != want {
+			t.Errorf("CopilotRowServedFlavors(%v) decisions = %v, want %v", endpoints, got, want)
+		}
+	}
+}

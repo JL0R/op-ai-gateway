@@ -2921,9 +2921,11 @@ only, §8.1).
   in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the
   portal shows it disabled with that reason (a switch already on stays operable, so
   the owner can still turn it off) and GitHub's overage state on the usage card.
-- A store error while reading the snapshot fails the request (like the model-row read
-  next to it) rather than failing open, because failing open could route into billed
-  overage the owner did not allow.
+- The snapshot is read only for the Copilot account whose model row matched the
+  request, so a request for another model neither pays that read nor fails on it. A
+  store error while reading it fails the request (like the model-row read next to it)
+  rather than failing open, because failing open could route into billed overage the
+  owner did not allow.
 - The block is read from the pulled snapshot only. No answer shape that reports the
   allowance exhausted is recognized (none has been observed), and a Copilot `429` or
   `402` takes the generic limit-error failover of §12.4.
