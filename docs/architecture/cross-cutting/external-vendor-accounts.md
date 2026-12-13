@@ -581,14 +581,17 @@ RFC 8628 flow (`POST https://github.com/login/device/code` with the client id an
 the scope) and answers `{user_code, verification_url}`; `POST .../connect/device/poll`
 answers `{connected}` like the OpenAI flow (§3.3). The gateway keeps the cadence
 GitHub asks for: the first poll is due one interval after the begin (GitHub's
-`interval`, 5 s when it names none), a poll before the next slot, or one racing
-another poll, answers `false` without an upstream call, `authorization_pending` keeps
-the interval and `slow_down` adds 5 s to it. `expired_token`, `access_denied` and
-**any** other poll error end the flow (the user begins again). Once GitHub hands over
-the GitHub token the device code is spent, so the exchange runs at once: a
-no-seat or rejected exchange ends the flow with its error, while a transient
-exchange failure keeps the GitHub token on the in-memory pending entry and the next
-poll retries only the exchange.
+`interval`, 5 s when it names none), a poll before the next slot, or one arriving
+while another poll of the same pending entry is still in flight (even past the next
+slot, e.g. while a slow exchange outlasts the interval), answers `false` without an
+upstream call; the in-flight mark is released on every return path.
+`authorization_pending` keeps the interval and `slow_down` adds 5 s to it.
+`expired_token`, `access_denied` and **any** other poll error end the flow (the user
+begins again). Once GitHub hands over the GitHub token the device code is spent, so
+the token is held on the in-memory pending entry at once, before the exchange runs,
+and no later poll of that entry polls the device code again: a no-seat or rejected
+exchange ends the flow with its error, while after a transient exchange failure or a
+failed persist the next poll retries exchange + persist with the held token.
 
 **Token import (quick start).** `POST .../connect/import` takes the GitHub token as
 `access_token` (`refresh_token` and `expires_at` are ignored). The token is
