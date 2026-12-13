@@ -654,7 +654,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -714,7 +714,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -883,7 +883,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1095,7 +1095,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1310,7 +1310,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-135-migrations),
+[§4](reference/data-model.md#4-migration-history-136-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1536,7 +1536,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-135-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-136-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1683,7 +1683,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-135-migrations),
+[§4](reference/data-model.md#4-migration-history-136-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3574,6 +3574,11 @@ account, and the owner alone for a subscription account". The five choices of th
 are otherwise unchanged: the subscription path stays experimental and ToS-restricted,
 and sharing one is capped and separately switched.
 
+**Amended by [ADR-145](#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored) (GitHub Copilot).** Choice (a)'s vendor enum gains
+`github_copilot`, a third subscription vendor that is subscription only and **never** shared,
+whose connect borrows the VS Code Copilot client id; its constants join choice (c), and it needs
+no flag beyond choice (e)'s.
+
 ## ADR-050 — Vendor-account access is a per-token opt-in, enforced in listing and routing through one prefix helper
 **Context:** a vendor account ([ADR-049](#adr-049--vendor-accounts-are-a-first-class-entity-the-subscription-oauth-path-is-experimental-and-tos-restricted))
 is personal, but until now **every** API token its owner had ever issued could route
@@ -3654,7 +3659,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3894,7 +3899,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4926,7 +4931,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5054,7 +5059,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5196,12 +5201,18 @@ service-token setting); per-borrower usage snapshots and limits (deferred, the e
 already carry the data); an ownership-transfer operation (named follow-up); and sharing a
 subscription as `full` or without its own switch (the ToS-restricted path must stay
 opt-in and owner-credentialed).
+
+**Amended by [ADR-145](#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored) (GitHub Copilot).** A GitHub Copilot account is never
+shared: every raise is refused with `409 vendor_account.not_shareable` regardless of the
+subscription-sharing switch, and its effective share level is `none` whatever is stored, so the
+grant, the co-manager reach and the member view never apply to it.
+
 → [External Vendor Accounts §1](cross-cutting/external-vendor-accounts.md#1-the-entity-and-its-ownership),
 [§4.6](cross-cutting/external-vendor-accounts.md#46-routing-to-a-shared-account-the-pure-grant),
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7715,7 +7726,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7938,7 +7949,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-135-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-136-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8079,7 +8090,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8343,7 +8354,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-135-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-136-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12215,7 +12226,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13696,7 +13707,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-135-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-136-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13745,7 +13756,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-135-migrations).
+  [Data model](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14472,7 +14483,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-136-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14559,7 +14570,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-135-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14658,7 +14669,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-136-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14791,7 +14802,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14852,10 +14863,16 @@ counter) but no per-request cost, and the gateway sees only its own share of the
 - The cost report is the first read of a vendor account over other users' requests; it stays
   behind the operate gate and answers totals only, day-granular.
 
+**Amended by [ADR-145](#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored) (GitHub Copilot).** "Never stored" no longer holds
+for one vendor: the cost a GitHub Copilot answer states is stored per request
+(`usage_events.vendor_cost_usd`) and is that row's vendor cost (method `stated`), because a stated
+price leaves nothing to estimate or improve. Every other subscription row is still the read-time
+share above, a Copilot row without a stated cost included.
+
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14973,7 +14990,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15082,7 +15099,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-135-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15114,7 +15131,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15192,7 +15209,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-135-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-136-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15229,7 +15246,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-135-migrations),
+[Data Model](reference/data-model.md#4-migration-history-136-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -16490,3 +16507,126 @@ sample.
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
 [Agent-Managed Model Runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Security](cross-cutting/security-auth-rbac.md#storage-mirror-rights-threats-and-defences).
+
+## ADR-145 — GitHub Copilot is a never-shared subscription vendor: each model row is served on its own native wire, the connect borrows the VS Code Copilot client id, and the cost Copilot states per request is stored
+
+**Context:** the owner of a GitHub Copilot plan wanted to spend that plan's allowance through the
+gateway with the clients already wired to it, Claude Code and Codex, and the portal chat. Copilot
+is reached through GitHub's internal API, the way the Copilot editor plugins reach it: a long-lived
+GitHub OAuth token is exchanged for a short-lived Copilot bearer plus the account's API host, and
+that host serves several wires at once (Anthropic Messages for its Claude models, the Responses API
+for its GPT models, Chat Completions for its Gemini models, OpenAI Decisions and System One for its
+decision models, the OpenAI images API for its image model). Every Copilot plan bills in AI credits,
+and Copilot states each request's cost in the answer. This extends the experimental, ToS-restricted
+subscription path of [ADR-049](#adr-049--vendor-accounts-are-a-first-class-entity-the-subscription-oauth-path-is-experimental-and-tos-restricted)
+with a third vendor, `github_copilot`, subscription only.
+
+A spike on one Business seat (2026-12-13) established the chain before the design: GitHub's
+RFC 8628 device flow with the VS Code Copilot client id and scope `read:user` answered a token with
+no refresh token and no expiry; the token exchange answered a bearer valid for 24 hours and a
+plan-specific API host; the quota endpoint reported a credit entitlement (1900 for a Business seat,
+the plan's USD 19 at USD 0.01 per credit, under the misleading name `premium_interactions`), the
+reset date and whether overage is permitted; the model list carried each model's
+`supported_endpoints` and type; and Messages and Responses requests shaped like Claude Code's and
+Codex's (thinking, cache control, encrypted reasoning, tools) were answered on their native wires.
+The stated per-request prices matched the vendors' list prices at one AIU per credit. The live
+acceptance after the build, on the same seat, then ran the full set: the device flow and the token
+import, discovery, the quota pull, Claude Code (Messages passthrough with a tool call and cache
+reads, and translated to GPT and Gemini models), Codex (Responses passthrough with a shell tool),
+the portal chat, both decision endpoints in both directions, and image generation and edit.
+
+**Decision:**
+
+- **Per-row native wire.** Discovery stores the servable subset of each model's
+  `supported_endpoints` on its catalog row (`vendor_account_models.supported_endpoints`,
+  migration 136), and the resolver builds the target **from the row**: a request in the row's
+  native dialect (Messages, else Responses, else Chat Completions) is relayed by passthrough, any
+  other is translated to that wire, reusing the Anthropic Messages, Responses and OpenAI-compatible
+  clients pointed at the account's host. One predicate, `routing.CopilotRowServedFlavors`, decides
+  the flavors for the resolver and every listing, so served-flavor parity holds per row rather than
+  per account. Decision rows join the decision route by their endpoints (`/v1/decisions` passed
+  through and `/v1/systemone` translated to it as in
+  [ADR-100](#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373);
+  `/v1/systemone` passed through and `/v1/decisions` translated to it with
+  [ADR-098](#adr-098--openai-decisions-a-request-flavor-decision-modes-a-probe-written-decision_openai-capability-and-a-system-one-translator-phase-2-of-373)'s
+  translator, which applies to a vendor target unchanged), and image rows open the vendor path to
+  an images request for the first time, for Copilot accounts only and only for the images endpoint
+  the row lists. A Copilot target has no endpoint of its own: the account's API host, re-validated
+  against an `*.githubcopilot.com` allowlist by every sender, travels with the bearer and the
+  provider `Multiplexer` dispatches there and nowhere else, failing **closed** when either is
+  missing. Copilot's `copilot_usage` member and a Messages stream's `[DONE]` are stripped from what
+  the client receives.
+- **The borrowed VS Code client id.** The token exchange accepts only the Copilot editor clients'
+  OAuth apps, so the connect uses the VS Code Copilot client id (`Iv1.b507a08c87ecfe98`) and
+  announces itself with VS Code and Copilot Chat editor headers whose versions are a system setting
+  (`vendor_copilot_editor_version`), so a version GitHub considers too old can be raised without a
+  release. The client id and every URL sit in `internal/vendorauth/constants.go` behind an
+  overridable `CopilotEndpoints`, marked VERIFY-LIVE. The connect is the device flow or a token
+  import of the GitHub token; the exchange is the import's gate, its `404` is a distinct "no seat"
+  verdict, and renewal is a re-exchange under the existing per-account lock (there is no refresh
+  token). `X-Initiator` is read off the request (`agent` only for a turn that feeds tool results
+  back with nothing a person typed beside them, `user` otherwise), never configured.
+- **The stated cost is stored per request (amends
+  [ADR-126](#adr-126--the-subscription-share-is-a-read-time-estimate-from-a-learned-per-window-factor)).**
+  The cost Copilot states (`total_nano_aiu / 1e9 × 0.01` USD) is written to the usage event
+  (`usage_events.vendor_cost_usd`, nullable, never `0` for unknown) and is, for a Copilot
+  subscription row that carries it, the row's vendor cost everywhere a vendor cost is read (method
+  `stated`): the cost column, the usage totals, the dashboard, the cost report and the limits of
+  [ADR-127](#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback).
+  A row without one is priced as before. **Stated non-token rows count as vendor spend:** an image
+  row carries a stated cost but no tokens, so `usage.IsVendorSpendRow` admits a vendor row that is
+  token-metered or carries a stated cost, and the vendor spend sums take it as a stated row with
+  zero tokens, so it counts once and the token sums are unchanged.
+- **Never shared (amends
+  [ADR-049](#adr-049--vendor-accounts-are-a-first-class-entity-the-subscription-oauth-path-is-experimental-and-tos-restricted)
+  and [ADR-060](#adr-060--shared-vendor-accounts-a-tiered-share-level-a-pure-routing-grant-authorization-by-level-and-a-per-account-opt-in)).**
+  A Copilot seat is licensed per person, so every raise of a Copilot account is refused
+  (`409 vendor_account.not_shareable`), independent of the subscription-sharing switch, and its
+  effective share level is `none` whatever is stored, so no grant, co-manager or member view can
+  arise from a level or link written by other means. Overage billed to the plan owner is the
+  owner's deliberate choice: an owner-only, default-off `allow_overage` switch (migration 136), and
+  without it the resolver skips an account whose pulled credit snapshot shows the allowance used up
+  until its reset date.
+
+**Rejected:**
+
+- **Translating everything through the neutral model.** One path, but lossy exactly where Claude
+  Code and Codex depend on the wire (thinking signatures, prompt caching, encrypted reasoning
+  replay): a regression against the existing subscriptions.
+- **A community proxy behind the Custom vendor.** It speaks only Chat Completions, which Copilot's
+  GPT models do not serve, so Codex would be unusable; and a foreign process would hold the token,
+  with no usage integration.
+- **A served-flavor decision per account.** A Copilot account serves different wires per model;
+  an account-level rule would either refuse a model's native dialect or translate it needlessly.
+- **An own GitHub OAuth app.** The token exchange refuses apps other than the Copilot editors'.
+- **Estimating Copilot's cost like the other subscriptions** (a learned factor over a monthly
+  price). The vendor states the price per request, so an estimate could only be worse, and the
+  read-time rule exists to let a figure improve, which a stated price never needs.
+- **Failing open without a bearer, as the other subscription targets do.** A Copilot target has no
+  default host; sending the request anywhere but the validated host would risk the bearer.
+- **A new feature flag.** The two subscription switches already turn the path off.
+- **An `api_key` auth type and an authorization-code paste flow.** GitHub has no API key for the
+  Copilot backend, and the device flow already serves remote gateways.
+
+**Consequence:** the genuinely new code is the exchange and its host allowlist
+(`internal/vendorauth/copilot.go`), the per-row target (`internal/routing/vendor_copilot.go`), the
+dispatch host substitution, the response filter and the `X-Initiator` reading in
+`internal/gateway`, and one nullable usage column; the Messages, Responses and OpenAI-compatible
+clients, the decision routes and the images relay are reused. Everything about Copilot stays
+VERIFY-LIVE: the client id is borrowed (revoking the gateway's grant on github.com would also sign
+the user's VS Code out of Copilot, which is why `needs_reconnect` after a revoked grant was not
+tried live), the editor versions need upkeep, and over one day the credits the gateway recorded
+(about 19 to 20) did not match GitHub's own counter (16), an open observation. A body or event
+above the 16 MiB hold is released unchanged and records no stated cost, which an images request
+for many large images could use to escape the cost limits. Decision answers state no cost and have
+no price-table entry, so they count as unpriced. Only one seat on github.com was tried; GitHub
+Enterprise Server and data-residency tenants are out of scope.
+
+→ [External Vendor Accounts §3.6](cross-cutting/external-vendor-accounts.md#36-github-copilot-device-flow-token-import-and-the-token-exchange),
+[§4.8](cross-cutting/external-vendor-accounts.md#48-github-copilot),
+[§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
+[§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
+[§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
+[Data Model §4](reference/data-model.md#4-migration-history-136-migrations) (migration 136),
+[API Surface](reference/api-surface.md#vendor-accounts-anbieter),
+[Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).

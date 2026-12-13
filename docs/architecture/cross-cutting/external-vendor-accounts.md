@@ -36,6 +36,19 @@ with `x-goog-api-key` (§4.5,
 [ADR-054](../09-architecture-decisions.md#adr-054--native-google-gemini-dialect-its-own-vendor-id-and-provider-kind-selected-by-the-preset-dialect-field-over-a-leaf-translation-package)).
 It is a separate account from the shim `google` one, so both can exist side by side.
 
+A third subscription vendor is **GitHub Copilot**, vendor id `github_copilot`: the
+owner of a Copilot plan (Pro, Pro+, Business or Enterprise on github.com) connects
+it by GitHub's device flow or a token import and spends the plan's AI credits
+through the gateway, with Claude Code, Codex and the portal chat. It is
+**subscription only** and **never shared**, its connect borrows the VS Code Copilot
+client id, each of its models is served on the wire that model natively speaks
+(Claude Code against a Claude model and Codex against a GPT model are relayed
+losslessly), and the cost Copilot states per request is stored on the usage event
+(§3.6, §4.8, §5.8,
+[ADR-145](../09-architecture-decisions.md#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored)).
+It sits on the same experimental, ToS-restricted subscription path as the other two
+and needs no feature flag of its own (§10).
+
 The feature reuses the gateway's existing credential sealing, routing `Target`,
 dispatch and usage machinery wherever possible. The genuinely new parts are a
 first-class account entity (§1), an OAuth subsystem — connect + token refresh —
@@ -78,7 +91,7 @@ master switch (§7).
 |---|---|
 | `id` | `va_`-prefixed, random hex. |
 | `owner_user_id` | FK → `users(id)` `on delete cascade`. The single owner, by design (§1.3): the one principal a personal account serves, and the only one who can raise it. |
-| `vendor` | `openai` \| `anthropic` (`routing.VendorOpenAI` / `VendorAnthropic`) \| `xai` \| `openrouter` \| `kilo` \| `google` \| `google_native` \| `openai_compatible` (`routing.VendorXAI` / `VendorOpenRouter` / `VendorKilo` / `VendorGoogle` / `VendorGoogleNative` / `VendorOpenAICompatible`; the last is the Custom endpoint). The six newer ids are the **preset** vendors (`routing.IsPresetVendor`): five are the OpenAI-compatible vendors (§4.4; `routing.IsOpenAICompatibleVendor`, a preset whose `Dialect` is empty), and `google_native` is the native Gemini one (§4.5; `routing.IsNativeGeminiVendor`, `Dialect == "gemini"`), distinct from the shim `google`. Immutable after creation. |
+| `vendor` | `openai` \| `anthropic` (`routing.VendorOpenAI` / `VendorAnthropic`) \| `github_copilot` (`routing.VendorGitHubCopilot`, `routing.IsCopilotVendor`: a GitHub Copilot subscription, subscription only and never shared, §3.6, §4.8) \| `xai` \| `openrouter` \| `kilo` \| `google` \| `google_native` \| `openai_compatible` (`routing.VendorXAI` / `VendorOpenRouter` / `VendorKilo` / `VendorGoogle` / `VendorGoogleNative` / `VendorOpenAICompatible`; the last is the Custom endpoint). The six newer ids are the **preset** vendors (`routing.IsPresetVendor`): five are the OpenAI-compatible vendors (§4.4; `routing.IsOpenAICompatibleVendor`, a preset whose `Dialect` is empty), and `google_native` is the native Gemini one (§4.5; `routing.IsNativeGeminiVendor`, `Dialect == "gemini"`), distinct from the shim `google`. Immutable after creation. |
 | `auth_type` | `api_key` \| `subscription` (`routing.VendorAuthAPIKey` / `VendorAuthSubscription`). Immutable after creation. |
 | `name` | User-facing label. |
 | `status` | `active` \| `disabled` \| `needs_reconnect`. The last is system-managed (§3.4): a refresh rejection flips an account to it; the operator cannot set it directly. |
@@ -87,6 +100,7 @@ master switch (§7).
 | `model_prefix` | Optional per-account namespace for the account's model ids (migration 83; `''` = none). The service trims it and accepts at most 64 bytes from `A-Z a-z 0-9 - _ . ~ : / @ +` (the URL-path-safe characters of a model id) with no `..`, anything else being `400 vendor_account.model_prefix_invalid`. It is **applied**, not merely stored: every model the account serves is advertised and requested as the prefix plus the vendor's own id, while the vendor is still sent the bare id (§6.5). The DTO reports it and the create/update requests accept it. |
 | `share_level` | `none` \| `shared` \| `full` (`routing.VendorShareLevelNone` / `VendorShareLevelShared` / `VendorShareLevelFull`; migration 91, `text not null default 'none'`, so every account that predates sharing is personal with no data step). Changed only by the share-level lifecycle (§1.3), never by the full-row update or the create, which both leave it at its column default. A level the service does not recognise reads as `none`, fail closed. See §1.1. |
 | `system_group_id` | The **containment root** of a shared account (migration 91; opaque, no foreign key like `ai_servers.system_group_id`; `''` until the account is first raised): the one system group its management groups and its linked resource groups must sit under (§1.2). |
+| `allow_overage` | The owner's opt-in (migration 136, default off) to let a GitHub Copilot account keep serving once its included AI credits are used up, where GitHub permits billed overage (§5.8). Accepted on a Copilot account only; written only by its own owner-only endpoint, never by the create or the full-row update. |
 | `base_url` | The upstream **root** URL of a preset account, OpenAI-compatible or native Gemini (migration 86; `''` for the bespoke `openai` / `anthropic` accounts, whose hosts are fixed). Stored as a root **without** `/v1` or any other path prefix: the client appends the preset's prefix and the resource (`{prefix}/chat/completions`, `{prefix}/models`; §4.4), or, for native Gemini, its own `/v1beta/models/{model}:generateContent` (§4.5). Defaulted from the preset at create (required for `openai_compatible`), https only with no userinfo, query or fragment, and **immutable** after creation: it is absent from the update request. The DTO always carries it. |
 
 At most one of `api_key` / `oauth_tokens` is populated per row — a subscription
@@ -107,7 +121,10 @@ adds the spend-control columns to the usage snapshot (§5.2), and migration 86 t
 immutable `base_url` of a preset account (OpenAI-compatible or native Gemini);
 migrations 90 to 92 add the share model (§1.1): the sixth co-manager flag, the
 `share_level` and `system_group_id` columns with the `vendor_account_admin_groups`
-table, and the `resource_group_vendor_accounts` link table; see
+table, and the `resource_group_vendor_accounts` link table; migration 136 adds the
+GitHub Copilot columns (a catalog row's `supported_endpoints`, the account's
+`allow_overage`, the usage snapshot's overage pair and the usage event's
+`vendor_cost_usd`); see
 [Data Model](../reference/data-model.md#external-vendor-accounts-anbieter).
 
 The domain type is `routing.VendorAccount`, stored across all three drivers
@@ -172,7 +189,8 @@ piece, and routing eligibility does **not** (§4.6):
   now (the token carries the admin scope **and** the user's current role is `admin` or
   `system_admin`), on an owned account, carrying **at least one** management group
   (which establishes the root). A subscription account may be raised to `shared` only
-  and only while `vendor_subscription_sharing_enabled` is on (§10). The writes are
+  and only while `vendor_subscription_sharing_enabled` is on (§10); a GitHub Copilot
+  account may not be raised at all (`409 vendor_account.not_shareable`, §8.1). The writes are
   ordered **root, then groups, then the level last**, so every failure leaves the
   account private or unchanged and never half-shared: until the level moves, every gate
   and listing reads the account as `none`, so a link or a root left behind by a failed
@@ -226,7 +244,10 @@ five OpenAI-compatible vendors (x.ai, OpenRouter, Kilo, Google, Custom) are
 `api_key` only**, and so is native Gemini (`google_native`): they have no OAuth,
 no connect flow and no subscription backend, and creating one with
 `auth_type = subscription` is refused with `400 vendor_account.auth_type_invalid`
-(§4.4, §4.5).
+(§4.4, §4.5). **GitHub Copilot (`github_copilot`) is the opposite: `subscription`
+only.** GitHub offers no API key for the Copilot backend, so creating one with
+`auth_type = api_key` is refused with the same `400 vendor_account.auth_type_invalid`
+(§3.6).
 
 **`api_key`.** The user pastes a platform API key (`sk-…` / `sk-ant-…`). Cheap,
 documented, stable, and legal — it is the user's own metered key. The gateway
@@ -261,7 +282,9 @@ overridable `Endpoints` struct, so a live operator (or a unit test against an
 flow code. `vendorauth` may import `capture` (for sealing) and nothing from
 `provider`, `portal` or `routing`.
 
-Three connect methods exist. All run the **credential gate** (§8: the owner, or a CM
+Three connect methods exist (a GitHub Copilot account has two of them, the device
+flow and the token import, and ends both in a token exchange of its own, §3.6). All
+run the **credential gate** (§8: the owner, or a CM
 of a `full` account; a subscription account is shared at most at `shared`, so in
 practice the owner) and are gated in `portal.Service` by the
 `vendor_accounts_enabled` master flag and, as the last check, the
@@ -340,7 +363,7 @@ Anthropic exchanges at its console token URL with a JSON body;
 OpenAI uses form-encoded bodies at its OAuth token URL. The `state` is verified
 when the pasted value carries it; PKCE binds the exchange either way.
 
-### 3.3 Device-code (OpenAI only)
+### 3.3 Device-code (OpenAI, and GitHub Copilot)
 
 OpenAI additionally offers the Codex CLI's **bespoke `deviceauth` protocol**
 (not RFC 8628), which works for both local and remote gateways because it is
@@ -351,7 +374,9 @@ code and returns `{user_code, verification_url}` for the UI to display;
 account is connected (no token is ever returned). A poll that meets a transient
 upstream error (5xx/429/network) keeps the pending entry alive and keeps polling;
 only a 4xx rejection or the pending-state expiry ends it. Anthropic has no device
-flow. Device-code is one of OpenAI's three connect methods — the portal offers
+flow. A GitHub Copilot account uses the same two endpoints for GitHub's standard
+RFC 8628 device flow instead (§3.6); any other vendor's account is refused with
+`400 vendor_account.device_not_supported`. Device-code is one of OpenAI's three connect methods — the portal offers
 code-paste, device-code and token import — not a required or primary one.
 
 ### 3.4 Token refresh
@@ -376,7 +401,10 @@ a copy it loaded earlier and outside both locks, so a subscription account's
 narrowed, tracked limitation (§10). The
 refresh is **vendor-aware**: an Anthropic token goes only to the Anthropic token
 endpoint and an OpenAI token only to the OpenAI one; the `resolveSubscriptionBearer`
-switch is fail-closed, serving no bearer for an unrecognized vendor.
+switch is fail-closed, serving no bearer for an unrecognized vendor. A GitHub
+Copilot account has a branch of its own: it has no refresh token, so "refresh" means
+**re-running the token exchange** with the stored GitHub token, under the same lock and
+narrow writer, and that path fails closed rather than open (§3.6).
 
 The whole path is **fail-open**: on any failure the request proceeds **without**
 a bearer (and the upstream answers 401/403) rather than faulting. A refresh
@@ -406,6 +434,7 @@ too, and sends the key in `x-goog-api-key` instead of a Bearer header.
 | x.ai, Google, Custom **`api_key`** | `GET {base}{prefix}/models` (`https://api.x.ai/v1/models`, `https://generativelanguage.googleapis.com/v1beta/openai/models`, the user's root plus `/v1/models`) | `Authorization: Bearer` | preset registry (§4.4); the listing needs a key |
 | Google (native) **`api_key`** | `GET {base}/v1beta/models` (`https://generativelanguage.googleapis.com/v1beta/models`) | `x-goog-api-key` | preset registry (§4.4, §4.5); the listing needs a key |
 | OpenRouter **`api_key`** | `GET {base}/v1/key` (`https://openrouter.ai/api/v1/key`): its `/v1/models` is public, so a listing would call every key valid | `Authorization: Bearer` | preset registry (§4.4) |
+| GitHub Copilot **subscription** GitHub token | the token exchange itself, `GET https://api.github.com/copilot_internal/v2/token` (§3.6); `200` with a token is `valid`, `401`/`403` `invalid`, `404` the Copilot-only verdict `no_seat` (the GitHub account has no Copilot seat), anything else `unverifiable` | `Authorization: token <github token>` plus the Copilot editor headers | reverse-engineered, **live-confirmed** (§10) |
 | Kilo **`api_key`** | **none**: its `/gateway/models` is public and it has no key endpoint, so no honest offline check exists and the answer is `unverifiable` ("this provider offers no offline key check") | — | preset registry (§4.4) |
 
 The three OpenAI-compatible rows are one function,
@@ -518,6 +547,90 @@ therefore part of the VERIFY-LIVE assumption, like the URLs. The probe URLs are
 plain constants, not part of the overridable OAuth `Endpoints`, so correcting
 either is a one-line change in `constants.go`.
 
+### 3.6 GitHub Copilot: device flow, token import and the token exchange
+
+A GitHub Copilot account holds two credentials of very different lifetimes. The
+**GitHub token** is a GitHub OAuth token issued to the VS Code Copilot client id
+(`CopilotClientID`, `Iv1.b507a08c87ecfe98`, borrowed: GitHub accepts the Copilot
+token exchange only for the Copilot editor clients' ids), with scope `read:user`, no
+refresh token and no expiry. It is what is connected, validated and kept. The
+**Copilot bearer** is minted from it by the token exchange,
+`GET https://api.github.com/copilot_internal/v2/token` with
+`Authorization: token <github token>` and the Copilot editor headers (§4.8): a
+short-lived token (observed: 24 hours, with a suggested renewal one minute earlier),
+together with `endpoints.api`, the **API host** that serves the account's inference,
+and the seat's `sku`. The sealed token set of a Copilot account therefore carries the
+GitHub token, the bearer with its expiry, the API host and the plan; neither token
+ever reaches a DTO, an error detail, a log line or a client. All of these URLs and the
+client id are reverse-engineered constants in `internal/vendorauth/constants.go`,
+reached through an overridable `CopilotEndpoints` struct (§10).
+
+**The API host is allowlisted.** The host comes from the exchange because Business
+and Enterprise seats are served from their own host. `vendorauth.ValidCopilotAPIHost`
+accepts it only if it is `https`, has no userinfo, port, path, query or fragment, and
+its lower-case host is `api.githubcopilot.com` or `api.<label>.githubcopilot.com`
+(one DNS label). An exchange answering any other host is a failed exchange (no
+token is stored), and every sender re-validates the stored host before it sends the
+bearer, so a tampered or unexpected answer cannot redirect the bearer. An exchange
+without `endpoints.api` falls back to `https://api.githubcopilot.com`. There is no
+bypass, not even for tests. Only github.com is supported: GitHub Enterprise Server
+and data-residency tenants have other hosts for the device flow and the exchange.
+
+**Device flow (primary).** `POST .../connect/device/begin` starts GitHub's standard
+RFC 8628 flow (`POST https://github.com/login/device/code` with the client id and
+the scope) and answers `{user_code, verification_url}`; `POST .../connect/device/poll`
+answers `{connected}` like the OpenAI flow (§3.3). The gateway keeps the cadence
+GitHub asks for: the first poll is due one interval after the begin (GitHub's
+`interval`, 5 s when it names none), a poll before the next slot, or one racing
+another poll, answers `false` without an upstream call, `authorization_pending` keeps
+the interval and `slow_down` adds 5 s to it. `expired_token`, `access_denied` and
+**any** other poll error end the flow (the user begins again). Once GitHub hands over
+the GitHub token the device code is spent, so the exchange runs at once: a
+no-seat or rejected exchange ends the flow with its error, while a transient
+exchange failure keeps the GitHub token on the in-memory pending entry and the next
+poll retries only the exchange.
+
+**Token import (quick start).** `POST .../connect/import` takes the GitHub token as
+`access_token` (`refresh_token` and `expires_at` are ignored). The token is
+**exchanged at once and the exchange is the gate**, so unlike the other vendors'
+fail-soft import (§3.1) only an exchanged set is ever stored: no seat is
+`400 vendor_account.connect_no_copilot_seat`, a rejected token (`401`/`403`)
+`400 vendor_account.connect_invalid_credentials`, and an unreachable GitHub, a `5xx`,
+a malformed answer or a host outside the allowlist `502
+vendor_account.connect_upstream_failed`; nothing is stored in any of these cases.
+There is no file-assisted import for Copilot.
+
+**No authorization-code paste.** `connect/begin` and `connect/complete` answer
+`400 vendor_account.code_flow_unsupported` for a Copilot account: the device flow
+already serves remote gateways.
+
+After either connect the account is `active` and the best-effort discovery runs
+(§6). Both connects need the credential gate (in practice the owner, since a Copilot
+account is never shared, §8.1) and the module and subscription switches, as every
+subscription connect does.
+
+**Renewal is a re-exchange.** The lazy dispatch refresh (§3.4) gets a Copilot branch,
+`vendorauth.EnsureFreshCopilot`: when the bearer is missing, has no host, has no known
+expiry or is within the 2-minute buffer of it, the stored GitHub token is exchanged
+again, under the per-account lock and the narrow writer, and the fresh set (with the
+fresh host) replaces the stored one. An exchange answered `401`/`403` (the grant was
+revoked, the token is dead) or `404` (the seat is gone) flips the account to
+`needs_reconnect`; a transient failure leaves the status alone. Unlike the other
+vendors the path is **fail-closed**: a Copilot target has no host of its own, so
+without a bearer and a validated host nothing is sent at all (§4.8). The model
+refresh and a discovery use a bearer within one minute of its expiry only after the
+same refresher has renewed it; the usage pull needs only the GitHub token and never
+triggers an exchange (§5.8).
+
+**Validation.** The probe for a Copilot account is the token exchange itself, one
+call that names no model (§3.5). It deviates from the uniform classification on
+purpose: `401` **and** `403` are `invalid` (GitHub answers a revoked token with
+either), and `404` is its own verdict, `no_seat` ("this GitHub account has no Copilot
+seat"), so a missing seat never reads as a bad token. The connection test
+(`POST .../check`) runs it against the stored GitHub token (never the short-lived
+bearer) and answers `status: no_seat` for that case; its detail is scrubbed of both
+tokens.
+
 ## 4. Serving
 
 A connected account becomes a routable candidate **without touching the hot
@@ -556,6 +669,7 @@ matrix:
 | **Anthropic subscription** | the `openai` **and** `anthropic` dialects | `Target.APIFlavors = [openai, anthropic]`, always with the Claude-Code masquerade (`Masquerade = claude_code`) and the OAuth headers. **An inbound `anthropic_messages` request (`POST /v1/messages`) has `MessagesMode = passthrough`**: it is relayed to `https://api.anthropic.com/v1/messages` with the Claude-Code system block injected as the first `system` block, `Authorization: Bearer <oauth access token>`, and `anthropic-beta` = `oauth-2025-04-20` plus the client's own betas (§4.1). Every `openai_*` flavor stays translate (`MessagesMode` zero): the neutral request is rendered into `/v1/messages` with the masquerade block prepended. |
 | **OpenAI subscription** | the `openai` dialect **only** | `Target.APIFlavors = [openai]`. The resolver's flavor guard **skips** an `anthropic`-dialect request to such an account, which then falls through to the standard path and ends `routing.no_model_route`. **One exception, opt-in on both sides** ([ADR-123](../09-architecture-decisions.md#adr-123--decision-emulation-on-an-openai-subscriptions-chat-model-two-opt-ins-one-structured-output-call-verbalized-probabilities-and-an-emulation-mark-380)): with the account's `decision_emulation` and the token's `decisions_emulation`, a decision request for `gpt-6-luna` gets the `decisions` flavor added and both decision modes `emulate`, and is answered by the chat model through structured output (§4.2, *Subscription decision emulation*). |
 | **OpenAI-compatible api-key** (x.ai, OpenRouter, Kilo, Google, Custom) | the `openai` **and** `anthropic` dialects, **translate only** | `Target.APIFlavors = [openai, anthropic]`, both endpoint modes left zero: whichever dialect the caller used is translated through the neutral model to the provider's `{prefix}/chat/completions` on the account's own root (§4.4). **No exception**: Responses and Messages passthrough exist only for the native OpenAI and Anthropic accounts, so an inbound `openai_responses` or `anthropic_messages` request is translated like any other. |
+| **GitHub Copilot subscription** (`github_copilot`) | **per model row**, by the endpoints its catalog row lists (§4.8) | A chat row serves the `openai` **and** `anthropic` dialects on the row's own native wire (Messages, else Responses, else Chat Completions): the inbound dialect equal to that wire is relayed by **passthrough**, any other is **translated** to it. A decision row adds the `decisions` flavor, an image row the `openai_images` flavor. The account says nothing about it: `routing.CopilotRowServedFlavors` is the one rule the resolver and the listing share. |
 | **Google (native) api-key** (`google_native`) | the `openai` **and** `anthropic` dialects, **translate only** | `Target.Provider = vendor_gemini`, `APIFlavors = [openai, anthropic]`, both endpoint modes left zero: whichever dialect the caller used is translated through the neutral model to Gemini's `POST {root}/v1beta/models/{model}:generateContent` (`:streamGenerateContent?alt=sse` when streaming), authenticated with `x-goog-api-key` (§4.5). **No exception**, as for the OpenAI-compatible accounts: there is no passthrough yet (the inbound Gemini endpoint is #204). |
 
 The vendor branch is **skipped entirely** — the request falls through to the
@@ -563,11 +677,18 @@ self-hosted path — when the module flag is off, the principal has **no identit
 grant can be asked about** (neither a user id nor, for a service token, a service id),
 a **server-override** is set, the request is
 **capability-gated** (`RequiredCapabilities` non-empty, e.g. vision/image/speech/transcription)
-**with one exception**, or the flavor is **images** (`openai_images`). The exception is a
+**with two exceptions**, or the flavor is **images** (`openai_images`) without the second
+exception. The second exception is an **images request** (`isVendorImagesRequest`): the
+`openai_images` flavor with exactly the one capability its endpoint derives (`image` for
+`/v1/images/generations`, `image_edit` for `/v1/images/edits`). Only a GitHub Copilot
+account is asked for its rows then, and only a row that lists that images endpoint builds a
+target (§4.8); every other account is skipped, so an image never reaches another vendor.
+The first exception is a
 **decision request**: the decisions flavor with exactly the derived `[any_decision]` list that both
-decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)). It is the **one** capability list that
-opts into this path, and for it only an OpenAI api-key account's decision model is considered (§4.2,
-*Api-key Decisions*); every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
+decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)). It is one of the two
+capability lists that opt into this path, and for it only an OpenAI api-key account's decision model
+(§4.2, *Api-key Decisions*), a GitHub Copilot decision row (§4.8) or an emulating OpenAI subscription
+(§4.2, *Subscription decision emulation*) is considered; every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
 still skips the branch, and a request on the decisions flavor **without** the `[any_decision]` list is
 declined too (previously such a request, carrying no list, would have been admitted and matched a vendor
 model by name). A speech request (`/v1/audio/speech`,
@@ -603,6 +724,15 @@ target:
 | `Subscription` | `true` only on a subscription (OAuth) target. **This**, not `VendorAccountID`, is the subscription-bearer trigger, so an api-key target that also carries a `VendorAccountID` keeps using its sealed `APIToken`. |
 | `ExtraHeaders` | A small static header set attached to the upstream request (§4.1/§4.2). |
 | `Masquerade` | `""` (none) or `claude_code` (`routing.MasqueradeClaudeCode`), which makes the Anthropic client put the required Claude-Code system block first: prepended to the rendered request on the translate path, injected into the relayed body on the passthrough path (§4.1). |
+
+A vendor target also names its account's vendor (`Target.Vendor`). The dispatch layer
+reads it where the provider kind is not enough: a GitHub Copilot target reuses the
+Anthropic, Responses and OpenAI-compatible clients but has no endpoint of its own, so the
+account's validated API host is substituted at dispatch, and a Copilot target without one
+is refused before anything is dialed (§4.8). `OpenAIPathPrefix` may be
+`routing.OpenAIPathPrefixNone` (`-`), which makes the OpenAI-compatible client add no
+path prefix at all (Copilot's `{host}/chat/completions`, `{host}/v1/decisions`,
+`{host}/v1/images/*`).
 
 Four provider kinds select the client at dispatch: `vendor_openai`
 (`ProviderVendorOpenAI`, the api-key OpenAI path via the existing
@@ -1214,7 +1344,9 @@ the OAuth bearer, attaches it plus the target's static `ExtraHeaders` (on an
 Anthropic Messages passthrough, with the client's `anthropic-beta` merged into
 them per request, §4.1), and — for OpenAI — the per-account `chatgpt-account-id`. The static headers are attached
 even when no bearer is available, so an auth failure reads as an auth error
-upstream rather than a missing API version. The api-key path is unchanged: its
+upstream rather than a missing API version. A GitHub Copilot target is resolved by
+`copilotAuthCtx` instead: the bearer travels with the account's validated API host, and
+without both nothing is sent (§4.8). The api-key path is unchanged: its
 sealed `APIToken` rides the vendor's own API-key header. The custom `x-api-key`
 header (Anthropic) and `x-goog-api-key` (native Gemini, §4.5) are redacted in payload
 capture: the provider's capture sink records the **outbound** request headers, so an
@@ -1565,6 +1697,155 @@ The save-time and routing checks remain necessary when permissions change after
 the editor fetched its options. The general Anbieter management list remains
 unchanged and can still show accounts the viewer may manage but cannot use.
 
+### 4.8 GitHub Copilot
+
+A GitHub Copilot account serves several dialects at once: its Claude models speak
+Anthropic Messages, its GPT models the Responses API, its Gemini models only Chat
+Completions, and its decision and image models their own endpoints. Translating
+everything through the neutral model would lose exactly what Claude Code and Codex
+depend on (thinking blocks and their signatures, prompt caching, encrypted reasoning
+replay), so the target is built **per model row from the endpoints the vendor lists
+for it** (`vendor_account_models.supported_endpoints`, written by discovery, §6.1),
+never from the account and never from the row's stored `api_flavor`
+([ADR-145](../09-architecture-decisions.md#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored)).
+The code is `internal/routing/vendor_copilot.go`.
+
+| The row lists | Inbound | Route (client) |
+|---|---|---|
+| `/v1/messages` | `anthropic_messages` (`POST /v1/messages`) | **passthrough** to `{api}/v1/messages` (the Anthropic client's native relay; the client's `anthropic-beta` forwarded; **no** Claude-Code masquerade) |
+| `/v1/messages` | chat completions, Responses | **translate** to Messages (Anthropic client) |
+| `/responses` (and no `/v1/messages`) | `openai_responses` (`POST /v1/responses`) | **passthrough** to `{api}/responses` (the bare path, like the ChatGPT target) |
+| `/responses` | chat completions, `anthropic_messages` | **translate** to Responses (Responses client), so Claude Code reaches a GPT model |
+| `/chat/completions` only | any chat dialect | **translate** to `{api}/chat/completions` (OpenAI-compatible client, **no** `/v1` prefix) |
+| `/v1/decisions` | `POST /v1/decisions` | **passthrough** (the decision route of [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)) |
+| `/v1/decisions` | `POST /v1/systemone` | **translate** System One → OpenAI Decisions (ADR-100's translator) |
+| `/v1/systemone` | `POST /v1/systemone` | **passthrough** (the value-for-value relay of [ADR-097](../09-architecture-decisions.md#adr-097--system-one-decisions-a-third-non-text-flavor-a-probe-written-decision-capability-and-a-value-for-value-relay-phase-1-of-373)) |
+| `/v1/systemone` | `POST /v1/decisions` | **translate** OpenAI Decisions → System One ([ADR-098](../09-architecture-decisions.md#adr-098--openai-decisions-a-request-flavor-decision-modes-a-probe-written-decision_openai-capability-and-a-system-one-translator-phase-2-of-373)'s translator, which applies to a vendor target unchanged) |
+| `/v1/images/generations`, `/v1/images/edits` | the images endpoint the row lists | **passthrough** relay (OpenAI-compatible client, no path prefix); an edit is served only by a row that lists `/v1/images/edits` |
+
+A chat row's native wire is the first of Messages, Responses and Chat Completions it
+lists (`copilotChatWire`), the one rule the resolver and the listing share. A row with
+no servable endpoint serves nothing and is not listed. Every Copilot target carries
+`Subscription = true`, `Vendor = github_copilot`, the account id, no `APIToken`, no
+masquerade, the static Copilot headers below and **no endpoint**: the host is the
+account's, resolved at dispatch.
+
+**Served-flavor parity.** `routing.CopilotRowServedFlavors` is the one predicate both
+the resolver's flavor guard and the listing (§6.7: `/v1/models`, `/v1/systemone/models`
+and the portal model list with its `decision`, `decision_openai`, `image` and
+`image_edit` flags) read, so a Copilot model is advertised exactly under the flavors it
+is routed for. A decision row is a vendor decision model by its endpoints
+(`IsVendorOpenAIDecisionsModel` for `/v1/decisions`, `IsVendorSystemOneModel` for
+`/v1/systemone`), not by the OpenAI allowlist, and the resolver sets the matching
+verdict mark (`VendorDecisionModel` or `VendorSystemOneModel`) from which the decision
+handlers pick passthrough or translate. Only Copilot accounts serve images on the
+vendor path.
+
+**Dispatch: the host and the bearer travel together.** `copilotAuthCtx`
+(`internal/gateway/server.go`) resolves the account's bearer and its re-validated API
+host (§3.6) and puts both on the request context; the provider `Multiplexer`
+(`dispatchTarget`) sends a Copilot target to that host and nowhere else, whatever
+endpoint it names. Without a bearer and a valid host (the account needs reconnecting,
+the re-exchange failed, the stored host is not a Copilot host) the context carries
+neither, the target is refused with `provider.ErrUpstreamCredentialUnavailable` before
+anything is dialed, and the client reads "the vendor account's credentials are
+unavailable; reconnect the account or retry". This is the one subscription target that
+fails **closed**, because there is no default host the bearer could safely go to.
+
+**Request headers.** Every request to the Copilot API carries
+`Authorization: Bearer <copilot bearer>` and:
+
+| Header | Value |
+|---|---|
+| `Editor-Version` | `vscode/<editor version>` |
+| `Editor-Plugin-Version` | `copilot-chat/<plugin version>` |
+| `Copilot-Integration-Id` | `vscode-chat` |
+| `User-Agent` | `GitHubCopilotChat/<plugin version>` |
+| `Openai-Intent` | `conversation-panel` |
+| `X-Request-Id` | a fresh random id per dispatch attempt |
+| `X-Initiator` | `user` or `agent` (below) |
+
+The two versions default to VS Code 1.150.0 and the Copilot Chat 0.78.0 it ships
+(Copilot draws a "please update your client" warning for an old pair) and are
+overridable without a release by the system setting `vendor_copilot_editor_version`
+(`<vscode>/<copilot-chat>`, both version-shaped, at most 64 bytes; blank resets to the
+defaults; a malformed value is `400 system.vendor_copilot_editor_version_invalid`;
+[Configuration](../reference/config-env.md#vendor-accounts-system-settings-no-env-var-form)).
+The exchange and the quota pull to `api.github.com` send the same editor headers with
+`Authorization: token <github token>`. The Copilot headers are laid over the target's
+extra headers, so a forwarded client header never replaces one of them, and the bearer
+is set last. The token exchange and the quota pull do not follow redirects, so
+the GitHub token cannot be carried to another host.
+
+**`X-Initiator` is decided honestly, never configured.** A request is `agent` only
+when the client's last turn feeds tool results back (a Messages `tool_result` block, a
+Responses `function_call_output` / `custom_tool_call_output` item, a chat-completions
+`tool` message after the last user message) **and** nothing in that turn was typed by a
+person: injected context beside the results (Claude Code's `<system-reminder>` blocks,
+Codex's `<environment_context>` messages) is allowed, any other user text, an image or a
+file makes it `user`. Both readings, of the relayed body on a passthrough and of the
+neutral request on a translate, reduce the conversation to one sequence of turn kinds
+and share one decision (`internal/gateway/copilot_initiator.go`). Ambiguity resolves to
+`user`: the header must never make a request look cheaper than it is. Under GitHub's
+token-based billing it is not expected to change the price; whether GitHub still meters
+anything by it is VERIFY-LIVE.
+
+**Response hygiene.** Copilot adds a `copilot_usage` member to its answers (its stated
+token counts and cost, §5.8) that no client of the protocol expects and that a caller
+must not see. Live it is a top-level member of the `message_delta` event on a Messages
+stream, of `response.completed` on a Responses stream, and of the body of a one-shot
+JSON answer (the last member after `data` on an image answer). On every Copilot answer:
+
+- The **passthrough** filter (`internal/gateway/copilot_stream_filter.go`) buffers each
+  SSE event up to its blank line, or a 2xx JSON body whole, removes the top-level
+  `copilot_usage` member byte-preservingly (every other byte passes unchanged and in
+  order), drops an event whose only member it was, and keeps the last parsed value for
+  the usage row. A member is removed even when it does not parse; a cost is recorded
+  only when it parses. The decision and images relays, which read their bodies whole,
+  strip it the same way, an error body included.
+- The **translate** clients read it while parsing the stream (it never reaches the
+  client, which receives the neutral events). After the terminal event they keep
+  reading only while no `copilot_usage` has been seen, for at most 3 s
+  (`CopilotDrainTimeout`), so the client's final event never waits longer on it.
+- A `data: [DONE]` on a Messages-wire stream is dropped (Anthropic never sends one);
+  on a chat-completions stream it is standard and kept. Live, the Messages stream
+  carried none; the drop stays as a guard.
+- Only the response headers the relay always selects reach the client (content type,
+  the rate-limit families of §5.1); Copilot's `x-copilot-*` and `x-github-*`
+  diagnostics do not.
+
+**Hold budget.** One buffered event or body is held up to 16 MiB
+(`copilotJSONBodyMaxBytes`, the same bound for both). That is also the memory a single
+Copilot stream may hold. Past it the event or body is released as it streams,
+unchanged: availability over hygiene, so an answer that large reaches the client with
+its `copilot_usage` and records no stated cost. A Responses `response.completed`
+carries the whole response object, and one 1024×1024 image answer was about 0.9 MB,
+so the bound is far above what was observed, but an images request for many large
+images can cross it (§10).
+
+**Provider-switch sanitizing**
+([ADR-105](../09-architecture-decisions.md#adr-105--a-provider-switch-drops-foreign-reasoning-from-the-replayed-history-shape-rules-then-one-optimistic-retry-and-a-per-session-memo))
+applies to the Copilot passthroughs as to every JSON passthrough.
+
+**Decisions.** Copilot's `/v1/decisions` requires a `name` on every question; a
+question without one is answered `400` with the plain-text body `Bad Request`, which
+the passthrough relays as it is (it does not name questions on the client's behalf).
+The System One → Decisions translate names every question by its key, so it is never
+affected. Live, `microsoft-decision-1-1` refused a System One `score` question
+(relayed as the upstream's `400`) and answered `noul` and `choice` questions. Copilot's
+decision answers carry no `copilot_usage`, so their rows have no stated cost (§5.8).
+
+**Images.** `/v1/images/generations` and `/v1/images/edits` reach a Copilot image row
+on the vendor path; the endpoints' own request checks (no streaming, the
+`response_format` rule) apply as for a self-hosted image model. An edit's multipart form
+is relayed as the client sent it, rebuilt only to change the model name: the luminance
+mask the gateway converts for `sd-server` is not sent, because Copilot's
+OpenAI-native endpoint reads the client's alpha mask. The mask is still validated
+before routing, so a mask the `sd-server` conversion refuses is a `400` even when the
+request would have gone to Copilot (a known limitation). An image row is billed in
+images (`billing_unit = image`) and records only the stated cost, never Copilot's token
+breakdown. The vendor cost limits of §5.7 apply to it like to any vendor request.
+
 ## 5. Usage & limits
 
 Neither OpenAI nor Anthropic exposes an absolute cap on its **rate-limit windows**,
@@ -1626,7 +1907,9 @@ to learn anything (the api-key pull, below). An Anthropic **subscription** has o
 because a group must learn a member's reset time without waiting for a served request. An
 OpenAI `api_key` account (a platform account has no subscription window to report), an
 Anthropic `api_key` account and the x.ai, Google, Google (native) and Custom accounts have no
-such endpoint; for them the header scrape stays the only source.
+such endpoint; for them the header scrape stays the only source. A **GitHub Copilot**
+subscription has a pull of its own, its AI-credit quota read with the GitHub token, and no
+rate-limit headers to scrape (§5.8).
 
 | Credential | Request | Provenance |
 |---|---|---|
@@ -2112,7 +2395,9 @@ A vendor row has no energy, so its `cost_eur` stays `0` and nothing about it cha
 (`cost_eur` and `CostBudget` are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency);
 vendor cost has limits of its own, §5.7).
 What a vendor request costs in vendor terms is a **separate, read-time** figure, computed in
-`portal/service_vendor_cost.go` and never stored (no column on `usage_events`).
+`portal/service_vendor_cost.go` and never stored, with **one exception**: the cost a
+GitHub Copilot answer states for itself is stored per request
+(`usage_events.vendor_cost_usd`) and is that row's vendor cost, method `stated` (§5.8).
 
 **The price table (`internal/pricing`).** An immutable `Table` is a base list plus the
 admin's overrides. The base is the **admin price list** (below) when one is stored, else the
@@ -2406,7 +2691,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-135-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-136-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -2420,7 +2705,8 @@ user's energy and vendor budgets roll over together), computed by `VendorLimitsF
 
 - It reads `usage.Store.VendorTokenSums` and prices the buckets through `priceBuckets`, the
   path of the cost column (§5.6). It counts `api_price`, `learned`, `fallback_learned`,
-  `manual` and a credit plan's share; a row with method `none` counts 0, and the
+  `manual`, a credit plan's share and a GitHub Copilot row's `stated` cost, an image row's
+  included (§5.8); a row with method `none` counts 0, and the
   API-equivalent never counts.
 - The scope is set on the query directly, not through the viewer's usage scope: `per_user`
   is the account plus the principal, `budget` the principal on any account, `total` the
@@ -2540,6 +2826,100 @@ Every displayed figure goes through the same spend helper and cache as enforceme
 through the cost report's local-day ranges, so the figure shown is the figure enforced, up to
 the 30 s cache.
 
+### 5.8 GitHub Copilot: AI credits, stated cost and overage
+
+**What the allowance is.** Every Copilot plan bills in GitHub **AI credits**
+(1 credit = USD 0.01; a Business seat includes 1900 credits a month). The quota
+endpoint still calls the counter `premium_interactions`, but its entitlement is a
+**credit balance**, not a request count. The per-request prices Copilot states
+confirm the unit: one AIU is one credit, and the stated price of `gpt-5.3-codex` was
+the vendor's own list price.
+
+**The active pull.** `vendorauth.FetchCopilotUsage` reads
+`GET https://api.github.com/copilot_internal/user` with the stored **GitHub token**
+(`Authorization: token`, the Copilot editor headers, no redirects), never the
+short-lived bearer, so a stale or failing bearer cannot block it and the pull never
+triggers an exchange. It runs where every other subscription pull runs: the usage
+refresh endpoint with its lazy TTL (§5.5), the traffic-coupled pull, and after a
+connect or a models refresh. The `premium_interactions` snapshot is mapped onto the
+existing spend-control fields, so no new display shape was needed:
+
+| Snapshot field | Stored as |
+|---|---|
+| `entitlement`, `remaining` | `spend_limit`, `spend_remaining`, and their difference as `spend_used`; `spend_unit` is `credits` |
+| `percent_remaining` | `spend_used_pct = 100 - percent_remaining` |
+| `quota_reset_date_utc` (else `quota_reset_date` at 00:00 UTC) | `spend_reset_at` |
+| `unlimited`, `remaining` | `credit_status`: `unlimited`, else `has_credits` while credits remain, else `none` |
+| `overage_permitted`, `overage_count` | `overage` (`permitted` / `not_permitted`), `overage_used` (migration 136) |
+
+The five-hour and weekly windows stay unknown (`-1`), and Copilot sends no rate-limit
+response headers, so the passive scrape (§5.1) writes nothing for it. A body without a
+usable `premium_interactions` snapshot is `unverifiable` and the stored snapshot is kept.
+Because `spend_unit` starts with `credit` and the limit is positive, a Copilot account
+is a **credit plan** in the sense of §5.6, and a vendor account group's credits
+threshold (§12.2) reads its `spend_used_pct`. The usage card shows the AI credits used
+of the included ones, the reset date, the overage state and count, and the cost the
+account accrued through the gateway in the window.
+
+**The stated cost is stored per request.** Copilot states each request's cost in its
+`copilot_usage` member as `total_nano_aiu`, and the gateway converts it to USD
+(`total_nano_aiu / 1e9 × 0.01`, one division by `1e11`) and stores it on the usage
+event (`usage_events.vendor_cost_usd`, migration 136; `NULL` when the answer stated
+none or it did not parse, never `0` for unknown). This deliberately amends the rule of
+§5.6 that vendor cost is read-time and never stored
+([ADR-145](../09-architecture-decisions.md#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored),
+amending [ADR-126](../09-architecture-decisions.md#adr-126--the-subscription-share-is-a-read-time-estimate-from-a-learned-per-window-factor)):
+the vendor states the price, so there is nothing to estimate and nothing a later
+reading could improve. The token counts still come from the wire's own usage; the
+stated `token_details` fill them in only when the wire reported none at all. For a
+Copilot subscription row that carries one, the stored figure **is** the row's vendor
+cost everywhere §5.6 reads one, with the method **`stated`** (`vendor_cost_method`,
+in USD, exact, never marked `≈`): the cost column, the usage stats and groups, the
+dashboard, the cost report and the limits of §5.7. The price table then supplies only
+the API-equivalent. A Copilot row **without** a stated cost (a decision answer, which
+carries no `copilot_usage`; an answer larger than the 16 MiB hold, §4.8) is priced like
+any subscription row, as the credit-plan share of §5.6 when a price has been entered and
+with method `none` otherwise; a decision model has no price-table entry today, so such
+rows count as unpriced in the cost report.
+
+**Non-token rows count as vendor spend when they carry a stated cost.** An image row
+is billed in images and has no tokens, so before Copilot no vendor spend sum read it.
+`usage.IsVendorSpendRow` admits a vendor row that is token-metered **or** carries a
+stated cost; `VendorTokenSums` (all three drivers) sums such a row as a stated row with
+zero tokens, so its cost counts exactly once and the token sums are unchanged. The
+buckets are split by "has a stated cost", so a bucket is all stated or none and a
+stated row is never priced a second time through the table. The limits, the cost
+report, the usage endpoints and the dashboard therefore include Copilot's image cost.
+The subscription-share calibration (§5.6) reads only token rows, since it calibrates
+against tokens.
+
+**Included credits and overage.** Spending beyond the included credits is billed to
+the plan owner (for a Business seat, the employer), so it must be a deliberate choice:
+each Copilot account carries the owner's switch **`allow_overage`**, default **off**
+(`PUT /api/portal/vendor-accounts/{id}/allow-overage`, owner only, Copilot accounts
+only, §8.1).
+
+- The resolver skips a Copilot account whose credits are used up
+  (`routing.CopilotCreditsExhausted`): it has a usage snapshot whose `spend_used_pct` is
+  at least 100 or whose `spend_remaining` is at most 0, its `credit_status` is not
+  `unlimited`, its `spend_reset_at` has not passed (a snapshot older than its reset
+  counts as renewed until the next pull replaces it; an unknown reset keeps the block),
+  and billed overage is not an option: the owner has not allowed it, or GitHub reports
+  `overage_permitted: false`. A skipped account falls through like an unusable one; in a
+  vendor account group the member is not usable and reports a `credits` block that
+  frees at the reset date (§12), and the group moves on to its next member. The block
+  lifts with the next snapshot that shows credits again or when the reset date passes.
+- With the switch on the account keeps serving while GitHub permits overage, and the
+  usage card shows the overage count. A cap, if wanted, is an ordinary §5.7 cost limit
+  in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the
+  portal still offers it and shows GitHub's overage state on the usage card.
+- A store error while reading the snapshot fails the request (like the model-row read
+  next to it) rather than failing open, because failing open could route into billed
+  overage the owner did not allow.
+- The block is read from the pulled snapshot only. No answer shape that reports the
+  allowance exhausted is recognized (none has been observed), and a Copilot `429` or
+  `402` takes the generic limit-error failover of §12.4.
+
 ## 6. Dynamic model discovery and the model prefix
 
 The catalog of an OpenAI or Anthropic account is seeded at creation from a small
@@ -2551,7 +2931,8 @@ guess with the answer. The static set stays as the create-time fallback and as
 what an account keeps whenever discovery yields nothing. The preset vendors, the
 OpenAI-compatible ones (§4.4) and native Gemini (§4.5), seed **nothing**: their
 catalog starts empty and is filled by a best-effort discovery at create (when the
-account is created with its key, §6.2) and by the refresh.
+account is created with its key, §6.2) and by the refresh. A GitHub Copilot account
+seeds nothing either; its catalog comes from discovery at connect and on refresh.
 
 Discovery is split like the validation probes (§3.5). One fetcher per credential kind lives
 in `internal/vendorauth` (`discover.go`, `openai_compatible.go` for the
@@ -2570,6 +2951,7 @@ transaction.
 | OpenAI **`api_key`** | `GET https://api.openai.com/v1/models` | ids that look chat-capable (below), plus the OpenAI Decisions models by name (`gpt-6-luna`); the listing has no display name, so the id doubles as one | documented public API |
 | Anthropic **`api_key`** | `GET https://api.anthropic.com/v1/models?limit=1000` with `x-api-key`, `anthropic-version` | every `data[].id` with its `display_name` | documented public API |
 | Anthropic **subscription** | the same URL with `Authorization: Bearer`, `anthropic-beta: oauth-2025-04-20`, `anthropic-version` | as above | reverse-engineered, **VERIFY-LIVE** |
+| GitHub Copilot **subscription** | `GET {api}/models` on the account's validated API host (§3.6) with `Authorization: Bearer <copilot bearer>` and the Copilot editor headers (§4.8), fetched by `vendorauth.DiscoverCopilotModels`; a host outside the allowlist sends nothing and is `unverifiable` | entries whose `capabilities.type` is `chat`, `decisions` or `image`, that list at least one endpoint the gateway serves (`/v1/messages`, `/responses`, `/chat/completions`, `/v1/decisions`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`) and whose `policy.state` is absent or `enabled`; the id, the display name from `name`, and the servable subset of `supported_endpoints` in Copilot's order, stored on the row (§4.8). Embedding models, the legacy models that list no `supported_endpoints` (their wire is unknown) and the WebSocket `ws:/responses` endpoint are dropped; `model_picker_enabled` does not filter (Copilot hides some usable models from its own picker) | reverse-engineered, **live-confirmed** (§10) |
 | **OpenAI-compatible `api_key`** (x.ai, OpenRouter, Kilo, Google, Custom) | `GET {base}{prefix}/models` with `Authorization: Bearer`, the URL composed by the portal from the account's `base_url` and its preset (§4.4) and fetched by `vendorauth.DiscoverOpenAICompatibleModels(modelsURL, key)`, **not** through the provider client | every `data[].id`; display name from `display_name`, else `name` (OpenRouter sends `name`), else the id. For Google a leading `models/` is stripped from the id (and from a display name that was only the id standing in) | the providers' own endpoints, confirmed live 2026-10-10, **VERIFY-LIVE** |
 | **Google (native) `api_key`** (`google_native`) | `GET {base}/v1beta/models?pageSize=1000` with `x-goog-api-key`, the URL composed by the portal from the account's `base_url` and its preset (§4.5), following `nextPageToken` for at most 20 pages, fetched by `vendorauth.DiscoverGeminiModels(modelsURL, key)`, **not** through the provider client | only entries whose `supportedGenerationMethods` contain `generateContent` (the listing also carries embedding and other models); the `models/` resource prefix is stripped from the id (and from a display name that was only the id standing in). A listing still paging after the cap is `unverifiable`, never a truncated catalog | Google's documented endpoint, shape and method vocabulary **VERIFY-LIVE** (§10) |
 
@@ -2750,6 +3132,12 @@ tracked in [Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risk
 The setting is read by `portal.Service` at discovery time, never by the
 resolver, so it needs no cache (§7).
 
+GitHub Copilot has a knob of the same kind: `vendor_copilot_editor_version`, the
+`<vscode>/<copilot-chat>` version pair every Copilot request, exchange, discovery and
+quota pull announces (§4.8). It is read on every use (dispatch included, through the
+portal service), and a stale pair draws Copilot's "please update your client" warning
+rather than hiding models.
+
 ### 6.7 Where an account's models show up
 
 Every listing reads **one** source, `ownVendorAccountModels` (the name
@@ -2784,6 +3172,15 @@ which applies to self-hosted models.
 | **Admin Models management** (`ManageModels`, the admin view of the Models page) | **Not listed — deliberately.** It shows the system's real models, and a vendor model is one principal's own, not something an operator manages for the system. |
 | A **personal** account of another user, a shared account the caller is not provisioned into (or one that is paused, lowered or in no resource group), a shared account the caller's token does not name, or a disabled / `needs_reconnect` account | Never. |
 | A `subscription` account while `vendor_subscriptions_enabled` is off | Never on any row above (the account is kept, and listed again once the switch is back on); its `api_key` siblings are unaffected. The listing reads the same switch as the resolver's skip (§4), from one settings read together with the master flag, and the skip also drops the account's models from the generated-alias vendor-shadow set. |
+
+A **GitHub Copilot** account's rows are listed per row, under the flavors
+`routing.CopilotRowServedFlavors` gives that row (§4.8): a chat model under both chat
+dialects, a decision model under the `decisions` flavor (so `GET /v1/systemone/models`
+offers it; on `GET /api/portal/models` it carries the `decision` flag, and the
+`decision_openai` flag too when it is a `/v1/decisions` row),
+and an image model under `openai_images` with its `image` / `image_edit` flags. A row
+that serves nothing is not listed. As for every vendor account, a new API token sees
+the Copilot models only once its vendor access names the account (§11).
 
 **Groups.** The same source also lists the token's **vendor account groups** (§12.1): for each active
 group the token uses, one entry per usable member (reachable, of the group's vendor, active,
@@ -2993,6 +3390,18 @@ opens a subscription's token set (a further token-rotating operation joins the r
 calling it too); it tests the account's **auth type, not its level**, so it fails
 closed whatever level a stored row claims. An api-key account has no token to rotate:
 the owner and a CM both pass.
+
+**A GitHub Copilot account is never shared.** Copilot seats are licensed per person,
+so its matrix is the `none` column, always. Every raise above `none` is refused with
+`409 vendor_account.not_shareable` (whatever `vendor_subscription_sharing_enabled` says;
+with the sharing master switch off, the switch's own `409` answers first), and its
+**effective** share level is `none` whatever is stored (`effectiveVendorAccountShareLevel`),
+so a share level or a resource-group link written by other means still grants nothing:
+no grant, no co-manager, no member view (defence in depth). The owner-only switches are
+unaffected: the usage opt-in (moot, there are no members) and `allow_overage`
+(`PUT .../allow-overage`, §5.8), which, like decision emulation, is the **owner's** alone
+(a CM, if one could exist, would get `403`, a stranger `404`) and is refused for any
+other vendor with `409 vendor_account.allow_overage_unsupported`.
 
 So **`full` is complete owner-equivalent delegation**: a CM may do everything the owner
 can, the credential, the group and resource-group assignment, the delete and the
@@ -3323,6 +3732,39 @@ reasons are recorded deliberately, not in denial of them
   Both sit as data in the registry (`UsageVia`, `UsagePath`), so a correction is an
   edit of the table and its test
   ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+- **GitHub Copilot is the same experiment, with GitHub's terms.** Using a Copilot
+  subscription outside the clients GitHub endorses is not endorsed by GitHub; the
+  token exchange, the quota endpoint and the API host are undocumented; and the client
+  identity is **borrowed** (the VS Code Copilot client id, because the exchange refuses
+  other OAuth apps). It therefore sits on the subscription path with its switches and
+  needs no flag of its own, the portal shows a Copilot-specific experimental notice, and
+  the account is personal by construction: a seat is licensed per person, so a Copilot
+  account can never be shared (§8.1). The gateway never sets a header to make a request
+  look cheaper than it is (`X-Initiator` is read off the request, §4.8). Every
+  reverse-engineered value (client id, exchange and quota URLs, the `404` "no seat"
+  reading, the editor headers and their default versions, the servable endpoint list,
+  the `copilot_usage` shape and its unit) is in `constants.go` or mirrored in the
+  resolver's literals (`internal/routing/vendor_copilot.go`, pinned against drift by a
+  portal test), marked VERIFY-LIVE. Because the client id is VS Code's own, revoking the
+  gateway's grant on github.com would also sign the user's VS Code out of Copilot.
+  **Verified live** on one Business seat (2026-12-13): the device flow, the token
+  import, discovery with display names, the quota pull (credits, reset date, overage
+  permitted), Claude Code against a Claude model (Messages passthrough, a tool call,
+  cache reads), Claude Code against GPT and Gemini models (translate, tool calls), Codex
+  against `gpt-5.3-codex` (Responses passthrough, a shell tool), the portal chat, the
+  stream hygiene, the stated cost per request, both decision endpoints in both
+  directions, and image generation and edit. **Not verified live:** a forced
+  re-exchange after the bearer expired, `needs_reconnect` after a revoked grant (not
+  tried, for the reason above; both are covered by unit tests), the `allow_overage`
+  behavior at exhaustion, the `policy.state` values other than `enabled` and absent,
+  whether GitHub meters anything by `X-Initiator`, and the agreement of the credits the
+  gateway records with GitHub's own counter: over one day GitHub reported 16 credits
+  used where the gateway had recorded about 19 to 20, an open observation (possibly
+  reporting lag), so the gateway's figure is not claimed to match GitHub's. Known
+  limitations: an answer or event larger than the 16 MiB hold reaches the client with
+  its `copilot_usage` and records no stated cost, so an images request for many large
+  images can escape the cost limits (§4.8); an image-edit mask the `sd-server`
+  conversion refuses is refused for Copilot too; decision answers state no cost.
 - **Single-process assumptions.** The pending-connect state (PKCE verifier/state
   and the device-code pending entry), the per-account refresh lock and the
   per-account model-write lock (§6.4) are all **in-process**: a gateway restart
@@ -3354,7 +3796,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-135-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-136-migrations)):
 
 ```json
 { "all": false,

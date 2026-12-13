@@ -5415,7 +5415,7 @@ paths:
       - { name: id, in: path, required: true, schema: { type: string } }
     post:
       tags: [portal]
-      summary: Start the OpenAI-only device-code login (returns user_code)
+      summary: Start a device-code login, OpenAI's or GitHub Copilot's (returns user_code and verification_url)
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -5738,6 +5738,48 @@ paths:
             The Error envelope: vendor_account.decision_emulation_unsupported (not
             an OpenAI subscription account), or vendor_accounts.module_disabled
             while the module flag is off.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/portal/vendor-accounts/{id}/allow-overage:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Set the owner's opt-in to let a GitHub Copilot account serve into billed overage
+      description: >
+        Body {enabled}. In this order: 400 request.invalid_json for a
+        malformed body; 409 vendor_accounts.module_disabled while the
+        vendor-accounts module flag is off; the owner only - 404
+        vendor_account.not_found for a stranger and an unknown id, 403
+        vendor_account.forbidden for a caller who can see the account but is
+        not its owner; 400 request.invalid_json for a body without enabled;
+        409 vendor_account.allow_overage_unsupported for an account that is
+        not a GitHub Copilot account (nothing is written); 500
+        vendor_account.allow_overage_failed on a store failure. Default off:
+        the router then skips a Copilot account whose included AI credits are
+        used up until its reset date. With it on the account keeps serving
+        while GitHub permits overage.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VendorAccountAllowOverageRequest' }
+      responses:
+        '200':
+          description: The credential-free management view with the new opt-in
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VendorAccount' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >
+            The Error envelope: vendor_account.allow_overage_unsupported (not a
+            GitHub Copilot account), or vendor_accounts.module_disabled while
+            the module flag is off.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6160,6 +6202,11 @@ paths:
       validation error. While the master switch is off the share-level,
       management-group and resource-group endpoints are a 409
       vendor_accounts.sharing_disabled and every account behaves as personal.
+      They also include the string vendor_copilot_editor_version, the
+      <vscode>/<copilot-chat> version pair GitHub Copilot requests announce
+      (empty = the built-in defaults 1.150.0/0.78.0; an omitted or null PUT
+      value keeps the stored one, blank resets it; a malformed value is a 400
+      system.vendor_copilot_editor_version_invalid).
     get:
       tags: [system]
       summary: System-wide settings (SMTP, NetBird, certificate gates, currency, …)
@@ -8384,6 +8431,12 @@ components:
       required: [enabled]
       properties:
         enabled: { type: boolean, description: "Whether members may see the account's usage." }
+    VendorAccountAllowOverageRequest:
+      type: object
+      description: portal.SetVendorAccountAllowOverageRequest.
+      required: [enabled]
+      properties:
+        enabled: { type: boolean, description: 'Whether a GitHub Copilot account may keep serving into billed overage once its included AI credits are used up.' }
     VendorAccountDecisionEmulationRequest:
       type: object
       description: portal.SetVendorAccountDecisionEmulationRequest.
@@ -8503,10 +8556,13 @@ components:
         upstream_model and the two timestamps. share_usage_with_members is
         carried (the account's actual value); usage is added to the member view
         only when it is true, and is omitted otherwise.
-      required: [id, vendor, auth_type, name, status, model_prefix, base_url, api_key_set, subscription_connected, models, created_at, updated_at, share_level, admin_groups, system_group_id, system_group_name, is_owner, shared_by, share_usage_with_members, decision_emulation]
+      required: [id, vendor, auth_type, name, status, model_prefix, base_url, api_key_set, subscription_connected, models, created_at, updated_at, share_level, admin_groups, system_group_id, system_group_name, is_owner, shared_by, share_usage_with_members, decision_emulation, allow_overage]
       properties:
         id: { type: string, description: 'va_-prefixed, random hex.' }
-        vendor: { type: string, enum: [openai, anthropic, xai, openrouter, kilo, google, google_native, openai_compatible] }
+        vendor:
+          type: string
+          enum: [openai, anthropic, github_copilot, xai, openrouter, kilo, google, google_native, openai_compatible]
+          description: github_copilot is subscription only and never shared.
         auth_type: { type: string, enum: [api_key, subscription] }
         name: { type: string }
         status:
@@ -8562,6 +8618,13 @@ components:
             The owner's opt-in to decision emulation (PUT .../decision-emulation),
             only ever true on an OpenAI subscription account. Management view
             only; the member view reads false.
+        allow_overage:
+          type: boolean
+          description: >
+            The owner's overage opt-in (PUT .../allow-overage), only ever true on
+            a GitHub Copilot account; default false. With it on the account keeps
+            serving once its included AI credits are used up, where GitHub
+            permits billed overage.
         shared_by:
           type: string
           description: >
@@ -8578,7 +8641,9 @@ components:
         spend control and credit state ride along as the spend_* fields and
         credit_status, and so does an OpenRouter key's USD limit (spend_unit
         USD; a key without a cap reads credit_status unlimited). A Kilo
-        balance rides in credit_balance. Every field is always on the wire, with an unknown one
+        balance rides in credit_balance. A GitHub Copilot account's AI-credit
+        allowance rides in the spend_* fields with spend_unit credits, and its
+        overage state in overage and overage_used. Every field is always on the wire, with an unknown one
         reading -1 (a percent), null (a time) or "" (a string), never a
         fabricated 0. A client shows only the limits it knows (a -1 window is
         hidden, not drawn as zero).
@@ -8598,6 +8663,13 @@ components:
           type: string
           enum: ['', unlimited, has_credits, none]
           description: The credit state the vendor's credit flags report; empty = unknown.
+        overage:
+          type: string
+          enum: ['', permitted, not_permitted]
+          description: Whether GitHub permits billed overage on a GitHub Copilot account; empty = unknown (every other vendor).
+        overage_used:
+          type: string
+          description: GitHub Copilot's overage count as decimal text; empty = unknown.
         updated_at: { type: string, format: date-time }
     VendorUsageRefreshResult:
       type: object
@@ -8619,9 +8691,9 @@ components:
             usable could be had (no usable token or no api key set, vendor
             unreachable or unusable answer, snapshot not storable); the stored
             snapshot was kept; says nothing about the credential. unsupported -
-            the account has no active usage pull (only an OpenAI subscription
-            and an OpenRouter or Kilo api key have one); no credential was
-            opened.
+            the account has no active usage pull (only an OpenAI, Anthropic or
+            GitHub Copilot subscription and an OpenRouter or Kilo api key have
+            one); no credential was opened.
         detail:
           type: string
           description: Short English phrase (what happened, or why nothing was pulled). Never a credential or vendor text; key off status, not this.
@@ -8721,7 +8793,10 @@ components:
       description: portal.CreateVendorAccountRequest.
       required: [vendor, auth_type, name]
       properties:
-        vendor: { type: string, enum: [openai, anthropic, xai, openrouter, kilo, google, google_native, openai_compatible] }
+        vendor:
+          type: string
+          enum: [openai, anthropic, github_copilot, xai, openrouter, kilo, google, google_native, openai_compatible]
+          description: github_copilot accepts auth_type subscription only (400 vendor_account.auth_type_invalid otherwise).
         auth_type: { type: string, enum: [api_key, subscription] }
         name: { type: string }
         status:
@@ -8806,10 +8881,12 @@ components:
       properties:
         status:
           type: string
-          enum: [valid, invalid, unverifiable]
+          enum: [valid, invalid, no_seat, unverifiable]
           description: >
             valid - the vendor accepted the credential. invalid - it was
-            definitively rejected (HTTP 401). unverifiable - no clean answer
+            definitively rejected (HTTP 401; for GitHub Copilot 401 or 403).
+            no_seat - GitHub Copilot only: the GitHub token is accepted but its
+            account has no Copilot seat (the token exchange answered 404). unverifiable - no clean answer
             (vendor unreachable, rate-limited or unexpected) or nothing to test
             (no API key set, subscription not connected, access token expired but
             refreshable); says nothing about the credential.
