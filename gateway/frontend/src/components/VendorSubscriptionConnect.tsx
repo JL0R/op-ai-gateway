@@ -191,6 +191,9 @@ export function VendorSubscriptionConnect({
   // still waiting (remounting runs its cleanup) instead of racing it.
   const [connectEpoch, setConnectEpoch] = useState(0);
 
+  // GitHub Copilot: device flow and a GitHub-token import only -- no browser code paste
+  // (the backend answers 400 vendor_account.code_flow_unsupported), no credential file.
+  const copilot = account.vendor === 'github_copilot';
   const connection = connectionBadge(t, account);
   const connected = account.subscription_connected;
 
@@ -335,75 +338,82 @@ export function VendorSubscriptionConnect({
         </Typography>
       )}
 
-      <Divider sx={{ my: 2.5 }} />
+      {!copilot && (
+        <>
+          <Divider sx={{ my: 2.5 }} />
 
-      <Box component="section" aria-labelledby="vendor-connect-browser-heading">
-        <Typography component="h3" variant="subtitle1" id="vendor-connect-browser-heading">
-          {t.vendorConnectBrowserTitle}
-        </Typography>
-        <Typography color="text.secondary" variant="body2" sx={{ mb: 2 }}>
-          {t.vendorConnectBrowserIntro}
-        </Typography>
-        <Box sx={FORM_GRID_SX}>
-          <Box>
-            <Button
-              type="button"
-              variant={authorizeUrl === '' ? 'contained' : 'outlined'}
-              disabled={busy !== ''}
-              onClick={() => void beginConnect()}
-            >
-              {authorizeUrl === '' ? t.vendorConnectBeginAction : t.vendorConnectBeginAgainAction}
-            </Button>
-          </Box>
-          {authorizeUrl !== '' && (
-            <>
+          <Box component="section" aria-labelledby="vendor-connect-browser-heading">
+            <Typography component="h3" variant="subtitle1" id="vendor-connect-browser-heading">
+              {t.vendorConnectBrowserTitle}
+            </Typography>
+            <Typography color="text.secondary" variant="body2" sx={{ mb: 2 }}>
+              {t.vendorConnectBrowserIntro}
+            </Typography>
+            <Box sx={FORM_GRID_SX}>
               <Box>
-                <Typography component="h4" variant="subtitle2">
-                  {t.vendorConnectStepOpen}
-                </Typography>
-                <Typography color="text.secondary" variant="body2" sx={{ mb: 1 }}>
-                  {t.vendorConnectStepOpenNote}
-                </Typography>
                 <Button
                   type="button"
-                  variant="contained"
-                  onClick={() => window.open(authorizeUrl, '_blank', 'noopener')}
+                  variant={authorizeUrl === '' ? 'contained' : 'outlined'}
+                  disabled={busy !== ''}
+                  onClick={() => void beginConnect()}
                 >
-                  {t.vendorConnectOpenLogin}
+                  {authorizeUrl === ''
+                    ? t.vendorConnectBeginAction
+                    : t.vendorConnectBeginAgainAction}
                 </Button>
               </Box>
-              <Box component="form" onSubmit={completeConnect} sx={FORM_GRID_SX}>
-                <Box>
-                  <Typography component="h4" variant="subtitle2" sx={{ mb: 1 }}>
-                    {t.vendorConnectStepPaste}
-                  </Typography>
-                  <Field
-                    id="vendor-account-connect-code"
-                    label={t.vendorConnectCodeLabel}
-                    value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                    autoComplete="off"
-                    helperText={t.vendorConnectCodeNote}
-                    required
-                  />
-                </Box>
-                <Box>
-                  <Button
-                    type="submit"
-                    variant="contained"
-                    disabled={busy !== '' || code.trim() === ''}
-                  >
-                    {t.vendorConnectCompleteAction}
-                  </Button>
-                </Box>
-              </Box>
-            </>
-          )}
-        </Box>
-      </Box>
+              {authorizeUrl !== '' && (
+                <>
+                  <Box>
+                    <Typography component="h4" variant="subtitle2">
+                      {t.vendorConnectStepOpen}
+                    </Typography>
+                    <Typography color="text.secondary" variant="body2" sx={{ mb: 1 }}>
+                      {t.vendorConnectStepOpenNote}
+                    </Typography>
+                    <Button
+                      type="button"
+                      variant="contained"
+                      onClick={() => window.open(authorizeUrl, '_blank', 'noopener')}
+                    >
+                      {t.vendorConnectOpenLogin}
+                    </Button>
+                  </Box>
+                  <Box component="form" onSubmit={completeConnect} sx={FORM_GRID_SX}>
+                    <Box>
+                      <Typography component="h4" variant="subtitle2" sx={{ mb: 1 }}>
+                        {t.vendorConnectStepPaste}
+                      </Typography>
+                      <Field
+                        id="vendor-account-connect-code"
+                        label={t.vendorConnectCodeLabel}
+                        value={code}
+                        onChange={(e) => setCode(e.target.value)}
+                        autoComplete="off"
+                        helperText={t.vendorConnectCodeNote}
+                        required
+                      />
+                    </Box>
+                    <Box>
+                      <Button
+                        type="submit"
+                        variant="contained"
+                        disabled={busy !== '' || code.trim() === ''}
+                      >
+                        {t.vendorConnectCompleteAction}
+                      </Button>
+                    </Box>
+                  </Box>
+                </>
+              )}
+            </Box>
+          </Box>
+        </>
+      )}
 
-      {/* The device-code flow is OpenAI-only: Anthropic offers no device login. */}
-      {account.vendor === 'openai' && (
+      {/* The device-code flow is OpenAI and GitHub Copilot only: Anthropic offers no
+          device login. */}
+      {(account.vendor === 'openai' || copilot) && (
         <>
           <Divider sx={{ my: 2.5 }} />
           <VendorDeviceConnect
@@ -436,81 +446,97 @@ export function VendorSubscriptionConnect({
             aria-controls="vendor-connect-guide-content"
             id="vendor-connect-guide-header"
           >
-            <Typography variant="subtitle2">{t.vendorConnectGuideTitle}</Typography>
+            <Typography variant="subtitle2">
+              {copilot ? t.vendorConnectCopilotGuideTitle : t.vendorConnectGuideTitle}
+            </Typography>
           </AccordionSummary>
           <AccordionDetails id="vendor-connect-guide-content">
-            <Typography component="h4" variant="subtitle2">
-              {t.vendorConnectGuideClaudeTitle}
-            </Typography>
-            <Typography color="text.secondary" variant="body2" sx={{ mb: 1.5 }}>
-              {t.vendorConnectGuideClaudeBody}
-            </Typography>
-            <Typography component="h4" variant="subtitle2">
-              {t.vendorConnectGuideCodexTitle}
-            </Typography>
-            <Typography color="text.secondary" variant="body2">
-              {t.vendorConnectGuideCodexBody}
-            </Typography>
+            {copilot ? (
+              <Typography color="text.secondary" variant="body2">
+                {t.vendorConnectCopilotGuideBody}
+              </Typography>
+            ) : (
+              <>
+                <Typography component="h4" variant="subtitle2">
+                  {t.vendorConnectGuideClaudeTitle}
+                </Typography>
+                <Typography color="text.secondary" variant="body2" sx={{ mb: 1.5 }}>
+                  {t.vendorConnectGuideClaudeBody}
+                </Typography>
+                <Typography component="h4" variant="subtitle2">
+                  {t.vendorConnectGuideCodexTitle}
+                </Typography>
+                <Typography color="text.secondary" variant="body2">
+                  {t.vendorConnectGuideCodexBody}
+                </Typography>
+              </>
+            )}
           </AccordionDetails>
         </Accordion>
-        <Box sx={{ ...FORM_GRID_SX, mb: 2 }}>
-          <Box>
-            <Button
-              type="button"
-              variant="outlined"
-              startIcon={<UploadFileIcon />}
-              disabled={busy !== ''}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              {t.vendorConnectFileAction}
-            </Button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json,application/json"
-              hidden
-              tabIndex={-1}
-              aria-label={t.vendorConnectFileAction}
-              onChange={(event) => void importFile(event)}
-            />
-            <Typography color="text.secondary" variant="body2" sx={{ mt: 1 }}>
-              {t.vendorConnectFileNote}
+        {!copilot && (
+          <Box sx={{ ...FORM_GRID_SX, mb: 2 }}>
+            <Box>
+              <Button
+                type="button"
+                variant="outlined"
+                startIcon={<UploadFileIcon />}
+                disabled={busy !== ''}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {t.vendorConnectFileAction}
+              </Button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                hidden
+                tabIndex={-1}
+                aria-label={t.vendorConnectFileAction}
+                onChange={(event) => void importFile(event)}
+              />
+              <Typography color="text.secondary" variant="body2" sx={{ mt: 1 }}>
+                {t.vendorConnectFileNote}
+              </Typography>
+            </Box>
+            {fileError !== '' && <Alert severity="error">{fileError}</Alert>}
+            <Typography color="text.secondary" variant="body2">
+              {t.vendorConnectManualHint}
             </Typography>
           </Box>
-          {fileError !== '' && <Alert severity="error">{fileError}</Alert>}
-          <Typography color="text.secondary" variant="body2">
-            {t.vendorConnectManualHint}
-          </Typography>
-        </Box>
+        )}
         <Box component="form" onSubmit={submitImport} sx={FORM_GRID_SX}>
           <Field
             id="vendor-account-connect-access-token"
             type="password"
-            label={t.vendorConnectAccessTokenLabel}
+            label={copilot ? t.vendorConnectCopilotTokenLabel : t.vendorConnectAccessTokenLabel}
             value={accessToken}
             onChange={(e) => setAccessToken(e.target.value)}
             autoComplete="new-password"
             required
           />
-          <Field
-            id="vendor-account-connect-refresh-token"
-            type="password"
-            label={t.vendorConnectRefreshTokenLabel}
-            value={refreshToken}
-            onChange={(e) => setRefreshToken(e.target.value)}
-            autoComplete="new-password"
-          />
-          <TextField
-            id="vendor-account-connect-expires-at"
-            type="datetime-local"
-            size="small"
-            fullWidth
-            label={t.vendorConnectExpiresAtLabel}
-            value={expiresAt}
-            onChange={(e) => setExpiresAt(e.target.value)}
-            helperText={t.vendorConnectExpiresAtNote}
-            slotProps={{ inputLabel: { shrink: true } }}
-          />
+          {!copilot && (
+            <>
+              <Field
+                id="vendor-account-connect-refresh-token"
+                type="password"
+                label={t.vendorConnectRefreshTokenLabel}
+                value={refreshToken}
+                onChange={(e) => setRefreshToken(e.target.value)}
+                autoComplete="new-password"
+              />
+              <TextField
+                id="vendor-account-connect-expires-at"
+                type="datetime-local"
+                size="small"
+                fullWidth
+                label={t.vendorConnectExpiresAtLabel}
+                value={expiresAt}
+                onChange={(e) => setExpiresAt(e.target.value)}
+                helperText={t.vendorConnectExpiresAtNote}
+                slotProps={{ inputLabel: { shrink: true } }}
+              />
+            </>
+          )}
           <Box>
             <Button
               type="submit"

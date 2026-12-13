@@ -272,6 +272,15 @@ describe('formatPortalError', () => {
   // server's English text, in both locales.
   it.each([
     [400, 'vendor_account.model_prefix_invalid', 'errorVendorAccountModelPrefixInvalid'],
+    [409, 'vendor_account.not_shareable', 'errorVendorAccountNotShareable'],
+    [400, 'vendor_account.connect_no_copilot_seat', 'errorVendorAccountConnectNoCopilotSeat'],
+    [400, 'vendor_account.code_flow_unsupported', 'errorVendorAccountCodeFlowUnsupported'],
+    [409, 'vendor_account.allow_overage_unsupported', 'errorVendorAccountAllowOverageUnsupported'],
+    [
+      400,
+      'system.vendor_copilot_editor_version_invalid',
+      'errorSystemVendorCopilotEditorVersionInvalid',
+    ],
     [400, 'vendor_account.base_url_required', 'errorVendorAccountBaseUrlRequired'],
     [400, 'vendor_account.base_url_invalid', 'errorVendorAccountBaseUrlInvalid'],
     [409, 'vendor_account.credential_unreadable', 'errorVendorAccountCredentialUnreadable'],
@@ -1113,6 +1122,10 @@ describe('errorLabelByCode (whole-map invariants)', () => {
     'vendor_account.admin_group_parent_mismatch',
     'vendor_account.root_mismatch',
     'vendor_account.not_shared',
+    'vendor_account.not_shareable',
+    'vendor_account.connect_no_copilot_seat',
+    'vendor_account.code_flow_unsupported',
+    'vendor_account.allow_overage_unsupported',
   ] as const;
 
   it('carries every vendor-account refusal code, by its exact wire string', () => {

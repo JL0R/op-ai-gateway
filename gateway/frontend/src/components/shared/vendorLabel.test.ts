@@ -20,10 +20,15 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The provider kind vendor_gemini, derived to its segment by vendorServerLabel.
       ['gemini', t.vendorGoogleNative],
       ['openai_compatible', t.vendorOpenAICompatible],
+      ['github_copilot', t.vendorGitHubCopilot],
     ])('labels %s with its localized name', (vendor, label) => {
       expect(vendorLabel(t, vendor)).toBe(label);
       expect(label).not.toBe(vendor);
       expect(label.length).toBeGreaterThan(0);
+    });
+
+    it('names GitHub Copilot as such in both locales', () => {
+      expect(vendorLabel(t, 'github_copilot')).toBe('GitHub Copilot');
     });
 
     it('shows an unknown vendor as sent', () => {

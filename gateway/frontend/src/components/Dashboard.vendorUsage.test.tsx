@@ -93,6 +93,7 @@ function makeAccount(overrides: Partial<VendorAccount> = {}): VendorAccount {
     shared_by: '',
     share_usage_with_members: false,
     decision_emulation: false,
+    allow_overage: false,
     ...overrides,
   };
 }

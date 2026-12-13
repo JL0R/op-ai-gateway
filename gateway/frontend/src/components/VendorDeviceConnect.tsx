@@ -197,7 +197,9 @@ export function VendorDeviceConnect({
         {t.vendorConnectDeviceTitle}
       </Typography>
       <Typography color="text.secondary" variant="body2" sx={{ mb: 2 }}>
-        {t.vendorConnectDeviceIntro}
+        {account.vendor === 'github_copilot'
+          ? t.vendorConnectDeviceIntroCopilot
+          : t.vendorConnectDeviceIntro}
       </Typography>
       {timedOut && (
         <Alert severity="warning" sx={{ mb: 2 }}>

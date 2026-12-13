@@ -25,6 +25,10 @@ function verdictPresentation(
       return { severity: 'success', headline: t.vendorCheckValid };
     case 'invalid':
       return { severity: 'error', headline: t.vendorCheckInvalid };
+    // GitHub Copilot: the login works but the account has no seat. Its own error
+    // verdict, never read as valid or as an unverifiable check.
+    case 'no_seat':
+      return { severity: 'error', headline: t.vendorCheckNoSeat };
     default:
       return { severity: 'info', headline: t.vendorCheckUnverifiable };
   }

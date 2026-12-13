@@ -144,6 +144,11 @@ export type SystemSettings = {
   // characters of letters, digits and "._+-", starting with a digit (anything
   // else is a 400 system.vendor_openai_codex_client_version_invalid).
   vendor_openai_codex_client_version: string;
+  // The "<vscode>/<copilot-chat>" version pair every GitHub Copilot request announces
+  // (for example "1.150.0/0.77.0"); "" = the built-in defaults. Valid: both parts
+  // version-shaped, at most 64 characters in all (anything else is a 400
+  // system.vendor_copilot_editor_version_invalid).
+  vendor_copilot_editor_version: string;
   // Energy-attribution defaults (purely additive — no engine consumes these
   // yet; a later phase falls back to them when a per-mapping/per-server value
   // is unknown). All default 0 = "unset / no default".
@@ -579,6 +584,8 @@ export function systemApi(fetcher: Fetcher) {
       vendor_account_routing_mode?: VendorAccountRoutingMode;
       // Omitted keeps the stored value, "" resets to the built-in default.
       vendor_openai_codex_client_version?: string;
+      // Omitted keeps the stored value, "" resets to the built-in defaults.
+      vendor_copilot_editor_version?: string;
       // Energy-attribution defaults (0 resets to "unset / no default").
       energy_default_price_per_kwh?: number;
       energy_default_pue?: number;

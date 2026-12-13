@@ -73,7 +73,12 @@ type VendorAccountUsageDTO struct {
 	SpendUsedPct    float64    `json:"spend_used_pct"`
 	SpendResetAt    *time.Time `json:"spend_reset_at"`
 	CreditStatus    string     `json:"credit_status"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// Overage / OverageUsed are GitHub Copilot's: whether the vendor permits billed
+	// overage ("permitted" | "not_permitted" | "" = unknown) and its consumption as
+	// the vendor's decimal text ("" = unknown).
+	Overage     string    `json:"overage"`
+	OverageUsed string    `json:"overage_used"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // VendorAccountDTO is the portal view of a routing.VendorAccount. It carries NO
@@ -455,6 +460,8 @@ func (s *Service) vendorAccountUsageDTO(ctx context.Context, accountID string) (
 		SpendUsedPct:    usage.SpendUsedPct,
 		SpendResetAt:    usage.SpendResetAt,
 		CreditStatus:    usage.CreditStatus,
+		Overage:         usage.Overage,
+		OverageUsed:     usage.OverageUsed,
 		UpdatedAt:       usage.UpdatedAt,
 	}, nil
 }

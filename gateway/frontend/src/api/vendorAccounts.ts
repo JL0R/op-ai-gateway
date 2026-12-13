@@ -46,7 +46,9 @@ export type VendorAccountVendor =
   | 'kilo'
   | 'google'
   | 'google_native'
-  | 'openai_compatible';
+  | 'openai_compatible'
+  // Subscription-only (a personal Copilot seat, never shareable).
+  | 'github_copilot';
 export type VendorAccountAuthType = 'api_key' | 'subscription';
 // needs_reconnect is system-managed (a failed subscription token refresh); a
 // user can only ever set active or disabled.
@@ -99,6 +101,11 @@ export type VendorAccountUsage = {
   spend_used_pct: number;
   spend_reset_at: string | null;
   credit_status: string;
+  // GitHub Copilot: whether the vendor permits billed overage ("permitted" |
+  // "not_permitted" | "" = unknown) and what has been consumed (decimal text, ""
+  // = unknown). Absent on a response from a backend that predates them.
+  overage?: string;
+  overage_used?: string;
   updated_at: string;
 };
 
@@ -161,6 +168,10 @@ export type VendorAccount = {
   // subscription account by emulation on its chat model. Management views carry
   // the stored value; member views read false.
   decision_emulation: boolean;
+  // The owner's switch (GitHub Copilot only) to keep routing to the account after
+  // its included credits are used up, where GitHub permits billed overage. Default
+  // off; management views carry the stored value, member views read false.
+  allow_overage: boolean;
 };
 
 // The usable-account picker response. Unavailable IDs are still reachable but
@@ -253,7 +264,9 @@ export type VendorAccountDeviceConnectPoll = { connected: boolean };
 // status and error code, or what was missing), token-free by construction: a
 // technical aid for the user, not a message to localize. checked_at is an
 // RFC 3339 instant.
-export type VendorConnectionStatus = 'valid' | 'invalid' | 'unverifiable';
+// `no_seat` (GitHub Copilot): the GitHub login works but the account has no Copilot
+// seat; an error-ish verdict of its own, never read as valid.
+export type VendorConnectionStatus = 'valid' | 'invalid' | 'unverifiable' | 'no_seat';
 export type VendorConnectionCheck = {
   status: VendorConnectionStatus;
   detail: string;
@@ -558,6 +571,15 @@ export function vendorAccountsApi(fetcher: Fetcher) {
       request<VendorAccount>(
         fetcher,
         `/api/portal/vendor-accounts/${encodeURIComponent(id)}/decision-emulation`,
+        { method: 'PUT', body: { enabled } },
+      ),
+    // Turns the owner's allow-overage switch (GitHub Copilot only) on or off
+    // (PUT .../allow-overage). Owner only; any other vendor is a 409
+    // vendor_account.allow_overage_unsupported.
+    setVendorAccountAllowOverage: (id: string, enabled: boolean) =>
+      request<VendorAccount>(
+        fetcher,
+        `/api/portal/vendor-accounts/${encodeURIComponent(id)}/allow-overage`,
         { method: 'PUT', body: { enabled } },
       ),
     // Replaces the management groups of an account that is already shared (PUT

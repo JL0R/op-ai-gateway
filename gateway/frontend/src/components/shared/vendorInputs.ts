@@ -62,6 +62,26 @@ export function isValidCodexClientVersion(raw: string): boolean {
   return version.length <= CODEX_CLIENT_VERSION_MAX_LENGTH && CODEX_CLIENT_VERSION.test(version);
 }
 
+/** The most characters of a Copilot editor-version pair (portal.maxVendorCopilotEditorVersionLen). */
+export const COPILOT_EDITOR_VERSION_MAX_LENGTH = 64;
+
+/**
+ * Whether `raw` is an acceptable Copilot editor-version pair
+ * "<vscode>/<copilot-chat>": blank (the built-in defaults), or at most
+ * COPILOT_EDITOR_VERSION_MAX_LENGTH characters made of exactly two version-shaped
+ * parts (see isValidCodexClientVersion) around one slash. Judged on the trimmed
+ * value, like the backend; SHAPE only.
+ */
+export function isValidCopilotEditorVersion(raw: string): boolean {
+  const pair = raw.trim();
+  if (pair === '') return true;
+  if (pair.length > COPILOT_EDITOR_VERSION_MAX_LENGTH) return false;
+  const parts = pair.split('/');
+  return (
+    parts.length === 2 && parts.every((part) => part !== '' && CODEX_CLIENT_VERSION.test(part))
+  );
+}
+
 // ASCII control characters and the space: Go's url.Parse refuses control bytes
 // outright and the backend screens the raw text for a space, whereas the
 // browser's URL parser silently strips or encodes them.

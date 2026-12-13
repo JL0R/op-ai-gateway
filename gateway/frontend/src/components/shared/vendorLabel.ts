@@ -10,6 +10,8 @@ export function vendorLabel(t: Translation, vendor: string): string {
       return t.vendorOpenAI;
     case 'anthropic':
       return t.vendorAnthropic;
+    case 'github_copilot':
+      return t.vendorGitHubCopilot;
     case 'xai':
       return t.vendorXAI;
     case 'openrouter':

@@ -3793,6 +3793,18 @@ const de = {
   tokenDecisionsEmulation: 'Entscheidungen per Emulation beantworten',
   tokenDecisionsEmulationHint:
     'Erlaubt, dass die Entscheidungsanfragen dieses Tokens auf einem Konto, dessen Besitzer es zulässt, per Emulation beantwortet werden. Die Antworten sind als emuliert gekennzeichnet.',
+  vendorCopilotNoticeTitle: 'GitHub Copilot ist experimentell',
+  vendorCopilotNoticeBody:
+    'Das Gateway nutzt die interne Copilot-API von GitHub wie VS Code. Das kann ohne Vorwarnung aufhören zu funktionieren und gegen die Nutzungsbedingungen von GitHub verstoßen. Der Platz ist persönlich und wird über das Gateway nie geteilt; kostenpflichtiger Mehrverbrauch entsteht nur, wenn der Besitzer ihn einschaltet.',
+  vendorAccountCopilotAuthNote:
+    'GitHub Copilot wird immer über ein Abonnement (GitHub-Anmeldung) verbunden.',
+  vendorAccountCopilotNotShareable:
+    'Dieser GitHub-Copilot-Platz ist persönlich und kann nicht geteilt werden.',
+  vendorAccountAllowOverageTitle: 'Mehrverbrauch',
+  vendorAccountAllowOverageLabel: 'Kostenpflichtigen Mehrverbrauch erlauben',
+  vendorAccountAllowOverageHelp:
+    'Ist das Kontingent des Platzes aufgebraucht, wird das Konto nur weiter genutzt, wenn dies eingeschaltet ist und GitHub Mehrverbrauch erlaubt. Dafür kann GitHub Kosten berechnen.',
+  vendorAccountAllowOverageSaved: 'Einstellung gespeichert.',
   vendorAccountDecisionEmulationTitle: 'Entscheidungs-Emulation',
   vendorAccountDecisionEmulationLabel: 'Entscheidungen per Chat-Modell emulieren',
   vendorAccountDecisionEmulationHelp:
@@ -4019,6 +4031,7 @@ const de = {
   vendorCostMethodApiPrice: 'Preis laut Preisliste',
   vendorCostMethodLearned: 'Geschätzt (aus Kontingent gelernt)',
   vendorCostMethodFallbackLearned: 'Geschätzt (Ersatz-Lernwert)',
+  vendorCostMethodStated: 'Vom Anbieter angegeben (exakt)',
   vendorCostMethodManual: 'Manuell festgelegt',
   activityCostBreakdown: (energy: string, vendor: string) => `Strom ${energy} · Anbieter ${vendor}`,
   activityGroupBy: 'Gruppieren nach',
@@ -4360,6 +4373,7 @@ const de = {
   vendorOpenRouter: 'OpenRouter',
   vendorKilo: 'Kilo Gateway',
   vendorGoogle: 'Google Gemini',
+  vendorGitHubCopilot: 'GitHub Copilot',
   vendorGoogleNative: 'Google Gemini (nativ)',
   vendorOpenAICompatible: 'Benutzerdefiniert (OpenAI-kompatibel)',
   vendorAuthApiKey: 'API-Schlüssel',
@@ -4540,6 +4554,10 @@ const de = {
   vendorConnectGuideClaudeBody:
     'Datei ~/.claude/.credentials.json, Feld claudeAiOauth.accessToken. Unter macOS alternativ der Schlüsselbund-Eintrag „Claude Code-credentials“. Ein langlebiges Token erzeugt der Befehl claude setup-token.',
   vendorConnectGuideCodexTitle: 'Codex',
+  vendorConnectCopilotGuideTitle: 'Wo finde ich einen GitHub-Token?',
+  vendorConnectCopilotGuideBody:
+    'Einen GitHub-OAuth-Token (gho_…) eines Kontos mit Copilot-Platz. Einfacher ist die Anmeldung per Gerätecode oben. Der Token wird nie angezeigt und nie an Clients weitergegeben.',
+  vendorConnectCopilotTokenLabel: 'GitHub-Token',
   vendorConnectGuideCodexBody: 'Datei ~/.codex/auth.json, Feld tokens.access_token.',
   vendorConnectFileAction: 'auth.json / .credentials.json hochladen',
   vendorConnectFileNote:
@@ -4565,6 +4583,8 @@ const de = {
   vendorConnectFileErrorCodexNoAccessToken:
     'Diese auth.json enthält kein tokens.access_token. In Codex mit ChatGPT anmelden, damit die auth.json ein access_token enthält; ein reiner API-Schlüssel lässt sich nicht importieren.',
   vendorConnectDeviceTitle: 'Device-Code',
+  vendorConnectDeviceIntroCopilot:
+    'Melden Sie sich mit Ihrem GitHub-Konto an: Sie erhalten einen Code, geben ihn auf github.com ein und bestätigen. Das Konto braucht einen Copilot-Platz.',
   vendorConnectDeviceIntro:
     'Nur für OpenAI. Einen kurzen Code auf der Seite des Anbieters eingeben; die Verbindung schließt sich danach hier automatisch ab. Funktioniert auch bei einem entfernten Gateway.',
   vendorConnectDeviceStartAction: 'Device-Code starten',
@@ -4613,6 +4633,10 @@ const de = {
   vendorUsageSpendUsed: (used: string, unit: string) => `${used} ${unit} genutzt`,
   vendorUsageSpendLimit: (limit: string, unit: string) => `Limit: ${limit} ${unit}`,
   vendorUsageUnlimited: 'Unbegrenzt',
+  vendorUsageAiCredits: 'KI-Credits',
+  vendorUsageOveragePermitted: 'Mehrverbrauch: vom Anbieter erlaubt',
+  vendorUsageOverageNotPermitted: 'Mehrverbrauch: vom Anbieter nicht erlaubt',
+  vendorUsageOverageUsed: (used: string) => `Mehrverbrauch genutzt: ${used}`,
   vendorUsageNoCredits: 'Keine Credits',
   vendorUsageUpdatedAt: (ago: string) => `Zuletzt aktualisiert: ${ago}`,
   vendorUsageRefreshAction: 'Aktualisieren',
@@ -4627,6 +4651,7 @@ const de = {
   vendorCheckAction: 'Verbindung testen',
   vendorCheckValid: 'Zugangsdaten gültig',
   vendorCheckInvalid: 'Zugangsdaten abgelehnt',
+  vendorCheckNoSeat: 'Kein Copilot-Platz für dieses GitHub-Konto',
   vendorCheckUnverifiable: 'Zugangsdaten konnten nicht geprüft werden',
   vendorCheckDetail: (detail: string) => `Technische Angabe: ${detail}`,
   errorVendorAccountNotFound: 'Anbieter-Konto nicht gefunden',
@@ -4663,6 +4688,14 @@ const de = {
     'Die Verwaltungsgruppen müssen unter derselben System-Gruppe liegen.',
   errorVendorAccountRootMismatch:
     'Die Verwaltungsgruppen müssen unter der System-Gruppe liegen, in der das Konto bereits geteilt ist.',
+  errorVendorAccountNotShareable:
+    'Ein GitHub-Copilot-Platz ist persönlich und kann nicht geteilt werden.',
+  errorVendorAccountConnectNoCopilotSeat:
+    'Dieses GitHub-Konto hat keinen Copilot-Platz. Verbinden Sie ein Konto mit aktivem Copilot-Abo.',
+  errorVendorAccountCodeFlowUnsupported:
+    'GitHub Copilot kennt keine Anmeldung mit Code-Einfügen. Nutzen Sie die Anmeldung per Gerätecode oder den Token-Import.',
+  errorVendorAccountAllowOverageUnsupported:
+    'Mehrverbrauch lässt sich nur bei GitHub-Copilot-Konten einstellen.',
   errorVendorAccountNotShared:
     'Das ist nur bei einem geteilten Konto möglich. Zuerst die Freigabestufe erhöhen.',
   errorResourceGroupVendorAccountSystemGroupMismatch:
@@ -4711,6 +4744,8 @@ const de = {
   errorVendorAccountGroupPrefixConflict:
     'Dieses Präfix kollidiert mit einem anderen Konto oder einer anderen Gruppe',
   errorVendorAccountGroupForbidden: 'Keine Berechtigung für diese Aktion an der Gruppe',
+  errorSystemVendorCopilotEditorVersionInvalid:
+    'Die Versionen müssen als <VS-Code>/<Copilot-Chat> angegeben werden, z. B. 1.150.0/0.77.0 (höchstens 64 Zeichen).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Ungültige Codex-Client-Version: mit einer Ziffer beginnen, höchstens 64 Zeichen aus Buchstaben, Ziffern und . _ + -',
   // System settings: the vendor-accounts master flag and the routing precedence.
@@ -4734,6 +4769,9 @@ const de = {
   vendorRoutingModeVendorFirst: 'Eigenes Anbieter-Konto zuerst',
   vendorRoutingModeFallbackOnly: 'Anbieter-Konto nur als Ausweichlösung',
   systemVendorOpenAICodexClientVersionLabel: 'Codex-Client-Version (OpenAI)',
+  systemVendorCopilotEditorVersionLabel: 'GitHub Copilot: Editor-Versionen',
+  systemVendorCopilotEditorVersionNote:
+    'Die VS-Code- und Copilot-Chat-Versionen (<VS-Code>/<Copilot-Chat>), die an GitHub Copilot gesendet werden. Leer = eingebaute Standardwerte. Anpassen, wenn GitHub eine zu alte Version ablehnt.',
   systemVendorOpenAICodexClientVersionNote:
     'Version der Codex-App, mit der die Modellerkennung für OpenAI-Abonnements anfragt. Bei neuen OpenAI-Releases hochziehen, sonst fehlen neue Modelle. Leer lassen für den Standardwert.',
   settingsAnthropicPromptCaching: 'Anthropic Prompt-Caching',
@@ -8941,6 +8979,17 @@ const en: PortalMessages = {
   tokenDecisionsEmulation: 'Answer decisions by emulation',
   tokenDecisionsEmulationHint:
     "Lets this token's decision requests be answered by emulation on an account whose owner allows it. The answers are marked as emulated.",
+  vendorCopilotNoticeTitle: 'GitHub Copilot is experimental',
+  vendorCopilotNoticeBody:
+    "The gateway uses GitHub's internal Copilot API the way VS Code does. It may stop working without notice and may violate GitHub's terms. The seat is personal and is never shared through the gateway; billed overage only happens if the owner switches it on.",
+  vendorAccountCopilotAuthNote:
+    'GitHub Copilot is always connected through a subscription (GitHub sign-in).',
+  vendorAccountCopilotNotShareable: 'This GitHub Copilot seat is personal and cannot be shared.',
+  vendorAccountAllowOverageTitle: 'Overage',
+  vendorAccountAllowOverageLabel: 'Allow billed overage',
+  vendorAccountAllowOverageHelp:
+    "When the seat's included credits are used up, the account keeps being used only if this is on and GitHub permits overage. GitHub may charge for it.",
+  vendorAccountAllowOverageSaved: 'Setting saved.',
   vendorAccountDecisionEmulationTitle: 'Decision emulation',
   vendorAccountDecisionEmulationLabel: 'Emulate decisions with the chat model',
   vendorAccountDecisionEmulationHelp:
@@ -9165,6 +9214,7 @@ const en: PortalMessages = {
   vendorCostMethodApiPrice: 'Price list',
   vendorCostMethodLearned: 'Estimated (learned from quota)',
   vendorCostMethodFallbackLearned: 'Estimated (fallback learned value)',
+  vendorCostMethodStated: 'Stated by the provider (exact)',
   vendorCostMethodManual: 'Set manually',
   activityCostBreakdown: (energy: string, vendor: string) =>
     `Energy ${energy} · Providers ${vendor}`,
@@ -9505,6 +9555,7 @@ const en: PortalMessages = {
   vendorOpenRouter: 'OpenRouter',
   vendorKilo: 'Kilo Gateway',
   vendorGoogle: 'Google Gemini',
+  vendorGitHubCopilot: 'GitHub Copilot',
   vendorGoogleNative: 'Google Gemini (native)',
   vendorOpenAICompatible: 'Custom (OpenAI-compatible)',
   vendorAuthApiKey: 'API key',
@@ -9681,6 +9732,10 @@ const en: PortalMessages = {
   vendorConnectGuideClaudeBody:
     'File ~/.claude/.credentials.json, field claudeAiOauth.accessToken. On macOS, alternatively the Keychain entry "Claude Code-credentials". The command claude setup-token creates a long-lived token.',
   vendorConnectGuideCodexTitle: 'Codex',
+  vendorConnectCopilotGuideTitle: 'Where do I find a GitHub token?',
+  vendorConnectCopilotGuideBody:
+    'A GitHub OAuth token (gho_…) of an account that has a Copilot seat. Signing in with the device code above is easier. The token is never shown and never handed to clients.',
+  vendorConnectCopilotTokenLabel: 'GitHub token',
   vendorConnectGuideCodexBody: 'File ~/.codex/auth.json, field tokens.access_token.',
   vendorConnectFileAction: 'Upload auth.json / .credentials.json',
   vendorConnectFileNote:
@@ -9706,6 +9761,8 @@ const en: PortalMessages = {
   vendorConnectFileErrorCodexNoAccessToken:
     'This auth.json has no tokens.access_token. Sign in to Codex with ChatGPT so that auth.json holds an access_token; an API key alone cannot be imported.',
   vendorConnectDeviceTitle: 'Device code',
+  vendorConnectDeviceIntroCopilot:
+    'Sign in with your GitHub account: you get a code, enter it on github.com and confirm. The account needs a Copilot seat.',
   vendorConnectDeviceIntro:
     'OpenAI only. Enter a short code on the provider page; the connection then completes here automatically. Works for a remote gateway too.',
   vendorConnectDeviceStartAction: 'Start device code',
@@ -9752,6 +9809,10 @@ const en: PortalMessages = {
   vendorUsageSpendUsed: (used: string, unit: string) => `${used} ${unit} used`,
   vendorUsageSpendLimit: (limit: string, unit: string) => `Limit: ${limit} ${unit}`,
   vendorUsageUnlimited: 'Unlimited',
+  vendorUsageAiCredits: 'AI credits',
+  vendorUsageOveragePermitted: 'Overage: permitted by the provider',
+  vendorUsageOverageNotPermitted: 'Overage: not permitted by the provider',
+  vendorUsageOverageUsed: (used: string) => `Overage used: ${used}`,
   vendorUsageNoCredits: 'No credits',
   vendorUsageUpdatedAt: (ago: string) => `Last updated: ${ago}`,
   vendorUsageRefreshAction: 'Refresh',
@@ -9765,6 +9826,7 @@ const en: PortalMessages = {
   vendorCheckAction: 'Test connection',
   vendorCheckValid: 'Credentials valid',
   vendorCheckInvalid: 'Credentials rejected',
+  vendorCheckNoSeat: 'No Copilot seat for this GitHub account',
   vendorCheckUnverifiable: 'Could not verify credentials',
   vendorCheckDetail: (detail: string) => `Technical detail: ${detail}`,
   errorVendorAccountNotFound: 'Provider account not found',
@@ -9800,6 +9862,12 @@ const en: PortalMessages = {
     'The management groups must sit under the same system group.',
   errorVendorAccountRootMismatch:
     'The management groups must sit under the system group the account is already shared in.',
+  errorVendorAccountNotShareable: 'A GitHub Copilot seat is personal and cannot be shared.',
+  errorVendorAccountConnectNoCopilotSeat:
+    'This GitHub account has no Copilot seat. Connect an account with an active Copilot plan.',
+  errorVendorAccountCodeFlowUnsupported:
+    'GitHub Copilot has no sign-in by pasting a code. Use the device-code sign-in or the token import.',
+  errorVendorAccountAllowOverageUnsupported: 'Overage can only be set on GitHub Copilot accounts.',
   errorVendorAccountNotShared:
     'This is only possible for a shared account. Raise the sharing level first.',
   errorResourceGroupVendorAccountSystemGroupMismatch:
@@ -9847,6 +9915,8 @@ const en: PortalMessages = {
   errorVendorAccountGroupMemberDuplicate: 'An account is in the group more than once',
   errorVendorAccountGroupPrefixConflict: 'This prefix collides with another account or group',
   errorVendorAccountGroupForbidden: 'You are not allowed to do this on the group',
+  errorSystemVendorCopilotEditorVersionInvalid:
+    'The versions must be given as <VS Code>/<Copilot Chat>, for example 1.150.0/0.77.0 (at most 64 characters).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Invalid Codex client version: start with a digit, at most 64 characters of letters, digits and . _ + -',
   // System settings: the vendor-accounts master flag and the routing precedence.
@@ -9870,6 +9940,9 @@ const en: PortalMessages = {
   vendorRoutingModeVendorFirst: 'Own provider account first',
   vendorRoutingModeFallbackOnly: 'Provider account as fallback only',
   systemVendorOpenAICodexClientVersionLabel: 'Codex client version (OpenAI)',
+  systemVendorCopilotEditorVersionLabel: 'GitHub Copilot: editor versions',
+  systemVendorCopilotEditorVersionNote:
+    'The VS Code and Copilot Chat versions (<VS Code>/<Copilot Chat>) sent to GitHub Copilot. Empty = built-in defaults. Adjust when GitHub rejects a version as too old.',
   systemVendorOpenAICodexClientVersionNote:
     'Version of the Codex app the model discovery for OpenAI subscriptions identifies as. Raise it when OpenAI ships a new release, otherwise new models are missing. Leave empty for the default.',
   settingsAnthropicPromptCaching: 'Anthropic prompt caching',

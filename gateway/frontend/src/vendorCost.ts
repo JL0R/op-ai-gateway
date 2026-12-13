@@ -71,6 +71,8 @@ function methodLabel(method: string, t: Translation): string {
       return t.vendorCostMethodFallbackLearned;
     case 'manual':
       return t.vendorCostMethodManual;
+    case 'stated':
+      return t.vendorCostMethodStated;
     default:
       return method;
   }

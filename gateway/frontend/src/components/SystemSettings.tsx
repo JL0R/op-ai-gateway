@@ -15,7 +15,7 @@ import { PriceListPanel } from './PriceListPanel';
 import { useToast } from './shared/ToastProvider';
 import { availableUnits, fromEur, toEur, type CurrencyUnit } from '../currency';
 import type { VendorAccountRoutingMode } from '../api';
-import { isValidCodexClientVersion } from './shared/vendorInputs';
+import { isValidCodexClientVersion, isValidCopilotEditorVersion } from './shared/vendorInputs';
 
 const LANGUAGE_LABELS: Record<string, string> = { de: 'Deutsch', en: 'English' };
 
@@ -105,6 +105,10 @@ export function SystemSettings({
   >(null);
   // The Codex client_version the OpenAI model discovery sends. Null = untouched.
   const [pendingCodexClientVersion, setPendingCodexClientVersion] = useState<string | null>(null);
+  // The GitHub Copilot "<vscode>/<copilot-chat>" version pair. Null = untouched.
+  const [pendingCopilotEditorVersion, setPendingCopilotEditorVersion] = useState<string | null>(
+    null,
+  );
   // pendingEnergyPricePerKwh holds the price DISPLAY string in the currently
   // selected unit (pendingPriceUnit ?? the stored default), never raw EUR —
   // see the seed/convert/save derivation below.
@@ -202,6 +206,10 @@ export function SystemSettings({
   const codexClientVersion =
     pendingCodexClientVersion ?? settings?.vendor_openai_codex_client_version ?? '';
   const codexClientVersionValid = isValidCodexClientVersion(codexClientVersion);
+  // Blank is valid here too: the built-in defaults.
+  const copilotEditorVersion =
+    pendingCopilotEditorVersion ?? settings?.vendor_copilot_editor_version ?? '';
+  const copilotEditorVersionValid = isValidCopilotEditorVersion(copilotEditorVersion);
   // Currency conversion factor (USD per 1 EUR) driving USD-unit availability;
   // arrives on the SAME settings load as the price/unit fields, so (unlike
   // ServerList's separate api.getCurrency() fetch) there is no factor-arrives-
@@ -299,6 +307,9 @@ export function SystemSettings({
         ...(pendingCodexClientVersion !== null
           ? { vendor_openai_codex_client_version: pendingCodexClientVersion.trim() }
           : {}),
+        ...(pendingCopilotEditorVersion !== null
+          ? { vendor_copilot_editor_version: pendingCopilotEditorVersion.trim() }
+          : {}),
         energy_default_price_per_kwh: toEur(energyPricePerKwhNum, effectiveUnit, currencyFactorNum),
         energy_default_price_unit: effectiveUnit,
         currency_usd_per_eur: currencyFactorNum,
@@ -335,6 +346,7 @@ export function SystemSettings({
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
       setPendingCodexClientVersion(null);
+      setPendingCopilotEditorVersion(null);
       setPendingEnergyPricePerKwh(null);
       setPendingPriceUnit(null);
       setPendingCurrencyFactor(null);
@@ -653,6 +665,20 @@ export function SystemSettings({
                   : t.errorSystemVendorOpenAICodexClientVersionInvalid
               }
             />
+            <Field
+              id="system-vendor-copilot-editor-version"
+              label={t.systemVendorCopilotEditorVersionLabel}
+              value={copilotEditorVersion}
+              onChange={(event) => setPendingCopilotEditorVersion(event.target.value)}
+              autoComplete="off"
+              placeholder="1.150.0/0.77.0"
+              error={!copilotEditorVersionValid}
+              helperText={
+                copilotEditorVersionValid
+                  ? t.systemVendorCopilotEditorVersionNote
+                  : t.errorSystemVendorCopilotEditorVersionInvalid
+              }
+            />
             <Box>
               <FormControlLabel
                 control={
@@ -909,6 +935,7 @@ export function SystemSettings({
               !energyPueValid ||
               !energyWhPerTokenValid ||
               !codexClientVersionValid ||
+              !copilotEditorVersionValid ||
               !smtpConfigOk
             }
             onClick={save}

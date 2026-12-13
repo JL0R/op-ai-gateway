@@ -23,8 +23,13 @@ const API_KEY_USAGE_VENDORS: ReadonlySet<string> = new Set(['openrouter', 'kilo'
 
 // Vendors whose subscription usage endpoint the gateway pulls with the account's
 // token (mirrors the backend's hasActiveVendorUsagePull): the ChatGPT backend's for
-// OpenAI, the Claude OAuth usage endpoint for Anthropic.
-const SUBSCRIPTION_USAGE_VENDORS: ReadonlySet<string> = new Set(['openai', 'anthropic']);
+// OpenAI, the Claude OAuth usage endpoint for Anthropic, GitHub's quota endpoint
+// for Copilot.
+const SUBSCRIPTION_USAGE_VENDORS: ReadonlySet<string> = new Set([
+  'openai',
+  'anthropic',
+  'github_copilot',
+]);
 
 /**
  * Whether the gateway can ASK the vendor for this account's usage, as opposed to
@@ -102,12 +107,15 @@ export function VendorAccountUsagePanel({
   now = Date.now(),
   pending = false,
   onRefresh,
+  vendor,
 }: Readonly<{
   t: Translation;
   usage: VendorAccountUsage | null | undefined;
   now?: number;
   pending?: boolean;
   onRefresh?: () => Promise<VendorUsageRefresh>;
+  /** The account's vendor: GitHub Copilot's credits read "AI credits" with an overage line. */
+  vendor?: string;
 }>) {
   const { showError } = useToast();
   const [running, setRunning] = useState(false);
@@ -186,7 +194,7 @@ export function VendorAccountUsagePanel({
             </Alert>
           )}
           {rowsUsage !== null ? (
-            <VendorAccountUsageRows t={t} usage={rowsUsage} now={now} />
+            <VendorAccountUsageRows t={t} usage={rowsUsage} now={now} vendor={vendor} />
           ) : (
             !pending && <Typography color="text.secondary">{t.vendorUsageEmpty}</Typography>
           )}
@@ -225,12 +233,14 @@ export function VendorAccountUsage({
   accountId,
   refreshKey = 0,
   onRefresh,
+  vendor,
 }: Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'vendorAccount' | 'refreshUsage'>;
   accountId: VendorAccount['id'];
   refreshKey?: number;
   onRefresh?: (id: VendorAccount['id']) => Promise<VendorUsageRefresh>;
+  vendor?: string;
 }>) {
   // Bumped when the lazy refresh stored a new snapshot, to read it again.
   const [lazyReads, setLazyReads] = useState(0);
@@ -264,6 +274,7 @@ export function VendorAccountUsage({
       usage={data}
       pending={data === null && (status === 'idle' || status === 'loading')}
       onRefresh={onRefresh && (() => onRefresh(accountId))}
+      vendor={vendor}
     />
   );
 }
@@ -309,6 +320,7 @@ export function VendorAccountUsageSection({
       accountId={account.id}
       refreshKey={refreshKey}
       onRefresh={canRefresh && hasActiveUsagePull(account) ? onRefresh : undefined}
+      vendor={account.vendor}
     />
   );
 }

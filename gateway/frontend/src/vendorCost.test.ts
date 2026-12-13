@@ -102,6 +102,33 @@ describe('vendorCostTooltip', () => {
   });
 });
 
+describe('vendorCostTooltip stated cost', () => {
+  it('words a stated cost with its own label and no estimate prefix', () => {
+    for (const t of [messages.en, messages.de]) {
+      const s = vendorCostTooltip(
+        {
+          model: 'm',
+          api_equiv_usd: 0.01,
+          vendor_cost: 0.02,
+          vendor_cost_unit: 'USD',
+          vendor_cost_method: 'stated',
+        },
+        t,
+      );
+      expect(s).toContain(t.vendorCostMethodStated);
+      expect(t.vendorCostMethodStated).not.toBe('stated');
+    }
+    // A stated cost is exact: no "≈" marker on the cell.
+    expect(
+      formatCombinedCost(
+        { vendor_cost: 0.02, vendor_cost_unit: 'USD', vendor_cost_method: 'stated' },
+        'eur',
+        1,
+      ),
+    ).not.toContain('≈');
+  });
+});
+
 describe('vendorCostTooltip factor and evidence', () => {
   const base = { model: 'm', api_equiv_usd: 0.01, vendor_cost: 0.009, vendor_cost_unit: 'EUR' };
   it('shows the learned factor with its evidence', () => {

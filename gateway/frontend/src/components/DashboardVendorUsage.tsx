@@ -112,7 +112,9 @@ function UsageCard({
           {vendorLabel(t, account.vendor)}
         </Typography>
       </Box>
-      {account.usage && <VendorAccountUsageRows t={t} usage={account.usage} dense />}
+      {account.usage && (
+        <VendorAccountUsageRows t={t} usage={account.usage} vendor={account.vendor} dense />
+      )}
       {canSeeCosts && <MonthCostLine t={t} api={api} accountId={account.id} />}
     </Paper>
   );

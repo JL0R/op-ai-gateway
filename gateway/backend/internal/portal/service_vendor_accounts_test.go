@@ -1684,3 +1684,39 @@ func TestUpdateVendorAccountCannotChangeTheBaseURL(t *testing.T) {
 		t.Fatalf("stored account = %#v, %v, want the original BaseURL and name", row, err)
 	}
 }
+
+// A GitHub Copilot snapshot's overage permission and consumption reach the DTO and
+// the wire as "overage" / "overage_used".
+func TestGetVendorAccountUsageCarriesTheOverageFields(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	svc, routeStore := newVendorAccountTestService(t, now)
+	ctx := context.Background()
+
+	acc := createTestVendorAccount(t, svc, ownerToken(), apiKeyAccountRequest("Overage"))
+	if err := routeStore.UpsertVendorAccountUsage(ctx, routing.VendorAccountUsage{
+		AccountID: acc.ID, FiveHourPct: -1, WeeklyPct: -1, SpendUsedPct: -1,
+		Overage: routing.VendorOveragePermitted, OverageUsed: "12.5", UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertVendorAccountUsage: %v", err)
+	}
+	got, err := svc.GetVendorAccount(ctx, ownerToken(), acc.ID)
+	if err != nil || got.Usage == nil {
+		t.Fatalf("GetVendorAccount = %#v, %v, want a usage snapshot", got, err)
+	}
+	if got.Usage.Overage != routing.VendorOveragePermitted || got.Usage.OverageUsed != "12.5" {
+		t.Fatalf("Usage overage fields = %q / %q", got.Usage.Overage, got.Usage.OverageUsed)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var wire struct {
+		Usage map[string]any `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if wire.Usage["overage"] != "permitted" || wire.Usage["overage_used"] != "12.5" {
+		t.Fatalf("usage JSON overage fields = %v / %v: %s", wire.Usage["overage"], wire.Usage["overage_used"], raw)
+	}
+}

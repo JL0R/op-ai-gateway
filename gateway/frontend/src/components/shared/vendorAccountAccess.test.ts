@@ -84,6 +84,35 @@ describe('vendorAccountAccess', () => {
     });
   });
 
+  describe('a GitHub Copilot seat (personal, never shared)', () => {
+    const copilot = (share_level: VendorAccount['share_level'], is_owner = true) => ({
+      vendor: 'github_copilot' as const,
+      auth_type: 'subscription' as const,
+      share_level,
+      is_owner,
+    });
+
+    it.each([true, false])('offers no raise and no share area to an owner (admin %s)', (admin) => {
+      const access = vendorAccountAccess(copilot('none'), admin, true);
+      expect(access.raiseTargets).toEqual([]);
+      expect(access.showSharePanel).toBe(false);
+      expect(access.tier).toBe('owner');
+      expect(access.canManageCredential).toBe(true);
+      expect(access.canRunUpstreamOps).toBe(true);
+    });
+
+    it('never offers a raise even with the subscription-sharing switch on', () => {
+      expect(vendorAccountAccess(copilot('none'), true, true).raiseTargets).toEqual([]);
+      expect(vendorAccountAccess(own('none', 'subscription'), true, true).raiseTargets).toEqual([
+        'shared',
+      ]);
+    });
+
+    it('does not show the share area even for a (legacy) shared level', () => {
+      expect(vendorAccountAccess(copilot('shared'), true, true).showSharePanel).toBe(false);
+    });
+  });
+
   describe('a co-manager (a non-owner reading the management view)', () => {
     it('at shared operates but holds no credential, groups or lowering, and is never offered a raise', () => {
       const access = vendorAccountAccess(managed('shared', 'api_key'), true);
