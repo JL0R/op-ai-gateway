@@ -916,6 +916,11 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 
 	slog.Debug("inference request (native passthrough)", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "stream", rel.pfReq.Stream, "server", serverName, "upstream_path", rel.path, "token_id", rel.token.ID, "user_id", rel.token.UserID, "timings_per_token_injected", injectedLiveTimings, "reasoning_effort_requested", requestedEffort, "reasoning_effort_applied", appliedEffort)
 
+	// A GitHub Copilot target announces who started the request (X-Initiator),
+	// read from the client's own body; no other target pays for the parse.
+	if rel.target.Vendor == routing.VendorGitHubCopilot {
+		ctx = withCopilotInitiator(ctx, copilotInitiatorFromBody(rel.pfReq.APIFlavor, rel.raw))
+	}
 	// Attach the resolved application's per-app upstream credential (fail-open),
 	// plus -- for an Anthropic passthrough only -- the client's anthropic-beta
 	// merged with the target's own (anthropicPassthroughHeaderOverrides is nil

@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -19,7 +20,20 @@ type UpstreamAuth struct {
 	Header       string
 	Token        string
 	ExtraHeaders map[string]string
+	// Endpoint is the upstream base URL this call must go to instead of the
+	// target's own: a GitHub Copilot account's validated API host, set by the
+	// gateway together with that account's bearer (WithUpstreamAuthEndpoint). The
+	// Multiplexer applies it to a Copilot target only, and refuses a Copilot target
+	// whose ctx carries none (ErrUpstreamCredentialUnavailable).
+	Endpoint string
 }
+
+// ErrUpstreamCredentialUnavailable is the subset of ErrUnavailable meaning the
+// gateway itself holds no usable credential for the target, so it sent nothing:
+// a GitHub Copilot target whose bearer and API host could not be resolved (the
+// account needs reconnecting, or its stored host is not a Copilot host). It
+// unwraps to ErrUnavailable, like ErrAuthRejected.
+var ErrUpstreamCredentialUnavailable = fmt.Errorf("%w (vendor account credentials unavailable)", ErrUnavailable)
 
 // WithUpstreamAuth returns ctx carrying the upstream credential. An empty token leaves ctx
 // unchanged, so an unauthenticated app threads nothing and providers no-op.
@@ -37,6 +51,22 @@ func WithUpstreamAuthHeaders(ctx context.Context, header, token string, extra ma
 		return ctx
 	}
 	return context.WithValue(ctx, upstreamAuthKey{}, UpstreamAuth{Header: strings.TrimSpace(header), Token: token, ExtraHeaders: extra})
+}
+
+// WithUpstreamAuthEndpoint returns ctx carrying endpoint as the upstream base URL
+// override (UpstreamAuth.Endpoint), on top of whatever credential ctx already
+// carries. The gateway calls it right after WithUpstreamAuthHeaders, so the
+// bearer and the host it may be sent to travel in one value.
+func WithUpstreamAuthEndpoint(ctx context.Context, endpoint string) context.Context {
+	a, _ := ctx.Value(upstreamAuthKey{}).(UpstreamAuth)
+	a.Endpoint = strings.TrimSpace(endpoint)
+	return context.WithValue(ctx, upstreamAuthKey{}, a)
+}
+
+// upstreamEndpointFrom is the endpoint override ctx carries ("" for none).
+func upstreamEndpointFrom(ctx context.Context) string {
+	a, _ := ctx.Value(upstreamAuthKey{}).(UpstreamAuth)
+	return a.Endpoint
 }
 
 // UpstreamAuthFrom returns the credential carried by ctx (via WithUpstreamAuth), ok=false when none.

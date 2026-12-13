@@ -377,6 +377,7 @@ func openAISubscriptionTarget(accountID, endpoint string) routing.Target {
 	return routing.Target{
 		RouteID:         "vendor:" + accountID + ":gpt-5-codex",
 		Provider:        routing.ProviderVendorOpenAISubscription,
+		Vendor:          routing.VendorOpenAI,
 		Endpoint:        endpoint,
 		Model:           "gpt-5-codex",
 		ProviderModel:   "gpt-5-codex-upstream",

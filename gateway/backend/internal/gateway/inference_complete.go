@@ -73,7 +73,7 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 	s.Active.Add(ActiveRequest{ID: id, UserID: token.UserID, TokenID: token.ID, TokenName: token.Name, ServiceID: token.ServiceID, ServiceName: token.ServiceName, ServerName: s.serverName(target.ServerID), ServerID: target.ServerID, InstanceKey: target.InstanceKey, Model: req.Model, RequestedModel: req.RequestedModel, APIFlavor: req.APIFlavor, BillingUnit: billingUnitFor(req.APIFlavor), ReqPath: r.URL.Path, ProviderPath: upstreamPath(target, req.APIFlavor, endpointChat), ProviderModel: effectiveProviderModel(target, req.Model), SessionID: req.ClientSessionID, SessionSource: req.SessionSource, AgentID: req.AgentID, Stream: false, StartedAt: start})
 	defer s.Active.Remove(id)
 	providerReq := s.upstreamRequest(r.Context(), target, req)
-	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target)
+	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target, providerReq)
 	resp, err := s.completeProvider(r.Context(), provCtx, target, providerReq)
 	if err != nil && reselectsLostInstance(target, req, err) {
 		// The instance is gone (see instance_reselect.go): nothing has been written
@@ -125,8 +125,9 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 // vendor-account target that is NOT capturing, a header-only sink (respCap 0, no
 // body buffered) is still attached so the best-effort vendor rate-limit scrape can
 // read the upstream headers off a normal (uncaptured) request. The sink is nil (none
-// attached) for a non-vendor, non-capturing request.
-func (s *Server) completeCaptureContext(ctx context.Context, capturing bool, target routing.Target) (context.Context, *provider.CaptureSink) {
+// attached) for a non-vendor, non-capturing request. req is the provider request
+// the call sends: a GitHub Copilot target reads its X-Initiator from it.
+func (s *Server) completeCaptureContext(ctx context.Context, capturing bool, target routing.Target, req inference.Request) (context.Context, *provider.CaptureSink) {
 	var sink *provider.CaptureSink
 	switch {
 	case capturing:
@@ -137,7 +138,7 @@ func (s *Server) completeCaptureContext(ctx context.Context, capturing bool, tar
 	if sink != nil {
 		ctx = provider.WithCaptureSink(ctx, sink)
 	}
-	return s.upstreamAuthCtx(ctx, target), sink
+	return s.upstreamAuthCtx(copilotInitiatorCtx(ctx, target, req), target), sink
 }
 
 // completeProvider calls the provider for providerReq on target with provCtx. A head
@@ -1194,6 +1195,9 @@ func completionErrorResponse(err error) apierror.Body {
 	}
 	if errors.Is(err, routing.ErrModelNotCapable) {
 		message = "the requested model is not capable of this endpoint"
+	}
+	if errors.Is(err, provider.ErrUpstreamCredentialUnavailable) {
+		message = "the vendor account's credentials are unavailable; reconnect the account or retry"
 	}
 	if ce, ok := clusterUnavailable(err); ok {
 		message = clusterUnavailableMessage(ce)

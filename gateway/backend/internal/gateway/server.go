@@ -2568,28 +2568,25 @@ const vendorTokenRefreshBuffer = 2 * time.Minute
 // subscriptionAuthCtx resolves (and refreshes when stale) the OAuth bearer for a
 // subscription target's vendor account and threads it — plus the target's static
 // extra headers (Anthropic: anthropic-version/anthropic-beta; OpenAI: OpenAI-Beta/
-// originator) — onto ctx. For an OpenAI subscription target it ALSO attaches the
-// per-account chatgpt-account-id header the ChatGPT backend needs, resolved from
-// the sealed tokens alongside the bearer. Fail-open: on any failure the request
-// proceeds WITHOUT a bearer (the upstream 401/403s) rather than crashing; a refresh
-// REJECTION additionally flips the account to needs_reconnect. The static headers
-// are attached even when no bearer is available, so the upstream's error is about
-// auth, not a missing API version; they carry no secret.
+// originator) — onto ctx. For an OpenAI subscription target (target.Vendor
+// VendorOpenAI) it ALSO attaches the per-account chatgpt-account-id header the
+// ChatGPT backend needs, resolved from the sealed tokens alongside the bearer.
+// Fail-open: on any failure the request proceeds WITHOUT a bearer (the upstream
+// 401/403s) rather than crashing; a refresh REJECTION additionally flips the
+// account to needs_reconnect. The static headers are attached even when no bearer
+// is available, so the upstream's error is about auth, not a missing API version;
+// they carry no secret. A GitHub Copilot target is the exception: it has no host
+// of its own and fails CLOSED (copilotAuthCtx).
 func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target) context.Context {
-	// Fail closed for GitHub Copilot: its bearer may only be sent to the account's
-	// own API host, and that host substitution is not wired yet, so the target
-	// (which has no endpoint of its own) gets no bearer and no headers and the
-	// request is refused as unavailable by the provider client. Replaced by host
-	// substitution in the next change.
 	if target.Vendor == routing.VendorGitHubCopilot {
-		return ctx
+		return s.copilotAuthCtx(ctx, target)
 	}
 	access, accountID, _, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
 	if !ok {
 		return provider.WithUpstreamAuthHeaders(ctx, "", "", target.ExtraHeaders)
 	}
 	extra := target.ExtraHeaders
-	if routing.IsOpenAIVendorProvider(target.Provider) {
+	if target.Vendor == routing.VendorOpenAI {
 		// COPY the shared target map before adding the per-account header — the
 		// resolved Target (and its ExtraHeaders) is shared across requests and must
 		// never be mutated. An empty account id is fail-open: the request goes
@@ -2602,6 +2599,35 @@ func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target)
 		}
 	}
 	return provider.WithUpstreamAuthHeaders(ctx, "", access, extra)
+}
+
+// copilotAuthCtx threads a GitHub Copilot target's credential onto ctx: the
+// account's Copilot bearer together with the account's validated API host as the
+// endpoint override (the target has no endpoint of its own; the provider
+// Multiplexer dispatches it to that host only), and the Copilot headers -- the
+// static set at the operator's editor/plugin versions (copilotHeaders, which win
+// over the routing defaults the target carries), a fresh X-Request-Id and the
+// X-Initiator the handler put on ctx (withCopilotInitiator). The Copilot headers
+// are laid over the target's ExtraHeaders, so a client-supplied entry there (the
+// forwarded anthropic-beta) never replaces one of them, and the bearer is set
+// after every extra header, so nothing replaces it either.
+//
+// Fail CLOSED: when no bearer and host can be resolved (the account needs
+// reconnecting, the re-exchange failed, or the stored host is not a Copilot host)
+// ctx gets a fresh value with neither -- replacing any credential or host it held
+// -- and the Multiplexer refuses the target with
+// provider.ErrUpstreamCredentialUnavailable before anything is dialed.
+func (s *Server) copilotAuthCtx(ctx context.Context, target routing.Target) context.Context {
+	headers := overlayHeaders(target.ExtraHeaders, s.copilotHeaders(ctx).Static())
+	bearer, _, host, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
+	if !ok || host == "" {
+		return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", "", headers), "")
+	}
+	headers = overlayHeaders(headers, map[string]string{
+		"X-Request-Id": newCopilotRequestID(),
+		"X-Initiator":  copilotInitiatorFromContext(ctx),
+	})
+	return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", bearer, headers), host)
 }
 
 // copyStringMap returns a shallow copy of m (nil → a fresh empty map, so the
