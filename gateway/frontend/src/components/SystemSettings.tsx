@@ -671,7 +671,7 @@ export function SystemSettings({
               value={copilotEditorVersion}
               onChange={(event) => setPendingCopilotEditorVersion(event.target.value)}
               autoComplete="off"
-              placeholder="1.150.0/0.77.0"
+              placeholder="1.150.0/0.78.0"
               error={!copilotEditorVersionValid}
               helperText={
                 copilotEditorVersionValid

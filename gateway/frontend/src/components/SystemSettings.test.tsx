@@ -704,10 +704,10 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     const saveButton = () => screen.getByRole('button', { name: t.save });
 
     it('shows the stored pair, with a note naming the VS Code and Copilot Chat versions', async () => {
-      renderSystemSettings(makeSettings({ vendor_copilot_editor_version: '1.150.0/0.77.0' }));
+      renderSystemSettings(makeSettings({ vendor_copilot_editor_version: '1.150.0/0.78.0' }));
 
       const field = await versionField();
-      expect(field.value).toBe('1.150.0/0.77.0');
+      expect(field.value).toBe('1.150.0/0.78.0');
       expect(field).toHaveAttribute('aria-invalid', 'false');
       expect(screen.getByText(t.systemVendorCopilotEditorVersionNote)).toBeInTheDocument();
       expect(t.systemVendorCopilotEditorVersionNote).toMatch(/Copilot/);
@@ -739,7 +739,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     it('sends a blank value as "" so the backend resets to its defaults', async () => {
       const { updateSystemSettings } = renderSystemSettings(
-        makeSettings({ vendor_copilot_editor_version: '1.150.0/0.77.0' }),
+        makeSettings({ vendor_copilot_editor_version: '1.150.0/0.78.0' }),
       );
       const field = await versionField();
 
@@ -755,8 +755,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     it.each([
       ['a single version', '1.150.0'],
-      ['a leading v', 'v1.150.0/0.77.0'],
-      ['a space inside', '1.150.0 / 0.77.0'],
+      ['a leading v', 'v1.150.0/0.78.0'],
+      ['a space inside', '1.150.0 / 0.78.0'],
     ])('flags %s inline and does not save it', async (_why, bad) => {
       const { updateSystemSettings } = renderSystemSettings(makeSettings());
       const field = await versionField();
@@ -768,7 +768,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(saveButton()).toBeDisabled();
       expect(updateSystemSettings).not.toHaveBeenCalled();
 
-      fireEvent.change(field, { target: { value: '1.150.0/0.77.0' } });
+      fireEvent.change(field, { target: { value: '1.150.0/0.78.0' } });
       expect(field).toHaveAttribute('aria-invalid', 'false');
       expect(saveButton()).toBeEnabled();
     });
@@ -786,7 +786,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
       const field = await versionField();
 
-      fireEvent.change(field, { target: { value: '1.150.0/0.77.0' } });
+      fireEvent.change(field, { target: { value: '1.150.0/0.78.0' } });
       fireEvent.click(saveButton());
 
       expect(
@@ -794,7 +794,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           `system.vendor_copilot_editor_version_invalid: ${t.errorSystemVendorCopilotEditorVersionInvalid}`,
         ),
       ).toBeInTheDocument();
-      expect(field.value).toBe('1.150.0/0.77.0');
+      expect(field.value).toBe('1.150.0/0.78.0');
     });
   });
 

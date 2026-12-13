@@ -35,9 +35,9 @@ const (
 func CopilotStaticHeaders() map[string]string {
 	return map[string]string{
 		"Editor-Version":         "vscode/1.150.0",
-		"Editor-Plugin-Version":  "copilot-chat/0.77.0",
+		"Editor-Plugin-Version":  "copilot-chat/0.78.0",
 		"Copilot-Integration-Id": "vscode-chat",
-		"User-Agent":             "GitHubCopilotChat/0.77.0",
+		"User-Agent":             "GitHubCopilotChat/0.78.0",
 		"Openai-Intent":          "conversation-panel",
 	}
 }

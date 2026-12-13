@@ -4745,7 +4745,7 @@ const de = {
     'Dieses Präfix kollidiert mit einem anderen Konto oder einer anderen Gruppe',
   errorVendorAccountGroupForbidden: 'Keine Berechtigung für diese Aktion an der Gruppe',
   errorSystemVendorCopilotEditorVersionInvalid:
-    'Die Versionen müssen als <VS-Code>/<Copilot-Chat> angegeben werden, z. B. 1.150.0/0.77.0 (höchstens 64 Zeichen).',
+    'Die Versionen müssen als <VS-Code>/<Copilot-Chat> angegeben werden, z. B. 1.150.0/0.78.0 (höchstens 64 Zeichen).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Ungültige Codex-Client-Version: mit einer Ziffer beginnen, höchstens 64 Zeichen aus Buchstaben, Ziffern und . _ + -',
   // System settings: the vendor-accounts master flag and the routing precedence.
@@ -9916,7 +9916,7 @@ const en: PortalMessages = {
   errorVendorAccountGroupPrefixConflict: 'This prefix collides with another account or group',
   errorVendorAccountGroupForbidden: 'You are not allowed to do this on the group',
   errorSystemVendorCopilotEditorVersionInvalid:
-    'The versions must be given as <VS Code>/<Copilot Chat>, for example 1.150.0/0.77.0 (at most 64 characters).',
+    'The versions must be given as <VS Code>/<Copilot Chat>, for example 1.150.0/0.78.0 (at most 64 characters).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Invalid Codex client version: start with a digit, at most 64 characters of letters, digits and . _ + -',
   // System settings: the vendor-accounts master flag and the routing precedence.
