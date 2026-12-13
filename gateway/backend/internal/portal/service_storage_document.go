@@ -574,27 +574,37 @@ func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (A
 		return AgentTransferDocumentDTO{}, err
 	}
 	found := err == nil
-	if found && srv.HasRole(routing.ServerRoleStorage) {
-		section, held, err := s.storageSection(ctx, serverID, now)
-		if err != nil {
-			return AgentTransferDocumentDTO{}, err
-		}
-		doc.Storage = section
-		doc.AwaitsCopyDerivation = held
-	}
-	if s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureStorageTarget) {
-		section, held, err := s.targetSection(ctx, serverID, now)
-		if err != nil {
-			return AgentTransferDocumentDTO{}, err
-		}
-		doc.Target = section
-		doc.AwaitsCopyDerivation = doc.AwaitsCopyDerivation || held
+	if err := s.addStorageAndTargetSections(ctx, &doc, serverID, srv, found, now); err != nil {
+		return AgentTransferDocumentDTO{}, err
 	}
 	if err := s.addMirrorSections(ctx, &doc, srv, found, flags); err != nil {
 		return AgentTransferDocumentDTO{}, err
 	}
 	doc.ETag = agentTransferDocumentETag(doc)
 	return doc, nil
+}
+
+// addStorageAndTargetSections adds the storage section (srv holds the storage role;
+// found: the server row exists) and the target section (the agent declares
+// storage_target) to doc, and records whether a copy grant is held back.
+func (s *Service) addStorageAndTargetSections(ctx context.Context, doc *AgentTransferDocumentDTO, serverID string, srv routing.AIServer, found bool, now time.Time) error {
+	if found && srv.HasRole(routing.ServerRoleStorage) {
+		section, held, err := s.storageSection(ctx, serverID, now)
+		if err != nil {
+			return err
+		}
+		doc.Storage = section
+		doc.AwaitsCopyDerivation = held
+	}
+	if s.agentHas(serverID, AgentFeatureStorageTarget) {
+		section, held, err := s.targetSection(ctx, serverID, now)
+		if err != nil {
+			return err
+		}
+		doc.Target = section
+		doc.AwaitsCopyDerivation = doc.AwaitsCopyDerivation || held
+	}
+	return nil
 }
 
 // agentTransferDocumentETag hashes doc with its own ETag blanked, mirroring

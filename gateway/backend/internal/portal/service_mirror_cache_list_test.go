@@ -91,6 +91,7 @@ func TestCacheListingViewerAllowed(t *testing.T) {
 	m := newCacheListFixture(t)
 	e := m.e
 	e.svc.settings = NewMemorySystemSettings()
+	enableStorageModules(t, e.svc)
 	e.createUser("usr_viewer", "user")
 	e.mustAddMembers(m.system, m.sg.ID, "usr_viewer")
 	rg := e.mustCreateResourceGroup(routing.ResourceGroup{
