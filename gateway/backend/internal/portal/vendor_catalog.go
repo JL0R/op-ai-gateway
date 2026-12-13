@@ -101,5 +101,10 @@ func vendorAPIFlavor(vendor string) (flavor string, ok bool) {
 	if routing.IsPresetVendor(vendor) {
 		return routing.APIFlavorOpenAI, true
 	}
+	// A Copilot row's flavor is the OpenAI dialect (its default chat-completions
+	// surface); the endpoints each model offers are stored beside it.
+	if routing.IsCopilotVendor(vendor) {
+		return routing.APIFlavorOpenAI, true
+	}
 	return "", false
 }

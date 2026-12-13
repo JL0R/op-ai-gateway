@@ -293,13 +293,20 @@ var (
 	// service_vendor_device_connect.go). It reuses the connect sentinels above for
 	// a vendor refusal / upstream failure / unsealable store, and adds two of its
 	// own.
-	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI only,
+	// ErrVendorAccountDeviceUnsupported: the device flow exists for OpenAI and GitHub Copilot only,
 	// so a begin/poll on any other vendor's subscription account is refused (a 400,
 	// the subscription-account equivalent of not_subscription).
 	// ErrVendorAccountDeviceConnectState: a poll with no device connect in progress
 	// -- none was begun, or it outlived its TTL.
-	ErrVendorAccountDeviceUnsupported  = errors.New("vendor_account.device_not_supported")
-	ErrVendorAccountDeviceConnectState = errors.New("vendor_account.device_connect_state")
+	ErrVendorAccountDeviceUnsupported = errors.New("vendor_account.device_not_supported")
+
+	// ErrVendorAccountConnectNoCopilotSeat: the GitHub account is valid but has no
+	// Copilot seat (the token exchange answered 404). Nothing was stored.
+	// ErrVendorAccountCodeFlowUnsupported: the code-paste connect does not exist for
+	// this vendor (GitHub Copilot connects by device flow or token import only).
+	ErrVendorAccountConnectNoCopilotSeat = errors.New("vendor_account.connect_no_copilot_seat")
+	ErrVendorAccountCodeFlowUnsupported  = errors.New("vendor_account.code_flow_unsupported")
+	ErrVendorAccountDeviceConnectState   = errors.New("vendor_account.device_connect_state")
 
 	// ErrVendorAccountCredentialUnreadable: the account's stored credential cannot
 	// be OPENED, so the connection test has nothing to send -- the encryption key
@@ -795,6 +802,11 @@ type ServiceDeps struct {
 	// VendorHTTPClient performs the connect flow's token exchange. nil means a
 	// client with a 30s timeout.
 	VendorHTTPClient *http.Client
+	// VendorCopilotEndpoints are the GitHub endpoints of the Copilot device flow and
+	// token exchange. The zero value means vendorauth.DefaultCopilotEndpoints();
+	// tests inject httptest endpoints here. The Copilot API host is never
+	// configurable: it comes only from the exchange and must pass the host allowlist.
+	VendorCopilotEndpoints vendorauth.CopilotEndpoints
 	// VendorValidators are the credential-validation probes the token import and
 	// TestVendorAccountConnection run. A nil field means the real vendorauth
 	// probe; tests inject fakes so nothing reaches a vendor over the network.
@@ -1158,6 +1170,10 @@ func NewService(deps ServiceDeps) *Service {
 	if vendorOpenAI == (vendorauth.Endpoints{}) {
 		vendorOpenAI = vendorauth.DefaultOpenAIEndpoints()
 	}
+	vendorCopilot := deps.VendorCopilotEndpoints
+	if vendorCopilot == (vendorauth.CopilotEndpoints{}) {
+		vendorCopilot = vendorauth.DefaultCopilotEndpoints()
+	}
 	vendorClient := deps.VendorHTTPClient
 	if vendorClient == nil {
 		vendorClient = &http.Client{Timeout: vendorConnectHTTPTimeout}
@@ -1202,6 +1218,7 @@ func NewService(deps ServiceDeps) *Service {
 		vendorConnect: vendorConnectState{
 			anthropic: vendorAnthropic,
 			openai:    vendorOpenAI,
+			copilot:   vendorCopilot,
 			client:    vendorClient,
 		},
 		vendorValidation:            newVendorValidationState(deps.VendorValidators),

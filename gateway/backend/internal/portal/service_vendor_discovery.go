@@ -571,9 +571,34 @@ func (s *Service) discoverSubscriptionModels(ctx context.Context, vendor string,
 	case routing.VendorAnthropic:
 		models, status := s.vendorDiscovery.discoverers.AnthropicSubscription(ctx, s.vendorDiscovery.client, ts.AccessToken)
 		return models, status, ""
+	case routing.VendorGitHubCopilot:
+		models, status := s.discoverCopilotModels(ctx, ts)
+		return models, status, ""
 	default:
 		return nil, 0, noVendorDiscoveryNote
 	}
+}
+
+// copilotBearerSkew is how close to its expiry a stored Copilot bearer is
+// re-exchanged before a discovery uses it.
+const copilotBearerSkew = time.Minute
+
+// discoverCopilotModels lists a Copilot account's models with the bearer and API
+// host of its exchanged token set. A bearer that is missing, expired or about to
+// expire is re-exchanged from the stored GitHub token IN MEMORY only (the GitHub
+// token is not burned by an exchange, so unlike a rotating refresh token there is
+// nothing to persist or lock); the dispatch owns the persisted refresh. Any
+// exchange failure is Unverifiable (fail-soft: the models are kept).
+func (s *Service) discoverCopilotModels(ctx context.Context, ts vendorauth.TokenSet) ([]vendorauth.DiscoveredModel, vendorauth.DiscoveryStatus) {
+	h := s.VendorCopilotHeaders(ctx)
+	if ts.AccessToken == "" || ts.APIHost == "" || ts.NeedsRefresh(s.clock(), copilotBearerSkew) {
+		fresh, err := vendorauth.ExchangeCopilotToken(ctx, s.vendorConnect.client, s.vendorConnect.copilot, h, ts.GitHubToken)
+		if err != nil {
+			return nil, vendorauth.DiscoveryUnverifiable
+		}
+		ts = fresh
+	}
+	return vendorauth.DiscoverCopilotModels(ctx, s.vendorDiscovery.client, ts.APIHost, ts.AccessToken, h)
 }
 
 // refreshVendorUsage is the best-effort usage pull the models refresh runs after
@@ -911,6 +936,7 @@ func vendorModelRows(acc routing.VendorAccount, found []vendorauth.DiscoveredMod
 			UpstreamModel: slug,
 			APIFlavor:     flavor,
 			DisplayName:   vendorModelDisplayName(m.DisplayName),
+			Endpoints:     slices.Clone(m.Endpoints),
 		})
 	}
 	return rows, len(found) - len(rows)

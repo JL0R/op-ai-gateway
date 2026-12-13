@@ -724,6 +724,7 @@ func TestEveryVendorAccountServiceMethodIsClassified(t *testing.T) {
 		"VendorAccountRoutingMode":         "setting",
 		"VendorSubscriptionsEnabled":       "setting",
 		"VendorOpenAICodexClientVersion":   "setting",
+		"VendorCopilotHeaders":             "setting",
 		// The injection point of the dispatch-time token refresher: wiring, no account.
 		"SetVendorTokenRefresher": "wiring",
 		// Likewise the limit-cooldown registry the group member status reads.

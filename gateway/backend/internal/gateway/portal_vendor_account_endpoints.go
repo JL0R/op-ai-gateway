@@ -982,7 +982,9 @@ var portalVendorAccountErrRows = []errRow{
 	{err: portal.ErrVendorAccountConnectKeyRequired, status: http.StatusBadRequest, code: "vendor_account.connect_key_required", msg: "an encryption key is required to store a vendor subscription on a disk-backed store"},
 	// Device-code connect (OpenAI only). Both are 400s, never a 401 (the portal
 	// treats a 401 from this API as an expired session).
-	{err: portal.ErrVendorAccountDeviceUnsupported, status: http.StatusBadRequest, code: "vendor_account.device_not_supported", msg: "the device connect flow is available for OpenAI accounts only"},
+	{err: portal.ErrVendorAccountDeviceUnsupported, status: http.StatusBadRequest, code: "vendor_account.device_not_supported", msg: "the device connect flow is available for OpenAI and GitHub Copilot accounts only"},
+	{err: portal.ErrVendorAccountConnectNoCopilotSeat, status: http.StatusBadRequest, code: "vendor_account.connect_no_copilot_seat", msg: "this GitHub account has no GitHub Copilot seat"},
+	{err: portal.ErrVendorAccountCodeFlowUnsupported, status: http.StatusBadRequest, code: "vendor_account.code_flow_unsupported", msg: "this vendor connects by device flow or token import, not by pasting a code"},
 	{err: portal.ErrVendorAccountDeviceConnectState, status: http.StatusBadRequest, code: "vendor_account.device_connect_state", msg: "no device connect is in progress for this account or it has expired; start the device connect again"},
 	// The connection test (POST .../check) could not OPEN the stored credential: the
 	// encryption key is lost, or the sealed blob no longer decrypts. A 409 -- the

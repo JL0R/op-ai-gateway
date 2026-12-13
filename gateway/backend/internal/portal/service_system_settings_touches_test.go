@@ -43,6 +43,7 @@ var nonReconcileFields = []string{
 	"VendorSubscriptionSharingEnabled",
 	"VendorAccountRoutingMode",
 	"VendorOpenAICodexClientVersion",
+	"VendorCopilotEditorVersion",
 	"AnthropicPromptCachingEnabled",
 	"EnergyDefaultPricePerKwh",
 	"EnergyDefaultPue",

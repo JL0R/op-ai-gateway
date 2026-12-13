@@ -47,6 +47,11 @@ const (
 	vendorAccountRoutingModeKey          = "vendor_account_routing_mode"
 	vendorOpenAICodexClientVersionKey    = "vendor_openai_codex_client_version"
 	maxVendorOpenAICodexClientVersionLen = 64
+	// vendorCopilotEditorVersionKey holds "<vscode>/<copilot-chat>" (for example
+	// "1.107.0/0.33.0"): the editor and Copilot Chat versions every Copilot request
+	// announces. Empty = the vendorauth defaults.
+	vendorCopilotEditorVersionKey    = "vendor_copilot_editor_version"
+	maxVendorCopilotEditorVersionLen = 64
 )
 
 // DefaultVendorOpenAICodexClientVersion is the vendor_openai_codex_client_version
@@ -84,6 +89,11 @@ var ErrVendorAccountRoutingModeInvalid = errors.New("system.vendor_account_routi
 // isValidVendorOpenAICodexClientVersion). The read side is lenient and falls back
 // to the default.
 var ErrVendorOpenAICodexClientVersionInvalid = errors.New("system.vendor_openai_codex_client_version_invalid")
+
+// ErrVendorCopilotEditorVersionInvalid rejects a malformed
+// vendor_copilot_editor_version on write: after trimming it must be empty (reset to
+// the defaults) or "<vscode>/<copilot-chat>", both version-shaped tokens.
+var ErrVendorCopilotEditorVersionInvalid = errors.New("system.vendor_copilot_editor_version_invalid")
 
 // knownVendorAccountRoutingModes is the registry of valid
 // vendor_account_routing_mode values.
@@ -196,6 +206,33 @@ func isValidVendorOpenAICodexClientVersion(v string) bool {
 		}
 	}
 	return true
+}
+
+// parseVendorCopilotEditorVersion splits a trimmed "<vscode>/<copilot-chat>" value
+// into its two parts. ok is false unless the value is at most
+// maxVendorCopilotEditorVersionLen bytes and both parts are version-shaped (digit
+// first, [0-9A-Za-z._+-]); the version tokens end up in request headers, so this
+// rejects whitespace, control characters and a second slash.
+func parseVendorCopilotEditorVersion(v string) (editor, plugin string, ok bool) {
+	if len(v) > maxVendorCopilotEditorVersionLen {
+		return "", "", false
+	}
+	editor, plugin, found := strings.Cut(v, "/")
+	if !found || !isValidVendorOpenAICodexClientVersion(editor) || !isValidVendorOpenAICodexClientVersion(plugin) {
+		return "", "", false
+	}
+	return editor, plugin, true
+}
+
+// VendorCopilotEditorVersion interprets the persisted vendor_copilot_editor_version
+// setting: the stored "<vscode>/<copilot-chat>" when valid, else "" (lenient read:
+// a malformed value can only get in out of band; "" means the built-in defaults).
+func VendorCopilotEditorVersion(values map[string]string) string {
+	raw := strings.TrimSpace(values[vendorCopilotEditorVersionKey])
+	if _, _, ok := parseVendorCopilotEditorVersion(raw); ok {
+		return raw
+	}
+	return ""
 }
 
 // VendorOpenAICodexClientVersion interprets the persisted
@@ -319,6 +356,25 @@ func (s *Service) VendorOpenAICodexClientVersion(ctx context.Context) string {
 		return DefaultVendorOpenAICodexClientVersion
 	}
 	return VendorOpenAICodexClientVersion(values)
+}
+
+// VendorCopilotHeaders is the effective Copilot editor/plugin version pair, read
+// from the settings store on every call like VendorOpenAICodexClientVersion. An
+// unset, malformed or unreadable setting is the zero CopilotHeaders, whose Static()
+// falls back to the vendorauth defaults.
+func (s *Service) VendorCopilotHeaders(ctx context.Context) vendorauth.CopilotHeaders {
+	if s.settings == nil {
+		return vendorauth.CopilotHeaders{}
+	}
+	values, err := s.settings.SystemSettings(ctx)
+	if err != nil {
+		return vendorauth.CopilotHeaders{}
+	}
+	editor, plugin, ok := parseVendorCopilotEditorVersion(VendorCopilotEditorVersion(values))
+	if !ok {
+		return vendorauth.CopilotHeaders{}
+	}
+	return vendorauth.CopilotHeaders{EditorVersion: editor, PluginVersion: plugin}
 }
 
 // requireVendorAccountsEnabled is the module guard every vendor-account service
