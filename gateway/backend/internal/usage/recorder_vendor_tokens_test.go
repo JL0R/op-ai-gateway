@@ -115,3 +115,34 @@ func TestRecorderVendorTokenSumsByLocalDay(t *testing.T) {
 		}
 	}
 }
+
+// TestRecorderVendorTokenSumsStatedCost mirrors the store's conformance test
+// TestVendorTokenSumsStatedCost.
+func TestRecorderVendorTokenSumsStatedCost(t *testing.T) {
+	r := NewRecorder()
+	now := time.Now().UTC()
+	cost := func(v float64) *float64 { return &v }
+	for _, e := range []Event{
+		{ID: "sc1", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 100, OutputTokens: 10, CreatedAt: now, VendorCostUSD: cost(0.01)},
+		{ID: "sc2", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 200, OutputTokens: 20, CreatedAt: now, VendorCostUSD: cost(0.02)},
+		{ID: "sc3", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 400, OutputTokens: 40, CreatedAt: now},
+	} {
+		if err := r.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := r.VendorTokenSums(context.Background(), Query{ScopeAll: true, AccountID: "acc-c"}, "")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("buckets = %+v, %v, want a stated and an unstated one", got, err)
+	}
+	st, un := got[0], got[1]
+	if st.StatedCostRows == 0 {
+		st, un = un, st
+	}
+	if st.StatedCostRows != 2 || st.Requests != 2 || st.InputTokens != 300 || st.OutputTokens != 30 || st.StatedCostUSD < 0.0299999 || st.StatedCostUSD > 0.0300001 {
+		t.Fatalf("stated bucket = %+v", st)
+	}
+	if un.StatedCostRows != 0 || un.StatedCostUSD != 0 || un.Requests != 1 || un.InputTokens != 400 {
+		t.Fatalf("unstated bucket = %+v", un)
+	}
+}

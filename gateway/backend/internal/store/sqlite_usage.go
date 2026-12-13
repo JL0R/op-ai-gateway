@@ -1246,6 +1246,9 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 // for a row without one) and length (vendor_window_minutes) are part of the
 // GROUP BY, so rows of different subscription windows land in separate
 // buckets; FirstAt/LastAt are the min/max created_at of a bucket's rows.
+// Whether a row carries a vendor-stated cost (vendor_cost_usd) is part of the
+// GROUP BY too: a bucket is all stated (StatedCostUSD sums them) or none, so
+// the portal prices only the unstated tokens.
 // groupBy usage.VendorGroupDay keys by the local calendar day of created_at at
 // q.TZOffsetMinutes (dialect.localDayExpr), "2006-01-02" like
 // usage.VendorDayKey.
@@ -1274,12 +1277,13 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	where += "e.account_id <> '' and e.billing_unit = ''"
 	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
 	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
+	statedExpr := "case when e.vendor_cost_usd is null then 0 else 1 end"
 	rows, err := s.query(ctx,
 		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, count(*),"+
 			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens),"+
-			" min(e.created_at), max(e.created_at)"+
+			" min(e.created_at), max(e.created_at), coalesce(sum(e.vendor_cost_usd), 0), count(e.vendor_cost_usd)"+
 			usageEventsFromClause+where+
-			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes",
+			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, "+statedExpr,
 		args...)
 	if err != nil {
 		return nil, fmt.Errorf("vendor token sums: %w", err)
@@ -1292,7 +1296,8 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 		var windowReset sql.NullTime
 		var first, last aggTime
 		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &windowReset, &minutes, &count,
-			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens, &first, &last); err != nil {
+			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens, &first, &last,
+			&b.StatedCostUSD, &b.StatedCostRows); err != nil {
 			return nil, fmt.Errorf("scan vendor token sums: %w", err)
 		}
 		b.LongContext, b.Requests, b.WindowMinutes = long != 0, int(count), int(minutes)

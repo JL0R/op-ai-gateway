@@ -24,6 +24,7 @@ const (
 	vendorCostLearned       vendorCostMethod = "learned"
 	vendorCostFallbackLearn vendorCostMethod = "fallback_learned"
 	vendorCostManual        vendorCostMethod = "manual"
+	vendorCostStated        vendorCostMethod = "stated" // GitHub Copilot's own per-request cost (ADR-126, amended)
 	vendorCostNone          vendorCostMethod = "none"
 	vendorCostUnitEUR                        = "EUR"
 	vendorCostUnitUSD                        = "USD"
@@ -92,16 +93,22 @@ type rowCost struct {
 func (vp *vendorPricer) priceRow(row *usage.Row) {
 	info := vp.account(row.AccountID)
 	row.VendorCostMethod = string(vendorCostNone)
-	price, ok := vp.price(info, vendorModel(row.Event))
-	if !ok {
-		return
+	price, priced := vp.price(info, vendorModel(row.Event))
+	if priced {
+		equiv := price.CostUSD(vendorTokens(row.Event))
+		row.APIEquivUSD = &equiv
 	}
-	equiv := price.CostUSD(vendorTokens(row.Event))
-	row.APIEquivUSD = &equiv
 	if !info.found {
 		return
 	}
-	rc, ok := vp.rowCost(info, row, equiv)
+	var rc rowCost
+	var ok bool
+	switch {
+	case isStatedCostRow(info, row.Event):
+		rc, ok = rowCost{amount: *row.VendorCostUSD, currency: vendorCostUnitUSD, method: vendorCostStated}, true
+	case priced:
+		rc, ok = vp.rowCost(info, row, *row.APIEquivUSD)
+	}
 	if !ok {
 		return
 	}
@@ -113,6 +120,15 @@ func (vp *vendorPricer) priceRow(row *usage.Row) {
 	row.VendorCost, row.VendorCostUnit = &cost, unit
 	row.VendorCostMethod = string(rc.method)
 	attachCostEvidence(row, rc.share, vp.evidenceVisible(info.acc))
+}
+
+// isStatedCostRow reports whether e's cost is the one its vendor stated: a
+// GitHub Copilot subscription account's row that carries one. Such a cost is
+// authoritative (ADR-126, amended); every other row, a Copilot row without a
+// stated cost included, is priced through the price table.
+func isStatedCostRow(info vendorAccountInfo, e usage.Event) bool {
+	return info.found && info.acc.AuthType == routing.VendorAuthSubscription &&
+		routing.IsCopilotVendor(info.acc.Vendor) && e.VendorCostUSD != nil
 }
 
 // rowCost prices a row of a found account: an api-key request at its
@@ -338,6 +354,16 @@ func (sq *splitQueue) add(pb pricedBucket) {
 func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBucket, split *splitQueue) {
 	info := vp.account(b.AccountID)
 	price, ok := vp.price(info, b.ProviderModel)
+	if b.StatedCostRows > 0 && isStatedCostRow(info, usage.Event{VendorCostUSD: &b.StatedCostUSD}) {
+		// The vendor's stated sum is the cost (a bucket is all stated rows, see
+		// usage.VendorTokenBucket); the table only still supplies the
+		// API-equivalent, and an unpriced model is no unpriced request.
+		if ok {
+			sums.APIEquivUSD += price.CostUSDTier(bucketTokens(b), b.LongContext)
+		}
+		vp.addCost(sums, b.StatedCostUSD, vendorCostUnitUSD, false)
+		return
+	}
 	if !ok {
 		sums.Unpriced += b.Requests
 		return
@@ -387,7 +413,7 @@ func bucketIdentity(b usage.VendorTokenBucket) string {
 	if b.WindowResetAt != nil {
 		reset = b.WindowResetAt.UnixNano()
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes)
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d\x00%t", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes, b.StatedCostRows > 0)
 }
 
 // splitSubscriptionBuckets prices buckets of one subscription account whose

@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"math"
 	"op-ai-gateway/internal/usage"
 	"sort"
 	"testing"
@@ -144,6 +145,53 @@ func TestConformanceVendorTokenSumsByLocalDay(t *testing.T) {
 					break
 				}
 			}
+		}
+	})
+}
+
+// TestVendorTokenSumsStatedCost: rows with a vendor-stated cost sum it per
+// bucket and count the rows that carry one. Stated and unstated rows land in
+// separate buckets (so the portal prices only the unstated tokens), and a nil
+// cost never counts as 0. The token sums are unchanged.
+func TestVendorTokenSumsStatedCost(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		now := time.Now().UTC().Truncate(time.Second)
+		cost := func(v float64) *float64 { return &v }
+		for _, e := range []usage.Event{
+			{ID: "sc1", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 100, OutputTokens: 10, CreatedAt: now, VendorCostUSD: cost(0.01)},
+			{ID: "sc2", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 200, OutputTokens: 20, CreatedAt: now, VendorCostUSD: cost(0.02)},
+			{ID: "sc3", UserID: "u1", AccountID: "acc-c", Model: "m", ProviderModel: "gpt-5", InputTokens: 400, OutputTokens: 40, CreatedAt: now},
+		} {
+			s.Record(e)
+			if err := s.LastUsageError(); err != nil {
+				t.Fatalf("record %s: %v", e.ID, err)
+			}
+		}
+		page, err := s.Query(usage.Query{ScopeAll: true, AccountID: "acc-c", Limit: 50, Page: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := map[string]*float64{}
+		for _, r := range page.Data {
+			stored[r.ID] = r.VendorCostUSD
+		}
+		if stored["sc1"] == nil || *stored["sc1"] != 0.01 || stored["sc3"] != nil {
+			t.Fatalf("stored costs = %v", stored)
+		}
+		got, err := s.VendorTokenSums(context.Background(), usage.Query{ScopeAll: true, AccountID: "acc-c"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("buckets = %+v, want a stated and an unstated one", got)
+		}
+		sort.Slice(got, func(i, j int) bool { return got[i].StatedCostRows > got[j].StatedCostRows })
+		st, un := got[0], got[1]
+		if st.StatedCostRows != 2 || st.Requests != 2 || st.InputTokens != 300 || st.OutputTokens != 30 || math.Abs(st.StatedCostUSD-0.03) > 1e-12 {
+			t.Fatalf("stated bucket = %+v", st)
+		}
+		if un.StatedCostRows != 0 || un.StatedCostUSD != 0 || un.Requests != 1 || un.InputTokens != 400 || un.OutputTokens != 40 {
+			t.Fatalf("unstated bucket = %+v", un)
 		}
 	})
 }

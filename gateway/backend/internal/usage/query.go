@@ -220,6 +220,14 @@ type VendorTokenBucket struct {
 	FirstAt, LastAt                                           time.Time
 	Requests                                                  int
 	InputTokens, OutputTokens, CachedTokens, CacheWriteTokens int64
+	// StatedCostUSD sums the cost the vendor itself stated for the bucket's
+	// rows (Event.VendorCostUSD) and StatedCostRows counts the rows that carry
+	// one. The bucket identity includes "has a stated cost", so a bucket is
+	// all stated (StatedCostRows == Requests) or none: the portal prices only
+	// the unstated buckets through the price table and never prices a stated
+	// row twice.
+	StatedCostUSD  float64
+	StatedCostRows int64
 }
 
 // Row is a read DTO: the full Event plus the resolved owner name, which is
@@ -249,7 +257,7 @@ type Row struct {
 	// attributed to the vendor request. All four are display-only, resolved at
 	// read time by the portal layer and never selected or stored; CostEUR keeps
 	// meaning energy cost only. VendorCostUnit is "EUR" or "USD"; the method is
-	// api_price|learned|fallback_learned|manual|none.
+	// api_price|learned|fallback_learned|manual|stated|none.
 	APIEquivUSD      *float64 `json:"api_equiv_usd,omitempty"`
 	VendorCost       *float64 `json:"vendor_cost,omitempty"`
 	VendorCostUnit   string   `json:"vendor_cost_unit,omitempty"`

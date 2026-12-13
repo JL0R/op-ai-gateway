@@ -892,6 +892,7 @@ type vendorBucketID struct {
 	window              time.Time // zero when the row carries no window reset
 	hasWindow           bool
 	minutes             int
+	stated              bool // the row carries a vendor-stated cost
 }
 
 // vendorGroupKey is e's group value for VendorTokenSums: "" without a
@@ -916,7 +917,7 @@ func newVendorBucketID(key string, e Event) vendorBucketID {
 	}
 	id := vendorBucketID{
 		key: key, account: e.AccountID, model: model, minutes: e.VendorWindowMinutes,
-		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens,
+		long: e.InputTokens+e.CachedTokens+e.CacheWriteTokens > LongContextPromptTokens, stated: e.VendorCostUSD != nil,
 	}
 	if e.VendorWindowResetAt != nil {
 		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
@@ -950,6 +951,10 @@ func (b *VendorTokenBucket) add(e Event) {
 	b.OutputTokens += int64(e.OutputTokens)
 	b.CachedTokens += int64(e.CachedTokens)
 	b.CacheWriteTokens += int64(e.CacheWriteTokens)
+	if e.VendorCostUSD != nil {
+		b.StatedCostUSD += *e.VendorCostUSD
+		b.StatedCostRows++
+	}
 }
 
 // VendorAccountEvents mirrors the SQL stores: the account's token-metered rows
