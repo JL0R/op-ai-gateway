@@ -96,34 +96,51 @@ func (s *Service) runFill(ctx context.Context, id string, j *job[transfer.Mirror
 // metadata document (a Hugging Face revision or tree page) is re-taken from
 // the holder, so the fill replicates the holder's copy; without a holder, or
 // when the holder fails, the local copy counts.
+//
+// A synced entry (origin sync) counts only once an adapter served the path:
+// under a metadata path it is no document (metadata is never synced), so
+// it is taken as absent (the holder's or upstream's document replaces it);
+// a synced artifact is served locally by the same requests. Offline and
+// without a holder, the path still goes through the adapter, which serves
+// a synced artifact it can serve and misses a document it does not hold.
 func (s *Service) fillPath(ctx context.Context, sv *served, holder *holderSteps, p string) bool {
 	name := sv.src.Name
-	useHolder := holder != nil && s.cfg.Load().peerKey != ""
-	if e, ok := s.st.Lookup(name, p); ok {
-		if e.Kind == store.KindMeta && useHolder {
+	if s.cfg.Load().peerKey == "" {
+		holder = nil
+	}
+	e, held := s.st.Lookup(name, p)
+	synced := held && e.Origin == store.OriginSync
+	if held && !synced {
+		if e.Kind == store.KindMeta && holder != nil {
 			if st, _ := s.fetchThrough(ctx, holder.refetch, p); st != http.StatusOK {
 				s.log.Debug("mirror: refreshing a stored document from the holder failed; keeping the local copy", "source", name, "status", st)
 			}
 		}
 		return s.stored(name, p)
 	}
-	if useHolder {
-		status, missOffline := s.fetchThrough(ctx, holder.plain, p)
-		if status == http.StatusOK && s.stored(name, p) {
-			return true
-		}
-		// A plain 404 is "not listed": retry once with the holder's page.
-		if status == http.StatusNotFound && !missOffline {
-			if st, _ := s.fetchThrough(ctx, holder.refetch, p); st == http.StatusOK && s.stored(name, p) {
-				return true
-			}
-		}
+	if holder != nil && s.fillFromHolder(ctx, holder, name, p) {
+		return true
 	}
-	if !s.effectiveInternet() {
+	if !s.effectiveInternet() && !synced {
 		return false
 	}
 	status, _ := s.fetchThrough(ctx, sv.prefill, p)
 	return status == http.StatusOK && s.stored(name, p)
+}
+
+// fillFromHolder takes path p of source from the holder and reports whether
+// it is stored; a plain 404 ("not listed") is retried once with the
+// holder's page.
+func (s *Service) fillFromHolder(ctx context.Context, holder *holderSteps, source, p string) bool {
+	status, missOffline := s.fetchThrough(ctx, holder.plain, p)
+	if status == http.StatusOK && s.stored(source, p) {
+		return true
+	}
+	if status != http.StatusNotFound || missOffline {
+		return false
+	}
+	st, _ := s.fetchThrough(ctx, holder.refetch, p)
+	return st == http.StatusOK && s.stored(source, p)
 }
 
 // stored reports whether key is in the store, marking it prefill (a fill is

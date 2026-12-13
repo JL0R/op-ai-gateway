@@ -683,15 +683,32 @@ func TestSyncPassVanishedEntry(t *testing.T) {
 		t.Fatalf("pass %+v", res)
 	}
 
+	// A holder's 5xx mirror.io_failed is the blob's own failure (unreadable
+	// on the holder): the entry fails and the pass goes on to later keys.
+	for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		peer := newSyncPeer(t, gone, kept)
+		peer.set(nil, answer(status, codeIOFailed))
+		e := newPuller(t, nil)
+		res, _, _ := e.pass(peer.endpoint(t), "")
+		wantPass(t, res, stateDone, "")
+		if res.Failed != 1 || res.Pulled != 1 || res.Skipped != 0 {
+			t.Fatalf("%d io_failed: pass %+v", status, res)
+		}
+		if _, ok := e.s.st.Lookup("pypi", kept.key); !ok {
+			t.Fatalf("%d io_failed: the later key was not pulled", status)
+		}
+	}
+
 	// Only not_held means gone since the listing: sync turned off on the
-	// holder ends the pass.
+	// holder ends the pass, as does any other refusal.
 	for _, c := range []struct {
 		status    int
 		code, out string
 	}{
 		{http.StatusNotFound, codeSyncOff, codeSyncOff},
 		{http.StatusNotFound, "", codePeerFailed},
-		{http.StatusInternalServerError, codeIOFailed, codeIOFailed},
+		{http.StatusInternalServerError, "", codePeerFailed},
+		{http.StatusForbidden, codeIOFailed, codeIOFailed},
 	} {
 		peer := newSyncPeer(t, gone, kept)
 		peer.set(nil, answer(c.status, c.code))

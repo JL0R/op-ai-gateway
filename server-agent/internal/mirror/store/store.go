@@ -628,7 +628,8 @@ type Writer struct {
 
 // Write appends p to the temp file, reserving space against the effective
 // limit first. Under keep, or under lru when eviction cannot make room, it
-// fails with ErrSpaceExhausted.
+// fails with ErrSpaceExhausted. A writer from BeginNoEvict never evicts,
+// under lru too: it fails with ErrSpaceExhausted when the room is not free.
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -650,8 +651,9 @@ func (w *Writer) Write(p []byte) (int, error) {
 // Expect reserves room for a download of size bytes up front, so a write
 // that cannot fit fails before any byte is fetched. Under lru it evicts what
 // is needed, and nothing when even full eviction would not make room; the
-// error is then ErrSpaceExhausted. Writes up to size need no further
-// reservation.
+// error is then ErrSpaceExhausted. A writer from BeginNoEvict never evicts
+// (lru does not apply to it) and fails the same way when the room is not
+// free. Writes up to size need no further reservation.
 func (w *Writer) Expect(size int64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

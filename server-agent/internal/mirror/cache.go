@@ -82,6 +82,8 @@ type Cache struct {
 	refetchMeta bool
 	// commitHook, when set (tests), runs just before an artifact commit.
 	commitHook func(key string)
+	// metaCommitHook, when set (tests), runs just before putMeta's commit.
+	metaCommitHook func(key string)
 
 	mu          sync.Mutex
 	flights     map[flightKey]*flight
@@ -1051,15 +1053,35 @@ func (c *Cache) runTransform(transform func([]byte, *http.Response) ([]byte, map
 	return transform(raw, resp)
 }
 
+// errMetaSyncRace: a sync commit took a document's key twice while
+// putMeta stored it; the caller serves the fetched bytes uncached.
+var errMetaSyncRace = errors.New("mirror: a synced entry kept taking a metadata key")
+
 // putMeta stores body as the KindMeta entry of key. A synced entry under
 // the key (no document, see lookupMeta) is removed first: the store keeps
-// an artifact over a later commit, which would answer with it.
+// an artifact over a later commit, which would answer with it. A sync
+// commit landing between that removal and the commit wins the same way, so
+// a synced entry returned by the commit is removed and the document
+// committed once more; a second loss is errMetaSyncRace, never the synced
+// entry returned as the document.
 func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
-	if old, ok := c.st.Lookup(source, key); ok && old.Origin == store.OriginSync {
-		if _, _, err := c.st.Remove(source, key); err != nil {
-			return store.Entry{}, err
+	for range 2 {
+		if old, ok := c.st.Lookup(source, key); ok && old.Origin == store.OriginSync {
+			if _, _, err := c.st.Remove(source, key); err != nil {
+				return store.Entry{}, err
+			}
+		}
+		e, err := c.commitMeta(source, key, body, meta, origin)
+		if err != nil || e.Origin != store.OriginSync {
+			return e, err
 		}
 	}
+	return store.Entry{}, errMetaSyncRace
+}
+
+// commitMeta writes body as a KindMeta entry of key and commits it,
+// returning what the store holds under key afterwards.
+func (c *Cache) commitMeta(source, key string, body []byte, meta map[string]string, origin store.Origin) (store.Entry, error) {
 	w, err := c.st.Begin(source, key, store.KindMeta)
 	if err != nil {
 		return store.Entry{}, err
@@ -1071,6 +1093,9 @@ func (c *Cache) putMeta(source, key string, body []byte, meta map[string]string,
 	if _, err := w.Write(body); err != nil {
 		w.Abort()
 		return store.Entry{}, err
+	}
+	if c.metaCommitHook != nil {
+		c.metaCommitHook(key)
 	}
 	return w.Commit(meta, origin, "")
 }

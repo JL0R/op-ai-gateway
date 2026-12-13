@@ -408,8 +408,10 @@ func (s *Service) freeSpace(ctx context.Context, timeout time.Duration) (uint64,
 }
 
 // pull asks the peer for en's content under a pullGuard. A 404
-// mirror.not_held (gone since the listing) is skipped; any other refusal
-// (its body read within pageDeadline) ends the pass with the peer's code.
+// mirror.not_held (gone since the listing) is skipped; a 5xx
+// mirror.io_failed (the holder could not read the blob) fails the entry;
+// any other refusal (its body read within pageDeadline) ends the pass with
+// the peer's code.
 // An answer whose stated SHA-256 or length is not the listed one fails the
 // entry, its body unread. A pull the guard cuts sets pullCut.
 func (p *syncPass) pull(en syncIndexEntry) (code string, end bool) {
@@ -429,9 +431,14 @@ func (p *syncPass) pullGuarded(g *pullGuard, en syncIndexEntry) (code string, en
 	}
 	if resp.StatusCode != http.StatusOK {
 		c := p.refusalCode(g.ctx, resp)
-		if resp.StatusCode == http.StatusNotFound && c == codeNotHeld {
+		switch {
+		case resp.StatusCode == http.StatusNotFound && c == codeNotHeld:
 			p.res.Skipped++
 			return "", false
+		case resp.StatusCode >= http.StatusInternalServerError && c == codeIOFailed:
+			// The holder could not read this blob: the entry's failure,
+			// not the peer's, so later keys are still pulled.
+			return p.entryFailed(en, c)
 		}
 		return c, true
 	}

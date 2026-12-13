@@ -680,22 +680,25 @@ func FeatureNames() []string {
 }
 
 // declaredFeatureNames is FeatureNames without the features whose role is
-// not configured: mirror_serve, mirror_cache_list and mirror_sync without the serve role,
-// mirror_client and mirror_oci_ports without the client role. Every other
-// registry entry is declared unconditionally.
+// not configured: mirror_serve, mirror_cache_list and mirror_sync without
+// the serve role, mirror_client and mirror_oci_ports without the client
+// role. Every other registry entry is declared unconditionally.
 func declaredFeatureNames(serve, client bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
-		return ((name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync) && !serve) || ((name == FeatureMirrorClient || name == FeatureMirrorOCIPorts) && !client)
+		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
+		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
+		return (serveOnly && !serve) || (clientOnly && !client)
 	})
 }
 
 // capabilitiesTemplates holds the capabilities object's bytes, marshaled
 // ONCE at package initialization: Features is a compile-time registry and
 // the only per-host part is which of the conditional mirror features
-// (mirror_serve, mirror_cache_list and mirror_sync with the serve role, mirror_client and
-// mirror_oci_ports with the client role) are declared, so there is one template per combination (index
-// capabilitiesIndex), each identical for the whole process lifetime, and
-// nothing per-sample about them.
+// (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
+// mirror_client and mirror_oci_ports with the client role) are declared, so
+// there is one template per combination (index capabilitiesIndex), each
+// identical for the whole process lifetime, and nothing per-sample about
+// them.
 //
 // Each carries ONLY the declared feature names. The agent version is NOT
 // repeated here: it already rides on every sample as the top-level

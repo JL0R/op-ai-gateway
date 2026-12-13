@@ -109,3 +109,37 @@ func TestEnvLocalMeta(t *testing.T) {
 		t.Fatalf("LocalEntry of a synced artifact: %+v %v", ent, ok)
 	}
 }
+
+// TestPutMetaRacingSync: a sync commit landing between putMeta's removal
+// of a synced entry and its own commit wins the store (an artifact is kept
+// over a later commit). putMeta removes it once more and commits the
+// document again; a sync commit winning twice is an error, never the
+// synced entry returned as the document.
+func TestPutMetaRacingSync(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, ""), nil })
+	src := testSource()
+	const key = "simple/race/"
+	planted := 0
+	e.cache.metaCommitHook = func(k string) {
+		if k == key && planted == 0 {
+			planted++
+			putSynced(t, e.st, src.Name, key, "planted page")
+		}
+	}
+	ent, err := e.cache.putMeta(src.Name, key, []byte("real page"), nil, store.OriginOnDemand)
+	if err != nil || ent.Kind != store.KindMeta || ent.Origin != store.OriginOnDemand || ent.Size != int64(len("real page")) {
+		t.Fatalf("putMeta over a racing sync commit: %+v %v", ent, err)
+	}
+	if held, _ := e.st.Lookup(src.Name, key); held.Kind != store.KindMeta || held.Origin != store.OriginOnDemand {
+		t.Fatalf("stored after the race: %+v", held)
+	}
+
+	e.cache.metaCommitHook = func(k string) {
+		if k == "simple/always/" {
+			putSynced(t, e.st, src.Name, k, "planted page")
+		}
+	}
+	if ent, err := e.cache.putMeta(src.Name, "simple/always/", []byte("real page"), nil, store.OriginOnDemand); err == nil {
+		t.Fatalf("putMeta returned %+v while a sync commit won twice", ent)
+	}
+}

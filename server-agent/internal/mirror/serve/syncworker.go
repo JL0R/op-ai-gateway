@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-// maxSyncPairs bounds the (source, peer) pairs the worker schedules (as
-// transfer.MaxSyncResults bounds their report).
-const maxSyncPairs = 64
+// maxSyncPairs bounds the (source, peer) pairs the worker schedules: the
+// same bound as their report (transfer.MaxSyncResults), so every scheduled
+// pair is reported.
+const maxSyncPairs = transfer.MaxSyncResults
 
 // maxPullCuts: a key whose pull was cut in so many passes of a pair in a
 // row is counted failed by the next pass, which moves on past it.

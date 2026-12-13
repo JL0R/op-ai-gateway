@@ -1358,6 +1358,69 @@ func TestListArtifactsReusesSnapshot(t *testing.T) {
 	}
 }
 
+// TestListArtifactsSnapshotTracksEvictionAndReplacement: an lru eviction
+// and an artifact committed over a meta entry both change the source's
+// artifact keys, so a listing past the snapshot's age rebuilds it (a meta
+// commit alone does not): the snapshot drops the evicted key and gains the
+// replaced one.
+func TestListArtifactsSnapshotTracksEvictionAndReplacement(t *testing.T) {
+	clock := newManualClock()
+	s, err := Open(t.TempDir(), Options{
+		Retention: func() Retention { return Retention{Mode: "lru", MaxBytes: 1024} },
+		Now:       clock.Now,
+		Logger:    slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	put(t, s, "pypi", "files/a.whl", KindArtifact, payload(512, 'a'), OriginOnDemand)
+	builds := countSnapshotBuilds(t)
+	snapshot := func() []string {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return append([]string(nil), s.sources["pypi"].sorted...)
+	}
+	if es, _ := s.ListArtifacts("pypi", "", 10); len(es) != 1 || es[0].Key != "files/a.whl" {
+		t.Fatalf("first listing = %v", entryKeys(es))
+	}
+
+	// 512 + 768 > 1024: a meta write evicts a.whl, the only artifact change.
+	put(t, s, "pypi", "simple/big/", KindMeta, payload(768, 'b'), OriginOnDemand)
+	if _, ok := s.Lookup("pypi", "files/a.whl"); ok {
+		t.Fatal("a.whl not evicted")
+	}
+	clock.Advance(artifactSnapshotMaxAge + time.Second)
+	s.ListArtifacts("pypi", "", 10)
+	if n := builds.Load(); n != 2 {
+		t.Fatalf("a listing after an eviction gave %d builds, want 2", n)
+	}
+	if got := snapshot(); len(got) != 0 {
+		t.Fatalf("snapshot after the eviction = %q, want empty", got)
+	}
+
+	put(t, s, "pypi", "simple/x/", KindMeta, payload(16, 'm'), OriginOnDemand)
+	clock.Advance(artifactSnapshotMaxAge + time.Second)
+	s.ListArtifacts("pypi", "", 10)
+	if n := builds.Load(); n != 2 {
+		t.Fatalf("a meta commit rebuilt the snapshot (%d builds)", n)
+	}
+
+	// An artifact committed over the meta entry replaces it.
+	put(t, s, "pypi", "simple/x/", KindArtifact, payload(32, 'x'), OriginOnDemand)
+	if e, _ := s.Lookup("pypi", "simple/x/"); e.Kind != KindArtifact {
+		t.Fatalf("simple/x/ after the artifact commit: %+v", e)
+	}
+	clock.Advance(artifactSnapshotMaxAge + time.Second)
+	es, _ := s.ListArtifacts("pypi", "", 10)
+	if n := builds.Load(); n != 3 {
+		t.Fatalf("a listing after a meta-to-artifact replacement gave %d builds, want 3", n)
+	}
+	if got := snapshot(); len(got) != 1 || got[0] != "simple/x/" || len(es) != 1 || es[0].Key != "simple/x/" {
+		t.Fatalf("after the replacement: snapshot %q, listing %v", got, entryKeys(es))
+	}
+}
+
 // TestListArtifactsSnapshotLifetime: an unused snapshot is dropped after 10
 // minutes (by any listing), and on a whole-source delete and on Close.
 func TestListArtifactsSnapshotLifetime(t *testing.T) {
