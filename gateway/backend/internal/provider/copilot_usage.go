@@ -169,10 +169,11 @@ func newCopilotStreamUsage(target routing.Target, body io.Closer) *copilotStream
 }
 
 // readOn is asked once the terminal event has been seen, before every further
-// read, and reports whether to keep reading. Copilot's copilot_usage event may
-// come on either side of the terminal event (Messages: before message_stop;
-// Responses: after response.completed), so a Copilot stream is read on only
-// while none has been seen yet, and then for at most copilotDrainDeadline: on
+// read, and reports whether to keep reading. Copilot's copilot_usage rides inside
+// a protocol event (Messages: message_delta, before message_stop; Responses:
+// response.completed) but a chat stream may state it in a separate event on
+// either side of [DONE], so a Copilot stream is read on only while none has
+// been seen yet, and then for at most copilotDrainDeadline: on
 // the first call a timer is armed that closes the body, so a host or proxy that
 // keeps the body open delays the client's final event by no more than that. Its
 // read error is the drain's end, not a failure (the answer is complete). Always

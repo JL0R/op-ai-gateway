@@ -279,7 +279,7 @@ func (c *AnthropicClient) CompleteStream(ctx context.Context, target routing.Tar
 // deadline elapsed, ErrUnavailable otherwise).
 //
 // A Copilot stream (copilot non-nil) is read on past message_stop only while its
-// copilot_usage event has not been seen yet, and for at most copilotDrainDeadline
+// copilot_usage has not been seen yet, and for at most copilotDrainDeadline
 // (copilotStreamUsage.readOn); nothing after message_stop is applied (Copilot's
 // trailing [DONE] included). Every other stream stops reading at message_stop, as
 // before.

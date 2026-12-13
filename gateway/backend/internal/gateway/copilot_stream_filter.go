@@ -12,10 +12,10 @@ import (
 	"strings"
 )
 
-// copilotEventMaxBytes bounds the one SSE event copilotStreamFilter buffers. A
-// copilot_usage event is a handful of token_details entries; an event that grows
-// past this (a Responses response.completed carrying a long output) cannot be
-// one and is released as it streams, unchanged.
+// copilotEventMaxBytes bounds the one SSE event copilotStreamFilter buffers. An
+// event that grows past it (a Responses response.completed that embeds a long
+// output and carries copilot_usage) is released as it streams, unchanged: its
+// copilot_usage is neither stripped nor read.
 const copilotEventMaxBytes = 64 << 10
 
 // copilotJSONBodyMaxBytes bounds the non-stream body copilotJSONFilter buffers
@@ -30,11 +30,12 @@ const copilotJSONBodyMaxBytes = 16 << 20
 
 // copilotStreamFilter sits between a GitHub Copilot target's SSE body and the
 // client on a native passthrough. Copilot adds two things no client of the
-// protocol expects: an extra event whose data object's only key is
-// copilot_usage (its stated usage and cost), and on a Messages stream a trailing
-// `data: [DONE]`. The filter drops both, whole (any event:/id: line with them),
-// keeps the last copilot_usage it dropped for usage(), and passes every other
-// byte unchanged and in order.
+// protocol expects: a top-level copilot_usage member (its stated usage and
+// cost) in one event's data object -- live, inside message_delta on Messages and
+// response.completed on Responses -- and on a Messages stream a trailing
+// `data: [DONE]`. The filter removes the member (an event whose only member it
+// was is dropped whole) and drops [DONE], keeps the last copilot_usage it
+// removed for usage(), and passes every other byte unchanged and in order.
 //
 // It buffers each event up to its blank-line boundary (LF or CRLF line ends; a
 // CR alone does not count as content), so an event is written once complete
@@ -122,8 +123,10 @@ func (f *copilotStreamFilter) endOfEvent(b byte) bool {
 }
 
 // finishEvent answers the client's bytes for the complete buffered event: none
-// for Copilot's usage event (whose usage it keeps) and, on a Messages stream,
-// for [DONE]; the event unchanged otherwise.
+// for an event whose only data member is copilot_usage (whose usage it keeps)
+// and, on a Messages stream, for [DONE]; an event with copilot_usage among
+// other members without that member (stripCopilotUsageField, so every other
+// payload byte stays); the event unchanged otherwise.
 func (f *copilotStreamFilter) finishEvent() []byte {
 	event := f.buf
 	f.buf = nil
@@ -137,18 +140,52 @@ func (f *copilotStreamFilter) finishEvent() []byte {
 	if !provider.MayCarryCopilotUsage(data) {
 		return event
 	}
-	var obj map[string]json.RawMessage
-	if json.Unmarshal([]byte(data), &obj) != nil || len(obj) != 1 {
+	stripped, u, ok := stripCopilotUsageField([]byte(data))
+	if !ok {
+		// Not a JSON object with a parseable top-level copilot_usage: relayed as is.
 		return event
 	}
-	raw, only := obj[provider.CopilotUsageField]
-	if !only {
-		return event
+	f.stated, f.statedOK = u, true
+	var rest map[string]json.RawMessage
+	if json.Unmarshal(stripped, &rest) == nil && len(rest) == 0 {
+		return nil // Copilot's own usage event: copilot_usage was its only member
 	}
-	if u, ok := provider.ParseCopilotUsage(raw); ok {
-		f.stated, f.statedOK = u, true
+	return replaceSSEData(event, stripped)
+}
+
+// replaceSSEData answers event with its data payload replaced by payload. The
+// payload takes the place of the event's first data: line (that line's field
+// prefix and line terminator kept); further data: lines are dropped, so a
+// payload that was split over several data: lines leaves as one line (its
+// line breaks, JSON whitespace, become spaces). Every other line stays, in order.
+func replaceSSEData(event, payload []byte) []byte {
+	payload = bytes.ReplaceAll(payload, []byte("\n"), []byte(" "))
+	payload = bytes.ReplaceAll(payload, []byte("\r"), []byte(" "))
+	var out []byte
+	written := false
+	for len(event) > 0 {
+		line := event
+		if i := bytes.IndexByte(event, '\n'); i >= 0 {
+			line = event[:i+1]
+		}
+		event = event[len(line):]
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			out = append(out, line...)
+			continue
+		}
+		if written {
+			continue
+		}
+		written = true
+		prefix := len("data:")
+		if bytes.HasPrefix(line[prefix:], []byte(" ")) {
+			prefix++
+		}
+		out = append(out, line[:prefix]...)
+		out = append(out, payload...)
+		out = append(out, line[len(bytes.TrimRight(line, "\r\n")):]...)
 	}
-	return nil
+	return out
 }
 
 // sseEventData answers the data of one complete SSE event: its data: fields'

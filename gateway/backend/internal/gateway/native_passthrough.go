@@ -1373,7 +1373,7 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// so inert, for every other relay); see agentStreamErrorFilter.
 	agentErrors := newAgentStreamErrorFilter(rel.target, rel.pfReq.APIFlavor, rel.pfReq.Stream, id)
 	// A GitHub Copilot target's answer loses what Copilot adds to the protocol --
-	// its copilot_usage (stream event or top-level field) and a Messages stream's
+	// its copilot_usage (a top-level member of a stream event or of the body) and a Messages stream's
 	// trailing [DONE] -- before the client, the usage scan or the capture sees a
 	// byte; the usage it stated is merged below (nil, and so inert, for every
 	// other relay). See copilotStreamFilter.

@@ -154,3 +154,42 @@ func TestCopilotAnswerWithoutUsageRecordsNilCost(t *testing.T) {
 		}
 	}
 }
+
+// TestCopilotPassthroughStripsEmbeddedUsage: Copilot's live streams carry
+// copilot_usage inside message_delta / response.completed; the client sees the
+// event without it and the usage row records the stated cost.
+func TestCopilotPassthroughStripsEmbeddedUsage(t *testing.T) {
+	cu := `"copilot_usage":` + copilotUsageSample + `,`
+	messages := strings.Replace(copilotMessagesStream, copilotTailUsage, "", 1)
+	messages = strings.Replace(messages, `data: {"type":"message_delta",`, `data: {`+cu+`"type":"message_delta",`, 1)
+	responses := strings.Replace(copilotResponsesStream, copilotTailUsage, "", 1)
+	responses = strings.Replace(responses, `data: {"type":"response.completed",`, `data: {`+cu+`"type":"response.completed",`, 1)
+	for _, tc := range []struct {
+		name, path, body, model, reply string
+		messagesStream                 bool
+	}{
+		{"messages", "/v1/messages", strings.Replace(initMessagesUserText, `{"model":"m",`, `{"model":"m","stream":true,`, 1), copilotModelClaude, messages, true},
+		{"responses", "/v1/responses", strings.Replace(initResponsesStringInput, `{"model":"m",`, `{"model":"m","stream":true,`, 1), copilotModelCodex, responses, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(tc.reply, `"copilot_usage"`) {
+				t.Fatal("fixture lost its embedded copilot_usage")
+			}
+			e := newCopilotDispatchE2E(t, freshCopilotTokens(), vendorauth.CopilotEndpoints{})
+			e.up.setReply(copilotReply("text/event-stream", tc.reply))
+			rec := e.post(t, tc.path, withModel(t, tc.body, tc.model), nil)
+			assertCopilotHygiene(t, rec, tc.messagesStream)
+			want := strings.ReplaceAll(tc.reply, cu, "")
+			if tc.messagesStream {
+				want = strings.TrimSuffix(want, copilotTailDone)
+			}
+			if rec.Body.String() != want {
+				t.Fatalf("client body =\n%q\nwant\n%q", rec.Body.String(), want)
+			}
+			ev := lastUsageEvent(t, e.srv)
+			if ev.VendorCostUSD == nil || *ev.VendorCostUSD != copilotUsageSampleCost {
+				t.Fatalf("recorded VendorCostUSD = %v, want %v", ev.VendorCostUSD, copilotUsageSampleCost)
+			}
+		})
+	}
+}

@@ -129,12 +129,10 @@ func TestCopilotStreamFilterFraming(t *testing.T) {
 	}
 }
 
-// TestCopilotStreamFilterKeepsLookalikes: an event whose data object has any
-// key besides copilot_usage, a comment, an event without data, a non-JSON data
+// TestCopilotStreamFilterKeepsLookalikes: a comment, an event without data, a non-JSON data
 // field and a [DONE] on a Responses stream all pass unchanged; no usage.
 func TestCopilotStreamFilterKeepsLookalikes(t *testing.T) {
-	stream := "data: {\"copilot_usage\":" + copilotUsageSample + ",\"type\":\"x\"}\n\n" +
-		": keepalive\n\n" +
+	stream := ": keepalive\n\n" +
 		"event: ping\n\n" +
 		"data: copilot_usage\n\n" +
 		"data: {\"copilot_usage_v2\":{}}\n\n" +
@@ -230,6 +228,96 @@ func TestStripCopilotUsageField(t *testing.T) {
 		got, _, ok := stripCopilotUsageField([]byte(in))
 		if ok || string(got) != in {
 			t.Errorf("strip(%q) = %q, %v; want unchanged, not ok", in, got, ok)
+		}
+	}
+}
+
+// copilotMessageDeltaUsage is the 2026-12-13 live message_delta event: the
+// copilot_usage member comes first, inside the protocol's own event.
+const (
+	copilotLiveTokenDetails = `{"token_details":[` +
+		`{"model":"claude-sonnet-4.5","token_type":"input","token_count":9,"batch_size":1000000,"cost_per_batch":300},` +
+		`{"model":"claude-sonnet-4.5","token_type":"output","token_count":4,"batch_size":1000000,"cost_per_batch":1500},` +
+		`{"model":"claude-sonnet-4.5","token_type":"cache_read","token_count":0,"batch_size":1000000,"cost_per_batch":30},` +
+		`{"model":"claude-sonnet-4.5","token_type":"cache_write","token_count":0,"batch_size":1000000,"cost_per_batch":375}` +
+		`],"total_nano_aiu":2900000}`
+	copilotLiveRest = `"delta":{"container":null,"stop_details":null,"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":9,"output_tokens":4}}`
+)
+
+func assertEmbeddedUsage(t *testing.T, f *copilotStreamFilter, cost float64) {
+	t.Helper()
+	u, ok := f.usage()
+	if !ok || u.CostUSD != cost {
+		t.Fatalf("usage() = %+v, %v; want cost %v", u, ok, cost)
+	}
+}
+
+func TestCopilotStreamFilterStripsEmbeddedUsageMessages(t *testing.T) {
+	in := "event: message_delta\ndata: {\"copilot_usage\":" + copilotLiveTokenDetails + "," + copilotLiveRest + "\n\n"
+	want := "event: message_delta\ndata: {" + copilotLiveRest + "\n\n"
+	for _, n := range []int{0, 1, 7} {
+		got, f := runCopilotFilter(t, inference.APIFlavorAnthropicMessages, in, n)
+		if got != want {
+			t.Fatalf("chunk %d: got\n%q\nwant\n%q", n, got, want)
+		}
+		assertEmbeddedUsage(t, f, 2.9e-05)
+	}
+}
+
+func TestCopilotStreamFilterStripsEmbeddedUsageResponses(t *testing.T) {
+	rest := `"response":{"id":"resp_1","status":"completed","usage":{"input_tokens":9}},"sequence_number":2,"type":"response.completed"}`
+	in := "event: response.completed\ndata: {\"copilot_usage\":" + copilotLiveTokenDetails + "," + rest + "\n\n"
+	got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, in, 0)
+	want := "event: response.completed\ndata: {" + rest + "\n\n"
+	if got != want {
+		t.Fatalf("got\n%q\nwant\n%q", got, want)
+	}
+	if !json.Valid([]byte(strings.TrimPrefix(strings.TrimSuffix(got, "\n\n"), "event: response.completed\ndata: "))) {
+		t.Fatal("stripped payload is not valid JSON")
+	}
+	assertEmbeddedUsage(t, f, 2.9e-05)
+}
+
+// TestCopilotStreamFilterStripsEmbeddedUsagePositions: the member first, in the
+// middle and last, with CRLF line ends, extra event lines, a no-space data:
+// field and spacing inside the object; only the member and its comma go.
+func TestCopilotStreamFilterStripsEmbeddedUsagePositions(t *testing.T) {
+	cu := `"copilot_usage":` + copilotLiveTokenDetails
+	for _, tc := range []struct{ name, in, want string }{
+		{"first", "data: {" + cu + ",\"a\":1,\"b\":2}\n\n", "data: {\"a\":1,\"b\":2}\n\n"},
+		{"first spaced", "data: { " + cu + " , \"a\": 1 }\n\n", "data: {  \"a\": 1 }\n\n"},
+		{"middle", "data: {\"a\":1," + cu + ",\"b\":2}\n\n", "data: {\"a\":1,\"b\":2}\n\n"},
+		{"last", "data: {\"a\":1,\"b\":2," + cu + "}\n\n", "data: {\"a\":1,\"b\":2}\n\n"},
+		{"crlf", "event: x\r\nid: 7\r\ndata: {\"a\":1," + cu + "}\r\n\r\n", "event: x\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\n"},
+		{"lines kept in order", ": c\nevent: x\ndata:{\"a\":1," + cu + "}\nid: 7\n\n", ": c\nevent: x\ndata:{\"a\":1}\nid: 7\n\n"},
+		{"multi data lines", "event: x\ndata: {\"a\":1,\ndata: " + cu + "}\nid: 7\n\n", "event: x\ndata: {\"a\":1}\nid: 7\n\n"},
+		{"only member", "event: x\ndata: {" + cu + "}\n\n", ""},
+	} {
+		for _, n := range []int{0, 1} {
+			got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, tc.in, n)
+			if got != tc.want {
+				t.Fatalf("%s chunk %d: got %q want %q", tc.name, n, got, tc.want)
+			}
+			assertEmbeddedUsage(t, f, 2.9e-05)
+		}
+	}
+}
+
+// TestCopilotStreamFilterEmbeddedUsageEdgeCases: a nested copilot_usage is not
+// touched; non-JSON data and an unparseable copilot_usage pass unchanged.
+func TestCopilotStreamFilterEmbeddedUsageEdgeCases(t *testing.T) {
+	for _, in := range []string{
+		"data: {\"response\":{\"copilot_usage\":" + copilotLiveTokenDetails + "},\"type\":\"x\"}\n\n",
+		"data: {\"copilot_usage\":" + copilotLiveTokenDetails + ",\"a\":\n\n",
+		"data: not json copilot_usage\n\n",
+		"data: {\"copilot_usage\":\"junk\",\"a\":1}\n\n",
+	} {
+		got, f := runCopilotFilter(t, inference.APIFlavorOpenAIResponses, in, 0)
+		if got != in {
+			t.Fatalf("got %q want unchanged %q", got, in)
+		}
+		if u, ok := f.usage(); ok {
+			t.Fatalf("usage() = %+v, want none for %q", u, in)
 		}
 	}
 }

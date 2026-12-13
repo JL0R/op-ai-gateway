@@ -180,7 +180,7 @@ func (c *OpenAIResponsesClient) stream(ctx context.Context, target routing.Targe
 // elapsed, ErrUnavailable otherwise).
 //
 // A Copilot stream (copilot non-nil) is read on past the terminal event only
-// while its copilot_usage event has not been seen yet, and for at most
+// while its copilot_usage has not been seen yet, and for at most
 // copilotDrainDeadline (copilotStreamUsage.readOn); nothing after the terminal
 // event is applied. Every other stream stops reading at its terminal event, as
 // before.
