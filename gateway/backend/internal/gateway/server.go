@@ -2576,6 +2576,14 @@ const vendorTokenRefreshBuffer = 2 * time.Minute
 // are attached even when no bearer is available, so the upstream's error is about
 // auth, not a missing API version; they carry no secret.
 func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target) context.Context {
+	// Fail closed for GitHub Copilot: its bearer may only be sent to the account's
+	// own API host, and that host substitution is not wired yet, so the target
+	// (which has no endpoint of its own) gets no bearer and no headers and the
+	// request is refused as unavailable by the provider client. Replaced by host
+	// substitution in the next change.
+	if target.Vendor == routing.VendorGitHubCopilot {
+		return ctx
+	}
 	access, accountID, _, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
 	if !ok {
 		return provider.WithUpstreamAuthHeaders(ctx, "", "", target.ExtraHeaders)

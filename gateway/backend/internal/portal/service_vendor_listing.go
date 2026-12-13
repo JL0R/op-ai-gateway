@@ -274,6 +274,9 @@ func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (
 	for _, am := range owned {
 		for _, m := range am.Models {
 			flavors := vendorModelServedFlavors(am.Account, m, token)
+			if len(flavors) == 0 {
+				continue // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
+			}
 			set := out[m.GatewayModel]
 			if set == nil {
 				set = make(map[string]struct{}, len(flavors))
@@ -332,6 +335,11 @@ func (s *Service) vendorDashboardRoutes(ctx context.Context, token auth.Token) [
 // endpoints serve on the emulated route. A chat request for either routes as
 // before, so its chat dialects stay listed.
 func vendorModelServedFlavors(acc routing.VendorAccount, m routing.VendorAccountModel, token auth.Token) []string {
+	if routing.IsCopilotVendor(acc.Vendor) {
+		// A Copilot row is served per its own endpoints, by the one rule the
+		// resolver shares; the account says nothing about it.
+		return routing.CopilotRowServedFlavors(m)
+	}
 	flavors := vendorAccountServedFlavors(acc)
 	if routing.IsVendorDecisionModel(acc, m) || routing.IsVendorDecisionEmulationModel(acc, m, token) {
 		flavors = append(flavors, routing.APIFlavorDecisions)
@@ -343,6 +351,9 @@ func vendorModelServedFlavors(acc routing.VendorAccount, m routing.VendorAccount
 // under. An OpenAI subscription account serves the openai dialect only (the ChatGPT
 // backend speaks Responses only); every other account serves both via translate.
 func vendorAccountServedFlavors(acc routing.VendorAccount) []string {
+	// A Copilot account's flavors are per row (routing.CopilotRowServedFlavors,
+	// applied by vendorModelServedFlavors); the account-level answer is the
+	// chat dialects.
 	if acc.AuthType == routing.VendorAuthSubscription && acc.Vendor == routing.VendorOpenAI {
 		return []string{routing.APIFlavorOpenAI}
 	}

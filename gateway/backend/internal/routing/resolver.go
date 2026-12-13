@@ -347,6 +347,9 @@ type Target struct {
 	// leading "/" and no trailing "/" (Kilo "/gateway", Gemini "/v1beta/openai").
 	// Only an OpenAI-compatible vendor-account target sets it.
 	OpenAIPathPrefix string
+	// Vendor is the vendor id (VendorOpenAI, VendorGitHubCopilot, ...) of the
+	// account a vendor target was built from; "" on every non-vendor target.
+	Vendor string
 }
 
 // EffectiveKind is the upstream kind that governs this target's behavior: the
@@ -359,11 +362,19 @@ func (t Target) EffectiveKind() string {
 	return t.Provider
 }
 
+// OpenAIPathPrefixNone is the OpenAIPathPrefix sentinel for "no prefix at all":
+// the composed URL is {Endpoint}/chat/completions (a Copilot chat-completions
+// row), where the empty value means the historical "/v1".
+const OpenAIPathPrefixNone = "-"
+
 // OpenAIPathPrefixOrDefault returns the normalised OpenAI-dialect path prefix:
 // the trimmed OpenAIPathPrefix with a leading "/" and no trailing "/", or "/v1"
 // when it is blank. It is the one place the "/v1" default lives, shared by the
 // provider client and the gateway usage-label path.
 func (t Target) OpenAIPathPrefixOrDefault() string {
+	if t.OpenAIPathPrefix == OpenAIPathPrefixNone {
+		return ""
+	}
 	prefix := strings.TrimRight(strings.TrimSpace(t.OpenAIPathPrefix), "/")
 	if prefix == "" {
 		return "/v1"
@@ -1447,6 +1458,9 @@ func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token aut
 		// a chat request, both to the ChatGPT backend. The FINE req.APIFlavor picks
 		// which (see vendorSubscriptionOpenAITarget).
 		return vendorSubscriptionOpenAITarget(acc, m, req.Model, apiFlavor, req.APIFlavor), true
+	case VendorGitHubCopilot:
+		// GitHub Copilot: the row's own Endpoints pick the wire (copilotChatTarget).
+		return copilotChatTarget(acc, m, req.Model, apiFlavor, req.APIFlavor)
 	default:
 		return Target{}, false
 	}
@@ -1495,6 +1509,7 @@ func vendorAccountTarget(acc VendorAccount, m VendorAccountModel, model, apiFlav
 		RouteID:          vendorRoutePrefix + acc.ID + ":" + model,
 		ServerID:         "",
 		Provider:         provider,
+		Vendor:           acc.Vendor,
 		Endpoint:         endpoint,
 		Model:            model,
 		ProviderModel:    m.UpstreamModel,
@@ -1590,6 +1605,7 @@ func vendorSubscriptionAnthropicTarget(acc VendorAccount, m VendorAccountModel, 
 		RouteID:                     vendorRoutePrefix + acc.ID + ":" + model,
 		ServerID:                    "",
 		Provider:                    ProviderVendorAnthropic,
+		Vendor:                      acc.Vendor,
 		Endpoint:                    "https://api.anthropic.com",
 		Model:                       model,
 		ProviderModel:               m.UpstreamModel,
@@ -1657,6 +1673,7 @@ func vendorSubscriptionOpenAITarget(acc VendorAccount, m VendorAccountModel, mod
 		RouteID:                     vendorRoutePrefix + acc.ID + ":" + model,
 		ServerID:                    "",
 		Provider:                    ProviderVendorOpenAISubscription,
+		Vendor:                      acc.Vendor,
 		Endpoint:                    "https://chatgpt.com/backend-api/codex",
 		Model:                       model,
 		ProviderModel:               m.UpstreamModel,

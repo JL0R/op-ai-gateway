@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package routing
+
+import "slices"
+
+// The Copilot upstream endpoints the gateway can serve. These are literal
+// copies of vendorauth.CopilotServableEndpoints (routing cannot import
+// vendorauth); a portal test pins the two against drift.
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+const (
+	CopilotEndpointMessages          = "/v1/messages"
+	CopilotEndpointResponses         = "/responses"
+	CopilotEndpointChat              = "/chat/completions"
+	CopilotEndpointDecisions         = "/v1/decisions"
+	CopilotEndpointSystemOne         = "/v1/systemone"
+	CopilotEndpointImagesGenerations = "/v1/images/generations"
+	CopilotEndpointImagesEdits       = "/v1/images/edits"
+)
+
+// CopilotStaticHeaders is the five static Copilot request headers at their
+// default versions: a literal copy of vendorauth.CopilotHeaders{}.Static()
+// (routing cannot import vendorauth; a portal test pins the copy). The
+// dispatch layer overrides the versions from the operator setting.
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+func CopilotStaticHeaders() map[string]string {
+	return map[string]string{
+		"Editor-Version":         "vscode/1.150.0",
+		"Editor-Plugin-Version":  "copilot-chat/0.77.0",
+		"Copilot-Integration-Id": "vscode-chat",
+		"User-Agent":             "GitHubCopilotChat/0.77.0",
+		"Openai-Intent":          "conversation-panel",
+	}
+}
+
+// CopilotRowServedFlavors is the one rule the resolver and the model listing
+// share for the flavors a Copilot model row is served under. A row with any
+// chat endpoint (messages, responses, chat completions) serves both inbound
+// dialects, the other one by translation; decision and image endpoints add
+// their own flavors. A row with no servable endpoint serves nothing.
+func CopilotRowServedFlavors(m VendorAccountModel) []string {
+	var flavors []string
+	if copilotHasChatEndpoint(m) {
+		flavors = append(flavors, APIFlavorOpenAI, APIFlavorAnthropic)
+	}
+	return flavors
+}
+
+func copilotHasChatEndpoint(m VendorAccountModel) bool {
+	return slices.Contains(m.Endpoints, CopilotEndpointMessages) ||
+		slices.Contains(m.Endpoints, CopilotEndpointResponses) ||
+		slices.Contains(m.Endpoints, CopilotEndpointChat)
+}
+
+// copilotChatTarget builds the dispatch target of a Copilot model row for a
+// chat request, on the row's own native wire (the routing table is the row's
+// Endpoints, never its stored API flavor): Messages, else Responses, else
+// Chat Completions. The inbound dialect equal to the native wire is relayed by
+// passthrough, any other is translated. The target has no Endpoint: the host
+// is the account's, substituted at dispatch. ok is false for a row with no
+// chat endpoint.
+func copilotChatTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor, fineFlavor string) (Target, bool) {
+	t := Target{
+		RouteID:                     vendorRoutePrefix + acc.ID + ":" + model,
+		Model:                       model,
+		ProviderModel:               m.UpstreamModel,
+		Timeout:                     vendorAccountDefaultTimeout,
+		APIFlavor:                   apiFlavor,
+		Vendor:                      VendorGitHubCopilot,
+		VendorAccountID:             acc.ID,
+		VendorAccountOwnerUserID:    acc.OwnerUserID,
+		VendorShareUsageWithMembers: acc.ShareUsageWithMembers,
+		Subscription:                true,
+		ExtraHeaders:                CopilotStaticHeaders(),
+		APIFlavors:                  []string{APIFlavorOpenAI, APIFlavorAnthropic},
+	}
+	switch {
+	case slices.Contains(m.Endpoints, CopilotEndpointMessages):
+		t.Provider = ProviderVendorAnthropic
+		if fineFlavor == "anthropic_messages" {
+			t.MessagesMode = EndpointModePassthrough
+		}
+	case slices.Contains(m.Endpoints, CopilotEndpointResponses):
+		t.Provider = ProviderVendorOpenAISubscription
+		if fineFlavor == "openai_responses" {
+			t.ResponsesMode = EndpointModePassthrough
+		}
+	case slices.Contains(m.Endpoints, CopilotEndpointChat):
+		t.Provider = ProviderVendorOpenAI
+		t.OpenAIPathPrefix = OpenAIPathPrefixNone
+	default:
+		return Target{}, false
+	}
+	return t, true
+}

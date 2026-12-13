@@ -26,6 +26,7 @@ var targetFromMayLeaveZero = map[string]bool{
 	// extra headers, and resolve their credential from APIToken rather than a
 	// vendor account. Each is legitimately zero here.
 	"ExtraHeaders":                true, // static upstream headers only a vendor subscription target carries
+	"Vendor":                      true, // the vendor id of a vendor-account target; targetFrom builds self-hosted targets
 	"Masquerade":                  true, // "" (no disguise) for every self-hosted target
 	"VendorAccountID":             true, // non-empty only for a vendor target (usage attribution); a self-hosted target carries none
 	"VendorGroupID":               true, // non-empty only when a vendor account group routed a vendor target (usage attribution)
