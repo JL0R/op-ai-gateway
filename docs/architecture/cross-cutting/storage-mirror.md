@@ -989,7 +989,7 @@ A pass counts the entries `listed`, `pulled` (and `pulled_bytes`), `skipped` and
 | Entries failed | 16 per pass | The pass ends `failed` **and keeps its cursor**: the next pass goes on past the failing keys, which wait for the next pass from the start |
 | One index page (request and body) | 2 min | `failed`, `mirror.peer_unreachable` |
 | A refusal body | 2 min | `failed`, `mirror.peer_failed` (the peer's code when its JSON arrived whole) |
-| A body (index or blob) that sends nothing | 2 min | The same |
+| A body (index or blob) that sends nothing | 2 min | `failed`, `mirror.peer_unreachable` |
 | An index page | At most 1000 entries and 2 MiB (twice the 1 MiB a holder sends, [§3.1](#31-routes-and-authorization)); keys valid and ascending after the cursor, SHA-256 64 lower-case hex, sizes 0 to 1 TiB, `next` empty or the last key | Otherwise `failed`, `mirror.peer_failed` |
 
 **A pull past the pass's running time.** A pull is cut only once it is past both the pass's
@@ -1023,7 +1023,7 @@ the room between the check and the reservation, the reservation is refused and t
 | `mirror.space_exhausted` | The next pull would pass 90 % of the effective limit |
 | `mirror.sync_disk_low` | The next pull would leave less than 1 GiB free on the volume |
 | `mirror.io_failed` | A local store error, or the peer's own (its store could not read the blob; this fails the entry, not the pass) |
-| `mirror.integrity_failed`, `mirror.peer_unreachable` | The failure cap: the last failed entry's code |
+| `mirror.integrity_failed`, `mirror.peer_unreachable`, `mirror.io_failed` | The failure cap: the last failed entry's code |
 
 A failed pass is logged with the source, the peer's server id and the code only; the peer key is
 never logged, put in an error or reported. A pass cancelled because its pair left the document, or

@@ -1054,7 +1054,8 @@ func (c *Cache) runTransform(transform func([]byte, *http.Response) ([]byte, map
 }
 
 // errMetaSyncRace: a sync commit took a document's key twice while
-// putMeta stored it; the caller serves the fetched bytes uncached.
+// putMeta stored it; the caller drops the fetched bytes and serves its
+// held stale copy where allowed, else returns the error.
 var errMetaSyncRace = errors.New("mirror: a synced entry kept taking a metadata key")
 
 // putMeta stores body as the KindMeta entry of key. A synced entry under
