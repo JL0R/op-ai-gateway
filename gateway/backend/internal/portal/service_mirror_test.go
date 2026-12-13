@@ -45,6 +45,7 @@ func newMirrorFixture(t *testing.T) *mirrorFixture {
 	f := newAccessFixture(t)
 	m := &mirrorFixture{accessFixture: f, svc: f.e.svc}
 	m.svc.settingsVolatile = true
+	enableStorageModules(t, m.svc)
 	m.features = fakeAgentFeatures{
 		f.st.ID:   {AgentFeatureStorageRole, AgentFeatureMirrorServe},
 		f.both.ID: {AgentFeatureStorageRole, AgentFeatureMirrorServe, AgentFeatureMirrorClient},

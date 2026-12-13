@@ -118,6 +118,7 @@ type storagePolicyEnv struct {
 
 func newStoragePolicyEnv(t *testing.T, targets ...string) storagePolicyEnv {
 	e := storagePolicyEnv{newRPCPolicyEnv(t, true)}
+	enableStorageModules(t, e.svc)
 	for i, id := range append([]string{"st"}, targets...) {
 		seedManagedNetbirdServer(t, e.routes, id, id, "g-"+id, "", rpcPolicyNow)
 		srv, _ := e.routes.AIServerByID(e.ctx, id)

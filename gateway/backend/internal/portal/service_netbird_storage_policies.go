@@ -190,20 +190,30 @@ func (s *Service) applyLastGoodMesh(job routing.StorageJob, byID map[string]rout
 // server policies against an already-fetched policy list. It must run under
 // policyMu. Policies with the prefix whose storage server has no rule anymore
 // are removed. A store error skips the whole pass: nothing is created or
-// deleted from a job list that could not be read. Best-effort, errors are
+// deleted from a job list that could not be read. With the storage module off the
+// desired set is empty, so the managed policies are removed; switches that cannot be
+// read skip the pass too. Best-effort, errors are
 // Debug-logged.
 func (s *Service) reconcileStoragePoliciesWith(ctx context.Context, ncfg netbird.Config, servers []routing.AIServer, policies []netbird.Policy) {
+	flags, err := s.storageModuleFlagsCached(ctx)
+	if err != nil {
+		slog.Debug("storage policy reconcile: read module switches", "error", err)
+		return
+	}
 	byID := make(map[string]routing.AIServer, len(servers))
 	for _, srv := range servers {
 		byID[srv.ID] = srv
 	}
-	now := s.clock().UTC()
-	jobs, ports, err := s.storagePolicyInputs(ctx, servers, byID, now)
-	if err != nil {
-		slog.Debug("storage policy reconcile: read jobs", "error", err)
-		return
+	desired := map[string][]storageRule{}
+	if flags.Storage {
+		now := s.clock().UTC()
+		jobs, ports, err := s.storagePolicyInputs(ctx, servers, byID, now)
+		if err != nil {
+			slog.Debug("storage policy reconcile: read jobs", "error", err)
+			return
+		}
+		desired = desiredStorageRules(jobs, byID, ports, now)
 	}
-	desired := desiredStorageRules(jobs, byID, ports, now)
 	storageFamily.sync(ctx, ncfg, byID, desired, policies)
 }
 

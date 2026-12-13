@@ -61,11 +61,12 @@ func (s *Service) agentLacks(serverID, feature string) bool {
 // row exists). storage.mirror needs the storage section (the storage role),
 // a mirror_serve declaration and at least one served source; the client
 // mirror section needs the ai role, a mirror_client declaration and an
-// assigned profile. Nothing is read when neither can apply. A store error or
+// assigned profile. Nothing is added unless the mirror is effectively on
+// (flags), and nothing is read when neither can apply. A store error or
 // a key that cannot be opened is returned: a document derived without them
 // would drop keys or routes the agent is serving with.
-func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocumentDTO, srv routing.AIServer, found bool) error {
-	if !found {
+func (s *Service) addMirrorSections(ctx context.Context, doc *AgentTransferDocumentDTO, srv routing.AIServer, found bool, flags StorageModuleFlags) error {
+	if !found || !flags.MirrorEffective() {
 		return nil
 	}
 	serve := doc.Storage != nil && s.mirrorServeCarried(srv)

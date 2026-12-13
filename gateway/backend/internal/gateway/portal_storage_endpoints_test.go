@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
@@ -142,6 +143,10 @@ func newHFEndpointEnv(t *testing.T) storageEndpointEnv {
 	env := newStorageEndpointEnvOn(t, newRolesEndpointEnvOn(t, srv, dir))
 	ctx := context.Background()
 	now := time.Now().UTC()
+	on := true
+	if _, err := env.srv.Portal.UpdateSystemSettings(ctx, auth.Token{Scopes: []string{"system"}}, portal.UpdateSystemSettingsRequest{StorageEnabled: &on, MirrorEnabled: &on}); err != nil {
+		t.Fatal(err)
+	}
 	env.srv.AgentFeatures.Set(env.storageServer, []string{portal.AgentFeatureStorageRole})
 	caps, _ := json.Marshal(portal.StorageCaps{ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
 	s := string(caps)

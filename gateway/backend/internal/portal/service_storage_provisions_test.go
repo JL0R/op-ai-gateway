@@ -27,6 +27,7 @@ func newStorageProvisionFixture(t *testing.T) storageProvisionFixture {
 	f := newAccessFixture(t)
 	e := f.e
 	e.svc.settings = NewMemorySystemSettings()
+	enableStorageModules(t, e.svc)
 	e.createUser("usr_member", "user")
 	e.createUser("usr_resonly", "admin")
 	e.mustAddMembers(f.system, f.sg.ID, "usr_member", "usr_resonly")

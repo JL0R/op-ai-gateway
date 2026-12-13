@@ -198,6 +198,7 @@ type mirrorPolicyEnv struct {
 func newMirrorPolicyEnv(t *testing.T) mirrorPolicyEnv {
 	t.Helper()
 	e := mirrorPolicyEnv{newRPCPolicyEnv(t, true)}
+	enableStorageModules(t, e.svc)
 	for i, id := range []string{"st", "st2", "a", "b"} {
 		seedManagedNetbirdServer(t, e.routes, id, id, "g-"+id, "", rpcPolicyNow)
 		srv, _ := e.routes.AIServerByID(e.ctx, id)

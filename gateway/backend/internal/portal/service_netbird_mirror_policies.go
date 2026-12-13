@@ -142,8 +142,22 @@ func (s *Service) mirrorListenPorts(ctx context.Context, servers []routing.AISer
 // must run under policyMu. Policies with the prefix whose storage server has no
 // rule anymore are removed. A store error skips the whole pass: nothing is
 // created or deleted from state that could not be read. Best-effort, errors
-// are Debug-logged.
+// are Debug-logged. With the mirror effectively off the desired set is empty, so the
+// managed policies are removed; switches that cannot be read skip the pass.
 func (s *Service) reconcileMirrorPoliciesWith(ctx context.Context, ncfg netbird.Config, servers []routing.AIServer, policies []netbird.Policy) {
+	flags, err := s.storageModuleFlagsCached(ctx)
+	if err != nil {
+		slog.Debug("mirror policy reconcile: read module switches", "error", err)
+		return
+	}
+	if !flags.MirrorEffective() {
+		byID := make(map[string]routing.AIServer, len(servers))
+		for _, srv := range servers {
+			byID[srv.ID] = srv
+		}
+		mirrorFamily.sync(ctx, ncfg, byID, map[string][]storageRule{}, policies)
+		return
+	}
 	in, err := s.loadMirrorDocBaseFor(ctx, servers)
 	if err != nil {
 		slog.Debug("mirror policy reconcile: read mirror state", "error", err)

@@ -548,13 +548,24 @@ func (s *Service) forgetUploadChunk(jobID string) {
 // uploads, imports and deletes whose source is the server, plus its pending
 // Hugging Face list requests, in a storage section present only while the
 // server holds the storage role; the target section of a copy target; and the
-// mirror sections (addMirrorSections). A store error is returned: the agent treats
+// mirror sections (addMirrorSections); none of these while the storage module
+// is off. A store error is returned: the agent treats
 // the first document it applies as authoritative, so a document derived from
 // a failed read must never be served as an empty one.
 func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (AgentTransferDocumentDTO, error) {
 	var doc AgentTransferDocumentDTO
 	if s.agentFeatures != nil && !s.agentFeatures.Known(serverID) {
 		doc.AwaitsAgentFeatures = true
+		return doc, nil
+	}
+	flags, err := s.storageModuleFlagsCached(ctx)
+	if err != nil {
+		return AgentTransferDocumentDTO{}, err
+	}
+	if !flags.Storage {
+		// The module is off: no storage, target or mirror part. The document is still
+		// served (empty), so an agent that applied one before drops the staging.
+		doc.ETag = agentTransferDocumentETag(doc)
 		return doc, nil
 	}
 	now := s.clock().UTC()
@@ -579,7 +590,7 @@ func (s *Service) AgentTransferDocument(ctx context.Context, serverID string) (A
 		doc.Target = section
 		doc.AwaitsCopyDerivation = doc.AwaitsCopyDerivation || held
 	}
-	if err := s.addMirrorSections(ctx, &doc, srv, found); err != nil {
+	if err := s.addMirrorSections(ctx, &doc, srv, found, flags); err != nil {
 		return AgentTransferDocumentDTO{}, err
 	}
 	doc.ETag = agentTransferDocumentETag(doc)
