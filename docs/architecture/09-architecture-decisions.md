@@ -16616,10 +16616,11 @@ clients, the decision routes and the images relay are reused. Everything about C
 VERIFY-LIVE: the client id is borrowed (revoking the gateway's grant on github.com would also sign
 the user's VS Code out of Copilot, which is why `needs_reconnect` after a revoked grant was not
 tried live), the editor versions need upkeep, and over one day the credits the gateway recorded
-(about 19 to 20) did not match GitHub's own counter (16), an open observation. A body or event
-above the 16 MiB hold is released unchanged and records no stated cost, which an images request
-for many large images could use to escape the cost limits. Decision answers state no cost and have
-no price-table entry, so they count as unpriced. Only one seat on github.com was tried; GitHub
+(about 19 to 20) did not match GitHub's own counter (16), an open observation. A one-shot body
+above the 16 MiB hold is relayed as it streams with only its last top-level member held, where
+Copilot puts `copilot_usage`, so a large images answer is still stripped and its cost recorded; an
+SSE event above the hold is released unchanged and records no stated cost. Decision answers state
+no cost and have no price-table entry, so they count as unpriced. Only one seat on github.com was tried; GitHub
 Enterprise Server and data-residency tenants are out of scope.
 
 → [External Vendor Accounts §3.6](cross-cutting/external-vendor-accounts.md#36-github-copilot-device-flow-token-import-and-the-token-exchange),

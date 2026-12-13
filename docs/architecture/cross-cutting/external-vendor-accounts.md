@@ -1816,12 +1816,19 @@ JSON answer (the last member after `data` on an image answer). On every Copilot 
 
 **Hold budget.** One buffered event or body is held up to 16 MiB
 (`copilotJSONBodyMaxBytes`, the same bound for both). That is also the memory a single
-Copilot stream may hold. Past it the event or body is released as it streams,
-unchanged: availability over hygiene, so an answer that large reaches the client with
-its `copilot_usage` and records no stated cost. A Responses `response.completed`
-carries the whole response object, and one 1024×1024 image answer was about 0.9 MB,
-so the bound is far above what was observed, but an images request for many large
-images can cross it (§10).
+Copilot stream may hold. One 1024×1024 image answer was about 0.9 MB, so an images
+request for many large images can cross the bound. A one-shot body past it is relayed
+as it streams except for its last top-level member: the filter follows the body's JSON
+structure (strings, escapes, nesting) byte by byte, holds the bytes from the latest
+top-level comma on, up to 1 MiB (`copilotJSONTailMaxBytes`), and strips a
+`copilot_usage` member found there at the end of the body, recording its cost. Copilot
+puts `copilot_usage` last, so a large images answer still reaches the client without it
+and stays inside the cost limits. A member before the last, one larger than 1 MiB, or a
+body that is not one JSON object passes unchanged. An SSE event past the bound is
+released as it streams, unchanged (availability over hygiene): an event is not known to
+carry the member last, so its `copilot_usage` reaches the client and no stated cost is
+recorded. A Responses `response.completed` carries the whole response object, which a
+very long answer could push past the bound (§10).
 
 **Provider-switch sanitizing**
 ([ADR-105](../09-architecture-decisions.md#adr-105--a-provider-switch-drops-foreign-reasoning-from-the-replayed-history-shape-rules-then-one-optimistic-retry-and-a-per-session-memo))
@@ -2877,7 +2884,7 @@ cost everywhere §5.6 reads one, with the method **`stated`** (`vendor_cost_meth
 in USD, exact, never marked `≈`): the cost column, the usage stats and groups, the
 dashboard, the cost report and the limits of §5.7. The price table then supplies only
 the API-equivalent. A Copilot row **without** a stated cost (a decision answer, which
-carries no `copilot_usage`; an answer larger than the 16 MiB hold, §4.8) is priced like
+carries no `copilot_usage`; an SSE event larger than the 16 MiB hold, §4.8) is priced like
 any subscription row, as the credit-plan share of §5.6 when a price has been entered and
 with method `none` otherwise; a decision model has no price-table entry today, so such
 rows count as unpriced in the cost report.
@@ -3761,10 +3768,11 @@ reasons are recorded deliberately, not in denial of them
   gateway records with GitHub's own counter: over one day GitHub reported 16 credits
   used where the gateway had recorded about 19 to 20, an open observation (possibly
   reporting lag), so the gateway's figure is not claimed to match GitHub's. Known
-  limitations: an answer or event larger than the 16 MiB hold reaches the client with
-  its `copilot_usage` and records no stated cost, so an images request for many large
-  images can escape the cost limits (§4.8); an image-edit mask the `sd-server`
-  conversion refuses is refused for Copilot too; decision answers state no cost.
+  limitations: an SSE event larger than the 16 MiB hold reaches the client with its
+  `copilot_usage` and records no stated cost, and so does a one-shot body past the
+  hold whose `copilot_usage` is not its last member (§4.8); an image-edit mask the
+  `sd-server` conversion refuses is refused for Copilot too; decision answers state
+  no cost.
 - **Single-process assumptions.** The pending-connect state (PKCE verifier/state
   and the device-code pending entry), the per-account refresh lock and the
   per-account model-write lock (§6.4) are all **in-process**: a gateway restart

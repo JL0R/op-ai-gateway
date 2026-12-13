@@ -344,3 +344,30 @@ func TestCopilotImageSpendAloneTripsCostLimit(t *testing.T) {
 		t.Fatalf("Copilot calls = %d, want only the 2 generations before the cap", n)
 	}
 }
+
+// TestCopilotImageGenerationPastHold (I1): an images answer past the 16 MiB
+// hold (a large n or size) reaches the client whole but without its trailing
+// copilot_usage, and its row carries Copilot's stated cost, so it counts in
+// the account's vendor spend.
+func TestCopilotImageGenerationPastHold(t *testing.T) {
+	e := newCopilotImagesE2E(t)
+	answer := copilotLargeImageAnswer(`,"copilot_usage":` + copilotImageUsage)
+	e.up.setReply(replyByPath(map[string]string{routing.CopilotEndpointImagesGenerations: answer}))
+	rec := e.post(t, "/v1/images/generations", `{"model":"`+copilotModelImage+`","prompt":"a lighthouse at dusk","n":2,"size":"1024x1024"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %.300s, want 200", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != copilotLargeImageAnswer("") {
+		t.Fatalf("client body (%d bytes) is not the upstream's minus copilot_usage", rec.Body.Len())
+	}
+	ev := lastCopilotRow(t, e, "/v1/images/generations", "/v1/images/generations")
+	if ev.BillingUnit != usage.BillingUnitImage || ev.BillingQuantity != 2 {
+		t.Fatalf("row billing = %q x %v, want %q x 2", ev.BillingUnit, ev.BillingQuantity, usage.BillingUnitImage)
+	}
+	if ev.VendorCostUSD == nil || *ev.VendorCostUSD != copilotImageUsageCost {
+		t.Fatalf("recorded VendorCostUSD = %v, want Copilot's stated %v", ev.VendorCostUSD, copilotImageUsageCost)
+	}
+	if !usage.IsVendorSpendRow(ev) {
+		t.Fatalf("row %+v does not count in the vendor spend", ev)
+	}
+}
