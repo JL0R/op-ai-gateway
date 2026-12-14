@@ -1040,20 +1040,20 @@ func TestStatus(t *testing.T) {
 	r := newFakeRig(t)
 	cx := New()
 	missing := r.opts(false, "codex", filepath.Join(t.TempDir(), "no-codex"))
-	if st := cx.Status(context.Background(), r.env, missing); st != (target.Status{}) {
+	if st := cx.Status(context.Background(), r.env, missing); !reflect.DeepEqual(st, target.Status{}) {
 		t.Fatalf("without codex %+v", st)
 	}
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != (target.Status{Installed: true}) {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, (target.Status{Installed: true})) {
 		t.Fatalf("fresh %+v", st)
 	}
 	r.mustSetup()
 	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1"}
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, want) {
 		t.Fatalf("after setup %+v", st)
 	}
 	r.mustSwitch(false)
 	want.Active = false
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, want) {
 		t.Fatalf("after off %+v", st)
 	}
 	if len(r.gw.requests()) != 1 {

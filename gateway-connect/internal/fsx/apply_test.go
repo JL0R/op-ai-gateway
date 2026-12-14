@@ -361,3 +361,41 @@ func TestApplyBeforeWriteSeesOrderAndItsErrorRollsBack(t *testing.T) {
 		t.Fatalf("seen %v a %q b %q", seen, read(t, a), read(t, b))
 	}
 }
+
+func TestApplyModeKeepsAnExecutableExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no execute bit")
+	}
+	e := newEnv(t)
+	p := filepath.Join(e.root, "bin", "tool")
+	c := change(t, p, "#!/bin/sh\n")
+	c.Mode = 0o755
+	if _, err := Apply([]Change{c}, e.opts()); err != nil {
+		t.Fatal(err)
+	}
+	assertMode := func(want os.FileMode) {
+		t.Helper()
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Fatalf("mode = %v, want %v", fi.Mode().Perm(), want)
+		}
+	}
+	assertMode(0o755)
+
+	// A removed executable that a failed run restores is executable again.
+	n2 := filepath.Join(e.root, "n2")
+	rm := Change{Remove: true, Expected: mustRead(t, p), Mode: 0o755}
+	beforeWrite = func(i int) {
+		if i == 1 {
+			_ = os.Mkdir(n2, 0o700)
+		}
+	}
+	t.Cleanup(func() { beforeWrite = nil })
+	if _, err := Apply([]Change{rm, change(t, n2, "2")}, e.opts()); err == nil {
+		t.Fatal("expected failure")
+	}
+	assertMode(0o755)
+}

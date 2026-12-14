@@ -66,10 +66,13 @@ type FlagSpec struct {
 	Bool bool
 }
 
-// Status describes the current state of a target.
+// Status describes the current state of a target. Warnings name
+// conditions that undermine the active configuration; they never contain
+// a secret.
 type Status struct {
 	Installed, Configured, Active bool
 	Detail                        string
+	Warnings                      []string
 }
 
 // Result reports what an action did.
@@ -99,4 +102,22 @@ type Target interface {
 // user types a secret. It must not contact the gateway or write anything.
 type Preflighter interface {
 	PreflightSetup(ctx context.Context, env Env, rawURL string, o Options) error
+}
+
+// ChoiceOption is one answer to a SetupChoice: Value is the flag value,
+// Label the menu text.
+type ChoiceOption struct{ Value, Label string }
+
+// SetupChoice is a decision setup needs from the user; Flag names the
+// target flag that answers it on the command line.
+type SetupChoice struct {
+	Flag, Title string
+	Options     []ChoiceOption
+}
+
+// SetupChooser is implemented by targets whose setup needs choices. The
+// CLI asks every choice whose flag is absent before the URL and token
+// prompts; without an interactive terminal it fails naming the flag.
+type SetupChooser interface {
+	SetupChoices(env Env, o Options) []SetupChoice
 }

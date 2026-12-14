@@ -3,14 +3,14 @@
 
 // Package copilotcli wires the GitHub Copilot CLI to the gateway: it
 // declares the gateway's chat models in the CLI's providers.json, one
-// provider per wire, and refreshes that model list later.
+// provider per wire, keeps the CLI off GitHub (a COPILOT_OFFLINE wrapper or
+// a warning), switches between the gateway and GitHub Copilot, and
+// refreshes the model list later.
 package copilotcli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"op-ai-gateway-connect/internal/cliversion"
 	"op-ai-gateway-connect/internal/copilotcat"
 	"op-ai-gateway-connect/internal/fsx"
 	"op-ai-gateway-connect/internal/gatewayapi"
@@ -34,7 +34,7 @@ const (
 
 	msgRestart  = "Copilot CLI neu starten; Modelle wählen mit /model oder --model <Provider>/<Modell-ID>, z. B. --model %s/%s."
 	msgCurrent  = "Die Copilot-CLI-Modellliste ist aktuell."
-	msgChanged  = "providers.json wurde parallel geändert; den Vorgang erneut starten."
+	msgChanged  = "Copilot-Dateien wurden parallel geändert; den Vorgang erneut starten."
 	msgNoModels = "Das Gateway bietet keine Chat-Modelle an; nichts geändert."
 	msgBadToken = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
 	msgFailed   = "Copilot-CLI-Einrichtung fehlgeschlagen; providers.json und Zugriffsrechte prüfen."
@@ -49,16 +49,15 @@ func (cli) ID() string { return "copilot-cli" }
 
 func (cli) Title() string { return "GitHub Copilot CLI" }
 
-// Supports reports setup and update; on/off follow with the switch state.
-func (cli) Supports(a target.Action) bool {
-	return a == target.ActionSetup || a == target.ActionUpdate
-}
+// Supports reports every action.
+func (cli) Supports(target.Action) bool { return true }
 
 func (cli) Flags() []target.FlagSpec {
 	return []target.FlagSpec{
 		{Name: flagHome, Usage: "Copilot-Verzeichnis (Standard: $COPILOT_HOME oder ~/.copilot)"},
 		{Name: flagProviders, Usage: "Ziel: providers.json (Standard: $COPILOT_PROVIDERS_CONFIG oder <copilot-home>/providers.json)"},
 		{Name: flagBackupDir, Usage: "Private Sicherungen (Standard: backups neben providers.json)"},
+		{Name: flagOffline, Usage: "Nur bei setup: wrapper (<copilot-home>/bin/copilot erzwingt COPILOT_OFFLINE=true) oder warn (nur Warnung)"},
 	}
 }
 
@@ -68,11 +67,29 @@ func (cli) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return a == target.ActionSetup
 }
 
-// PreflightSetup rejects a gateway URL that setup would refuse, before the
-// token prompt.
-func (cli) PreflightSetup(_ context.Context, _ target.Env, rawURL string, _ target.Options) error {
-	_, err := gwurl.ClaudeRoot(rawURL)
+// PreflightSetup rejects a gateway URL or an offline choice that setup
+// would refuse, before the token prompt.
+func (cli) PreflightSetup(_ context.Context, env target.Env, rawURL string, o target.Options) error {
+	if _, err := gwurl.ClaudeRoot(rawURL); err != nil {
+		return err
+	}
+	_, err := setupOffline(env, o)
 	return err
+}
+
+// offlineSetup is the offline mode setup records; binary is the CLI the
+// wrapper starts.
+type offlineSetup struct{ mode, binary string }
+
+// setupOffline validates --offline and, for the wrapper, resolves the CLI
+// it starts.
+func setupOffline(env target.Env, o target.Options) (offlineSetup, error) {
+	mode, err := offlineMode(o)
+	if err != nil || mode != offlineWrapper {
+		return offlineSetup{mode: mode}, err
+	}
+	binary, err := realCopilot(env, o)
+	return offlineSetup{mode: mode, binary: binary}, err
 }
 
 // copilotHome is --copilot-home, else COPILOT_HOME, else ~/.copilot.
@@ -122,45 +139,104 @@ func validToken(token string) bool {
 }
 
 // Setup declares the gateway's chat models in providers.json with the
-// typed token.
+// typed token, records the offline mode and writes or removes the wrapper.
+// The gateway is on afterwards.
 func (cli) Setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	root, err := gwurl.ClaudeRoot(c.Root)
+	if err != nil {
+		return target.Result{}, err
+	}
+	offline, err := setupOffline(env, o)
 	if err != nil {
 		return target.Result{}, err
 	}
 	if !validToken(c.Token) {
 		return target.Result{}, targetutil.Fail(msgBadToken)
 	}
-	res, err := syncProviders(ctx, env, o, &connection{root: root, token: c.Token}, prefixSetup)
+	res, err := syncProviders(ctx, env, o, syncRequest{conn: &connection{root: root, token: c.Token}, setup: &offline})
 	return res, targetutil.Translate(err, msgFailed, msgFailed)
 }
 
 // Update refreshes the model list with the gateway and token stored in
-// providers.json.
+// providers.json, or, while the gateway is off, the stored gateway entries
+// in the switch state (providers.json stays untouched).
 func (cli) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
-	res, err := syncProviders(ctx, env, o, nil, prefixUpdate)
+	if err := rejectOfflineFlag(o); err != nil {
+		return target.Result{}, err
+	}
+	res, err := syncProviders(ctx, env, o, syncRequest{})
 	return res, targetutil.Translate(err, msgFailed, msgFailed)
 }
 
-// syncProviders validates providers.json before contacting the gateway,
-// fetches the chat models and writes the file when its JSON content
-// changes. conn nil means the connection stored in the file.
-func syncProviders(ctx context.Context, env target.Env, o target.Options, conn *connection, prefix string) (target.Result, error) {
-	path := providersPath(env, o)
-	snap, err := targetutil.Snapshot(path)
+// syncRequest describes one syncProviders run: conn nil means the stored
+// connection, setup nil an update.
+type syncRequest struct {
+	conn  *connection
+	setup *offlineSetup
+}
+
+// syncBase is the validated local state a sync run starts from.
+type syncBase struct {
+	snap, stateSnap, wrapSnap fsx.Snapshot
+	current                   *jsonobj.Object
+	saved                     switchState
+	// stored: an update while off works on the stored gateway entries.
+	stored bool
+	// base is the providers object the model list is built on.
+	base *jsonobj.Object
+}
+
+func loadSyncBase(env target.Env, o target.Options, setup bool) (syncBase, error) {
+	var b syncBase
+	var err error
+	if b.snap, err = targetutil.Snapshot(providersPath(env, o)); err != nil {
+		return b, err
+	}
+	if b.current, err = readProviders(b.snap); err != nil {
+		return b, err
+	}
+	// An update while the gateway is on needs no switch state.
+	if setup || !hasGateway(b.current) {
+		if b.stateSnap, b.saved, err = loadState(statePath(env, o)); err != nil {
+			return b, err
+		}
+	}
+	if setup {
+		if b.wrapSnap, err = readWrapper(env, o); err != nil {
+			return b, err
+		}
+	}
+	b.stored = !setup && !hasGateway(b.current) && b.saved.gateway != nil
+	b.base = b.current
+	if b.stored {
+		b.base = b.saved.gateway.object()
+	}
+	return b, nil
+}
+
+// syncProviders validates the local files before contacting the gateway,
+// fetches the chat models and writes only files whose content changes:
+// setup writes providers.json, the switch state (offline mode, no stored
+// gateway) and the wrapper; an update writes providers.json, or the switch
+// state while the gateway is off.
+func syncProviders(ctx context.Context, env target.Env, o target.Options, req syncRequest) (target.Result, error) {
+	b, err := loadSyncBase(env, o, req.setup != nil)
 	if err != nil {
 		return target.Result{}, err
 	}
-	current, err := readProviders(snap)
-	if err != nil {
-		return target.Result{}, err
-	}
+	conn := req.conn
 	if conn == nil {
-		stored, err := storedConnection(current)
+		stored, err := storedConnection(b.base)
 		if err != nil {
 			return target.Result{}, err
 		}
 		conn = &stored
+	}
+	var wrapper fsx.Change
+	if req.setup != nil {
+		if wrapper, err = setupWrapper(env, b.wrapSnap, *req.setup); err != nil {
+			return target.Result{}, err
+		}
 	}
 	models, warnings, err := copilotcat.Fetch(ctx, gatewayapi.New(conn.token, gatewayapi.Bearer, o.Timeout), conn.root)
 	if err != nil {
@@ -169,33 +245,66 @@ func syncProviders(ctx context.Context, env target.Env, o target.Options, conn *
 	if len(models) == 0 {
 		return target.Result{}, targetutil.Fail(msgNoModels)
 	}
-	change, err := jsonChange(snap, withGateway(current, *conn, models))
+	changes, err := syncChanges(&b, withGateway(b.base, *conn, models), req.setup, wrapper)
 	if err != nil {
 		return target.Result{}, err
 	}
-	applied, err := fsx.Apply([]fsx.Change{change}, fsx.ApplyOptions{
-		BackupRoot: backupRoot(env, o, path), Prefix: prefix, StateName: stateName,
-		DryRun: o.DryRun, Now: env.Now,
-	})
-	if errors.Is(err, fsx.ErrConcurrentEdit) {
-		err = targetutil.Fail(msgChanged)
+	prefix := prefixUpdate
+	if req.setup != nil {
+		prefix = prefixSetup
 	}
+	applied, err := applyChanges(env, o, prefix, msgChanged, changes...)
 	if err != nil {
 		return target.Result{}, err
 	}
 	res := target.Result{Changed: applied.Changed, BackupDir: applied.BackupDir, Warnings: warnings}
 	switch {
 	case o.DryRun:
+		return res, nil
+	case len(res.Changed) > 0 && b.stored:
+		res.Message = msgStoredUpdated
 	case len(res.Changed) > 0:
 		res.Message = fmt.Sprintf(msgRestart, providerName(models[0].Wire), models[0].ID)
 	default:
 		res.Message = msgCurrent
 	}
+	if req.setup != nil {
+		if hint := setupHint(env, o, req.setup.mode); hint != "" {
+			res.Message += "\n" + hint
+		}
+	}
 	return res, nil
 }
 
+// setupWrapper writes the wrapper in wrapper mode and removes the own
+// wrapper in warn mode.
+func setupWrapper(env target.Env, snap fsx.Snapshot, offline offlineSetup) (fsx.Change, error) {
+	if offline.mode == offlineWrapper {
+		return writeWrapper(env, snap, offline.binary)
+	}
+	return removeWrapper(snap), nil
+}
+
+// syncChanges returns the changes of a sync run in write order.
+func syncChanges(b *syncBase, updated *jsonobj.Object, setup *offlineSetup, wrapper fsx.Change) ([]fsx.Change, error) {
+	saved := b.saved
+	if b.stored {
+		saved.gateway = gatewayEntries(updated)
+		state, err := jsonChange(b.stateSnap, saved.object())
+		return []fsx.Change{state}, err
+	}
+	providers, err := jsonChange(b.snap, updated)
+	if err != nil || setup == nil {
+		return []fsx.Change{providers}, err
+	}
+	// Setup turns the gateway on: a gateway stored by off is replaced.
+	saved = switchState{offline: setup.mode, realBinary: setup.binary}
+	state, err := jsonChange(b.stateSnap, saved.object())
+	return []fsx.Change{providers, state, wrapper}, err
+}
+
 // jsonChange writes v unless the file already holds the same JSON value.
-func jsonChange(snap fsx.Snapshot, v *jsonobj.Object) (fsx.Change, error) {
+func jsonChange(snap fsx.Snapshot, v any) (fsx.Change, error) {
 	if snap.Exists {
 		if old, err := jsonobj.Decode(snap.Data); err == nil && jsonobj.Equal(old, v) {
 			return fsx.Change{Expected: snap, Data: snap.Data}, nil
@@ -206,11 +315,12 @@ func jsonChange(snap fsx.Snapshot, v *jsonobj.Object) (fsx.Change, error) {
 }
 
 // Status: Installed when copilot is on PATH or the Copilot directory
-// exists; Configured and Active when providers.json declares the gateway
-// providers. Detail names the gateway and the number of gateway models. It
-// never fails.
+// exists; Active when providers.json declares the gateway providers;
+// Configured also when off stored them. Detail names the gateway and the
+// number of gateway models; while active, Warnings name what lets the CLI
+// reach GitHub. It never fails.
 func (cli) Status(_ context.Context, env target.Env, o target.Options) target.Status {
-	_, onPath := cliversion.Find(env, "copilot")
+	_, onPath := findCopilot(env, "")
 	fi, err := os.Stat(copilotHome(env, o))
 	if !onPath && (err != nil || !fi.IsDir()) {
 		return target.Status{}
@@ -224,14 +334,23 @@ func (cli) Status(_ context.Context, env target.Env, o target.Options) target.St
 	if err != nil {
 		return st
 	}
-	if !hasGateway(current) {
-		return st
+	_, saved, stateErr := loadState(statePath(env, o))
+	values := current
+	st.Active = hasGateway(current)
+	if !st.Active {
+		if stateErr != nil || saved.gateway == nil {
+			return st
+		}
+		values = saved.gateway.object()
 	}
-	st.Configured, st.Active = true, true
+	st.Configured = true
 	gateway := ""
-	if conn, err := storedConnection(current); err == nil {
+	if conn, err := storedConnection(values); err == nil {
 		gateway = gwurl.ClaudeDisplayName(conn.root)
 	}
-	st.Detail = targetutil.JoinDetail(gateway, strconv.Itoa(gatewayModelCount(current))+" Modelle")
+	st.Detail = targetutil.JoinDetail(gateway, strconv.Itoa(gatewayModelCount(values))+" Modelle")
+	if st.Active {
+		st.Warnings = offlineWarnings(env, o, saved)
+	}
 	return st
 }

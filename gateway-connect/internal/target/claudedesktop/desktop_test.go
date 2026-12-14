@@ -1189,24 +1189,24 @@ func TestOptionsOutsideTheirActionAreRejected(t *testing.T) {
 func TestStatusReflectsLibraryProfileAndMode(t *testing.T) {
 	r := newRig(t)
 	d := New()
-	if st := d.Status(context.Background(), r.env, r.opts()); st != (target.Status{}) {
+	if st := d.Status(context.Background(), r.env, r.opts()); !reflect.DeepEqual(st, target.Status{}) {
 		t.Fatalf("fresh status %+v", st)
 	}
 	g := newGateway(t, data(catalogRows()...))
 	r.mustSetup(t, g.url)
 	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1"}
-	if st := d.Status(context.Background(), r.env, r.opts()); st != want {
+	if st := d.Status(context.Background(), r.env, r.opts()); !reflect.DeepEqual(st, want) {
 		t.Fatalf("status %+v, want %+v", st, want)
 	}
 	if _, err := r.switchTo(t, false, r.opts()); err != nil {
 		t.Fatal(err)
 	}
 	want.Active = false
-	if st := d.Status(context.Background(), r.env, r.opts()); st != want {
+	if st := d.Status(context.Background(), r.env, r.opts()); !reflect.DeepEqual(st, want) {
 		t.Fatalf("status %+v, want %+v", st, want)
 	}
 	r.existing(t, false)
-	if st := d.Status(context.Background(), r.env, r.opts()); st != (target.Status{Installed: true}) {
+	if st := d.Status(context.Background(), r.env, r.opts()); !reflect.DeepEqual(st, (target.Status{Installed: true})) {
 		t.Fatalf("non-gateway status %+v", st)
 	}
 }

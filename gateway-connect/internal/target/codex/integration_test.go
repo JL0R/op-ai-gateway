@@ -541,17 +541,17 @@ func TestIntegrationStatusReflectsSetupAndSwitch(t *testing.T) {
 	if !strings.HasPrefix(version, "Codex-CLI ") {
 		t.Fatalf("real Codex CLI reports no version: %q", version)
 	}
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != (target.Status{Installed: true, Detail: version}) {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, (target.Status{Installed: true, Detail: version})) {
 		t.Fatalf("fresh %+v", st)
 	}
 	r.mustSetup()
 	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1, " + version}
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, want) {
 		t.Fatalf("after setup %+v", st)
 	}
 	r.mustSwitch(false)
 	want.Active = false
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, want) {
 		t.Fatalf("after off %+v", st)
 	}
 }

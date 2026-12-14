@@ -15,11 +15,14 @@ import (
 )
 
 // Change is one file to write (Data) or delete (Remove). Expected is the
-// state the caller based the change on.
+// state the caller based the change on. Mode, when non-zero, replaces the
+// private 0600 of the written file (and of the file a rollback restores),
+// for a script that must stay executable; it never carries a secret.
 type Change struct {
 	Expected Snapshot
 	Data     []byte
 	Remove   bool
+	Mode     os.FileMode
 }
 
 // ApplyOptions configures Apply. Backups go to
@@ -182,7 +185,7 @@ func write(c Change) error {
 	if c.Remove {
 		return os.Remove(c.Expected.Path)
 	}
-	return WritePrivate(c.Expected.Path, c.Data)
+	return writeMode(c.Expected.Path, c.Data, c.Mode)
 }
 
 // rollbackOne undoes c only if the file still holds exactly what Apply wrote
@@ -202,7 +205,7 @@ func rollbackOne(c Change, writeFailed bool) error {
 		if now.Exists {
 			return errors.New("changed by another program")
 		}
-		return WritePrivate(c.Expected.Path, c.Expected.Data)
+		return writeMode(c.Expected.Path, c.Expected.Data, c.Mode)
 	}
 	if !now.Exists || !bytes.Equal(now.Data, c.Data) {
 		return errors.New("changed by another program")
@@ -210,7 +213,7 @@ func rollbackOne(c Change, writeFailed bool) error {
 	if !c.Expected.Exists {
 		return os.Remove(c.Expected.Path)
 	}
-	return WritePrivate(c.Expected.Path, c.Expected.Data)
+	return writeMode(c.Expected.Path, c.Expected.Data, c.Mode)
 }
 
 func writeBackup(todo []Change, o ApplyOptions) (string, error) {

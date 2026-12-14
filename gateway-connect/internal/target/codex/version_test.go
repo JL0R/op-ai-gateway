@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/targetutil"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -88,12 +89,12 @@ func TestStatusDetailShowsTheCodexVersion(t *testing.T) {
 	r := newFakeRig(t)
 	t.Setenv("FAKECODEX_VERSION", "0.130.0")
 	cx := New()
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != (target.Status{Installed: true, Detail: "Codex-CLI 0.130.0"}) {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, (target.Status{Installed: true, Detail: "Codex-CLI 0.130.0"})) {
 		t.Fatalf("fresh %+v", st)
 	}
 	r.mustSetup()
 	want := target.Status{Installed: true, Configured: true, Active: true, Detail: "gateway_127_0_0_1, Codex-CLI 0.130.0"}
-	if st := cx.Status(context.Background(), r.env, r.opts(false)); st != want {
+	if st := cx.Status(context.Background(), r.env, r.opts(false)); !reflect.DeepEqual(st, want) {
 		t.Fatalf("after setup %+v", st)
 	}
 }

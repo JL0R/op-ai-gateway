@@ -4,6 +4,7 @@
 package copilotcli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -101,6 +102,24 @@ func defaultProvidersPath(env target.Env) string {
 	return filepath.Join(env.Home, ".copilot", "providers.json")
 }
 
+func defaultStatePath(env target.Env) string {
+	return filepath.Join(env.Home, ".copilot", "gateway-switch-state.json")
+}
+
+// withOffline returns o with --offline mode; "" keeps a given mode and
+// defaults to warn.
+func withOffline(o target.Options, mode string) target.Options {
+	extra := map[string]string{}
+	for k, v := range o.Extra {
+		extra[k] = v
+	}
+	if mode != "" || extra[flagOffline] == "" {
+		extra[flagOffline] = cmp.Or(mode, offlineWarn)
+	}
+	o.Extra = extra
+	return o
+}
+
 func writeFile(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -134,8 +153,10 @@ func asJSON(t *testing.T, s string) any {
 	return v
 }
 
+// setup runs Setup with --offline warn unless o names a mode.
 func setup(t *testing.T, env target.Env, g *gateway, o target.Options) target.Result {
 	t.Helper()
+	o = withOffline(o, "")
 	res, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: testToken}, o)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
@@ -237,7 +258,7 @@ func TestSetupWritesProvidersPerWire(t *testing.T) {
 				t.Fatalf("mode = %v, want 0600", fi.Mode().Perm())
 			}
 		}
-		if !reflect.DeepEqual(res.Changed, []string{path}) {
+		if !reflect.DeepEqual(res.Changed, []string{path, defaultStatePath(env)}) {
 			t.Fatalf("Changed = %q", res.Changed)
 		}
 		if res.BackupDir == "" || !strings.HasPrefix(res.BackupDir, filepath.Join(env.Home, ".copilot", "backups")) {
@@ -286,7 +307,8 @@ func TestSetupWritesProvidersPerWire(t *testing.T) {
 		})
 		res := setup(t, env, g, opts(false))
 		path := filepath.Join(dir, "elsewhere", "p.json")
-		if !reflect.DeepEqual(res.Changed, []string{path}) {
+		state := filepath.Join(dir, "home", "gateway-switch-state.json")
+		if !reflect.DeepEqual(res.Changed, []string{path, state}) {
 			t.Fatalf("Changed = %q, want %q", res.Changed, path)
 		}
 		if _, err := os.Stat(defaultProvidersPath(env)); !os.IsNotExist(err) {
@@ -317,7 +339,7 @@ func TestSetupWritesProvidersPerWire(t *testing.T) {
 					g.setRows(c.rows)
 					defer g.setRows(threeWires())
 				}
-				_, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: c.token}, opts(false))
+				_, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: c.token}, withOffline(opts(false), ""))
 				if err == nil {
 					t.Fatal("Setup succeeded")
 				}
@@ -348,7 +370,7 @@ func TestSetupRefusesSymlinkedProvidersFile(t *testing.T) {
 	if err := os.Symlink(linkTarget, path); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: testToken}, opts(false))
+	_, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: testToken}, withOffline(opts(false), ""))
 	if err == nil || !strings.Contains(err.Error(), "symbolische") {
 		t.Fatalf("err = %v, want the symlink refusal", err)
 	}
@@ -438,7 +460,7 @@ func TestStatusReportsInstalledConfiguredActive(t *testing.T) {
 	g := newGateway(t, threeWires())
 
 	env := testEnv(t, map[string]string{"PATH": ""})
-	if st := New().Status(ctx, env, opts(false)); st != (target.Status{}) {
+	if st := New().Status(ctx, env, opts(false)); !reflect.DeepEqual(st, target.Status{}) {
 		t.Fatalf("nothing installed: %+v", st)
 	}
 
@@ -492,7 +514,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 	path := defaultProvidersPath(env)
 
 	res := setup(t, env, g, opts(true))
-	if !reflect.DeepEqual(res.Changed, []string{path}) || res.BackupDir != "" || res.Message != "" {
+	if !reflect.DeepEqual(res.Changed, []string{path, defaultStatePath(env)}) || res.BackupDir != "" || res.Message != "" {
 		t.Fatalf("dry-run setup result = %+v", res)
 	}
 	if _, err := os.Stat(filepath.Join(env.Home, ".copilot")); !os.IsNotExist(err) {
@@ -528,11 +550,11 @@ func TestTargetIdentity(t *testing.T) {
 	for _, f := range tg.Flags() {
 		names = append(names, f.Name)
 	}
-	if !reflect.DeepEqual(names, []string{"copilot-home", "providers-file", "backup-dir"}) {
+	if !reflect.DeepEqual(names, []string{"copilot-home", "providers-file", "backup-dir", "offline"}) {
 		t.Fatalf("flags = %q", names)
 	}
 	for a, want := range map[target.Action]bool{
-		target.ActionSetup: true, target.ActionUpdate: true, target.ActionOn: false, target.ActionOff: false,
+		target.ActionSetup: true, target.ActionUpdate: true, target.ActionOn: true, target.ActionOff: true,
 	} {
 		if tg.Supports(a) != want {
 			t.Fatalf("Supports(%s) != %v", a, want)
@@ -558,7 +580,7 @@ func TestFlagPathsOverrideEnvironment(t *testing.T) {
 	o.Extra["providers-file"] = filepath.Join(dir, "flag.json")
 	o.Extra["backup-dir"] = filepath.Join(dir, "bk")
 	res := setup(t, env, g, o)
-	if !reflect.DeepEqual(res.Changed, []string{filepath.Join(dir, "flag.json")}) || !strings.HasPrefix(res.BackupDir, filepath.Join(dir, "bk")) {
+	if !reflect.DeepEqual(res.Changed, []string{filepath.Join(dir, "flag.json"), defaultStatePath(env)}) || !strings.HasPrefix(res.BackupDir, filepath.Join(dir, "bk")) {
 		t.Fatalf("result = %+v", res)
 	}
 }

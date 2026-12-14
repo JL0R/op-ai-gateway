@@ -16,6 +16,7 @@ import (
 	"op-ai-gateway-connect/internal/prompt"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/version"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -187,13 +188,20 @@ func runStatus(ctx context.Context, args []string, d Deps) int {
 		return exitOK
 	}
 	for _, t := range d.Targets {
-		_, _ = fmt.Fprintln(d.Env.Out, statusLine(ctx, d, t, g.options(extra)))
+		st := t.Status(ctx, d.Env, g.options(extra))
+		_, _ = fmt.Fprintln(d.Env.Out, formatStatus(t, st))
+		for _, w := range st.Warnings {
+			_, _ = fmt.Fprintln(d.Env.Out, "  Warnung: "+w)
+		}
 	}
 	return exitOK
 }
 
 func statusLine(ctx context.Context, d Deps, t target.Target, o target.Options) string {
-	st := t.Status(ctx, d.Env, o)
+	return formatStatus(t, t.Status(ctx, d.Env, o))
+}
+
+func formatStatus(t target.Target, st target.Status) string {
 	conf, act := "nicht eingerichtet", "inaktiv"
 	if st.Configured {
 		conf = "eingerichtet"
@@ -278,6 +286,10 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 }
 
 func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.Options) (target.Result, error) {
+	o, err := askSetupChoices(d, t, o)
+	if err != nil {
+		return target.Result{}, err
+	}
 	if !t.NeedsCredentials(target.ActionSetup, o) {
 		return t.Setup(ctx, d.Env, target.Connection{}, o)
 	}
@@ -301,6 +313,42 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 		}
 	}
 	return setupWithTokenRetries(ctx, d, t, root, setupScheme(o, cfg), o)
+}
+
+// askSetupChoices asks the target's setup choices whose flag is absent and
+// returns o with the answers as flag values. Without an interactive
+// terminal it fails naming the flag and its values.
+func askSetupChoices(d Deps, t target.Target, o target.Options) (target.Options, error) {
+	c, ok := t.(target.SetupChooser)
+	if !ok {
+		return o, nil
+	}
+	extra := make(map[string]string, len(o.Extra))
+	for k, v := range o.Extra {
+		extra[k] = v
+	}
+	for _, q := range c.SetupChoices(d.Env, o) {
+		if extra[q.Flag] != "" {
+			continue
+		}
+		values := make([]string, len(q.Options))
+		opts := make([]prompt.Option, len(q.Options))
+		for i, opt := range q.Options {
+			values[i] = opt.Value
+			opts[i] = prompt.Option{Key: strconv.Itoa(i + 1), Label: opt.Label}
+		}
+		if d.Prompt.MakeRaw == nil {
+			return o, userError(fmt.Sprintf("--%s fehlt; ohne interaktives Terminal angeben: %s.", q.Flag, strings.Join(values, " oder ")))
+		}
+		key, err := d.Prompt.Choose(q.Title, opts)
+		if err != nil {
+			return o, err
+		}
+		i, _ := strconv.Atoi(key)
+		extra[q.Flag] = q.Options[i-1].Value
+	}
+	o.Extra = extra
+	return o, nil
 }
 
 // loadConfig returns the located gateway-connect.json, nil when none exists.

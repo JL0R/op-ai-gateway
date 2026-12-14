@@ -498,3 +498,75 @@ func TestRunSetupWorksWithoutPreflighter(t *testing.T) {
 		t.Fatalf("preflights %v calls %+v", f.Preflights, f.Calls)
 	}
 }
+
+func TestRunStatusPrintsTargetWarnings(t *testing.T) {
+	a := newFake()
+	a.StatusVal = target.Status{Configured: true, Active: true, Warnings: []string{"GH_TOKEN ist gesetzt."}}
+	r := newRig(t, "", a)
+	if code := Run(context.Background(), []string{"status"}, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	want := "Claude Code — eingerichtet, aktiv\n  Warnung: GH_TOKEN ist gesetzt.\n"
+	if r.out.String() != want {
+		t.Fatalf("out %q, want %q", r.out.String(), want)
+	}
+}
+
+// choosingTarget is a fake whose setup needs one choice.
+type choosingTarget struct{ *fake.Target }
+
+func (choosingTarget) SetupChoices(target.Env, target.Options) []target.SetupChoice {
+	return []target.SetupChoice{{
+		Flag: "mode", Title: "Modus wählen?",
+		Options: []target.ChoiceOption{{Value: "alpha", Label: "Alpha"}, {Value: "beta", Label: "Beta"}},
+	}}
+}
+
+func TestRunSetupAsksAMissingChoiceFirst(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, "2\n"+secret+"\r", choosingTarget{f})
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Opts.Extra["mode"] != "beta" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if !strings.Contains(r.out.String(), "Modus wählen?\n  1 – Alpha\n  2 – Beta\n") {
+		t.Fatalf("out %q", r.out.String())
+	}
+	if len(f.Preflights) != 1 || f.Preflights[0] != "https://cfg.example" {
+		t.Fatalf("preflights %v", f.Preflights)
+	}
+}
+
+func TestRunSetupSkipsAChoiceGivenAsFlag(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, secret+"\r", choosingTarget{f})
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup", "--mode", "alpha"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Opts.Extra["mode"] != "alpha" || strings.Contains(r.out.String(), "Modus wählen?") {
+		t.Fatalf("calls %+v out %q", f.Calls, r.out.String())
+	}
+}
+
+func TestRunSetupWithoutTerminalNamesTheMissingChoiceFlag(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, "", choosingTarget{f})
+	r.deps.Prompt.MakeRaw = nil
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if got := r.errw.String(); got != "--mode fehlt; ohne interaktives Terminal angeben: alpha oder beta.\n" {
+		t.Fatalf("err %q", got)
+	}
+	if len(f.Calls) != 0 || len(f.Preflights) != 0 {
+		t.Fatalf("calls %+v preflights %v", f.Calls, f.Preflights)
+	}
+}
