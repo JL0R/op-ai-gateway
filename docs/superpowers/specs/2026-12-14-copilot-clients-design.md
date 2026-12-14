@@ -166,8 +166,10 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
   - **BYOK:** writes a Custom Endpoint group "OP AI Gateway" into the user profile's
     `chatLanguageModels.json`: per-model `url` (gateway `/v1/messages`, `/v1/responses` with
     `statefulResponses: false`, or `/v1/chat/completions`), `apiType`, `toolCalling: true`, vision,
-    limits; `apiKey` holds the token in plain text, as the Codex target does in `config.toml` (owner
-    decision), so `update` reads it back and refreshes the models without asking.
+    limits. *(Changed after the VS Code spike.)* The owner chose a plain-text key like Codex, but VS Code
+    resolves a Custom Endpoint key only from its own secret storage, set through its model-management
+    UI; a written key is ignored. So `setup` writes the group without a key and tells the user to enter
+    the token once in VS Code; `update` asks for the token to refresh the models and never stores it.
   - **Extension:** installs the VSIX (see 5) with `code --install-extension`, then hands the token to
     the extension (see 4) and removes any BYOK group it wrote earlier.
 - **Gateway-only (both modes):** user `settings.json` gets `chat.agentHost.byokModels.enabled: true`
