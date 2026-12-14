@@ -254,7 +254,7 @@ func switchMode(ctx context.Context, env target.Env, on bool, token string, o ta
 		if restored == nil {
 			return target.Result{}, targetutil.Fail(msgNoGateway)
 		}
-		state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
+		state.settings = takeOver(edit, nil, onValues(state.settings), false)
 		state.group = nil
 		groups, err = l.groups.withGroup(restored)
 	} else {

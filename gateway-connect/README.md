@@ -352,7 +352,17 @@ VS Code wird in einer von zwei Betriebsarten angebunden; `setup` fragt (oder
 `--mode`). Ein erneutes `setup` mit der anderen Betriebsart wechselt; es ist
 immer nur eine aktiv, damit kein Modell doppelt erscheint.
 
-- **BYOK** (`--mode byok`): Copilot Chat spricht das Gateway selbst über
+In beiden Betriebsarten schaltet `gateway-connect` die eigene
+Code-Vervollständigung von GitHub Copilot ab (`github.copilot.enable` auf
+`{"*": false}`, `github.copilot.nextEditSuggestions.enabled` auf `false`),
+weil sie am Gateway vorbeiläuft. `off` stellt die früheren Werte wieder her;
+ein danach selbst geänderter Wert bleibt unberührt. `status` warnt, solange
+eine der beiden Einstellungen wieder an ist; `update` bzw. `on` schaltet sie
+auch bei einer älteren Einrichtung ab. **Ghost Text** (Code-Vervollständigung
+über das Gateway) gibt es nur im Extension-Modus: Dort den Befehl **„OP AI
+Gateway: Select completion model“** ausführen und ein Modell wählen.
+
+- **BYOK** (`--mode byok`, nur Chat): Copilot Chat spricht das Gateway selbst über
   einen „Custom Endpoint“ an. `gateway-connect` trägt die Gruppe
   **OP AI Gateway** mit allen Chat-Modellen in die `chatLanguageModels.json`
   ein, jedes Modell mit dem Protokoll, über das das Gateway es ohne
@@ -481,7 +491,7 @@ unten). Claude Desktop und Claude Code schalten unabhängig voneinander.
   Mischung aus Gateway-Modellen und GitHub gibt es nicht. Wer
   `COPILOT_OFFLINE=true` selbst gesetzt hat, muss es für GitHub Copilot
   wieder entfernen (`off` weist darauf hin).
-- **VS Code**: `off` setzt die vier Einstellungen auf ihre früheren Werte
+- **VS Code**: `off` setzt die sechs Einstellungen auf ihre früheren Werte
   zurück, soweit sie noch den von `gateway-connect` gesetzten Wert haben, und
   nimmt im BYOK-Modus die Gruppe aus der `chatLanguageModels.json` (der
   Verweis auf VS Codes gespeicherten Schlüssel bleibt in der

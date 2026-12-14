@@ -21,11 +21,27 @@ const (
 	keyUtilityDefault = "chat.byokUtilityModelDefault"
 	keyUtility        = "chat.utilityModel"
 	keyUtilitySmall   = "chat.utilitySmallModel"
+	// GitHub Copilot's own completions bypass the gateway; they are off
+	// while the gateway is on (in Extension mode the extension's ghost text
+	// replaces them). The extension writes neither key.
+	keyCopilotEnable = "github.copilot.enable"
+	keyCopilotNES    = "github.copilot.nextEditSuggestions.enabled"
 
 	msgSettingsShape = "settings.json ist kein gültiges JSONC-Objekt; nichts geändert."
+
+	msgCopilotCompletionsOn = "GitHub Copilots eigene Code-Vervollständigung ist an und läuft am Gateway vorbei; `gateway-connect vscode update` schaltet sie ab."
 )
 
-var managedKeys = []string{keyAgentHost, keyUtilityDefault, keyUtility, keyUtilitySmall}
+var managedKeys = []string{keyAgentHost, keyUtilityDefault, keyUtility, keyUtilitySmall, keyCopilotEnable, keyCopilotNES}
+
+// copilotSettings are the gateway values of the Copilot keys, which a state
+// recorded before they existed lacks; update and on take them over.
+func copilotSettings() map[string]any {
+	return map[string]any{
+		keyCopilotEnable: map[string]any{"*": false},
+		keyCopilotNES:    false,
+	}
+}
 
 // utilityHints mark a small, fast model in an id.
 var utilityHints = []string{"mini", "haiku", "flash"}
@@ -44,12 +60,35 @@ func gatewaySettings(models []copilotcat.Model, vendor string) map[string]any {
 		}
 	}
 	ref := vendor + "/" + utility
-	return map[string]any{
-		keyAgentHost:      true,
-		keyUtilityDefault: "mainAgent",
-		keyUtility:        ref,
-		keyUtilitySmall:   ref,
+	values := copilotSettings()
+	values[keyAgentHost] = true
+	values[keyUtilityDefault] = "mainAgent"
+	values[keyUtility] = ref
+	values[keyUtilitySmall] = ref
+	return values
+}
+
+// copilotOff reports whether both Copilot completion keys hold the gateway
+// value.
+func (d settingsDoc) copilotOff() bool {
+	for key, v := range copilotSettings() {
+		if cur, ok := d.value(key); !ok || !jsonobj.Equal(cur, v) {
+			return false
+		}
 	}
+	return true
+}
+
+// onValues are the values on takes over: the recorded gateway values plus
+// the Copilot keys a state from before they existed lacks.
+func onValues(entries map[string]entry) map[string]any {
+	values := gatewayValues(entries)
+	for key, v := range copilotSettings() {
+		if _, ok := values[key]; !ok {
+			values[key] = v
+		}
+	}
+	return values
 }
 
 // settingsDoc is settings.json and the mode it keeps.
@@ -161,12 +200,18 @@ func takeOver(e *settingsEdit, old map[string]entry, values map[string]any, acti
 
 // follow moves the managed keys that still hold what gateway-connect set
 // to the new values; a key the user changed keeps the user's value. Keys
-// without an entry are not managed.
+// without an entry are not managed, except the Copilot keys: a state from
+// before they existed gets them taken over now.
 func follow(e *settingsEdit, entries map[string]entry, values map[string]any) map[string]entry {
 	out := map[string]entry{}
 	for _, key := range managedKeys {
 		en, ok := entries[key]
 		if !ok {
+			if v, late := copilotSettings()[key]; late {
+				cur, present := e.doc.value(key)
+				e.put(key, v)
+				out[key] = entry{gateway: v, before: cur, hadBefore: present}
+			}
 			continue
 		}
 		v, ok := values[key]

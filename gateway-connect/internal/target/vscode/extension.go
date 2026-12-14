@@ -67,6 +67,8 @@ const (
 	msgChecksum         = "Die heruntergeladene VS-Code-Erweiterung passt nicht zur Prüfsumme des Gateways; nichts installiert."
 	msgCLIFailed        = "VS Code (code %s) ist fehlgeschlagen: %s"
 	msgExtRestart       = "VS Code neu starten oder das Fenster neu laden (Befehl „Developer: Reload Window“); die Erweiterung übernimmt den Token, und die Gateway-Modelle stehen in der Chat-Modellauswahl unter OP AI Gateway."
+	msgExtGhostText     = "Ghost Text: Befehl „OP AI Gateway: Select completion model“ ausführen und ein Modell wählen; GitHub Copilots eigene Code-Vervollständigung ist abgeschaltet."
+	msgCopilotOffNow    = "GitHub Copilots eigene Code-Vervollständigung wurde abgeschaltet."
 	msgExtensionUpdates = "Im Extension-Modus aktualisiert sich die OP-AI-Gateway-Erweiterung selbst (Modellliste und Version); nichts zu tun."
 	msgHandoffPending   = "Token liegt bereit und wird beim nächsten Start von VS Code übernommen"
 	msgExtNotInstalled  = "Die OP-AI-Gateway-Erweiterung ist nicht installiert; gateway-connect vscode setup --mode extension erneut ausführen."
@@ -286,7 +288,7 @@ func setupExtension(ctx context.Context, env target.Env, o target.Options, l loc
 		return target.Result{}, afterCLI(err, step, msgFailed)
 	}
 	if !o.DryRun {
-		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut
+		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut + "\n" + msgExtGhostText
 	}
 	return res, nil
 }
@@ -325,7 +327,7 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 	}
 	res.Message = msgRestartGitHub
 	if on {
-		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut
+		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut + "\n" + msgExtGhostText
 	}
 	return res, nil
 }
@@ -347,7 +349,7 @@ func extensionOn(ctx context.Context, o target.Options, l localState, state *swi
 		}
 		step = stepInstalled
 	}
-	state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
+	state.settings = takeOver(edit, nil, onValues(state.settings), false)
 	handoff, err = handoffChange(l.handoff, state.gateway, token, sum)
 	return step, handoff, err
 }
@@ -368,6 +370,26 @@ func extensionOff(ctx context.Context, o target.Options, l localState, state *sw
 	}
 	state.settings = revert(edit, state.settings)
 	return step, removeHandoff(l.handoff), nil
+}
+
+// updateExtension has nothing to do for the extension itself; while the
+// gateway is on it takes the Copilot keys over when the state predates them.
+func updateExtension(env target.Env, o target.Options, l localState) (target.Result, error) {
+	if !l.saved.active {
+		return target.Result{Message: msgExtensionUpdates}, nil
+	}
+	state := l.saved
+	edit := l.settings.edit()
+	state.settings = follow(edit, state.settings, nil)
+	res, err := apply(env, o, l, writeSet{prefix: prefixUpdate, changed: msgChanged, state: state, edit: edit, groups: keepFile(l.groups.snap)})
+	if err != nil {
+		return target.Result{}, err
+	}
+	res.Message = msgExtensionUpdates
+	if len(res.Changed) > 0 && !o.DryRun {
+		res.Message = msgCopilotOffNow + "\n" + msgExtensionUpdates
+	}
+	return res, nil
 }
 
 // extensionStatus is the status in Extension mode: the gateway, the
