@@ -245,12 +245,23 @@ func (c *OllamaClient) CompleteStream(ctx context.Context, target routing.Target
 
 var _ NativeProxyClient = (*OllamaClient)(nil)
 
-// ProxyNative POSTs body to the given path on the Ollama upstream and returns
+// ollamaNativeProxyPath is the one path the Ollama native relay serves:
+// POST /v1/completions' /api/generate (ADR-149).
+const ollamaNativeProxyPath = "/api/generate"
+
+// ProxyNative POSTs body to /api/generate on the Ollama upstream and returns
 // its answer with the body still open (doNativeProxy's contract: no
 // target.Timeout, the per-app upstream credential from ctx, never the
-// client's token). POST /v1/completions relays its /api/generate body
-// through it (ADR-149).
+// client's token). It exists for POST /v1/completions (ADR-149) and serves
+// that path only: any other path -- the coding-agent passthrough's
+// /v1/responses and /v1/messages among them -- is refused before anything is
+// sent, with the same ErrUnavailable "native passthrough not supported" error
+// the multiplexer answered while this client had no native relay, so an Ollama
+// application's passthrough modes keep failing as they did.
 func (c *OllamaClient) ProxyNative(ctx context.Context, target routing.Target, path string, body []byte, contentType string) (*ProxyResponse, error) {
+	if path != ollamaNativeProxyPath {
+		return nil, fmt.Errorf("%w: native passthrough not supported for provider %q", ErrUnavailable, target.Provider)
+	}
 	return doNativeProxy(ctx, c.http, target, path, body, contentType)
 }
 

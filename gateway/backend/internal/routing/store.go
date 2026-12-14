@@ -32,7 +32,8 @@ const (
 	// server (sd-server). It shares the OpenAI-compatible provider client, so
 	// the images relay's native passthrough works; ProviderOllama is the one
 	// type that must NOT be borrowed for this, since it is bound to its own
-	// client, which speaks Ollama's /api dialect for discovery and chat.
+	// client, whose native relay serves only /v1/completions' /api/generate
+	// (provider.OllamaClient.ProxyNative refuses every other path).
 	ProviderStableDiffusionCpp = "stable_diffusion_cpp"
 	// ProviderAudioCpp is an OpenAI-compatible audio.cpp server
 	// (audiocpp_server) started and run by the operator, not launched by an

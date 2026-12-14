@@ -540,3 +540,33 @@ func TestCompletionsRejectsAGet(t *testing.T) {
 		t.Fatalf("status = %d, want 405", rec.Code)
 	}
 }
+
+// The Ollama native relay serves /v1/completions only: an Ollama application
+// whose /v1/responses mode is passthrough keeps the refusal it had before the
+// relay existed (502 provider.unavailable, no upstream call).
+func TestOllamaResponsesPassthroughStillRefused(t *testing.T) {
+	up, calls := newCompletionsUpstream(t, http.StatusOK, `{"id":"resp_1"}`)
+	srv := newCompletionsTestServer(t, up.URL, completionsFixture{appType: routing.ProviderOllama, caps: fimYes()})
+	ctx := context.Background()
+	app, err := srv.Routes.ApplicationByID(ctx, "app-fim")
+	if err != nil {
+		t.Fatalf("ApplicationByID: %v", err)
+	}
+	app.ResponsesMode = routing.EndpointModePassthrough
+	if err := srv.Routes.UpdateApplication(ctx, app); err != nil {
+		t.Fatalf("UpdateApplication: %v", err)
+	}
+
+	rec := postImagesWithHeaders(t, srv, "/v1/responses", `{"model":"coder","input":"hi"}`, map[string]string{"Authorization": "Bearer dev-secret"})
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body = %s", rec.Code, rec.Body.String())
+	}
+	requireErrorCode(t, rec.Body.String(), "provider.unavailable")
+	if calls.calls() != 0 {
+		t.Fatalf("upstream calls = %d, want 0", calls.calls())
+	}
+	if got := lastUsageEvent(t, srv); got.ErrorCode != "provider.unavailable" || got.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("row = %+v, want a provider.unavailable 502 row", got)
+	}
+}

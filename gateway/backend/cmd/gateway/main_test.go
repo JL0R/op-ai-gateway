@@ -1077,8 +1077,8 @@ func TestProviderClientsWireModelListerForEveryApplicationType(t *testing.T) {
 	// exercised elsewhere; this guards the real client seam.
 	// server_agent (Task 10) and stable_diffusion_cpp both dispatch through
 	// the same OpenAI-compatible client as vllm/llama_cpp/llama_swap/litellm --
-	// stable_diffusion_cpp must NOT be wired to the ollama client (which
-	// discovers through Ollama's /api/tags, not the server's listing), and wantPath
+	// stable_diffusion_cpp must NOT be wired to the ollama client (whose
+	// native relay serves only /api/generate, never the images paths), and wantPath
 	// is what catches that if it ever regresses. stable_diffusion_cpp discovers
 	// from /sdapi/v1/sd-models, derived from its type in
 	// provider.modelDiscoveryFor, because its /v1/models reports only a

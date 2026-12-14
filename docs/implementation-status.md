@@ -24,6 +24,7 @@ internal/gateway/completions_handler.go with the Copilot vendor case). Task 1
 Task 4 notes: llama-swap proxies `POST /infill` (verified in its source,
 `modelPostJSONRoutes` in internal/server/server.go, and its README), so
 `llama_swap` stays in `routing.FIMKinds`; ADR-149's sentence now states that.
-`OllamaClient.ProxyNative` also makes the existing passthrough default of
-Ollama applications (`/v1/responses`, `/v1/messages`) reach Ollama instead of
-answering 502 `provider.unavailable`.
+`OllamaClient.ProxyNative` serves `/api/generate` only; every other native path
+(an Ollama application's `/v1/responses` / `/v1/messages` passthrough) keeps the
+502 `provider.unavailable` it had before this branch (controller ruling, pinned by
+`TestOllamaResponsesPassthroughStillRefused`).
