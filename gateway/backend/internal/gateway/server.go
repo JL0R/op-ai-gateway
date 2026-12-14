@@ -2040,16 +2040,64 @@ func (s *Server) gatedAgentRoute(h http.HandlerFunc, gate func(context.Context) 
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Token, bool) {
+	return s.authenticateCredential(w, r.Header.Get("Authorization"))
+}
+
+// authenticateCredential resolves credential, an Authorization header value, to
+// its token through the one token-resolution path (Tokens.LookupBearer), or
+// answers 401 auth.invalid_token.
+func (s *Server) authenticateCredential(w http.ResponseWriter, credential string) (auth.Token, bool) {
 	if s.Tokens == nil {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
 	}
-	token, ok := s.Tokens.LookupBearer(r.Header.Get("Authorization"))
+	token, ok := s.Tokens.LookupBearer(credential)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
 	}
 	return token, true
+}
+
+// anthropicCredential is the Authorization value the Anthropic-protocol routes
+// (/v1/messages, /v1/messages/count_tokens, their /anthropic/ twins and
+// /anthropic/v1/models) authenticate. VS Code's Copilot Chat BYOK sends a
+// Messages-wire model's key as x-api-key and never as Authorization, so these
+// routes, and only these, also accept the gateway token there:
+//
+//   - a request with an Authorization header (whatever its value, empty
+//     included) is authenticated by that header alone, exactly as every other
+//     route: x-api-key is then ignored, so a refused Authorization is never
+//     rescued by it;
+//   - otherwise a non-blank x-api-key is the token secret and is presented as a
+//     bearer, so it takes the same lookup (hash, active, expiry, service) and the
+//     same scopes as one. A "Bearer " prefix inside x-api-key is not special-cased:
+//     it becomes part of the secret and misses;
+//   - otherwise the answer is "", which no store resolves.
+//
+// The inbound x-api-key is read for authentication only: no upstream request is
+// built from the inbound header set (the upstream credential is the target's own,
+// applied by provider.applyUpstreamAuth), and a capture redacts x-api-key.
+func anthropicCredential(h http.Header) string {
+	if _, present := h["Authorization"]; present {
+		return h.Get("Authorization")
+	}
+	key := strings.TrimSpace(h.Get("X-Api-Key"))
+	if key == "" {
+		return ""
+	}
+	return "Bearer " + key
+}
+
+// requireAnthropicAnyScope is requireAnyScope for the Anthropic-protocol routes:
+// the principal is resolved from anthropicCredential (bearer, or x-api-key when
+// the request has no Authorization header) and must carry at least one of scopes.
+func (s *Server) requireAnthropicAnyScope(w http.ResponseWriter, r *http.Request, scopes ...string) (auth.Token, bool) {
+	token, ok := s.authenticateCredential(w, anthropicCredential(r.Header))
+	if !ok {
+		return auth.Token{}, false
+	}
+	return requireTokenAnyScope(w, token, scopes)
 }
 
 func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, scope string) (auth.Token, bool) {
@@ -2073,6 +2121,12 @@ func (s *Server) requireAnyScope(w http.ResponseWriter, r *http.Request, scopes 
 	if !ok {
 		return auth.Token{}, false
 	}
+	return requireTokenAnyScope(w, token, scopes)
+}
+
+// requireTokenAnyScope passes an authenticated token on when it carries at least
+// one of scopes, and otherwise answers 403 auth.insufficient_scope.
+func requireTokenAnyScope(w http.ResponseWriter, token auth.Token, scopes []string) (auth.Token, bool) {
 	if !hasAnyScope(token, scopes) {
 		writeJSON(w, http.StatusForbidden, apierror.Response("auth.insufficient_scope", "insufficient token scope", ""))
 		return auth.Token{}, false
@@ -2352,7 +2406,7 @@ func (s *Server) handleAnthropicModels(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	token, ok := s.requireScope(w, r, scopeGatewayUse)
+	token, ok := s.requireAnthropicAnyScope(w, r, scopeGatewayUse)
 	if !ok {
 		return
 	}

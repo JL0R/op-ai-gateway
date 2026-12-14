@@ -184,8 +184,10 @@ paths:
       tags: [inference]
       summary: Anthropic Messages API (Claude Code)
       description: >
-        Bearer-only, scope `gateway:use` or `llm:invoke`. Native passthrough
-        when the target application supports it — the only path where
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header (an Authorization header, valid or not, is then
+        the only credential read), scope `gateway:use` or `llm:invoke`. Native
+        passthrough when the target application supports it — the only path where
         Anthropic streaming works end-to-end. Alias: /anthropic/v1/messages.
         The request's `output_config.effort` is mapped onto the levels of the
         serving mapping's reasoning configuration for a llama.cpp, vLLM,
@@ -219,7 +221,7 @@ paths:
         with a reset the caller may see, the same billing_error block with
         Retry-After and the reset in RFC 3339 in the message, otherwise the
         Error envelope without Retry-After; an unknown model stays 404.
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -229,7 +231,7 @@ paths:
     post:
       tags: [inference]
       summary: Alias of /v1/messages
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1110,7 +1112,10 @@ paths:
     post:
       tags: [inference]
       summary: Anthropic token counting (no upstream inference, no billing)
-      security: [{ bearerAuth: [] }]
+      description: >
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header; scope `gateway:use` or `llm:invoke`.
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1119,7 +1124,7 @@ paths:
     post:
       tags: [inference]
       summary: Alias of /v1/messages/count_tokens
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1431,12 +1436,14 @@ paths:
       tags: [inference]
       summary: Anthropic-shaped model listing
       description: >
-        Bearer-only, scope `gateway:use`. Lists the models offered under the
-        `anthropic` flavor. A token with the claude_model_aliases setting also
-        sees its generated Claude alias rows (`anthropic-local-<hash>` ids),
-        whose display_name is the honest label and which alone carry
-        original_model_id (see the OriginalModelId schema).
-      security: [{ bearerAuth: [] }]
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header; scope `gateway:use`. Lists the models offered
+        under the `anthropic` flavor. A token with the claude_model_aliases
+        setting also sees its generated Claude alias rows
+        (`anthropic-local-<hash>` ids), whose display_name is the honest label
+        and which alone carry original_model_id (see the OriginalModelId
+        schema).
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       responses:
         '200':
           description: The models offered under the `anthropic` flavor.
@@ -6852,6 +6859,18 @@ components:
       description: >
         User API token or service token. Scopes (enforced server-side, not
         via OAuth): gateway:use, llm:invoke, admin, system.
+    anthropicApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: >
+        The same user API token or service token, sent the way Anthropic
+        clients send a key. Accepted only on the Anthropic-protocol routes
+        (/v1/messages, /v1/messages/count_tokens, their /anthropic/ aliases
+        and /anthropic/v1/models), and only when the request carries no
+        Authorization header: a present Authorization header is the only
+        credential read. Same lookup, scopes and 401 auth.invalid_token as
+        bearerAuth.
     agentToken:
       type: http
       scheme: bearer

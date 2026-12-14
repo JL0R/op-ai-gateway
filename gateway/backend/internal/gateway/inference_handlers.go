@@ -162,7 +162,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	token, ok := s.requireAnyScope(w, r, scopeGatewayUse, scopeLLMInvoke)
+	token, ok := s.requireAnthropicAnyScope(w, r, scopeGatewayUse, scopeLLMInvoke)
 	if !ok {
 		return
 	}
@@ -727,7 +727,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	// A service token (scope llm:invoke only) is a utility/read call here too —
 	// no upstream inference, no billing, no allowlist bypass — so it is treated
 	// the same as gateway:use (service-accounts Phase 1 §13).
-	if _, ok := s.requireAnyScope(w, r, scopeGatewayUse, scopeLLMInvoke); !ok {
+	if _, ok := s.requireAnthropicAnyScope(w, r, scopeGatewayUse, scopeLLMInvoke); !ok {
 		return
 	}
 	liftInferenceDeadlines(w)

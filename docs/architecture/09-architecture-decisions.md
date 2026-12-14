@@ -16727,11 +16727,21 @@ not say.
 
 - **The clients stay BYOK clients of the gateway's public endpoints.** Nothing impersonates
   GitHub's Copilot API or its proxy, intercepts TLS or uses GitHub OAuth. Each client declares the
-  gateway's chat models through its own documented provider mechanism, sends the token as
-  `Authorization: Bearer` (an `x-api-key` auth scheme does not apply; the CLI and VS Code setups
-  warn when one is configured) and is
-  attributed by that token alone. No client header is added; one token per client is recommended,
-  not enforced.
+  gateway's chat models through its own documented provider mechanism and is attributed by its
+  token alone. No client header is added; one token per client is recommended, not enforced.
+- **The token travels in the header each client chooses; the gateway takes `x-api-key` on the
+  Messages routes only.** The Copilot CLI and the VS Code extension send
+  `Authorization: Bearer` on every wire. VS Code's Copilot Chat in BYOK mode decides the header
+  itself: `Authorization: Bearer` for a Responses or Chat Completions model, `x-api-key` for a
+  Messages model, and VS Code reserves `Authorization`, so no setting can change it. The gateway
+  therefore accepts the token as `x-api-key` on the five Anthropic-protocol routes
+  (`/v1/messages`, `/v1/messages/count_tokens`, their `/anthropic/` aliases and
+  `/anthropic/v1/models`) when the request has no `Authorization` header; a present
+  `Authorization` header, valid or not, is the only credential read, and every other route stays
+  bearer-only. Both headers resolve through the one bearer lookup, and neither reaches an
+  upstream. `gateway-connect.json`'s `auth_scheme` does not apply to these clients: the CLI
+  setup warns that the CLI always sends a bearer, the VS Code setup that Copilot Chat picks the
+  header per model (BYOK) or that the extension always sends a bearer (Extension).
 - **The model listing names each model's wire.** Every `/v1/models` entry carries `api` (the
   wires the name is accepted on: `messages` for the anthropic flavor, `chat_completions` for the
   openai flavor, `responses` only when it is the native wire; the native wire first), `kind`

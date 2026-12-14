@@ -142,7 +142,7 @@ extractor (§4) discriminates them by `sessionEndpoint`
 |---|---|---|---|---|
 | OpenAI Chat Completions | `/v1/chat/completions`, `/openai/v1/chat/completions` | `handleOpenAIChat` | `requireWebAnyScope` (session cookie **or** bearer) | none — always translated |
 | OpenAI Responses (Codex) | `/v1/responses`, `/openai/v1/responses` | `handleOpenAIResponses` | `requireAnyScope` (bearer only) | `Target.ResponsesMode` (§6) |
-| Anthropic Messages (Claude Code) | `/v1/messages`, `/anthropic/v1/messages` | `handleAnthropicMessages` | `requireAnyScope` (bearer only) | `Target.MessagesMode` (§6) |
+| Anthropic Messages (Claude Code) | `/v1/messages`, `/anthropic/v1/messages` | `handleAnthropicMessages` | `requireAnthropicAnyScope` (bearer, or `x-api-key` when no Authorization header) | `Target.MessagesMode` (§6) |
 | OpenAI Images generations | `/v1/images/generations`, `/openai/v1/images/generations` | `handleOpenAIImages` | `requireInternalOrBearerAnyScope` (bearer or internal loopback — never a session cookie) | **always** — there is no translate path (§3.4) |
 | OpenAI Images edits (multipart) | `/v1/images/edits`, `/openai/v1/images/edits` | `handleOpenAIImagesEdit` | `requireInternalOrBearerAnyScope` (as generations) | **always** — a multipart relay, no translate path (§3.5) |
 | OpenAI audio speech | `/v1/audio/speech`, `/openai/v1/audio/speech` | `handleOpenAISpeech` | `requireInternalOrBearerAnyScope` (as generations) | **always** — a binary-response relay, no translate path (§3.6) |
@@ -151,10 +151,24 @@ extractor (§4) discriminates them by `sessionEndpoint`
 | System One decisions | `/v1/systemone` (no `/openai` alias) | `handleSystemOne` | `requireAnyScope` (bearer only — never a session cookie or the internal loopback) | **always** — a JSON relay; since Phase 4 the route is passthrough or a translate to the upstream's `/v1/decisions`, settled after the resolve from `Target.SystemOneMode` and the verdicts (`systemOneRoute`, §3.9 item 11, §6) |
 | OpenAI Decisions | `/v1/decisions`, `/openai/v1/decisions` | `handleOpenAIDecisions` | `requireAnyScope` (bearer only — never a session cookie or the internal loopback) | `Target.DecisionsMode` (§6): **passthrough** to the upstream's `/v1/decisions`, or **translate** to and from System One, chosen after the resolve (§3.10) |
 | System One model discovery | `/v1/systemone/models` | `handleSystemOneModels` | `requireAnyScope` (bearer only) | n/a (§3.9) |
-| Anthropic token count | `/v1/messages/count_tokens`, `/anthropic/v1/messages/count_tokens` | `handleAnthropicCountTokens` | `requireAnyScope` (bearer only) | n/a — never calls an upstream |
+| Anthropic token count | `/v1/messages/count_tokens`, `/anthropic/v1/messages/count_tokens` | `handleAnthropicCountTokens` | `requireAnthropicAnyScope` (bearer, or `x-api-key` when no Authorization header) | n/a — never calls an upstream |
 | OpenAI model discovery | `/v1/models`, `/openai/v1/models` | `handleOpenAIModels` | `requireAnyScope` | n/a |
-| Anthropic model discovery | `/anthropic/v1/models` | `handleAnthropicModels` | `requireScope("gateway:use")` | n/a |
+| Anthropic model discovery | `/anthropic/v1/models` | `handleAnthropicModels` | `requireAnthropicAnyScope("gateway:use")` (bearer, or `x-api-key` when no Authorization header) | n/a |
 | LM Studio v2 model discovery | `/api/v1/models`, `/openai/api/v1/models` | `handleLMStudioV1Models` | `requireAnyScope` (bearer only) | n/a |
+
+`requireAnthropicAnyScope` (`internal/gateway/server.go`) is `requireAnyScope` for the
+five Anthropic-protocol routes only: VS Code's Copilot Chat in BYOK mode sends a
+Messages-wire model's key as `x-api-key` and never as `Authorization`, and VS Code does not
+let a setting add an `Authorization` header. A request **with** an `Authorization` header
+(any value) is authenticated by it alone, as everywhere else, and its `x-api-key` is
+ignored, so a refused bearer is never rescued. Without one, a non-blank `x-api-key` is the
+token secret, presented to the same `Tokens.LookupBearer` as `Bearer <value>` (`anthropicCredential`):
+the same hash lookup, active and expiry checks, scopes and `401 auth.invalid_token`. A
+`Bearer ` prefix inside `x-api-key` is part of the secret and misses. The header is read
+for authentication only: no upstream request is built from the inbound header set (the
+upstream credential is the target's own, §6), and a capture redacts it
+([Security §14](security-auth-rbac.md#14-capture-redaction-of-sensitive-headers)).
+Every other route stays bearer-only (or its documented leg) and answers `x-api-key` with 401.
 
 `requireAnyScope` accepts **either** a normal `gateway:use` principal **or** a
 service token's sole `llm:invoke` scope (service accounts); `requireWebAnyScope`
