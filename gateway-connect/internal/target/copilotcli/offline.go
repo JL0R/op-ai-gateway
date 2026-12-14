@@ -31,6 +31,7 @@ const (
 	msgOfflineSetupOnly = "--offline ist nur bei setup erlaubt."
 	msgNoRealCopilot    = "copilot wurde im PATH nicht gefunden; der Wrapper braucht die installierte Copilot CLI. Copilot CLI installieren oder --offline warn verwenden."
 	msgForeignWrapper   = "Am Wrapper-Pfad liegt bereits eine copilot-Datei, die nicht von gateway-connect stammt; sie entfernen oder --offline warn verwenden."
+	msgForeignWrapperOn = "Am Wrapper-Pfad liegt bereits eine copilot-Datei, die nicht von gateway-connect stammt; sie entfernen oder gateway-connect copilot-cli setup --offline warn ausführen."
 	msgPathHintPOSIX    = "Damit der Wrapper vor der Copilot CLI liegt, diese Zeile in die Shell-Startdatei (z. B. ~/.zshrc oder ~/.bashrc) eintragen und die Shell neu starten:\n  "
 	msgPathHintWindows  = "Damit der Wrapper vor der Copilot CLI liegt, diese Zeile einmal in PowerShell ausführen und das Terminal neu starten:\n  "
 	msgOfflineHint      = "Damit die Copilot CLI nur das Gateway nutzt, COPILOT_OFFLINE=true setzen, z. B. mit dieser Zeile in der Shell-Startdatei:\n  "
@@ -171,6 +172,11 @@ func binAhead(env target.Env, bin string) bool {
 
 // wrapperScript is the wrapper for goos: it sets COPILOT_OFFLINE=true and
 // runs binary with all arguments. It never holds the token.
+//
+// On Windows the wrapper uses call because npm installs the real CLI as a
+// .cmd script. Known limitation of call: cmd expands %VAR% references in
+// the arguments a second time and doubles carets inside quoted arguments,
+// so such arguments reach the CLI altered.
 func wrapperScript(goos, binary string) []byte {
 	if goos == "windows" {
 		return []byte("@echo off\r\n" +
@@ -205,10 +211,10 @@ func ownWrapper(snap fsx.Snapshot) bool {
 }
 
 // writeWrapper writes the wrapper for binary, refusing to replace a file of
-// the user.
-func writeWrapper(env target.Env, snap fsx.Snapshot, binary string) (fsx.Change, error) {
+// the user with the message foreign.
+func writeWrapper(env target.Env, snap fsx.Snapshot, binary, foreign string) (fsx.Change, error) {
 	if snap.Exists && !ownWrapper(snap) {
-		return fsx.Change{}, targetutil.Fail(msgForeignWrapper)
+		return fsx.Change{}, targetutil.Fail(foreign)
 	}
 	return fsx.Change{Expected: snap, Data: wrapperScript(env.GOOS, binary), Mode: 0o755}, nil
 }
@@ -282,12 +288,7 @@ func setupHint(env target.Env, o target.Options, mode string) string {
 // GitHub token in the environment, and whatever undermines the mode
 // stored in the switch state (no state counts as warn).
 func offlineWarnings(env target.Env, o target.Options, saved switchState) []string {
-	var warnings []string
-	for _, name := range gitHubTokenVars {
-		if targetutil.Getenv(env, name) != "" {
-			warnings = append(warnings, name+msgGitHubToken)
-		}
-	}
+	warnings := tokenWarnings(env)
 	if saved.offline != offlineWrapper {
 		if !offlineSet(env) {
 			warnings = append(warnings, msgOfflineUnset+" "+offlineLine(env))
@@ -296,11 +297,29 @@ func offlineWarnings(env target.Env, o target.Options, saved switchState) []stri
 	}
 	if snap, err := readWrapper(env, o); err != nil || !ownWrapper(snap) {
 		warnings = append(warnings, msgWrapperMissing)
-	} else if fi, err := os.Stat(saved.realBinary); err != nil || fi.IsDir() {
+	} else if !realPresent(saved.realBinary) {
 		warnings = append(warnings, msgRealMissing)
 	}
 	if bin := binDir(env, o); !binAhead(env, bin) {
 		warnings = append(warnings, msgWrapperBehind+bin)
 	}
 	return warnings
+}
+
+// tokenWarnings name the GitHub token variables set in env, never their
+// values.
+func tokenWarnings(env target.Env) []string {
+	var warnings []string
+	for _, name := range gitHubTokenVars {
+		if targetutil.Getenv(env, name) != "" {
+			warnings = append(warnings, name+msgGitHubToken)
+		}
+	}
+	return warnings
+}
+
+// realPresent reports whether the CLI the wrapper starts still exists.
+func realPresent(binary string) bool {
+	fi, err := os.Stat(binary)
+	return err == nil && !fi.IsDir()
 }

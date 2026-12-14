@@ -280,7 +280,7 @@ func syncProviders(ctx context.Context, env target.Env, o target.Options, req sy
 // wrapper in warn mode.
 func setupWrapper(env target.Env, snap fsx.Snapshot, offline offlineSetup) (fsx.Change, error) {
 	if offline.mode == offlineWrapper {
-		return writeWrapper(env, snap, offline.binary)
+		return writeWrapper(env, snap, offline.binary, msgForeignWrapper)
 	}
 	return removeWrapper(snap), nil
 }
@@ -349,7 +349,12 @@ func (cli) Status(_ context.Context, env target.Env, o target.Options) target.St
 		gateway = gwurl.ClaudeDisplayName(conn.root)
 	}
 	st.Detail = targetutil.JoinDetail(gateway, strconv.Itoa(gatewayModelCount(values))+" Modelle")
-	if st.Active {
+	switch {
+	case st.Active && stateErr != nil:
+		// The offline mode is unknown: name the broken file instead of
+		// guessing a mode.
+		st.Warnings = append(tokenWarnings(env), msgBrokenState)
+	case st.Active:
 		st.Warnings = offlineWarnings(env, o, saved)
 	}
 	return st

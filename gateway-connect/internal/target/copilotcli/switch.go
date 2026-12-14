@@ -261,8 +261,11 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		updated = withStored(current, saved.gateway)
 		saved.gateway = nil
 		if saved.offline == offlineWrapper {
-			if wrapper, err = writeWrapper(env, wrapSnap, saved.realBinary); err != nil {
+			if wrapper, err = writeWrapper(env, wrapSnap, saved.realBinary, msgForeignWrapperOn); err != nil {
 				return target.Result{}, err
+			}
+			if !realPresent(saved.realBinary) {
+				res.Warnings = append(res.Warnings, msgRealMissing)
 			}
 		}
 	} else {

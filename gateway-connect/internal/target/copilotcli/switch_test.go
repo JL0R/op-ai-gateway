@@ -529,3 +529,50 @@ func TestWindowsWrapperScript(t *testing.T) {
 		t.Fatalf("POSIX wrapper:\n%s", posix)
 	}
 }
+
+func TestOnWithForeignWrapperFileNamesSetup(t *testing.T) {
+	g := newGateway(t, threeWires())
+	realDir := t.TempDir()
+	fakeCopilot(t, realDir)
+	env := testEnv(t, map[string]string{"PATH": realDir})
+	setup(t, env, g, withOffline(opts(false), offlineWrapper))
+	switchTo(t, env, false)
+	writeFile(t, expectedWrapperPath(env), "#!/bin/sh\necho mine\n")
+	_, err := New().Switch(context.Background(), env, true, opts(false))
+	if err == nil || !strings.Contains(err.Error(), "gateway-connect copilot-cli setup --offline warn") {
+		t.Fatalf("err = %v", err)
+	}
+	if readText(t, expectedWrapperPath(env)) != "#!/bin/sh\necho mine\n" {
+		t.Fatal("foreign file changed")
+	}
+}
+
+func TestOnWarnsWhenTheRealCopilotIsGone(t *testing.T) {
+	g := newGateway(t, threeWires())
+	realDir := t.TempDir()
+	realCLI := fakeCopilot(t, realDir)
+	env := testEnv(t, map[string]string{"PATH": realDir})
+	setup(t, env, g, withOffline(opts(false), offlineWrapper))
+	switchTo(t, env, false)
+	if err := os.Remove(realCLI); err != nil {
+		t.Fatal(err)
+	}
+	res := switchTo(t, env, true)
+	if !slices.Contains(res.Warnings, msgRealMissing) {
+		t.Fatalf("warnings = %q", res.Warnings)
+	}
+	if _, err := os.Stat(expectedWrapperPath(env)); err != nil {
+		t.Fatalf("wrapper not restored: %v", err)
+	}
+}
+
+func TestStatusReportsABrokenSwitchState(t *testing.T) {
+	g := newGateway(t, threeWires())
+	env := testEnv(t, nil)
+	setup(t, env, g, opts(false))
+	writeFile(t, defaultStatePath(env), `{"schema": 2}`)
+	st := New().Status(context.Background(), env, opts(false))
+	if !st.Active || !reflect.DeepEqual(st.Warnings, []string{msgBrokenState}) {
+		t.Fatalf("status = %+v", st)
+	}
+}
