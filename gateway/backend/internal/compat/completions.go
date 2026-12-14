@@ -231,11 +231,12 @@ type copilotCompletionsBody struct {
 }
 
 // copilotCompletionsStream is the stream value BuildCopilotCompletionsBody
-// sends. false until the live check shows the proxy only streams; then this
-// constant is the one thing to flip, since TranslateCopilotCompletionsAnswer
-// already reads an SSE body as well as a plain JSON one.
+// sends: true, because the proxy refuses anything else (live, 2026-12-14:
+// 400 "non streaming requests are not supported by this proxy"). The gateway
+// still answers its own client with one JSON document: the relay reads the
+// whole SSE answer, bounded, and TranslateCopilotCompletionsAnswer joins it.
 // REVERSE-ENGINEERED / VERIFY-LIVE.
-const copilotCompletionsStream = false
+const copilotCompletionsStream = true
 
 // BuildCopilotCompletionsBody is the Copilot completions body for req: prompt
 // and suffix, max_tokens (CompletionsDefaultMaxTokens when absent), the

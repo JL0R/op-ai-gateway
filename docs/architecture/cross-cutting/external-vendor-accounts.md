@@ -1760,7 +1760,12 @@ vendor path.
 
 **Completion models (ghost text).** Discovery also keeps the enabled
 `capabilities.type: "completion"` models; they list no `supported_endpoints`, so the
-row stores the marker `/v1/completions`. Such a row serves no flavor and no chat,
+row stores the marker `/v1/completions`. The live `/models` names **no** completion model,
+and the Copilot editor plugin then falls back to its own hard-coded ghost-text model; so
+when an answer keeps at least one model but names no completion model at all, discovery
+adds that one, `gpt-41-copilot` ("GPT-4.1 Copilot", `vendorauth.CopilotDefaultCompletionModel`),
+stored the same way. A named completion model, even a policy-disabled one, suppresses the
+default, so a policy that turns ghost text off stays in force. Such a row serves no flavor and no chat,
 decision or image request: only a `[fim]` request on `POST /v1/completions`
 (`routing.IsVendorCompletionModel`, the target marked `CopilotCompletions`), and only on a
 Copilot account. The token exchange's `endpoints.proxy` is kept beside the API host as
@@ -1776,7 +1781,12 @@ chat exchange key: an exchange that still names no proxy host starts only the pr
 needs, while a failed chat exchange does hold the proxy re-exchange back. Without a valid proxy host the dispatch fails closed like a Copilot
 target without an API host. `/v1/models?flavors=all` lists the rows with `kind`
 `completion`, `api` `["completions"]` and `capabilities.fim: true`; the default listing
-and the portal model list do not. REVERSE-ENGINEERED / VERIFY-LIVE.
+and the portal model list do not. The proxy refuses a non-streaming completions call
+(`400 non streaming requests are not supported by this proxy`), so the upstream body
+always carries `"stream": true`; the gateway still answers its own client (which may not
+stream on `/v1/completions`) with one JSON `text_completion`: it reads the whole SSE answer
+within the 32 MiB relay bound and joins the deltas, taking the usage from the frame that
+carries it. REVERSE-ENGINEERED / VERIFY-LIVE.
 
 Two consequences of that design are deliberate. **A name collision under-advertises, never
 over-advertises.** A completion model whose name is also a chat row's name (a vendor chat row, a
@@ -3062,7 +3072,7 @@ transaction.
 | OpenAI **`api_key`** | `GET https://api.openai.com/v1/models` | ids that look chat-capable (below), plus the OpenAI Decisions models by name (`gpt-6-luna`); the listing has no display name, so the id doubles as one | documented public API |
 | Anthropic **`api_key`** | `GET https://api.anthropic.com/v1/models?limit=1000` with `x-api-key`, `anthropic-version` | every `data[].id` with its `display_name` | documented public API |
 | Anthropic **subscription** | the same URL with `Authorization: Bearer`, `anthropic-beta: oauth-2025-04-20`, `anthropic-version` | as above | reverse-engineered, **VERIFY-LIVE** |
-| GitHub Copilot **subscription** | `GET {api}/models` on the account's validated API host (§3.6) with `Authorization: Bearer <copilot bearer>` and the Copilot editor headers (§4.8), fetched by `vendorauth.DiscoverCopilotModels`; a host outside the allowlist sends nothing and is `unverifiable` | entries whose `capabilities.type` is `chat`, `decisions` or `image`, that list at least one endpoint the gateway serves (`/v1/messages`, `/responses`, `/chat/completions`, `/v1/decisions`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`) and whose `policy.state` is absent or `enabled`; the id, the display name from `name`, and the servable subset of `supported_endpoints` in Copilot's order, stored on the row (§4.8). Embedding models, the legacy models that list no `supported_endpoints` (their wire is unknown) and the WebSocket `ws:/responses` endpoint are dropped; `model_picker_enabled` does not filter (Copilot hides some usable models from its own picker) | reverse-engineered, **live-confirmed** (§10) |
+| GitHub Copilot **subscription** | `GET {api}/models` on the account's validated API host (§3.6) with `Authorization: Bearer <copilot bearer>` and the Copilot editor headers (§4.8), fetched by `vendorauth.DiscoverCopilotModels`; a host outside the allowlist sends nothing and is `unverifiable` | entries whose `capabilities.type` is `chat`, `decisions` or `image`, that list at least one endpoint the gateway serves (`/v1/messages`, `/responses`, `/chat/completions`, `/v1/decisions`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`) and whose `policy.state` is absent or `enabled`; the id, the display name from `name`, and the servable subset of `supported_endpoints` in Copilot's order, stored on the row (§4.8). Enabled `completion` (ghost-text) models are kept too, with the marker `/v1/completions`, and `gpt-41-copilot` is added when the answer names no completion model (§4.8, *Completion models*). Embedding models, the legacy models that list no `supported_endpoints` (their wire is unknown) and the WebSocket `ws:/responses` endpoint are dropped; `model_picker_enabled` does not filter (Copilot hides some usable models from its own picker) | reverse-engineered, **live-confirmed** (§10) |
 | **OpenAI-compatible `api_key`** (x.ai, OpenRouter, Kilo, Google, Custom) | `GET {base}{prefix}/models` with `Authorization: Bearer`, the URL composed by the portal from the account's `base_url` and its preset (§4.4) and fetched by `vendorauth.DiscoverOpenAICompatibleModels(modelsURL, key)`, **not** through the provider client | every `data[].id`; display name from `display_name`, else `name` (OpenRouter sends `name`), else the id. For Google a leading `models/` is stripped from the id (and from a display name that was only the id standing in) | the providers' own endpoints, confirmed live 2026-10-10, **VERIFY-LIVE** |
 | **Google (native) `api_key`** (`google_native`) | `GET {base}/v1beta/models?pageSize=1000` with `x-goog-api-key`, the URL composed by the portal from the account's `base_url` and its preset (§4.5), following `nextPageToken` for at most 20 pages, fetched by `vendorauth.DiscoverGeminiModels(modelsURL, key)`, **not** through the provider client | only entries whose `supportedGenerationMethods` contain `generateContent` (the listing also carries embedding and other models); the `models/` resource prefix is stripped from the id (and from a display name that was only the id standing in). A listing still paging after the cap is `unverifiable`, never a truncated catalog | Google's documented endpoint, shape and method vocabulary **VERIFY-LIVE** (§10) |
 

@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
@@ -95,7 +96,7 @@ func assertCopilotCompletionsWire(t *testing.T, got copilotUpstreamRequest) {
 			}
 		}
 	}
-	requireJSONEqual(t, "upstream body", got.body, `{"prompt":"func add(a, b int) int {\n\treturn","suffix":"\n}","max_tokens":64,"temperature":0.2,"n":1,"stream":false,"model":"`+copilotModelCompletion+`"}`)
+	requireJSONEqual(t, "upstream body", got.body, `{"prompt":"func add(a, b int) int {\n\treturn","suffix":"\n}","max_tokens":64,"temperature":0.2,"n":1,"stream":true,"model":"`+copilotModelCompletion+`"}`)
 }
 
 // requireCopilotTextCompletion fails unless rec is the translated 200 answer.
@@ -133,6 +134,43 @@ func TestCompletionsRoutesCopilotCompletionModel(t *testing.T) {
 	ev := lastCopilotRow(t, e, "/v1/completions", copilotCompletionsPath)
 	if ev.InputTokens != 12 || ev.OutputTokens != 4 || ev.BillingUnit != usage.BillingUnitTokens || ev.APIFlavor != apiFlavorOpenAICompletions {
 		t.Fatalf("usage row = %+v, want 12/4 tokens on the openai_completions flavor", ev)
+	}
+}
+
+// copilotCompletionsSSE is the proxy's streamed answer: several text deltas,
+// a closing frame with the finish reason and the usage, then [DONE].
+const copilotCompletionsSSE = "data: {\"id\":\"cmpl-up\",\"model\":\"gpt-41-copilot\",\"choices\":[{\"index\":0,\"text\":\" a\"}]}\n\n" +
+	"data: {\"id\":\"cmpl-up\",\"model\":\"gpt-41-copilot\",\"choices\":[{\"index\":0,\"text\":\" +\"}]}\n\n" +
+	"data: {\"id\":\"cmpl-up\",\"model\":\"gpt-41-copilot\",\"choices\":[{\"index\":0,\"text\":\" b\"}]}\n\n" +
+	"data: {\"id\":\"cmpl-up\",\"model\":\"gpt-41-copilot\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n" +
+	"data: [DONE]\n\n"
+
+// TestCompletionsCopilotStreamedAnswerBecomesOneCompletion: the proxy only
+// streams, so the gateway asks with stream:true, reads the whole SSE answer
+// and hands its own (non-streaming) client one JSON text_completion with the
+// deltas joined and the usage of the closing frame on the account's row.
+func TestCompletionsCopilotStreamedAnswerBecomesOneCompletion(t *testing.T) {
+	e := newCopilotCompletionsE2E(t, copilotTokensWithProxy(), vendorauth.CopilotEndpoints{})
+	e.up.setReply(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != copilotCompletionsPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, copilotCompletionsSSE)
+	})
+	rec := e.post(t, "/v1/completions", copilotCompletionsRequest, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want 200", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want one JSON document, not a relayed stream", ct)
+	}
+	requireCopilotTextCompletion(t, rec.Body.String())
+	assertCopilotCompletionsWire(t, onlyCall(t, e))
+	ev := lastCopilotRow(t, e, "/v1/completions", copilotCompletionsPath)
+	if ev.InputTokens != 12 || ev.OutputTokens != 4 || ev.BillingUnit != usage.BillingUnitTokens {
+		t.Fatalf("usage row = %+v, want the closing frame's 12/4 tokens", ev)
 	}
 }
 

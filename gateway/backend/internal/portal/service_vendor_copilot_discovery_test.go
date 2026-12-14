@@ -49,8 +49,8 @@ func TestCopilotDiscoveryWritesEndpoints(t *testing.T) {
 	acc := connectedCopilotAccount(t, svc, routeStore, "cp/")
 
 	_, res, err := svc.RefreshVendorAccountModels(context.Background(), ownerToken(), acc.ID)
-	if err != nil || res.Status != VendorRefreshOK || res.Discovered != 7 {
-		t.Fatalf("refresh = %+v, %v, want ok / 7", res, err)
+	if err != nil || res.Status != VendorRefreshOK || res.Discovered != 8 {
+		t.Fatalf("refresh = %+v, %v, want ok / 8 (seven listed plus the default completion model)", res, err)
 	}
 	rows := storedModels(t, routeStore, acc.ID)
 	type want struct {
@@ -65,6 +65,8 @@ func TestCopilotDiscoveryWritesEndpoints(t *testing.T) {
 		"microsoft-decision-1-1": {"decisions", []string{"/v1/systemone"}},
 		"gpt-image-2.5-flare":    {"openai_images", []string{"/v1/images/generations", "/v1/images/edits"}},
 		"claude-opus-5":          {"anthropic", []string{"/v1/messages"}},
+		// The fixture names no completion model: the default is added.
+		"gpt-41-copilot": {"openai", []string{"/v1/completions"}},
 	}
 	if len(rows) != len(wants) {
 		t.Fatalf("rows = %+v, want %d", rows, len(wants))

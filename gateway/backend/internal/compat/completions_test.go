@@ -216,12 +216,12 @@ func TestBuildCopilotCompletionsBody(t *testing.T) {
 	maxTokens, temp, topP := 128, 0.1, 0.95
 	full := CompletionsRequest{Model: "ghost", Prompt: "if a < b &&", Suffix: "\n}", MaxTokens: &maxTokens, Temperature: &temp, TopP: &topP, Stop: []string{"\n\n"}}
 	got := string(BuildCopilotCompletionsBody(full, "gpt-41-copilot"))
-	want := `{"prompt":"if a < b &&","suffix":"\n}","max_tokens":128,"temperature":0.1,"top_p":0.95,"n":1,"stop":["\n\n"],"stream":false,"model":"gpt-41-copilot"}`
+	want := `{"prompt":"if a < b &&","suffix":"\n}","max_tokens":128,"temperature":0.1,"top_p":0.95,"n":1,"stop":["\n\n"],"stream":true,"model":"gpt-41-copilot"}`
 	if got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
 	got = string(BuildCopilotCompletionsBody(CompletionsRequest{Model: "ghost", Prompt: "pre"}, "gpt-41-copilot"))
-	want = `{"prompt":"pre","suffix":"","max_tokens":16,"n":1,"stream":false,"model":"gpt-41-copilot"}`
+	want = `{"prompt":"pre","suffix":"","max_tokens":16,"n":1,"stream":true,"model":"gpt-41-copilot"}`
 	if got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}

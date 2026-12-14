@@ -362,7 +362,11 @@ func ValidateCopilotGitHubToken(ctx context.Context, c *http.Client, ep CopilotE
 // CopilotServableEndpoints entry (Endpoints is the servable subset in
 // Copilot's order), or capabilities.type is completion, a ghost-text FIM
 // model, whose Endpoints is the marker CopilotEndpointCompletions whatever it
-// lists (REVERSE-ENGINEERED / VERIFY-LIVE).
+// lists. When the list keeps at least one model but names no completion model
+// at all (a policy-disabled one counts as named, so a policy that turns ghost
+// text off stays in force), CopilotDefaultCompletionModel is added as a
+// completion model, as the Copilot editor plugin falls back to it
+// (REVERSE-ENGINEERED / VERIFY-LIVE).
 func DiscoverCopilotModels(ctx context.Context, c *http.Client, apiHost, bearer string, h CopilotHeaders) ([]DiscoveredModel, DiscoveryStatus) {
 	host, ok := ValidCopilotAPIHost(apiHost)
 	if !ok {
@@ -383,46 +387,78 @@ func parseCopilotModels(body []byte) []DiscoveredModel {
 	}
 	_ = json.Unmarshal(body, &env)
 	var out []DiscoveredModel
+	listsCompletion := false
 	for _, raw := range env.Data {
-		var m struct {
-			ID           string `json:"id"`
-			Name         string `json:"name"`
-			Capabilities struct {
-				Type string `json:"type"`
-			} `json:"capabilities"`
-			Policy struct {
-				State string `json:"state"`
-			} `json:"policy"`
-			SupportedEndpoints []string `json:"supported_endpoints"`
+		m := parseCopilotModelEntry(raw)
+		if m.Capabilities.Type == "completion" {
+			listsCompletion = true
 		}
-		_ = json.Unmarshal(raw, &m)
-		if m.ID == "" || (m.Policy.State != "" && m.Policy.State != "enabled") {
-			continue
-		}
-		switch m.Capabilities.Type {
-		case "chat", "decisions", "image":
-		case "completion":
-			dm := newDiscoveredModel(m.ID, m.Name)
-			dm.Endpoints = []string{CopilotEndpointCompletions}
+		if dm, ok := copilotDiscoveredModel(m); ok {
 			out = append(out, dm)
-			continue
-		default:
-			continue
 		}
-		var eps []string
-		for _, e := range m.SupportedEndpoints {
-			if slices.Contains(CopilotServableEndpoints, e) {
-				eps = append(eps, e)
-			}
-		}
-		if len(eps) == 0 {
-			continue
-		}
-		dm := newDiscoveredModel(m.ID, m.Name)
-		dm.Endpoints = eps
-		out = append(out, dm)
+	}
+	if !listsCompletion && len(out) > 0 {
+		out = append(out, copilotCompletionModel(CopilotDefaultCompletionModel, CopilotDefaultCompletionModelName))
 	}
 	return out
+}
+
+// copilotModelEntry is the part of one GET /models entry discovery reads.
+type copilotModelEntry struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Capabilities struct {
+		Type string `json:"type"`
+	} `json:"capabilities"`
+	Policy struct {
+		State string `json:"state"`
+	} `json:"policy"`
+	SupportedEndpoints []string `json:"supported_endpoints"`
+}
+
+// parseCopilotModelEntry decodes one entry; an undecodable one is the zero
+// entry, which copilotDiscoveredModel drops for its empty id.
+func parseCopilotModelEntry(raw json.RawMessage) copilotModelEntry {
+	var m copilotModelEntry
+	_ = json.Unmarshal(raw, &m)
+	return m
+}
+
+// copilotDiscoveredModel applies DiscoverCopilotModels' keep rule to one
+// entry: false for an entry without id, one a policy turns off, one of
+// another capabilities.type, or a chat, decisions or image model offering no
+// CopilotServableEndpoints entry.
+func copilotDiscoveredModel(m copilotModelEntry) (DiscoveredModel, bool) {
+	if m.ID == "" || (m.Policy.State != "" && m.Policy.State != "enabled") {
+		return DiscoveredModel{}, false
+	}
+	switch m.Capabilities.Type {
+	case "chat", "decisions", "image":
+	case "completion":
+		return copilotCompletionModel(m.ID, m.Name), true
+	default:
+		return DiscoveredModel{}, false
+	}
+	var eps []string
+	for _, e := range m.SupportedEndpoints {
+		if slices.Contains(CopilotServableEndpoints, e) {
+			eps = append(eps, e)
+		}
+	}
+	if len(eps) == 0 {
+		return DiscoveredModel{}, false
+	}
+	dm := newDiscoveredModel(m.ID, m.Name)
+	dm.Endpoints = eps
+	return dm, true
+}
+
+// copilotCompletionModel is a ghost-text completion model as discovery stores
+// it: Endpoints is the marker CopilotEndpointCompletions.
+func copilotCompletionModel(id, name string) DiscoveredModel {
+	dm := newDiscoveredModel(id, name)
+	dm.Endpoints = []string{CopilotEndpointCompletions}
+	return dm
 }
 
 // FetchCopilotUsage reads the premium-interaction quota with GET ep.UserURL and

@@ -202,8 +202,10 @@ func TestCopilotDeviceConnectHappyPath(t *testing.T) {
 		t.Fatalf("stored set = %+v, want the exchanged GitHub token, bearer and host", ts)
 	}
 	rows, err := routeStore.VendorAccountModels(ctx, acc.ID)
-	if err != nil || len(rows) != 1 || rows[0].UpstreamModel != "gpt-4.1" {
-		t.Fatalf("model rows = %+v, %v, want the discovered gpt-4.1", rows, err)
+	// The stub's /models names no completion model, so discovery adds the
+	// editor's default ghost-text model behind the discovered chat model.
+	if err != nil || len(rows) != 2 || rows[0].UpstreamModel != "gpt-4.1" || rows[1].UpstreamModel != vendorauth.CopilotDefaultCompletionModel {
+		t.Fatalf("model rows = %+v, %v, want the discovered gpt-4.1 and the default completion model", rows, err)
 	}
 	if got := strings.Join(rows[0].Endpoints, ","); got != "/chat/completions,/responses" {
 		t.Fatalf("row endpoints = %q", got)

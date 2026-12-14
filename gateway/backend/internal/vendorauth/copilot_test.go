@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -333,6 +334,8 @@ func TestDiscoverCopilotModelsFilters(t *testing.T) {
 		"microsoft-decision-1-1": {"/v1/systemone"},
 		"gpt-image-2.5-flare":    {"/v1/images/generations", "/v1/images/edits"},
 		"claude-opus-5":          {"/v1/messages"},
+		// The fixture names no completion model: the editor's default is added.
+		CopilotDefaultCompletionModel: {CopilotEndpointCompletions},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d models: %+v", len(got), got)
@@ -557,5 +560,63 @@ func TestParseCopilotModelsKeepsCompletionModels(t *testing.T) {
 	}
 	if got[0].Slug != "gpt-41-copilot" || got[0].DisplayName != "GPT-4.1 Copilot" {
 		t.Errorf("first = %+v", got[0])
+	}
+}
+
+// copilotSlugs is the slugs of models in order.
+func copilotSlugs(models []DiscoveredModel) []string {
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		out = append(out, m.Slug)
+	}
+	return out
+}
+
+// TestParseCopilotModelsAddsDefaultCompletionModel: a /models answer naming
+// no completion model (the live answer) gains the editor plugin's default
+// ghost-text model, stored like a discovered completion model.
+func TestParseCopilotModelsAddsDefaultCompletionModel(t *testing.T) {
+	got := parseCopilotModels([]byte(`{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"text-embedding-4","name":"Embedding","capabilities":{"type":"embeddings"},"supported_endpoints":["/embeddings"]}
+]}`))
+	if slugs := copilotSlugs(got); strings.Join(slugs, ",") != "claude-sonnet-5.5,"+CopilotDefaultCompletionModel {
+		t.Fatalf("slugs = %v, want the chat model plus %s", slugs, CopilotDefaultCompletionModel)
+	}
+	want := DiscoveredModel{Slug: "gpt-41-copilot", DisplayName: "GPT-4.1 Copilot", Endpoints: []string{CopilotEndpointCompletions}}
+	if def := got[1]; def.Slug != want.Slug || def.DisplayName != want.DisplayName || !slices.Equal(def.Endpoints, want.Endpoints) {
+		t.Fatalf("default = %+v, want %+v", def, want)
+	}
+}
+
+// TestParseCopilotModelsListedCompletionModelSuppressesDefault: when /models
+// names a completion model, only that one is kept and no default is added --
+// also when the named one is policy-disabled, so the policy stays in force.
+func TestParseCopilotModelsListedCompletionModelSuppressesDefault(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"listed": {
+			body: `{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"gpt-4o-copilot","name":"GPT-4o Copilot","capabilities":{"type":"completion"}}
+]}`,
+			want: "claude-sonnet-5.5,gpt-4o-copilot",
+		},
+		"policy-disabled": {
+			body: `{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"gpt-41-copilot","name":"GPT-4.1 Copilot","capabilities":{"type":"completion"},"policy":{"state":"disabled"}}
+]}`,
+			want: "claude-sonnet-5.5",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := strings.Join(copilotSlugs(parseCopilotModels([]byte(tc.body))), ","); got != tc.want {
+				t.Fatalf("slugs = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
