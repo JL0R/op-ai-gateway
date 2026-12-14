@@ -11,8 +11,35 @@ import {
   type Credentials,
 } from './auth';
 import { GatewayClient, type GatewayModel } from './gatewayClient';
+import { DIRECT_COPILOT_WARNING, createDirectCopilotGuard } from './guard';
+import { GatewayChatProvider, type PartClasses } from './provider';
+import { runSelfUpdate } from './selfUpdate';
 import { StatusBar } from './status';
 import { createWarningReporter } from './warnings';
+
+const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const SIGN_IN_ACTION = 'OP AI Gateway: Sign in';
+const RELOAD_ACTION = 'Neu laden';
+
+// Part classes newer than the @types/vscode floor are looked up at runtime;
+// without them data parts and thinking are dropped.
+function partClasses(): PartClasses {
+  const api = vscode as unknown as Record<string, unknown>;
+  return {
+    Text: vscode.LanguageModelTextPart,
+    ToolCall: vscode.LanguageModelToolCallPart,
+    ToolResult: vscode.LanguageModelToolResultPart,
+    Data:
+      typeof api.LanguageModelDataPart === 'function'
+        ? (api.LanguageModelDataPart as PartClasses['Data'])
+        : undefined,
+    Thinking:
+      typeof api.LanguageModelThinkingPart === 'function'
+        ? (api.LanguageModelThinkingPart as PartClasses['Thinking'])
+        : undefined,
+  };
+}
 
 export function activate(context: vscode.ExtensionContext): void {
   const out = vscode.window.createOutputChannel('OP AI Gateway');
@@ -20,17 +47,43 @@ export function activate(context: vscode.ExtensionContext): void {
   const secrets = context.secrets;
   const state = context.globalState;
   const storageDir = context.globalStorageUri.fsPath;
-  let models: GatewayModel[] = [];
   const modelsChanged = new vscode.EventEmitter<void>();
+  const roles = vscode.LanguageModelChatMessageRole as unknown as Record<
+    string,
+    number | undefined
+  >;
 
-  // Placeholder so the languageModelChatProviders contribution is valid; the
-  // real provider replaces it later.
-  const provider: vscode.LanguageModelChatProvider = {
-    onDidChangeLanguageModelChatInformation: modelsChanged.event,
-    provideLanguageModelChatInformation: async () => [],
-    provideLanguageModelChatResponse: async () => {},
-    provideTokenCount: async () => 0,
+  let signInOffered = false;
+  const offerSignIn = (): void => {
+    if (signInOffered) return;
+    signInOffered = true;
+    void vscode.window
+      .showErrorMessage('OP AI Gateway rejected the request: sign in again.', SIGN_IN_ACTION)
+      .then((pick) => {
+        signInOffered = false;
+        if (pick === SIGN_IN_ACTION) void vscode.commands.executeCommand('opAiGateway.signIn');
+      });
   };
+
+  const provider = new GatewayChatProvider({
+    parts: partClasses(),
+    roles: {
+      user: vscode.LanguageModelChatMessageRole.User,
+      assistant: vscode.LanguageModelChatMessageRole.Assistant,
+      system: roles.System,
+    },
+    client: async () => {
+      const creds = await loadCredentials(secrets, state);
+      return creds ? new GatewayClient(creds) : undefined;
+    },
+    onUnauthorized: offerSignIn,
+    onDidChange: modelsChanged.event,
+  });
+  const setModels = (models: GatewayModel[]): void => {
+    if (provider.setModels(models)) modelsChanged.fire();
+  };
+  // The gateway the current list came from: a failed refresh keeps that list.
+  let listedUrl: string | undefined;
 
   // The last handoff refusal stays visible in the tooltip until a sign-in
   // succeeds.
@@ -43,9 +96,9 @@ export function activate(context: vscode.ExtensionContext): void {
     const creds = await loadCredentials(secrets, state);
     if (mine !== generation) return;
     if (!creds) {
-      models = [];
+      listedUrl = undefined;
+      setModels([]);
       status.set('signedOut', handoffWarning);
-      modelsChanged.fire();
       return;
     }
     const client = new GatewayClient(creds);
@@ -57,19 +110,74 @@ export function activate(context: vscode.ExtensionContext): void {
       failure = e instanceof Error ? e.message : 'Gateway unreachable';
     }
     if (mine !== generation) return; // a newer refresh superseded this one
-    models = result;
     if (failure === undefined) {
+      listedUrl = creds.url;
+      setModels(result);
       reportWarnings(client);
       status.set(
         'reachable',
-        [`${models.length} models`, handoffWarning].filter(Boolean).join('\n'),
+        [`${result.length} models`, handoffWarning].filter(Boolean).join('\n'),
       );
     } else {
+      // A transient failure keeps the last list of the same gateway.
+      if (listedUrl !== creds.url) {
+        listedUrl = undefined;
+        setModels([]);
+      }
       out.appendLine(`Model list failed: ${failure}`);
       status.set('unreachable', [failure, handoffWarning].filter(Boolean).join('\n'));
     }
-    modelsChanged.fire();
   };
+
+  let installedVersion = String(context.extension.packageJSON.version ?? '');
+  let updating = false;
+  const selfUpdate = async (): Promise<void> => {
+    if (updating) return;
+    if (!vscode.workspace.getConfiguration('opAiGateway').get<boolean>('autoUpdate', true)) return;
+    const creds = await loadCredentials(secrets, state);
+    if (!creds) return;
+    updating = true;
+    try {
+      const result = await runSelfUpdate(new GatewayClient(creds), installedVersion, {
+        install: (path) =>
+          Promise.resolve(
+            vscode.commands.executeCommand(
+              'workbench.extensions.installExtension',
+              vscode.Uri.file(path),
+            ),
+          ),
+        log: (m) => out.appendLine(m),
+      });
+      if (!result) return;
+      installedVersion = result.version;
+      out.appendLine(`Installed version ${result.version} from the gateway.`);
+      const pick = await vscode.window.showInformationMessage(
+        `OP AI Gateway wurde auf Version ${result.version} aktualisiert.`,
+        RELOAD_ACTION,
+      );
+      if (pick === RELOAD_ACTION) {
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+      }
+    } catch (e) {
+      // runSelfUpdate logs its own failures; this catches the VS Code calls around it.
+      out.appendLine(`Self-update failed: ${e instanceof Error ? e.message : 'unknown error'}`);
+    } finally {
+      updating = false;
+    }
+  };
+
+  const guardItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 49);
+  guardItem.text = '$(warning) GitHub Copilot direkt';
+  guardItem.tooltip = DIRECT_COPILOT_WARNING;
+  guardItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+  const checkGuard = createDirectCopilotGuard(vscode.lm, {
+    show: () => guardItem.show(),
+    hide: () => guardItem.hide(),
+    notify: (m) => void vscode.window.showWarningMessage(m),
+  });
+
+  const refreshTimer = setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
+  const updateTimer = setInterval(() => void selfUpdate(), UPDATE_INTERVAL_MS);
 
   const prompt = async (): Promise<Credentials | undefined> => {
     const url = await vscode.window.showInputBox({
@@ -99,7 +207,11 @@ export function activate(context: vscode.ExtensionContext): void {
     out,
     status,
     modelsChanged,
+    guardItem,
+    { dispose: () => clearInterval(refreshTimer) },
+    { dispose: () => clearInterval(updateTimer) },
     vscode.lm.registerLanguageModelChatProvider('op-ai-gateway', provider),
+    vscode.lm.onDidChangeChatModels(() => void checkGuard()),
     vscode.commands.registerCommand('opAiGateway.signIn', async () => {
       const handoff = await consumeHandoff(storageDir, secrets, state, warn);
       const creds = handoff ?? (await prompt());
@@ -108,6 +220,7 @@ export function activate(context: vscode.ExtensionContext): void {
         handoffWarning = undefined;
       }
       await refresh();
+      if (creds) void selfUpdate();
     }),
     vscode.commands.registerCommand('opAiGateway.signOut', async () => {
       await signOut(secrets, state);
@@ -116,6 +229,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('opAiGateway.refreshModels', refresh),
   );
 
+  void checkGuard();
+
   void (async () => {
     try {
       if (await consumeHandoff(storageDir, secrets, state, warn)) handoffWarning = undefined;
@@ -123,6 +238,7 @@ export function activate(context: vscode.ExtensionContext): void {
       warn('Handoff file could not be consumed.');
     }
     await refresh();
+    await selfUpdate();
   })();
 }
 

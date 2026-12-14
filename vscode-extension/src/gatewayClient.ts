@@ -18,6 +18,13 @@ export interface GatewayModel {
 export const NO_WIRE_WARNING =
   'For some models the gateway reports no known protocol; they are called over Chat Completions.';
 
+export interface GatewayRequestInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
 type Row = Record<string, unknown>;
 
 const isWire = (v: unknown): v is Wire =>
@@ -44,6 +51,22 @@ export class GatewayClient {
     private readonly creds: Credentials,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
+
+  /**
+   * Sends a request to a gateway path. The token goes only into the
+   * Authorization header; transport errors (including aborts) propagate.
+   */
+  request(path: string, init: GatewayRequestInit = {}): Promise<Response> {
+    return this.fetchImpl(`${this.creds.url}${path}`, {
+      ...init,
+      headers: { ...init.headers, Authorization: `Bearer ${this.creds.token}` },
+    });
+  }
+
+  /** The text with every occurrence of the token replaced. */
+  redact(text: string): string {
+    return this.creds.token ? text.split(this.creds.token).join('***') : text;
+  }
 
   async listModels(): Promise<GatewayModel[]> {
     this.warnings = [];

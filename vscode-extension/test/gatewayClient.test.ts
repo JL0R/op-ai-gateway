@@ -105,3 +105,31 @@ describe('GatewayClient.listModels', () => {
     expect((err as Error).message).not.toContain(TOKEN);
   });
 });
+
+describe('GatewayClient.request', () => {
+  it('sends the token only in the Authorization header', async () => {
+    const calls: { url: string; init: RequestInit & { headers: Record<string, string> } }[] = [];
+    const f = (async (url: string, init: RequestInit & { headers: Record<string, string> }) => {
+      calls.push({ url, init });
+      return new Response('{}');
+    }) as unknown as typeof fetch;
+    const c = new GatewayClient({ url: 'https://gw', token: TOKEN }, f);
+    await c.request('/v1/messages', {
+      method: 'POST',
+      headers: { Accept: 'text/event-stream', Authorization: 'Bearer spoofed' },
+      body: '{}',
+    });
+    expect(calls[0].url).toBe('https://gw/v1/messages');
+    expect(calls[0].init.method).toBe('POST');
+    expect(calls[0].init.headers).toEqual({
+      Accept: 'text/event-stream',
+      Authorization: `Bearer ${TOKEN}`,
+    });
+    expect(JSON.stringify(calls[0]).split(TOKEN).length - 1).toBe(1);
+  });
+
+  it('redacts the token from a text', () => {
+    const c = new GatewayClient({ url: 'https://gw', token: TOKEN });
+    expect(c.redact(`a ${TOKEN} b ${TOKEN}`)).toBe('a *** b ***');
+  });
+});

@@ -16,6 +16,16 @@ token is kept in VS Code's secret storage only.
 - `OP AI Gateway: Sign out`
 - `OP AI Gateway: Refresh models`
 
+The model list refreshes on start, every 15 minutes and on demand. While VS
+Code is also signed in to GitHub Copilot, a status-bar warning shows that
+requests to Copilot's own models bypass the gateway.
+
+## Settings
+
+- `opAiGateway.autoUpdate` (default `true`): install new versions of this
+  extension from the gateway, checked on start and daily. Downloads are
+  verified against the gateway's SHA-256 checksum.
+
 ## License
 
 AGPL-3.0-only.

@@ -42,7 +42,17 @@
         "command": "opAiGateway.refreshModels",
         "title": "OP AI Gateway: Refresh models"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "OP AI Gateway",
+      "properties": {
+        "opAiGateway.autoUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Install new versions of this extension from the gateway automatically (checked on start and daily)."
+        }
+      }
+    }
   },
   "scripts": {
     "build": "tsc --noEmit && esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js --sourcemap",
