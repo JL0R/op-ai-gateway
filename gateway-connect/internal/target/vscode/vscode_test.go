@@ -537,14 +537,14 @@ func TestSetupChoicesAskForTheMode(t *testing.T) {
 		t.Fatal("vscode is no SetupChooser")
 	}
 	choices := c.SetupChoices(target.Env{}, target.Options{})
-	if len(choices) != 1 || choices[0].Flag != flagMode || choices[0].Title != "VS Code anbinden über [B]YOK oder die [E]xtension?" {
+	if len(choices) != 1 || choices[0].Flag != flagMode || choices[0].Title != "VS Code anbinden über die [E]xtension oder [B]YOK?" {
 		t.Fatalf("choices = %+v", choices)
 	}
 	var values []string
 	for _, o := range choices[0].Options {
 		values = append(values, o.Value)
 	}
-	if !reflect.DeepEqual(values, []string{modeBYOK, modeExtension}) {
+	if !reflect.DeepEqual(values, []string{modeExtension, modeBYOK}) {
 		t.Fatalf("values = %v", values)
 	}
 }
@@ -967,7 +967,7 @@ func TestMissingStateWhileOnDerivesTheOwnedKeys(t *testing.T) {
 	f.wantSetting(t, "chat.utilityModel", "customendpoint/gpt-y-mini")
 	f.wantSetting(t, "chat.utilitySmallModel", "mine/z")
 	settings, _ := f.stateJSON(t)["settings"].(map[string]any)
-	if len(settings) != 3 {
+	if len(settings) != 5 {
 		t.Fatalf("state settings = %v", settings)
 	}
 
@@ -976,6 +976,8 @@ func TestMissingStateWhileOnDerivesTheOwnedKeys(t *testing.T) {
 	f.wantSetting(t, "chat.byokUtilityModelDefault", nil)
 	f.wantSetting(t, "chat.utilityModel", nil)
 	f.wantSetting(t, "chat.utilitySmallModel", "mine/z")
+	f.wantSetting(t, keyCopilotEnable, nil)
+	f.wantSetting(t, keyCopilotNES, nil)
 }
 
 // TestSetupNotesTheAuthSchemeDoesNotApply: a configured x-api-key scheme gets a
@@ -1092,4 +1094,270 @@ func anyList(s ...string) []any {
 		out[i] = v
 	}
 	return out
+}
+
+// userCopilotSettings has the user's own Copilot completion setting.
+const userCopilotSettings = `{
+	// my editor
+	"editor.fontSize": 14,
+	"github.copilot.enable": {"*": true, "python": true},
+}
+`
+
+func (f fixture) wantCopilotOff(t *testing.T) {
+	t.Helper()
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": false})
+	f.wantSetting(t, keyCopilotNES, false)
+}
+
+func TestSetupSwitchesCopilotCompletionsOffAndOffRestores(t *testing.T) {
+	for _, mode := range []string{modeBYOK, modeExtension} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == modeExtension {
+				newFakeCLI(t)
+			}
+			f := newFixture(t)
+			writeFile(t, f.settingsPath(), userCopilotSettings)
+			g := newGateway(t, threeWires())
+			if _, err := New().Setup(context.Background(), f.env, target.Connection{Root: g.url, Token: testToken}, f.opts(map[string]string{flagMode: mode})); err != nil {
+				t.Fatal(err)
+			}
+			f.wantCopilotOff(t)
+			if s := string(readFile(t, f.settingsPath())); !strings.Contains(s, "// my editor") || !strings.Contains(s, `"editor.fontSize": 14`) {
+				t.Errorf("settings.json lost user content:\n%s", s)
+			}
+			f.switchTo(t, false)
+			f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true, "python": true})
+			f.wantSetting(t, keyCopilotNES, nil)
+		})
+	}
+}
+
+func TestOffLeavesAChangedCopilotKeyAlone(t *testing.T) {
+	f := newFixture(t)
+	f.setup(t, newGateway(t, threeWires()))
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotNES: json.RawMessage("true")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotNES, true)
+	f.wantSetting(t, keyCopilotEnable, nil)
+}
+
+// oldState is a switch state recorded before the Copilot keys existed.
+func (f fixture) writeOldState(t *testing.T) {
+	t.Helper()
+	raw := readFile(t, f.statePath())
+	var st map[string]any
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	settings := st["settings"].(map[string]any)
+	delete(settings, keyCopilotEnable)
+	delete(settings, keyCopilotNES)
+	out, _ := json.Marshal(st)
+	writeFile(t, f.statePath(), string(out))
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotEnable: json.RawMessage(`{"*": true}`)}, []string{keyCopilotNES})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+}
+
+func TestUpdateTakesOverCopilotKeysOfAnOldState(t *testing.T) {
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	f.setup(t, g)
+	f.writeOldState(t)
+	if _, err := runUpdate(t, f, testToken); err != nil {
+		t.Fatal(err)
+	}
+	f.wantCopilotOff(t)
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true})
+	f.wantSetting(t, keyCopilotNES, nil)
+}
+
+func TestOnAfterAnOldStateOffTakesOverCopilotKeys(t *testing.T) {
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	f.setup(t, g)
+	f.switchTo(t, false)
+	f.writeOldState(t)
+	f.switchTo(t, true)
+	f.wantCopilotOff(t)
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true})
+	f.wantSetting(t, keyCopilotNES, nil)
+}
+
+func TestExtensionUpdateTakesOverCopilotKeysOfAnOldState(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	f.extSetup(t, newGateway(t, threeWires()), testToken)
+	f.writeOldState(t)
+	res, err := New().Update(context.Background(), f.env, f.opts(nil))
+	if err != nil || len(res.Changed) == 0 {
+		t.Fatalf("update = %+v %v", res, err)
+	}
+	f.wantCopilotOff(t)
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true})
+}
+
+func TestStatusWarnsWhileCopilotCompletionsAreOn(t *testing.T) {
+	f := newFixture(t)
+	f.setup(t, newGateway(t, threeWires()))
+	f.enterAPIKey(t)
+	v := New()
+	if st := v.Status(context.Background(), f.env, f.opts(nil)); slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+		t.Fatalf("warned with the keys off: %v", st.Warnings)
+	}
+	for _, key := range []string{keyCopilotEnable, keyCopilotNES} {
+		f.setup(t, newGateway(t, threeWires()))
+		src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{key: json.RawMessage(`{"*": true}`)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, f.settingsPath(), string(src))
+		if st := v.Status(context.Background(), f.env, f.opts(nil)); !slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+			t.Errorf("%s on: warnings = %v", key, st.Warnings)
+		}
+	}
+	// Gateway off: Copilot's completions are meant to be on.
+	f.switchTo(t, false)
+	if st := v.Status(context.Background(), f.env, f.opts(nil)); slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+		t.Errorf("warned while off: %v", st.Warnings)
+	}
+}
+
+func TestStatusWarnsInExtensionModeToo(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	f.extSetup(t, newGateway(t, threeWires()), testToken)
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), nil, []string{keyCopilotEnable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+	if st := New().Status(context.Background(), f.env, f.opts(nil)); !slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+		t.Errorf("warnings = %v", st.Warnings)
+	}
+}
+
+func TestSetupChoicesListExtensionFirstAndDescribeBoth(t *testing.T) {
+	c := New().(target.SetupChooser)
+	opts := c.SetupChoices(target.Env{}, target.Options{})[0].Options
+	if len(opts) != 2 || opts[0].Value != modeExtension || opts[1].Value != modeBYOK {
+		t.Fatalf("options = %+v", opts)
+	}
+	if !strings.Contains(opts[0].Label, "Ghost Text") || !strings.Contains(opts[1].Label, "nur Chat") {
+		t.Errorf("labels = %q / %q", opts[0].Label, opts[1].Label)
+	}
+}
+
+func TestSetupOutputNamesGhostTextSteps(t *testing.T) {
+	g := newGateway(t, threeWires())
+	res := newFixture(t).setup(t, g)
+	for _, want := range []string{"Ghost Text", "Extension-Modus", "Copilots", "Code-Vervollständigung"} {
+		if !strings.Contains(res.Message, want) {
+			t.Errorf("BYOK message lacks %q:\n%s", want, res.Message)
+		}
+	}
+	newFakeCLI(t)
+	res = newFixture(t).extSetup(t, g, testToken)
+	if !strings.Contains(res.Message, "OP AI Gateway: Select completion model") {
+		t.Errorf("Extension message lacks the command:\n%s", res.Message)
+	}
+}
+
+func TestUpdateSwitchesReenabledCopilotCompletionsOffAgain(t *testing.T) {
+	for _, mode := range []string{modeBYOK, modeExtension} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			writeFile(t, f.settingsPath(), userCopilotSettings)
+			g := newGateway(t, threeWires())
+			if mode == modeExtension {
+				newFakeCLI(t)
+			}
+			if _, err := New().Setup(context.Background(), f.env, target.Connection{Root: g.url, Token: testToken}, f.opts(map[string]string{flagMode: mode})); err != nil {
+				t.Fatal(err)
+			}
+			f.enterAPIKey2(t, mode)
+			src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotEnable: json.RawMessage(`{"*": true}`)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, f.settingsPath(), string(src))
+			v := New()
+			if st := v.Status(context.Background(), f.env, f.opts(nil)); !slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+				t.Fatalf("no warning: %v", st.Warnings)
+			}
+			if mode == modeExtension {
+				if _, err := v.Update(context.Background(), f.env, f.opts(nil)); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := runUpdate(t, f, testToken); err != nil {
+				t.Fatal(err)
+			}
+			f.wantCopilotOff(t)
+			if st := v.Status(context.Background(), f.env, f.opts(nil)); slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+				t.Fatalf("still warns: %v", st.Warnings)
+			}
+			f.switchTo(t, false)
+			f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true, "python": true})
+			f.wantSetting(t, keyCopilotNES, nil)
+		})
+	}
+}
+
+// enterAPIKey2 enters the API key in BYOK mode only.
+func (f fixture) enterAPIKey2(t *testing.T, mode string) {
+	t.Helper()
+	if mode == modeBYOK {
+		f.enterAPIKey(t)
+	}
+}
+
+func TestExtensionUpdateMessageMatchesWhatItDid(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	f.extSetup(t, newGateway(t, threeWires()), testToken)
+	res, err := New().Update(context.Background(), f.env, f.opts(nil))
+	if err != nil || strings.Contains(res.Message, "abgeschaltet") || !strings.Contains(res.Message, "nichts zu tun") {
+		t.Fatalf("no-op update = %+v %v", res, err)
+	}
+	// The user turned Copilot's completions back on: update re-puts the keys
+	// and says so, without claiming there was nothing to do.
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotEnable: json.RawMessage(`{"*": true}`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+	res, err = New().Update(context.Background(), f.env, f.opts(nil))
+	if err != nil || len(res.Changed) == 0 {
+		t.Fatalf("update after the user turned Copilot back on = %+v %v", res, err)
+	}
+	if !strings.Contains(res.Message, msgCopilotOffNow) || strings.Contains(res.Message, "nichts zu tun") {
+		t.Fatalf("update message = %q, want %q and no \"nichts zu tun\"", res.Message, msgCopilotOffNow)
+	}
+	f.wantCopilotOff(t)
+}
+
+func TestExtensionOnAfterAnOldStateOffTakesOverCopilotKeys(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	g := newGateway(t, threeWires())
+	f.extSetup(t, g, testToken)
+	f.switchTo(t, false)
+	f.writeOldState(t)
+	if _, err := New().(target.TokenActor).RunWithToken(context.Background(), f.env, target.ActionOn, testToken, f.opts(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f.wantCopilotOff(t)
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true})
+	f.wantSetting(t, keyCopilotNES, nil)
 }

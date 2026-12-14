@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -333,6 +334,8 @@ func TestDiscoverCopilotModelsFilters(t *testing.T) {
 		"microsoft-decision-1-1": {"/v1/systemone"},
 		"gpt-image-2.5-flare":    {"/v1/images/generations", "/v1/images/edits"},
 		"claude-opus-5":          {"/v1/messages"},
+		// The fixture names no completion model: the editor's default is added.
+		CopilotDefaultCompletionModel: {CopilotEndpointCompletions},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d models: %+v", len(got), got)
@@ -446,5 +449,174 @@ func TestEnsureFreshCopilotReexchangesWithoutAPIHost(t *testing.T) {
 	got, changed, err := EnsureFreshCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, ts, 2*time.Minute)
 	if err != nil || !changed || calls != 1 || got.APIHost == "" {
 		t.Fatalf("%#v changed=%v err=%v calls=%d, want a re-exchange that fills the host", got, changed, err, calls)
+	}
+}
+
+func TestValidCopilotProxyHost(t *testing.T) {
+	ok := map[string]string{
+		"https://proxy.githubcopilot.com":             "https://proxy.githubcopilot.com",
+		"https://proxy.individual.githubcopilot.com":  "https://proxy.individual.githubcopilot.com",
+		"https://proxy.business.githubcopilot.com/":   "https://proxy.business.githubcopilot.com",
+		"https://copilot-proxy.githubusercontent.com": "https://copilot-proxy.githubusercontent.com",
+	}
+	for in, want := range ok {
+		if got, valid := ValidCopilotProxyHost(in); !valid || got != want {
+			t.Errorf("%q = %q,%v", in, got, valid)
+		}
+	}
+	for _, in := range []string{
+		"", "http://proxy.githubcopilot.com", "https://proxy.githubcopilot.com:443",
+		"https://proxy.githubcopilot.com/v1", "https://proxy.githubcopilot.com?x=1", "https://proxy.githubcopilot.com#x",
+		"https://u:p@proxy.githubcopilot.com", "https://proxy.evil.com", "https://proxy.a.b.githubcopilot.com",
+		"https://PROXY.githubcopilot.com", "https://Proxy.Individual.githubcopilot.com", "https://proxy.githubcopilot.com.",
+		"https://api.githubcopilot.com", "https://proxy.githubcopilot.com.evil.test", "https://copilot-proxy.githubusercontent.com.evil.test",
+		"https://x.copilot-proxy.githubusercontent.com", "https://proxy..githubcopilot.com", "https://proxy.-x.githubcopilot.com",
+	} {
+		if got, valid := ValidCopilotProxyHost(in); valid {
+			t.Errorf("%q accepted as %q", in, got)
+		}
+	}
+}
+
+func copilotExchangeBodyWithProxy(api, proxy string) string {
+	return fmt.Sprintf(`{"token":"tid=fake;exp=1","expires_at":%d,"refresh_in":86340,"sku":"copilot_for_business_seat_quota","endpoints":{"api":%q,"proxy":%q}}`,
+		time.Now().Add(24*time.Hour).Unix(), api, proxy)
+}
+
+func TestExchangeCopilotTokenReadsProxyHost(t *testing.T) {
+	c, _ := newProbeClient(t, respondWith(200, copilotExchangeBodyWithProxy("https://api.business.githubcopilot.com", "https://proxy.business.githubcopilot.com/")))
+	ts, err := ExchangeCopilotToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts.ProxyHost != "https://proxy.business.githubcopilot.com" || ts.APIHost != "https://api.business.githubcopilot.com" {
+		t.Fatalf("ts = %#v", ts)
+	}
+	// An absent proxy is not defaulted: completions stay unavailable until a
+	// token names one.
+	c, _ = newProbeClient(t, respondWith(200, copilotExchangeBody("https://api.business.githubcopilot.com")))
+	if ts, err = ExchangeCopilotToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_x"); err != nil || ts.ProxyHost != "" {
+		t.Fatalf("no proxy: ts=%#v err=%v, want an empty ProxyHost", ts, err)
+	}
+}
+
+func TestExchangeCopilotTokenDropsForeignProxyHost(t *testing.T) {
+	for _, proxy := range []string{"https://proxy.evil.com", "http://proxy.githubcopilot.com", "https://proxy.githubcopilot.com:8443"} {
+		c, _ := newProbeClient(t, respondWith(200, copilotExchangeBodyWithProxy("https://api.business.githubcopilot.com", proxy)))
+		ts, err := ExchangeCopilotToken(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, "gho_x")
+		if err != nil {
+			t.Fatalf("%s: err = %v, want the token kept", proxy, err)
+		}
+		if ts.AccessToken == "" || ts.ProxyHost != "" || ts.APIHost != "https://api.business.githubcopilot.com" {
+			t.Fatalf("%s: ts = %#v, want the token and API host kept and no proxy", proxy, ts)
+		}
+	}
+}
+
+func TestTokenSetStringNamesProxyHost(t *testing.T) {
+	s := TokenSet{AccessToken: "tid=secret", ProxyHost: "https://proxy.githubcopilot.com"}.String()
+	if !strings.Contains(s, `proxy_host:"https://proxy.githubcopilot.com"`) || strings.Contains(s, "tid=secret") {
+		t.Fatalf("String() = %s", s)
+	}
+}
+
+func TestReexchangeCopilotAlwaysExchanges(t *testing.T) {
+	c, rec := newProbeClient(t, respondWith(200, copilotExchangeBodyWithProxy("https://api.business.githubcopilot.com", "https://proxy.business.githubcopilot.com")))
+	fresh := TokenSet{GitHubToken: "gho_x", AccessToken: "old", APIHost: "https://api.githubcopilot.com", ExpiresAt: time.Now().Add(time.Hour), AccountID: "acct", PlanType: "plan"}
+	got, err := ReexchangeCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.all()) != 1 || got.AccessToken != "tid=fake;exp=1" || got.ProxyHost != "https://proxy.business.githubcopilot.com" || got.AccountID != "acct" {
+		t.Fatalf("got = %#v (%d calls)", got, len(rec.all()))
+	}
+	if _, err := ReexchangeCopilot(context.Background(), c, DefaultCopilotEndpoints(), CopilotHeaders{}, TokenSet{}); !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("no GitHub token: err = %v, want ErrAuthRejected", err)
+	}
+}
+
+const copilotCompletionModelsFixture = `{"data":[
+ {"id":"gpt-41-copilot","name":"GPT-4.1 Copilot","capabilities":{"type":"completion","family":"gpt-4.1"}},
+ {"id":"gpt-4o-copilot","name":"GPT-4o Copilot","capabilities":{"type":"completion"},"policy":{"state":"disabled"}},
+ {"id":"completion-with-endpoints","name":"C","capabilities":{"type":"completion"},"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"]},
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]}
+]}`
+
+func TestParseCopilotModelsKeepsCompletionModels(t *testing.T) {
+	got := parseCopilotModels([]byte(copilotCompletionModelsFixture))
+	want := map[string][]string{
+		"gpt-41-copilot":            {CopilotEndpointCompletions},
+		"completion-with-endpoints": {CopilotEndpointCompletions},
+		"claude-sonnet-5.5":         {"/v1/messages"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d models: %+v", len(got), got)
+	}
+	for _, m := range got {
+		eps, ok := want[m.Slug]
+		if !ok || strings.Join(eps, ",") != strings.Join(m.Endpoints, ",") {
+			t.Errorf("model %q endpoints %v, want %v (known=%v)", m.Slug, m.Endpoints, eps, ok)
+		}
+	}
+	if got[0].Slug != "gpt-41-copilot" || got[0].DisplayName != "GPT-4.1 Copilot" {
+		t.Errorf("first = %+v", got[0])
+	}
+}
+
+// copilotSlugs is the slugs of models in order.
+func copilotSlugs(models []DiscoveredModel) []string {
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		out = append(out, m.Slug)
+	}
+	return out
+}
+
+// TestParseCopilotModelsAddsDefaultCompletionModel: a /models answer naming
+// no completion model (the live answer) gains the editor plugin's default
+// ghost-text model, stored like a discovered completion model.
+func TestParseCopilotModelsAddsDefaultCompletionModel(t *testing.T) {
+	got := parseCopilotModels([]byte(`{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"text-embedding-4","name":"Embedding","capabilities":{"type":"embeddings"},"supported_endpoints":["/embeddings"]}
+]}`))
+	if slugs := copilotSlugs(got); strings.Join(slugs, ",") != "claude-sonnet-5.5,"+CopilotDefaultCompletionModel {
+		t.Fatalf("slugs = %v, want the chat model plus %s", slugs, CopilotDefaultCompletionModel)
+	}
+	want := DiscoveredModel{Slug: "gpt-41-copilot", DisplayName: "GPT-4.1 Copilot", Endpoints: []string{CopilotEndpointCompletions}}
+	if def := got[1]; def.Slug != want.Slug || def.DisplayName != want.DisplayName || !slices.Equal(def.Endpoints, want.Endpoints) {
+		t.Fatalf("default = %+v, want %+v", def, want)
+	}
+}
+
+// TestParseCopilotModelsListedCompletionModelSuppressesDefault: when /models
+// names a completion model, only that one is kept and no default is added --
+// also when the named one is policy-disabled, so the policy stays in force.
+func TestParseCopilotModelsListedCompletionModelSuppressesDefault(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want string
+	}{
+		"listed": {
+			body: `{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"gpt-4o-copilot","name":"GPT-4o Copilot","capabilities":{"type":"completion"}}
+]}`,
+			want: "claude-sonnet-5.5,gpt-4o-copilot",
+		},
+		"policy-disabled": {
+			body: `{"data":[
+ {"id":"claude-sonnet-5.5","name":"Claude Sonnet 5.5","capabilities":{"type":"chat"},"supported_endpoints":["/v1/messages"]},
+ {"id":"gpt-41-copilot","name":"GPT-4.1 Copilot","capabilities":{"type":"completion"},"policy":{"state":"disabled"}}
+]}`,
+			want: "claude-sonnet-5.5",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := strings.Join(copilotSlugs(parseCopilotModels([]byte(tc.body))), ","); got != tc.want {
+				t.Fatalf("slugs = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

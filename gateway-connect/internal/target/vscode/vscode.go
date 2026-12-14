@@ -44,6 +44,7 @@ const (
 	prefixSetup  = "vscode-setup-"
 	prefixUpdate = "vscode-update-"
 
+	msgByokGhostText = "Ghost Text (Code-Vervollständigung) gibt es nur im Extension-Modus (gateway-connect vscode setup --mode extension); GitHub Copilots eigene Code-Vervollständigung ist abgeschaltet."
 	msgModeMissing   = "--mode fehlt: byok (Custom Endpoint in Copilot Chat) oder extension angeben."
 	msgModeInvalid   = "--mode erwartet byok oder extension."
 	msgModeSetupOnly = "--mode ist nur bei setup erlaubt."
@@ -100,10 +101,10 @@ func (vscode) NeedsCredentials(a target.Action, _ target.Options) bool {
 func (vscode) SetupChoices(target.Env, target.Options) []target.SetupChoice {
 	return []target.SetupChoice{{
 		Flag:  flagMode,
-		Title: "VS Code anbinden über [B]YOK oder die [E]xtension?",
+		Title: "VS Code anbinden über die [E]xtension oder [B]YOK?",
 		Options: []target.ChoiceOption{
-			{Value: modeBYOK, Label: "BYOK: Custom Endpoint in Copilot Chat; den Token einmal in VS Code eingeben"},
-			{Value: modeExtension, Label: "Extension: OP-AI-Gateway-Erweiterung; gateway-connect installiert sie und übergibt ihr den Token"},
+			{Value: modeExtension, Label: "Extension: Chat und Ghost Text (Code-Vervollständigung); gateway-connect installiert die OP-AI-Gateway-Erweiterung und übergibt ihr den Token"},
+			{Value: modeBYOK, Label: "BYOK: nur Chat (Custom Endpoint in Copilot Chat); den Token einmal in VS Code eingeben"},
 		},
 	}}
 }
@@ -250,7 +251,7 @@ func (vscode) Status(ctx context.Context, env target.Env, o target.Options) targ
 	st := target.Status{Installed: true}
 	_, saved, stateErr := loadState(p.state)
 	if stateErr == nil && saved.mode == modeExtension {
-		return extensionStatus(ctx, p, saved)
+		return copilotWarning(p, saved.active, extensionStatus(ctx, p, saved))
 	}
 	groups, err := readGroups(p.groups)
 	if err != nil {
@@ -275,6 +276,18 @@ func (vscode) Status(ctx context.Context, env target.Env, o target.Options) targ
 	st.Detail = targetutil.JoinDetail("Modus BYOK", gateway, strconv.Itoa(modelCount(group))+" Modelle")
 	if st.Active && !hasAPIKey(group) {
 		st.Warnings = append(st.Warnings, msgKeyMissing)
+	}
+	return copilotWarning(p, st.Active, st)
+}
+
+// copilotWarning adds the warning that GitHub Copilot's own completions are
+// on while the gateway is. An unreadable settings.json adds nothing.
+func copilotWarning(p paths, active bool, st target.Status) target.Status {
+	if !active {
+		return st
+	}
+	if doc, err := readSettings(p.settings); err == nil && !doc.copilotOff() {
+		st.Warnings = append(st.Warnings, msgCopilotCompletionsOn)
 	}
 	return st
 }

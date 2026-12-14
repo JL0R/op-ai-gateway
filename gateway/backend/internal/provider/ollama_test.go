@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/routing"
+	"strings"
 	"testing"
 	"time"
 )
@@ -363,5 +364,67 @@ func TestOllamaCompleteOutputSchema(t *testing.T) {
 	}
 	if _, ok := got["format"]; ok {
 		t.Fatalf("format present without an OutputSchema: %#v", got["format"])
+	}
+}
+
+// TestOllamaClientProxyNative pins the native relay /v1/completions uses for
+// an Ollama target: the body goes to the given path on the target's endpoint
+// as it was built, and the upstream's answer comes back with its body open.
+func TestOllamaClientProxyNative(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/generate" {
+			t.Errorf("request = %s %s, want POST /api/generate", r.Method, r.URL.Path)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"model":"m","prompt":"a","suffix":"b","stream":false}` {
+			t.Errorf("body = %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte(`{"response":"x"}`))
+	}))
+	defer upstream.Close()
+
+	var client NativeProxyClient = NewOllamaClient(upstream.Client())
+	resp, err := client.ProxyNative(context.Background(), routing.Target{Provider: routing.ProviderOllama, Endpoint: upstream.URL}, "/api/generate", []byte(`{"model":"m","prompt":"a","suffix":"b","stream":false}`), "application/json")
+	if err != nil {
+		t.Fatalf("ProxyNative: %v", err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTeapot || string(got) != `{"response":"x"}` {
+		t.Fatalf("response = %d %s, want the upstream's own status and body", resp.StatusCode, got)
+	}
+}
+
+// TestOllamaClientProxyNativeServesOnlyGenerate pins the scope of the Ollama
+// native relay: it exists for /v1/completions' /api/generate alone. Any other
+// path -- the coding-agent passthrough's /v1/responses and /v1/messages above
+// all -- is refused without a call, with the ErrUnavailable "native
+// passthrough not supported" error the multiplexer answered before the relay
+// existed, so an Ollama application's passthrough modes behave as they did.
+func TestOllamaClientProxyNativeServesOnlyGenerate(t *testing.T) {
+	called := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	client := NewOllamaClient(upstream.Client())
+	for _, path := range []string{"/v1/responses", "/v1/messages", "/api/chat", "/infill", ""} {
+		resp, err := client.ProxyNative(context.Background(), routing.Target{Provider: routing.ProviderOllama, Endpoint: upstream.URL}, path, []byte(`{}`), "application/json")
+		if resp != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("path %q: resp = %v, err = %v, want no response and ErrUnavailable", path, resp, err)
+		}
+		if want := `native passthrough not supported for provider "ollama"`; !strings.Contains(err.Error(), want) {
+			t.Fatalf("path %q: err = %q, want it to contain %q", path, err, want)
+		}
+	}
+	if called {
+		t.Fatal("the upstream was called for a path the Ollama relay does not serve")
 	}
 }

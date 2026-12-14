@@ -1639,6 +1639,14 @@ type RouteDTO struct {
 
 type ModelsResponse struct {
 	Data []ModelDTO `json:"data"`
+	// Completions are the principal's vendor completion models (GitHub
+	// Copilot ghost-text rows, routing.IsVendorCompletionModel) whose name no
+	// row of Data carries, sorted by id: each with CompletionOnly and FIM set
+	// and no flavor. They are served only by POST /v1/completions, so they are
+	// kept out of Data, which feeds the chat picker, the portal's model list
+	// and the default /v1/models; only /v1/models?flavors=all lists them.
+	// Never serialized.
+	Completions []ModelDTO `json:"-"`
 }
 
 // ModelReasoningDTO is the reasoning levels a model offers: the canonical
@@ -1798,6 +1806,19 @@ type ModelDTO struct {
 	// offering mapping (or, for a group, every offerable member) has a (rerank,
 	// yes) verdict. Same fold, same independence, same absence of any route.
 	Rerank bool `json:"rerank"`
+	// FIM is true only when EVERY offering mapping (or, for a group, every
+	// offerable member) satisfies routing.SatisfiesFIM (AND aggregation,
+	// fail-closed): a manual fim:yes, or the Ollama probe's insert:yes unless a
+	// manual fim:no opts out. It is the same predicate the /v1/completions
+	// routing gate calls, so the listing cannot offer what dispatch refuses. A
+	// vendor model of the same name makes it false. It feeds /v1/models'
+	// capabilities.fim and the "completions" api entry.
+	FIM bool `json:"fim"`
+	// CompletionOnly marks a row of ModelsResponse.Completions: a vendor
+	// completion model served by POST /v1/completions alone (no flavor, FIM
+	// true). /v1/models lists it with kind "completion". Never set on a row
+	// of ModelsResponse.Data; never serialized.
+	CompletionOnly bool `json:"-"`
 	// SpeechVoiceDesign marks a speech model that accepts a natural-language
 	// voice description in the speech request's instructions field (voice
 	// design, routing.CapabilitySpeechVoiceDesign). It is the fail-closed AND
@@ -3373,6 +3394,12 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// Neither is a ModelOffering.Capable fold (nothing requires them).
 			embeddingOn := verdictYesFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityEmbedding))
 			rerankOn := verdictYesFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilityRerank))
+			// fim is the same fail-closed AND, but per mapping it is
+			// routing.SatisfiesFIM over the mapping's whole row set (the derivation
+			// reads two rows), the one predicate the completions gate also uses.
+			fimOn := foldMappingFlags(views, func(view mappingView) bool {
+				return routing.SatisfiesFIM(capsByMapping[view.mapping.ID])
+			})
 			// speech_voice_design is the same plain fail-closed AND: an
 			// operator-set refinement of speech that gates no route.
 			speechVoiceDesignOn := verdictYesFlagsByName(views, capabilityRowsFor(capsByMapping, routing.CapabilitySpeechVoiceDesign))
@@ -3550,6 +3577,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// embedding and rerank are the AND again, like every serve-style flag.
 				groupEmbedding := groupCapabilityFlags(entries, embeddingOn)
 				groupRerank := groupCapabilityFlags(entries, rerankOn)
+				groupFIM := groupCapabilityFlags(entries, fimOn)
 				// speech_voice_design OFFERS a composer field, so it is the AND too.
 				groupSpeechVoiceDesign := groupCapabilityFlags(entries, speechVoiceDesignOn)
 				// A group's role is the best-ranked role of its offerable members.
@@ -3611,6 +3639,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					speechCloneVoicesOn[e.Name] = groupSpeechCloneVoices[e.Name]
 					embeddingOn[e.Name] = groupEmbedding[e.Name]
 					rerankOn[e.Name] = groupRerank[e.Name]
+					fimOn[e.Name] = groupFIM[e.Name]
 					speechVoiceDesignOn[e.Name] = groupSpeechVoiceDesign[e.Name]
 					roleOn[e.Name] = groupRole[e.Name]
 					wiresOn[e.Name] = groupWires[e.Name]
@@ -3719,6 +3748,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					if v, ok := rerankOn[target]; ok {
 						rerankOn[name] = v
 					}
+					if v, ok := fimOn[target]; ok {
+						fimOn[name] = v
+					}
 					if v, ok := speechVoiceDesignOn[target]; ok {
 						speechVoiceDesignOn[name] = v
 					}
@@ -3778,6 +3810,14 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				// not from a mapping's capability rows.
 				overlayVendorDecisionFlags(decisionOn, decisionOpenAIOn, vendorListing)
 				overlayVendorImageFlags(imageOn, imageEditOn, vendorListing)
+				// A vendor model shares its name's backends with a local model of
+				// that name, and a vendor chat model cannot serve fill-in-the-middle,
+				// so the shared name is not a fim row (fail-closed).
+				for name := range vendor {
+					if fimOn[name] {
+						fimOn[name] = false
+					}
+				}
 				overlayVendorModels(flavors, vendor)
 			}
 			ids := make([]string, 0, len(flavors))
@@ -3812,6 +3852,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.SpeechCloneVoices = speechCloneVoicesOn[id]
 				dto.Embedding = embeddingOn[id]
 				dto.Rerank = rerankOn[id]
+				dto.FIM = fimOn[id]
 				dto.SpeechVoiceDesign = speechVoiceDesignOn[id]
 				dto.Role = string(roleOrOther(roleOn[id]))
 				dto.NativeAPI = foldNativeAPI(wiresOn[id])
@@ -3826,7 +3867,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				}
 				out = append(out, dto)
 			}
-			return ModelsResponse{Data: out}
+			resp := ModelsResponse{Data: out}
+			if suppress {
+				resp.Completions = vendorCompletionRows(vendorListing, flavors)
+			}
+			return resp
 		}
 	}
 	out := make([]ModelDTO, 0, len(seedModelNames))

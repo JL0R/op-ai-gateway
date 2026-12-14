@@ -150,6 +150,7 @@ extractor (§4) discriminates them by `sessionEndpoint`
 | Diarized transcription (multipart, one-shot) | `/v1/audio/transcriptions/details`, `/openai/v1/audio/transcriptions/details` | `handleOpenAITranscriptionDetails` (the same `serveTranscription` as the row above) | `requireInternalOrBearerAnyScope` (as generations) | **always** — the transcription relay's one-shot second route, never streamed (§3.7 item 12) |
 | System One decisions | `/v1/systemone` (no `/openai` alias) | `handleSystemOne` | `requireAnyScope` (bearer only — never a session cookie or the internal loopback) | **always** — a JSON relay; since Phase 4 the route is passthrough or a translate to the upstream's `/v1/decisions`, settled after the resolve from `Target.SystemOneMode` and the verdicts (`systemOneRoute`, §3.9 item 11, §6) |
 | OpenAI Decisions | `/v1/decisions`, `/openai/v1/decisions` | `handleOpenAIDecisions` | `requireAnyScope` (bearer only — never a session cookie or the internal loopback) | `Target.DecisionsMode` (§6): **passthrough** to the upstream's `/v1/decisions`, or **translate** to and from System One, chosen after the resolve (§3.10) |
+| FIM completions | `/v1/completions`, `/openai/v1/completions` | `handleOpenAICompletions` | `requireAnyScope` (bearer only — never a session cookie or the internal loopback) | **always** — a buffered JSON relay to the model's own FIM endpoint, no translate path and no streaming (§3.12) |
 | System One model discovery | `/v1/systemone/models` | `handleSystemOneModels` | `requireAnyScope` (bearer only) | n/a (§3.9) |
 | Anthropic token count | `/v1/messages/count_tokens`, `/anthropic/v1/messages/count_tokens` | `handleAnthropicCountTokens` | `requireAnthropicAnyScope` (bearer, or `x-api-key` when no Authorization header) | n/a — never calls an upstream |
 | OpenAI model discovery | `/v1/models`, `/openai/v1/models` | `handleOpenAIModels` | `requireAnyScope` | n/a |
@@ -2585,6 +2586,91 @@ adapter.
    freezes mid-frame during a close handshake is unbounded in `coder/websocket`. `/v1/realtime/` with a trailing
    slash is not upgraded by nginx. A reverse proxy must carry the upgrade on both exact paths with long
    timeouts ([Deployment View §7](../07-deployment-view.md)).
+
+### 3.12 FIM completions
+
+`POST /v1/completions` (and `/openai/v1/completions`) is a **fill-in-the-middle relay** for editor ghost
+text ([ADR-149](../09-architecture-decisions.md#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off)), the one route that sends a model a prefix and a suffix. It accepts a
+subset of OpenAI's legacy completions request and answers one JSON `text_completion`; it is not a chat
+route, translates no chat dialect and never streams to the client. The code is
+`internal/gateway/completions_handler.go` and `completions_response.go`, the pure request parser, upstream bodies and
+answer translators `internal/compat/completions.go`.
+
+1. **Auth is bearer-only**: a Bearer token with `gateway:use` or `llm:invoke`, like `/v1/decisions`. No session cookie
+   and no internal loopback; a run-as token is honoured as on the other routes.
+2. **Request.** `model` is a non-blank string (`400 completions.model_required`); `prompt` is a string, the text before the
+   cursor, and an empty string is valid (the cursor at the start of a file), while a missing, `null` or non-string
+   prompt, OpenAI's array and token-list forms included, is `400 completions.prompt_required`; `suffix` is a
+   string or `null` (`400 completions.suffix_invalid`); `stream` must be absent, `null` or `false`
+   (`400 completions.stream_unsupported`). `max_tokens`, `temperature`, `top_p` and `stop` (a string or an array of
+   strings) are best effort: a value of the wrong type is read as absent. Every other field is ignored and reaches
+   no upstream. **`max_tokens` defaults to 16** when absent (`compat.CompletionsDefaultMaxTokens`, OpenAI's legacy
+   default), sent to every upstream, so a request without a budget cannot run to an upstream's own much larger default.
+3. **The body is capped at 32 MiB** (`completionsBodyLimit`, a constant, no setting): `413 request.body_too_large` above it
+   (§10). The same bound applies to the upstream answer the gateway buffers; a larger one is
+   `502 completions.upstream_error`, not a clipped text.
+4. **The gate is the `fim` capability** ([Data Model](../reference/data-model.md): `routing.SatisfiesFIM`). The request shape is the
+   coarse `openai` flavor with the one required capability `fim`, so the capability alone narrows the candidates, and
+   it keeps every vendor account out of the resolve except the Copilot case of item 6. A mapping is a candidate on a
+   literal `fim: yes` (written by an operator: `fim` is manual-only, and the agent ingest drops a `fim` verdict an agent
+   reports, as it does `realtime`), or on an Ollama `insert: yes` row that the agent's `ollama_api_show` probe wrote,
+   in both cases unless a manual `fim: no` opts it out. After the resolve the
+   target's **effective kind** (a `server_agent` child's runtime spec type included) must be one of
+   `routing.FIMKinds`, `llama_cpp`, `llama_swap` or `ollama`: any other kind is `404 routing.model_not_capable`
+   (recorded against the mapping), and a name with no candidate at all is `404 routing.no_model_route`, as is a
+   resolved `server_agent` child whose runtime spec narrows its flavors to images, audio or decisions only. The portal refuses a manual
+   `fim: yes` on any other effective kind up front (`400 mapping.fim_unsupported_kind`), so this
+   check only catches a mapping whose effective kind changed after its row was written.
+5. **Dispatch per kind** (`completionsWireFor`, whose kind cases a test pins to `FIMKinds`):
+
+   | Kind | Upstream call | Body |
+   |---|---|---|
+   | `llama_cpp`, `llama_swap` | `POST /infill` | `input_prefix` = prompt, `input_suffix` = suffix (always sent), `n_predict` = `max_tokens`, `temperature`, `top_p`, `stop`, `stream: false`; `model` = the upstream model name when known (llama-swap picks the process by it, llama.cpp ignores it) |
+   | `ollama` | `POST /api/generate` | `model`, `prompt`, `suffix` (always sent: it makes Ollama render the model's FIM template), `stream: false`, and `options` with `num_predict`, `temperature`, `top_p`, `stop` |
+   | Copilot completion row | `POST <proxy>/v1/engines/<model>/completions` | OpenAI's legacy shape: `prompt`, `suffix`, `max_tokens`, `temperature`, `top_p`, `n: 1`, `stop`, `stream`, `model` |
+
+   An absent sampling field is left out of the upstream body. The relay is the native-passthrough path with a
+   buffered rewrite: a `server_agent` child is reached through the agent's router like any other native call,
+   and a gone instance is re-selected as on the other native routes. (`OllamaClient.ProxyNative` serves
+   `/api/generate` only; an Ollama application's `/v1/responses` and `/v1/messages` passthrough stays refused as
+   before this route existed.)
+6. **Copilot completion models.** A Copilot account's `capabilities.type: "completion"` models are stored as vendor rows
+   with the marker endpoint `/v1/completions` (§9.7 and [External Vendor Accounts §4.8](external-vendor-accounts.md#48-github-copilot)).
+   Only a `[fim]` request reaches them, and only a Copilot account's rows build a target for it
+   (`isVendorCompletionsRequest`); no other vendor ever receives a FIM request, and a Copilot completion row
+   serves no chat, decision or image request. The call goes to the account's **proxy** host, the
+   token exchange's `endpoints.proxy`, validated as strictly as the API host (`vendorauth.ValidCopilotProxyHost`:
+   https, no userinfo, port, path, query or fragment, and host `proxy.githubcopilot.com`,
+   `proxy.<label>.githubcopilot.com` or `copilot-proxy.githubusercontent.com`), because the Copilot bearer travels
+   with it. It carries the Copilot bearer, the static Copilot headers and `Openai-Intent: copilot-ghost`
+   (`vendorauth.CopilotGhostIntent`), and no `X-Initiator` (a chat-only premium-request signal). An account whose exchange names no valid proxy host **fails closed** for
+   completions (no default host is assumed, no bearer is sent) and chat is unaffected; the re-exchange a set
+   without a proxy host triggers has its own backoff key and window (5 minutes), separate from chat's (30 seconds). The gateway sends
+   `stream: true` upstream (`copilotCompletionsStream`), because the proxy refuses `stream: false` (verified live: it
+   answers 400 for a non-streaming request); the relay reads the whole SSE answer, bounded like any completions
+   answer, and `TranslateCopilotCompletionsAnswer` joins it into the one JSON `text_completion` the client gets, so
+   the client never sees a stream. When the account's `/models` names no completion model at all (what the live
+   list does), discovery stores `gpt-41-copilot` (`vendorauth.CopilotDefaultCompletionModel`) as its completion
+   model, as VS Code's own Copilot falls back to it. The headers, that default model id and the endpoint path
+   remain reverse-engineered ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+7. **The answer** is OpenAI's `text_completion`: `id` `cmpl-<request id>`, `object`, `created`, `model` (the name the client asked for,
+   not the upstream's), `choices` with the single choice `{index: 0, text, logprobs: null, finish_reason}`, `finish_reason` `length`
+   when generation hit the budget (llama.cpp `stop_type: "limit"`, or `stopped_limit` on an older build; Ollama
+   `done_reason: "length"`; a Copilot `finish_reason: "length"`) and `stop` otherwise, and `usage` from the upstream's counts
+   (llama.cpp `tokens_evaluated` / `tokens_predicted`, Ollama `prompt_eval_count` / `eval_count`, Copilot's own `usage`, zero when it has none: the gateway
+   does not estimate). An answer the translator cannot read is `502 completions.upstream_error`.
+   A non-2xx upstream answer **keeps its status** and becomes the gateway envelope `completions.upstream_error`
+   (type `upstream_error`) whose message names the status and, when one of the known shapes yields it, the upstream's own message.
+8. **Usage: one row per call**, billed in the upstream's tokens, with `provider_path` `/infill`, `/api/generate`
+   or the Copilot `/v1/engines/<model>/completions` path, the endpoint recorded as completions and an error row for every refusal
+   after admission. An FIM call is therefore recognisable in Activity by its `provider_path`; the chat-path
+   ghost text of the VS Code extension looks like any chat call of the token. A request the client cancels
+   cancels the upstream call, and the row records what the gateway knew then.
+9. **Listing.** `/v1/models` carries `capabilities.fim` on every row and `completions` in the `api` of every
+   `fim` row; a local FIM model stays `kind: "chat"`, and `?flavors=all` additionally lists Copilot's completion
+   models as `kind: "completion"` rows (§9.7). The LM Studio listing (`/api/v1/models`) does not carry the key. The
+   VS Code extension reads these to offer FIM models first in its completion-model picker
+   ([§5.6](../05-building-block-view.md#56-level-2--vs-code-extension)).
 
 ## 4. Session / continuity signals
 
@@ -5056,10 +5142,11 @@ therefore names the wires on every entry, in both row sets:
 
 | Key | Values | Source (`internal/gateway/server.go`, `internal/portal/model_native_api.go`) |
 |---|---|---|
-| `api` | `messages`, `chat_completions`, `responses` | The endpoints that accept the name: `messages` for the `anthropic` flavor, `chat_completions` for the `openai` flavor, `responses` only when it is the native wire and the row has the `openai` flavor; the native wire moved first (`modelAPIs`). |
+| `api` | `messages`, `chat_completions`, `responses`, `completions` | The endpoints that accept the name: `messages` for the `anthropic` flavor, `chat_completions` for the `openai` flavor, `responses` only when it is the native wire and the row has the `openai` flavor; the native wire moved first, and `completions` last for a `fim` row (`modelAPIs`). |
 | `native_api` | `messages`, `responses`, `chat_completions` | `ModelDTO.NativeAPI`, emitted only when it is also in `api`. |
-| `kind` | `chat`, `embedding`, `rerank`, `transcription`, `speech`, `image`, `decision` | The first specialised capability of the row, else `chat` (`modelKind`). Every row carries `api` and `native_api` whatever its kind (an image-only local model reports `chat_completions`), so clients filter on `kind`. |
+| `kind` | `chat`, `embedding`, `rerank`, `transcription`, `speech`, `image`, `decision`, `completion` | `completion` for a GitHub Copilot completion model (`ModelDTO.CompletionOnly`, listed only under `?flavors=all`), else the first specialised capability of the row, else `chat` (`modelKind`); a local FIM model stays `chat`. Every row carries `api` and `native_api` whatever its kind (an image-only local model reports `chat_completions`), so clients filter on `kind`. |
 | `capabilities.reasoning` | boolean | True when the row has reasoning levels (§9.2). |
+| `capabilities.fim` | boolean | True when `POST /v1/completions` can serve the name (§3.12); `/v1/models` only, folded fail-closed over the name's offerable backends (`routing.SatisfiesFIM`, `portal.ModelDTO.FIM`). A `fim` row also has `completions` appended to `api`. |
 
 **The native wire comes from the dispatch target, not from the served
 flavors.** The served flavors are `{openai, anthropic}` for almost every vendor
@@ -5128,6 +5215,7 @@ stateless: VS Code's Custom Endpoint is configured with
 | The six JSON inference endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/images/generations`, `/v1/audio/speech`) | `readRawJSONUnlimited` | none — a large base64-encoded multimodal payload is read in full (a speech body is a short JSON object, read the same way) |
 | The image edit endpoint (`/v1/images/edits`), whose body is `multipart/form-data` | `readImageEditBody` (`internal/gateway/images_edit_handler.go`; `readRawJSONLimit` would refuse anything but one JSON value) | `OP_AI_GATEWAY_MAX_IMAGE_EDIT_BODY_BYTES`, default 32 MiB: a declared `Content-Length` over it is refused without a read, an undeclared body is stopped by `http.MaxBytesReader`, both `413 request.body_too_large` |
 | The audio transcription endpoint (`/v1/audio/transcriptions`, and its one-shot `/details` route, one handler), whose body is `multipart/form-data` | `readTranscriptionBody` (`internal/gateway/transcription_handler.go`; the same reasoning) | `OP_AI_GATEWAY_MAX_AUDIO_TRANSCRIPTION_BODY_BYTES`, default 32 MiB, a variable of its own, independent of the image-edit one: the same two refusals, both `413 request.body_too_large`; the same value also bounds the **response** the relay buffers (§3.7) |
+| The FIM completions endpoint (`/v1/completions`) | `readRawJSONLimit` | a fixed 32 MiB (`completionsBodyLimit`, no setting): an over-cap body is `413 request.body_too_large`; the same bound caps the upstream answer the gateway buffers (§3.12) |
 | The System One endpoint (`/v1/systemone`) | `readRawJSONLimit` | `OP_AI_GATEWAY_MAX_DECISIONS_BODY_BYTES`, default 32 MiB, the agent router's JSON buffer: an over-cap body is `413 request.body_too_large` (§3.9) |
 | The portal chat documents (`POST /api/portal/chats`, `PUT /api/portal/chats/{id}`, `POST /api/portal/chats/{id}/runs`) | `readRawJSONLimit` | `portal.MaxChatRequestBytes` = 5 MiB (the 4 MiB content cap plus the JSON envelope); the bundled nginx allows the same on `/api/portal/chats` |
 | Everything else (control plane: `/api/portal/*`, `/api/admin/*`, `/api/system/*`) | `readRawJSON` | `maxJSONBodyBytes` = 1 MiB (`http.MaxBytesReader`) |
@@ -6362,6 +6450,12 @@ Every inference error response uses the gateway-wide envelope
 | `images.upstream_error` | the upstream's own status | a non-2xx `sd-server` body normalised into the OpenAI error object; `type` and `code` are the **gateway's**, never the backend's (§3.4) — an edit relays it the same way |
 | `systemone.model_required` | 400 | `validateSystemOneRequest` (§3.9): `model` absent, not a string, or blank |
 | `systemone.questions_required` | 400 | `validateSystemOneRequest` (§3.9): `questions` absent, not an object, or `{}` |
+| `completions.model_required` | 400 | `model` missing, blank or not a string (`compat.ParseCompletionsRequest`, §3.12) |
+| `completions.prompt_required` | 400 | `prompt` missing, `null` or not a string, OpenAI's array and token-list prompts included (§3.12) |
+| `completions.suffix_invalid` | 400 | `suffix` is neither a string nor `null` (§3.12) |
+| `completions.stream_unsupported` | 400 | `stream` present and neither `false` nor `null`: `/v1/completions` never streams (§3.12) |
+| `completions.upstream_error` | the upstream's own status for a non-2xx; 502 for an answer the gateway cannot read, translate or buffer | the FIM upstream failed or answered something the translator cannot read (§3.12) |
+| `mapping.fim_unsupported_kind` | 400 | a manual `fim: yes` on a mapping whose effective kind is not `llama_cpp`, `llama_swap` or `ollama` (portal write path, not an inference error; §3.12) |
 | `systemone.stream_unsupported` | 400 | `validateSystemOneRequest` (§3.9): `stream` present and neither `false` nor `null` (System One has no streaming) |
 | `decisions.model_required` / `decisions.questions_required` / `decisions.stream_unsupported` | 400 | `validateDecisionsRequest` (§3.10): `model` absent, not a string or blank; `questions` absent, not an array or empty; `stream` present and neither `false` nor `null` |
 | `decisions.input_unsupported` / `decisions.question_invalid` | 400 | the translate route's request translation (§3.10 item 5) refused an `input` or an instruction it cannot express (a non-user role, an item type other than `message`, an image that is not a `data:` URL, any other part type) or a malformed question (unknown type, no choices or levels, a choice value that is not a non-empty string or boolean, a choice description that is not a string, colliding choice keys); an empty `input` array, or messages that carry no parts at all (empty `content` arrays), is refused `input carries no content` (not `input: ""`); nothing was sent upstream. Once a target is resolved, the refusal's usage row carries it (§3.9 item 11, *Refusal rows*) |

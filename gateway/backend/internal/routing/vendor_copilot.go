@@ -29,6 +29,14 @@ const (
 	CopilotEndpointImagesEdits       = "/v1/images/edits"
 )
 
+// CopilotEndpointCompletions is the marker endpoint a Copilot completion
+// model (capabilities.type "completion", ghost text) is stored with: a literal
+// copy of vendorauth.CopilotEndpointCompletions, pinned by the same portal
+// test. It is not one of the servable chat endpoints above: the row is served
+// only on the gateway's POST /v1/completions, by the proxy host's
+// /v1/engines/{model}/completions. REVERSE-ENGINEERED / VERIFY-LIVE.
+const CopilotEndpointCompletions = "/v1/completions"
+
 // CopilotStaticHeaders is the five static Copilot request headers at their
 // default versions: a literal copy of vendorauth.CopilotHeaders{}.Static()
 // (routing cannot import vendorauth; a portal test pins the copy). The
@@ -128,6 +136,46 @@ func copilotImageTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavo
 	t.Provider = ProviderVendorOpenAI
 	t.OpenAIPathPrefix = OpenAIPathPrefixNone
 	t.APIFlavors = []string{APIFlavorOpenAIImages}
+	return t, true
+}
+
+// IsVendorCompletionModel reports whether model row m of vendor account acc
+// is a fill-in-the-middle (ghost text) model the gateway's POST
+// /v1/completions may be routed to on the vendor path: a GitHub Copilot row
+// stored with the marker endpoint CopilotEndpointCompletions. No other vendor
+// account serves FIM. It is the one rule the resolver (copilotCompletionsTarget)
+// and the listing's completion rows share. REVERSE-ENGINEERED / VERIFY-LIVE.
+func IsVendorCompletionModel(acc VendorAccount, m VendorAccountModel) bool {
+	return IsCopilotVendor(acc.Vendor) && slices.Contains(m.Endpoints, CopilotEndpointCompletions)
+}
+
+// isVendorCompletionsRequest reports whether req is a fill-in-the-middle
+// request the vendor path may serve: the coarse openai flavor (POST
+// /v1/completions folds to it) with exactly the fim requirement, which only
+// that route carries. Any other list stays self-hosted.
+func isVendorCompletionsRequest(req inference.Request, apiFlavor string) bool {
+	return apiFlavor == APIFlavorOpenAI &&
+		len(req.RequiredCapabilities) == 1 &&
+		req.RequiredCapabilities[0] == CapabilityFIM
+}
+
+// copilotCompletionsTarget builds the dispatch target of a Copilot completion
+// row for a fill-in-the-middle request: the OpenAI-compatible client with no
+// path prefix (the path is absolute, /v1/engines/{model}/completions, chosen
+// by the gateway's completions handler), the openai flavor and the
+// CopilotCompletions mark, by which the gateway sends it to the account's
+// proxy host with Openai-Intent copilot-ghost. ok is false for any row that is
+// not a Copilot completion row (IsVendorCompletionModel).
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+func copilotCompletionsTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor string) (Target, bool) {
+	if !IsVendorCompletionModel(acc, m) {
+		return Target{}, false
+	}
+	t := copilotCommonTarget(acc, m, model, apiFlavor)
+	t.Provider = ProviderVendorOpenAI
+	t.OpenAIPathPrefix = OpenAIPathPrefixNone
+	t.APIFlavors = []string{APIFlavorOpenAI}
+	t.CopilotCompletions = true
 	return t, true
 }
 

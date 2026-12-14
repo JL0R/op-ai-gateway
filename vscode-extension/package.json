@@ -1,8 +1,8 @@
 {
   "name": "op-ai-gateway",
   "displayName": "OP AI Gateway",
-  "description": "Use the models of your OP AI Gateway in GitHub Copilot Chat.",
-  "version": "0.3.0",
+  "description": "Use the models of your OP AI Gateway in GitHub Copilot Chat and for ghost text (inline completions).",
+  "version": "0.4.0",
   "publisher": "op-ai-gateway",
   "license": "AGPL-3.0-only",
   "repository": {
@@ -41,6 +41,10 @@
       {
         "command": "opAiGateway.refreshModels",
         "title": "OP AI Gateway: Refresh models"
+      },
+      {
+        "command": "opAiGateway.selectCompletionModel",
+        "title": "OP AI Gateway: Select completion model"
       }
     ],
     "configuration": {
@@ -50,6 +54,21 @@
           "type": "boolean",
           "default": true,
           "description": "Install new versions of this extension from the gateway automatically (checked on start and daily)."
+        },
+        "opAiGateway.completions.model": {
+          "type": "string",
+          "default": "",
+          "description": "Gateway model id used for ghost text (inline completions). Empty turns ghost text off. Use \"OP AI Gateway: Select completion model\" to pick one."
+        },
+        "opAiGateway.completions.enable": {
+          "type": "object",
+          "default": {
+            "*": true,
+            "plaintext": false,
+            "markdown": false,
+            "scminput": false
+          },
+          "description": "Per-language switch for ghost text, keyed by language id; \"*\" is the fallback (same shape as github.copilot.enable)."
         }
       }
     }

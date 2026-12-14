@@ -71,6 +71,7 @@ var benchmarkOmits = map[string]bool{
 	"OpenAIPathPrefix":            true, // a benchmark measures self-hosted servers on the default /v1 path
 	"VendorDecisionModel":         true, // a benchmark never runs against a vendor account, let alone a decision request
 	"VendorSystemOneModel":        true, // a benchmark never runs against a vendor account, let alone a decision request
+	"CopilotCompletions":          true, // a benchmark never runs against a vendor account, let alone a FIM request
 	"DecisionEmulated":            true, // a benchmark never runs against a vendor account, let alone an emulated decision request
 }
 

@@ -1164,3 +1164,86 @@ func TestUpdateMappingTwoKeysForOneCapabilityAreRejected(t *testing.T) {
 		t.Fatalf("mtp row after the decoded repeated key = %+v, want yes/manual (the decoder's surviving value)", got)
 	}
 }
+
+// TestUpdateMappingFIMYesRefusedOnUnsupportedKind pins the fim write check:
+// "yes" is stored only on a mapping whose effective kind serves FIM
+// (llama_cpp, llama_swap, ollama, or a server_agent whose spec is one of
+// them), "no" and "" are accepted everywhere, and a refusal stores nothing.
+func TestUpdateMappingFIMYesRefusedOnUnsupportedKind(t *testing.T) {
+	ctx := context.Background()
+	fimVerdict := func(f reasoningTestFixture, mappingID string) string {
+		rows, err := f.routes.MappingCapabilities(ctx, mappingID)
+		if err != nil {
+			t.Fatalf("MappingCapabilities: %v", err)
+		}
+		return routing.CapabilityRowsByName(rows)[routing.CapabilityFIM].Verdict
+	}
+	update := func(f reasoningTestFixture, mappingID, verdict string) error {
+		_, err := f.svc.UpdateMapping(ctx, ownerToken(), mappingID, UpdateMappingRequest{
+			CapabilityVerdicts: map[string]string{routing.CapabilityFIM: verdict},
+		})
+		return err
+	}
+
+	for _, appType := range []string{routing.ProviderLlamaCPP, routing.ProviderLlamaSwap, routing.ProviderOllama} {
+		t.Run("serves "+appType, func(t *testing.T) {
+			f := newReasoningTestFixture(t, appType)
+			dto := f.createMapping(t, "g", nil)
+			if err := update(f, dto.ID, routing.CapabilityYes); err != nil {
+				t.Fatalf("fim yes: %v", err)
+			}
+			if got := fimVerdict(f, dto.ID); got != routing.CapabilityYes {
+				t.Fatalf("stored fim = %q, want yes", got)
+			}
+		})
+	}
+
+	for _, appType := range []string{routing.ProviderVLLM, routing.ProviderServerAgent} {
+		t.Run("refuses "+appType, func(t *testing.T) {
+			f := newReasoningTestFixture(t, appType)
+			dto := f.createMapping(t, "g", nil)
+			if err := update(f, dto.ID, routing.CapabilityYes); !errors.Is(err, ErrMappingFIMUnsupportedKind) {
+				t.Fatalf("fim yes err = %v, want ErrMappingFIMUnsupportedKind", err)
+			}
+			if got := fimVerdict(f, dto.ID); got != "" {
+				t.Fatalf("a refused fim yes stored %q", got)
+			}
+			if err := update(f, dto.ID, routing.CapabilityNo); err != nil {
+				t.Fatalf("fim no must be accepted on %s: %v", appType, err)
+			}
+			if got := fimVerdict(f, dto.ID); got != routing.CapabilityNo {
+				t.Fatalf("stored fim = %q, want no", got)
+			}
+			if err := update(f, dto.ID, ""); err != nil {
+				t.Fatalf("fim reset must be accepted on %s: %v", appType, err)
+			}
+			if got := fimVerdict(f, dto.ID); got != "" {
+				t.Fatalf("fim after reset = %q, want unset", got)
+			}
+		})
+	}
+
+	// A create states the verdict on the application's kind.
+	f := newReasoningTestFixture(t, routing.ProviderVLLM)
+	_, err := f.svc.CreateMapping(ctx, ownerToken(), f.appID, CreateMappingRequest{
+		GatewayModelName: "g", AppModelName: "a", CapabilityVerdicts: map[string]string{routing.CapabilityFIM: routing.CapabilityYes},
+	})
+	if !errors.Is(err, ErrMappingFIMUnsupportedKind) {
+		t.Fatalf("create fim yes on vllm err = %v, want ErrMappingFIMUnsupportedKind", err)
+	}
+
+	// A server_agent mapping whose runtime spec is llama_cpp serves FIM.
+	f = newReasoningTestFixture(t, routing.ProviderServerAgent)
+	dto := f.createMapping(t, "agent-llama", nil)
+	if err := f.routes.UpsertRuntimeSpec(ctx, routing.RuntimeSpec{
+		ID: "spec_agent_llama", MappingID: dto.ID, Type: string(routing.RuntimeSpecTypeLlamaCpp), Binary: "/opt/llama-server",
+	}); err != nil {
+		t.Fatalf("UpsertRuntimeSpec: %v", err)
+	}
+	if err := update(f, dto.ID, routing.CapabilityYes); err != nil {
+		t.Fatalf("fim yes on a llama_cpp-spec server_agent mapping: %v", err)
+	}
+	if got := fimVerdict(f, dto.ID); got != routing.CapabilityYes {
+		t.Fatalf("stored fim = %q, want yes", got)
+	}
+}

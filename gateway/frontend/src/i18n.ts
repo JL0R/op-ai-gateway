@@ -1260,6 +1260,9 @@ const de = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unbekannt = kein Urteil hinterlegt. Das Gateway erkennt Realtime-Modelle nicht selbst. /v1/realtime leitet ein Modell nur weiter, wenn hier Ja steht, auf einem sglang_omni-Server, der mit --enable-realtime gestartet wurde und dessen Agent mindestens 0.20.0 ist.',
+  mappingFimCapable: 'Code-Vervollständigung (FIM)',
+  mappingFimCapableUnknownHint:
+    'Unbekannt = kein Urteil hinterlegt; das Modell wird für Ghost-Text (Inline-Vervollständigung in VS Code über /v1/completions) nicht angeboten. Bei einem Ollama-Modell, das der Agent startet, wird die Fähigkeit automatisch erkannt. Überall sonst setze es auf Ja, wenn das Modell Fill-in-the-Middle beherrscht; das ist nur auf llama.cpp, llama-swap und Ollama möglich.',
   // Reasoning-Stufen eines Mappings (llama.cpp, vLLM, llama-swap, Strata):
   // automatisch aus /props erkannt, für Strata eingebaut, oder vom Betreiber
   // festgelegt.
@@ -3237,7 +3240,7 @@ const de = {
     `macOS blockiert im Browser geladene, nicht signierte Programme (Gatekeeper). Daher den Terminal-Befehl oben verwenden – curl setzt kein Quarantäne-Attribut. Wurde die Datei doch im Browser geladen: Der Browser speichert sie nicht ausführbar, daher im Terminal im Download-Ordner \`chmod +x ${file}\` ausführen, dann \`xattr -d com.apple.quarantine ${file}\` ausführen oder nach dem ersten Startversuch in den Systemeinstellungen unter Datenschutz & Sicherheit „Dennoch öffnen“ wählen.`,
   connectHeading: 'Anwendungen anbinden',
   connectIntro:
-    'gateway-connect verbindet Claude Desktop, Claude Code und Codex mit diesem Gateway. Der Terminal-Befehl lädt Programm und gateway-connect.json herunter und startet es; alternativ beides im Browser herunterladen.',
+    'gateway-connect verbindet Claude Desktop, Claude Code, Codex, die GitHub Copilot CLI, VS Code (Copilot Chat und Agent-Modus; Ghost Text mit der OP-AI-Gateway-Erweiterung) und die GitHub-Copilot-App (Einrichtung nach Anleitung) mit diesem Gateway. Der Terminal-Befehl lädt Programm und gateway-connect.json herunter und startet es; alternativ beides im Browser herunterladen.',
   connectEmpty: 'Noch nicht gebaut. Deploy mit BUILD_AGENTS=true ausführen.',
   connectDownloadProgram: 'Programm herunterladen',
   connectDownloadConfig: 'Konfiguration herunterladen',
@@ -6619,6 +6622,9 @@ const en: PortalMessages = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unknown = no verdict on file. Nothing detects realtime models; /v1/realtime routes a model only when this is Yes, on an sglang_omni server started with --enable-realtime whose agent is 0.20.0 or later.',
+  mappingFimCapable: 'Code completion (FIM)',
+  mappingFimCapableUnknownHint:
+    'Unknown = no verdict on file; the model is not offered for ghost text (inline completion in VS Code via /v1/completions). It is detected automatically for an Ollama model the agent launches. Anywhere else, set it to Yes when the model supports fill-in-the-middle; this is only possible on llama.cpp, llama-swap and Ollama.',
   mappingReasoning: 'Reasoning levels',
   mappingReasoningModeAuto: 'automatic',
   mappingReasoningModeLevels: 'set levels',
@@ -8459,7 +8465,7 @@ const en: PortalMessages = {
     `macOS blocks unsigned programs downloaded in the browser (Gatekeeper). Use the terminal command above instead – curl sets no quarantine attribute. If you downloaded the file in the browser anyway: the browser does not save it as executable, so run \`chmod +x ${file}\` in a terminal in the download folder, then run \`xattr -d com.apple.quarantine ${file}\` or, after the first launch attempt, choose "Open Anyway" under System Settings → Privacy & Security.`,
   connectHeading: 'Connect applications',
   connectIntro:
-    'gateway-connect connects Claude Desktop, Claude Code and Codex to this gateway. The terminal command downloads the program and gateway-connect.json and starts it; alternatively download both in the browser.',
+    'gateway-connect connects Claude Desktop, Claude Code, Codex, the GitHub Copilot CLI, VS Code (Copilot Chat and agent mode; ghost text with the OP AI Gateway extension) and the GitHub Copilot app (set up by following printed steps) to this gateway. The terminal command downloads the program and gateway-connect.json and starts it; alternatively download both in the browser.',
   connectEmpty: 'Not built yet. Deploy with BUILD_AGENTS=true.',
   connectDownloadProgram: 'Download program',
   connectDownloadConfig: 'Download configuration',

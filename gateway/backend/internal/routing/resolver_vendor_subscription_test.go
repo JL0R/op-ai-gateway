@@ -343,6 +343,7 @@ var vendorSubscriptionTargetMayBeZero = map[string]bool{
 	"DecisionsMode":               true, // a subscription target never serves the decision endpoints
 	"VendorDecisionModel":         true, // a subscription account serves no decision model (IsVendorDecisionModel)
 	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
+	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // a subscription target serves decisions only by emulation (#380), never on these chat shapes
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"SystemOneMode":               true, // a subscription target never serves the decision endpoints
@@ -370,6 +371,7 @@ var vendorSubscriptionOpenAITargetMayBeZero = map[string]bool{
 	"DecisionsMode":               true, // a subscription target never serves the decision endpoints
 	"VendorDecisionModel":         true, // a subscription account serves no decision model (IsVendorDecisionModel)
 	"VendorSystemOneModel":        true, // only a Copilot decision row answers System One natively (IsVendorSystemOneModel)
+	"CopilotCompletions":          true, // only a Copilot completion row's target sets it (copilotCompletionsTarget)
 	"DecisionEmulated":            true, // a subscription target serves decisions only by emulation (#380), never on these chat shapes
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"SystemOneMode":               true, // a subscription target never serves the decision endpoints

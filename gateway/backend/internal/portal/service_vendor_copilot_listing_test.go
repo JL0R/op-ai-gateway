@@ -21,6 +21,9 @@ func TestCopilotRoutingCopiesMatchVendorauth(t *testing.T) {
 	if !slices.Equal(got, vendorauth.CopilotServableEndpoints) {
 		t.Errorf("routing endpoints %v != vendorauth %v", got, vendorauth.CopilotServableEndpoints)
 	}
+	if routing.CopilotEndpointCompletions != vendorauth.CopilotEndpointCompletions {
+		t.Errorf("routing completions marker %q != vendorauth %q", routing.CopilotEndpointCompletions, vendorauth.CopilotEndpointCompletions)
+	}
 	want := vendorauth.CopilotHeaders{}.Static()
 	have := routing.CopilotStaticHeaders()
 	if len(have) != len(want) {
@@ -214,5 +217,39 @@ func TestCopilotImageListing(t *testing.T) {
 		if _, ok := off.Callable["gpt-image-1"]; ok {
 			t.Error("the OpenAI api-key account's row is callable for images")
 		}
+	}
+}
+
+// TestVendorCompletionRows: a Copilot completion row becomes a completion row
+// (no flavor, fim, CompletionOnly) of ModelsResponse.Completions only, never a
+// flavor of the listing; a completion name the listing already carries (a
+// chat row of the same name) stays that chat row only.
+func TestVendorCompletionRows(t *testing.T) {
+	acc := routing.VendorAccount{ID: "acc_cop", Vendor: routing.VendorGitHubCopilot, AuthType: routing.VendorAuthSubscription, Status: routing.VendorAccountStatusActive}
+	l := vendorListing{flavors: map[string]map[string]struct{}{}, decisionOpenAI: map[string]bool{}, image: map[string]bool{}, imageEdit: map[string]bool{}, wires: map[string][]string{}, completion: map[string]bool{}}
+	for _, m := range []routing.VendorAccountModel{
+		{GatewayModel: "gpt-41-copilot", UpstreamModel: "gpt-41-copilot", Endpoints: []string{routing.CopilotEndpointCompletions}},
+		{GatewayModel: "shared", UpstreamModel: "shared", Endpoints: []string{routing.CopilotEndpointCompletions}},
+		{GatewayModel: "chat", UpstreamModel: "chat", Endpoints: []string{routing.CopilotEndpointChat}},
+	} {
+		l.addModel(acc, m, userPrincipal(grantOwner))
+	}
+	if _, listed := l.flavors["gpt-41-copilot"]; listed || len(l.wires["gpt-41-copilot"]) != 0 {
+		t.Fatal("a completion row was listed under a flavor")
+	}
+	flavors := map[string]map[string]struct{}{"chat": {routing.APIFlavorOpenAI: {}}, "shared": {routing.APIFlavorOpenAI: {}}}
+	rows := vendorCompletionRows(l, flavors)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want only gpt-41-copilot", rows)
+	}
+	r := rows[0]
+	if r.ID != "gpt-41-copilot" || !r.FIM || !r.CompletionOnly || len(r.Flavors) != 0 || r.Flavors == nil || r.Visibility != "shown" {
+		t.Fatalf("row = %+v", r)
+	}
+	other := routing.VendorAccount{ID: "acc_oai", Vendor: routing.VendorOpenAI, AuthType: routing.VendorAuthAPIKey, Status: routing.VendorAccountStatusActive}
+	l2 := vendorListing{flavors: map[string]map[string]struct{}{}, decisionOpenAI: map[string]bool{}, image: map[string]bool{}, imageEdit: map[string]bool{}, wires: map[string][]string{}, completion: map[string]bool{}}
+	l2.addModel(other, routing.VendorAccountModel{GatewayModel: "x", UpstreamModel: "x", Endpoints: []string{routing.CopilotEndpointCompletions}}, userPrincipal(grantOwner))
+	if len(l2.completion) != 0 {
+		t.Fatal("a non-Copilot row became a completion row")
 	}
 }

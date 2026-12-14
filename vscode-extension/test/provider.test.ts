@@ -5,11 +5,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { GatewayClient, type GatewayModel } from '../src/gatewayClient';
 import {
   GatewayChatProvider,
-  bodyLines,
   toModelInfo,
   type PartClasses,
   type ProviderDeps,
 } from '../src/provider';
+import { bodyLines } from '../src/wires/common';
 import { PNG, PNG_B64, fixture, model } from './wires/helpers';
 
 const TOKEN = 'tok-secret-123';
@@ -204,6 +204,21 @@ describe('GatewayChatProvider model list', () => {
     expect(provider.setModels([model({ id: 'a' })])).toBe(false);
     expect(provider.setModels([model({ id: 'a', wire: 'responses' })])).toBe(true);
     expect(provider.provideLanguageModelChatInformation().map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('provider lists chat rows only', () => {
+    const { provider } = setup(sse('').f, []);
+    expect(
+      provider.setModels([
+        model({ id: 'a' }),
+        model({ id: 'ghost', kind: 'completion', fim: true }),
+      ]),
+    ).toBe(true);
+    expect(provider.provideLanguageModelChatInformation().map((i) => i.id)).toEqual(['a']);
+    // A completion-only change does not count as a chat list change.
+    expect(
+      provider.setModels([model({ id: 'a' }), model({ id: 'other', kind: 'completion' })]),
+    ).toBe(false);
   });
 });
 

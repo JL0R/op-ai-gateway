@@ -16900,6 +16900,10 @@ VS Code's settings are not contracts, as for the other targets.
 declares an Effort Level setting per model and forwards the chosen level on the model's wire;
 the extension no longer leaves the effort to the backend in every case.
 
+**Amended by [ADR-149](#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off) (ghost text).** The Extension mode serves ghost text from a gateway model and is
+the recommended VS Code mode; BYOK stays chat only. Both modes switch Copilot's own completions and
+next edit suggestions off.
+
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.5](05-building-block-view.md#55-level-2--gateway-connect-components),
 [Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
@@ -16972,6 +16976,143 @@ Copilot agent harness offers only the levels it knows (`off` is not among them i
 and picks its own level for a model without a default. The schema and option fields are a VS Code
 proposal and may change; the behaviour above was checked live against VS Code 1.150 and a
 loopback stub.
+
+→ [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
+[Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
+[gateway-connect user guide](../../gateway-connect/README.md).
+
+## ADR-149 — VS Code ghost text comes from a gateway model: FIM over a capability-gated `/v1/completions`, a chat prompt in the extension, or Copilot's completion model through the Copilot vendor; gateway-connect switches Copilot's own completions off
+
+**Context:** [ADR-147](#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it) left inline completions ("ghost text") out of scope, so a user signed
+in to GitHub gets Copilot's completions straight from GitHub and a signed-out user gets none. The
+goal is ghost text from a gateway model the user picks, attributed to the gateway token, with
+nothing reaching GitHub by accident. Verified 2026-12-14 against VS Code 1.150 and the bundled
+Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the bundled code:
+
+- Copilot's completions and next edit suggestions (NES) cannot be pointed at another endpoint by an
+  external user: the URL settings (`github.copilot.advanced.debug.overrideProxyUrl`,
+  `internal.completionsUrl`, `github.copilot.chat.advanced.inlineEdits.xtabProvider.url`/`.apiKey`)
+  are flagged `valueIgnoredForExternals`, and BYOK models serve chat only.
+- Signed out of GitHub, the built-in Copilot extension does not activate, also with a Custom
+  Endpoint group configured, so it sends no completion requests.
+- Signed in, Copilot's inline provider returns nothing when the language's entry in
+  `github.copilot.enable` (else `"*"`) is `false` and `github.copilot.nextEditSuggestions.enabled`
+  is `false`. This is read from the bundle, not run, because running it needs a GitHub account.
+- A third-party `InlineCompletionItemProvider` (stable API, the 1.104 floor is enough) shows ghost
+  text next to the built-in Copilot.
+- VS Code calls the provider on every keystroke and cancels the previous call's token on the next
+  one; the core has no debounce. With a 200 ms provider-side wait, 13 keys typed at 150 ms
+  intervals produced one upstream request.
+- Signed in, Copilot's ghost text is a FIM call in OpenAI's legacy completions shape (`prompt`,
+  `suffix`, `max_tokens`, `temperature`, `top_p`, `n`, `stop`, `stream`, `extra`) to
+  `<proxy>/v1/engines/<model>/completions`, with header `Openai-Intent: copilot-ghost`; `<proxy>` is
+  the token exchange's `endpoints.proxy`. Completion models are the entries of Copilot's `/models`
+  with `capabilities.type: "completion"`.
+- The gateway has no completion route, the model listing does not say which models can do FIM, and
+  the Copilot vendor ([ADR-145](#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored)) keeps only chat, decision and image models and stores only
+  `endpoints.api`.
+
+**Decision:**
+
+- **Split by path, chosen per user by the completion model.** `opAiGateway.completions.model`
+  (default `""` = off, so no tokens are spent unasked) names a gateway model. A model with
+  `capabilities.fim` is called for FIM on `POST /v1/completions`; any other model is called by the
+  extension with a chat prompt on the model's native wire (`pickWire`). BYOK stays a chat-only mode;
+  the Extension mode carries ghost text and becomes the recommended VS Code mode.
+- **`POST /v1/completions`** (also `/openai/v1/completions`, described in [Compatibility & Inference §3.12](cross-cutting/compatibility-and-inference.md#312-fim-completions) and the [HTTP API Surface](reference/api-surface.md)) is a pure FIM relay, bearer-only like
+  `/v1/decisions`, scope `gateway:use` | `llm:invoke`, body capped at 32 MiB. It accepts a subset of
+  OpenAI's legacy shape: `model` and `prompt` (a string) required, `suffix`, `max_tokens`,
+  `temperature`, `top_p`, `stop`; unknown fields are ignored, not forwarded. `stream: true` is
+  refused (`400 completions.stream_unsupported`): the route never streams to the client. Errors:
+  `completions.model_required`, `completions.prompt_required`, `completions.suffix_invalid`,
+  `completions.upstream_error`.
+- **Capability verdict `fim`** ([Data Model](reference/data-model.md), [§3.12](cross-cutting/compatibility-and-inference.md#312-fim-completions) item 4), a manual-only gate like `realtime`. The request carries `fim`, so
+  only a mapping with a `fim: yes` verdict is a candidate, and only when its effective kind is
+  `llama_cpp`, `llama_swap` or `ollama` (directly or as an agent-launched runtime spec); otherwise
+  `404 routing.model_not_capable` (`routing.no_model_route` for an unknown name). A `yes` on any
+  other effective kind is refused on the mapping (`mapping.fim_unsupported_kind`). An agent-launched
+  Ollama child whose `ollama_api_show` probe reports `insert` satisfies `fim` unless a manual
+  `fim: no` row opts it out; direct Ollama applications and llama.cpp have no probe signal and stay
+  manual. No agent change.
+- **Dispatch per kind.** `llama_cpp` and `llama_swap`: `POST /infill` (`input_prefix` = prompt,
+  `input_suffix` = suffix, `n_predict`, `temperature`, `top_p`, `stop`, `stream: false`; llama-swap
+  also gets `model`). `ollama`: `POST /api/generate` with `suffix`, `stream: false` and the sampling
+  fields under `options`. The answer is OpenAI's `text_completion` (`choices[0].text`,
+  `finish_reason` `stop` or `length`, `usage`), `model` being the requested name. One usage row
+  per call with `provider_path` `/infill` or `/api/generate` and the upstream's token counts. The
+  coarse flavor stays `openai`; the capability gate alone narrows candidates, and requests with a
+  required capability stay off vendor accounts except for the Copilot case below.
+- **Listing** ([§9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients)). `/v1/models` gains `capabilities.fim` (boolean), folded fail-closed over the name's
+  offerable backends, and every row with it gets `completions` in `api`. A local FIM model keeps
+  `kind: "chat"`; `native_api` is unchanged. The LM Studio listing does not get the key.
+- **Copilot's completion models through the Copilot vendor** ([External Vendor Accounts §4.8](cross-cutting/external-vendor-accounts.md#48-github-copilot)). The token exchange also keeps
+  `endpoints.proxy`, validated as strictly as the API host (https, no userinfo, port, path, query
+  or fragment; host `proxy.githubcopilot.com`, `proxy.<label>.githubcopilot.com` or
+  `copilot-proxy.githubusercontent.com`); an unacceptable or absent proxy disables completions for
+  the account (no default is assumed, no bearer leaves) and does not fail chat. Discovery keeps
+  enabled `capabilities.type: "completion"` models as vendor rows of kind `completion` with `fim`.
+  A `[fim]` request is eligible on a Copilot vendor account for them (vendor-first and fallback
+  modes as for chat; other vendors stay excluded) and is dispatched as
+  `POST <proxy>/v1/engines/<model>/completions` with the Copilot bearer, the static Copilot headers
+  and `Openai-Intent: copilot-ghost`; the proxy only streams, so the gateway collects the SSE into
+  the one JSON answer. These rows appear only in `/v1/models?flavors=all`, with `kind: "completion"`;
+  the default listing is unchanged, and chat readers skip non-chat kinds already. On paid Copilot
+  plans code completions do not consume premium requests.
+- **Amended after the live check (2026-12-14):** the proxy refuses `stream: false`, so the gateway sends `stream: true` upstream and buffers the SSE into the one JSON answer, and an account whose `/models` names no completion model (what the live list does) gets `gpt-41-copilot` stored as its completion model, as VS Code's own Copilot falls back to it (REVERSE-ENGINEERED / VERIFY-LIVE).
+- **Extension** ([Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension)). An inline completion provider (stable API) waits 250 ms after each call and
+  returns nothing when cancelled meanwhile, aborts the in-flight fetch on cancellation, and keeps at
+  most one request in flight; explicit triggers skip the debounce; a small cache answers
+  typing-through. Context is the document only: prefix up to 6000 and suffix up to 2000 characters,
+  cut at line boundaries. A cursor after text on its line gives a single line, a blank line up to
+  `max_tokens` (128 FIM, 256 chat) stopping at a blank line. The chat path uses a fixed
+  code-completion system prompt, no tools, the model's lowest effort, and strips fences and a
+  repeated prefix line. Both paths drop empty results, trim trailing whitespace and cut text that
+  duplicates what follows the cursor. A command picks the completion model (off, FIM models, then
+  chat models) and a status bar item shows it. Failures go to the output channel and the status bar
+  at most once a minute per message, never to a notification; a 401 of the gateway itself offers
+  the existing sign-in, while an upstream 401 or 403 the gateway relays as
+  `completions.upstream_error` is an ordinary failure.
+  `opAiGateway.completions.enable` is a per-language switch (default on, except `plaintext`,
+  `markdown`, `scminput`).
+- **gateway-connect switches Copilot's own completions off in both VS Code modes** ([§5.5](05-building-block-view.md#55-level-2--gateway-connect-components)). Two more
+  managed keys with recorded previous values: `github.copilot.enable` → `{"*": false}` (the whole
+  object, so no language entry turns it back on) and `github.copilot.nextEditSuggestions.enabled`
+  → `false`. `off` restores them; a mode switch keeps them; `status` warns while either differs;
+  `update` and `on` take them over for existing installations, and `update` while the gateway is on
+  sets them back even when the user switched them on again (the recorded previous value stays, so
+  `off` still restores it). The extension writes no Copilot
+  setting, so two writers never disagree; its direct-Copilot guard names the keys while they are
+  still on.
+
+**Rejected:**
+
+- **The gateway emulates FIM over chat for every model** (one API for other FIM clients as well).
+  A much larger gateway part (an emulation mode, prompt logic, tests per upstream kind), and the
+  emulated calls would be billed as completions though a chat model ran. The extension already
+  speaks every native wire and ships prompt changes with each gateway build.
+- **Chat prompt only, FIM later.** The fastest route, but the owner of the deployment wants both.
+- **Redirecting Copilot's completion URL** to the gateway. The URL settings are ignored for
+  external users, and impersonating GitHub's API stays rejected
+  ([ADR-147](#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it)).
+- **Ghost text in BYOK mode**: BYOK models serve chat only. Whether to remove BYOK is a separate
+  decision.
+- **FIM for vLLM, SGLang, TGI, LiteLLM, custom targets and other vendors**: they need a per-model
+  FIM template or have no FIM API. Also out: next edit suggestions, streaming on `/v1/completions`,
+  and neighbouring-file context.
+
+**Consequence** (the open risk is in [Risks §11.1](11-risks-and-technical-debt.md#111-operational-risks)): ghost text is off until a user picks a model, and a chat model is slower than a
+FIM one. FIM works only on mappings someone marked `fim: yes` (or an agent-launched Ollama child
+that reports insert support) and on Copilot's completion models. That Copilot stays silent while
+signed in with the two settings off is read from the bundle, not run; until gateway-connect has
+written them, a signed-in user still gets GitHub's completions. That llama-swap proxies
+`POST /infill` (picking the model from the JSON body's `model`) is read from its source (its list
+of model-dispatched JSON routes and its README), not from a live run; llama.cpp `/infill` is
+covered by stub tests only. The Copilot
+completion path is reverse-engineered like the other Copilot paths and verified live only against
+a connected account; proxy behaviour (streaming only, usage fields) may change. FIM calls are
+recognisable in usage by their `provider_path`; chat-path ghost text looks like any chat call of
+the token, and a client or purpose column would be a separate gateway change. A request cancelled
+by typing on cancels the upstream call, and the row records what the gateway knew then.
 
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),

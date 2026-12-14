@@ -158,6 +158,7 @@ var portalMappingErrRows = []errRow{
 	{err: portal.ErrMappingCapabilityDuplicate, status: http.StatusBadRequest, code: "mapping.capability_duplicate", msg: "capability_verdicts must not contain two keys naming the same capability"},
 	{err: portal.ErrMappingCapabilityReserved, status: http.StatusBadRequest, code: "mapping.capability_reserved", msg: `capability_verdicts must not state "no" for "live_progress" nor any verdict for "speculation_observed"; an empty verdict still resets either`},
 	{err: portal.ErrMappingReasoningUnsupportedKind, status: http.StatusBadRequest, code: "mapping.reasoning_unsupported_kind", msg: "reasoning levels apply only to llama.cpp, vLLM, llama-swap and Strata mappings"},
+	{err: portal.ErrMappingFIMUnsupportedKind, status: http.StatusBadRequest, code: "mapping.fim_unsupported_kind", msg: "fim applies only to llama.cpp, llama-swap and Ollama mappings"},
 	{err: portal.ErrMappingGatewayNameConflict, status: http.StatusConflict, code: "mapping.gateway_name_conflict", msg: "mapping gateway model name already in use"},
 	{err: store.ErrNotFound, status: http.StatusNotFound, code: portal.CodeMappingNotFound, msg: msgMappingNotFound},
 }

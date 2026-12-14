@@ -2618,6 +2618,11 @@ func (s *Service) CreateMapping(ctx context.Context, principal auth.Token, appID
 	}
 	// A brand-new mapping has no runtime spec, so its kind is the
 	// application's (custom for a server_agent application).
+	if err := checkFIMVerdictKind(capIntents, func() (string, error) {
+		return routing.EffectiveMappingKind(app, routing.RuntimeSpec{}), nil
+	}); err != nil {
+		return ModelMappingDTO{}, err
+	}
 	reasoningIntent, err := normalizeMappingReasoning(req.Reasoning,
 		routing.EffectiveMappingKind(app, routing.RuntimeSpec{}), s.clock().UTC())
 	if err != nil {
@@ -2808,6 +2813,11 @@ func (s *Service) UpdateMapping(ctx context.Context, principal auth.Token, mappi
 		routing.CapabilityMTP:    req.IsMTP != nil,
 	})
 	if err != nil {
+		return ModelMappingDTO{}, err
+	}
+	if err := checkFIMVerdictKind(capIntents, func() (string, error) {
+		return s.mappingReasoningKind(ctx, app, mapping.ID)
+	}); err != nil {
 		return ModelMappingDTO{}, err
 	}
 	var reasoningIntent *mappingReasoningIntent

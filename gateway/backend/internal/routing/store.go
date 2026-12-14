@@ -32,7 +32,8 @@ const (
 	// server (sd-server). It shares the OpenAI-compatible provider client, so
 	// the images relay's native passthrough works; ProviderOllama is the one
 	// type that must NOT be borrowed for this, since it is bound to its own
-	// client which does not implement provider.NativeProxyClient.
+	// client, whose native relay serves only /v1/completions' /api/generate
+	// (provider.OllamaClient.ProxyNative refuses every other path).
 	ProviderStableDiffusionCpp = "stable_diffusion_cpp"
 	// ProviderAudioCpp is an OpenAI-compatible audio.cpp server
 	// (audiocpp_server) started and run by the operator, not launched by an
@@ -2000,6 +2001,27 @@ const (
 	// serves a session only through a server_agent whose agent declared
 	// realtime_proxy.
 	CapabilityRealtime = "realtime"
+
+	// CapabilityFIM means the model may be the target of POST /v1/completions,
+	// the fill-in-the-middle (prompt + suffix) route behind editor ghost text.
+	// It is orthogonal to chat: a model may answer chat and not FIM.
+	//
+	// The row is MANUAL by default: llama.cpp's /props carries no FIM field
+	// and the gateway reads no Ollama /api/show capabilities for a direct
+	// application, so an operator states it (fim:yes), and only on a mapping
+	// whose effective kind serves FIM (KindServesFIM). It is also DERIVED
+	// (SatisfiesFIM): an agent-launched Ollama child reports insert:yes from
+	// ollama_api_show (CapabilityOllamaInsert) when the model supports FIM,
+	// which satisfies fim unless a manual fim:no row opts the mapping out. An
+	// agent may not report fim itself: the gateway's agent ingest reserves the
+	// name, as it does realtime.
+	CapabilityFIM = "fim"
+
+	// CapabilityOllamaInsert is Ollama's own "insert" capability name (the
+	// /api/show capabilities list), the signal SatisfiesFIM derives fim from.
+	// Only a row from CapabilitySourceOllamaAPIShow counts: the name is not
+	// reserved, so a manual or foreign-sourced insert row is inert.
+	CapabilityOllamaInsert = "insert"
 
 	// CapabilityTranscriptionStreaming means the model can answer a STREAMED
 	// transcription: POST /v1/audio/transcriptions with stream=true. It refines

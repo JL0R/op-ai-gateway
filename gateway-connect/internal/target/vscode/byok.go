@@ -312,7 +312,9 @@ func loadLocal(env target.Env, o target.Options, setup bool) (localState, error)
 }
 
 // ownedEntries are the entries of the managed keys that hold what
-// gateway-connect sets for the models of group.
+// gateway-connect sets for the models of group. The Copilot keys' values
+// are generic, so with the state file missing they are claimed as the
+// gateway's own too.
 func ownedEntries(settings settingsDoc, group *jsonobj.Object) map[string]entry {
 	var models []copilotcat.Model
 	for _, m := range groupModels(group) {
@@ -437,7 +439,7 @@ func setupBYOK(ctx context.Context, env target.Env, o target.Options, l localSta
 		oldRoot, _ := groupRoot(base)
 		newKey = oldRoot != root
 	}
-	res.Message = msgRestart + "\n" + oneTimeSteps(group, newKey)
+	res.Message = msgRestart + "\n" + oneTimeSteps(group, newKey) + "\n" + msgByokGhostText
 	return res, nil
 }
 
@@ -493,7 +495,7 @@ func update(ctx context.Context, env target.Env, token string, o target.Options)
 		return target.Result{}, err
 	}
 	if l.saved.mode == modeExtension {
-		return target.Result{Message: msgExtensionUpdates}, nil
+		return updateExtension(env, o, l)
 	}
 	if !validToken(token) {
 		return target.Result{}, targetutil.Fail(msgBadToken)

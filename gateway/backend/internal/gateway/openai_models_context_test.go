@@ -203,8 +203,8 @@ func TestOpenAIModelsCarryContextLengthWhenKnown(t *testing.T) {
 				for capKey := range caps {
 					capKeys = append(capKeys, capKey)
 				}
-				if !sameStrings(capKeys, []string{"image", "image_edit", "reasoning", "trained_for_tool_use", "vision"}) {
-					t.Fatalf("%s capabilities keys = %q, want exactly vision, image, image_edit, reasoning, trained_for_tool_use", id, capKeys)
+				if !sameStrings(capKeys, []string{"fim", "image", "image_edit", "reasoning", "trained_for_tool_use", "vision"}) {
+					t.Fatalf("%s capabilities keys = %q, want exactly vision, image, image_edit, reasoning, fim, trained_for_tool_use", id, capKeys)
 				}
 				if got := string(caps["trained_for_tool_use"]); got != "true" {
 					t.Fatalf("%s trained_for_tool_use = %s, want true", id, got)
@@ -283,5 +283,38 @@ func TestOpenAIModelsServiceTokenSeesTheSameIDsAsModelsForFlavor(t *testing.T) {
 		if raw, present := qwen["context_length"]; present {
 			t.Fatalf("GET %s: qwen-coder has no known window, must omit context_length, got %s", path, raw)
 		}
+	}
+}
+
+// TestOpenAIModelItemFIM pins the fim listing keys: capabilities.fim is always
+// a boolean, and "completions" is the LAST api entry, only for a fim row, with
+// native_api untouched.
+func TestOpenAIModelItemFIM(t *testing.T) {
+	flavors := []string{routing.APIFlavorOpenAI}
+	fim := openAIModelItem(portal.ModelDTO{ID: "coder", Flavors: flavors, FIM: true, NativeAPI: portal.WireChatCompletions})
+	plain := openAIModelItem(portal.ModelDTO{ID: "chat", Flavors: flavors, NativeAPI: portal.WireChatCompletions})
+
+	if got := fim["capabilities"].(map[string]any)["fim"]; got != true {
+		t.Errorf("fim row capabilities.fim = %v, want true", got)
+	}
+	if got, ok := plain["capabilities"].(map[string]any)["fim"]; !ok || got != false {
+		t.Errorf("plain row capabilities.fim = %v (present %v), want false and present", got, ok)
+	}
+	if got, want := fim["api"], []string{"chat_completions", "completions"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("fim row api = %v, want %v", got, want)
+	}
+	if got, want := plain["api"], []string{"chat_completions"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("plain row api = %v, want %v", got, want)
+	}
+	if got := fim["native_api"]; got != "chat_completions" {
+		t.Errorf("fim row native_api = %v, want chat_completions", got)
+	}
+}
+
+// A row whose native wire is not chat still gets completions last.
+func TestModelAPIsCompletionsIsLast(t *testing.T) {
+	got := modelAPIs(portal.ModelDTO{Flavors: []string{routing.APIFlavorOpenAI, routing.APIFlavorAnthropic}, FIM: true, NativeAPI: portal.WireResponses})
+	if len(got) == 0 || got[len(got)-1] != "completions" {
+		t.Errorf("modelAPIs = %v, want completions last", got)
 	}
 }

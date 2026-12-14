@@ -11,8 +11,12 @@ import {
   storeCredentials,
   type Credentials,
 } from './auth';
+import { pickerItems } from './completionPicker';
+import { CompletionEngine } from './completions/engine';
+import { createGhostState, memoClient, type ListState } from './ghost';
 import { GatewayClient, type GatewayModel } from './gatewayClient';
-import { DIRECT_COPILOT_WARNING, createDirectCopilotGuard } from './guard';
+import { DIRECT_COPILOT_WARNING, copilotCompletionsOn, createDirectCopilotGuard } from './guard';
+import { createInlineProvider } from './inline';
 import { GatewayChatProvider, type PartClasses } from './provider';
 import { type InstalledBuild, runSelfUpdate } from './selfUpdate';
 import { StatusBar } from './status';
@@ -83,7 +87,10 @@ export function activate(context: vscode.ExtensionContext): void {
     onUnauthorized: offerSignIn,
     onDidChange: modelsChanged.event,
   });
-  const setModels = (models: GatewayModel[]): void => {
+  // The full list (chat and completion rows) lives in `ghost` for the picker
+  // and the engine; the chat provider filters to chat rows itself.
+  const setModels = (models: GatewayModel[], list: ListState): void => {
+    ghost.setModels(models, list);
     if (provider.setModels(models)) modelsChanged.fire();
   };
   // The gateway the current list came from: a failed refresh keeps that list.
@@ -101,7 +108,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (mine !== generation) return;
     if (!creds) {
       listedUrl = undefined;
-      setModels([]);
+      setModels([], 'signedOut');
       status.set('signedOut', handoffWarning);
       return;
     }
@@ -116,7 +123,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (mine !== generation) return; // a newer refresh superseded this one
     if (failure === undefined) {
       listedUrl = creds.url;
-      setModels(result);
+      setModels(result, 'loaded');
       reportWarnings(client);
       status.set(
         'reachable',
@@ -126,7 +133,7 @@ export function activate(context: vscode.ExtensionContext): void {
       // A transient failure keeps the last list of the same gateway.
       if (listedUrl !== creds.url) {
         listedUrl = undefined;
-        setModels([]);
+        setModels([], 'notLoaded');
       }
       out.appendLine(`Model list failed: ${failure}`);
       status.set('unreachable', [failure, handoffWarning].filter(Boolean).join('\n'));
@@ -186,11 +193,63 @@ export function activate(context: vscode.ExtensionContext): void {
   guardItem.text = '$(warning) GitHub Copilot direkt';
   guardItem.tooltip = DIRECT_COPILOT_WARNING;
   guardItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-  const checkGuard = createDirectCopilotGuard(vscode.lm, {
-    show: () => guardItem.show(),
-    hide: () => guardItem.hide(),
-    notify: (m) => void vscode.window.showWarningMessage(m),
+  const copilotOn = (): boolean => {
+    const copilot = vscode.workspace.getConfiguration('github.copilot');
+    return copilotCompletionsOn(copilot.get('enable'), copilot.get('nextEditSuggestions.enabled'));
+  };
+  const checkGuard = createDirectCopilotGuard(
+    vscode.lm,
+    {
+      show: (tooltip) => {
+        guardItem.tooltip = tooltip;
+        guardItem.show();
+      },
+      hide: () => guardItem.hide(),
+      notify: (m) => void vscode.window.showWarningMessage(m),
+    },
+    copilotOn,
+  );
+
+  // Ghost text. One GatewayClient per credential set: the engine's 401 latch is
+  // keyed on the instance, so a changed token (new instance) lifts it.
+  const completionConfig = () => vscode.workspace.getConfiguration('opAiGateway.completions');
+  const ghostItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 48);
+  ghostItem.command = 'opAiGateway.selectCompletionModel';
+  const ghost = createGhostState({
+    selectedId: () => (completionConfig().get<string>('model') ?? '').trim(),
+    show: (view) => {
+      ghostItem.text = view.text;
+      ghostItem.tooltip = view.tooltip;
+      ghostItem.backgroundColor = view.warning
+        ? new vscode.ThemeColor('statusBarItem.warningBackground')
+        : undefined;
+    },
   });
+  const ghostClient = memoClient(
+    () => loadCredentials(secrets, state),
+    (creds) => new GatewayClient(creds),
+  );
+  const engine = new CompletionEngine({
+    client: ghostClient.get,
+    model: ghost.selectedModel,
+    onUnauthorized: () => offerSignIn('rejected'),
+    onError: (message) => {
+      out.appendLine(message);
+      ghost.setError(message);
+    },
+    onSuccess: ghost.clearError,
+  });
+  const inline = createInlineProvider({
+    engine,
+    modelId: ghost.selectedId,
+    enable: () => completionConfig().get('enable'),
+    relativePath: (uri) => vscode.workspace.asRelativePath(uri),
+    makeItem: (text, position) =>
+      new vscode.InlineCompletionItem(text, new vscode.Range(position, position)),
+    invokeKind: vscode.InlineCompletionTriggerKind.Invoke,
+  });
+  ghost.render();
+  ghostItem.show();
 
   const refreshTimer = setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
   const updateTimer = setInterval(() => void selfUpdate(), UPDATE_INTERVAL_MS);
@@ -227,10 +286,44 @@ export function activate(context: vscode.ExtensionContext): void {
     status,
     modelsChanged,
     guardItem,
+    ghostItem,
+    engine,
     { dispose: () => clearInterval(refreshTimer) },
     { dispose: () => clearInterval(updateTimer) },
     vscode.lm.registerLanguageModelChatProvider('op-ai-gateway', provider),
     vscode.lm.onDidChangeChatModels(() => void checkGuard()),
+    vscode.languages.registerInlineCompletionItemProvider({ pattern: '**' }, inline),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('opAiGateway.completions.model')) {
+        ghost.clearError();
+        ghost.render();
+      }
+      if (
+        e.affectsConfiguration('github.copilot.enable') ||
+        e.affectsConfiguration('github.copilot.nextEditSuggestions.enabled')
+      ) {
+        void checkGuard();
+      }
+    }),
+    vscode.commands.registerCommand('opAiGateway.selectCompletionModel', async () => {
+      const current = ghost.selectedId();
+      const models = ghost.models();
+      const items = pickerItems(models, current);
+      const pick = await vscode.window.showQuickPick(
+        items.map((i) => ({ label: i.label, description: i.description, id: i.id })),
+        {
+          title: 'OP AI Gateway: Select completion model',
+          placeHolder:
+            models.length === 0
+              ? 'No models loaded (sign in or refresh models first)'
+              : current === ''
+                ? 'Off'
+                : current,
+        },
+      );
+      if (!pick) return;
+      await completionConfig().update('model', pick.id, vscode.ConfigurationTarget.Global);
+    }),
     vscode.commands.registerCommand('opAiGateway.signIn', async () => {
       const handoff = await consumeHandoff(storageDir, secrets, state, warn);
       const creds = handoff ?? (await prompt());
@@ -238,14 +331,21 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!handoff) await storeCredentials(creds, secrets, state);
         handoffWarning = undefined;
       }
+      ghostClient.reset();
       await refresh();
       if (creds) void selfUpdate();
     }),
     vscode.commands.registerCommand('opAiGateway.signOut', async () => {
       await signOut(secrets, state);
+      ghostClient.reset();
       await refresh();
     }),
-    vscode.commands.registerCommand('opAiGateway.refreshModels', refresh),
+    // A manual refresh also lifts the ghost-text 401 latch (a fresh client
+    // instance), so a token fixed on the gateway side works without a re-sign-in.
+    vscode.commands.registerCommand('opAiGateway.refreshModels', async () => {
+      ghostClient.reset();
+      await refresh();
+    }),
   );
 
   void checkGuard();

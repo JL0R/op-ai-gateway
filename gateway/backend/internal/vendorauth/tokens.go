@@ -38,6 +38,12 @@ type TokenSet struct {
 	// APIHost is the validated Copilot API root ("https://host") the exchange
 	// reported for a GitHub Copilot account.
 	APIHost string `json:"api_host,omitempty"`
+	// ProxyHost is the validated Copilot completions proxy root
+	// ("https://host") the exchange reported for a GitHub Copilot account, or ""
+	// when it named none or one that failed ValidCopilotProxyHost: the account
+	// then serves no completion model (chat is unaffected). A set stored before
+	// the field existed has none until its next exchange.
+	ProxyHost string `json:"proxy_host,omitempty"`
 }
 
 // NeedsRefresh reports whether the access token has expired or will within
@@ -100,9 +106,9 @@ func jwtClaims(token string) (map[string]any, bool) {
 // bearer or refresh token into a log. (TokenSet deliberately has no MarshalJSON:
 // sealing needs the real fields; structured loggers are covered by LogValue.)
 func (ts TokenSet) String() string {
-	return fmt.Sprintf("TokenSet{access:%s refresh:%s github:%s expires_at:%s account_id:%q plan_type:%q scope:%q api_host:%q}",
+	return fmt.Sprintf("TokenSet{access:%s refresh:%s github:%s expires_at:%s account_id:%q plan_type:%q scope:%q api_host:%q proxy_host:%q}",
 		redacted(ts.AccessToken), redacted(ts.RefreshToken), redacted(ts.GitHubToken), ts.ExpiresAt.Format(time.RFC3339),
-		ts.AccountID, ts.PlanType, ts.Scope, ts.APIHost)
+		ts.AccountID, ts.PlanType, ts.Scope, ts.APIHost, ts.ProxyHost)
 }
 
 // GoString makes %#v redact the same way String does.

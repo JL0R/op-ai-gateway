@@ -32,6 +32,11 @@ var (
 	// setting would be inert and the form would claim an effect that does not
 	// exist.
 	ErrMappingReasoningUnsupportedKind = errors.New("mapping.reasoning_unsupported_kind")
+	// ErrMappingFIMUnsupportedKind rejects a fim:yes verdict on a mapping whose
+	// effective kind (routing.EffectiveMappingKind) is not one of
+	// routing.FIMKinds: the gateway would route /v1/completions to an upstream
+	// that cannot fill in the middle. "no" and "" (reset) are always accepted.
+	ErrMappingFIMUnsupportedKind = errors.New("mapping.fim_unsupported_kind")
 	// ErrMappingReasoningModeInvalid rejects a mode outside auto, levels and
 	// none, the empty string included. It is a routing.ReasoningValidationError
 	// so it answers the same 400 mapping.reasoning_invalid, with a German
@@ -177,4 +182,24 @@ func mappingReasoningDTO(rs routing.ReasoningSetting, ok bool) *MappingReasoning
 		dto.CheckedAt = &at
 	}
 	return dto
+}
+
+// checkFIMVerdictKind refuses a fim:yes intent when the mapping's effective
+// kind cannot serve fill-in-the-middle. kindOf is called at most once and only
+// when such an intent is present, so the common save never reads the runtime
+// spec.
+func checkFIMVerdictKind(intents []capabilityVerdictIntent, kindOf func() (string, error)) error {
+	for _, intent := range intents {
+		if intent.Capability != routing.CapabilityFIM || intent.Verdict != routing.CapabilityYes {
+			continue
+		}
+		kind, err := kindOf()
+		if err != nil {
+			return err
+		}
+		if !routing.KindServesFIM(kind) {
+			return ErrMappingFIMUnsupportedKind
+		}
+	}
+	return nil
 }

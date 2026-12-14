@@ -244,6 +244,20 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 	if target.Provider == "" {
 		return ""
 	}
+	// Fill-in-the-middle has no EndpointMode and no translate fallback either:
+	// the path is the target's FIM endpoint (completionsWireFor): the Copilot
+	// proxy's /v1/engines/{model}/completions for a Copilot completions target,
+	// else that of its effective kind (a server_agent child's spec type
+	// included), /infill or /api/generate, and "" for a kind without one -- no
+	// upstream is ever called for it (resolveCompletionsTarget refuses it
+	// first).
+	if apiFlavor == apiFlavorOpenAICompletions {
+		wire, ok := completionsWireFor(target)
+		if !ok {
+			return ""
+		}
+		return wire.path(target)
+	}
 	// images has no EndpointMode to look up (see endpointModeFor's doc comment)
 	// and no translate fallback either, so it is answered here, before the
 	// mode lookup and the provider fallbacks below apply -- both of which
@@ -921,9 +935,10 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 
 	slog.Debug("inference request (native passthrough)", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "stream", rel.pfReq.Stream, "server", serverName, "upstream_path", rel.path, "token_id", rel.token.ID, "user_id", rel.token.UserID, "timings_per_token_injected", injectedLiveTimings, "reasoning_effort_requested", requestedEffort, "reasoning_effort_applied", appliedEffort)
 
-	// A GitHub Copilot target announces who started the request (X-Initiator),
-	// read from the client's own body; no other target pays for the parse.
-	if rel.target.Vendor == routing.VendorGitHubCopilot {
+	// A GitHub Copilot chat target announces who started the request
+	// (X-Initiator), read from the client's own body; no other target pays for
+	// the parse, and a completions target sends no X-Initiator (copilotAuthCtx).
+	if rel.target.Vendor == routing.VendorGitHubCopilot && !rel.target.CopilotCompletions {
 		ctx = withCopilotInitiator(ctx, copilotInitiatorFromBody(rel.pfReq.APIFlavor, rel.raw))
 	}
 	// Attach the resolved application's per-app upstream credential (fail-open),
@@ -1062,6 +1077,14 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// watchdog was armed for it; the total timeout above bounds the read.
 	if rel.decisionsRewrite != nil {
 		s.relayDecisionsResponse(w, r, ex, resp, rel.decisionsRewrite)
+		return
+	}
+
+	// A /v1/completions answer is read whole, bounded, and translated before a
+	// byte is written -- see relayCompletionsResponse. Like a decisions request
+	// it never streams, so the total timeout above bounds the read.
+	if rel.completionsRewrite != nil {
+		s.relayCompletionsResponse(w, r, ex, resp, rel.completionsRewrite)
 		return
 	}
 
@@ -1586,6 +1609,11 @@ type nativeRelay struct {
 	// normalization. Nil on every other relay, which keeps them on the copier
 	// byte for byte.
 	decisionsRewrite *decisionsRewrite
+	// completionsRewrite hands a /v1/completions answer to the buffered
+	// relayCompletionsResponse, which translates the FIM upstream's answer into
+	// OpenAI's text_completion: set on every /v1/completions relay, nil on
+	// every other.
+	completionsRewrite *completionsRewrite
 	// foreignRetried marks the one retry proxyNative sends after a target refused
 	// a replayed reasoning blob (peekForeignReasoningRefusal): set on that retry,
 	// whose upstreamBody is the history without the opaque blobs, so a second

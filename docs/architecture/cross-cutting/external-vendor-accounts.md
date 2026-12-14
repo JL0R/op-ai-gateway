@@ -690,18 +690,21 @@ self-hosted path — when the module flag is off, the principal has **no identit
 grant can be asked about** (neither a user id nor, for a service token, a service id),
 a **server-override** is set, the request is
 **capability-gated** (`RequiredCapabilities` non-empty, e.g. vision/image/speech/transcription)
-**with two exceptions**, or the flavor is **images** (`openai_images`) without the second
-exception. The second exception is an **images request** (`isVendorImagesRequest`): the
+**with three exceptions**, or the flavor is **images** (`openai_images`) without the second
+exception. The first exception is a
+**decision request**: the decisions flavor with exactly the derived `[any_decision]` list that both
+decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)); for it only an OpenAI api-key account's decision model
+(§4.2, *Api-key Decisions*), a GitHub Copilot decision row (§4.8) or an emulating OpenAI subscription
+(§4.2, *Subscription decision emulation*) is considered. The second exception is an **images request**
+(`isVendorImagesRequest`): the
 `openai_images` flavor with exactly the one capability its endpoint derives (`image` for
 `/v1/images/generations`, `image_edit` for `/v1/images/edits`). Only a GitHub Copilot
 account is asked for its rows then, and only a row that lists that images endpoint builds a
 target (§4.8); every other account is skipped, so an image never reaches another vendor.
-The first exception is a
-**decision request**: the decisions flavor with exactly the derived `[any_decision]` list that both
-decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)). It is one of the two
-capability lists that opt into this path, and for it only an OpenAI api-key account's decision model
-(§4.2, *Api-key Decisions*), a GitHub Copilot decision row (§4.8) or an emulating OpenAI subscription
-(§4.2, *Subscription decision emulation*) is considered; every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
+The third is a **fill-in-the-middle request** (`isVendorCompletionsRequest`:
+`POST /v1/completions`, the `openai` flavor with exactly `[fim]`): only a GitHub Copilot
+completion row builds a target for it (§4.8), every other account's row fails closed, so FIM
+never reaches another vendor. These are the three capability lists that opt into this path; every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
 still skips the branch, and a request on the decisions flavor **without** the `[any_decision]` list is
 declined too (previously such a request, carrying no list, would have been admitted and matched a vendor
 model by name). A speech request (`/v1/audio/speech`,
@@ -1735,6 +1738,7 @@ The code is `internal/routing/vendor_copilot.go`.
 | `/v1/systemone` | `POST /v1/systemone` | **passthrough** (the value-for-value relay of [ADR-097](../09-architecture-decisions.md#adr-097--system-one-decisions-a-third-non-text-flavor-a-probe-written-decision-capability-and-a-value-for-value-relay-phase-1-of-373)) |
 | `/v1/systemone` | `POST /v1/decisions` | **translate** OpenAI Decisions → System One ([ADR-098](../09-architecture-decisions.md#adr-098--openai-decisions-a-request-flavor-decision-modes-a-probe-written-decision_openai-capability-and-a-system-one-translator-phase-2-of-373)'s translator, which applies to a vendor target unchanged) |
 | `/v1/images/generations`, `/v1/images/edits` | the images endpoint the row lists | **passthrough** relay (OpenAI-compatible client, no path prefix); an edit is served only by a row that lists `/v1/images/edits` |
+| `/v1/completions` (the marker a `completion` model is stored with) | `POST /v1/completions` (exactly `[fim]`) | the FIM relay: `{proxy}/v1/engines/{model}/completions` on the account's **proxy** host with `Openai-Intent: copilot-ghost`, the answer translated to OpenAI's `text_completion` ([ADR-149](../09-architecture-decisions.md#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off)) |
 
 A chat row's native wire is the first of Messages, Responses and Chat Completions it
 lists (`CopilotChatWire`), the one rule the resolver and the listing share. A row with
@@ -1753,6 +1757,50 @@ is routed for. A decision row is a vendor decision model by its endpoints
 verdict mark (`VendorDecisionModel` or `VendorSystemOneModel`) from which the decision
 handlers pick passthrough or translate. Only Copilot accounts serve images on the
 vendor path.
+
+**Completion models (ghost text).** Discovery also keeps the enabled
+`capabilities.type: "completion"` models; they list no `supported_endpoints`, so the
+row stores the marker `/v1/completions`. The live `/models` names **no** completion model,
+and the Copilot editor plugin then falls back to its own hard-coded ghost-text model; so
+when an answer keeps at least one model but names no completion model at all, discovery
+adds that one, `gpt-41-copilot` ("GPT-4.1 Copilot", `vendorauth.CopilotDefaultCompletionModel`),
+stored the same way. A named completion model, even a policy-disabled one, suppresses the
+default, so a policy that turns ghost text off stays in force. Such a row serves no flavor and no chat,
+decision or image request: only a `[fim]` request on `POST /v1/completions`
+(`routing.IsVendorCompletionModel`, the target marked `CopilotCompletions`), and only on a
+Copilot account. The token exchange's `endpoints.proxy` is kept beside the API host as
+`proxy_host`, validated like it (`vendorauth.ValidCopilotProxyHost`: https, no userinfo,
+port, path, query or fragment; `proxy.githubcopilot.com`,
+`proxy.<label>.githubcopilot.com` or `copilot-proxy.githubusercontent.com`); an absent or
+unacceptable one leaves completions unavailable for the account (no default is assumed)
+and changes nothing for chat. A stored set without a proxy host is re-exchanged once by
+the first completions dispatch. That re-exchange has **its own backoff key**
+(`copilotProxyBackoffKey`, the account id plus `\x00proxy`), separate from the account's
+chat exchange key: an exchange that still names no proxy host starts only the proxy key,
+with its own longer window (`copilotProxyBackoff`, 5 minutes, against chat's 30 seconds: such an
+answer is GitHub's verdict for the account, not an outage, and ghost text asks on every pause in
+typing, so a 30-second window would re-exchange twice a minute while the user types) and never holds back the exchange a chat request
+needs, while a failed chat exchange does hold the proxy re-exchange back. Without a valid proxy host the dispatch fails closed like a Copilot
+target without an API host. `/v1/models?flavors=all` lists the rows with `kind`
+`completion`, `api` `["completions"]` and `capabilities.fim: true`; the default listing
+and the portal model list do not. The proxy refuses a non-streaming completions call
+(`400 non streaming requests are not supported by this proxy`), so the upstream body
+always carries `"stream": true`; the gateway still answers its own client (which may not
+stream on `/v1/completions`) with one JSON `text_completion`: it reads the whole SSE answer
+within the 32 MiB relay bound and joins the deltas, taking the usage from the frame that
+carries it. REVERSE-ENGINEERED / VERIFY-LIVE.
+
+Two consequences of that design are deliberate. **A name collision under-advertises, never
+over-advertises.** A completion model whose name is also a chat row's name (a vendor chat row, a
+local model or an alias of the same name) is still routed to Copilot on `/v1/completions`, since
+only the completion row has the `fim` verdict, but the listing offers a name as one kind only
+(`vendorCompletionRows`) and lists it as the chat row, with `capabilities.fim` false: a client
+reading the listing does not learn that the name can fill in the middle, and none is ever told it can
+when it cannot. **A rejected forced re-exchange affects chat too.** The proxy re-exchange is a real
+token exchange: when GitHub rejects it (`ErrAuthRejected`) or the account has no Copilot seat
+(`ErrCopilotNoSeat`), the account is marked `needs_reconnect` exactly as for any other dispatch
+refresh, which stops chat on it as well, not only completions. (Only an exchange that succeeds
+and names no usable proxy host is confined to completions, as described above.)
 
 **Dispatch: the host and the bearer travel together.** `copilotAuthCtx`
 (`internal/gateway/server.go`) resolves the account's bearer and its re-validated API
@@ -1777,7 +1825,7 @@ fails **closed**, because there is no default host the bearer could safely go to
 | `User-Agent` | `GitHubCopilotChat/<plugin version>` |
 | `Openai-Intent` | `conversation-panel` |
 | `X-Request-Id` | a fresh random id per dispatch attempt |
-| `X-Initiator` | `user` or `agent` (below) |
+| `X-Initiator` | `user` or `agent` (below); not sent on a completions (ghost-text) call |
 
 The two versions default to VS Code 1.150.0 and the Copilot Chat 0.78.0 it ships
 (Copilot draws a "please update your client" warning for an old pair) and are
@@ -1800,7 +1848,9 @@ Codex's `<environment_context>` messages) is allowed, any other user text, an im
 file makes it `user`. Both readings, of the relayed body on a passthrough and of the
 neutral request on a translate, reduce the conversation to one sequence of turn kinds
 and share one decision (`internal/gateway/copilot_initiator.go`). Ambiguity resolves to
-`user`: the header must never make a request look cheaper than it is. Under GitHub's
+`user`: the header must never make a request look cheaper than it is. A completions
+(ghost-text) call to the proxy carries no `X-Initiator` at all: who started a turn is a chat
+notion (premium requests), and a code completion is neither a user nor an agent turn. Under GitHub's
 token-based billing it is not expected to change the price; whether GitHub still meters
 anything by it is VERIFY-LIVE.
 
@@ -3026,7 +3076,7 @@ transaction.
 | OpenAI **`api_key`** | `GET https://api.openai.com/v1/models` | ids that look chat-capable (below), plus the OpenAI Decisions models by name (`gpt-6-luna`); the listing has no display name, so the id doubles as one | documented public API |
 | Anthropic **`api_key`** | `GET https://api.anthropic.com/v1/models?limit=1000` with `x-api-key`, `anthropic-version` | every `data[].id` with its `display_name` | documented public API |
 | Anthropic **subscription** | the same URL with `Authorization: Bearer`, `anthropic-beta: oauth-2025-04-20`, `anthropic-version` | as above | reverse-engineered, **VERIFY-LIVE** |
-| GitHub Copilot **subscription** | `GET {api}/models` on the account's validated API host (§3.6) with `Authorization: Bearer <copilot bearer>` and the Copilot editor headers (§4.8), fetched by `vendorauth.DiscoverCopilotModels`; a host outside the allowlist sends nothing and is `unverifiable` | entries whose `capabilities.type` is `chat`, `decisions` or `image`, that list at least one endpoint the gateway serves (`/v1/messages`, `/responses`, `/chat/completions`, `/v1/decisions`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`) and whose `policy.state` is absent or `enabled`; the id, the display name from `name`, and the servable subset of `supported_endpoints` in Copilot's order, stored on the row (§4.8). Embedding models, the legacy models that list no `supported_endpoints` (their wire is unknown) and the WebSocket `ws:/responses` endpoint are dropped; `model_picker_enabled` does not filter (Copilot hides some usable models from its own picker) | reverse-engineered, **live-confirmed** (§10) |
+| GitHub Copilot **subscription** | `GET {api}/models` on the account's validated API host (§3.6) with `Authorization: Bearer <copilot bearer>` and the Copilot editor headers (§4.8), fetched by `vendorauth.DiscoverCopilotModels`; a host outside the allowlist sends nothing and is `unverifiable` | entries whose `capabilities.type` is `chat`, `decisions` or `image`, that list at least one endpoint the gateway serves (`/v1/messages`, `/responses`, `/chat/completions`, `/v1/decisions`, `/v1/systemone`, `/v1/images/generations`, `/v1/images/edits`) and whose `policy.state` is absent or `enabled`; the id, the display name from `name`, and the servable subset of `supported_endpoints` in Copilot's order, stored on the row (§4.8). Enabled `completion` (ghost-text) models are kept too, with the marker `/v1/completions`, and `gpt-41-copilot` is added when the answer names no completion model (§4.8, *Completion models*). Embedding models, the legacy models that list no `supported_endpoints` (their wire is unknown) and the WebSocket `ws:/responses` endpoint are dropped; `model_picker_enabled` does not filter (Copilot hides some usable models from its own picker) | reverse-engineered, **live-confirmed** (§10); the default completion model `gpt-41-copilot` is **REVERSE-ENGINEERED / VERIFY-LIVE** (read from the Copilot client, not from the listing) |
 | **OpenAI-compatible `api_key`** (x.ai, OpenRouter, Kilo, Google, Custom) | `GET {base}{prefix}/models` with `Authorization: Bearer`, the URL composed by the portal from the account's `base_url` and its preset (§4.4) and fetched by `vendorauth.DiscoverOpenAICompatibleModels(modelsURL, key)`, **not** through the provider client | every `data[].id`; display name from `display_name`, else `name` (OpenRouter sends `name`), else the id. For Google a leading `models/` is stripped from the id (and from a display name that was only the id standing in) | the providers' own endpoints, confirmed live 2026-10-10, **VERIFY-LIVE** |
 | **Google (native) `api_key`** (`google_native`) | `GET {base}/v1beta/models?pageSize=1000` with `x-goog-api-key`, the URL composed by the portal from the account's `base_url` and its preset (§4.5), following `nextPageToken` for at most 20 pages, fetched by `vendorauth.DiscoverGeminiModels(modelsURL, key)`, **not** through the provider client | only entries whose `supportedGenerationMethods` contain `generateContent` (the listing also carries embedding and other models); the `models/` resource prefix is stripped from the id (and from a display name that was only the id standing in). A listing still paging after the cap is `unverifiable`, never a truncated catalog | Google's documented endpoint, shape and method vocabulary **VERIFY-LIVE** (§10) |
 

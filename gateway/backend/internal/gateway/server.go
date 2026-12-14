@@ -950,9 +950,11 @@ type Server struct {
 	vendorRefreshLocks map[string]*sync.Mutex
 
 	// copilotExchangeFailed is the per-account negative cache of the last failed
-	// (non-terminal) Copilot token exchange, guarded by copilotExchangeFailedMu and
-	// lazily created. Entries are written and read only while the account's
-	// lockVendorAccount is held, so the check and the exchange are one step.
+	// (non-terminal) Copilot token exchange: each key (the account id, or
+	// copilotProxyBackoffKey) maps to the end of its backoff window. Guarded by
+	// copilotExchangeFailedMu and lazily created. Entries are written and read
+	// only while the account's lockVendorAccount is held, so the check and the
+	// exchange are one step.
 	copilotExchangeFailedMu sync.Mutex
 	copilotExchangeFailed   map[string]time.Time
 
@@ -1817,6 +1819,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/images/generations", s.handleOpenAIImages)
 	s.mux.HandleFunc("/openai/v1/images/edits", s.handleOpenAIImagesEdit)
 	s.mux.HandleFunc("/v1/images/edits", s.handleOpenAIImagesEdit)
+	s.mux.HandleFunc("/openai/v1/completions", s.handleOpenAICompletions)
+	s.mux.HandleFunc("/v1/completions", s.handleOpenAICompletions)
 	s.mux.HandleFunc("/openai/v1/audio/speech", s.handleOpenAISpeech)
 	s.mux.HandleFunc("/v1/audio/speech", s.handleOpenAISpeech)
 	s.mux.HandleFunc("/v1/systemone", s.handleSystemOne)
@@ -2152,15 +2156,17 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	// openAIModelDTOs documents as exactly the names ModelsForFlavor lists (a
 	// test pins it); unlike that ids-only list they carry each model's context
 	// window.
-	rows := s.Portal.Models(r.Context(), token).Data
+	resp := s.Portal.Models(r.Context(), token)
 	// ?flavors=all widens the row set to every chat-capable row (openai or
 	// anthropic flavor, generated Claude aliases left out) for the Copilot
-	// clients; any other value, or none, keeps the openai-flavor rows.
+	// clients, followed by the vendor completion rows (kind completion, only
+	// POST /v1/completions serves them), which the VS Code extension reads;
+	// any other value, or none, keeps the openai-flavor rows.
 	var models []portal.ModelDTO
 	if r.URL.Query().Get("flavors") == "all" {
-		models = allChatFlavorDTOs(rows)
+		models = append(allChatFlavorDTOs(resp.Data), resp.Completions...)
 	} else {
-		models = openAIModelDTOs(rows)
+		models = openAIModelDTOs(resp.Data)
 	}
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
@@ -2177,6 +2183,9 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// omitted when the window is unknown).
 	caps := modelCapabilities(m)
 	caps["reasoning"] = m.Reasoning != nil && len(m.Reasoning.Levels) > 0
+	// fim is /v1/models only (modelCapabilities is shared with the LM Studio
+	// listing, which must not carry it) and always present.
+	caps["fim"] = m.FIM
 	apis := modelAPIs(m)
 	item := map[string]any{
 		"id":           m.ID,
@@ -2225,13 +2234,21 @@ func modelAPIs(m portal.ModelDTO) []string {
 	if i := slices.Index(out, m.NativeAPI); i > 0 {
 		out = slices.Insert(slices.Delete(out, i, i+1), 0, m.NativeAPI)
 	}
+	// completions is appended last, after the native-wire reorder, so the first
+	// entry stays the native wire; only fim rows carry it.
+	if m.FIM {
+		out = append(out, portal.NativeAPICompletions)
+	}
 	return out
 }
 
-// modelKind names what a row is for: the first matching specialised capability,
+// modelKind names what a row is for: completion for a vendor completion row
+// (ModelDTO.CompletionOnly), else the first matching specialised capability,
 // else chat.
 func modelKind(m portal.ModelDTO) string {
 	switch {
+	case m.CompletionOnly:
+		return "completion"
 	case m.Embedding:
 		return "embedding"
 	case m.Rerank:
@@ -2778,22 +2795,39 @@ func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target)
 // forwarded anthropic-beta) never replaces one of them, and the bearer is set
 // after every extra header, so nothing replaces it either.
 //
+// A completions target (routing.Target.CopilotCompletions, ghost text) is sent
+// to the account's validated PROXY host instead of its API host, with
+// Openai-Intent copilot-ghost laid over the static set's chat intent, and
+// without X-Initiator: who started a turn is a chat (premium-request) notion
+// that a ghost-text call does not have. A token
+// set without a proxy host is re-exchanged once for it
+// (resolveSubscriptionCredential). REVERSE-ENGINEERED / VERIFY-LIVE.
+//
 // Fail CLOSED: when no bearer and host can be resolved (the account needs
-// reconnecting, the re-exchange failed, or the stored host is not a Copilot host)
-// ctx gets a fresh value with neither -- replacing any credential or host it held
-// -- and the Multiplexer refuses the target with
+// reconnecting, the re-exchange failed, the stored host is not a Copilot host,
+// or -- for a completions target -- no valid proxy host is known) ctx gets a
+// fresh value with neither -- replacing any credential or host it held -- and
+// the Multiplexer refuses the target with
 // provider.ErrUpstreamCredentialUnavailable before anything is dialed.
 func (s *Server) copilotAuthCtx(ctx context.Context, target routing.Target) context.Context {
 	headers := overlayHeaders(target.ExtraHeaders, s.copilotHeaders(ctx).Static())
-	bearer, _, host, ok := s.resolveSubscriptionBearer(ctx, target.VendorAccountID)
+	if target.CopilotCompletions {
+		headers = overlayHeaders(headers, map[string]string{"Openai-Intent": vendorauth.CopilotGhostIntent})
+	}
+	cred, ok := s.resolveSubscriptionCredential(ctx, target.VendorAccountID, target.CopilotCompletions)
+	host := cred.apiHost
+	if target.CopilotCompletions {
+		host = cred.proxyHost
+	}
 	if !ok || host == "" {
 		return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", "", headers), "")
 	}
-	headers = overlayHeaders(headers, map[string]string{
-		"X-Request-Id": newCopilotRequestID(),
-		"X-Initiator":  copilotInitiatorFromContext(ctx),
-	})
-	return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", bearer, headers), host)
+	perRequest := map[string]string{"X-Request-Id": newCopilotRequestID()}
+	if !target.CopilotCompletions {
+		perRequest["X-Initiator"] = copilotInitiatorFromContext(ctx)
+	}
+	headers = overlayHeaders(headers, perRequest)
+	return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", cred.bearer, headers), host)
 }
 
 // copyStringMap returns a shallow copy of m (nil → a fresh empty map, so the
@@ -2807,12 +2841,29 @@ func copyStringMap(m map[string]string) map[string]string {
 	return out
 }
 
-// resolveSubscriptionBearer loads accountID's sealed OAuth tokens, refreshes them
+// subscriptionCredential is what resolveSubscriptionCredential serves: the
+// usable access token, the account id (the chatgpt-account-id an OpenAI target
+// sends) and, for a GitHub Copilot account only, the validated API host and the
+// validated completions proxy host ("" when none is known; only a completions
+// dispatch asks for it).
+type subscriptionCredential struct {
+	bearer, accountID, apiHost, proxyHost string
+}
+
+// resolveSubscriptionBearer is resolveSubscriptionCredential for every caller
+// that needs no Copilot proxy host: the bearer, the account id and the Copilot
+// API host.
+func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string) (bearer, accountIDHeader, apiHost string, ok bool) {
+	cred, ok := s.resolveSubscriptionCredential(ctx, accountID, false)
+	return cred.bearer, cred.accountID, cred.apiHost, ok
+}
+
+// resolveSubscriptionCredential loads accountID's sealed OAuth tokens, refreshes them
 // under the PER-ACCOUNT lock when they are near expiry, persists the resealed
 // blob through the narrow writer when they changed, and returns the usable access
 // token plus the account id (the chatgpt-account-id an OpenAI target sends) and,
-// for a GitHub Copilot account only, the validated API host to send to (empty for
-// every other vendor). ok is
+// for a GitHub Copilot account only, the validated API host to send to and the
+// validated proxy host (empty for every other vendor). ok is
 // false (and no bearer is served) on every failure; a refresh rejection also marks
 // the account needs_reconnect. The refresh is VENDOR-AWARE — the Anthropic token
 // goes only to the Anthropic token endpoint and the OpenAI token only to the
@@ -2823,9 +2874,16 @@ func copyStringMap(m map[string]string) map[string]string {
 // default log level is info, and a subscription account that stops serving must
 // leave a trace -- naming only the account id and a token-free error; the other
 // no-bearer cases (account lookup, token open, unknown vendor) stay at Debug.
-func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string) (bearer, accountIDHeader, apiHost string, ok bool) {
+//
+// needProxy (a Copilot completions dispatch) also requires a valid proxy host:
+// a set without one is re-exchanged once even when its bearer is fresh (a set
+// stored before the proxy host was kept), and when the exchange still names
+// none, ok is false -- for this caller only; the set is stored and serves chat.
+// That outcome starts the proxy backoff (copilotProxyBackoffKey), so the next
+// completions dispatch within copilotProxyBackoff does not exchange again.
+func (s *Server) resolveSubscriptionCredential(ctx context.Context, accountID string, needProxy bool) (subscriptionCredential, bool) {
 	if s.Routes == nil {
-		return "", "", "", false
+		return subscriptionCredential{}, false
 	}
 	unlock := s.lockVendorAccount(accountID)
 	defer unlock()
@@ -2833,34 +2891,26 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	acc, err := s.Routes.VendorAccountByID(ctx, accountID)
 	if err != nil {
 		slog.Debug("subscription account lookup failed; proceeding without bearer", "account", accountID, "err", err)
-		return "", "", "", false
+		return subscriptionCredential{}, false
 	}
 	ts, err := vendorauth.OpenTokenSet(s.Cipher, acc.OAuthTokens)
 	if err != nil {
 		// A redacted log only — never the sealed blob or any token field.
 		slog.Debug("subscription token open failed; proceeding without bearer", "account", accountID)
-		return "", "", "", false
+		return subscriptionCredential{}, false
 	}
-	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, accountID, acc, ts)
+	fresh, changed, err := s.refreshSubscriptionTokenSet(ctx, accountID, acc, ts, needProxy)
 	if !s.subscriptionRefreshUsable(ctx, accountID, acc, err) {
-		return "", "", "", false
+		return subscriptionCredential{}, false
 	}
 	if changed {
 		s.persistRefreshedSubscriptionTokens(ctx, accountID, fresh)
 	}
 	if fresh.AccessToken == "" {
-		return "", "", "", false
+		return subscriptionCredential{}, false
 	}
 	if routing.IsCopilotVendor(acc.Vendor) {
-		// Senders never trust a stored API host: whatever the set holds (stored or
-		// just exchanged) is re-validated, and a foreign one serves nothing. The
-		// account stays active: it is not the credentials that are wrong.
-		host, valid := vendorauth.ValidCopilotAPIHost(fresh.APIHost)
-		if !valid {
-			slog.Warn("copilot account has an API host that is not a Copilot host; proceeding without bearer", "account", accountID)
-			return "", "", "", false
-		}
-		return fresh.AccessToken, "", host, true
+		return s.copilotCredential(accountID, fresh, changed, needProxy)
 	}
 	// The account id (sent as chatgpt-account-id for an OpenAI target) comes from
 	// the token set; when a refresh response omitted it, fall back to the claim
@@ -2872,7 +2922,41 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 	if accID == "" {
 		accID = portal.OpenAIAccountIDClaim(fresh.AccessToken)
 	}
-	return fresh.AccessToken, accID, "", true
+	return subscriptionCredential{bearer: fresh.AccessToken, accountID: accID}, true
+}
+
+// copilotCredential is resolveSubscriptionCredential's answer for a GitHub
+// Copilot account whose usable token set is fresh (changed: it was just
+// exchanged). Senders never trust a stored API host: whatever the set holds
+// (stored or just exchanged) is re-validated, and a foreign one serves nothing.
+// The account stays active: it is not the credentials that are wrong. The proxy
+// host is re-validated the same way; only a completions dispatch (needProxy)
+// needs it, so only that caller fails on its absence (copilotProxyMissing).
+func (s *Server) copilotCredential(accountID string, fresh vendorauth.TokenSet, changed, needProxy bool) (subscriptionCredential, bool) {
+	host, valid := vendorauth.ValidCopilotAPIHost(fresh.APIHost)
+	if !valid {
+		slog.Warn("copilot account has an API host that is not a Copilot host; proceeding without bearer", "account", accountID)
+		return subscriptionCredential{}, false
+	}
+	proxy, _ := vendorauth.ValidCopilotProxyHost(fresh.ProxyHost)
+	if needProxy && proxy == "" {
+		s.copilotProxyMissing(accountID, changed)
+		return subscriptionCredential{}, false
+	}
+	return subscriptionCredential{bearer: fresh.AccessToken, apiHost: host, proxyHost: proxy}, true
+}
+
+// copilotProxyMissing records a completions dispatch refused for want of a
+// valid proxy host. An exchange that just named none (changed) starts the proxy
+// backoff and logs at Warn, once per exchange; the ghost-text requests the
+// backoff then refuses log at Debug, so a typing user does not flood the log.
+func (s *Server) copilotProxyMissing(accountID string, changed bool) {
+	if changed {
+		s.noteCopilotExchangeFailure(copilotProxyBackoffKey(accountID), copilotProxyBackoff)
+		slog.Warn("copilot token exchange named no usable completions proxy host; completions unavailable, chat unaffected", "account", accountID)
+		return
+	}
+	slog.Debug("copilot account has no usable completions proxy host; proceeding without bearer", "account", accountID)
 }
 
 // subscriptionRefreshUsable reports whether the outcome err of
@@ -2897,7 +2981,7 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string
 		// A client cancel or deadline is not GitHub's fault: the next request
 		// must exchange at once, so it never starts a backoff window.
 		if routing.IsCopilotVendor(acc.Vendor) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-			s.noteCopilotExchangeFailure(accountID)
+			s.noteCopilotExchangeFailure(accountID, copilotExchangeBackoff)
 		}
 		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
 	}
@@ -2915,15 +2999,23 @@ var errUnknownSubscriptionVendor = errors.New("subscription account has an unkno
 // being exchanged against the wrong host (which would leak it and always fail).
 // FAIL-CLOSED: an unknown vendor returns errUnknownSubscriptionVendor rather than
 // defaulting to one vendor's endpoint.
-func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, accountID string, acc routing.VendorAccount, ts vendorauth.TokenSet) (vendorauth.TokenSet, bool, error) {
+//
+// needProxy is read for a Copilot account only: a set whose bearer needs no
+// exchange but that holds no valid proxy host is re-exchanged for a
+// completions dispatch (copilotRefreshForProxy).
+func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, accountID string, acc routing.VendorAccount, ts vendorauth.TokenSet, needProxy bool) (vendorauth.TokenSet, bool, error) {
 	switch acc.Vendor {
 	case routing.VendorOpenAI:
 		return vendorauth.EnsureFreshOpenAI(ctx, nil, s.openAIRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorAnthropic:
 		return vendorauth.EnsureFresh(ctx, nil, s.anthropicRefreshEndpoints(), ts, vendorTokenRefreshBuffer)
 	case routing.VendorGitHubCopilot:
-		if vendorauth.CopilotNeedsExchange(ts, vendorTokenRefreshBuffer) && s.copilotExchangeBackedOff(accountID) {
-			return vendorauth.TokenSet{}, false, errCopilotExchangeBackoff
+		if vendorauth.CopilotNeedsExchange(ts, vendorTokenRefreshBuffer) {
+			if s.copilotExchangeBackedOff(accountID) {
+				return vendorauth.TokenSet{}, false, errCopilotExchangeBackoff
+			}
+		} else if needProxy {
+			return s.copilotRefreshForProxy(ctx, accountID, ts)
 		}
 		fresh, changed, err := vendorauth.EnsureFreshCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts, vendorTokenRefreshBuffer)
 		if err == nil {
@@ -2934,6 +3026,48 @@ func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, accountID stri
 		return vendorauth.TokenSet{}, false, errUnknownSubscriptionVendor
 	}
 }
+
+// copilotRefreshForProxy is the Copilot refresh of a completions dispatch whose
+// bearer is still fresh: a set with a valid proxy host is served as it is; one
+// without (stored before the proxy host was kept, or exchanged when GitHub named
+// none) is re-exchanged once (vendorauth.ReexchangeCopilot) unless an exchange
+// failed within copilotExchangeBackoff or named no proxy within
+// copilotProxyBackoff -- then it is served
+// as it is, and the caller, which requires the proxy, fails closed. A failed
+// exchange returns its error like any other Copilot exchange (backoff,
+// needs_reconnect on a rejection); chat is unaffected by either outcome, since
+// its bearer needs no exchange. REVERSE-ENGINEERED / VERIFY-LIVE.
+func (s *Server) copilotRefreshForProxy(ctx context.Context, accountID string, ts vendorauth.TokenSet) (vendorauth.TokenSet, bool, error) {
+	if _, ok := vendorauth.ValidCopilotProxyHost(ts.ProxyHost); ok {
+		return ts, false, nil
+	}
+	if s.copilotExchangeBackedOff(accountID) || s.copilotExchangeBackedOff(copilotProxyBackoffKey(accountID)) {
+		slog.Debug("copilot proxy re-exchange skipped: an exchange failed or named no proxy recently", "account", accountID)
+		return ts, false, nil
+	}
+	fresh, err := vendorauth.ReexchangeCopilot(ctx, nil, s.copilotRefreshEndpoints(), s.copilotHeaders(ctx), ts)
+	if err != nil {
+		return vendorauth.TokenSet{}, false, err
+	}
+	s.clearCopilotExchangeFailure(accountID)
+	return fresh, true, nil
+}
+
+// copilotProxyBackoffKey is the backoff entry of accountID's proxy-host
+// re-exchange (copilotRefreshForProxy): kept apart from the account's own
+// exchange backoff so an exchange that named no proxy host never holds back
+// the exchange a chat request needs.
+func copilotProxyBackoffKey(accountID string) string {
+	return accountID + "\x00proxy"
+}
+
+// copilotProxyBackoff is how long after an exchange that named no usable proxy
+// host the account's completions dispatches skip the re-exchange. Longer than
+// copilotExchangeBackoff: such an answer is GitHub's stable verdict for the
+// account rather than a transient failure, and ghost text asks on every pause
+// in typing, so 30 s would re-exchange twice a minute for as long as the user
+// types. Chat's own exchange keeps copilotExchangeBackoff.
+const copilotProxyBackoff = 5 * time.Minute
 
 // copilotExchangeBackoff is how long after a failed (non-terminal) Copilot token
 // exchange the account's requests skip the exchange and fail closed, so a
@@ -2952,30 +3086,33 @@ func (s *Server) clockNow() time.Time {
 	return time.Now()
 }
 
-// copilotExchangeBackedOff reports whether accountID's last exchange failed less
-// than copilotExchangeBackoff ago. The caller holds lockVendorAccount(accountID).
-func (s *Server) copilotExchangeBackedOff(accountID string) bool {
+// copilotExchangeBackedOff reports whether key's backoff window (started by
+// noteCopilotExchangeFailure) is still open. The caller holds
+// lockVendorAccount of the key's account.
+func (s *Server) copilotExchangeBackedOff(key string) bool {
 	s.copilotExchangeFailedMu.Lock()
 	defer s.copilotExchangeFailedMu.Unlock()
-	at, ok := s.copilotExchangeFailed[accountID]
+	until, ok := s.copilotExchangeFailed[key]
 	if !ok {
 		return false
 	}
-	if s.clockNow().Sub(at) >= copilotExchangeBackoff {
-		delete(s.copilotExchangeFailed, accountID) // expired: prune on touch
+	if !s.clockNow().Before(until) {
+		delete(s.copilotExchangeFailed, key) // expired: prune on touch
 		return false
 	}
 	return true
 }
 
-// noteCopilotExchangeFailure starts accountID's backoff window.
-func (s *Server) noteCopilotExchangeFailure(accountID string) {
+// noteCopilotExchangeFailure starts key's backoff window of length window:
+// copilotExchangeBackoff for the account's exchange, copilotProxyBackoff for
+// its proxy re-exchange (copilotProxyBackoffKey).
+func (s *Server) noteCopilotExchangeFailure(key string, window time.Duration) {
 	s.copilotExchangeFailedMu.Lock()
 	defer s.copilotExchangeFailedMu.Unlock()
 	if s.copilotExchangeFailed == nil {
 		s.copilotExchangeFailed = map[string]time.Time{}
 	}
-	s.copilotExchangeFailed[accountID] = s.clockNow()
+	s.copilotExchangeFailed[key] = s.clockNow().Add(window)
 }
 
 // clearCopilotExchangeFailure ends accountID's backoff after a successful exchange.

@@ -4,39 +4,21 @@
 // The language-model chat provider. Only types come from `vscode`: the part
 // classes, roles and UI hooks are injected so the mapping runs under vitest.
 import type * as vscode from 'vscode';
-import { type GatewayClient, type GatewayModel, type Wire, errorText } from './gatewayClient';
+import { type GatewayClient, type GatewayModel, errorText } from './gatewayClient';
 import {
   type ChatTurn,
   type OutEvent,
   type Part,
   type ToolDef,
-  type WireRequest,
   asObject,
   asString,
+  bodyLines,
 } from './wires/common';
-import * as chatCompletions from './wires/chatCompletions';
-import * as messages from './wires/messages';
-import * as responses from './wires/responses';
+import { WIRES } from './wires';
 
 export const FAMILY = 'op-ai-gateway';
 export const DEFAULT_MAX_INPUT_TOKENS = 128000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
-
-interface WireAdapter {
-  buildRequest(
-    model: GatewayModel,
-    turns: ChatTurn[],
-    tools: ToolDef[],
-    opts: { system?: string; effort?: string },
-  ): WireRequest;
-  parseStream(lines: AsyncIterable<string>, signal: AbortSignal): AsyncIterable<OutEvent>;
-}
-
-const WIRES: Record<Wire, WireAdapter> = {
-  messages,
-  responses,
-  chat_completions: chatCompletions,
-};
 
 // A class usable with instanceof, whatever its constructor parameters.
 type Ctor<T> = abstract new (...args: never[]) => T;
@@ -170,7 +152,8 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
   }
 
   /** Replaces the cached list; true when it changed. */
-  setModels(models: GatewayModel[]): boolean {
+  setModels(all: GatewayModel[]): boolean {
+    const models = all.filter((m) => m.kind === 'chat');
     const key = JSON.stringify(models);
     if (key === this.key) return false;
     this.key = key;
@@ -361,28 +344,4 @@ function partChars(p: unknown, parts: PartClasses): number {
     return (Array.isArray(p.value) ? p.value.join('') : p.value).length;
   }
   return 0;
-}
-
-/** Splits a UTF-8 byte stream into lines; a trailing CR is dropped. */
-export async function* bodyLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  const strip = (l: string) => (l.endsWith('\r') ? l.slice(0, -1) : l);
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        yield strip(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
-    }
-    buf += decoder.decode();
-    if (buf) yield strip(buf);
-  } finally {
-    reader.cancel().catch(() => {});
-  }
 }

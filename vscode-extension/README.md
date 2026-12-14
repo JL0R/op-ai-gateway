@@ -53,13 +53,35 @@ Copilot Chat session type: the Local session shows "Model default" for a
 model without a default level, while the Copilot session offers only the
 levels it knows and preselects one of them.
 
+## Ghost text
+
+The extension also provides ghost text (inline completions) from a gateway
+model. Run `OP AI Gateway: Select completion model` (or click the status bar
+item) to pick one; the choice is stored in `opAiGateway.completions.model`
+and an empty value turns ghost text off, which is the default. The picker lists
+FIM models first (local models the gateway maps for fill-in-the-middle, and
+Copilot's completion models), then ordinary chat models. A FIM model gets the
+text before and after the cursor over `/v1/completions`; a chat model is
+prompted to return only the text to insert, on its own wire.
+
+`opAiGateway.completions.enable` switches ghost text per language id, like
+`github.copilot.enable`; the default turns it off for plain text, Markdown and
+the source control input. Press `Alt+\` to trigger a completion by hand.
+
+`gateway-connect vscode update` turns Copilot's own completions off, so only
+one source shows ghost text. While VS Code is signed in to GitHub Copilot and
+they are still on, the extension warns about it.
+
 ## Commands
 
 - `OP AI Gateway: Sign in`
 - `OP AI Gateway: Sign out`
 - `OP AI Gateway: Refresh models`
+- `OP AI Gateway: Select completion model`
 
-The model list refreshes on start, every 15 minutes and on demand. While VS
+The model list refreshes on start, every 15 minutes and on demand; a
+refresh on demand also retries ghost text after the gateway rejected the
+token. While VS
 Code is also signed in to GitHub Copilot, a status-bar warning shows that
 requests to Copilot's own models bypass the gateway; sign out of GitHub
 Copilot in VS Code (Accounts menu) to use the gateway only.
@@ -76,6 +98,15 @@ Copilot in VS Code (Accounts menu) to use the gateway only.
   differs from the running one. A VSIX installed by hand over a known build
   keeps that build's checksum, so the next update comes with the gateway's
   next build. Downloads are verified against the gateway's SHA-256 checksum.
+- `opAiGateway.completions.model` (default `""`): the gateway model id used
+  for ghost text; empty turns ghost text off. Pick one with
+  `OP AI Gateway: Select completion model`. Copilot's completion models
+  appear in the picker only when your gateway token may use the Copilot
+  vendor account (the token's vendor access).
+- `opAiGateway.completions.enable` (default on for every language except
+  `plaintext`, `markdown` and `scminput`): turns ghost text on or off per
+  language id; `"*"` is the fallback, the same shape as
+  `github.copilot.enable`.
 
 ## Security note
 

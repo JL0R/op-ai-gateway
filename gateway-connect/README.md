@@ -4,8 +4,9 @@
 
 `gateway-connect` verbindet die Programme auf dem eigenen Rechner mit dem
 Gateway: **Claude Desktop**, **Claude Code im Terminal**, **Codex** (App und
-CLI), die **GitHub Copilot CLI**, **VS Code** (GitHub Copilot Chat) und die
-**GitHub Copilot App**. Das Programm
+CLI), die **GitHub Copilot CLI**, **VS Code** (GitHub Copilot Chat und
+Agent-Modus; Ghost Text mit der OP-AI-Gateway-Erweiterung) und die
+**GitHub-Copilot-App**. Das Programm
 
 - richtet die Verbindung ein (Gateway-Adresse, Token, Modellliste),
 - schaltet zwischen Gateway und normalem Account um (Claude, OpenAI bzw.
@@ -27,8 +28,10 @@ Gateway-Adresse muss nicht getippt werden: Sie steht in der Datei
   ohne ihn bricht das Programm ab, statt den Token sichtbar abzufragen).
 - Das jeweilige Programm muss installiert sein: Claude Desktop, Claude Code
   **ab Version 2.1.242** (`claude --version`; erst ab dieser Version zeigt
-  `/model` die Modellbeschreibungen) bzw. Codex. Findet das Programm ein
-  älteres `claude` im `PATH`, richtet es trotzdem ein und warnt
+  `/model` die Modellbeschreibungen), Codex, die GitHub Copilot CLI, VS Code
+  mit GitHub Copilot Chat (für Ghost Text zusätzlich die
+  OP-AI-Gateway-Erweiterung) oder die GitHub-Copilot-App. Findet das Programm
+  ein älteres `claude` im `PATH`, richtet es trotzdem ein und warnt
   (`Claude Code 2.1.200 ist älter als 2.1.242; …`); `status` zeigt die
   gefundene Version. Unter Windows zählt dafür nur die native `claude.exe`,
   nicht der `.cmd`-Wrapper einer npm-Installation.
@@ -352,7 +355,20 @@ VS Code wird in einer von zwei Betriebsarten angebunden; `setup` fragt (oder
 `--mode`). Ein erneutes `setup` mit der anderen Betriebsart wechselt; es ist
 immer nur eine aktiv, damit kein Modell doppelt erscheint.
 
-- **BYOK** (`--mode byok`): Copilot Chat spricht das Gateway selbst über
+In beiden Betriebsarten schaltet `gateway-connect` die eigene
+Code-Vervollständigung von GitHub Copilot ab (`github.copilot.enable` auf
+`{"*": false}`, `github.copilot.nextEditSuggestions.enabled` auf `false`),
+weil sie am Gateway vorbeiläuft. `off` stellt die früheren Werte wieder her;
+ein danach selbst geänderter Wert bleibt unberührt. `status` warnt, solange
+eine der beiden Einstellungen wieder an ist; `update` bzw. `on` schaltet sie
+auch bei einer älteren Einrichtung ab. Solange das Gateway an ist, setzt
+`update` sie auch dann wieder ab, wenn sie selbst wieder eingeschaltet wurden;
+der gemerkte frühere Wert bleibt dabei erhalten und kommt mit `off` zurück.
+**Ghost Text** (Code-Vervollständigung
+über das Gateway) gibt es nur im Extension-Modus: Dort den Befehl **„OP AI
+Gateway: Select completion model“** ausführen und ein Modell wählen.
+
+- **BYOK** (`--mode byok`, nur Chat): Copilot Chat spricht das Gateway selbst über
   einen „Custom Endpoint“ an. `gateway-connect` trägt die Gruppe
   **OP AI Gateway** mit allen Chat-Modellen in die `chatLanguageModels.json`
   ein, jedes Modell mit dem Protokoll, über das das Gateway es ohne
@@ -377,8 +393,10 @@ immer nur eine aktiv, damit kein Modell doppelt erscheint.
   Erweiterung ihre Modellliste und sich selbst aktuell: Sie installiert jeden
   Build des Gateways, dessen Prüfsumme von der installierten abweicht, auch
   bei gleicher Version (Abschalten über die Einstellung
-  `opAiGateway.autoUpdate`); `update` hat in diesem Modus nichts
-  zu tun. Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
+  `opAiGateway.autoUpdate`). `update` muss die Erweiterung in diesem Modus
+  nicht aktualisieren; es schaltet nur GitHub Copilots eigene
+  Code-Vervollständigung wieder ab, falls sie wieder eingeschaltet wurde.
+  Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
   mit `BUILD_AGENTS` gebaut), bricht `setup` ab; dann `--mode byok`
   verwenden. Mehr zur Erweiterung: [`vscode-extension/README.md`](../vscode-extension/README.md).
 
@@ -398,9 +416,9 @@ ohne eine schickt die Erweiterung erst nach einer Auswahl eine Stufe.
 | Datei | Inhalt |
 |---|---|
 | `chatLanguageModels.json` im VS-Code-Benutzerverzeichnis | nur BYOK: Gruppe „OP AI Gateway“ mit Modellen und Adressen, **ohne** Token |
-| `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell) |
+| `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell), `github.copilot.enable` (`{"*": false}`) und `github.copilot.nextEditSuggestions.enabled` (`false`) (Copilots eigene Code-Vervollständigung aus) |
 | `globalStorage/op-ai-gateway.op-ai-gateway/handoff.json` im Benutzerverzeichnis | nur Extension: Übergabedatei mit Adresse, Token und Prüfsumme der installierten Erweiterung (0600), wird nie gesichert und von der Erweiterung gelöscht |
-| `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der vier Einstellungen, eine gespeicherte Gruppe; **kein** Token |
+| `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der sechs Einstellungen, eine gespeicherte Gruppe; **kein** Token |
 
 Das Benutzerverzeichnis ist unter macOS
 `~/Library/Application Support/Code/User`, unter Linux `~/.config/Code/User`,
@@ -481,7 +499,7 @@ unten). Claude Desktop und Claude Code schalten unabhängig voneinander.
   Mischung aus Gateway-Modellen und GitHub gibt es nicht. Wer
   `COPILOT_OFFLINE=true` selbst gesetzt hat, muss es für GitHub Copilot
   wieder entfernen (`off` weist darauf hin).
-- **VS Code**: `off` setzt die vier Einstellungen auf ihre früheren Werte
+- **VS Code**: `off` setzt die sechs Einstellungen auf ihre früheren Werte
   zurück, soweit sie noch den von `gateway-connect` gesetzten Wert haben, und
   nimmt im BYOK-Modus die Gruppe aus der `chatLanguageModels.json` (der
   Verweis auf VS Codes gespeicherten Schlüssel bleibt in der
