@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { describe, expect, it } from 'vitest';
+import { GatewayClient } from '../src/gatewayClient';
+
+const TOKEN = 'tok-very-secret';
+const reply = (data: unknown[], status = 200): typeof fetch =>
+  (async () => new Response(JSON.stringify({ data }), { status })) as typeof fetch;
+
+describe('GatewayClient.listModels', () => {
+  it('requests flavors=all with the token only in the Authorization header', async () => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const f = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ data: [] }));
+    }) as unknown as typeof fetch;
+    await new GatewayClient({ url: 'https://gw.example.com', token: TOKEN }, f).listModels();
+    expect(calls[0].url).toBe('https://gw.example.com/v1/models?flavors=all');
+    expect(calls[0].url).not.toContain(TOKEN);
+    const headers = new Headers(calls[0].init?.headers);
+    expect(headers.get('authorization')).toBe(`Bearer ${TOKEN}`);
+    expect(JSON.stringify(calls[0].init).split(TOKEN).length - 1).toBe(1);
+  });
+
+  it('picks native_api, else first known api entry, else falls back with one warning', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([
+        { id: 'a', native_api: 'messages', api: ['chat_completions', 'messages'] },
+        { id: 'b', api: ['bogus', 'responses'] },
+        { id: 'c', native_api: 'nope', api: ['chat_completions'] },
+        { id: 'd' },
+        { id: 'e', api: ['bogus'] },
+      ]),
+    );
+    const models = await c.listModels();
+    expect(models.map((m) => [m.id, m.wire])).toEqual([
+      ['a', 'messages'],
+      ['b', 'responses'],
+      ['c', 'chat_completions'],
+      ['d', 'chat_completions'],
+      ['e', 'chat_completions'],
+    ]);
+    expect(c.warnings).toHaveLength(1);
+  });
+
+  it('skips alias, non-chat, id-less and duplicate rows; keeps kind-less rows', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([
+        { id: 'chat', kind: 'chat', api: ['responses'] },
+        { id: 'old' },
+        { id: 'alias', kind: 'chat', original_model_id: 'x' },
+        { id: 'emb', kind: 'embedding' },
+        { kind: 'chat' },
+        { id: 'chat', kind: 'chat' },
+      ]),
+    );
+    expect((await c.listModels()).map((m) => m.id)).toEqual(['chat', 'old']);
+  });
+
+  it('maps name, context length, vision and reasoning', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([
+        {
+          id: 'm1',
+          display_name: 'Model One',
+          api: ['messages'],
+          context_length: 200000,
+          capabilities: { vision: true, reasoning: false },
+          reasoning: { levels: ['low', 'high'] },
+        },
+        { id: 'm2', api: ['messages'] },
+      ]),
+    );
+    expect(await c.listModels()).toEqual([
+      {
+        id: 'm1',
+        name: 'Model One',
+        wire: 'messages',
+        contextLength: 200000,
+        vision: true,
+        reasoning: true,
+      },
+      { id: 'm2', name: 'm2', wire: 'messages', vision: false, reasoning: false },
+    ]);
+  });
+
+  it('throws without the token on HTTP errors and transport failures', async () => {
+    const bad = new GatewayClient({ url: 'https://gw', token: TOKEN }, reply([], 401));
+    await expect(bad.listModels()).rejects.toThrow(/401/);
+    const down = new GatewayClient({ url: 'https://gw', token: TOKEN }, (async () => {
+      throw new Error(`boom ${TOKEN}`);
+    }) as typeof fetch);
+    const err = await down.listModels().catch((e: Error) => e);
+    expect((err as Error).message).not.toContain(TOKEN);
+  });
+});

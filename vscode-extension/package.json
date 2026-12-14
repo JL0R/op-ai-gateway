@@ -1,0 +1,70 @@
+{
+  "name": "op-ai-gateway",
+  "displayName": "OP AI Gateway",
+  "description": "Use the models of your OP AI Gateway in GitHub Copilot Chat.",
+  "version": "0.2.0",
+  "publisher": "op-ai-gateway",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JL0R/op-ai-gateway.git"
+  },
+  "private": true,
+  "type": "commonjs",
+  "engines": {
+    "vscode": "^1.104.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "op-ai-gateway",
+        "displayName": "OP AI Gateway"
+      }
+    ],
+    "commands": [
+      {
+        "command": "opAiGateway.signIn",
+        "title": "OP AI Gateway: Sign in"
+      },
+      {
+        "command": "opAiGateway.signOut",
+        "title": "OP AI Gateway: Sign out"
+      },
+      {
+        "command": "opAiGateway.refreshModels",
+        "title": "OP AI Gateway: Refresh models"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js --sourcemap",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "package": "npm run build && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^26.1.1",
+    "@types/vscode": "1.104.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^9.1.2",
+    "globals": "^17.11.0",
+    "prettier": "^3.9.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.67.0",
+    "vitest": "^4.1.10"
+  }
+}

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Gateway model list. Pure module: no `vscode` import.
+import type { Credentials } from './auth';
+
+export type Wire = 'messages' | 'responses' | 'chat_completions';
+
+export interface GatewayModel {
+  id: string;
+  name: string;
+  wire: Wire;
+  contextLength?: number;
+  vision: boolean;
+  reasoning: boolean;
+}
+
+export const NO_WIRE_WARNING =
+  'For some models the gateway reports no known protocol; they are called over Chat Completions.';
+
+type Row = Record<string, unknown>;
+
+const isWire = (v: unknown): v is Wire =>
+  v === 'messages' || v === 'responses' || v === 'chat_completions';
+
+// native_api, else the first known entry of api.
+function pickWire(row: Row): Wire | undefined {
+  if (isWire(row.native_api)) return row.native_api;
+  return Array.isArray(row.api) ? row.api.find(isWire) : undefined;
+}
+
+const asRecord = (v: unknown): Row => (v && typeof v === 'object' ? (v as Row) : {});
+
+export class GatewayClient {
+  /** Warnings of the last listModels call. */
+  warnings: string[] = [];
+
+  constructor(
+    private readonly creds: Credentials,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  async listModels(): Promise<GatewayModel[]> {
+    this.warnings = [];
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.creds.url}/v1/models?flavors=all`, {
+        headers: { Authorization: `Bearer ${this.creds.token}`, Accept: 'application/json' },
+      });
+    } catch {
+      throw new Error('Gateway unreachable');
+    }
+    if (!res.ok) throw new Error(`Gateway answered HTTP ${res.status}`);
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      throw new Error('Gateway returned an unreadable model list');
+    }
+    const rows = Array.isArray(body) ? body : asRecord(body).data;
+    if (!Array.isArray(rows)) throw new Error('Gateway returned an unreadable model list');
+
+    const seen = new Set<string>();
+    const models: GatewayModel[] = [];
+    let fallback = false;
+    for (const raw of rows) {
+      const row = asRecord(raw);
+      const id = typeof row.id === 'string' ? row.id : '';
+      const chat = !('kind' in row) || row.kind === 'chat';
+      if (!id || seen.has(id) || !chat || row.original_model_id != null) continue;
+      seen.add(id);
+      let wire = pickWire(row);
+      if (!wire) {
+        wire = 'chat_completions';
+        fallback = true;
+      }
+      models.push(toModel(row, id, wire));
+    }
+    if (fallback) this.warnings.push(NO_WIRE_WARNING);
+    return models;
+  }
+}
+
+function toModel(row: Row, id: string, wire: Wire): GatewayModel {
+  const caps = asRecord(row.capabilities);
+  const levels = asRecord(row.reasoning).levels;
+  const hasLevels = Array.isArray(levels) && levels.some((l) => typeof l === 'string' && l);
+  const name =
+    typeof row.display_name === 'string' && row.display_name
+      ? row.display_name
+      : typeof row.name === 'string' && row.name
+        ? row.name
+        : id;
+  const model: GatewayModel = {
+    id,
+    name,
+    wire,
+    vision: caps.vision === true,
+    reasoning: caps.reasoning === true || hasLevels,
+  };
+  const ctx = row.context_length;
+  if (typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0) {
+    model.contextLength = Math.trunc(ctx);
+  }
+  return model;
+}
