@@ -53,6 +53,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The vendor_account_sharing_enabled master flag as the shell reads it; on
       // unless a test turns it off, so the provider-accounts column is there.
       sharingEnabled?: boolean;
+      // The storage module switch as the shell reads it; on unless a test turns it off.
+      storageEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -102,6 +104,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           userId={opts.userId ?? 'usr_1'}
           systemAdminMode={opts.systemAdminMode ?? false}
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
+          storageEnabled={opts.storageEnabled ?? true}
         />
       </ToastProvider>,
     );
@@ -664,6 +667,26 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // checkbox -- just a dash.
       expect(within(rowFor('Owner Person')).queryAllByRole('checkbox')).toHaveLength(0);
       expect(within(rowFor('Plain Person')).queryAllByRole('checkbox')).toHaveLength(0);
+    });
+
+    it('hides the storage-server permission column while storage is switched off', async () => {
+      renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        storageEnabled: false,
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+      await openMembers();
+      await screen.findByText('Manager Person');
+      expect(
+        screen.queryByRole('checkbox', {
+          name: `${t.groupsPermStorageServers} – Manager Person`,
+        }),
+      ).not.toBeInTheDocument();
+      // The sibling columns stay.
+      expect(
+        screen.getByRole('checkbox', { name: `${t.groupsPermServers} – Manager Person` }),
+      ).toBeInTheDocument();
     });
 
     // The storage-server flag (new write right, default off): its own column,

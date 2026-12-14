@@ -61,15 +61,19 @@ describe('MirrorView', () => {
 });
 
 describe('mirror view registration', () => {
-  it('is a nav entry at /mirror for an elevated system admin only', async () => {
+  it('is a nav entry at /mirror for an elevated system admin while the mirror is on', async () => {
     const { navItems, viewRegistry } = await import('./views');
     const item = navItems.find((i) => i.id === 'mirror');
     expect(item?.href).toBe('/mirror');
     expect(messages.de[item!.labelKey]).toBe('Mirror');
-    const ctx = (isAdmin: boolean, systemAdminMode: boolean) =>
-      ({ isAdmin, systemAdminMode }) as Parameters<typeof viewRegistry.mirror.gate>[0];
+    const ctx = (isAdmin: boolean, systemAdminMode: boolean, mirrorEnabled = true) =>
+      ({ isAdmin, systemAdminMode, mirrorEnabled }) as Parameters<
+        typeof viewRegistry.mirror.gate
+      >[0];
     expect(viewRegistry.mirror.gate(ctx(false, false))).toBe(false);
     expect(viewRegistry.mirror.gate(ctx(true, false))).toBe(false);
     expect(viewRegistry.mirror.gate(ctx(true, true))).toBe(true);
+    // The effective mirror switch is a second condition.
+    expect(viewRegistry.mirror.gate(ctx(true, true, false))).toBe(false);
   });
 });

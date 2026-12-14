@@ -348,11 +348,15 @@ function RoleCheckboxes({
   roles,
   onChange,
   idPrefix,
+  hiddenRoles = [],
 }: Readonly<{
   t: Translation;
   roles: readonly ServerRole[];
   onChange: (next: ServerRole[]) => void;
   idPrefix: string;
+  // Roles not offered (the storage role while the storage module is off, unless the
+  // server already holds it); a hidden role that is selected stays selected.
+  hiddenRoles?: readonly ServerRole[];
 }>) {
   const labels: Record<ServerRole, string> = {
     ai: t.serverRoleAi,
@@ -360,7 +364,7 @@ function RoleCheckboxes({
   };
   return (
     <Box>
-      {SERVER_ROLES.map((role) => (
+      {SERVER_ROLES.filter((r) => !hiddenRoles.includes(r)).map((role) => (
         <FormControlLabel
           key={role}
           control={
@@ -393,6 +397,8 @@ export function ServerList({
   loading = false,
   pollIntervalMs,
   section = 'ai',
+  storageEnabled = true,
+  mirrorEnabled = true,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -519,6 +525,12 @@ export function ServerList({
   // listStorageServers; the servers/setServers props belong to the AI section)
   // and presets the create form's role to storage.
   section?: 'ai' | 'storage';
+  // The storage module switch and the EFFECTIVE mirror state (the shell's probe).
+  // While storage is off the storage-role features (catalog, jobs, copies) and the
+  // storage role itself (unless already held) are not offered; while the mirror is
+  // off neither mirror action is.
+  storageEnabled?: boolean;
+  mirrorEnabled?: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const isStorage = section === 'storage';
@@ -1272,7 +1284,7 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
-    ...(rolesOf(server).includes('storage')
+    ...(storageEnabled && rolesOf(server).includes('storage')
       ? [
           {
             key: 'catalog',
@@ -1291,7 +1303,7 @@ export function ServerList({
     // The storage mirror: a storage server's settings and cache in the storage
     // section, an AI server's assignment and client status in the AI section
     // (one Mirror action per section, also for a server with both roles).
-    ...(isStorage && rolesOf(server).includes('storage')
+    ...(mirrorEnabled && isStorage && rolesOf(server).includes('storage')
       ? [
           {
             key: 'storage-mirror',
@@ -1301,7 +1313,7 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
-    ...(!isStorage && rolesOf(server).includes('ai')
+    ...(mirrorEnabled && !isStorage && rolesOf(server).includes('ai')
       ? [
           {
             key: 'server-mirror',
@@ -1312,7 +1324,7 @@ export function ServerList({
         ]
       : []),
     // The AI section's view of the copies onto this server.
-    ...(!isStorage && rolesOf(server).includes('ai')
+    ...(storageEnabled && !isStorage && rolesOf(server).includes('ai')
       ? [
           {
             key: 'copy-jobs',
@@ -1650,6 +1662,7 @@ export function ServerList({
                   roles={createRoles}
                   onChange={setCreateRoles}
                   idPrefix="server-create-role"
+                  hiddenRoles={storageEnabled ? [] : ['storage']}
                 />
               </Box>
             )}
@@ -1933,6 +1946,9 @@ export function ServerList({
                 setRolesError('');
               }}
               idPrefix="server-edit-role"
+              hiddenRoles={
+                storageEnabled || rolesOf(editServer).includes('storage') ? [] : ['storage']
+              }
             />
             {rolesError && (
               <Alert severity="error" sx={{ mt: 1 }}>

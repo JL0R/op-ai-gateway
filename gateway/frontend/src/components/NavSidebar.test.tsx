@@ -23,6 +23,7 @@ const navItems: NavItem[] = [
   { id: 'dashboard', labelKey: 'dashboard', href: '/dashboard', icon: LayoutDashboard },
   { id: 'chat', labelKey: 'chat', href: '/chat', icon: MessageSquare },
   { id: 'providers', labelKey: 'providers', href: '/providers', icon: Cloud },
+  { id: 'storageServers', labelKey: 'storageServers', href: '/storage-servers', icon: Warehouse },
   { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
   { id: 'system', labelKey: 'system', href: '/system', icon: SlidersHorizontal },
@@ -165,11 +166,30 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           currentUser={asUser('system_admin')}
           expanded
           systemAdminMode
+          storageEnabled
+          mirrorEnabled
           t={t}
         />,
       );
       fireEvent.click(screen.getByRole('link', { name: t.mirrorNav }));
       expect(onSelect).toHaveBeenCalledWith('mirror');
+    });
+
+    it('hides the Mirror item from an elevated system admin while the mirror is off', () => {
+      render(
+        <NavSidebar
+          navItems={navItems}
+          view="dashboard"
+          onSelect={vi.fn()}
+          currentUser={asUser('system_admin')}
+          expanded
+          systemAdminMode
+          storageEnabled
+          t={t}
+        />,
+      );
+      expect(screen.getByRole('link', { name: t.storageServers })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: t.mirrorNav })).not.toBeInTheDocument();
     });
 
     it('shows the elevated System-Admin-Modus hint above Dashboard, only when elevated', () => {

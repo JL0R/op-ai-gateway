@@ -128,6 +128,13 @@ export type SystemSettings = {
   // it takes effect only while that one is on. A subscription account is shared at
   // most as "shared", never "full", whatever this says.
   vendor_subscription_sharing_enabled: boolean;
+  // Storage MODULE switch (on where storage was already in use, off otherwise):
+  // while off the storage servers, package catalog, uploads, Hugging Face import
+  // and copies are paused (409 storage.module_disabled); stored data is kept.
+  storage_enabled: boolean;
+  // The package-mirror sub-switch, the RAW stored value (it only takes effect while
+  // storage_enabled is on; the portal probe reports the effective one).
+  mirror_enabled: boolean;
   // Anthropic prompt caching flag, off by default (opt-in, experimental). While on,
   // the gateway's Anthropic translate path places cache_control breakpoints so
   // repeated context is billed at cache rates.
@@ -580,6 +587,11 @@ export function systemApi(fetcher: Fetcher) {
       // while the master one is on.
       vendor_account_sharing_enabled?: boolean;
       vendor_subscription_sharing_enabled?: boolean;
+      // The storage module switch and its mirror sub-switch. 409
+      // storage.module_in_use / mirror.module_in_use refuse a switch-off while
+      // jobs or prefill runs are still active.
+      storage_enabled?: boolean;
+      mirror_enabled?: boolean;
       anthropic_prompt_caching_enabled?: boolean;
       vendor_account_routing_mode?: VendorAccountRoutingMode;
       // Omitted keeps the stored value, "" resets to the built-in default.

@@ -66,6 +66,8 @@ function makeSystemSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemS
     vendor_subscription_sharing_enabled: false,
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
+    storage_enabled: true,
+    mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
     energy_default_price_per_kwh: 0,
@@ -3946,8 +3948,9 @@ describe('storage-servers view registration', () => {
     expect(messages.de[navItems[idx].labelKey]).toBe('Storage-Server');
     expect(messages.en[navItems[idx].labelKey]).toBe('Storage servers');
     expect(navItems[idx - 1].id).toBe('servers');
-    const gateCtx = {} as Parameters<typeof viewRegistry.servers.gate>[0];
-    expect(viewRegistry.storageServers.gate(gateCtx)).toBe(viewRegistry.servers.gate(gateCtx));
+    const gateCtx = { storageEnabled: true } as Parameters<typeof viewRegistry.servers.gate>[0];
+    expect(viewRegistry.storageServers.gate(gateCtx)).toBe(true);
+    expect(viewRegistry.storageServers.gate({ ...gateCtx, storageEnabled: false })).toBe(false);
   });
 });
 
@@ -3982,5 +3985,75 @@ describe('switching between the AI and storage nav entries', () => {
     expect(await screen.findByRole('heading', { name: t.storageServers })).toBeInTheDocument();
     expect(screen.queryByText(t.serverEditTitle)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(t.serverNameLabel)).not.toBeInTheDocument();
+  });
+});
+
+describe('ServerList follows the storage and mirror switches', () => {
+  const aiServer = makeServer('ai1', 'healthy');
+  const dual = { ...makeServer('dual', 'healthy'), roles: ['ai' as const, 'storage' as const] };
+
+  function renderSwitch(
+    section: 'ai' | 'storage',
+    servers: PortalServer[],
+    flags: { storageEnabled?: boolean; mirrorEnabled?: boolean },
+  ) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      listStorageServers: vi.fn(async () => ({ data: servers })),
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          t={t}
+          api={fakeApi}
+          servers={section === 'ai' ? servers : []}
+          setServers={vi.fn()}
+          role="admin"
+          section={section}
+          {...flags}
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('offers no copy-jobs action while storage is off, but still the AI actions', async () => {
+    renderSwitch('ai', [aiServer], { storageEnabled: false, mirrorEnabled: false });
+    await screen.findByText('Server ai1');
+    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+    expect(screen.getByRole('button', { name: t.applicationManage })).toBeInTheDocument();
+  });
+
+  it('offers the storage role only when storage is on or the server already holds it', async () => {
+    renderSwitch('ai', [aiServer], { storageEnabled: false, mirrorEnabled: false });
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await screen.findByRole('checkbox', { name: t.serverRoleAi });
+    expect(screen.queryByRole('checkbox', { name: t.serverRoleStorage })).toBeNull();
+    cleanup();
+    renderSwitch('ai', [dual], { storageEnabled: false, mirrorEnabled: false });
+    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    expect(await screen.findByRole('checkbox', { name: t.serverRoleStorage })).toBeChecked();
+  });
+
+  it('offers no storage role on the create form while storage is off', async () => {
+    renderSwitch('ai', [], { storageEnabled: false, mirrorEnabled: false });
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    expect(screen.getByRole('checkbox', { name: t.serverRoleAi })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: t.serverRoleStorage })).toBeNull();
+  });
+
+  it('offers no mirror action while the mirror is off, in either section', async () => {
+    renderSwitch('ai', [aiServer], { storageEnabled: true, mirrorEnabled: false });
+    await screen.findByText('Server ai1');
+    expect(screen.queryByRole('button', { name: t.mirrorServerAction })).toBeNull();
+    expect(screen.getByRole('button', { name: t.serverActionCopyJobs })).toBeInTheDocument();
+    cleanup();
+    renderSwitch('storage', [dual], { storageEnabled: true, mirrorEnabled: false });
+    await screen.findByText('Server dual');
+    expect(screen.queryByRole('button', { name: t.mirrorServerAction })).toBeNull();
+    expect(screen.getByRole('button', { name: t.storageActionCatalog })).toBeInTheDocument();
   });
 });

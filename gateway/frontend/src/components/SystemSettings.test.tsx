@@ -69,6 +69,8 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     vendor_subscription_sharing_enabled: false,
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
+    storage_enabled: true,
+    mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
     energy_default_price_per_kwh: 0,
@@ -461,6 +463,64 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           (screen.getByLabelText(t.systemVendorAccountsEnabledLabel) as HTMLInputElement).checked,
         ).toBe(true),
       );
+    });
+  });
+
+  describe(`SystemSettings storage module [${locale}]`, () => {
+    it('keeps the mirror checkbox disabled until storage is checked', async () => {
+      renderSystemSettings(makeSettings({ storage_enabled: false, mirror_enabled: false }));
+      const storage = (await screen.findByLabelText(
+        t.systemStorageEnabledLabel,
+      )) as HTMLInputElement;
+      const mirror = screen.getByLabelText(t.systemMirrorEnabledLabel) as HTMLInputElement;
+      expect(storage.checked).toBe(false);
+      expect(mirror).toBeDisabled();
+      expect(screen.getByText(t.systemStorageEnabledNote)).toBeInTheDocument();
+      expect(screen.getByText(t.systemMirrorEnabledNote)).toBeInTheDocument();
+      fireEvent.click(storage);
+      expect(mirror).toBeEnabled();
+    });
+
+    it('saves both switches', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ storage_enabled: false, mirror_enabled: false }),
+      );
+      fireEvent.click(await screen.findByLabelText(t.systemStorageEnabledLabel));
+      fireEvent.click(screen.getByLabelText(t.systemMirrorEnabledLabel));
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        storage_enabled: true,
+        mirror_enabled: true,
+      });
+    });
+
+    it('keeps the stored mirror flag while storage is off', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ storage_enabled: false, mirror_enabled: true }),
+      );
+      const save = await screen.findByRole('button', { name: t.save });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        storage_enabled: false,
+        mirror_enabled: true,
+      });
+    });
+
+    it('shows a refused switch-off as the localized toast', async () => {
+      const updateSystemSettings = vi.fn(async () => {
+        throw new PortalApiError(409, 'storage.module_in_use', 'jobs running');
+      });
+      renderSystemSettings(makeSettings(), {
+        updateSystemSettings: updateSystemSettings as unknown as PortalApi['updateSystemSettings'],
+      });
+      fireEvent.click(await screen.findByLabelText(t.systemStorageEnabledLabel));
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      expect(
+        await screen.findByText(`storage.module_in_use: ${t.errorStorageModuleInUse}`),
+      ).toBeInTheDocument();
     });
   });
 
