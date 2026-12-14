@@ -207,11 +207,11 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
 
 - The gateway serves the VSIX like the `gateway-connect` binaries
   (`/api/connect/v1/download/vscode-extension`, token-authenticated). `gateway-connect` downloads it
-  during `setup`/`update` in Extension mode.
+  during `setup` in Extension mode; later versions the extension fetches itself (see 4).
 - *(Call made in design, correctable.)* The VSIX is built at image build time in a Node stage of
   `Dockerfile.agent-builder` (npm dependencies and `vsce` baked in, so deploys stay offline) and copied
   into the `agent-bin` volume at deploy like the binaries. Its version is the gateway build version;
-  `update` reinstalls when the installed version differs.
+  the extension reinstalls itself when the gateway offers a different version.
 
 ### 6. `gateway-connect` target `copilot-app`
 
