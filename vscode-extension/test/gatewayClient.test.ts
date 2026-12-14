@@ -23,7 +23,7 @@ describe('GatewayClient.listModels', () => {
     expect(JSON.stringify(calls[0].init).split(TOKEN).length - 1).toBe(1);
   });
 
-  it('picks native_api, else first known api entry, else falls back with one warning', async () => {
+  it('picks native_api, else chat_completions, else the first known api entry', async () => {
     const c = new GatewayClient(
       { url: 'https://gw', token: TOKEN },
       reply([
@@ -32,6 +32,10 @@ describe('GatewayClient.listModels', () => {
         { id: 'c', native_api: 'nope', api: ['chat_completions'] },
         { id: 'd' },
         { id: 'e', api: ['bogus'] },
+        // No native wire: chat_completions when offered, even if listed later.
+        { id: 'f', api: ['messages', 'chat_completions'] },
+        // Anthropic-only: the only known wire.
+        { id: 'g', api: ['messages'] },
       ]),
     );
     const models = await c.listModels();
@@ -41,8 +45,11 @@ describe('GatewayClient.listModels', () => {
       ['c', 'chat_completions'],
       ['d', 'chat_completions'],
       ['e', 'chat_completions'],
+      ['f', 'chat_completions'],
+      ['g', 'messages'],
     ]);
     expect(c.warnings).toHaveLength(1);
+    expect(c.fallbackIds).toEqual(['d', 'e']);
   });
 
   it('skips alias, non-chat, id-less and duplicate rows; keeps kind-less rows', async () => {

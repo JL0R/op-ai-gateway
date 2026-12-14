@@ -74,8 +74,8 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 				"context_length": 200000, "api": []string{"messages", "chat_completions"}, "native_api": "messages",
 				"reasoning": map[string]any{"levels": []string{"low", "medium", "high"}, "default": "medium"},
 			},
-			// No native_api (native wire not accepted): the first api entry.
-			// The reasoning flag without levels gives no levels.
+			// No native_api (native wire not accepted): chat_completions when
+			// api offers it. The reasoning flag without levels gives no levels.
 			{
 				"id": "gpt-x", "kind": "chat", "capabilities": map[string]any{"vision": false, "reasoning": true},
 				"api": []string{"responses", "chat_completions"},
@@ -98,7 +98,7 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 				ID: "claude-x", Name: "claude-x", Wire: WireMessages, ContextLength: 200000, Vision: true,
 				Reasoning: true, ReasoningLevels: []string{"low", "medium", "high"},
 			},
-			{ID: "gpt-x", Name: "gpt-x", Wire: WireResponses, Reasoning: true},
+			{ID: "gpt-x", Name: "gpt-x", Wire: WireChatCompletions, Reasoning: true},
 			{ID: "gh/qwen", Name: "gh/qwen", Wire: WireChatCompletions, Reasoning: true, ReasoningLevels: []string{"low", "high"}},
 		}
 		if !reflect.DeepEqual(models, want) {
@@ -147,6 +147,27 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 		})
 		models, warnings := fetch(t, g)
 		want := []Model{{ID: "m1", Name: "m1", Wire: WireResponses}}
+		if !reflect.DeepEqual(models, want) || len(warnings) != 0 {
+			t.Fatalf("models = %+v, warnings = %q", models, warnings)
+		}
+	})
+
+	t.Run("no native wire", func(t *testing.T) {
+		g := newGateway(t, []map[string]any{
+			// Both flavors, no native wire: the gateway translates, so
+			// chat_completions even though messages is listed first.
+			{"id": "both", "kind": "chat", "api": []string{"messages", "chat_completions"}},
+			// Anthropic-only: the only known wire.
+			{"id": "anthropic-only", "kind": "chat", "api": []string{"messages"}},
+			// An unknown native wire with chat_completions on offer.
+			{"id": "future", "kind": "chat", "api": []string{"responses", "chat_completions"}, "native_api": "future"},
+		})
+		models, warnings := fetch(t, g)
+		want := []Model{
+			{ID: "both", Name: "both", Wire: WireChatCompletions},
+			{ID: "anthropic-only", Name: "anthropic-only", Wire: WireMessages},
+			{ID: "future", Name: "future", Wire: WireChatCompletions},
+		}
 		if !reflect.DeepEqual(models, want) || len(warnings) != 0 {
 			t.Fatalf("models = %+v, warnings = %q", models, warnings)
 		}

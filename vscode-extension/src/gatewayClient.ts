@@ -23,10 +23,13 @@ type Row = Record<string, unknown>;
 const isWire = (v: unknown): v is Wire =>
   v === 'messages' || v === 'responses' || v === 'chat_completions';
 
-// native_api, else the first known entry of api.
+// native_api when known. A model without a native wire is called on
+// chat_completions when api offers it (the gateway then translates), else on
+// the first known api entry (an anthropic-only row gets messages).
 function pickWire(row: Row): Wire | undefined {
   if (isWire(row.native_api)) return row.native_api;
-  return Array.isArray(row.api) ? row.api.find(isWire) : undefined;
+  const known = Array.isArray(row.api) ? row.api.filter(isWire) : [];
+  return known.includes('chat_completions') ? 'chat_completions' : known[0];
 }
 
 const asRecord = (v: unknown): Row => (v && typeof v === 'object' ? (v as Row) : {});

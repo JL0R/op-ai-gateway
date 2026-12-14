@@ -41,9 +41,9 @@ type Model struct {
 // Fetch GETs root+"/v1/models?flavors=all" and returns the chat models in
 // listing order. Rows of another kind, generated Claude alias rows
 // (original_model_id) and rows without an id or with a repeated id are
-// skipped. The wire is native_api, else the first known api entry, else
-// chat_completions; the last case (an older gateway without protocol data)
-// adds one warning for the whole fetch.
+// skipped. The wire is chosen by pickWire; a row without any known wire (an
+// older gateway without protocol data) is called on chat_completions and adds
+// one warning for the whole fetch.
 func Fetch(ctx context.Context, c *gatewayapi.Client, root string) (models []Model, warnings []string, err error) {
 	cl := *c
 	cl.Flavor = gatewayapi.FlavorOpenAI
@@ -86,18 +86,29 @@ func knownWire(v any) (string, bool) {
 	return "", false
 }
 
-// pickWire returns native_api, else the first known entry of api.
+// pickWire returns native_api when it is a known wire. A model without a
+// native wire is called on chat_completions when api offers it (the gateway
+// then translates), else on the first known api entry (an anthropic-only row
+// gets messages). It reports false when the row names no known wire at all.
 func pickWire(row gatewayapi.Row) (string, bool) {
 	if w, ok := knownWire(row["native_api"]); ok {
 		return w, true
 	}
 	list, _ := row["api"].([]any)
+	first := ""
 	for _, v := range list {
-		if w, ok := knownWire(v); ok {
+		w, ok := knownWire(v)
+		if !ok {
+			continue
+		}
+		if w == WireChatCompletions {
 			return w, true
 		}
+		if first == "" {
+			first = w
+		}
 	}
-	return "", false
+	return first, first != ""
 }
 
 func model(row gatewayapi.Row, id, wire string) Model {
