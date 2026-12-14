@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,12 +30,22 @@ func TestCopilotCLIRequestShapes(t *testing.T) {
 		// relayedVerbatim: the native passthrough relays the upstream stream as is;
 		// the chat completions path re-frames it, so it is checked by content.
 		relayedVerbatim bool
+		isToolResult    func(any) bool
 		toolResult      func(t *testing.T, body map[string]any) any
 	}{
 		{
 			name: "messages", fixture: "messages_request.json", path: "/v1/messages", upstreamPath: "/v1/messages",
 			sse:          "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"agent-model\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 			extraHeaders: map[string]string{"anthropic-version": "2023-06-01"}, relayedVerbatim: true,
+			isToolResult: func(v any) bool {
+				blocks, _ := v.([]any)
+				for _, b := range blocks {
+					if m, _ := b.(map[string]any); m["type"] == "tool_result" {
+						return true
+					}
+				}
+				return false
+			},
 			toolResult: func(t *testing.T, body map[string]any) any {
 				msgs := body["messages"].([]any)
 				last := msgs[len(msgs)-1].(map[string]any)
@@ -44,6 +55,7 @@ func TestCopilotCLIRequestShapes(t *testing.T) {
 		{
 			name: "responses", fixture: "responses_request.json", path: "/v1/responses", upstreamPath: "/v1/responses",
 			relayedVerbatim: true,
+			isToolResult:    func(v any) bool { m, _ := v.(map[string]any); return m["type"] == "function_call_output" },
 			sse:             "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n",
 			toolResult: func(t *testing.T, body map[string]any) any {
 				in := body["input"].([]any)
@@ -52,7 +64,8 @@ func TestCopilotCLIRequestShapes(t *testing.T) {
 		},
 		{
 			name: "chat_completions", fixture: "chat_completions_request.json", path: "/v1/chat/completions", upstreamPath: "/v1/chat/completions",
-			sse: "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\ndata: [DONE]\n\n",
+			isToolResult: func(v any) bool { m, _ := v.(map[string]any); return m["role"] == "tool" },
+			sse:          "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\ndata: [DONE]\n\n",
 			toolResult: func(t *testing.T, body map[string]any) any {
 				msgs := body["messages"].([]any)
 				return msgs[len(msgs)-1]
@@ -93,7 +106,7 @@ func TestCopilotCLIRequestShapes(t *testing.T) {
 			t.Cleanup(up.Close)
 			srv := newAgentStreamTestServer(t, up.URL)
 
-			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(string(body)))
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
 			req.Header.Set("Authorization", "Bearer dev-secret")
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("x-initiator", "agent")
@@ -127,8 +140,14 @@ func TestCopilotCLIRequestShapes(t *testing.T) {
 			if err := json.Unmarshal(gotBody, &recv); err != nil {
 				t.Fatalf("upstream body is not JSON: %v (%.200s)", err, gotBody)
 			}
+			if tools, ok := sent["tools"].([]any); !ok || len(tools) == 0 {
+				t.Fatalf("fixture tools = %v, want a non-empty list", sent["tools"])
+			}
 			if !reflect.DeepEqual(recv["tools"], sent["tools"]) {
 				t.Fatalf("tool definitions changed on the way to the upstream:\n got %.400v\nwant %.400v", recv["tools"], sent["tools"])
+			}
+			if !tc.isToolResult(tc.toolResult(t, sent)) {
+				t.Fatalf("fixture tool result has the wrong shape: %v", tc.toolResult(t, sent))
 			}
 			if got, want := tc.toolResult(t, recv), tc.toolResult(t, sent); !reflect.DeepEqual(got, want) {
 				t.Fatalf("tool result changed on the way to the upstream:\n got %v\nwant %v", got, want)
