@@ -127,6 +127,71 @@ func TestCreateApplicationHealthFieldsDefaultsAndPersist(t *testing.T) {
 	}
 }
 
+// An Ollama application's health path defaults to /api/version: Ollama answers
+// the stock /v1/health with 404, which marked a default Ollama application
+// unhealthy and took its models out of routing and every listing. Every other
+// type keeps /v1/health, and an explicit path is kept as sent.
+func TestCreateApplicationOllamaHealthPathDefault(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	svc, _ := newServerTestService(t, now)
+	server := createTestServer(t, svc, "S", "s.example.test")
+
+	dflt, err := svc.CreateApplication(context.Background(), ownerToken(), server.ID, CreateApplicationRequest{
+		Type: routing.ProviderOllama, Port: 11434, Scheme: "http",
+	})
+	if err != nil {
+		t.Fatalf("CreateApplication (default): %v", err)
+	}
+	if dflt.HealthCheckPath != "/api/version" {
+		t.Fatalf("ollama health_check_path default = %q, want /api/version", dflt.HealthCheckPath)
+	}
+
+	explicit, err := svc.CreateApplication(context.Background(), ownerToken(), server.ID, CreateApplicationRequest{
+		Type: routing.ProviderOllama, Port: 11435, Scheme: "http", HealthCheckPath: "/v1/health",
+	})
+	if err != nil {
+		t.Fatalf("CreateApplication (explicit): %v", err)
+	}
+	if explicit.HealthCheckPath != "/v1/health" {
+		t.Fatalf("explicit health_check_path = %q, want it kept", explicit.HealthCheckPath)
+	}
+}
+
+// An empty health path on a PATCH normalizes to the default of the type the
+// application has after the PATCH: /api/version for Ollama, whether the type
+// was Ollama already or is changed to it in the same request, and /v1/health
+// for a type changed away from Ollama.
+func TestUpdateApplicationEmptyHealthPathFollowsType(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	svc, _ := newServerTestService(t, now)
+	server := createTestServer(t, svc, "S", "s.example.test")
+	app, err := svc.CreateApplication(context.Background(), ownerToken(), server.ID, CreateApplicationRequest{
+		Type: routing.ProviderOllama, Port: 11434, Scheme: "http", HealthCheckPath: "/custom",
+	})
+	if err != nil {
+		t.Fatalf("create app: %v", err)
+	}
+	empty := ""
+	vllm, ollama := routing.ProviderVLLM, routing.ProviderOllama
+	for _, step := range []struct {
+		name string
+		typ  *string
+		want string
+	}{
+		{"same type", nil, "/api/version"},
+		{"changed away from ollama", &vllm, "/v1/health"},
+		{"changed to ollama", &ollama, "/api/version"},
+	} {
+		got, err := svc.UpdateApplication(context.Background(), ownerToken(), app.ID, UpdateApplicationRequest{Type: step.typ, HealthCheckPath: &empty})
+		if err != nil {
+			t.Fatalf("%s: update: %v", step.name, err)
+		}
+		if got.HealthCheckPath != step.want {
+			t.Fatalf("%s: health_check_path = %q, want %q", step.name, got.HealthCheckPath, step.want)
+		}
+	}
+}
+
 func TestCreateApplicationRejectsInvalidHealthPath(t *testing.T) {
 	now := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
 	svc, _ := newServerTestService(t, now)

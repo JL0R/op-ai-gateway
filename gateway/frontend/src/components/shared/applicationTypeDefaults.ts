@@ -35,13 +35,17 @@ import type {
 //     /v1/health with 404, so the stock '/v1/health' path under the stock
 //     'health_path' mode takes the application unreachable after one failed
 //     probe cycle, the same silent failure as above. Only the PATH diverges
-//     for it; the mode stays.
+//     for it; the mode stays. ollama is the second such type: Ollama answers
+//     GET /api/version (200, with or without a loaded model) and GET
+//     /v1/health with 404, so its path is /api/version (the backend default
+//     for an ollama create without a path, and migration 138 moved stored
+//     ollama rows off /v1/health).
 //
 // All four ride the same migrateTypeFields preservation contract as every
 // other field here instead of a bespoke special case: a field still holding
 // the OLD type's default migrates to the NEW type's default, and a value the
-// operator already changed is left alone. Every pre-existing type keeps its
-// current effective values for healthCheckMode ('health_path'),
+// operator already changed is left alone. Every pre-existing type but ollama
+// keeps its current effective values for healthCheckMode ('health_path'),
 // healthCheckPath ('/v1/health') and apiFlavors (['openai', 'anthropic']), so
 // this widening changes nothing for them.
 //
@@ -67,15 +71,14 @@ export interface TypeDefaults {
   // and is not part of this contract.
   healthCheckMode: ApplicationHealthMode;
   // The exception to "health path stays out" -- see the doc comment above. Used
-  // when healthCheckMode is 'health_path'; every type but audio_cpp keeps the
-  // stock value.
+  // when healthCheckMode is 'health_path'; every type but audio_cpp and ollama
+  // keeps the stock value.
   healthCheckPath: string;
   // The exception to "flavors stay out" -- see the doc comment above.
   apiFlavors: string[];
 }
 
-// The stock health path the application form starts from, and every type but
-// audio_cpp keeps.
+// The stock health path every type but audio_cpp and ollama keeps.
 export const stockApplicationHealthPath = '/v1/health';
 
 // Per-type sensible defaults (researched 2026-08-02; see the design spec).
@@ -90,7 +93,8 @@ export const applicationTypeDefaults: Record<ApplicationType, TypeDefaults> = {
     contextProbePath: '',
     timeoutMs: 30000,
     healthCheckMode: 'health_path',
-    healthCheckPath: stockApplicationHealthPath,
+    // Ollama answers the stock /v1/health with 404 (see the doc comment above).
+    healthCheckPath: '/api/version',
     apiFlavors: ['openai', 'anthropic'],
   },
   vllm: {

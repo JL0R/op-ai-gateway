@@ -170,6 +170,7 @@ var migrations = []migration{
 	{version: 135, name: "mirror_profile_source_port_offset", up: migration135Up},
 	{version: 136, name: "github_copilot_vendor", up: migration136Up},
 	{version: 137, name: "storage_module_switch", up: migration137Up},
+	{version: 138, name: "ollama_health_path", up: migration138Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5952,4 +5953,19 @@ func migration137Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration138Up moves every Ollama application still on the stock health path
+// /v1/health to /api/version, the Ollama default since this migration
+// (portal.defaultHealthCheckPathFor). Ollama answers /v1/health with 404, so
+// in health_path mode such an application was never healthy and its models
+// were out of routing; in another mode the path is unused until the operator
+// switches to health_path, which then works. A path of the operator's own and
+// every other type are left alone, and a re-run matches nothing. No schema
+// change.
+func migration138Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	_, err := tx.ExecContext(ctx, dl.rebind(
+		`update applications set health_check_path = ? where type = ? and health_check_path = ?`),
+		"/api/version", "ollama", "/v1/health")
+	return err
 }

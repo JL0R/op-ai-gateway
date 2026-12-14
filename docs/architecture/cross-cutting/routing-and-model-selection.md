@@ -305,12 +305,22 @@ and an authoritative loaded-model list reported by the agent, which is what
 prefer-loaded routing and model groups' `loaded_only` consume for such a server.
 See [Agent-Managed Model Runtime](agent-runtime-manager.md).
 
+`ollama` keeps every stock value but one: its health path is `/api/version`,
+not `/v1/health`. Ollama answers `/v1/health` with 404, so under the stock
+`health_path` mode an Ollama application was never healthy and its models were
+out of routing and every listing. `/api/version` answers 200 whether a model is
+loaded or not. The backend applies it to an `ollama` create (or update) that
+sends no path (`portal.defaultHealthCheckPathFor`), the form prefills it, and
+migration 138 moved every stored `ollama` row still on `/v1/health` to it.
+
 `stable_diffusion_cpp` is the application type for an **external**
 stable-diffusion.cpp `sd-server`, and it too dispatches to the shared client:
 the images relay is a native passthrough to the OpenAI-compatible images
 paths, and the Ollama client — the only client of its own besides `mock`'s —
 relays natively only to `/api/generate`, for `/v1/completions`
-([ADR-149](../09-architecture-decisions.md)), and refuses every other native path.
+([ADR-149](../09-architecture-decisions.md)), and to `/v1/responses` and
+`/v1/messages` ([ADR-150](../09-architecture-decisions.md#adr-150--the-ollama-client-relays-v1responses-and-v1messages-natively-so-an-ollama-applications-default-passthrough-modes-work)),
+and refuses every other native path, the images paths among them.
 The type's value is its defaults, because three stock values each break this
 server in a way that is hard to trace from the symptom: it has no
 `/v1/health`; the stock 30 s `timeout_ms` leaves too little headroom, since a

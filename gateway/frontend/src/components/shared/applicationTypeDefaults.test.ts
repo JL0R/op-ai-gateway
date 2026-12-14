@@ -25,7 +25,7 @@ describe('applicationTypeDefaults', () => {
     });
   });
 
-  it('ollama defaults both endpoint modes to passthrough, /api/ps auto, no probe', () => {
+  it('ollama defaults both endpoint modes to passthrough, /api/ps auto, no probe, /api/version health', () => {
     expect(applicationTypeDefaults.ollama).toEqual({
       port: 11434,
       scheme: 'http',
@@ -36,7 +36,7 @@ describe('applicationTypeDefaults', () => {
       contextProbePath: '',
       timeoutMs: 30000,
       healthCheckMode: 'health_path',
-      healthCheckPath: '/v1/health',
+      healthCheckPath: '/api/version',
       apiFlavors: ['openai', 'anthropic'],
     });
   });
@@ -268,11 +268,18 @@ describe('audio_cpp defaults', () => {
     expect(patch.healthCheckPath).toBe('/v1/health');
   });
 
+  it('moves an untouched ollama health path to the stock path when the type switches away', () => {
+    const current = { ...applicationTypeDefaults.ollama };
+    const patch = migrateTypeFields('ollama', 'vllm', current);
+    expect(patch.healthCheckPath).toBe('/v1/health');
+  });
+
   // Every other type keeps the stock path, so the widening changes nothing for
   // them.
   it('keeps the stock /v1/health path for every other type', () => {
     for (const [type, d] of Object.entries(applicationTypeDefaults)) {
-      if (type === 'audio_cpp' || type === 'vllm_sr' || type === 'strata') continue;
+      if (type === 'audio_cpp' || type === 'ollama' || type === 'vllm_sr' || type === 'strata')
+        continue;
       expect(d.healthCheckPath, type).toBe('/v1/health');
     }
   });

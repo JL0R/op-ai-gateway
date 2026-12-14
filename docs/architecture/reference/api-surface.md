@@ -629,7 +629,10 @@ Three vocabularies on `ApplicationDTO`/`CreateApplicationRequest`/
 
 - **`type`**: `ollama` | `vllm` | `llama_cpp` | `llama_swap` | `litellm` |
   `server_agent` | `stable_diffusion_cpp` | `audio_cpp` | `vllm_sr` | `strata`. Anything else is refused as
-  `application.type_invalid` (400). `stable_diffusion_cpp` is an external
+  `application.type_invalid` (400). An empty `health_check_path` (on create, or sent empty on
+  update) becomes the type's default: `/api/version` for `ollama`, which answers `/v1/health`
+  with 404 (the type the application has after the update counts), and `/v1/health` for every
+  other type. `stable_diffusion_cpp` is an external
   stable-diffusion.cpp `sd-server`; its model discovery reads
   `/sdapi/v1/sd-models`, derived from the type, and its backend `timeout_ms`
   default is 600000, like `server_agent`'s. The portal form's other defaults
