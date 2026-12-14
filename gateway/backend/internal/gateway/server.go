@@ -2120,12 +2120,13 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// context_length, which is omitted when the window is unknown).
 	caps := modelCapabilities(m)
 	caps["reasoning"] = m.Reasoning != nil
+	apis := modelAPIs(m)
 	item := map[string]any{
 		"id":           m.ID,
 		"object":       "model",
 		"owned_by":     "op-ai-gateway",
 		"capabilities": caps,
-		"api":          modelAPIs(m),
+		"api":          apis,
 		"kind":         modelKind(m),
 	}
 	// native_api is the wire the gateway forwards the model on untranslated.
@@ -2133,7 +2134,7 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// gateway accepts for this name (it is in api); otherwise it is left out and
 	// clients fall back to the first api entry. Every such row carries it
 	// whatever its kind, which is why kind exists.
-	if apis := item["api"].([]string); m.NativeAPI != "" && slices.Contains(apis, m.NativeAPI) {
+	if m.NativeAPI != "" && slices.Contains(apis, m.NativeAPI) {
 		item["native_api"] = m.NativeAPI
 	}
 	// context_length is the usable window in tokens, the standard location
@@ -2149,8 +2150,8 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 }
 
 // modelAPIs lists the wires a row can be called on: messages (anthropic
-// flavor), chat_completions (openai flavor) and responses (only when it is the
-// native wire), in that order with the native wire moved first. A native wire
+// flavor), chat_completions (openai flavor) and responses (openai flavor, only
+// when it is the native wire), in that order with the native wire moved first. A native wire
 // the flavors do not offer is not listed.
 func modelAPIs(m portal.ModelDTO) []string {
 	out := make([]string, 0, 3)
@@ -2160,7 +2161,7 @@ func modelAPIs(m portal.ModelDTO) []string {
 	if slices.Contains(m.Flavors, routing.APIFlavorOpenAI) {
 		out = append(out, portal.WireChatCompletions)
 	}
-	if m.NativeAPI == portal.WireResponses {
+	if m.NativeAPI == portal.WireResponses && slices.Contains(m.Flavors, routing.APIFlavorOpenAI) {
 		out = append(out, portal.WireResponses)
 	}
 	if i := slices.Index(out, m.NativeAPI); i > 0 {
@@ -2193,21 +2194,15 @@ func modelKind(m portal.ModelDTO) string {
 // flavor, dropping generated Claude alias rows (OriginalModelID set): the
 // Copilot clients list real models only.
 func allChatFlavorDTOs(models []portal.ModelDTO) []portal.ModelDTO {
-	out := make([]portal.ModelDTO, 0, len(models))
-	for _, m := range models {
-		if m.OriginalModelID != "" {
-			continue
-		}
-		if slices.Contains(m.Flavors, routing.APIFlavorOpenAI) || slices.Contains(m.Flavors, routing.APIFlavorAnthropic) {
-			out = append(out, m)
-		}
-	}
-	return out
+	return filterModelDTOs(models, func(m portal.ModelDTO) bool {
+		return m.OriginalModelID == "" &&
+			(slices.Contains(m.Flavors, routing.APIFlavorOpenAI) || slices.Contains(m.Flavors, routing.APIFlavorAnthropic))
+	})
 }
 
 // modelCapabilities is the capability object both /v1/models and the LM Studio
 // v2 /api/v1/models carry per model, built by one function so the two listings
-// stay identical. vision (accepts image input), image (generates images) and
+// share it; /v1/models adds a reasoning flag on top (openAIModelItem). vision (accepts image input), image (generates images) and
 // image_edit (edits images) are the fail-closed AND-folds the portal row already
 // carries. trained_for_tool_use is a CONSTANT true: the gateway tracks no
 // per-model tool-support verdict (see #219), so every chat model it lists is
@@ -2318,9 +2313,14 @@ func anthropicModelDTOs(models []portal.ModelDTO) []portal.ModelDTO {
 // modelDTOsOnFlavor keeps, in order, the rows whose flavors carry flavor. The
 // result is non-nil even when no row qualifies.
 func modelDTOsOnFlavor(models []portal.ModelDTO, flavor string) []portal.ModelDTO {
+	return filterModelDTOs(models, func(m portal.ModelDTO) bool { return slices.Contains(m.Flavors, flavor) })
+}
+
+// filterModelDTOs keeps, in order, the rows keep accepts; the result is non-nil.
+func filterModelDTOs(models []portal.ModelDTO, keep func(portal.ModelDTO) bool) []portal.ModelDTO {
 	out := make([]portal.ModelDTO, 0, len(models))
 	for _, m := range models {
-		if slices.Contains(m.Flavors, flavor) {
+		if keep(m) {
 			out = append(out, m)
 		}
 	}

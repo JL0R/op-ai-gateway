@@ -30,16 +30,17 @@ func listingItemJSON(t *testing.T, m portal.ModelDTO) map[string]json.RawMessage
 func TestModelsListingAddsWireAndKind(t *testing.T) {
 	both := []string{routing.APIFlavorOpenAI, routing.APIFlavorAnthropic}
 	cases := []struct {
-		name     string
-		m        portal.ModelDTO
-		native   string // "" = key absent
-		api      []string
-		kind     string
-		reasonng string
+		name      string
+		m         portal.ModelDTO
+		native    string // "" = key absent
+		api       []string
+		kind      string
+		reasoning string
 	}{
 		{"anthropic native", portal.ModelDTO{ID: "a", Flavors: both, NativeAPI: portal.WireMessages}, "messages", []string{"messages", "chat_completions"}, "chat", "false"},
 		{"responses native", portal.ModelDTO{ID: "r", Flavors: []string{routing.APIFlavorOpenAI}, NativeAPI: portal.WireResponses}, "responses", []string{"responses", "chat_completions"}, "chat", "false"},
 		{"native wire not accepted", portal.ModelDTO{ID: "v", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireChatCompletions}, "", []string{"messages"}, "chat", "false"},
+		{"responses native, no openai flavor", portal.ModelDTO{ID: "q", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireResponses}, "", []string{"messages"}, "chat", "false"},
 		{"no native wire", portal.ModelDTO{ID: "n", Flavors: []string{routing.APIFlavorOpenAI}}, "", []string{"chat_completions"}, "chat", "false"},
 		{"embedding", portal.ModelDTO{ID: "e", Flavors: []string{routing.APIFlavorOpenAI}, Embedding: true, NativeAPI: portal.WireChatCompletions}, "chat_completions", []string{"chat_completions"}, "embedding", "false"},
 		{"reasoning", portal.ModelDTO{ID: "x", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireMessages, Reasoning: &portal.ModelReasoningDTO{}}, "messages", []string{"messages"}, "chat", "true"},
@@ -63,8 +64,8 @@ func TestModelsListingAddsWireAndKind(t *testing.T) {
 			}
 			var caps map[string]json.RawMessage
 			_ = json.Unmarshal(item["capabilities"], &caps)
-			if string(caps["reasoning"]) != c.reasonng {
-				t.Fatalf("capabilities.reasoning = %s, want %s", caps["reasoning"], c.reasonng)
+			if string(caps["reasoning"]) != c.reasoning {
+				t.Fatalf("capabilities.reasoning = %s, want %s", caps["reasoning"], c.reasoning)
 			}
 		})
 	}
@@ -87,6 +88,8 @@ func TestModelKind(t *testing.T) {
 	}
 }
 
+// The exact default id list is pinned in claude_alias_listing_test.go; this
+// checks the default keeps anthropic-only rows out and alias rows in.
 func TestModelsListingDefaultRowSetUnchanged(t *testing.T) {
 	srv := newClaudeAliasListingServer(t)
 	byID := openAIModelEntryByID(t, openAIModelEntries(t, srv, claudeListingAliasSecret, "/v1/models"))

@@ -1389,11 +1389,17 @@ paths:
         `capabilities` (see the OriginalModelId schema). A model with
         reasoning levels also carries `reasoning` (see ModelReasoning), left
         out when it has none. Each entry also carries `native_api` (the wire
-        the model is forwarded on untranslated, omitted when unknown), `api`
+        the model is forwarded on untranslated, omitted when unknown or when that wire is not in `api`), `api`
         (the wires it can be called on, native first) and `kind`. The query
         `flavors=all` lists every row with the openai or the anthropic flavor
         and leaves out generated Claude alias rows; any other value keeps the
         default row set. Alias: /openai/v1/models.
+      parameters:
+        - name: flavors
+          in: query
+          required: false
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -1406,6 +1412,12 @@ paths:
     get:
       tags: [inference]
       summary: Alias of /v1/models (also takes `flavors=all`)
+      parameters:
+        - name: flavors
+          in: query
+          required: false
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -7578,8 +7590,8 @@ components:
       type: object
       description: >
         The capability flags both /v1/models and /api/v1/models carry per model,
-        built by one shared helper so the two listings stay identical (issue
-        #222). vision/image/image_edit are the portal's fail-closed AND-folds;
+        built by one shared helper (issue #222); /v1/models adds a `reasoning`
+        boolean to the object, /api/v1/models does not. vision/image/image_edit are the portal's fail-closed AND-folds;
         trained_for_tool_use is always true. vision and trained_for_tool_use are
         the keys the LM Studio v2 shape / opencode read; image and image_edit are
         gateway extensions beyond those two keys.
@@ -7847,8 +7859,8 @@ components:
                 items: { type: string, enum: [messages, chat_completions, responses] }
                 description: >
                   The wires the row can be called on: messages (anthropic
-                  flavor), chat_completions (openai flavor), responses (only
-                  when it is the native wire); the native wire first.
+                  flavor), chat_completions (openai flavor), responses (openai
+                  flavor, only when it is the native wire); the native wire first.
               kind:
                 type: string
                 enum: [chat, embedding, rerank, transcription, speech, image, decision]
