@@ -1817,6 +1817,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/images/generations", s.handleOpenAIImages)
 	s.mux.HandleFunc("/openai/v1/images/edits", s.handleOpenAIImagesEdit)
 	s.mux.HandleFunc("/v1/images/edits", s.handleOpenAIImagesEdit)
+	s.mux.HandleFunc("/openai/v1/completions", s.handleOpenAICompletions)
+	s.mux.HandleFunc("/v1/completions", s.handleOpenAICompletions)
 	s.mux.HandleFunc("/openai/v1/audio/speech", s.handleOpenAISpeech)
 	s.mux.HandleFunc("/v1/audio/speech", s.handleOpenAISpeech)
 	s.mux.HandleFunc("/v1/systemone", s.handleSystemOne)

@@ -244,6 +244,15 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 	if target.Provider == "" {
 		return ""
 	}
+	// Fill-in-the-middle has no EndpointMode and no translate fallback either:
+	// the path is the FIM endpoint of the target's effective kind (a
+	// server_agent child's spec type included), /infill or /api/generate, and
+	// "" for a kind without one -- no upstream is ever called for it
+	// (resolveCompletionsTarget refuses it first).
+	if apiFlavor == apiFlavorOpenAICompletions {
+		wire, _ := completionsWireFor(target)
+		return wire.path
+	}
 	// images has no EndpointMode to look up (see endpointModeFor's doc comment)
 	// and no translate fallback either, so it is answered here, before the
 	// mode lookup and the provider fallbacks below apply -- both of which
@@ -1065,6 +1074,14 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 		return
 	}
 
+	// A /v1/completions answer is read whole, bounded, and translated before a
+	// byte is written -- see relayCompletionsResponse. Like a decisions request
+	// it never streams, so the total timeout above bounds the read.
+	if rel.completionsRewrite != nil {
+		s.relayCompletionsResponse(w, r, ex, resp, rel.completionsRewrite)
+		return
+	}
+
 	// A non-2xx from the IMAGES upstream (sd-server) needs its error shape
 	// normalised into an OpenAI-compatible object before the client sees it --
 	// see normalizeImagesUpstreamError's own doc comment for why the type/code
@@ -1586,6 +1603,11 @@ type nativeRelay struct {
 	// normalization. Nil on every other relay, which keeps them on the copier
 	// byte for byte.
 	decisionsRewrite *decisionsRewrite
+	// completionsRewrite hands a /v1/completions answer to the buffered
+	// relayCompletionsResponse, which translates the FIM upstream's answer into
+	// OpenAI's text_completion: set on every /v1/completions relay, nil on
+	// every other.
+	completionsRewrite *completionsRewrite
 	// foreignRetried marks the one retry proxyNative sends after a target refused
 	// a replayed reasoning blob (peekForeignReasoningRefusal): set on that retry,
 	// whose upstreamBody is the history without the opaque blobs, so a second

@@ -243,6 +243,17 @@ func (c *OllamaClient) CompleteStream(ctx context.Context, target routing.Target
 	return emit(inference.StreamEvent{Type: inference.StreamEventCompleted, Usage: usage})
 }
 
+var _ NativeProxyClient = (*OllamaClient)(nil)
+
+// ProxyNative POSTs body to the given path on the Ollama upstream and returns
+// its answer with the body still open (doNativeProxy's contract: no
+// target.Timeout, the per-app upstream credential from ctx, never the
+// client's token). POST /v1/completions relays its /api/generate body
+// through it (ADR-149).
+func (c *OllamaClient) ProxyNative(ctx context.Context, target routing.Target, path string, body []byte, contentType string) (*ProxyResponse, error) {
+	return doNativeProxy(ctx, c.http, target, path, body, contentType)
+}
+
 var _ Prober = (*OllamaClient)(nil)
 
 // Probe issues a GET against the application's health path; a 2xx is reachable.

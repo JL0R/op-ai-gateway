@@ -17099,9 +17099,10 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
 FIM one. FIM works only on mappings someone marked `fim: yes` (or an agent-launched Ollama child
 that reports insert support) and on Copilot's completion models. That Copilot stays silent while
 signed in with the two settings off is read from the bundle, not run; until gateway-connect has
-written them, a signed-in user still gets GitHub's completions. Whether llama-swap proxies
-`/infill` is taken from its source rather than a live run, and `llama_swap` leaves the kinds if
-the source says otherwise; llama.cpp `/infill` is covered by stub tests only. The Copilot
+written them, a signed-in user still gets GitHub's completions. That llama-swap proxies
+`POST /infill` (picking the model from the JSON body's `model`) is read from its source (its list
+of model-dispatched JSON routes and its README), not from a live run; llama.cpp `/infill` is
+covered by stub tests only. The Copilot
 completion path is reverse-engineered like the other Copilot paths and verified live only against
 a connected account; proxy behaviour (streaming only, usage fields) may change. FIM calls are
 recognisable in usage by their `provider_path`; chat-path ghost text looks like any chat call of

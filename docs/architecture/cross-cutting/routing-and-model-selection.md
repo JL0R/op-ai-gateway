@@ -307,8 +307,11 @@ See [Agent-Managed Model Runtime](agent-runtime-manager.md).
 
 `stable_diffusion_cpp` is the application type for an **external**
 stable-diffusion.cpp `sd-server`, and it too dispatches to the shared client:
-the images relay is a native passthrough, and the Ollama client — the only
-client of its own besides `mock`'s — does not implement `NativeProxyClient`.
+the images relay is a native passthrough to the OpenAI-compatible images
+paths, and the Ollama client — the only client of its own besides `mock`'s —
+discovers and chats through Ollama's `/api` dialect (its native relay, added for
+`/v1/completions`' `/api/generate` in
+[ADR-149](../09-architecture-decisions.md), posts to whatever path it is given).
 The type's value is its defaults, because three stock values each break this
 server in a way that is hard to trace from the symptom: it has no
 `/v1/health`; the stock 30 s `timeout_ms` leaves too little headroom, since a

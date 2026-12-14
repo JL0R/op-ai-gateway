@@ -365,3 +365,36 @@ func TestOllamaCompleteOutputSchema(t *testing.T) {
 		t.Fatalf("format present without an OutputSchema: %#v", got["format"])
 	}
 }
+
+// TestOllamaClientProxyNative pins the native relay /v1/completions uses for
+// an Ollama target: the body goes to the given path on the target's endpoint
+// as it was built, and the upstream's answer comes back with its body open.
+func TestOllamaClientProxyNative(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/generate" {
+			t.Errorf("request = %s %s, want POST /api/generate", r.Method, r.URL.Path)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"model":"m","prompt":"a","suffix":"b","stream":false}` {
+			t.Errorf("body = %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte(`{"response":"x"}`))
+	}))
+	defer upstream.Close()
+
+	var client NativeProxyClient = NewOllamaClient(upstream.Client())
+	resp, err := client.ProxyNative(context.Background(), routing.Target{Provider: routing.ProviderOllama, Endpoint: upstream.URL}, "/api/generate", []byte(`{"model":"m","prompt":"a","suffix":"b","stream":false}`), "application/json")
+	if err != nil {
+		t.Fatalf("ProxyNative: %v", err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusTeapot || string(got) != `{"response":"x"}` {
+		t.Fatalf("response = %d %s, want the upstream's own status and body", resp.StatusCode, got)
+	}
+}

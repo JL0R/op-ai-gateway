@@ -35,6 +35,7 @@ const (
 	endpointSystemOne                                   // /v1/systemone (System One decisions)
 	endpointDecisions                                   // /v1/decisions (OpenAI Decisions)
 	endpointRealtime                                    // /v1/realtime (OpenAI Realtime WebSocket; openai_audio flavor family)
+	endpointCompletions                                 // /v1/completions (OpenAI legacy completions, fill-in-the-middle only)
 )
 
 // sessionInfo is the extractor result. ExplicitHeader is the raw
@@ -98,6 +99,9 @@ func extractClientSession(h http.Header, raw []byte, endpoint sessionEndpoint) s
 		// /v1/systemone and /v1/decisions have no per-endpoint header signal
 		// either; see the fuller comment on sessionFromBody's decisions case
 		// below.
+	case endpointCompletions:
+		// /v1/completions has no per-endpoint header signal either; see the
+		// fuller comment on sessionFromBody's completions case below.
 	case endpointRealtime:
 		// /v1/realtime is a WebSocket upgrade: no body to read and no per-endpoint
 		// header signal; the explicit session header (step 1) still applies.
@@ -180,6 +184,12 @@ func sessionFromBody(raw []byte, endpoint sessionEndpoint) (id, source string) {
 		// translate route drops it, ADR-098), not a conversation: a decision is
 		// a one-shot verdict like a System One one. The explicit session header
 		// (step 1 of extractClientSession) still applies.
+	case endpointCompletions:
+		// /v1/completions (fill-in-the-middle ghost text) carries no session
+		// signal: its request (model, prompt, suffix, sampling) has no
+		// prompt_cache_key and no metadata, and each completion is a one-shot
+		// call with no conversation to pin an affinity to. The explicit session
+		// header (step 1 of extractClientSession) still applies.
 	case endpointRealtime:
 		// /v1/realtime has no request body at all (a WebSocket upgrade), so there
 		// is no body signal to read.

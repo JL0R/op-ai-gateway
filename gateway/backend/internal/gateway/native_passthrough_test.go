@@ -1873,3 +1873,30 @@ func TestUpstreamPathOpenAIDecisionsFollowsTheConcreteRoute(t *testing.T) {
 		})
 	}
 }
+
+// TestUpstreamPathCompletions pins the FIM branch of upstreamPath: the path is
+// chosen by the target's effective kind (a server_agent child's spec type
+// included), never by the provider fallbacks, and a kind without a FIM wire
+// has no path at all (no upstream is called for it).
+func TestUpstreamPathCompletions(t *testing.T) {
+	cases := []struct {
+		name   string
+		target routing.Target
+		want   string
+	}{
+		{"llama.cpp", routing.Target{Provider: routing.ProviderLlamaCPP}, "/infill"},
+		{"llama-swap", routing.Target{Provider: routing.ProviderLlamaSwap}, "/infill"},
+		{"ollama", routing.Target{Provider: routing.ProviderOllama}, "/api/generate"},
+		{"agent llama.cpp child", routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeLlamaCpp)}, "/infill"},
+		{"agent ollama child", routing.Target{Provider: routing.ProviderServerAgent, LiveProgressSpecType: string(routing.RuntimeSpecTypeOllama)}, "/api/generate"},
+		{"vllm has no FIM wire", routing.Target{Provider: routing.ProviderVLLM}, ""},
+		{"unresolved target", routing.Target{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := upstreamPath(tc.target, apiFlavorOpenAICompletions, endpointCompletions); got != tc.want {
+				t.Fatalf("upstreamPath = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
