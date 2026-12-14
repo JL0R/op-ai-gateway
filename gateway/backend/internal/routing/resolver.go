@@ -913,9 +913,15 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	if req.SkipVendorAccounts {
 		return r.resolveStandard(ctx, token, req, apiFlavor, now)
 	}
+	// credits collects the Copilot accounts the vendor step skips as exhausted
+	// (#481): when the request then finds no route anywhere, the answer is the
+	// credits refusal with the earliest reset instead of ErrNoModelRoute. It
+	// changes only that final answer, never the routing order: a standard route
+	// that serves the name still wins.
+	var credits copilotCreditsSkips
 	mode := r.vendorMode()
 	if mode == vendorRoutingModeVendorFirst {
-		if target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor); err != nil {
+		if target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor, &credits); err != nil {
 			return Target{}, err
 		} else if ok {
 			return target, nil
@@ -923,13 +929,13 @@ func (r *Resolver) Resolve(ctx context.Context, token auth.Token, req inference.
 	}
 	target, err := r.resolveStandard(ctx, token, req, apiFlavor, now)
 	if mode == vendorRoutingModeFallbackOnly && errors.Is(err, ErrNoModelRoute) {
-		if vendorTarget, ok, verr := r.resolveVendorAccount(ctx, token, req, apiFlavor); verr != nil {
+		if vendorTarget, ok, verr := r.resolveVendorAccount(ctx, token, req, apiFlavor, &credits); verr != nil {
 			return Target{}, verr
 		} else if ok {
 			return vendorTarget, nil
 		}
 	}
-	return target, err
+	return target, credits.refusal(err)
 }
 
 // probeVendorAccounts answers a probe resolve (inference.Request.ProbeVendorAccounts):
@@ -953,7 +959,9 @@ func (r *Resolver) probeVendorAccounts(ctx context.Context, token auth.Token, re
 	if req.SkipVendorAccounts {
 		return Target{}, ErrNoModelRoute
 	}
-	target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor)
+	// No credits collector: a probe's only reader is the group failover, which
+	// accepts another member or relays the vendor's own answer, never this error.
+	target, ok, err := r.resolveVendorAccount(ctx, token, req, apiFlavor, nil)
 	if err != nil {
 		return Target{}, err
 	}
@@ -1222,6 +1230,8 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 // group the principal is provisioned into (see VendorAccountEnumerator, the
 // single routing-time grant). It returns (Target, true, nil) on a match,
 // (Target{}, false, nil) for no match, and a non-nil error only on a store failure.
+// Every Copilot account it skips as exhausted (single or group member) is noted in
+// credits (nil: not collected), from which Resolve builds the credits refusal.
 //
 // It matches only when EVERY precondition holds, each a deliberate guard:
 //   - r.vendorOn(): the vendor_accounts_enabled master flag is on. Off → the
@@ -1275,7 +1285,7 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 // TokenVendorPrefix).
 // Dispatch trusts the Target's VendorAccountID and is owner-agnostic: the sealed
 // credential opens only at the dispatch edge, so a borrower never sees it.
-func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string) (Target, bool, error) {
+func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string, credits *copilotCreditsSkips) (Target, bool, error) {
 	if !r.vendorAccountRoutingEligible(token, req, apiFlavor) {
 		return Target{}, false, nil
 	}
@@ -1283,38 +1293,52 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 	if err != nil {
 		return Target{}, false, fmt.Errorf("resolve vendor accounts: %w", err)
 	}
-	if t, ok, err := r.resolveVendorGroup(ctx, token, req, apiFlavor, accounts); err != nil || ok {
+	if t, ok, err := r.resolveVendorGroup(ctx, token, req, apiFlavor, accounts, credits); err != nil || ok {
 		return t, ok, err
 	}
 	decision := isVendorDecisionRequest(req, apiFlavor)
 	for _, acc := range accounts {
-		if !r.vendorAccountUsable(acc, token, apiFlavor, decision) {
-			continue
+		t, ok, err := r.vendorAccountServes(ctx, acc, token, req, apiFlavor, decision, credits)
+		if err != nil || ok {
+			return t, ok, err
 		}
-		prefix, allowed := TokenVendorPrefix(token, acc)
-		if !allowed {
-			continue
-		}
-		models, err := r.store.VendorAccountModels(ctx, acc.ID)
-		if err != nil {
-			return Target{}, false, fmt.Errorf("resolve vendor account models: %w", err)
-		}
-		t, ok := vendorAccountModelMatch(acc, models, token, prefix, req, apiFlavor)
-		if !ok {
-			continue
-		}
-		// A Copilot account whose included credits are used up (and that may not
-		// run into billed overage) is skipped like an unusable one. Checked only
-		// for the account whose row matched, so no other request pays the usage
-		// read or fails on it.
-		if _, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock()); err != nil {
-			return Target{}, false, err
-		} else if exhausted {
-			continue
-		}
-		return t, true, nil
 	}
 	return Target{}, false, nil
+}
+
+// vendorAccountServes is resolveVendorAccount's step for ONE account: the
+// dispatch target when acc is usable, the token may use it, one of its model
+// rows matches the request and (for a Copilot account) its included credits are
+// not used up; ok false means the loop moves on to the next account. A Copilot
+// account whose credits are used up (and that may not run into billed overage)
+// is skipped like an unusable one; that is checked only for the account whose
+// row matched, so no other request pays the usage read or fails on it, and the
+// skip is noted in credits for the credits refusal.
+func (r *Resolver) vendorAccountServes(ctx context.Context, acc VendorAccount, token auth.Token, req inference.Request, apiFlavor string, decision bool, credits *copilotCreditsSkips) (Target, bool, error) {
+	if !r.vendorAccountUsable(acc, token, apiFlavor, decision) {
+		return Target{}, false, nil
+	}
+	prefix, allowed := TokenVendorPrefix(token, acc)
+	if !allowed {
+		return Target{}, false, nil
+	}
+	models, err := r.store.VendorAccountModels(ctx, acc.ID)
+	if err != nil {
+		return Target{}, false, fmt.Errorf("resolve vendor account models: %w", err)
+	}
+	t, ok := vendorAccountModelMatch(acc, models, token, prefix, req, apiFlavor)
+	if !ok {
+		return Target{}, false, nil
+	}
+	u, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock())
+	if err != nil {
+		return Target{}, false, err
+	}
+	if exhausted {
+		credits.note(u, vendorUsageFiguresVisible(token, acc))
+		return Target{}, false, nil
+	}
+	return t, true, nil
 }
 
 // vendorAccountUsable is resolveVendorAccount's per-account gate, before any

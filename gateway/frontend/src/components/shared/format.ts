@@ -760,6 +760,10 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'provider.timeout': 'errorProviderTimeout',
   'provider.invalid_response': 'errorProviderInvalidResponse',
   'model.not_allowed': 'errorModelNotAllowed',
+  // #481: completionErrorCode's answer when the only vendor accounts serving the
+  // model are GitHub Copilot accounts whose included credits are used up (429,
+  // routing.VendorCreditsExhaustedError), reachable from the chat text path too.
+  'vendor_account.credits_exhausted': 'errorVendorAccountCreditsExhausted',
 };
 
 /**

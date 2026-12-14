@@ -100,7 +100,7 @@ func (s *Server) beginStream(w http.ResponseWriter, r *http.Request, token auth.
 			return nil, false
 		}
 		slog.Warn("inference stream resolve failed", "path", r.URL.Path, "api_flavor", req.APIFlavor, "model", req.Model, "code", completionErrorCode(err), "status", completionHTTPStatus(err), "err", err)
-		body := writeCompletionErrorCaptured(w, err)
+		body := writeResolveErrorCaptured(w, token, req.APIFlavor, err)
 		s.recordUsage(start, token, req, routing.Target{}, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: "application/json"}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), req.APIFlavor), nil)
 		return nil, false
 	}
@@ -342,6 +342,8 @@ func (ss *streamSession) reselect(err error) bool {
 // attempt's, and it is registered again under its id; the usage row finish records
 // is that attempt's.
 func (ss *streamSession) vendorFailover(err error) bool {
+	// Every limit answer of a Copilot account, grouped or not, asks for a usage pull.
+	ss.s.noteVendorLimitError(ss.target, err)
 	var limit *provider.LimitError
 	if ss.target.VendorGroupID == "" || !errors.As(err, &limit) {
 		return false

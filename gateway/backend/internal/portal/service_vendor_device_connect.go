@@ -49,14 +49,20 @@ type pendingVendorDeviceConnect struct {
 	deviceAuthID string
 	userCode     string
 	deviceCode   string
-	// githubToken is the GitHub token a Copilot poll already received while its
-	// token exchange failed transiently; the next poll retries the exchange with it
-	// instead of polling GitHub again (the device code is spent). Memory only: never
-	// logged, returned or stored.
+	// githubToken is the GitHub token a Copilot poll already received. It is held
+	// as soon as GitHub hands it over, before the token exchange, so a later poll of
+	// the same entry -- after a transient exchange failure or a failed persist --
+	// retries exchange + persist with it and never polls the spent device code
+	// again. Memory only: never logged, returned or stored.
 	githubToken string
-	interval    time.Duration
-	nextPollAt  time.Time
-	createdAt   time.Time
+	// inFlight is set by reserve while a poll of this entry is running and cleared
+	// by release on every return path: a second poll meanwhile -- even past
+	// nextPollAt, e.g. while a slow exchange outlasts the interval -- is refused
+	// and answers "pending" without an upstream call.
+	inFlight   bool
+	interval   time.Duration
+	nextPollAt time.Time
+	createdAt  time.Time
 }
 
 // key identifies the entry for clear/schedule: the Copilot device_code or the
@@ -126,22 +132,39 @@ func (c *vendorDeviceConnectState) clear(accountID, deviceAuthID string) {
 }
 
 // reserve is the poll slot gate: under the mutex it returns accountID's live entry
-// (still the one identified by key) and, when its nextPollAt has passed, books the
-// next slot one interval ahead and reports true. Two concurrent polls therefore
-// cannot both go upstream: the loser gets false and answers "not yet" itself.
+// (still the one identified by key) and, when its nextPollAt has passed and no
+// other poll of it is in flight, books the next slot one interval ahead, marks the
+// entry in flight and reports true. Two concurrent polls therefore cannot both go
+// upstream -- not even when the first one outlasts the interval: the loser gets
+// false and answers "not yet" itself. A caller that got true MUST call release on
+// every return path.
 func (c *vendorDeviceConnectState) reserve(accountID, key string, now time.Time) (pendingVendorDeviceConnect, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p, ok := c.pending[accountID]
-	if !ok || p.key() != key || now.Before(p.nextPollAt) {
+	if !ok || p.key() != key || p.inFlight || now.Before(p.nextPollAt) {
 		return pendingVendorDeviceConnect{}, false
 	}
 	p.nextPollAt = now.Add(p.interval)
+	p.inFlight = true
 	c.pending[accountID] = p
 	return p, true
 }
 
-// holdGitHubToken keeps a received GitHub token on the entry for an exchange retry.
+// release clears the in-flight mark reserve set, but only while accountID's entry
+// is still the one identified by key: a begin that replaced it meanwhile keeps its
+// fresh (never in-flight) entry, and a cleared entry needs no release.
+func (c *vendorDeviceConnectState) release(accountID, key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.pending[accountID]; ok && p.key() == key {
+		p.inFlight = false
+		c.pending[accountID] = p
+	}
+}
+
+// holdGitHubToken keeps a received GitHub token on the entry, so a later poll
+// retries exchange + persist with it instead of polling the spent device code.
 func (c *vendorDeviceConnectState) holdGitHubToken(accountID, key, githubToken string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -3206,6 +3206,10 @@ const de = {
     'Der Modell-Server hat eine Antwort geliefert, die das Gateway nicht verarbeiten konnte.',
   errorModelNotAllowed:
     'Dieses Token darf das ausgewählte Modell nicht verwenden. Wählen Sie ein anderes Modell, oder bitten Sie eine Administratorin oder einen Administrator um Zugriff.',
+  // #481: the only vendor accounts serving the model are GitHub Copilot accounts
+  // whose included credits are used up (vendor_account.credits_exhausted, 429).
+  errorVendorAccountCreditsExhausted:
+    'Das Kontingent des Anbieter-Kontos für dieses Modell ist aufgebraucht, und Mehrverbrauch ist nicht erlaubt. Versuchen Sie es nach dem Zurücksetzen des Kontingents erneut, oder wählen Sie ein anderes Modell.',
   agentToken: 'Server-Reporting-Agent',
   agentTokenIntro:
     'Gateway-eigenes Token, mit dem der Reporting-Agent Telemetrie für diesen Server meldet.',
@@ -8411,6 +8415,10 @@ const en: PortalMessages = {
     'The model server returned a response the gateway could not understand.',
   errorModelNotAllowed:
     'This token is not allowed to use the selected model. Choose a different model, or ask an administrator for access.',
+  // #481: the only vendor accounts serving the model are GitHub Copilot accounts
+  // whose included credits are used up (vendor_account.credits_exhausted, 429).
+  errorVendorAccountCreditsExhausted:
+    "The included credits of this model's vendor account are used up, and overage is not allowed. Try again after the credits reset, or choose a different model.",
   agentToken: 'Server-Reporting-Agent',
   agentTokenIntro:
     "Gateway-owned token the reporting agent uses to report this server's telemetry.",

@@ -236,6 +236,11 @@ func upstreamStatusError(resp *http.Response, snippet string) error {
 	if snippet == "" {
 		return base
 	}
+	if limit, ok := base.(*LimitError); ok {
+		// The snippet is the body (whitespace collapsed) unless it was cut off; JSON
+		// that does not parse just leaves the fields empty.
+		limit.Code, limit.Type = UpstreamErrorCodeType([]byte(snippet))
+	}
 	return fmt.Errorf("%w: %s", base, snippet)
 }
 

@@ -37,7 +37,7 @@ type VendorUsagePuller interface {
 // The listing (portal advertisedVendorAccountModels) uses the same group and
 // member rules, minus thresholds and cooldowns, so advertised names stay
 // routable.
-func (r *Resolver) resolveVendorGroup(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string, reachable []VendorAccount) (Target, bool, error) {
+func (r *Resolver) resolveVendorGroup(ctx context.Context, token auth.Token, req inference.Request, apiFlavor string, reachable []VendorAccount, credits *copilotCreditsSkips) (Target, bool, error) {
 	if !TokenUsesVendorGroups(token) {
 		return Target{}, false, nil
 	}
@@ -50,7 +50,7 @@ func (r *Resolver) resolveVendorGroup(ctx context.Context, token auth.Token, req
 	}
 	vr := vendorGroupRequest{
 		req: req, token: token, apiFlavor: apiFlavor, decision: isVendorDecisionRequest(req, apiFlavor),
-		reachable: make(map[string]VendorAccount, len(reachable)), now: r.clock(),
+		reachable: make(map[string]VendorAccount, len(reachable)), now: r.clock(), credits: credits,
 	}
 	for _, acc := range reachable {
 		vr.reachable[acc.ID] = acc
@@ -74,7 +74,8 @@ func (r *Resolver) resolveVendorGroup(ctx context.Context, token auth.Token, req
 // vendorGroupRequest is what the group step resolves one request against: the
 // request, the asking token (read for its decision-emulation opt-in), its coarse
 // flavor and whether it is a decision request (isVendorDecisionRequest), the
-// grant's reachable accounts by id, and the resolve's clock reading.
+// grant's reachable accounts by id, the resolve's clock reading, and where an
+// exhausted Copilot member is noted for the credits refusal (nil: nowhere).
 type vendorGroupRequest struct {
 	req       inference.Request
 	token     auth.Token
@@ -82,6 +83,7 @@ type vendorGroupRequest struct {
 	decision  bool
 	reachable map[string]VendorAccount
 	now       time.Time
+	credits   *copilotCreditsSkips
 }
 
 // resolveVendorGroupMember builds one candidate per member of g, in member order,
@@ -138,8 +140,12 @@ func (r *Resolver) vendorGroupCandidate(ctx context.Context, g VendorAccountGrou
 	// An exhausted Copilot member is not Usable (never a fallback pick), and
 	// carries its credits block so the group status reports why. Routing may use
 	// the snapshot; VendorGroupMemberBlocks reports it only where ThresholdsApply.
+	// The skip is noted for the credits refusal Resolve answers when nothing else
+	// serves the request, with its reset only for a principal entitled to the
+	// member's figures (vendorUsageFiguresVisible).
 	if CopilotCreditsExhausted(acc, u, found, vr.now) {
 		cand.CreditsExhausted = true
+		vr.credits.note(u, vendorUsageFiguresVisible(vr.token, acc))
 		return cand, Target{}, nil
 	}
 	cand.Usable = true

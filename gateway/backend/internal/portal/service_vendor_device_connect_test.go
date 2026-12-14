@@ -537,3 +537,32 @@ func TestBeginVendorAccountDeviceConnectVerificationURLIsOverridable(t *testing.
 		t.Fatalf("verificationURL = %q, want the overridden endpoint", verificationURL)
 	}
 }
+
+// reserve refuses an entry another poll is still working on, even past its
+// nextPollAt; release frees it, and a release for a replaced entry is a no-op.
+func TestVendorDeviceConnectReserveInFlight(t *testing.T) {
+	var c vendorDeviceConnectState
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	c.put("acc", pendingVendorDeviceConnect{deviceCode: "dc-1", interval: 5 * time.Second, nextPollAt: now, createdAt: now}, now)
+
+	if _, ok := c.reserve("acc", "dc-1", now); !ok {
+		t.Fatal("first reserve refused")
+	}
+	if _, ok := c.reserve("acc", "dc-1", now.Add(time.Minute)); ok {
+		t.Fatal("reserve granted while another poll is in flight")
+	}
+	c.release("acc", "dc-1")
+	if _, ok := c.reserve("acc", "dc-1", now.Add(time.Minute)); !ok {
+		t.Fatal("reserve refused after release")
+	}
+	// A begin replaces the entry while the old poll still runs: the old poll's
+	// release must not touch the fresh entry, which starts out free.
+	c.put("acc", pendingVendorDeviceConnect{deviceCode: "dc-2", interval: 5 * time.Second, nextPollAt: now, createdAt: now}, now)
+	if _, ok := c.reserve("acc", "dc-2", now.Add(time.Minute)); !ok {
+		t.Fatal("a fresh entry must not inherit the old in-flight mark")
+	}
+	c.release("acc", "dc-1")
+	if _, ok := c.reserve("acc", "dc-2", now.Add(2*time.Minute)); ok {
+		t.Fatal("a stale release freed the fresh entry's in-flight mark")
+	}
+}

@@ -237,6 +237,13 @@ func copilotTokenExpiry(expiresAt, refreshIn any) time.Time {
 	return time.Time{}
 }
 
+// CopilotNeedsExchange reports whether EnsureFreshCopilot would call the token
+// exchange for ts: the bearer is missing, has no API host, has no known expiry,
+// or is within buffer of expiring.
+func CopilotNeedsExchange(ts TokenSet, buffer time.Duration) bool {
+	return ts.AccessToken == "" || ts.APIHost == "" || ts.ExpiresAt.IsZero() || ts.NeedsRefresh(time.Now(), buffer)
+}
+
 // EnsureFreshCopilot re-exchanges the GitHub token when the Copilot bearer is
 // missing, has no API host, has no known expiry, or is within buffer of expiring. The GitHub
 // token is kept. (An unknown expiry re-exchanges because the bearer is only
@@ -245,7 +252,7 @@ func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints
 	if ts.GitHubToken == "" {
 		return TokenSet{}, false, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
 	}
-	if ts.AccessToken != "" && ts.APIHost != "" && !ts.ExpiresAt.IsZero() && !ts.NeedsRefresh(time.Now(), buffer) {
+	if !CopilotNeedsExchange(ts, buffer) {
 		return ts, false, nil
 	}
 	fresh, err := ExchangeCopilotToken(ctx, c, ep, h, ts.GitHubToken)

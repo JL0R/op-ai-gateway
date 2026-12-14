@@ -581,14 +581,17 @@ RFC 8628 flow (`POST https://github.com/login/device/code` with the client id an
 the scope) and answers `{user_code, verification_url}`; `POST .../connect/device/poll`
 answers `{connected}` like the OpenAI flow (§3.3). The gateway keeps the cadence
 GitHub asks for: the first poll is due one interval after the begin (GitHub's
-`interval`, 5 s when it names none), a poll before the next slot, or one racing
-another poll, answers `false` without an upstream call, `authorization_pending` keeps
-the interval and `slow_down` adds 5 s to it. `expired_token`, `access_denied` and
-**any** other poll error end the flow (the user begins again). Once GitHub hands over
-the GitHub token the device code is spent, so the exchange runs at once: a
-no-seat or rejected exchange ends the flow with its error, while a transient
-exchange failure keeps the GitHub token on the in-memory pending entry and the next
-poll retries only the exchange.
+`interval`, 5 s when it names none), a poll before the next slot, or one arriving
+while another poll of the same pending entry is still in flight (even past the next
+slot, e.g. while a slow exchange outlasts the interval), answers `false` without an
+upstream call; the in-flight mark is released on every return path.
+`authorization_pending` keeps the interval and `slow_down` adds 5 s to it.
+`expired_token`, `access_denied` and **any** other poll error end the flow (the user
+begins again). Once GitHub hands over the GitHub token the device code is spent, so
+the token is held on the in-memory pending entry at once, before the exchange runs,
+and no later poll of that entry polls the device code again: a no-seat or rejected
+exchange ends the flow with its error, while after a transient exchange failure or a
+failed persist the next poll retries exchange + persist with the held token.
 
 **Token import (quick start).** `POST .../connect/import` takes the GitHub token as
 `access_token` (`refresh_token` and `expires_at` are ignored). The token is
@@ -615,7 +618,17 @@ expiry or is within the 2-minute buffer of it, the stored GitHub token is exchan
 again, under the per-account lock and the narrow writer, and the fresh set (with the
 fresh host) replaces the stored one. An exchange answered `401`/`403` (the grant was
 revoked, the token is dead) or `404` (the seat is gone) flips the account to
-`needs_reconnect`; a transient failure leaves the status alone. Unlike the other
+`needs_reconnect`; a transient failure leaves the status alone. A failed
+non-terminal exchange (an unusable answer such as a host outside the allowlist or a
+malformed body, an outage) starts a **30-second per-account backoff** (an in-memory
+negative cache, guarded by the same per-account lock): inside it a request that would
+need an exchange does not call GitHub and has the failed exchange's outcome, no
+bearer; a stored bearer that is still outside the 2-minute refresh buffer is served
+as before, while one inside the buffer (near expiry, not yet expired) needs an
+exchange and so is not served during the window. A successful exchange
+clears the entry, a terminal answer still flips the account, a client cancel or
+deadline never starts a window, and the failure itself
+logs at Warn once per window while the skips log at Debug. Unlike the other
 vendors the path is **fail-closed**: a Copilot target has no host of its own, so
 without a bearer and a validated host nothing is sent at all (§4.8). The model
 refresh and a discovery use a bearer within one minute of its expiry only after the
@@ -1746,7 +1759,8 @@ vendor path.
 host (§3.6) and puts both on the request context; the provider `Multiplexer`
 (`dispatchTarget`) sends a Copilot target to that host and nowhere else, whatever
 endpoint it names. Without a bearer and a valid host (the account needs reconnecting,
-the re-exchange failed, the stored host is not a Copilot host) the context carries
+the re-exchange failed or was skipped inside the 30-second backoff after a failed one,
+the stored host is not a Copilot host) the context carries
 neither, the target is refused with `provider.ErrUpstreamCredentialUnavailable` before
 anything is dialed, and the client reads "the vendor account's credentials are
 unavailable; reconnect the account or retry". This is the one subscription target that
@@ -2916,6 +2930,37 @@ only, §8.1).
   vendor account group the member is not usable and reports a `credits` block that
   frees at the reset date (§12), and the group moves on to its next member. The block
   lifts with the next snapshot that shows credits again or when the reset date passes.
+- When the vendor step skipped at least one such account (on its own or as a group
+  member) and the request then finds no route anywhere, the answer is **`429`
+  `vendor_account.credits_exhausted`** instead of `404` `routing.no_model_route`
+  (`routing.VendorCreditsExhaustedError`, #481): a used-up allowance is a temporary
+  limit, not a missing model. Only the final no-route answer changes, never the
+  routing order: another account, a group member or a self-hosted route that serves
+  the name still wins, and a model no account serves still gets the `404`.
+  - **The reset.** The answer carries the **earliest known reset** (`spend_reset_at`)
+    of the skipped accounts whose figures the caller may see: the account's owner, or
+    anyone when the owner shares usage with members (`share_usage_with_members`, the
+    rule of §12.2's `ThresholdsApply`; a community manager is not asked and gets no
+    reset). Copilot accounts are never shared today, so only the owner reaches one;
+    the gate is defense in depth. The reset is a known date, not a promise: a skipped
+    account with an unknown or hidden reset may be freed earlier. With a reset,
+    `Retry-After` carries the seconds until it (rounded up, at least 1) and the
+    message states it in RFC 3339 (UTC); without one there is no `Retry-After` and the
+    message says the reset is not known yet. `X-Should-Retry: false` is always set,
+    since a retry before the reset cannot help.
+  - **The body.** With a reset, `/v1/messages` answers Claude Code's `billing_error`
+    block and `/v1/responses` the Codex `usage_limit_reached` block with `resets_at`
+    and `x-codex-promo-message` (`OP AI Gateway: ` plus the message), both with code
+    `vendor_account.credits_exhausted`, as the vendor cost refusal does (§5.7); their
+    unified and `x-codex` window headers go out only for a token with
+    `send_usage_limits`. Every other path, and these two without a reset, answer the
+    gateway's ordinary error envelope (`{"error":{"code","message"}}`), which the Codex
+    CLI shows only as a 429 after its retries. `/v1/messages` and `/v1/responses`
+    answer it already on the native-passthrough resolve, so a client body the
+    translate path cannot parse still gets the `429`.
+  - It is recorded as a usage row with that code and status, and the portal chat
+    shows its own label for it. A probe resolve (§12.4) and a request that skips
+    vendor accounts keep `routing.no_model_route`.
 - With the switch on the account keeps serving while GitHub permits overage, and the
   usage card shows the overage count. A cap, if wanted, is an ordinary §5.7 cost limit
   in USD. If GitHub reports `overage_permitted: false` the switch has no effect; the
@@ -2927,8 +2972,28 @@ only, §8.1).
   rather than failing open, because failing open could route into billed overage the
   owner did not allow.
 - The block is read from the pulled snapshot only. No answer shape that reports the
-  allowance exhausted is recognized (none has been observed), and a Copilot `429` or
-  `402` takes the generic limit-error failover of §12.4.
+  allowance exhausted is recognized (none has been observed), so no Copilot error body
+  is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
+  asks the portal for a usage pull of that account (the non-blocking
+  `RequestVendorUsagePull`, not literally immediate: it goes through the shared
+  on-demand pull throttle, at most one pull per account per 15 minutes
+  (`vendorGroupUsagePullInterval`), a window shared with the group-triggered pull, so a
+  limit answer inside that window asks for no new pull), on a single account and on a group member
+  alike, on the inference dispatch paths that reach vendor accounts: the buffered and
+  streamed translate paths, every native passthrough relay (`proxyNative`: `/v1/messages`,
+  `/v1/responses`, the images relay, and the decision and System One passthrough)
+  and the emulated decisions route. Realtime and benchmark runs never route to vendor
+  accounts (realtime's capability filter keeps it off them), so they have no hook. The
+  answer itself is relayed or fails over as before (§12.4). The pulled snapshot then
+  lets the resolver skip the account and answer `429 credits_exhausted` for the
+  requests that follow. Other vendors are unchanged. Each Copilot limit answer is
+  logged at Info (at most once a minute per account) with its status and, where the
+  body was read anyway, its JSON `error.code` and `error.type` (each cut to 100
+  characters; never the message, the body or a header): the native passthrough peeks
+  at most 2 KiB of the unread body and gives it back to the client whole, and the
+  translate clients that already read the error body fill the fields on the
+  `LimitError`; a path without a body logs the status only. Capturing the real answer
+  remains open (#482).
 
 ## 6. Dynamic model discovery and the model prefix
 
@@ -4105,7 +4170,9 @@ already tried is never retried, and a blocked one is not substituted.
 
 **No usable member.** If no member passes rules 1 to 3 (every share revoked, account disabled, subscription
 switched off or model missing), the group does **not serve** the name and resolution continues as if the group were
-unknown: the next group, then the own and shared accounts and the standard path, never a `500`.
+unknown: the next group, then the own and shared accounts and the standard path, never a `500`. A Copilot member
+whose included credits are used up is not usable either and is never the all-blocked fallback; when nothing else
+then serves the name, the request gets `429` `vendor_account.credits_exhausted` with the earliest reset (§5.8).
 
 **A usage pull is requested** for every usable member blocked by a threshold whose reset time is unknown, through
 the `routing.VendorUsagePuller` seam (§12.5); the call is a cheap in-memory check and never blocks the resolve.

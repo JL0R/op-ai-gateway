@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var (
@@ -73,6 +75,10 @@ type LimitError struct {
 	Status     int
 	RetryAfter time.Duration
 	Header     http.Header
+	// Code and Type are the upstream JSON error.code / error.type (each at most
+	// UpstreamErrorFieldMax characters) when the client already read the answer's
+	// body; empty otherwise. They are for logging only and decide nothing.
+	Code, Type string
 }
 
 func (e *LimitError) Error() string {
@@ -108,6 +114,50 @@ func ParseRetryAfter(h http.Header, now time.Time) time.Duration {
 		return at.Sub(now)
 	}
 	return 0
+}
+
+// UpstreamErrorFieldMax caps each of the error code and type a LimitError carries.
+const UpstreamErrorFieldMax = 100
+
+// UpstreamErrorCodeType reads the JSON error.code and error.type out of an upstream
+// error body, for a log line: each is sanitised to one line of valid UTF-8 and cut
+// to UpstreamErrorFieldMax runes. A body that is not such JSON (or whose fields are
+// absent or not scalars) gives empty strings. The message text is never read.
+func UpstreamErrorCodeType(body []byte) (code, typ string) {
+	var env struct {
+		Error struct {
+			Code json.RawMessage `json:"code"`
+			Type json.RawMessage `json:"type"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return "", ""
+	}
+	return scalarForLog(env.Error.Code), scalarForLog(env.Error.Type)
+}
+
+func scalarForLog(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) != nil {
+		var num json.Number
+		if json.Unmarshal(raw, &num) != nil {
+			return ""
+		}
+		str = num.String()
+	}
+	str = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(str, ""))
+	if r := []rune(str); len(r) > UpstreamErrorFieldMax {
+		str = string(r[:UpstreamErrorFieldMax])
+	}
+	return str
 }
 
 // vendorStatusError maps a vendor client's non-2xx answer: a limit status is a

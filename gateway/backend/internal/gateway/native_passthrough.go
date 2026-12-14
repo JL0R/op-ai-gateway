@@ -425,9 +425,12 @@ func (s *Server) tryProxyNative(w http.ResponseWriter, r *http.Request, token *a
 		// surface the 503 here rather than returning false, otherwise the translate path
 		// would re-resolve and WAIT on the queue a second time (up to 2x the timeout). We
 		// record it exactly like the translate error path so the usage row + capture are
-		// consistent. Mark the request handled (true).
-		if errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {
-			slog.Warn("native passthrough admission rejected", "path", r.URL.Path, "api_flavor", apiFlavor, "model", model, "code", completionErrorCode(err), "status", completionHTTPStatus(err))
+		// consistent. Mark the request handled (true). A Copilot credits refusal
+		// (routing.VendorCreditsExhaustedError, #481) is terminal the same way: the
+		// translate path would only resolve and refuse again, and a rich Codex/Claude
+		// body it cannot parse would turn the 429 into a 400.
+		if _, credits := vendorCreditsExhausted(err); credits || errors.Is(err, routing.ErrAdmissionQueueTimeout) || errors.Is(err, routing.ErrAdmissionQueueFull) {
+			slog.Warn("native passthrough refused at resolve", "path", r.URL.Path, "api_flavor", apiFlavor, "model", model, "code", completionErrorCode(err), "status", completionHTTPStatus(err))
 			s.failPassthrough(w, r, pr, start, routing.Target{}, err)
 			return true
 		}
@@ -605,7 +608,9 @@ func (s *Server) failoverPassthrough(w http.ResponseWriter, r *http.Request, pr 
 // relay -- an admission refusal, or a re-selection off a gone instance that found
 // nothing it can relay to -- with the gateway's error for err, and records its usage row
 // against target (routing.Target{} when routing resolved none). A vendor cost limit
-// refusal is answered in the request's flavor and records no row.
+// refusal is answered in the request's flavor and records no row; a Copilot credits
+// refusal is answered in the request's flavor too (writeResolveErrorCaptured) and
+// records its row.
 func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr passthroughRequest, start time.Time, target routing.Target, err error) {
 	token, req, raw, apiFlavor := *pr.token, pr.pf.Req, pr.raw, pr.apiFlavor
 	if writeVendorCostRefusal(w, token, apiFlavor, err) {
@@ -613,7 +618,7 @@ func (s *Server) failPassthrough(w http.ResponseWriter, r *http.Request, pr pass
 	}
 	id := nextRequestID()
 	capturing := s.capturingEnabled(token)
-	body := writeCompletionErrorCaptured(w, err)
+	body := writeResolveErrorCaptured(w, token, apiFlavor, err)
 	s.recordUsage(start, token, req, target, provider.Response{}, completionErrorCode(err), "error", usageMeta{ReqPath: r.URL.Path, HTTPStatus: completionHTTPStatus(err), ContentType: jsonContentType}, id, buildCaptureInput(capturing, token.UserID, token.Secret, r, raw, w.Header(), body, completionHTTPStatus(err), apiFlavor), nil)
 }
 
@@ -970,6 +975,9 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	// answers and records in this attempt's place. When no member can take it, nothing
 	// has changed and the refusal is relayed below as it came, header allowlist and
 	// entitlement included.
+	if provider.IsLimitStatus(resp.StatusCode) {
+		s.noteNativeLimitAnswer(rel.target, resp)
+	}
 	if rel.vendorFailover != nil && rel.target.VendorGroupID != "" && provider.IsLimitStatus(resp.StatusCode) {
 		release := func() {
 			_ = resp.Body.Close()

@@ -3887,6 +3887,7 @@ describe('completion-error i18n keys reachable from the chat text path', () => {
       'errorProviderTimeout',
       'errorProviderInvalidResponse',
       'errorModelNotAllowed',
+      'errorVendorAccountCreditsExhausted',
     ] as const;
     for (const k of keys) {
       expect(typeof messages.de[k]).toBe('string');

@@ -306,8 +306,9 @@ func readJSONMember(dec *json.Decoder) (key json.Token, value json.RawMessage, e
 	return key, value, int(dec.InputOffset()), true
 }
 
-// endAfterFollowingComma moves end past the comma that follows the first
-// member, which has no leading comma to cut; the next member becomes first.
+// endAfterFollowingComma moves end past the comma that follows the member ending
+// at end, when there is one. The caller uses it for the first member, which has
+// no leading comma to cut, so the next member becomes first.
 func endAfterFollowingComma(body []byte, end int) int {
 	rest := bytes.TrimLeft(body[end:], " \t\r\n")
 	if len(rest) > 0 && rest[0] == ',' {

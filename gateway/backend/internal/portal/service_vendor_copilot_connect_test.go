@@ -43,6 +43,10 @@ type copilotStub struct {
 	exchangeCalls  int
 	modelsCalls    int
 	modelsAuth     string
+	// exchangeEntered, when set, receives (non-blocking) once per exchange call;
+	// exchangeHold, when set, blocks every exchange until it is closed.
+	exchangeEntered chan struct{}
+	exchangeHold    chan struct{}
 	// modelsBody, when set, replaces the default one-model /models answer.
 	modelsBody string
 }
@@ -75,7 +79,17 @@ func newCopilotStub(t *testing.T) *copilotStub {
 		stub.mu.Lock()
 		stub.exchangeCalls++
 		status, body := stub.exchangeStatus, stub.exchangeBody
+		entered, hold := stub.exchangeEntered, stub.exchangeHold
 		stub.mu.Unlock()
+		if entered != nil {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+		}
+		if hold != nil {
+			<-hold
+		}
 		writeDeviceJSON(w, status, body)
 	})
 	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
@@ -352,6 +366,205 @@ func TestCopilotDeviceConnectNoSeatClearsPending(t *testing.T) {
 	}
 	if svc.vendorDeviceConnect.count() != 0 {
 		t.Fatal("a no-seat result must clear the pending entry")
+	}
+}
+
+// syncClock is a mutex-guarded injected clock for tests whose polls run
+// concurrently with a clock advance (replacing svc.clock there would race).
+type syncClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func installSyncClock(svc *Service) *syncClock {
+	c := &syncClock{now: svc.clock()}
+	svc.clock = c.Now
+	return c
+}
+
+func (c *syncClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *syncClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// failUpdateVendorAccountStore fails UpdateVendorAccount (the persist step of a
+// connect) while err is set, on an otherwise real routing.Store.
+type failUpdateVendorAccountStore struct {
+	routing.Store
+	mu  sync.Mutex
+	err error
+}
+
+func (s *failUpdateVendorAccountStore) setErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
+}
+
+func (s *failUpdateVendorAccountStore) UpdateVendorAccount(ctx context.Context, acc routing.VendorAccount) error {
+	s.mu.Lock()
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.Store.UpdateVendorAccount(ctx, acc)
+}
+
+// copilotSpentCodeAnswer is what a poll of an already spent device code gets.
+const copilotSpentCodeAnswer = `{"error":"incorrect_device_code"}`
+
+// #479 path 1: the exchange outlasts the poll interval and a second poll arrives
+// meanwhile. It must answer "pending" without polling the (spent) device code,
+// and the first poll connects the account.
+func TestCopilotDeviceConnectSlowExchangeConcurrentPollAnswersPending(t *testing.T) {
+	svc, routeStore, stub := newCopilotConnectTestService(t)
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	clock := installSyncClock(svc)
+	clock.advance(6 * time.Second)
+	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`"}`)
+	entered, hold := make(chan struct{}, 1), make(chan struct{})
+	stub.mu.Lock()
+	stub.exchangeEntered, stub.exchangeHold = entered, hold
+	stub.mu.Unlock()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(hold)
+		}
+	}
+	t.Cleanup(release)
+
+	type result struct {
+		connected bool
+		err       error
+	}
+	first := make(chan result, 1)
+	go func() {
+		connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID)
+		first <- result{connected, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first poll never reached the token exchange")
+	}
+	// GitHub has spent the device code; the exchange is still running past the
+	// poll interval when the frontend polls again.
+	stub.setPoll(http.StatusOK, copilotSpentCodeAnswer)
+	clock.advance(11 * time.Second)
+	if connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil || connected {
+		t.Fatalf("concurrent poll = (%v, %v), want (false, nil): pending while the first poll runs", connected, err)
+	}
+	release()
+	got := <-first
+	if got.err != nil || !got.connected {
+		t.Fatalf("first poll = (%v, %v), want (true, nil)", got.connected, got.err)
+	}
+	if _, poll, exchange := stub.counts(); poll != 1 || exchange != 1 {
+		t.Fatalf("device polls = %d, exchanges = %d, want 1 and 1", poll, exchange)
+	}
+	if _, ts := storedTokenSet(t, routeStore, svc, acc.ID); ts.GitHubToken != copilotTestGitHubToken || ts.AccessToken != copilotTestBearer {
+		t.Fatalf("stored set = %+v, want the exchanged set", ts)
+	}
+	if svc.vendorDeviceConnect.count() != 0 {
+		t.Fatal("a connected poll must clear the pending entry")
+	}
+}
+
+// #479 path 2: the exchange succeeds but the persist fails. The next poll retries
+// exchange + persist with the held GitHub token and never polls the device code.
+func TestCopilotDeviceConnectRetriesPersistWithoutPollingDeviceCode(t *testing.T) {
+	svc, routeStore, stub := newCopilotConnectTestService(t)
+	failing := &failUpdateVendorAccountStore{Store: svc.routes}
+	svc.routes = failing
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	advanceClock(svc, 6*time.Second)
+	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`"}`)
+	storeErr := errors.New("store unavailable")
+	failing.setErr(storeErr)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, storeErr) {
+		t.Fatalf("first poll err = %v, want the persist failure", err)
+	}
+	if p := pendingDeviceConnect(t, svc, acc.ID); p.githubToken != copilotTestGitHubToken || p.inFlight {
+		t.Fatalf("pending after a persist failure: token held = %v, in flight = %v; want held and released",
+			p.githubToken == copilotTestGitHubToken, p.inFlight)
+	}
+
+	stub.setPoll(http.StatusOK, copilotSpentCodeAnswer)
+	failing.setErr(nil)
+	advanceClock(svc, 6*time.Second)
+	connected, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID)
+	if err != nil || !connected {
+		t.Fatalf("retry poll = (%v, %v), want (true, nil)", connected, err)
+	}
+	if _, poll, exchange := stub.counts(); poll != 1 || exchange != 2 {
+		t.Fatalf("device polls = %d, exchanges = %d, want 1 (never re-polled) and 2 (exchange retried)", poll, exchange)
+	}
+	if _, ts := storedTokenSet(t, routeStore, svc, acc.ID); ts.GitHubToken != copilotTestGitHubToken {
+		t.Fatalf("stored set = %+v", ts)
+	}
+}
+
+// Every return path of a Copilot poll releases the in-flight mark, so the next
+// poll after the interval goes upstream again.
+func TestCopilotDeviceConnectReleasesInFlightOnEveryPath(t *testing.T) {
+	svc, _, stub := newCopilotConnectTestService(t)
+	acc := createSubscriptionAccount(t, svc, ownerToken(), routing.VendorGitHubCopilot, "Copilot")
+	ctx := context.Background()
+	if _, _, err := svc.BeginVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	assertReleased := func(step string) {
+		t.Helper()
+		if p := pendingDeviceConnect(t, svc, acc.ID); p.inFlight {
+			t.Fatalf("%s: the in-flight mark was not released", step)
+		}
+	}
+	// authorization_pending.
+	advanceClock(svc, 6*time.Second)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("pending poll: %v", err)
+	}
+	assertReleased("pending")
+	// slow_down.
+	advanceClock(svc, 6*time.Second)
+	stub.setPoll(http.StatusOK, `{"error":"slow_down"}`)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); err != nil {
+		t.Fatalf("slow_down poll: %v", err)
+	}
+	assertReleased("slow_down")
+	// A transient exchange failure (error return).
+	advanceClock(svc, 11*time.Second)
+	stub.setPoll(http.StatusOK, `{"access_token":"`+copilotTestGitHubToken+`"}`)
+	stub.setExchange(http.StatusBadGateway, `oops`)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, ErrVendorAccountConnectUpstream) {
+		t.Fatalf("exchange poll err = %v, want ErrVendorAccountConnectUpstream", err)
+	}
+	assertReleased("exchange error")
+	// The next poll after the interval proceeds (another exchange attempt).
+	advanceClock(svc, 11*time.Second)
+	if _, err := svc.PollVendorAccountDeviceConnect(ctx, ownerToken(), acc.ID); !errors.Is(err, ErrVendorAccountConnectUpstream) {
+		t.Fatalf("retry poll err = %v, want ErrVendorAccountConnectUpstream", err)
+	}
+	if _, poll, exchange := stub.counts(); poll != 3 || exchange != 2 {
+		t.Fatalf("device polls = %d, exchanges = %d, want 3 and 2", poll, exchange)
 	}
 }
 

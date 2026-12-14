@@ -1126,6 +1126,10 @@ describe('errorLabelByCode (whole-map invariants)', () => {
     'vendor_account.connect_no_copilot_seat',
     'vendor_account.code_flow_unsupported',
     'vendor_account.allow_overage_unsupported',
+    // Not a portal refusal: the inference paths' 429 for a model whose only
+    // vendor accounts have used up their included credits (#481,
+    // completionErrorCode), which a chat run on such a model reaches.
+    'vendor_account.credits_exhausted',
   ] as const;
 
   it('carries every vendor-account refusal code, by its exact wire string', () => {

@@ -69,13 +69,16 @@ func (s *Service) beginCopilotDeviceConnect(ctx context.Context, acc routing.Ven
 
 // pollCopilotDeviceConnect is one Copilot poll (see PollVendorAccountDeviceConnect).
 // The poll slot is reserved atomically first (vendorDeviceConnectState.reserve), so a
-// poll before nextPollAt, or one racing another poll, answers false without an
-// upstream call. A pending answer leaves the next slot one interval ahead and
-// slow_down first adds 5 s to the interval. ANY poll error is terminal for the
-// device flow (an unknown error code can arrive as a 200), so it clears the entry.
-// Once GitHub hands over the token the device code is spent: a no-seat or rejected
-// exchange clears the entry, but a transient exchange failure keeps the GitHub token
-// on the entry (memory only) and the next poll retries just the exchange.
+// poll before nextPollAt, or one while another poll of the entry is still in flight
+// (even past nextPollAt, e.g. during a slow exchange), answers false without an
+// upstream call; the in-flight mark is released on every return path. A pending
+// answer leaves the next slot one interval ahead and slow_down first adds 5 s to
+// the interval. ANY poll error is terminal for the device flow (an unknown error
+// code can arrive as a 200), so it clears the entry. Once GitHub hands over the
+// token the device code is spent, so the token is held on the entry (memory only)
+// BEFORE the exchange: a no-seat or rejected exchange clears the entry, but after a
+// transient exchange failure or a failed persist the next poll retries exchange +
+// persist with the held token and never polls the device code again.
 func (s *Service) pollCopilotDeviceConnect(ctx context.Context, principal auth.Token, accountID string, acc routing.VendorAccount, pending pendingVendorDeviceConnect) (bool, error) {
 	if err := s.requireVendorTokensSealable(); err != nil {
 		return false, err
@@ -85,6 +88,7 @@ func (s *Service) pollCopilotDeviceConnect(ctx context.Context, principal auth.T
 	if !ok {
 		return false, nil
 	}
+	defer s.vendorDeviceConnect.release(acc.ID, pending.key())
 	githubToken := pending.githubToken
 	if githubToken == "" {
 		token, state, err := vendorauth.CopilotDevicePoll(ctx, s.vendorConnect.client, s.vendorConnect.copilot, pending.deviceCode)
@@ -101,12 +105,12 @@ func (s *Service) pollCopilotDeviceConnect(ctx context.Context, principal auth.T
 			return false, nil
 		}
 		githubToken = token
+		s.vendorDeviceConnect.holdGitHubToken(acc.ID, pending.key(), githubToken)
 	}
 	ts, err := s.exchangeCopilotGitHubToken(ctx, githubToken)
 	if err != nil {
-		if errors.Is(err, ErrVendorAccountConnectUpstream) {
-			s.vendorDeviceConnect.holdGitHubToken(acc.ID, pending.key(), githubToken)
-		} else {
+		// A transient failure keeps the entry and its held token for a retry.
+		if !errors.Is(err, ErrVendorAccountConnectUpstream) {
 			s.vendorDeviceConnect.clear(acc.ID, pending.key())
 		}
 		return false, err
