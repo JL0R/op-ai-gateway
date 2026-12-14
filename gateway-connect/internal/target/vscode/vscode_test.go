@@ -5,7 +5,10 @@ package vscode
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -30,25 +33,44 @@ const (
 	apiKeyRef = "${input:chat.lm.secret.abc}"
 )
 
-// gateway is a loopback fake of GET /v1/models that records the request
-// URIs and Authorization headers it saw.
+// gateway is a loopback fake of GET /v1/models and the extension downloads
+// that records the request URIs and Authorization headers it saw.
 type gateway struct {
 	mu    sync.Mutex
 	rows  []map[string]any
+	ext   extension
 	uris  []string
 	auths []string
 	url   string
 }
 
+// extension is what the fake gateway serves under
+// /api/connect/v1/download/vscode-extension[.json]; headerSum and
+// manifestSum override the correct SHA-256 when set.
+type extension struct {
+	vsix                   []byte
+	headerSum, manifestSum string
+	unavailable            bool
+}
+
+const (
+	extensionPath = "/api/connect/v1/download/vscode-extension"
+	manifestPath  = extensionPath + ".json"
+)
+
 func newGateway(t *testing.T, rows []map[string]any) *gateway {
 	t.Helper()
-	g := &gateway{rows: rows}
+	g := &gateway{rows: rows, ext: extension{vsix: []byte("PK fake vsix 0.1.0")}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		g.uris = append(g.uris, r.URL.RequestURI())
 		g.auths = append(g.auths, r.Header.Get("Authorization"))
-		rows := g.rows
+		rows, ext := g.rows, g.ext
 		g.mu.Unlock()
+		if r.Method == http.MethodGet && (r.URL.Path == extensionPath || r.URL.Path == manifestPath) {
+			serveExtension(w, r, ext)
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -59,6 +81,34 @@ func newGateway(t *testing.T, rows []map[string]any) *gateway {
 	t.Cleanup(srv.Close)
 	g.url = srv.URL
 	return g
+}
+
+func serveExtension(w http.ResponseWriter, r *http.Request, ext extension) {
+	if ext.unavailable {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"connect.extension_unavailable","message":"the VS Code extension is not available"}}`)
+		return
+	}
+	sum := sha256.Sum256(ext.vsix)
+	correct := hex.EncodeToString(sum[:])
+	if r.URL.Path == manifestPath {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"schema": 1, "version": "0.1.0", "filename": "op-ai-gateway-0.1.0.vsix",
+			"size": len(ext.vsix), "sha256": cmp.Or(ext.manifestSum, correct), "built_at": "2026-12-14T10:00:00Z",
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Checksum-SHA256", cmp.Or(ext.headerSum, correct))
+	_, _ = w.Write(ext.vsix)
+}
+
+func (g *gateway) setExtension(ext extension) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ext = ext
 }
 
 func (g *gateway) setRows(rows []map[string]any) {
@@ -420,7 +470,6 @@ func TestByokSetupRejectsWithoutContactingTheGateway(t *testing.T) {
 		// preflight: PreflightSetup rejects the case too.
 		preflight bool
 	}{
-		{name: "extension mode", opts: withMode(map[string]string{flagMode: modeExtension}), conn: conn, want: []string{"noch nicht verfügbar"}, preflight: true},
 		{name: "invalid mode", opts: withMode(map[string]string{flagMode: "other"}), conn: conn, want: []string{"byok", "extension"}, preflight: true},
 		{name: "missing mode", opts: withMode(nil), conn: conn, want: []string{"--mode"}, preflight: true},
 		{
@@ -539,8 +588,9 @@ func TestByokUpdatePromptsForTokenAndPreservesApiKeyRef(t *testing.T) {
 		if !v.NeedsCredentials(target.ActionUpdate, o) || !v.NeedsCredentials(target.ActionSetup, o) {
 			t.Fatal("setup and update need the token")
 		}
-		if v.NeedsCredentials(target.ActionOn, o) || v.NeedsCredentials(target.ActionOff, o) {
-			t.Fatal("on and off need no token")
+		// On may need it (Extension mode reinstalls from the gateway); off never.
+		if !v.NeedsCredentials(target.ActionOn, o) || v.NeedsCredentials(target.ActionOff, o) {
+			t.Fatal("on may need the token, off never")
 		}
 	}
 
@@ -548,6 +598,11 @@ func TestByokUpdatePromptsForTokenAndPreservesApiKeyRef(t *testing.T) {
 	f := newFixture(t)
 	f.setup(t, g)
 	f.enterAPIKey(t)
+	for _, a := range []target.Action{target.ActionOn, target.ActionOff} {
+		if need, err := v.(target.TokenActor).NeedsToken(context.Background(), f.env, a, f.opts(nil)); need || err != nil {
+			t.Fatalf("BYOK %s needs the token: %v %v", a, need, err)
+		}
+	}
 	g.setRows(append(threeWires(), map[string]any{"id": "new-model", "kind": "chat", "native_api": "messages", "api": []string{"messages"}}))
 
 	res, err := runUpdate(t, f, testToken)

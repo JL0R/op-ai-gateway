@@ -399,3 +399,40 @@ func TestApplyModeKeepsAnExecutableExecutable(t *testing.T) {
 	}
 	assertMode(0o755)
 }
+
+func TestApplySecretIsKeptOutOfTheBackup(t *testing.T) {
+	e := newEnv(t)
+	secret := e.file(t, "handoff.json", "old-secret")
+	other := e.file(t, "settings.json", "s0")
+	c := change(t, secret, "new-secret")
+	c.Secret = true
+	res, err := Apply([]Change{c, change(t, other, "s1")}, e.opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(res.BackupDir, "handoff.json")); !os.IsNotExist(err) {
+		t.Fatalf("secret backed up: %v", err)
+	}
+	if read(t, filepath.Join(res.BackupDir, "settings.json")) != "s0" {
+		t.Fatal("other file not backed up")
+	}
+	if raw := read(t, filepath.Join(res.BackupDir, "restore-info.json")); strings.Contains(raw, "old-secret") {
+		t.Fatalf("restore info holds the secret: %s", raw)
+	}
+
+	// A failed run still restores the secret from memory.
+	rm := Change{Remove: true, Expected: mustRead(t, secret), Secret: true}
+	n2 := filepath.Join(e.root, "n2")
+	beforeWrite = func(i int) {
+		if i == 1 {
+			_ = os.Mkdir(n2, 0o700)
+		}
+	}
+	t.Cleanup(func() { beforeWrite = nil })
+	if _, err := Apply([]Change{rm, change(t, n2, "2")}, e.opts()); err == nil {
+		t.Fatal("expected failure")
+	}
+	if read(t, secret) != "new-secret" {
+		t.Fatal("secret not restored")
+	}
+}

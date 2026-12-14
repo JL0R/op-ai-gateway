@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-// Package gatewayapi fetches model lists from the gateway with a token that
-// is never forwarded to a redirect target and never appears in an error.
+// Package gatewayapi fetches model lists and downloads from the gateway with
+// a token that is never forwarded to a redirect target and never appears in
+// an error.
 package gatewayapi
 
 import (
@@ -86,6 +87,21 @@ func New(token string, scheme AuthScheme, timeout time.Duration) *Client {
 // Rows GETs endpoint (an absolute URL) and returns the objects of the
 // response's data array.
 func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
+	_, raw, err := c.get(ctx, endpoint, maxBody, "Die Modellantwort überschreitet 16 MiB.")
+	if err != nil {
+		return nil, err
+	}
+	return decodeRows(raw, c.Flavor)
+}
+
+// Get GETs endpoint (an absolute URL) and returns the response headers and
+// a body of at most limit bytes, with the same token, redirect and error
+// handling as Rows.
+func (c *Client) Get(ctx context.Context, endpoint string, limit int64) (http.Header, []byte, error) {
+	return c.get(ctx, endpoint, limit, "Die Gateway-Antwort ist zu groß.")
+}
+
+func (c *Client) get(ctx context.Context, endpoint string, limit int64, tooLarge string) (http.Header, []byte, error) {
 	if c.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.Timeout)
@@ -93,7 +109,7 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	}
 	req, err := c.newRequest(ctx, endpoint)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	client := c.HTTP
 	if client == nil {
@@ -101,17 +117,17 @@ func (c *Client) Rows(ctx context.Context, endpoint string) ([]Row, error) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, transportError(ctx)
+		return nil, nil, transportError(ctx)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if err := statusError(resp.StatusCode); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	raw, err := readBody(ctx, resp.Body)
+	raw, err := readBody(ctx, resp.Body, limit, tooLarge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return decodeRows(raw, c.Flavor)
+	return resp.Header, raw, nil
 }
 
 // newRequest builds the GET request with the extra headers, the flavor
@@ -171,17 +187,18 @@ func statusError(code int) error {
 	return nil
 }
 
-// readBody reads at most maxBody bytes of the response body.
-func readBody(ctx context.Context, body io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+// readBody reads at most limit bytes of the response body; a longer body
+// fails with the message tooLarge.
+func readBody(ctx context.Context, body io.Reader, limit int64, tooLarge string) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, &userError{"Die Gateway-Antwort konnte nicht gelesen werden."}
 	}
-	if len(raw) > maxBody {
-		return nil, &userError{"Die Modellantwort überschreitet 16 MiB."}
+	if int64(len(raw)) > limit {
+		return nil, &userError{tooLarge}
 	}
 	return raw, nil
 }

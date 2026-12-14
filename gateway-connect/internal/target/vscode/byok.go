@@ -227,6 +227,16 @@ type localState struct {
 	settings  settingsDoc
 	stateSnap fsx.Snapshot
 	saved     switchState
+	handoff   fsx.Snapshot
+}
+
+// on reports whether the gateway is on: in Extension mode as recorded, in
+// BYOK mode while chatLanguageModels.json holds the gateway group.
+func (l localState) on() bool {
+	if l.saved.mode == modeExtension {
+		return l.saved.active
+	}
+	return l.groups.gateway() != nil
 }
 
 func loadLocal(env target.Env, o target.Options, setup bool) (localState, error) {
@@ -247,6 +257,9 @@ func loadLocal(env target.Env, o target.Options, setup bool) (localState, error)
 		return l, err
 	}
 	if l.stateSnap, l.saved, err = loadState(l.p.state); err != nil {
+		return l, err
+	}
+	if l.handoff, err = targetutil.Snapshot(l.p.handoff); err != nil {
 		return l, err
 	}
 	if group := l.groups.gateway(); group != nil && !l.stateSnap.Exists {
@@ -273,7 +286,7 @@ func ownedEntries(settings settingsDoc, group *jsonobj.Object) map[string]entry 
 		return nil
 	}
 	out := map[string]entry{}
-	for key, v := range gatewaySettings(models) {
+	for key, v := range gatewaySettings(models, groupVendor) {
 		if cur, ok := settings.value(key); ok && jsonobj.Equal(cur, v) {
 			out[key] = entry{gateway: v}
 		}
@@ -290,16 +303,18 @@ func fetchModels(ctx context.Context, root, token string, o target.Options) ([]c
 	return models, warnings, err
 }
 
-// Setup writes the gateway group and the managed settings and records the
-// mode. The token is used only to list the models. The gateway is on
-// afterwards.
+// Setup connects VS Code in the mode --mode names, switching from the
+// other mode when that one is set up, and records the mode. The token
+// lists the models (both modes) and, in Extension mode, downloads the
+// extension and is handed to it. The gateway is on afterwards.
 func (vscode) Setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
 	res, err := setup(ctx, env, c, o)
 	return res, targetutil.Translate(err, msgFailed, msgFailed)
 }
 
 func setup(ctx context.Context, env target.Env, c target.Connection, o target.Options) (target.Result, error) {
-	if err := setupMode(o); err != nil {
+	mode, err := setupMode(o)
+	if err != nil {
 		return target.Result{}, err
 	}
 	root, err := gwurl.ClaudeRoot(c.Root)
@@ -310,6 +325,9 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if err != nil {
 		return target.Result{}, err
 	}
+	if mode == modeExtension && l.p.cli == "" {
+		return target.Result{}, targetutil.Fail(msgNoCLISetup)
+	}
 	if !validToken(c.Token) {
 		return target.Result{}, targetutil.Fail(msgBadToken)
 	}
@@ -317,19 +335,12 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if err != nil {
 		return target.Result{}, err
 	}
-	active := l.groups.gateway() != nil
-	// The group off stored still carries VS Code's apiKey reference.
-	base := cmp.Or(l.groups.gateway(), l.saved.group)
-	group := gatewayGroup(base, root, models)
-	edit := l.settings.edit()
-	entries := takeOver(edit, l.saved.settings, gatewaySettings(models), active)
-	// Setup turns the gateway on: the group lives in the file again.
-	state := switchState{mode: modeBYOK, settings: entries}
-	groups, err := l.groups.withGroup(group)
-	if err != nil {
-		return target.Result{}, err
+	var res target.Result
+	if mode == modeExtension {
+		res, err = setupExtension(ctx, env, o, l, root, c.Token, models)
+	} else {
+		res, err = setupBYOK(ctx, env, o, l, root, models)
 	}
-	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -337,15 +348,44 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if c.Scheme != "" && c.Scheme != gatewayapi.Bearer {
 		res.Warnings = append(res.Warnings, msgBearerOnly)
 	}
-	if !o.DryRun {
-		// A key VS Code holds for another gateway must be entered again.
-		newKey := false
-		if base != nil {
-			oldRoot, _ := groupRoot(base)
-			newKey = oldRoot != root
+	return res, nil
+}
+
+// setupBYOK writes the gateway group and the managed settings. Coming from
+// Extension mode it first uninstalls the extension and deletes an
+// unconsumed handoff file; the group that switch stored comes back with
+// VS Code's apiKey reference.
+func setupBYOK(ctx context.Context, env target.Env, o target.Options, l localState, root string, models []copilotcat.Model) (target.Result, error) {
+	var extra []fsx.Change
+	if l.saved.mode == modeExtension {
+		if err := leaveExtension(ctx, l, o.DryRun); err != nil {
+			return target.Result{}, err
 		}
-		res.Message = msgRestart + "\n" + oneTimeSteps(group, newKey)
+		extra = append(extra, removeHandoff(l.handoff))
 	}
+	// The group off (or the switch to Extension mode) stored still carries
+	// VS Code's apiKey reference.
+	base := cmp.Or(l.groups.gateway(), l.saved.group)
+	group := gatewayGroup(base, root, models)
+	edit := l.settings.edit()
+	entries := takeOver(edit, l.saved.settings, gatewaySettings(models, groupVendor), l.on())
+	// Setup turns the gateway on: the group lives in the file again.
+	state := switchState{mode: modeBYOK, settings: entries}
+	groups, err := l.groups.withGroup(group)
+	if err != nil {
+		return target.Result{}, err
+	}
+	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups, extra...)
+	if err != nil || o.DryRun {
+		return res, err
+	}
+	// A key VS Code holds for another gateway must be entered again.
+	newKey := false
+	if base != nil {
+		oldRoot, _ := groupRoot(base)
+		newKey = oldRoot != root
+	}
+	res.Message = msgRestart + "\n" + oneTimeSteps(group, newKey)
 	return res, nil
 }
 
@@ -359,27 +399,34 @@ func oneTimeSteps(group *jsonobj.Object, newKey bool) string {
 	return "Einmalig in VS Code:\n  1. " + msgSignOut + "\n  2. " + msgEnterToken
 }
 
-// Update needs the token, which VS Code keeps to itself; the CLI runs it
-// through NeedsToken and RunWithToken, so a direct call fails on the
-// missing token.
+// Update has nothing to do in Extension mode: the extension updates its
+// model list and itself. In BYOK mode it needs the token, which VS Code
+// keeps to itself; the CLI runs it through NeedsToken and RunWithToken, so
+// a direct call fails on the missing token.
 func (vscode) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
 	return vscode{}.RunWithToken(ctx, env, target.ActionUpdate, "", o)
 }
 
-// RunWithToken refreshes the model list with the typed token: the gateway
-// group in chatLanguageModels.json (its apiKey reference stays) and the
-// utility models that still hold what gateway-connect set, or, while the
-// gateway is off, the stored group in the switch state only.
-func (vscode) RunWithToken(ctx context.Context, env target.Env, _ target.Action, token string, o target.Options) (target.Result, error) {
+// RunWithToken runs on or update with the typed token. On installs the
+// extension again in Extension mode (see switchExtension). Update
+// refreshes the BYOK model list: the gateway group in
+// chatLanguageModels.json (its apiKey reference stays) and the utility
+// models that still hold what gateway-connect set, or, while the gateway
+// is off, the stored group in the switch state only.
+func (vscode) RunWithToken(ctx context.Context, env target.Env, a target.Action, token string, o target.Options) (target.Result, error) {
+	if a == target.ActionOn {
+		res, err := switchMode(ctx, env, true, token, o)
+		return res, targetutil.Translate(err, msgSwitchFailed, msgSwitchFailed)
+	}
 	res, err := update(ctx, env, token, o)
 	return res, targetutil.Translate(err, msgFailed, msgFailed)
 }
 
-// loadUpdate reads the local state for an update and checks there is a
-// gateway group to refresh.
+// loadUpdate reads the local state for an update and, in BYOK mode, checks
+// there is a gateway group to refresh.
 func loadUpdate(env target.Env, o target.Options) (localState, error) {
 	l, err := loadLocal(env, o, false)
-	if err == nil && l.groups.gateway() == nil && l.saved.group == nil {
+	if err == nil && l.saved.mode != modeExtension && l.groups.gateway() == nil && l.saved.group == nil {
 		err = targetutil.Fail(msgNotSetUp)
 	}
 	return l, err
@@ -392,6 +439,9 @@ func update(ctx context.Context, env target.Env, token string, o target.Options)
 	l, err := loadUpdate(env, o)
 	if err != nil {
 		return target.Result{}, err
+	}
+	if l.saved.mode == modeExtension {
+		return target.Result{Message: msgExtensionUpdates}, nil
 	}
 	if !validToken(token) {
 		return target.Result{}, targetutil.Fail(msgBadToken)
@@ -418,9 +468,9 @@ func update(ctx context.Context, env target.Env, token string, o target.Options)
 	groups := keepFile(l.groups.snap)
 	if stored {
 		state.group = group
-		state.settings = retarget(state.settings, gatewaySettings(models))
+		state.settings = retarget(state.settings, gatewaySettings(models, groupVendor))
 	} else {
-		state.settings = follow(edit, state.settings, gatewaySettings(models))
+		state.settings = follow(edit, state.settings, gatewaySettings(models, groupVendor))
 		// The group is in the file; a copy left from an earlier off is stale.
 		state.group = nil
 		if groups, err = l.groups.withGroup(group); err != nil {

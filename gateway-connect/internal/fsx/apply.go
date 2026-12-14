@@ -18,11 +18,15 @@ import (
 // state the caller based the change on. Mode, when non-zero, replaces the
 // private 0600 of the written file (and of the file a rollback restores),
 // for a script that must stay executable; it never carries a secret.
+// Secret marks a file that holds a credential: its previous content is not
+// copied into the backup directory (a rollback still restores it from
+// memory), so the credential lives in that one file only.
 type Change struct {
 	Expected Snapshot
 	Data     []byte
 	Remove   bool
 	Mode     os.FileMode
+	Secret   bool
 }
 
 // ApplyOptions configures Apply. Backups go to
@@ -264,14 +268,14 @@ func makeUniqueDir(base string) (string, error) {
 	}
 }
 
-// backupFiles copies the existing originals into dir under unique names
-// and returns their state records.
+// backupFiles copies the existing originals, secrets excepted, into dir
+// under unique names and returns their state records.
 func backupFiles(dir string, todo []Change, stateName string) ([]stateFile, error) {
 	files := make([]stateFile, 0, len(todo))
 	used := map[string]bool{stateName: true}
 	for i, c := range todo {
 		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists}
-		if c.Expected.Exists {
+		if c.Expected.Exists && !c.Secret {
 			name := filepath.Base(c.Expected.Path)
 			if used[name] {
 				name = strconv.Itoa(i) + "-" + name

@@ -31,9 +31,10 @@ var managedKeys = []string{keyAgentHost, keyUtilityDefault, keyUtility, keyUtili
 var utilityHints = []string{"mini", "haiku", "flash"}
 
 // gatewaySettings are the values of the managed keys for models (at least
-// one): BYOK models on the agent host, utility requests on the selected
+// one) of vendor (groupVendor in BYOK mode, extensionVendor in Extension
+// mode): BYOK models on the agent host, utility requests on the selected
 // model, and both utility models on the first small one (else the first).
-func gatewaySettings(models []copilotcat.Model) map[string]any {
+func gatewaySettings(models []copilotcat.Model, vendor string) map[string]any {
 	utility := models[0].ID
 	for _, m := range models {
 		id := strings.ToLower(m.ID)
@@ -42,7 +43,7 @@ func gatewaySettings(models []copilotcat.Model) map[string]any {
 			break
 		}
 	}
-	ref := groupVendor + "/" + utility
+	ref := vendor + "/" + utility
 	return map[string]any{
 		keyAgentHost:      true,
 		keyUtilityDefault: "mainAgent",
