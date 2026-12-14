@@ -2096,30 +2096,111 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	// openAIModelDTOs documents as exactly the names ModelsForFlavor lists (a
 	// test pins it); unlike that ids-only list they carry each model's context
 	// window.
-	models := openAIModelDTOs(s.Portal.Models(r.Context(), token).Data)
+	rows := s.Portal.Models(r.Context(), token).Data
+	// ?flavors=all widens the row set to every chat-capable row (openai or
+	// anthropic flavor, generated Claude aliases left out) for the Copilot
+	// clients; any other value, or none, keeps the openai-flavor rows.
+	var models []portal.ModelDTO
+	if r.URL.Query().Get("flavors") == "all" {
+		models = allChatFlavorDTOs(rows)
+	} else {
+		models = openAIModelDTOs(rows)
+	}
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		item := map[string]any{
-			"id":       m.ID,
-			"object":   "model",
-			"owned_by": "op-ai-gateway",
-			// capabilities is the same object /api/v1/models carries, so the two
-			// listings stay in lockstep; it is always present (unlike
-			// context_length, which is omitted when the window is unknown).
-			"capabilities": modelCapabilities(m),
-		}
-		// context_length is the usable window in tokens, the standard location
-		// clients read a model's context from (no released opencode is known to
-		// read it yet, per issue #171's reading); it is left out, not zero, when no
-		// mapping of the model knows it.
-		if m.ContextSize > 0 {
-			item["context_length"] = m.ContextSize
-		}
-		addReasoningMetadata(item, m)
-		addClaudeAliasMetadata(item, m)
-		data = append(data, item)
+		data = append(data, openAIModelItem(m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+// openAIModelItem is one /v1/models entry.
+func openAIModelItem(m portal.ModelDTO) map[string]any {
+	// capabilities is the object /api/v1/models carries plus reasoning (whether
+	// the row has reasoning levels); it is always present (unlike
+	// context_length, which is omitted when the window is unknown).
+	caps := modelCapabilities(m)
+	caps["reasoning"] = m.Reasoning != nil
+	item := map[string]any{
+		"id":           m.ID,
+		"object":       "model",
+		"owned_by":     "op-ai-gateway",
+		"capabilities": caps,
+		"api":          modelAPIs(m),
+		"kind":         modelKind(m),
+	}
+	// native_api is the wire the gateway forwards the model on untranslated; it
+	// is left out when the row has no known native wire. Every row with one
+	// carries it whatever its kind, which is why kind exists.
+	if m.NativeAPI != "" {
+		item["native_api"] = m.NativeAPI
+	}
+	// context_length is the usable window in tokens, the standard location
+	// clients read a model's context from (no released opencode is known to
+	// read it yet, per issue #171's reading); it is left out, not zero, when no
+	// mapping of the model knows it.
+	if m.ContextSize > 0 {
+		item["context_length"] = m.ContextSize
+	}
+	addReasoningMetadata(item, m)
+	addClaudeAliasMetadata(item, m)
+	return item
+}
+
+// modelAPIs lists the wires a row can be called on: messages (anthropic
+// flavor), chat_completions (openai flavor) and responses (only when it is the
+// native wire), in that order with the native wire moved first. A native wire
+// the flavors do not offer is not listed.
+func modelAPIs(m portal.ModelDTO) []string {
+	out := make([]string, 0, 3)
+	if slices.Contains(m.Flavors, routing.APIFlavorAnthropic) {
+		out = append(out, portal.WireMessages)
+	}
+	if slices.Contains(m.Flavors, routing.APIFlavorOpenAI) {
+		out = append(out, portal.WireChatCompletions)
+	}
+	if m.NativeAPI == portal.WireResponses {
+		out = append(out, portal.WireResponses)
+	}
+	if i := slices.Index(out, m.NativeAPI); i > 0 {
+		out = slices.Insert(slices.Delete(out, i, i+1), 0, m.NativeAPI)
+	}
+	return out
+}
+
+// modelKind names what a row is for: the first matching specialised capability,
+// else chat.
+func modelKind(m portal.ModelDTO) string {
+	switch {
+	case m.Embedding:
+		return "embedding"
+	case m.Rerank:
+		return "rerank"
+	case m.Transcription:
+		return "transcription"
+	case m.Speech:
+		return "speech"
+	case m.Image:
+		return "image"
+	case m.Decision:
+		return "decision"
+	}
+	return "chat"
+}
+
+// allChatFlavorDTOs keeps, in order, the rows with the openai or anthropic
+// flavor, dropping generated Claude alias rows (OriginalModelID set): the
+// Copilot clients list real models only.
+func allChatFlavorDTOs(models []portal.ModelDTO) []portal.ModelDTO {
+	out := make([]portal.ModelDTO, 0, len(models))
+	for _, m := range models {
+		if m.OriginalModelID != "" {
+			continue
+		}
+		if slices.Contains(m.Flavors, routing.APIFlavorOpenAI) || slices.Contains(m.Flavors, routing.APIFlavorAnthropic) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // modelCapabilities is the capability object both /v1/models and the LM Studio

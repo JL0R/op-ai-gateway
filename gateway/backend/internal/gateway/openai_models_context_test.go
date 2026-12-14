@@ -203,8 +203,8 @@ func TestOpenAIModelsCarryContextLengthWhenKnown(t *testing.T) {
 				for capKey := range caps {
 					capKeys = append(capKeys, capKey)
 				}
-				if !sameStrings(capKeys, []string{"image", "image_edit", "trained_for_tool_use", "vision"}) {
-					t.Fatalf("%s capabilities keys = %q, want exactly vision, image, image_edit, trained_for_tool_use", id, capKeys)
+				if !sameStrings(capKeys, []string{"image", "image_edit", "reasoning", "trained_for_tool_use", "vision"}) {
+					t.Fatalf("%s capabilities keys = %q, want exactly vision, image, image_edit, reasoning, trained_for_tool_use", id, capKeys)
 				}
 				if got := string(caps["trained_for_tool_use"]); got != "true" {
 					t.Fatalf("%s trained_for_tool_use = %s, want true", id, got)

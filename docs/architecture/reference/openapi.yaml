@@ -1388,7 +1388,12 @@ paths:
         original_model_id and the honest display_name as siblings of
         `capabilities` (see the OriginalModelId schema). A model with
         reasoning levels also carries `reasoning` (see ModelReasoning), left
-        out when it has none. Alias: /openai/v1/models.
+        out when it has none. Each entry also carries `native_api` (the wire
+        the model is forwarded on untranslated, omitted when unknown), `api`
+        (the wires it can be called on, native first) and `kind`. The query
+        `flavors=all` lists every row with the openai or the anthropic flavor
+        and leaves out generated Claude alias rows; any other value keeps the
+        default row set. Alias: /openai/v1/models.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -1400,7 +1405,7 @@ paths:
   /openai/v1/models:
     get:
       tags: [inference]
-      summary: Alias of /v1/models
+      summary: Alias of /v1/models (also takes `flavors=all`)
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -7813,12 +7818,39 @@ components:
           type: array
           items:
             type: object
-            required: [id, object, owned_by, capabilities]
+            required: [id, object, owned_by, capabilities, api, kind]
             properties:
               id: { type: string, description: The gateway model name. }
               object: { type: string, const: model }
               owned_by: { type: string, const: op-ai-gateway }
-              capabilities: { $ref: '#/components/schemas/ModelCapabilities' }
+              capabilities:
+                allOf:
+                  - { $ref: '#/components/schemas/ModelCapabilities' }
+                  - type: object
+                    required: [reasoning]
+                    properties:
+                      reasoning:
+                        type: boolean
+                        description: True when the model has reasoning levels (see the `reasoning` property).
+              native_api:
+                type: string
+                enum: [messages, responses, chat_completions]
+                description: >
+                  The wire the gateway forwards the model on untranslated.
+                  Omitted when the row has no known native wire. A row of any
+                  kind carries it (an image-only local model reports
+                  chat_completions); read `kind` to tell them apart.
+              api:
+                type: array
+                items: { type: string, enum: [messages, chat_completions, responses] }
+                description: >
+                  The wires the row can be called on: messages (anthropic
+                  flavor), chat_completions (openai flavor), responses (only
+                  when it is the native wire); the native wire first.
+              kind:
+                type: string
+                enum: [chat, embedding, rerank, transcription, speech, image, decision]
+                description: What the row is for; chat when no specialised capability applies.
               context_length:
                 type: integer
                 minimum: 1
