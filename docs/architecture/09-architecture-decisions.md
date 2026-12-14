@@ -16663,8 +16663,8 @@ with the mirror a sub-switch that only matters while storage is on.
   packages and its mirror store and only stops running what left its document. Switching on
   again restores everything.
 - **A read error never reduces a document.** Building a document whose switches cannot be read
-  fails the build (the agent gets the existing "not ready, retry" answer) and a policy pass that
-  cannot read them is skipped, so a transient store error cannot strip parts or policies. The
+  fails the build (a fetch answers `500 transfers.read_failed`, no push is sent, and the agent
+  keeps the document it applied) and a policy pass that cannot read them is skipped, so a transient store error cannot strip parts or policies. The
   guards fail closed. The flags are read through a 5 s cache that every settings write drops.
 - **Switching off is refused while work would be cut.** A settings write that turns storage off
   answers `409 storage.module_in_use` while a storage job is queued or running; one that turns
@@ -16673,9 +16673,11 @@ with the mirror a sub-switch that only matters while storage is on.
   timeouts, the reason behind `server.role_in_use`. After a flip the gateway republishes every
   server's transfer document and reconciles both NetBird families.
 - **The migration turns on what is already in use.** Migration 137 seeds `storage_enabled=true`
-  where a server holds the `storage` role and `mirror_enabled=true` where additionally a mirror
-  source exists, never overwriting a stored value, so an upgrade changes nothing for a working
-  installation and a new one starts with both off.
+  where a server holds the `storage` role, a storage job is queued or running, or a server
+  reports an installed package, and `mirror_enabled=true` where a mirror source exists, never
+  overwriting a stored value. A working installation therefore normally keeps its storage and a
+  new one starts with both off; an installation rolled back and upgraded again may start with
+  storage off and is switched on in the system settings.
 
 **Rejected:**
 
@@ -16684,13 +16686,17 @@ with the mirror a sub-switch that only matters while storage is on.
 - **Deleting or disabling data on switch-off.** Destructive and surprising for a switch; catalogs,
   packages, sources, profiles, rights and roles stay stored, so switching on is a restore.
 - **Letting a switch-off cut running jobs.** Their staging would be dropped from the agents'
-  documents at once; refusing until they finish or are cancelled is the same rule roles already follow.
+  documents at once; refusing until they end is the same rule roles already follow.
 - **Defaulting both switches on.** An installation without storage would keep showing it, and the
   migration could not tell the two cases apart.
 
 **Consequence:** the module switches add one request-time read (cached) to the document and
 policy paths and a guard to every storage and mirror portal route. A switch-off is a pause with a
-refusal while work runs, so the operator cancels or waits. Settings written while off (sources,
+refusal while work runs. Storage jobs can be cancelled under the server's jobs or waited for;
+prefill runs have no cancel route, so the operator waits or clears the profile's prefill list (a
+list change supersedes the run, no new run starts while it is empty, and a run without progress
+fails after 6 h); cache deletes cannot be cancelled and end at the latest 6 h after their last
+progress. Settings written while off (sources,
 profiles, rights, roles) stay stored and take effect on switching on. The agent's own local
 switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independent.
 

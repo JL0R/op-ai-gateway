@@ -136,13 +136,12 @@ The gateway has a switch of its own above these: the system settings `storage_en
 `mirror_enabled` ([Storage Servers §25](storage-servers.md#25-the-module-switch), [ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running)).
 The mirror is **effective** only while both are on. Off, the gateway sends no mirror part
 (`storage.mirror` on the storage server, `mirror` on the AI server) and removes the mirror
-NetBird policies; the agent then behaves as if no mirror were configured, and it deletes
-nothing (its store and every stored source, profile and cache entry stay). The two kinds of
-switch are independent and both must allow a mirror: `mirror_enabled` is the administrator's
-choice at the gateway and nothing on an agent changes it, while the agent's `mirror_client` and
-`mirror_allow_internet` below are local opt-ins that nothing the gateway sends can turn on.
-Switching `mirror_enabled` on does not make an AI server a mirror client; its agent still needs
-`mirror_client`.
+NetBird policies. The two kinds of switch are independent and both must allow a mirror:
+`mirror_enabled` is the administrator's choice at the gateway and nothing on an agent changes
+it, while the agent's `mirror_client` and `mirror_allow_internet` below are local opt-ins that
+nothing the gateway sends can turn on. Switching `mirror_enabled` on does not make an AI server
+a mirror client; its agent still needs `mirror_client`. What an agent does when the mirror part
+leaves its document is described after the two agent switches.
 
 Two agent settings are local opt-ins that nothing the gateway sends can turn on
 ([config-env](../reference/config-env.md#agent-op_agent_)):
@@ -160,6 +159,12 @@ Two agent settings are local opt-ins that nothing the gateway sends can turn on
   once, and in each WSL distro whose helper lists
   `mirror_config` one `mirror-config {"remove":true}`, at the first minute's pass the distro
   runs (a stopped distro is never started); the pass ends when every distro was handled.
+
+**When the gateway switch is off.** The storage agent serves no source; the AI server agent
+stops its forwarder and removes its own package-manager files, as with `mirror_client`
+off above ([§6](#6-client-configuration)). Nothing stored is deleted: the gateway keeps the
+sources, profiles and fills, and the storage agent keeps its store and its cache entries.
+Switching the mirror on again sends the parts again.
 
 `mirror_dir` (the store; it needs a storage directory and must not overlap a storage or install
 directory) is what makes a storage server a mirror server at all. The other settings are
@@ -1975,7 +1980,11 @@ While the mirror is off the portal's mirror routes answer `409 mirror.module_dis
 §25](storage-servers.md#25-the-module-switch)), the **Mirror** area, the mirror section of the
 storage server page and the mirror action of the AI server row are hidden, and the mirror
 cannot be switched off while a prefill run or a cache delete is queued or running
-(`409 mirror.module_in_use` on the system-settings write). The agent-facing routes stay open.
+(`409 mirror.module_in_use` on the system-settings write). Neither can be cancelled: wait, or
+clear the profile's prefill list, since a list change supersedes the active run and no new run
+starts while the list is empty ([§9](#9-prefill)); a prefill run without progress fails after
+6 h, and a cache delete ends at the latest 6 h after its last progress
+([§3.5](#35-cache-deletes)). The agent-facing routes stay open.
 
 The portal's **Mirror** area is shown in system admin mode only. A profile marks one primary
 source per type whose descriptor sets `primary` (the editor offers the flag only there), and its
@@ -2317,5 +2326,6 @@ or the peer's own mirror code.
 Module switch: `mirror.module_disabled` (`409`, every mirror portal route while storage is on and
 the mirror is off; with storage off the same routes answer `storage.module_disabled`),
 `mirror.module_in_use` (`409`, the system-settings write that would switch the effective mirror
-off while a prefill run or a cache delete is queued or running).
+off while a prefill run or a cache delete is queued or running; neither can be cancelled, so the
+operator waits or clears the profile's prefill list, [§12](#12-rights-and-the-portal)).
 Portal API: see [API surface](../reference/api-surface.md#storage-mirror).

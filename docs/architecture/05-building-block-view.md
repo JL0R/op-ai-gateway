@@ -207,6 +207,11 @@ page, the resource-group manager's vendor-accounts panel and the Groups page's
 to `shared`) — so the nav item and
 the routed content are both hidden while the vendor-accounts module is off
 ([External Vendor Accounts §7](cross-cutting/external-vendor-accounts.md#7-feature-flag-and-routing-mode)).
+The storage module works the same way: `App.tsx` reads `GET /api/portal/storage/enabled` on login
+and after a system-settings save and puts `storageEnabled` and the effective `mirrorEnabled` into
+the `ViewGateCtx`, so the `storageServers` and `mirror` views, their nav entries and the storage
+surfaces of the server and group pages are hidden while the module (or the mirror) is off
+([Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch)).
 Its create form offers the five OpenAI-compatible providers (x.ai, OpenRouter, Kilo,
 Gemini, Custom) and "Google Gemini (native)" (`google_native`) beside OpenAI and
 Anthropic: they are api-key only, so the

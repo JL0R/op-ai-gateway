@@ -243,8 +243,10 @@ installed packages) and its mirror are governed by **two system settings** held 
 | `mirror_enabled` | `bool` | **off** | The mirror sub-switch. The mirror is effective only while `storage_enabled` is on as well; the setting stays writable while storage is off but has no effect, and the portal shows its checkbox disabled. When the mirror is off the mirror routes answer `409 mirror.module_disabled`, the documents carry no mirror part and the mirror NetBird policies are removed. Switching the effective mirror off while a prefill run or a cache delete is queued or running is refused with `409 mirror.module_in_use`. |
 
 An installation that already uses storage is switched on by migration 137 (`storage_enabled`
-where a server holds the `storage` role, `mirror_enabled` where additionally a mirror source
-exists); a new installation starts with both off. The agent's local settings (`mirror_dir`,
+where a server holds the `storage` role, a storage job is queued or running, or a server reports
+an installed package; `mirror_enabled` where a mirror source exists); a new installation starts
+with both off. An installation rolled back and upgraded again may start with storage off,
+because the migration runs only once: switch it on in the system settings. The agent's local settings (`mirror_dir`,
 `mirror_client`, `mirror_allow_internet`) are separate and unchanged. See
 [Storage Servers §25](../cross-cutting/storage-servers.md#25-the-module-switch) and
 [ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running).

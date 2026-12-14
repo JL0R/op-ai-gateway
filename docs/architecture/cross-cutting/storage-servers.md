@@ -2108,8 +2108,9 @@ has no effect then, and the portal shows its checkbox disabled. The flags are re
   `mirror` part, exactly what a server without the storage role and without the target and
   mirror-client features gets. With storage on and the mirror off, the `storage` part carries
   no `mirror` serve section and an AI server's document no client `mirror` part. A switch that
-  cannot be read **fails the build**, so the agent gets the existing "not ready, retry" answer
-  and a transient store error can never strip parts ([§8](#8-the-transfer-document-and-reports)).
+  cannot be read **fails the build**: a fetch answers the static `500 transfers.read_failed`, no
+  push is sent, and the agent keeps the document it applied, so a transient store error can
+  never strip parts ([§8](#8-the-transfer-document-and-reports)).
 - **NetBird.** The desired rules of the storage family (module off) or the mirror family (effective
   mirror off) are empty, so the managed policies are removed; a pass that cannot read the
   switches is skipped instead of guessing ([Storage Mirror §13](storage-mirror.md#13-netbird-and-the-trust-model)).
@@ -2131,8 +2132,16 @@ Face import, package delete, copy, installed-package delete) is queued or runnin
 turns the effective mirror off, by either switch (storage off included), answers
 `409 mirror.module_in_use` while a prefill run or a cache delete is queued or running. Such jobs
 would leave the agents' documents at once and fail only on their timeouts, the reason behind
-`server.role_in_use` ([§1](#1-server-roles)). Nothing is written when a request is refused; the
-operator cancels the work or waits.
+`server.role_in_use` ([§1](#1-server-roles)). Nothing is written when a request is refused. The
+remedy depends on the work:
+
+- **Storage jobs**: cancel them under the server's jobs, or wait for them to finish.
+- **Prefill runs**: there is no cancel route. Wait, or clear the profile's prefill list: a
+  change of the list supersedes the active run, and no new run starts while the list is empty
+  ([Storage Mirror §9](storage-mirror.md#9-prefill)). A run without progress fails on its own
+  after 6 h.
+- **Cache deletes**: they cannot be cancelled; each ends at the latest 6 h after its last
+  progress ([Storage Mirror §3.5](storage-mirror.md#35-cache-deletes)).
 
 **On a flip** the gateway drops the flag cache, republishes the transfer document of every server
 and reconciles both NetBird families. The probe `GET /api/portal/storage/enabled` answers
@@ -2142,9 +2151,20 @@ portal reads it on login and after a system-settings save. The resource-group st
 provisions, the co-manager right `can_manage_storage_servers` and the server roles are kept
 while off; group writes are not refused, the column and section are only hidden.
 
-**Upgrade.** Migration 137 keeps an existing installation working: it seeds
-`storage_enabled=true` when a server already holds the `storage` role and `mirror_enabled=true`
-when additionally a mirror source exists, never overwriting a stored value
-([Data Model §4](../reference/data-model.md#4-migration-history-137-migrations)).
+**Late results after switching off.** The agent-facing routes keep accepting reports while
+storage is off. If an agent reports a late `done` for a Hugging Face import the gateway already
+failed, the gateway's follow-up package delete cannot be delivered (the document carries no
+`storage` part) and fails on silence; the package stays `failed` with its files on the storage
+server. Delete it after switching storage back on.
+
+**Upgrade.** Migration 137 keeps an existing installation working. It seeds
+`storage_enabled=true` when the storage area is in use: a server holds the `storage` role, a
+storage job is queued or running, or a server reports an installed package. It seeds
+`mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
+storage is on). A stored value is never overwritten
+([Data Model §4](../reference/data-model.md#4-migration-history-137-migrations)). An installation
+that was rolled back to an earlier release and then upgraded again may start with storage off,
+because the migration runs only once and may have run before storage was in use: switch storage
+on in the system settings.
 
 Decision: [ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running).
