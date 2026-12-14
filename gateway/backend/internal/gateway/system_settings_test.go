@@ -487,3 +487,36 @@ func TestSystemSettingsStorageOffRefusedWhileJobActive(t *testing.T) {
 		t.Fatalf("error code = %q, want storage.module_in_use", code)
 	}
 }
+
+// TestSystemSettingsMirrorOffRefusedWhilePrefillActive confirms switching the mirror
+// off while a prefill run is active is a 409 mirror.module_in_use.
+func TestSystemSettingsMirrorOffRefusedWhilePrefillActive(t *testing.T) {
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(deps *portal.ServiceDeps) {
+		run := routing.MirrorPrefillRun{ID: "mpfr_1", State: routing.MirrorPrefillQueued, TriggerKind: routing.MirrorPrefillTriggerManual, CreatedAt: time.Now().UTC()}
+		if err := deps.Routes.CreateMirrorPrefillRun(context.Background(), run); err != nil {
+			t.Fatal(err)
+		}
+	})
+	seedLoginUser(t, dir, "usr_sysadmin", "sysadmin@example.test", "password-1", "system_admin")
+	cookie := loginAs(t, srv, "sysadmin@example.test", "password-1")
+	elevateSystemAdmin(t, srv, cookie, "password-1")
+
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/system/settings", strings.NewReader(body))
+		req.Header.Set(csrfHeaderName, "1")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := put(`{"storage_enabled":true,"mirror_enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("PUT storage and mirror on = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec := put(`{"mirror_enabled":false}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("PUT mirror off = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if code := decodeErrorCode(t, rec.Body.Bytes()); code != "mirror.module_in_use" {
+		t.Fatalf("error code = %q, want mirror.module_in_use", code)
+	}
+}

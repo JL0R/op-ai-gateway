@@ -190,10 +190,9 @@ func (s *Service) applyLastGoodMesh(job routing.StorageJob, byID map[string]rout
 // server policies against an already-fetched policy list. It must run under
 // policyMu. Policies with the prefix whose storage server has no rule anymore
 // are removed. A store error skips the whole pass: nothing is created or
-// deleted from a job list that could not be read. With the storage module off the
-// desired set is empty, so the managed policies are removed; switches that cannot be
-// read skip the pass too. Best-effort, errors are
-// Debug-logged.
+// deleted from a job list that could not be read. With the storage module off
+// the desired set is empty, so the managed policies are removed; switches that
+// cannot be read skip the pass too. Best-effort, errors are Debug-logged.
 func (s *Service) reconcileStoragePoliciesWith(ctx context.Context, ncfg netbird.Config, servers []routing.AIServer, policies []netbird.Policy) {
 	flags, err := s.storageModuleFlagsCached(ctx)
 	if err != nil {

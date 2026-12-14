@@ -139,29 +139,41 @@ func (s *Service) checkStorageModuleSwitches(ctx context.Context, req UpdateSyst
 	if err != nil {
 		return StorageModuleFlags{}, err
 	}
-	after := requestedStorageModuleFlags(before, req)
 	if s.routes == nil {
 		return before, nil
 	}
+	return before, s.storageModuleInUse(ctx, before, requestedStorageModuleFlags(before, req))
+}
+
+// storageModuleInUse returns ErrStorageModuleInUse when the switch from before to
+// after turns storage off while a storage job is active, else ErrMirrorModuleInUse
+// when it turns the effective mirror off while mirror work is active.
+func (s *Service) storageModuleInUse(ctx context.Context, before, after StorageModuleFlags) error {
 	if before.Storage && !after.Storage {
-		jobs, err := s.routes.ActiveStorageJobs(ctx)
+		busy, err := s.storageJobsActive(ctx)
 		if err != nil {
-			return before, err
+			return err
 		}
-		if len(jobs) > 0 {
-			return before, ErrStorageModuleInUse
+		if busy {
+			return ErrStorageModuleInUse
 		}
 	}
 	if before.MirrorEffective() && !after.MirrorEffective() {
 		busy, err := s.mirrorWorkActive(ctx)
 		if err != nil {
-			return before, err
+			return err
 		}
 		if busy {
-			return before, ErrMirrorModuleInUse
+			return ErrMirrorModuleInUse
 		}
 	}
-	return before, nil
+	return nil
+}
+
+// storageJobsActive reports whether any storage job is still queued or running.
+func (s *Service) storageJobsActive(ctx context.Context) (bool, error) {
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	return len(jobs) > 0, err
 }
 
 // mirrorWorkActive reports whether any prefill run or cache delete is still active.
@@ -176,14 +188,16 @@ func (s *Service) mirrorWorkActive(ctx context.Context) (bool, error) {
 
 // applyStorageModuleFlip runs after a successful settings write. When the storage
 // switch or the effective mirror changed it republishes every server's transfer
-// document (best effort: agents also poll) and reconciles both policy families. A
-// request touching neither switch does nothing (and reads nothing).
+// document (best effort: agents also poll) and reconciles both policy families. The
+// flags after the write are the flags before it overlaid with the request, so nothing
+// is read again here; each document build and reconcile pass reads the switches
+// itself. A request touching neither switch does nothing.
 func (s *Service) applyStorageModuleFlip(ctx context.Context, req UpdateSystemSettingsRequest, before StorageModuleFlags) {
 	if req.StorageEnabled == nil && req.MirrorEnabled == nil {
 		return
 	}
-	after, err := s.StorageModuleFlags(ctx)
-	if err != nil || (after.Storage == before.Storage && after.MirrorEffective() == before.MirrorEffective()) {
+	after := requestedStorageModuleFlags(before, req)
+	if after.Storage == before.Storage && after.MirrorEffective() == before.MirrorEffective() {
 		return
 	}
 	if s.routes != nil {

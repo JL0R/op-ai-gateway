@@ -213,7 +213,7 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if errors.Is(err, portal.ErrMirrorModuleInUse) {
-				writeJSON(w, http.StatusConflict, apierror.Response("mirror.module_in_use", "mirror prefill runs or cache deletes are still active; cancel them or wait before switching the mirror off", ""))
+				writeJSON(w, http.StatusConflict, apierror.Response("mirror.module_in_use", "mirror prefill runs or cache deletes are still active; wait for them to finish or clear the profile's prefill list before switching the mirror off", ""))
 				return
 			}
 			if errors.Is(err, portal.ErrNetbirdTokenRotateBeforeInvalid) {

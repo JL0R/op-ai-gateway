@@ -200,6 +200,13 @@ func (e *switchEnv) queuePrefill(t *testing.T) {
 	}
 }
 
+func (e *switchEnv) queueCacheDelete(t *testing.T) {
+	t.Helper()
+	if err := e.routes.CreateMirrorCacheDelete(e.ctx, routing.MirrorCacheDelete{ID: "mcd_1", ServerID: "srv_a", SourceName: "pypi", State: routing.MirrorCacheDeleteQueued, CreatedAt: time.Unix(1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (e *switchEnv) stored(key string) string {
 	v, _ := e.store.SystemSettings(e.ctx)
 	return v[key]
@@ -285,5 +292,41 @@ func TestStorageModuleFlipRepublishesDocuments(t *testing.T) {
 	}
 	if len(e.changed) != 0 {
 		t.Fatalf("unrelated PUT republished %v", e.changed)
+	}
+}
+
+func TestMirrorSwitchOffRefusedWhileCacheDeleteActive(t *testing.T) {
+	e := newSwitchEnv(t, true, true)
+	e.queueCacheDelete(t)
+	off := false
+	if err := e.put(UpdateSystemSettingsRequest{MirrorEnabled: &off}); !errors.Is(err, ErrMirrorModuleInUse) {
+		t.Fatalf("mirror off with active cache delete = %v, want ErrMirrorModuleInUse", err)
+	}
+	if e.stored(mirrorEnabledKey) != "true" {
+		t.Fatalf("stored mirror_enabled = %q, want true", e.stored(mirrorEnabledKey))
+	}
+}
+
+func TestStorageModuleFlipOffRepublishesAndRawMirrorFlipDoesNot(t *testing.T) {
+	e := newSwitchEnv(t, true, true)
+	off := false
+	if err := e.put(UpdateSystemSettingsRequest{StorageEnabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(e.changed)
+	if len(e.changed) != 2 || e.changed[0] != "srv_a" || e.changed[1] != "srv_b" {
+		t.Fatalf("storage off republished %v, want both servers", e.changed)
+	}
+	// With storage off a raw mirror flip leaves the effective mirror off: no republish.
+	e.changed = nil
+	if err := e.put(UpdateSystemSettingsRequest{MirrorEnabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	on := true
+	if err := e.put(UpdateSystemSettingsRequest{MirrorEnabled: &on}); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.changed) != 0 {
+		t.Fatalf("raw mirror flip with storage off republished %v", e.changed)
 	}
 }

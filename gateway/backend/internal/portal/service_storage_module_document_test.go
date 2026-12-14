@@ -143,6 +143,12 @@ func TestStoragePoliciesEmptyWhenModuleOff(t *testing.T) {
 	if !e.fake.wasPolicyDeleted("pol-st") {
 		t.Fatal("storage off left the managed policy")
 	}
+
+	setStorageModules(t, e.svc, true, true)
+	e.svc.reconcileStoragePolicies(e.ctx)
+	if e.fake.createdPolicyByName(StoragePolicyPrefix+"st") == nil {
+		t.Fatal("storage back on did not recreate the managed policy")
+	}
 }
 
 func TestMirrorPoliciesEmptyWhenModuleOff(t *testing.T) {
@@ -168,5 +174,11 @@ func TestMirrorPoliciesEmptyWhenModuleOff(t *testing.T) {
 	e.reconcile()
 	if !e.fake.wasPolicyDeleted("pol-m") {
 		t.Fatal("mirror off left the managed policy")
+	}
+
+	setStorageModules(t, e.svc, true, true)
+	e.reconcile()
+	if e.fake.createdPolicyByName(MirrorPolicyPrefix+"st") == nil {
+		t.Fatal("mirror back on did not recreate the managed policy")
 	}
 }
