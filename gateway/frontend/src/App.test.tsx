@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
 import App from './App';
@@ -272,6 +272,13 @@ let netbirdRawCheckboxMock: boolean | null = null;
 // saved vendor_accounts_enabled in the System-settings PUT below flips it, like
 // the NetBird checkbox, so the shell's post-save re-fetch sees the new value.
 let vendorAccountsEnabledMock = false;
+// Drives GET /api/portal/storage/enabled (the storage module probe; mirror_enabled
+// is the EFFECTIVE value). null = the probe fails. A saved storage_enabled /
+// mirror_enabled in the System-settings PUT below flips it.
+let storageProbeMock: { storage_enabled: boolean; mirror_enabled: boolean } | null = {
+  storage_enabled: false,
+  mirror_enabled: false,
+};
 // The vendor_subscriptions_enabled switch as the same portal-scoped endpoint
 // reports it (`subscriptions_enabled`). undefined = the field is absent from the
 // answer, which the shell must read as ON (the default).
@@ -327,6 +334,7 @@ beforeEach(() => {
   netbirdModuleEnabledMock = false;
   netbirdRawCheckboxMock = null;
   vendorAccountsEnabledMock = false;
+  storageProbeMock = { storage_enabled: false, mirror_enabled: false };
   vendorSubscriptionsEnabledMock = undefined;
   vendorSharingEnabledMock = undefined;
   vendorSubscriptionSharingEnabledMock = undefined;
@@ -596,6 +604,11 @@ beforeEach(() => {
       }
       // Vendor accounts ("Anbieter"): the master flag the shell gates the nav item
       // on, and the (empty) account list the providers view loads once it is open.
+      if (path === '/api/portal/storage/enabled') {
+        return storageProbeMock
+          ? jsonResponse(storageProbeMock)
+          : jsonResponse({ code: 'internal', message: 'down' }, 500);
+      }
       if (path === '/api/portal/vendor-accounts/enabled') {
         return jsonResponse({
           module_enabled: vendorAccountsEnabledMock,
@@ -1174,7 +1187,15 @@ beforeEach(() => {
           netbird_enabled?: boolean;
           vendor_accounts_enabled?: boolean;
           vendor_account_sharing_enabled?: boolean;
+          storage_enabled?: boolean;
+          mirror_enabled?: boolean;
         };
+        if (body.storage_enabled !== undefined && storageProbeMock) {
+          storageProbeMock = {
+            storage_enabled: body.storage_enabled,
+            mirror_enabled: body.storage_enabled && body.mirror_enabled === true,
+          };
+        }
         // Reflect a saved NetBird enable toggle so the App's onSaved re-fetch of
         // /api/portal/netbird/enabled returns the new module_enabled (live nav update).
         if (body.netbird_enabled !== undefined) netbirdRawCheckboxMock = body.netbird_enabled;
@@ -2832,6 +2853,126 @@ describe('App', () => {
     expect(screen.queryByLabelText(messages.de.settingsNetbirdOnly)).not.toBeInTheDocument();
   });
 
+  describe('storage and mirror module gates', () => {
+    // Waits until the probe was fetched AND its answer applied: the trailing macrotask
+    // lets the response chain and the state update run, so an absence check after it
+    // is about the fetched value rather than the initial (hidden) state.
+    async function probeSettled() {
+      await screen.findByText('Dev User');
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith('/api/portal/storage/enabled', expect.anything()),
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('hides the storage and mirror entries while storage is off', async () => {
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        screen.queryByRole('link', { name: messages.de.storageServers }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+
+    it('shows storage but no mirror entry while only storage is on, even for a system admin', async () => {
+      storageProbeMock = { storage_enabled: true, mirror_enabled: false };
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+
+    it('shows both entries to an elevated system admin once both are on, and storage to a plain user', async () => {
+      storageProbeMock = { storage_enabled: true, mirror_enabled: true };
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      const { unmount } = renderApp();
+      await probeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+      expect(await screen.findByRole('link', { name: messages.de.mirrorNav })).toBeInTheDocument();
+      unmount();
+      currentRole = 'user';
+      systemAdminModeMock = false;
+      renderApp();
+      await probeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+
+    it('hides both entries when the probe fails', async () => {
+      storageProbeMock = null;
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        screen.queryByRole('link', { name: messages.de.storageServers }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+
+    it('reveals the storage and mirror entries live after switching both on and saving', async () => {
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        screen.queryByRole('link', { name: messages.de.storageServers }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+
+      await gotoNav(messages.de.system);
+      fireEvent.click(await screen.findByLabelText(messages.de.systemStorageEnabledLabel));
+      // The mirror checkbox is enabled once storage is checked.
+      fireEvent.click(screen.getByLabelText(messages.de.systemMirrorEnabledLabel));
+      fireEvent.click(screen.getByRole('button', { name: messages.de.save }));
+      await screen.findByText(messages.de.systemSaved);
+
+      // onSaved re-reads the probe: both entries appear without a reload.
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+      expect(await screen.findByRole('link', { name: messages.de.mirrorNav })).toBeInTheDocument();
+    });
+
+    it('hides the storage and mirror entries live after switching storage off and saving', async () => {
+      storageProbeMock = { storage_enabled: true, mirror_enabled: true };
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+
+      await gotoNav(messages.de.system);
+      // The settings mock does not report storage_enabled, so the checkbox starts
+      // off; saving it unchanged sends storage_enabled=false and the probe follows.
+      expect(await screen.findByLabelText(messages.de.systemStorageEnabledLabel)).not.toBeChecked();
+      fireEvent.click(screen.getByRole('button', { name: messages.de.save }));
+      await screen.findByText(messages.de.systemSaved);
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('link', { name: messages.de.storageServers }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+  });
+
   it('hides the providers (vendor accounts) nav item from every role while the master flag is off (the default)', async () => {
     for (const role of ['user', 'admin', 'system_admin']) {
       currentRole = role;
@@ -3238,6 +3379,8 @@ describe('App', () => {
       vendor_subscription_sharing_enabled: false,
       anthropic_prompt_caching_enabled: false,
       vendor_account_routing_mode: 'vendor_first',
+      storage_enabled: false,
+      mirror_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3333,6 +3476,8 @@ describe('App', () => {
       vendor_subscription_sharing_enabled: false,
       anthropic_prompt_caching_enabled: false,
       vendor_account_routing_mode: 'vendor_first',
+      storage_enabled: false,
+      mirror_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3390,6 +3535,8 @@ describe('App', () => {
       vendor_subscription_sharing_enabled: false,
       anthropic_prompt_caching_enabled: false,
       vendor_account_routing_mode: 'vendor_first',
+      storage_enabled: false,
+      mirror_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3468,6 +3615,8 @@ describe('App', () => {
       vendor_subscription_sharing_enabled: false,
       anthropic_prompt_caching_enabled: false,
       vendor_account_routing_mode: 'vendor_first',
+      storage_enabled: false,
+      mirror_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,

@@ -182,6 +182,7 @@ export function GroupsView({
   userId,
   systemAdminMode = false,
   vendorAccountSharingEnabled,
+  storageEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -219,6 +220,10 @@ export function GroupsView({
       hidden while it is off. A stored value is untouched: every permission patch
       carries it over unchanged. */
   vendorAccountSharingEnabled: boolean;
+  /** The storage module switch. While it is off the "manage storage servers"
+      permission column is hidden; the stored flag is untouched (every permission
+      patch carries it over unchanged). */
+  storageEnabled: boolean;
 }>) {
   const { showError } = useToast();
   const {
@@ -1008,13 +1013,18 @@ export function GroupsView({
               searchable: false,
               render: (m: GroupMember) => memberPermCell(m, 'can_manage_servers'),
             },
-            {
-              id: 'perm-storage-servers',
-              label: t.groupsPermStorageServers,
-              value: (m: GroupMember) => (m.is_manager ? String(m.can_manage_storage_servers) : ''),
-              searchable: false,
-              render: (m: GroupMember) => memberPermCell(m, 'can_manage_storage_servers'),
-            },
+            ...(storageEnabled
+              ? [
+                  {
+                    id: 'perm-storage-servers',
+                    label: t.groupsPermStorageServers,
+                    value: (m: GroupMember) =>
+                      m.is_manager ? String(m.can_manage_storage_servers) : '',
+                    searchable: false,
+                    render: (m: GroupMember) => memberPermCell(m, 'can_manage_storage_servers'),
+                  },
+                ]
+              : []),
             {
               id: 'perm-services',
               label: t.groupsPermServices,

@@ -348,6 +348,9 @@ type API interface {
 	VendorAccountResourceGroups(context.Context, auth.Token, string) ([]VendorAccountResourceGroupDTO, error)
 	VendorAccountRoutingMode(context.Context) string
 	VendorAccountSharingEnabled(context.Context) bool
+	StorageModuleFlags(context.Context) (StorageModuleFlags, error)
+	RequireStorageModule(context.Context) error
+	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)
 	VendorLimitsFor(context.Context, auth.Token, string) ([]VendorLimitReading, error)

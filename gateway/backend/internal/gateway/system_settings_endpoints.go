@@ -208,6 +208,14 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusConflict, apierror.Response("settings.netbird_direct_cluster_exists", "a direct mesh RPC cluster exists; switch it to relay or remove it before turning off policy management, deny-by-default or its enforcement", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrStorageModuleInUse) {
+				writeJSON(w, http.StatusConflict, apierror.Response("storage.module_in_use", "storage jobs are still queued or running; cancel them or wait before switching storage off", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrMirrorModuleInUse) {
+				writeJSON(w, http.StatusConflict, apierror.Response("mirror.module_in_use", "mirror prefill runs or cache deletes are still active; wait for them to finish or clear the profile's prefill list before switching the mirror off", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrNetbirdTokenRotateBeforeInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.netbird_token_rotate_before_invalid", "netbird token rotate-before-days must be >= 0", ""))
 				return

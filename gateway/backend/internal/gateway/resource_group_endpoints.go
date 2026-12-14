@@ -115,7 +115,9 @@ func (s *Server) handlePortalResourceGroupItem(w http.ResponseWriter, r *http.Re
 	case len(parts) == 2 && parts[1] == "provisions":
 		s.handlePortalResourceGroupProvisions(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "storage-provisions":
-		s.handlePortalResourceGroupStorageProvisions(w, r, token, id)
+		if s.requireStorageModule(w, r) {
+			s.handlePortalResourceGroupStorageProvisions(w, r, token, id)
+		}
 	case len(parts) == 2 && parts[1] == "provision-candidates":
 		s.handlePortalResourceGroupProvisionCandidates(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "vendor-accounts":

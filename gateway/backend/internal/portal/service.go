@@ -212,6 +212,15 @@ var (
 	// the flag is off. Mirrors ErrNetbirdModuleDisabled; mapped to a 409.
 	ErrVendorAccountsDisabled = errors.New("vendor_accounts.module_disabled")
 
+	// Storage module (system settings storage_enabled and its sub-switch
+	// mirror_enabled, both off by default). The Disabled sentinels are the guards, a
+	// 409 each; the InUse sentinels refuse switching a module off while it still holds
+	// data. See service_storage_module.go.
+	ErrStorageModuleDisabled = errors.New("storage.module_disabled")
+	ErrMirrorModuleDisabled  = errors.New("mirror.module_disabled")
+	ErrStorageModuleInUse    = errors.New("storage.module_in_use")
+	ErrMirrorModuleInUse     = errors.New("mirror.module_in_use")
+
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
 	// (on by default) is off. api_key accounts are never affected. Mapped to a 409.
@@ -1083,6 +1092,9 @@ type Service struct {
 	// the routing hot path reads (see service_vendor_sharing_flags.go). Zero value
 	// ready; persistSystemSettings invalidates it.
 	vendorSharingFlags ttlcache.Cache[vendorSharingFlagSet]
+	// storageModuleFlags is the 5 s, invalidatable cache of the storage module
+	// switches (see service_storage_module.go). Zero value ready.
+	storageModuleFlags ttlcache.Cache[storageModuleFlagsResult]
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
@@ -4530,6 +4542,9 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 		if roles, err = routing.NormalizeServerRoles(req.Roles); err != nil {
 			return ServerDTO{}, err
 		}
+	}
+	if err := s.checkStorageRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
+		return ServerDTO{}, err
 	}
 	if !isSystem(principal) {
 		// Each requested role needs its own right somewhere; the groups the

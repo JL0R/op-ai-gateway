@@ -29,6 +29,10 @@ func (f *fakePortalMirror) rec(format string, args ...any) error {
 	return f.err
 }
 
+// The module guards are not under test here: the fake always has both modules on.
+func (f *fakePortalMirror) RequireStorageModule(context.Context) error { return nil }
+func (f *fakePortalMirror) RequireMirrorModule(context.Context) error  { return nil }
+
 func (f *fakePortalMirror) MirrorTypes(context.Context, auth.Token) ([]portal.MirrorTypeDTO, error) {
 	return nil, f.rec("types")
 }

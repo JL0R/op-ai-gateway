@@ -169,6 +169,7 @@ var migrations = []migration{
 	{version: 134, name: "mirror_cache_delete_exact", up: migration134Up},
 	{version: 135, name: "mirror_profile_source_port_offset", up: migration135Up},
 	{version: 136, name: "github_copilot_vendor", up: migration136Up},
+	{version: 137, name: "storage_module_switch", up: migration137Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5918,6 +5919,35 @@ func migration136Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		{"usage_events", "vendor_cost_usd double precision null"},
 	} {
 		if err := addColumnIfMissing(ctx, tx, dl, c.table, c.col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration137Up keeps existing installs working when storage becomes a
+// system-settings module. storage_enabled is seeded "true" when the storage
+// area is already in use: a server carries the storage role, a storage job is
+// queued or running, or a server reports an installed package.
+// mirror_enabled is seeded "true" when a mirror source exists (the mirror
+// still only takes effect while storage is on). A fresh install seeds nothing
+// (both stay off), and a value an admin already stored is never overwritten.
+// The trailing "where" keeps sqlite's parser from misreading ON CONFLICT (a
+// select without a where clause before it is ambiguous there).
+func migration137Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	const storageInUse = `(exists (select 1 from ai_servers
+		where roles = 'storage' or roles like 'storage,%' or roles like '%,storage' or roles like '%,storage,%')
+		or exists (select 1 from storage_jobs where state in ('queued', 'running'))
+		or exists (select 1 from server_installed_packages))`
+	now := time.Now().UTC()
+	for _, st := range []struct{ key, cond string }{
+		{"storage_enabled", storageInUse},
+		{"mirror_enabled", `exists (select 1 from mirror_sources)`},
+	} {
+		if _, err := tx.ExecContext(ctx, dl.rebind(
+			`insert into system_settings (key, value, updated_at)
+			 select ?, 'true', ? where `+st.cond+`
+			 on conflict (key) do nothing`), st.key, now); err != nil {
 			return err
 		}
 	}

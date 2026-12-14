@@ -61,6 +61,8 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     vendor_subscription_sharing_enabled: false,
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
+    storage_enabled: true,
+    mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
     energy_default_price_per_kwh: 0,

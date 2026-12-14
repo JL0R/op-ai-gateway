@@ -18,6 +18,8 @@ export function NavSidebar({
   netbirdModuleEnabled = false,
   certificatesModuleEnabled = false,
   vendorAccountsEnabled = false,
+  storageEnabled = false,
+  mirrorEnabled = false,
   systemAdminMode = false,
   t,
 }: Readonly<{
@@ -35,6 +37,11 @@ export function NavSidebar({
   // master flag, off by default. Unlike netbird/certificates it needs no admin
   // role -- every authenticated user sees the item once the flag is on.
   vendorAccountsEnabled?: boolean;
+  // Gate the "storageServers" item (the storage module switch) and the "mirror"
+  // item (the EFFECTIVE mirror state: storage AND the mirror sub-switch, plus the
+  // system-admin check in the registry).
+  storageEnabled?: boolean;
+  mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
   // logs items require the ELEVATED capability, not just the role -- see App.tsx.
@@ -55,6 +62,8 @@ export function NavSidebar({
     netbirdModuleEnabled,
     certificatesModuleEnabled,
     vendorAccountsEnabled,
+    storageEnabled,
+    mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));
 

@@ -28,6 +28,12 @@ registries, npm registries, Maven repositories and conda channels** to the AI se
 local forwarder on each AI server: the [Storage Mirror](storage-mirror.md) chapter describes it
 ([§24](#24-storage-mirror)).
 
+The whole area is a **module**: an administrator switches `storage_enabled` on in the system
+settings, and the mirror is a sub-switch (`mirror_enabled`) that takes effect only while storage
+is on. Both are off on a new installation. Off is a pause, never a deletion: the portal hides the
+surfaces, its API refuses them, and the agents are no longer given the work, but every stored
+catalog, package, role and right stays ([§25](#25-the-module-switch)).
+
 Decision records: [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)
 (roles and the infrastructure rule),
 [ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)
@@ -48,7 +54,9 @@ the whole package and re-verified before every start) and
 snapshotted, and are verified off the event loop; WSL targets use the Linux agent binary as a
 stateless helper) and
 [ADR-140](../09-architecture-decisions.md#adr-140--the-storage-mirror-is-a-pull-through-cache-inside-the-storage-agent-reached-through-a-local-forwarder-with-per-ai-server-read-keys-source-types-are-agent-adapters-system-setup-is-a-one-time-manual-sudo-command)
-(the storage mirror, [Storage Mirror](storage-mirror.md)).
+(the storage mirror, [Storage Mirror](storage-mirror.md)) and
+[ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running)
+(storage is a system-settings module and the mirror its sub-switch).
 
 ## Intent, guarantees and the approaches taken
 
@@ -98,7 +106,7 @@ wire and the portal hides what it cannot do. The security model as a whole is su
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-136-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-137-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -119,6 +127,10 @@ outside the vocabulary `400 server.role_unknown`. A server whose roles are
 `storage` only is not an AI server: the AI listing, routing and application
 surfaces do not offer it, and `GET /api/portal/storage-servers` lists the
 storage-role servers the caller manages on the storage side.
+
+While the storage module is off ([§25](#25-the-module-switch)) a server cannot be created with
+the `storage` role and the role cannot be added to a server (`409 storage.module_disabled`).
+A server that already holds it keeps it, and removing it stays allowed.
 
 ## 2. Rights
 
@@ -338,7 +350,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-136-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-137-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -392,12 +404,17 @@ entries are kept. The performance history and live view expose them as `disks`
   (`can_manage_storage_servers`).
 - The resource-group provision editor has a **Storage-Zugriff** entry that reads
   and writes the storage provisions.
+- All of this follows the module switch ([§25](#25-the-module-switch)): while storage is off the
+  **Storage-Server** navigation entry, the **Kopien und Installationen** row action, the
+  `storage` option of the role editor (unless the server already holds the role), the
+  co-manager column and the **Storage-Zugriff** section are hidden; while the mirror is off
+  the mirror actions of the rows and the **Mirror** entry are hidden.
 
 ## 7. The storage catalog
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-136-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-137-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1521,7 +1538,7 @@ unknown state, a class outside the allowlist, a class with `ok`, no time), a pat
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-136-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-137-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2042,6 +2059,8 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `job.agent_silent`, `job.server_deleted`, `job.snapshot_invalid` | job error (gateway) | No report for 10 minutes; a server is gone; the snapshot is unreadable |
 | `storage.installed_packages_unsupported` (409), `storage.installed_package_not_found` (404), `storage.installed_failed` (500) | installed-package routes | The agent does not declare `runtime_installed_binaries` and `storage_target`; the inventory does not list the package; a store error |
 | `transfers.agent_features_pending`, `transfers.copy_derivation_pending` (503, `Retry-After: 1`) | `GET /api/agent/v1/transfers` | The document is held ([§8](#8-the-transfer-document-and-reports)) |
+| `storage.module_disabled` (409) | every storage portal route, the mirror routes, adding the `storage` role | The storage module is switched off, or its switch cannot be read ([§25](#25-the-module-switch)) |
+| `storage.module_in_use` (409) | `PUT /api/system/settings` | Storage cannot be switched off while a storage job is queued or running |
 
 ## 24. Storage mirror
 
@@ -2061,3 +2080,91 @@ helper of [§20.4](#204-wsl-install-targets), and has its own NetBird family
 [ADR-142](../09-architecture-decisions.md#adr-142--apt-and-oci-join-the-storage-mirror-apt-index-files-are-verified-against-the-stored-release-and-kept-under-their-by-hash-key-pool-files-against-a-bounded-index-of-the-held-packages-files-each-oci-source-gets-its-own-forwarder-port-from-a-gateway-assigned-offset-and-the-mirror-fetches-registry-pull-tokens-itself)
 [ADR-143](../09-architecture-decisions.md#adr-143--conda-npm-and-maven-join-the-storage-mirror-npm-packuments-are-rewritten-to-a-sentinel-base-and-absolutized-per-request-maven-artifacts-are-verified-against-their-published-sidecars-conda-packages-against-a-bounded-index-of-the-held-repodata-and-prefill-reads-what-the-tools-resolved)
 and [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts).
+
+## 25. The module switch
+
+Storage is a module of the system settings, like the vendor accounts: `storage_enabled` is the
+master switch and `mirror_enabled` the sub-switch for the [mirror](storage-mirror.md). Both are
+ordinary `system_settings` rows, **off** when absent, blank or unparseable, so a new
+installation starts without storage. The mirror is **effective** only while both are on
+(`storage_enabled AND mirror_enabled`); the sub-switch stays writable while storage is off but
+has no effect then, and the portal shows its checkbox disabled. The flags are read by
+`internal/portal/service_storage_module.go`; the document and policy paths read them through a
+5 s cache that every settings write drops.
+
+**What off does.** Off pauses the area through the paths that already exist; nothing is deleted.
+
+- **Portal API.** Every storage portal route answers `409 storage.module_disabled`: the
+  `/api/portal/storage-servers` subtree, `/api/portal/storage-jobs/...`,
+  `/api/portal/servers/{id}/storage-jobs`, `/api/portal/servers/{id}/installed-packages` and the
+  storage provisions of a resource group. Every mirror portal route answers the same code while
+  storage is off (the master answers first) and `409 mirror.module_disabled` while storage is on
+  and the mirror is off. Adding the `storage` role, or creating a server with it, is refused
+  with `storage.module_disabled`; existing roles are kept and removing one stays allowed
+  ([§1](#1-server-roles)). The agent-facing routes (transfers, reports, telemetry) are not
+  guarded and keep accepting input, so the state is current when the module is switched on again.
+  The guards fail closed: an unreadable switch reads as off.
+- **Transfer document.** With storage off a document carries no `storage`, no `target` and no
+  `mirror` part, exactly what a server without the storage role and without the target and
+  mirror-client features gets. With storage on and the mirror off, the `storage` part carries
+  no `mirror` serve section and an AI server's document no client `mirror` part. A switch that
+  cannot be read **fails the build**: a fetch answers the static `500 transfers.read_failed`, no
+  push is sent, and the agent keeps the document it applied, so a transient store error can
+  never strip parts ([§8](#8-the-transfer-document-and-reports)).
+- **NetBird.** The desired rules of the storage family (module off) or the mirror family (effective
+  mirror off) are empty, so the managed policies are removed; a pass that cannot read the
+  switches is skipped instead of guessing ([Storage Mirror §13](storage-mirror.md#13-netbird-and-the-trust-model)).
+- **Background work.** The storage sweeper keeps running and does nothing without active jobs;
+  the mirror prefill reconcile does nothing while the mirror is off.
+
+**Nothing is deleted.** The agent handles a document without those parts as it handles a
+removed role: without a storage section no upload, import, list or delete runs, and the catalog
+and the packages on disk are untouched; without a target section copy and installed-package
+delete jobs are cancelled and their staging removed, and installed packages stay; without a
+mirror serve section the storage server serves no source and keeps its cache entries until a
+cache delete; without a client mirror section the AI server's forwarder stops and the
+agent-owned package-manager files are removed ([Storage Mirror §6](storage-mirror.md#6-client-configuration)).
+Switching on again publishes the parts again and restores the policies.
+
+**Switching off is refused while work would be cut.** A `PUT /api/system/settings` that turns
+`storage_enabled` off answers `409 storage.module_in_use` while a storage job (upload, Hugging
+Face import, package delete, copy, installed-package delete) is queued or running; one that
+turns the effective mirror off, by either switch (storage off included), answers
+`409 mirror.module_in_use` while a prefill run or a cache delete is queued or running. Such jobs
+would leave the agents' documents at once and fail only on their timeouts, the reason behind
+`server.role_in_use` ([§1](#1-server-roles)). Nothing is written when a request is refused. The
+remedy depends on the work:
+
+- **Storage jobs**: cancel them under the server's jobs, or wait for them to finish.
+- **Prefill runs**: there is no cancel route. Wait, or clear the profile's prefill list: a
+  change of the list supersedes the active run, and no new run starts while the list is empty
+  ([Storage Mirror §9](storage-mirror.md#9-prefill)). A run without progress fails on its own
+  after 6 h.
+- **Cache deletes**: they cannot be cancelled; each ends at the latest 6 h after its last
+  progress ([Storage Mirror §3.5](storage-mirror.md#35-cache-deletes)).
+
+**On a flip** the gateway drops the flag cache, republishes the transfer document of every server
+and reconciles both NetBird families. The probe `GET /api/portal/storage/enabled` answers
+`{storage_enabled, mirror_enabled}` (`mirror_enabled` the effective value, read fresh; both
+`false` when the read fails) to any `gateway:use` caller, also while the module is off; the
+portal reads it on login and after a system-settings save. The resource-group storage
+provisions, the co-manager right `can_manage_storage_servers` and the server roles are kept
+while off; group writes are not refused, the column and section are only hidden.
+
+**Late results after switching off.** The agent-facing routes keep accepting reports while
+storage is off. If an agent reports a late `done` for a Hugging Face import the gateway already
+failed, the gateway's follow-up package delete cannot be delivered (the document carries no
+`storage` part) and fails on silence; the package stays `failed` with its files on the storage
+server. Delete it after switching storage back on.
+
+**Upgrade.** Migration 137 keeps an existing installation working. It seeds
+`storage_enabled=true` when the storage area is in use: a server holds the `storage` role, a
+storage job is queued or running, or a server reports an installed package. It seeds
+`mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
+storage is on). A stored value is never overwritten
+([Data Model §4](../reference/data-model.md#4-migration-history-137-migrations)). An installation
+that was rolled back to an earlier release and then upgraded again may start with storage off,
+because the migration runs only once and may have run before storage was in use: switch storage
+on in the system settings.
+
+Decision: [ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running).

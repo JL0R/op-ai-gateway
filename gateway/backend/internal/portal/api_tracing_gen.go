@@ -2435,6 +2435,30 @@ func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {
 	return
 }
 
+func (_d *APIWithTracing) RequireMirrorModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireMirrorModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireMirrorModule(ctx)
+}
+
+func (_d *APIWithTracing) RequireStorageModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireStorageModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireStorageModule(ctx)
+}
+
 func (_d *APIWithTracing) ResetPriceList(ctx context.Context, t1 auth.Token) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResetPriceList")
 	defer span.End()
@@ -3253,6 +3277,18 @@ func (_d *APIWithTracing) StorageMirror(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.StorageMirror(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) StorageModuleFlags(ctx context.Context) (s1 StorageModuleFlags, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StorageModuleFlags")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.StorageModuleFlags(ctx)
 }
 
 func (_d *APIWithTracing) StorageUploadTarget(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageListenerTarget, err error) {

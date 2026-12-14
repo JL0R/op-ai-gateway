@@ -65,6 +65,8 @@ type errRow struct {
 // table, so a mapper can still special-case a sentinel that would otherwise
 // hit a shared row.
 var sharedErrorMap = []errRow{
+	{err: portal.ErrStorageModuleDisabled, status: http.StatusConflict, code: codeStorageModuleDisabled, msg: msgStorageModuleDisabled},
+	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 	{err: portal.ErrServerNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},
 	{err: portal.ErrMappingNotFound, status: http.StatusNotFound, code: portal.CodeMappingNotFound, msg: msgMappingNotFound},

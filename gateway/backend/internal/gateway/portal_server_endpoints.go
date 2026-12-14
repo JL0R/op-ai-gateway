@@ -64,6 +64,9 @@ func (s *Server) handlePortalStorageServers(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if !s.requireStorageModule(w, r) {
+		return
+	}
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}

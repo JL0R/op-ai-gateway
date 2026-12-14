@@ -968,6 +968,11 @@ type SystemSettingsDTO struct {
 	// (opt-in, fail-closed). Sharing stays unavailable until a system admin
 	// enables it.
 	VendorAccountSharingEnabled bool `json:"vendor_account_sharing_enabled"`
+	// StorageEnabled is the storage_enabled module switch (default false) and
+	// MirrorEnabled the mirror_enabled sub-switch (default false), both as stored:
+	// the mirror only takes effect while storage is on.
+	StorageEnabled bool `json:"storage_enabled"`
+	MirrorEnabled  bool `json:"mirror_enabled"`
 	// VendorSubscriptionSharingEnabled is the vendor_subscription_sharing_enabled
 	// switch for whether SUBSCRIPTION-type vendor accounts may be shared (the
 	// subscription path is ToS-restricted); default false (opt-in, fail-closed).
@@ -1169,6 +1174,9 @@ type UpdateSystemSettingsRequest struct {
 	VendorSubscriptionsEnabled *bool `json:"vendor_subscriptions_enabled"`
 	// VendorAccountSharingEnabled: nil = keep the stored value (a plain boolean).
 	VendorAccountSharingEnabled *bool `json:"vendor_account_sharing_enabled"`
+	// StorageEnabled / MirrorEnabled: nil = keep the stored value (plain booleans).
+	StorageEnabled *bool `json:"storage_enabled"`
+	MirrorEnabled  *bool `json:"mirror_enabled"`
 	// VendorSubscriptionSharingEnabled: nil = keep the stored value (a plain boolean).
 	VendorSubscriptionSharingEnabled *bool `json:"vendor_subscription_sharing_enabled"`
 	// AnthropicPromptCachingEnabled: nil = keep the stored value.
@@ -1727,6 +1735,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.VendorAccountsEnabled = VendorAccountsEnabled(values)
 			dto.VendorSubscriptionsEnabled = VendorSubscriptionsEnabled(values)
 			dto.VendorAccountSharingEnabled = VendorAccountSharingEnabled(values)
+			storageFlags := ParseStorageModuleFlags(values)
+			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
 			dto.VendorAccountRoutingMode = VendorAccountRoutingMode(values)
@@ -1848,6 +1858,7 @@ func (s *Service) persistSystemSettings(ctx context.Context, writes []settingWri
 		return nil
 	}
 	defer s.invalidateVendorSharingFlags()
+	defer s.invalidateStorageModuleFlags()
 	now := s.clock()
 	if batch, ok := s.settings.(atomicSystemSettingsStore); ok {
 		values := make(map[string]string, len(writes))
@@ -1871,6 +1882,10 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	var writes []settingWrite
 
 	if err := s.checkDirectClusterSwitches(ctx, req); err != nil {
+		return SystemSettingsDTO{}, err
+	}
+	storageBefore, err := s.checkStorageModuleSwitches(ctx, req)
+	if err != nil {
 		return SystemSettingsDTO{}, err
 	}
 	if req.Theme != nil {
@@ -1939,6 +1954,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	if req.VendorSubscriptionSharingEnabled != nil {
 		writes = append(writes, settingWrite{vendorSubscriptionSharingEnabledKey, strconv.FormatBool(*req.VendorSubscriptionSharingEnabled)})
 	}
+	writes = appendStorageModuleWrites(writes, req)
 	if req.AnthropicPromptCachingEnabled != nil {
 		writes = append(writes, settingWrite{anthropicPromptCachingEnabledKey, strconv.FormatBool(*req.AnthropicPromptCachingEnabled)})
 	}
@@ -2605,6 +2621,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 	if err := s.persistSystemSettings(ctx, writes); err != nil {
 		return SystemSettingsDTO{}, err
 	}
+	s.applyStorageModuleFlip(ctx, req, storageBefore)
 	// The NetBird policy settings decide whether a direct mesh cluster may be
 	// pushed; every cluster is re-derived (a no-op where nothing moved).
 	s.notifyAllClusterServers(ctx)

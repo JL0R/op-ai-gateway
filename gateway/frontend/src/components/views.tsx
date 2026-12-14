@@ -71,6 +71,11 @@ export type ViewGateCtx = {
   // The vendor-accounts MASTER flag (system setting vendor_accounts_enabled,
   // off by default); gates the "providers" view for every authenticated user.
   vendorAccountsEnabled: boolean;
+  // The storage module switch (system setting storage_enabled) and the EFFECTIVE
+  // mirror state (storage AND mirror_enabled); gate the storage-servers and mirror
+  // views and the storage surfaces inside other views.
+  storageEnabled: boolean;
+  mirrorEnabled: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -244,17 +249,20 @@ export const viewRegistry: Record<View, ViewEntry> = {
         isSystemAdmin={ctx.systemAdminMode}
         onModelsChanged={ctx.onModelsChanged}
         loading={ctx.loading}
+        storageEnabled={ctx.storageEnabled}
+        mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
   },
   // Storage servers: the same ServerList component in its storage section, which
-  // loads its own list (GET /api/portal/storage-servers). Same gate as `servers`.
+  // loads its own list (GET /api/portal/storage-servers). Gated by the storage
+  // module switch (the backend answers 409 storage.module_disabled while it is off).
   storageServers: {
     id: 'storageServers',
     labelKey: 'storageServers',
     href: '/storage-servers',
     icon: HardDrive,
-    gate: alwaysVisible,
+    gate: (ctx) => ctx.storageEnabled,
     render: (ctx) => (
       <ServerList
         key="storage"
@@ -267,19 +275,22 @@ export const viewRegistry: Record<View, ViewEntry> = {
         onModelsChanged={ctx.onModelsChanged}
         loading={ctx.loading}
         section="storage"
+        storageEnabled={ctx.storageEnabled}
+        mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
   },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage
   // server), so the area is gated like the other system-admin views: an
-  // elevated system admin.
+  // elevated system admin. It also needs the mirror switched on (effective:
+  // storage AND the mirror sub-switch).
   mirror: {
     id: 'mirror',
     labelKey: 'mirrorNav',
     href: '/mirror',
     icon: Warehouse,
-    gate: (ctx) => ctx.systemAdminMode,
+    gate: (ctx) => ctx.systemAdminMode && ctx.mirrorEnabled,
     render: (ctx) => <MirrorView t={ctx.t} api={ctx.api} />,
   },
   // Vendor accounts ("Anbieter"): every authenticated user manages their OWN
@@ -322,6 +333,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         api={ctx.api}
         role={ctx.role}
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
+        storageEnabled={ctx.storageEnabled}
       />
     ),
   },
@@ -371,6 +383,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         userId={ctx.userId}
         systemAdminMode={ctx.systemAdminMode}
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
+        storageEnabled={ctx.storageEnabled}
       />
     ),
   },

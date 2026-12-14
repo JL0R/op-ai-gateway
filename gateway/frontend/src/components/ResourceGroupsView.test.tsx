@@ -58,6 +58,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The vendor_account_sharing_enabled master flag as the shell reads it; on
       // unless a test turns it off, so the provider-account panel is there to test.
       sharingEnabled?: boolean;
+      // The storage module switch as the shell reads it; on unless a test turns it off.
+      storageEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -110,6 +112,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           api={fakeApi}
           role={opts.role ?? 'admin'}
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
+          storageEnabled={opts.storageEnabled ?? true}
         />
       </ToastProvider>,
     );
@@ -191,7 +194,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       };
       render(
         <ToastProvider>
-          <ResourceGroupsView t={t} api={fakeApi} role="admin" vendorAccountSharingEnabled />
+          <ResourceGroupsView
+            storageEnabled
+            t={t}
+            api={fakeApi}
+            role="admin"
+            vendorAccountSharingEnabled
+          />
         </ToastProvider>,
       );
       return { createResourceGroup: create as ReturnType<typeof vi.fn> };
@@ -796,6 +805,19 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(within(routing).queryByText('Storage Team')).not.toBeInTheDocument();
       expect(await within(storage).findByText('Storage Team')).toBeInTheDocument();
       expect(within(storage).queryByText('Routing Rita')).not.toBeInTheDocument();
+    });
+
+    it('hides the storage-access section and never loads its list while storage is off', async () => {
+      const resourceGroupStorageProvisions = vi.fn(async () => [] as ResourceGroupProvision[]);
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ id: 'rgrp_off' })],
+        storageEnabled: false,
+        overrides: { resourceGroupStorageProvisions },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupProvisionsSectionTitle);
+      expect(screen.queryByText(t.resourceGroupStorageProvisionsSectionTitle)).toBeNull();
+      expect(resourceGroupStorageProvisions).not.toHaveBeenCalled();
     });
 
     it('adds and saves storage access without touching the routing provisions', async () => {

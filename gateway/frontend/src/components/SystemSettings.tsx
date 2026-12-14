@@ -97,6 +97,9 @@ export function SystemSettings({
   >(null);
   const [pendingVendorSubscriptionSharingEnabled, setPendingVendorSubscriptionSharingEnabled] =
     useState<boolean | null>(null);
+  // Storage module switch + its mirror sub-switch. Null = untouched.
+  const [pendingStorageEnabled, setPendingStorageEnabled] = useState<boolean | null>(null);
+  const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
   const [pendingVendorRoutingMode, setPendingVendorRoutingMode] =
     useState<VendorAccountRoutingMode | null>(null);
   // Anthropic prompt caching flag (experimental, off by default). Null = untouched.
@@ -196,6 +199,11 @@ export function SystemSettings({
     pendingVendorSubscriptionSharingEnabled ??
     settings?.vendor_subscription_sharing_enabled ??
     false;
+  // The storage module switch and its sub-switch carry the stored values (an older
+  // server that does not send them implies off); the mirror one is the RAW stored
+  // flag, kept and saved even while storage is off.
+  const storageEnabled = pendingStorageEnabled ?? settings?.storage_enabled ?? false;
+  const mirrorEnabled = pendingMirrorEnabled ?? settings?.mirror_enabled ?? false;
   const vendorRoutingMode: VendorAccountRoutingMode =
     pendingVendorRoutingMode ?? settings?.vendor_account_routing_mode ?? 'vendor_first';
   // Opt-in like the vendor-accounts flag: off unless the admin turns it on.
@@ -300,6 +308,8 @@ export function SystemSettings({
         vendor_account_sharing_enabled: vendorAccountSharingEnabled,
         vendor_subscription_sharing_enabled: vendorSubscriptionSharingEnabled,
         anthropic_prompt_caching_enabled: anthropicPromptCaching,
+        storage_enabled: storageEnabled,
+        mirror_enabled: mirrorEnabled,
         vendor_account_routing_mode: vendorRoutingMode,
         // Only when edited: the loaded value is the EFFECTIVE one, so re-sending it
         // on every unrelated save would pin today's built-in default and stop a
@@ -343,6 +353,8 @@ export function SystemSettings({
       setPendingVendorSubscriptionsEnabled(null);
       setPendingVendorAccountSharingEnabled(null);
       setPendingVendorSubscriptionSharingEnabled(null);
+      setPendingStorageEnabled(null);
+      setPendingMirrorEnabled(null);
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
       setPendingCodexClientVersion(null);
@@ -367,9 +379,9 @@ export function SystemSettings({
       setPendingCertEnabled(null);
       showSuccess(t.systemSaved);
       reloadTheme();
-      // The NetBird, certificates and vendor-accounts module toggles live here;
-      // let the shell re-check them so their nav items appear/disappear live (no
-      // manual refresh needed).
+      // The NetBird, certificates, vendor-accounts and storage/mirror module
+      // toggles live here; let the shell re-check them so their nav items
+      // appear/disappear live (no manual refresh needed).
       onSaved?.();
     } catch (err) {
       showError(formatPortalError(err, t));
@@ -568,6 +580,41 @@ export function SystemSettings({
             <option value="accept">{t.settingsVisionProbeModeAccept}</option>
             <option value="verify">{t.settingsVisionProbeModeVerify}</option>
           </SelectField>
+        </Panel>
+
+        {/* Storage MODULE: the master switch plus the package-mirror sub-switch. Off
+            hides the storage views and the backend answers 409
+            storage.module_disabled; stored packages and settings are kept. The mirror
+            switch only means something while storage is on, so it is shown but not
+            editable until then (its stored value is kept and still saved). */}
+        <Panel titleId="system-storage-heading" title={t.systemStorageTitle}>
+          <Stack spacing={3}>
+            <Box>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={storageEnabled}
+                    onChange={(e) => setPendingStorageEnabled(e.target.checked)}
+                  />
+                }
+                label={t.systemStorageEnabledLabel}
+              />
+              <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemStorageEnabledNote}</FormHelperText>
+            </Box>
+            <Box>
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    checked={mirrorEnabled}
+                    disabled={!storageEnabled}
+                    onChange={(e) => setPendingMirrorEnabled(e.target.checked)}
+                  />
+                }
+                label={t.systemMirrorEnabledLabel}
+              />
+              <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemMirrorEnabledNote}</FormHelperText>
+            </Box>
+          </Stack>
         </Panel>
 
         {/* Vendor accounts ("Anbieter") MODULE: the master flag plus the routing

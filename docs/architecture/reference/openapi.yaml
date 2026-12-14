@@ -2993,6 +2993,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/packages:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -3017,6 +3018,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/packages/{pkg}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -3067,6 +3069,7 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-jobs/{job}/cancel:
     parameters:
       - { name: job, in: path, required: true, schema: { type: string } }
@@ -3175,6 +3178,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/servers/{id}/installed-packages:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -3204,6 +3208,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
         '500': { $ref: '#/components/responses/StorageError' }
   /api/portal/servers/{id}/installed-packages/{installJobId}:
     parameters:
@@ -3361,6 +3366,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
         '410': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/hf/imports:
     parameters:
@@ -3408,6 +3414,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
   /api/portal/mirror/sources:
     get:
@@ -3422,6 +3429,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
     post:
       tags: [portal]
@@ -3492,6 +3500,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
     post:
       tags: [portal]
@@ -3593,6 +3602,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
     post:
       tags: [portal]
@@ -3640,6 +3650,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
     put:
       tags: [portal]
@@ -3737,6 +3748,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/MirrorError' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
   /api/portal/servers/{id}/mirror:
     parameters:
@@ -3767,6 +3779,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MirrorError' }
         '500': { $ref: '#/components/responses/MirrorError' }
     put:
       tags: [portal]
@@ -4852,6 +4865,7 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
     put:
       tags: [portal]
       summary: Replace the storage-access targets of a resource group
@@ -4866,6 +4880,7 @@ paths:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/resource-groups/{id}/vendor-accounts:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -5137,6 +5152,29 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/VendorAccountsEnabled' }
+  /api/portal/storage/enabled:
+    get:
+      tags: [portal]
+      summary: Whether the storage module and the effective storage mirror are on
+      description: >
+        Two booleans and nothing else: storage_enabled (the storage_enabled
+        master switch) and mirror_enabled (the effective mirror, the
+        mirror_enabled sub-switch AND storage_enabled), both read fresh; a
+        failed read answers both false. Answers for any gateway:use caller even
+        while the module is off, so the portal can show or hide the storage and
+        mirror areas.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: The two switches
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [storage_enabled, mirror_enabled]
+                properties:
+                  storage_enabled: { type: boolean }
+                  mirror_enabled: { type: boolean }
   /api/portal/vendor-accounts/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -7296,9 +7334,10 @@ components:
     StorageError:
       description: >
         The Error envelope with the stable code named in the operation's
-        description (storage.*, upload.*, agent.transfer_report_failed). A chunk
-        relay adds the storage listener's own fields code, received_bytes and
-        error_code to the body.
+        description (storage.*, upload.*, agent.transfer_report_failed). Every
+        storage portal route also answers 409 storage.module_disabled while the
+        storage module is off. A chunk relay adds the storage listener's own
+        fields code, received_bytes and error_code to the body.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -7306,7 +7345,9 @@ components:
       description: >
         The Error envelope with the stable mirror.* code named in the
         operation's description (portal_mirror_endpoints.go); anything
-        unmapped is 500 mirror.request_failed.
+        unmapped is 500 mirror.request_failed. Every mirror portal route also
+        answers 409 storage.module_disabled while the storage module is off and
+        409 mirror.module_disabled while only the mirror is off.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

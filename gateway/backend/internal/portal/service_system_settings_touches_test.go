@@ -40,6 +40,8 @@ var nonReconcileFields = []string{
 	"VendorAccountsEnabled",
 	"VendorSubscriptionsEnabled",
 	"VendorAccountSharingEnabled",
+	"StorageEnabled",
+	"MirrorEnabled",
 	"VendorSubscriptionSharingEnabled",
 	"VendorAccountRoutingMode",
 	"VendorOpenAICodexClientVersion",

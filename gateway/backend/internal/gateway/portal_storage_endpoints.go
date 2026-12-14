@@ -103,6 +103,9 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/storage-servers/"), "/")
 	parts := strings.Split(rest, "/")
+	if !s.requireStorageServerItemModule(w, r, parts) {
+		return
+	}
 	if parts[0] == "" {
 		http.NotFound(w, r)
 		return
@@ -132,6 +135,16 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// requireStorageServerItemModule is the module guard of the storage-server subroutes:
+// the mirror routes (.../mirror...) need the mirror switch (which checks the master
+// first), every other one the storage switch.
+func (s *Server) requireStorageServerItemModule(w http.ResponseWriter, r *http.Request, parts []string) bool {
+	if len(parts) >= 2 && parts[1] == "mirror" {
+		return s.requireMirrorModule(w, r)
+	}
+	return s.requireStorageModule(w, r)
 }
 
 // handleStorageCatalog serves GET .../packages.
@@ -240,6 +253,9 @@ func (s *Server) overlayStorageProgress(jobs []portal.StorageJobDTO) {
 // /api/portal/servers/{id}/storage-jobs?active=1&limit=N: the copy jobs onto
 // an AI server the caller can see, with live progress.
 func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireStorageModule(w, r) {
+		return
+	}
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -261,6 +277,9 @@ func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Re
 // and DELETE .../installed-packages/{installJobId} (202 with the running
 // delete_installed job). Both are behind authorizeServer.
 func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
+	if !s.requireStorageModule(w, r) {
+		return
+	}
 	switch {
 	case len(rest) == 0:
 		if !requireMethod(w, r, http.MethodGet) {
@@ -292,6 +311,9 @@ func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *h
 func (s *Server) handlePortalStorageJobItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
+		return
+	}
+	if !s.requireStorageModule(w, r) {
 		return
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/storage-jobs/"), "/")

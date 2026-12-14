@@ -4754,6 +4754,14 @@ const de = {
     'Die Versionen müssen als <VS-Code>/<Copilot-Chat> angegeben werden, z. B. 1.150.0/0.78.0 (höchstens 64 Zeichen).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Ungültige Codex-Client-Version: mit einer Ziffer beginnen, höchstens 64 Zeichen aus Buchstaben, Ziffern und . _ + -',
+  // System settings: the storage module switch and its mirror sub-switch.
+  systemStorageTitle: 'Storage',
+  systemStorageEnabledLabel: 'Storage aktivieren',
+  systemStorageEnabledNote:
+    'Storage-Server, Paketkatalog, Uploads, Hugging-Face-Import und Kopien auf AI-Server. Ausschalten pausiert die Funktion; gespeicherte Pakete und Einstellungen bleiben erhalten.',
+  systemMirrorEnabledLabel: 'Paket-Mirror aktivieren',
+  systemMirrorEnabledNote:
+    'Spiegelt Paketquellen (pip, npm, apt, OCI …) auf Storage-Servern für Offline-Installationen. Nur wirksam, solange Storage aktiv ist.',
   // System settings: the vendor-accounts master flag and the routing precedence.
   systemVendorAccountsIntro:
     'Optionales Anbieter-Modul: Benutzer können eigene Konten bei externen KI-Anbietern (z. B. OpenAI, Anthropic) hinterlegen.',
@@ -5095,6 +5103,11 @@ const de = {
   errorStorageNoSecurePath:
     'Das Gateway hat keinen sicheren Weg zum Storage-Server (TLS, NetBird oder Loopback)',
   errorStoragePackageExists: 'Ein Paket mit diesem Namen existiert bereits',
+  errorStorageModuleDisabled: 'Storage ist in den Systemeinstellungen ausgeschaltet.',
+  errorMirrorModuleDisabled: 'Der Paket-Mirror ist in den Systemeinstellungen ausgeschaltet.',
+  errorStorageModuleInUse: 'Storage-Jobs laufen noch. Abbrechen oder abwarten, dann ausschalten.',
+  errorMirrorModuleInUse:
+    'Mirror-Vorabfüllungen oder Cache-Löschungen laufen noch. Abwarten oder die Vorabfüll-Liste des Profils leeren, dann ausschalten.',
   errorStoragePackageBusy: 'Das Paket wird gerade bearbeitet',
   errorStorageManageForbidden: 'Dir fehlt das Recht, diesen Storage-Server zu verwalten',
   errorStorageUploadNotFound: 'Der Upload existiert nicht mehr',
@@ -9931,6 +9944,14 @@ const en: PortalMessages = {
     'The versions must be given as <VS Code>/<Copilot Chat>, for example 1.150.0/0.78.0 (at most 64 characters).',
   errorSystemVendorOpenAICodexClientVersionInvalid:
     'Invalid Codex client version: start with a digit, at most 64 characters of letters, digits and . _ + -',
+  // System settings: the storage module switch and its mirror sub-switch.
+  systemStorageTitle: 'Storage',
+  systemStorageEnabledLabel: 'Enable storage',
+  systemStorageEnabledNote:
+    'Storage servers, package catalog, uploads, Hugging Face import and copies onto AI servers. Switching it off pauses the feature; stored packages and settings are kept.',
+  systemMirrorEnabledLabel: 'Enable package mirror',
+  systemMirrorEnabledNote:
+    'Mirrors package sources (pip, npm, apt, OCI …) on storage servers for offline installs. Only takes effect while storage is enabled.',
   // System settings: the vendor-accounts master flag and the routing precedence.
   systemVendorAccountsIntro:
     'Optional provider module: users can store their own accounts with external AI providers (e.g. OpenAI, Anthropic).',
@@ -10259,6 +10280,11 @@ const en: PortalMessages = {
   errorStorageNoSecurePath:
     'The gateway has no secure path to the storage server (TLS, NetBird or loopback)',
   errorStoragePackageExists: 'A package with this name already exists',
+  errorStorageModuleDisabled: 'Storage is switched off in the system settings.',
+  errorMirrorModuleDisabled: 'The package mirror is switched off in the system settings.',
+  errorStorageModuleInUse: 'Storage jobs are still running. Cancel them or wait, then switch off.',
+  errorMirrorModuleInUse:
+    "Mirror prefill runs or cache deletes are still running. Wait for them or clear the profile's prefill list, then switch off.",
   errorStoragePackageBusy: 'The package is being processed',
   errorStorageManageForbidden: 'You lack the right to manage this storage server',
   errorStorageUploadNotFound: 'The upload no longer exists',

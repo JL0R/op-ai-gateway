@@ -292,6 +292,7 @@ export function ResourceGroupsView({
   api,
   role,
   vendorAccountSharingEnabled,
+  storageEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -318,6 +319,10 @@ export function ResourceGroupsView({
   // the provider-account panel is not shown and its candidates are not requested.
   // The group's stored links are paused, not removed.
   vendorAccountSharingEnabled: boolean;
+  // The storage module switch. While it is off the storage-access section is not
+  // shown and its list is not requested (the backend answers 409); the stored
+  // provisions are paused, not removed.
+  storageEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const { showError, showSuccess } = useToast();
@@ -498,7 +503,7 @@ export function ResourceGroupsView({
   }, [api, detailGroupId]);
 
   useEffect(() => {
-    if (!detailGroupId) {
+    if (!detailGroupId || !storageEnabled) {
       setStorageProvisions([]);
       return;
     }
@@ -515,7 +520,7 @@ export function ResourceGroupsView({
     return () => {
       cancelled = true;
     };
-  }, [api, detailGroupId]);
+  }, [api, detailGroupId, storageEnabled]);
 
   function openCreate() {
     setName('');
@@ -1011,27 +1016,30 @@ export function ResourceGroupsView({
         {/* Storage-access provisions: the same editor over its own list. A
             storage-access grant never grants routing and vice versa; saving
             needs the storage right on a storage server of this group (403
-            resource_group.storage_provision_forbidden, shown as a toast). */}
-        <Box sx={{ mt: 3 }}>
-          <ProvisionsPanel
-            t={t}
-            idPrefix="resource-group-storage-provision"
-            title={t.resourceGroupStorageProvisionsSectionTitle}
-            labels={{
-              empty: t.resourceGroupStorageProvisionsEmpty,
-              addKind: t.resourceGroupStorageProvisionsAddKindLabel,
-              addTarget: t.resourceGroupStorageProvisionsAddTargetLabel,
-              add: t.resourceGroupStorageProvisionsAddAction,
-              remove: t.resourceGroupStorageProvisionsRemoveAction,
-              save: t.resourceGroupStorageProvisionsSave,
-            }}
-            provisions={storageProvisions}
-            onProvisionsChange={setStorageProvisions}
-            candidates={provisionCandidates}
-            busy={storageProvisionsBusy}
-            onSave={() => void saveStorageProvisions()}
-          />
-        </Box>
+            resource_group.storage_provision_forbidden, shown as a toast).
+            Hidden while the storage module is off. */}
+        {storageEnabled && (
+          <Box sx={{ mt: 3 }}>
+            <ProvisionsPanel
+              t={t}
+              idPrefix="resource-group-storage-provision"
+              title={t.resourceGroupStorageProvisionsSectionTitle}
+              labels={{
+                empty: t.resourceGroupStorageProvisionsEmpty,
+                addKind: t.resourceGroupStorageProvisionsAddKindLabel,
+                addTarget: t.resourceGroupStorageProvisionsAddTargetLabel,
+                add: t.resourceGroupStorageProvisionsAddAction,
+                remove: t.resourceGroupStorageProvisionsRemoveAction,
+                save: t.resourceGroupStorageProvisionsSave,
+              }}
+              provisions={storageProvisions}
+              onProvisionsChange={setStorageProvisions}
+              candidates={provisionCandidates}
+              busy={storageProvisionsBusy}
+              onSave={() => void saveStorageProvisions()}
+            />
+          </Box>
+        )}
 
         <ConfirmDialog
           open={confirmingDeleteId !== ''}

@@ -31,6 +31,7 @@ func newStorageDocEnv(t *testing.T) *storageDocEnv {
 	routes := routing.NewMemoryStore()
 	env := &storageDocEnv{routes: routes}
 	env.svc = NewService(ServiceDeps{Routes: routes, SettingsVolatile: true, Clock: func() time.Time { return storageDocNow }})
+	enableStorageModules(t, env.svc)
 	env.svc.SetTransferDocumentChangedHook(func(id string) { env.changed = append(env.changed, id) })
 	for _, id := range []string{"srv_s", "srv_t"} {
 		if err := routes.CreateAIServer(context.Background(), routing.AIServer{ID: id, Name: id, Domain: id + ".test", Roles: []string{routing.ServerRoleStorage}, Status: routing.ServerStatusActive, CreatedAt: storageDocNow, UpdatedAt: storageDocNow}); err != nil {
@@ -152,6 +153,7 @@ func (failingActiveJobsStore) ActiveStorageJobs(context.Context) ([]routing.Stor
 func TestAgentTransferDocumentStoreErrorIsError(t *testing.T) {
 	e := newStorageDocEnv(t)
 	svc := NewService(ServiceDeps{Routes: failingActiveJobsStore{e.routes}, SettingsVolatile: true})
+	enableStorageModules(t, svc)
 	doc, err := svc.AgentTransferDocument(context.Background(), "srv_s")
 	if err == nil || doc.ETag != "" || doc.Storage != nil {
 		t.Fatalf("doc = %+v, err = %v", doc, err)
@@ -464,6 +466,7 @@ func (failingServerStore) AIServerByID(context.Context, string) (routing.AIServe
 func TestAgentTransferDocumentServerLookupErrorIsError(t *testing.T) {
 	e := newStorageDocEnv(t)
 	svc := NewService(ServiceDeps{Routes: failingServerStore{e.routes}, SettingsVolatile: true})
+	enableStorageModules(t, svc)
 	doc, err := svc.AgentTransferDocument(context.Background(), "srv_s")
 	if err == nil || doc.ETag != "" {
 		t.Fatalf("doc = %+v err = %v", doc, err)

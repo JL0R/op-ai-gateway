@@ -93,6 +93,9 @@ func (s *Server) handlePortalMirror(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireMirrorModule(w, r) {
+		return
+	}
 	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/mirror/"), "/"), "/")
 	switch {
 	case len(parts) == 1 && parts[0] == "types":
@@ -331,6 +334,9 @@ func (s *Server) handleStorageMirrorCacheListings(w http.ResponseWriter, r *http
 
 // handleServerMirror serves GET and PUT /api/portal/servers/{id}/mirror.
 func (s *Server) handleServerMirror(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireMirrorModule(w, r) {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		dto, err := s.Portal.ServerMirror(r.Context(), token, serverID)
@@ -357,6 +363,9 @@ func (s *Server) handleServerMirror(w http.ResponseWriter, r *http.Request, toke
 
 // handleServerMirrorRotateKey serves POST /api/portal/servers/{id}/mirror/rotate-key.
 func (s *Server) handleServerMirrorRotateKey(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireMirrorModule(w, r) {
+		return
+	}
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}

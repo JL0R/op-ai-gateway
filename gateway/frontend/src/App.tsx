@@ -89,6 +89,11 @@ export default function App() {
   // flags above there is no admin requirement -- every user manages their own
   // accounts once it is on.
   const [vendorAccountsEnabled, setVendorAccountsEnabled] = useState(false);
+  // Storage module switch and its mirror sub-switch (the probe's EFFECTIVE value),
+  // both off until the probe answers so nothing flashes in and a failing probe
+  // leaves the storage and mirror entries hidden.
+  const [storageEnabled, setStorageEnabled] = useState(false);
+  const [mirrorEnabled, setMirrorEnabled] = useState(false);
   // The narrower vendor_subscriptions_enabled switch (on by default), read from
   // the same portal-scoped probe. It does not gate any nav item: the providers
   // page uses it to flag its subscription accounts as unusable while it is off.
@@ -326,6 +331,27 @@ export default function App() {
     if (authState === 'authenticated') refreshVendorAccountsModule();
   }, [authState, refreshVendorAccountsModule]);
 
+  // Storage + mirror module probe: same pattern (portal-scoped, any authenticated
+  // user). A load/network error leaves both flags false. SystemSettings calls this
+  // after a save so toggling a switch shows/hides the entries live.
+  const refreshStorageModule = useCallback(() => {
+    api
+      .storageModuleEnabled()
+      .then((r) => {
+        const storageOn = Boolean(r.storage_enabled);
+        setStorageEnabled(storageOn);
+        // mirror_enabled is already effective; never trust it without storage.
+        setMirrorEnabled(storageOn && Boolean(r.mirror_enabled));
+      })
+      .catch(() => {
+        setStorageEnabled(false);
+        setMirrorEnabled(false);
+      });
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshStorageModule();
+  }, [authState, refreshStorageModule]);
+
   // System-admin mode auto-drop: while elevated with a known expiry, schedule a
   // session refetch right at that deadline so the UI de-elevates itself (every
   // systemAdminMode-gated nav item/view re-gates) without waiting for the next
@@ -442,6 +468,8 @@ export default function App() {
     netbirdModuleEnabled,
     certificatesModuleEnabled,
     vendorAccountsEnabled,
+    storageEnabled,
+    mirrorEnabled,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -470,6 +498,7 @@ export default function App() {
       refreshNetbirdModule();
       refreshCertificatesModule();
       refreshVendorAccountsModule();
+      refreshStorageModule();
     },
     onSelectLocale: selectLocale,
   };
@@ -579,6 +608,8 @@ export default function App() {
                 netbirdModuleEnabled={netbirdModuleEnabled}
                 certificatesModuleEnabled={certificatesModuleEnabled}
                 vendorAccountsEnabled={vendorAccountsEnabled}
+                storageEnabled={storageEnabled}
+                mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}
               />
