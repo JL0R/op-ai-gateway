@@ -106,9 +106,9 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
   embedding/image/audio, so clients list chat models only), `max_output_tokens` where known, and
   whether the model supports thinking / reasoning effort (partly present today as reasoning metadata).
   Tool calling, vision and `context_length` already exist. Exact key names and values are the
-  builder's call, documented in `api-surface.md` and `openapi.yaml`. Vendor rows take the wire from the
-  existing served-flavor logic; local models are chat completions. Existing keys stay unchanged
-  (additive only, so current clients are unaffected).
+  builder's call, documented in `api-surface.md` and `openapi.yaml`. Existing keys and the default
+  listing stay unchanged (additive only, so current clients are unaffected). See "Wire metadata and
+  listing" below for what the wire field means and which rows the clients see.
 - **Conformance:** stub-checked conformance of streaming + tool calling on all three wires as the
   Copilot clients use them (Copilot CLI via `copilot -p` with an isolated `COPILOT_HOME`, VS Code via
   the extension's own tests), in the style of the existing Claude Code / Codex stub checks. Fix what
@@ -117,6 +117,25 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
 - **Attribution:** nothing new is needed beyond the bearer token; the clients may add an identifying
   header (`X-OP-Client: copilot-cli|vscode|copilot-app`) if the gateway already records a client label
   (builder: check; do not add a new column for this alone).
+
+### 1a. Wire metadata and listing *(calls made in design, correctable)*
+
+- The served-flavor logic cannot supply the wire: it reports `{openai, anthropic}` for almost every
+  vendor row because the gateway translates between them, and `openai` does not tell Responses from
+  chat completions. The wire field therefore comes from the dispatch target: provider / masquerade
+  type, the Copilot row's `Endpoints`, and a local app's `ResponsesMode` / `MessagesMode` (a
+  passthrough mode makes that wire native for the local model too).
+- Meaning: the item lists the endpoints that accept the name and marks one **native** wire, the one the
+  gateway forwards without translation. Clients send on the native wire. A model group, a name shared
+  between a vendor and a local model, or any name whose backend can differ per request gets a native
+  wire only when every possible backend shares it; otherwise none is marked and clients use chat
+  completions (the gateway translates). Cost if wrong: such mixed names lose thinking/caching, nothing
+  fails.
+- Listing: the default `/v1/models` keeps listing openai-flavor rows only (opencode and the Codex
+  catalog must not see anthropic-only names). An opt-in query parameter (name is the builder's call)
+  returns every chat row of both flavors with the wire metadata; `gateway-connect` and the extension
+  use it. Generated Claude alias rows (`original_model_id`) are left out of the Copilot clients' lists
+  so no model appears twice.
 
 ### 2. `gateway-connect` target `copilot-cli`
 
@@ -127,10 +146,16 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
   it), `bearerToken` = the token, capabilities and limits from `/v1/models`. Models are declared
   explicitly (the CLI's own listing path is undocumented).
 - **Gateway-only:** `on` makes the CLI offline-only (`COPILOT_OFFLINE=true`) — through a persistent
-  setting if the CLI has one (builder: check `settings.json`), otherwise by the mechanism the existing
-  targets use for client environment, and only as a last resort a documented shell line the user adds.
+  setting if the CLI has one (spike 1c checks `settings.json`). Otherwise the owner decided that `setup`
+  offers both and the user picks (a flag for non-interactive use): (a) a small `copilot` wrapper placed
+  ahead of the real binary on PATH that sets `COPILOT_OFFLINE=true` and execs the real CLI (enforced;
+  removed by `off`), or (b) warn-only: `setup` prints the line to set and `status` warns while it is
+  missing. gateway-connect never edits shell startup files.
   `status` warns when `GH_TOKEN` / `GITHUB_TOKEN` / `COPILOT_GITHUB_TOKEN` are set in a way that would
-  re-enable the GitHub path. `off` restores the previous files from the backup.
+  re-enable the GitHub path. `off` removes the provider and the offline setting (plain GitHub Copilot
+  again); there is no mixed "gateway models plus GitHub" state. Like the existing targets, `on`/`off`
+  use the per-key `gateway-switch-state.json` pattern, not a whole-file restore, so the user's later
+  edits survive.
 - `update`: refreshes the model list.
 
 ### 3. `gateway-connect` target `vscode`
@@ -141,15 +166,16 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
   - **BYOK:** writes a Custom Endpoint group "OP AI Gateway" into the user profile's
     `chatLanguageModels.json`: per-model `url` (gateway `/v1/messages`, `/v1/responses` with
     `statefulResponses: false`, or `/v1/chat/completions`), `apiType`, `toolCalling: true`, vision,
-    limits; `apiKey` is a `${input:…}` reference, so VS Code asks for the token once and keeps it in its
-    secret storage (gateway-connect prints the instruction). `update` refreshes the models.
+    limits; `apiKey` holds the token in plain text, as the Codex target does in `config.toml` (owner
+    decision), so `update` reads it back and refreshes the models without asking.
   - **Extension:** installs the VSIX (see 5) with `code --install-extension`, then hands the token to
     the extension (see 4) and removes any BYOK group it wrote earlier.
 - **Gateway-only (both modes):** user `settings.json` gets `chat.agentHost.byokModels.enabled: true`
   and the utility-model settings (`chat.utilityModel`, `chat.utilitySmallModel`,
   `chat.byokUtilityModelDefault`) pointed at gateway models; `setup`/`on` tell the user to sign out of
   GitHub Copilot in VS Code once (Accounts menu), because no setting can hide the Copilot models.
-  `off` restores the backed-up settings and removes the group / disables the extension.
+  `off` reverts only the keys gateway-connect set (switch-state pattern as above) and removes the
+  group / disables the extension.
 - Writes to `settings.json` and `chatLanguageModels.json` preserve the user's other content and
   comments (both are JSONC) and are backed up like the existing targets' writes.
 
@@ -163,7 +189,9 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
   text, tool calls and tool results, image input where the model has vision, thinking parts where the
   API allows; cancellation via the VS Code token; token counting approximated (the provider API
   requires `provideTokenCount`).
-- **Token:** kept in `SecretStorage`. Handoff from gateway-connect: a one-time file in the extension's
+- **Token:** kept in `SecretStorage`. In Extension mode the extension refreshes its model list and
+  updates itself (version check + VSIX download from the gateway) with that token, so `gateway-connect
+  update` has nothing to do there (owner decision). Handoff from gateway-connect: a one-time file in the extension's
   global-storage directory, mode 0600, which the extension reads on activation, moves into
   SecretStorage and deletes. A command "OP AI Gateway: Sign in" lets the user paste a token manually;
   "Sign out" removes it. The token never appears in a URI, a command line or a log.
@@ -179,8 +207,11 @@ subagent). Where a client makes that impossible to enforce (the desktop app), th
 
 - The gateway serves the VSIX like the `gateway-connect` binaries
   (`/api/connect/v1/download/vscode-extension`, token-authenticated). `gateway-connect` downloads it
-  during `setup`/`update` in Extension mode. The release/build pipeline that already produces the
-  connect binaries also produces the VSIX.
+  during `setup`/`update` in Extension mode.
+- *(Call made in design, correctable.)* The VSIX is built at image build time in a Node stage of
+  `Dockerfile.agent-builder` (npm dependencies and `vsce` baked in, so deploys stay offline) and copied
+  into the `agent-bin` volume at deploy like the binaries. Its version is the gateway build version;
+  `update` reinstalls when the installed version differs.
 
 ### 6. `gateway-connect` target `copilot-app`
 
