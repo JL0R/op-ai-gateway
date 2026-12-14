@@ -956,6 +956,11 @@ type Server struct {
 	copilotExchangeFailedMu sync.Mutex
 	copilotExchangeFailed   map[string]time.Time
 
+	// vendorLimitLogLast is the per-account time of the last Copilot limit-answer
+	// Info line (claimVendorLimitLog), guarded by vendorLimitLogMu, lazily created.
+	vendorLimitLogMu   sync.Mutex
+	vendorLimitLogLast map[string]time.Time
+
 	// now is the clock of the Copilot exchange backoff window only (nil means
 	// time.Now); token expiry in vendorauth always uses wall time. The
 	// copilotExchangeFailed map is bounded by the number of Copilot accounts and

@@ -250,11 +250,12 @@ func TestDecisionsEmulationLimitRequestsAPull(t *testing.T) {
 }
 
 func TestClaimVendorLimitLogThrottlesPerAccount(t *testing.T) {
+	s := &Server{}
 	now := time.Now()
-	if !claimVendorLimitLog("va_log", now) || claimVendorLimitLog("va_log", now.Add(time.Second)) {
+	if !s.claimVendorLimitLog("va_log", now) || s.claimVendorLimitLog("va_log", now.Add(time.Second)) {
 		t.Fatal("want the first line logged and the repeat within a minute suppressed")
 	}
-	if !claimVendorLimitLog("va_other", now) || !claimVendorLimitLog("va_log", now.Add(2*time.Minute)) {
+	if !s.claimVendorLimitLog("va_other", now) || !s.claimVendorLimitLog("va_log", now.Add(2*time.Minute)) {
 		t.Fatal("want another account and a later minute logged")
 	}
 }

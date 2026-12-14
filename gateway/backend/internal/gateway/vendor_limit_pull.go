@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
-	"sync"
 	"time"
 )
 
@@ -21,28 +20,27 @@ const vendorLimitPeekBytes = 2 << 10
 // vendorLimitLogEvery is the shortest time between two Info lines for one account.
 const vendorLimitLogEvery = time.Minute
 
-var (
-	vendorLimitLogMu   sync.Mutex
-	vendorLimitLogLast = map[string]time.Time{}
-)
-
 // claimVendorLimitLog reports whether the Info line of account's limit answer is
 // due, and marks it logged: a sustained 429 logs once a minute, not per request.
-func claimVendorLimitLog(account string, now time.Time) bool {
-	vendorLimitLogMu.Lock()
-	defer vendorLimitLogMu.Unlock()
-	if last, ok := vendorLimitLogLast[account]; ok && now.Sub(last) < vendorLimitLogEvery {
+// The state lives on the Server (lazily created, usable at the zero value).
+func (s *Server) claimVendorLimitLog(account string, now time.Time) bool {
+	s.vendorLimitLogMu.Lock()
+	defer s.vendorLimitLogMu.Unlock()
+	if last, ok := s.vendorLimitLogLast[account]; ok && now.Sub(last) < vendorLimitLogEvery {
 		return false
 	}
-	vendorLimitLogLast[account] = now
+	if s.vendorLimitLogLast == nil {
+		s.vendorLimitLogLast = map[string]time.Time{}
+	}
+	s.vendorLimitLogLast[account] = now
 	return true
 }
 
 // noteVendorLimitAnswer reacts to the upstream of target answering a limit
 // (provider.IsLimitStatus: 429 or 402, status). The shape of a GitHub Copilot
 // "allowance exhausted" answer is not known, so nothing decides on its body:
-// every Copilot limit answer asks the portal for an immediate, throttled and
-// non-blocking usage pull of the account (RequestVendorUsagePull). The pulled
+// every Copilot limit answer asks the portal for a throttled (at most once per
+// vendorGroupUsagePullInterval per account) and non-blocking usage pull of the account (RequestVendorUsagePull). The pulled
 // snapshot then lets the resolver skip an exhausted account and answer 429
 // credits_exhausted. It applies to a single account and to a group member alike;
 // other vendors are unchanged (their limit headers are scraped elsewhere). The
@@ -54,7 +52,7 @@ func (s *Server) noteVendorLimitAnswer(target routing.Target, status int, code, 
 	if !routing.IsCopilotVendor(target.Vendor) || target.VendorAccountID == "" || s.Portal == nil {
 		return
 	}
-	if claimVendorLimitLog(target.VendorAccountID, time.Now()) {
+	if s.claimVendorLimitLog(target.VendorAccountID, time.Now()) {
 		slog.Info("copilot: upstream answered a limit; requesting a usage pull", "account", target.VendorAccountID, "status", status, "error_code", code, "error_type", typ)
 	}
 	s.Portal.RequestVendorUsagePull(target.VendorAccountID)

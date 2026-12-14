@@ -623,7 +623,9 @@ non-terminal exchange (an unusable answer such as a host outside the allowlist o
 malformed body, an outage) starts a **30-second per-account backoff** (an in-memory
 negative cache, guarded by the same per-account lock): inside it a request that would
 need an exchange does not call GitHub and has the failed exchange's outcome, no
-bearer; a still-usable stored bearer is served as before. A successful exchange
+bearer; a stored bearer that is still outside the 2-minute refresh buffer is served
+as before, while one inside the buffer (near expiry, not yet expired) needs an
+exchange and so is not served during the window. A successful exchange
 clears the entry, a terminal answer still flips the account, a client cancel or
 deadline never starts a window, and the failure itself
 logs at Warn once per window while the skips log at Debug. Unlike the other
@@ -2972,10 +2974,14 @@ only, §8.1).
 - The block is read from the pulled snapshot only. No answer shape that reports the
   allowance exhausted is recognized (none has been observed), so no Copilot error body
   is matched. Instead, any Copilot upstream `429` or `402` (a `provider.LimitError`)
-  asks the portal for an immediate usage pull of that account (the throttled,
-  non-blocking `RequestVendorUsagePull`), on a single account and on a group member
+  asks the portal for a usage pull of that account (the non-blocking
+  `RequestVendorUsagePull`, not literally immediate: it goes through the shared
+  on-demand pull throttle, at most one pull per account per 15 minutes
+  (`vendorGroupUsagePullInterval`), a window shared with the group-triggered pull, so a
+  limit answer inside that window asks for no new pull), on a single account and on a group member
   alike, on the inference dispatch paths that reach vendor accounts: the buffered and
-  streamed translate paths, the native passthrough (`/v1/messages`, `/v1/responses`)
+  streamed translate paths, every native passthrough relay (`proxyNative`: `/v1/messages`,
+  `/v1/responses`, the images relay, and the decision and System One passthrough)
   and the emulated decisions route. Realtime and benchmark runs never route to vendor
   accounts (realtime's capability filter keeps it off them), so they have no hook. The
   answer itself is relayed or fails over as before (§12.4). The pulled snapshot then
