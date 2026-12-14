@@ -15,6 +15,7 @@ import (
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/targetutil"
 	"op-ai-gateway-connect/internal/vscodecfg"
+	"slices"
 	"strings"
 )
 
@@ -169,6 +170,19 @@ func modelEntry(root string, m copilotcat.Model) *jsonobj.Object {
 		// The gateway keeps no response state between requests.
 		e.Set("statefulResponses", false)
 	}
+	if len(m.ReasoningLevels) > 0 {
+		// VS Code shows an Effort Level picker with these levels and sends
+		// the choice in the body shape of the model's wire: output_config.effort,
+		// reasoning.effort or reasoning_effort. thinking (and the Messages
+		// thinking budgets) stay unset: the effort needs none of them.
+		ordered := effortLevels(m.ReasoningLevels, m.ReasoningDefault)
+		levels := make([]any, len(ordered))
+		for i, l := range ordered {
+			levels[i] = l
+		}
+		e.Set("supportsReasoningEffort", levels)
+		e.Set("reasoningEffortFormat", api[0])
+	}
 	e.Set("toolCalling", true)
 	e.Set("vision", m.Vision)
 	out := maxOutput
@@ -178,6 +192,27 @@ func modelEntry(root string, m copilotcat.Model) *jsonobj.Object {
 	}
 	e.Set("maxOutputTokens", out)
 	return e
+}
+
+// effortLevels orders a model's levels for VS Code's picker. VS Code sends a
+// level on every request, the user's pick or else its own default: medium or
+// high (by model family) when listed, otherwise the first level; a Custom
+// Endpoint model cannot declare one. Unless both medium and high are listed,
+// the gateway's default therefore goes first and, without one, off goes last,
+// so the implicit pick never turns reasoning off.
+func effortLevels(levels []string, def string) []string {
+	out := slices.Clone(levels)
+	if slices.Contains(out, "medium") && slices.Contains(out, "high") {
+		return out
+	}
+	front := def
+	if front == "" && len(out) > 1 && out[0] == "off" {
+		return append(out[1:], "off")
+	}
+	if i := slices.Index(out, front); i > 0 {
+		out = slices.Insert(slices.Delete(out, i, i+1), 0, front)
+	}
+	return out
 }
 
 // groupModels returns the model entries of a group.

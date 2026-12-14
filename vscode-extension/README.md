@@ -9,7 +9,8 @@ gateway serves it on natively (Anthropic Messages, OpenAI Responses or Chat
 Completions). Tool calls, and the signed thinking blocks a model returns on
 the Messages wire, are passed back unchanged in the next turn; reasoning on
 the Responses and Chat Completions wires is shown but not sent back. The
-extension itself does not ask for thinking or a reasoning effort.
+extension does not ask for thinking itself; a reasoning effort is sent only as
+described under [Reasoning effort](#reasoning-effort).
 
 Requires VS Code 1.104 or newer. GitHub sign-in is not needed.
 
@@ -35,6 +36,22 @@ The gateway URL must use `https://`; plain `http://` is accepted only for a
 gateway on this machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`).
 It must not contain credentials, a query or a fragment. A pasted `/v1`,
 `/v1/models` or `/anthropic/v1` suffix is removed.
+
+## Reasoning effort
+
+For a model the gateway publishes reasoning levels for, the model picker shows
+an **Effort Level** setting with those levels. The gateway's default level is
+preselected; a model without one sends no effort until you pick a level. The
+chosen level goes out in the field of the model's wire:
+`output_config.effort` (Messages), `reasoning.effort` (Responses) or
+`reasoning_effort` (Chat Completions). Only levels the model lists are sent.
+
+The setting uses VS Code's per-model configuration, which VS Code 1.150 honours
+for every language model provider; a VS Code that does not shows no setting,
+and the extension then sends no effort. How the picker looks depends on the
+Copilot Chat session type: the Local session shows "Model default" for a
+model without a default level, while the Copilot session offers only the
+levels it knows and preselects one of them.
 
 ## Commands
 

@@ -40,6 +40,7 @@ export function buildRequest(
     }));
   }
   if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
+  if (opts.effort) body.reasoning_effort = opts.effort;
   body.stream = true;
   body.stream_options = { include_usage: true };
   return { path: '/v1/chat/completions', body };

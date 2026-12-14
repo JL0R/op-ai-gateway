@@ -20,6 +20,12 @@ import {
 const qwen = model({ id: 'local-qwen', wire: 'chat_completions' });
 
 describe('chat completions buildRequest', () => {
+  it('sends a chosen effort as reasoning_effort', () => {
+    const { body } = buildRequest(qwen, [user('hi')], [], { effort: 'medium' });
+    expect(body).toMatchObject({ reasoning_effort: 'medium' });
+    expect(buildRequest(qwen, [user('hi')], [], {}).body).not.toHaveProperty('reasoning_effort');
+  });
+
   it('builds a text-only body', () => {
     expect(buildRequest(qwen, [user('hi')], [], { system: 'Be brief.' })).toEqual({
       path: '/v1/chat/completions',

@@ -20,6 +20,13 @@ import {
 const claude = model({ id: 'claude-x', wire: 'messages' });
 
 describe('messages buildRequest', () => {
+  it('sends a chosen effort as output_config.effort and nothing else for it', () => {
+    const { body } = buildRequest(claude, [user('hi')], [], { effort: 'high' });
+    expect(body).toMatchObject({ output_config: { effort: 'high' } });
+    expect(body).not.toHaveProperty('thinking');
+    expect(buildRequest(claude, [user('hi')], [], {}).body).not.toHaveProperty('output_config');
+  });
+
   it('builds a text-only body', () => {
     expect(buildRequest(claude, [user('hi')], [], { system: 'Be brief.' })).toEqual({
       path: '/v1/messages',

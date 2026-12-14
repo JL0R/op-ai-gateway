@@ -5092,6 +5092,15 @@ entry (an anthropic-only row gets `messages`); a row with no known wire goes on
 Chat Completions and the client warns once per fetch. A mixed name therefore
 loses thinking and caching, nothing else.
 
+**Reasoning effort.** Both VS Code modes turn a row's `reasoning.levels` into
+an Effort Level picker and send the pick in the field of the wire they call:
+`output_config.effort`, `reasoning.effort` or `reasoning_effort`
+([ADR-148](../09-architecture-decisions.md#adr-148--vs-code-offers-a-gateway-models-reasoning-levels-as-an-effort-picker-byok-through-the-custom-endpoints-effort-fields-the-extension-through-the-per-model-configuration-schema)). The gateway
+needs nothing for it: §9.2 reads all three fields, and only covered mappings
+publish levels. `vscode_effort_contract_test.go` reads each covered kind's real
+listing row, picks the wire as the clients do and checks the effort's arrival at
+an upstream, for the native relays and the translate path alike.
+
 **`?flavors=all` is the Copilot clients' row set.** The default listing keeps
 its `openai` rows, because opencode and the Codex catalog must not see
 anthropic-only names. `?flavors=all` (`allChatFlavorDTOs`) lists every row with

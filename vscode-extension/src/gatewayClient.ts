@@ -13,6 +13,10 @@ export interface GatewayModel {
   contextLength?: number;
   vision: boolean;
   reasoning: boolean;
+  /** The row's reasoning.levels, in listing order; absent when it has none. */
+  reasoningLevels?: string[];
+  /** The row's reasoning.default when it is one of the levels. */
+  reasoningDefault?: string;
 }
 
 export const NO_WIRE_WARNING =
@@ -111,8 +115,10 @@ export class GatewayClient {
 
 function toModel(row: Row, id: string, wire: Wire): GatewayModel {
   const caps = asRecord(row.capabilities);
-  const levels = asRecord(row.reasoning).levels;
-  const hasLevels = Array.isArray(levels) && levels.some((l) => typeof l === 'string' && l);
+  const reasoning = asRecord(row.reasoning);
+  const levels = Array.isArray(reasoning.levels)
+    ? reasoning.levels.filter((l): l is string => typeof l === 'string' && l !== '')
+    : [];
   const name =
     typeof row.display_name === 'string' && row.display_name
       ? row.display_name
@@ -124,8 +130,13 @@ function toModel(row: Row, id: string, wire: Wire): GatewayModel {
     name,
     wire,
     vision: caps.vision === true,
-    reasoning: caps.reasoning === true || hasLevels,
+    reasoning: caps.reasoning === true || levels.length > 0,
   };
+  if (levels.length > 0) {
+    model.reasoningLevels = levels;
+    const def = reasoning.default;
+    if (typeof def === 'string' && levels.includes(def)) model.reasoningDefault = def;
+  }
   const ctx = row.context_length;
   if (typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0) {
     model.contextLength = Math.trunc(ctx);

@@ -20,6 +20,12 @@ import {
 const gpt = model({ id: 'gpt-x', wire: 'responses' });
 
 describe('responses buildRequest', () => {
+  it('sends a chosen effort as reasoning.effort', () => {
+    const { body } = buildRequest(gpt, [user('hi')], [], { effort: 'low' });
+    expect(body).toMatchObject({ reasoning: { effort: 'low' } });
+    expect(buildRequest(gpt, [user('hi')], [], {}).body).not.toHaveProperty('reasoning');
+  });
+
   it('builds a stateless text-only body', () => {
     expect(buildRequest(gpt, [user('hi')], [], { system: 'Be brief.' })).toEqual({
       path: '/v1/responses',

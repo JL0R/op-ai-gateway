@@ -44,6 +44,9 @@ export function buildRequest(
       input_schema: t.inputSchema,
     }));
   }
+  // The effort alone: no thinking parameter, so the upstream decides whether
+  // and how much the model thinks at that effort.
+  if (opts.effort) body.output_config = { effort: opts.effort };
   body.stream = true;
   return { path: '/v1/messages', body };
 }
