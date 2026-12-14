@@ -12,6 +12,9 @@ set -eu
 OUT="${AGENT_OUT_DIR:-/agents}"
 SRC="${AGENT_SRC_DIR:-/src}"
 CONNECT_SRC="${CONNECT_SRC_DIR:-/src-connect}"
+# The VS Code extension is built at IMAGE build time (node stage of the Dockerfile) and
+# baked in here as <VSIX_DIR>/op-ai-gateway.vsix + <VSIX_DIR>/version.
+VSIX_DIR="${VSIX_DIR:-/vsix}"
 TARGETS="${AGENT_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64}"
 
 case "${BUILD_AGENTS:-false}" in
@@ -64,3 +67,33 @@ build_set() {
 
 build_set agent "$SRC" "$OUT" server-agent internal/agent/agent.go agent_version
 build_set connect "$CONNECT_SRC" "$OUT/connect" gateway-connect internal/version/version.go version
+
+# publish_vsix copies the baked-in VSIX to <out>/vscode/ and writes its manifest. The
+# version is the one the build read from the extension's package.json (the file the VSIX
+# was packaged from). A missing VSIX is not an error: log it and keep the agent build.
+publish_vsix() {
+  src="$VSIX_DIR/op-ai-gateway.vsix"
+  if [ ! -f "$src" ] || [ ! -f "$VSIX_DIR/version" ]; then
+    echo "build-agents: [vscode] no VSIX in $VSIX_DIR — skipping the VS Code extension"
+    return 0
+  fi
+  out="$OUT/vscode"
+  version="$(tr -d ' \r\n' < "$VSIX_DIR/version")"
+  mkdir -p "$out"
+  chmod 0755 "$out"
+  # Same atomic, world-readable write as the manifests above (mktemp creates 0600).
+  vtmp="$(mktemp "$out/.vsix.XXXXXX")"
+  cp "$src" "$vtmp"
+  chmod 0644 "$vtmp"
+  size="$(wc -c < "$vtmp" | tr -d ' ')"
+  sha="$(sha256sum "$vtmp" | awk '{print $1}')"
+  mv -f "$vtmp" "$out/op-ai-gateway.vsix"
+  tmp="$(mktemp "$out/.manifest.XXXXXX")"
+  printf '{"schema":1,"version":"%s","filename":"op-ai-gateway.vsix","size":%s,"sha256":"%s","built_at":"%s"}\n' \
+    "$version" "$size" "$sha" "$BUILT_AT" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$out/manifest.json"
+  echo "build-agents: [vscode] wrote $out/manifest.json (version=$version)"
+}
+
+publish_vsix

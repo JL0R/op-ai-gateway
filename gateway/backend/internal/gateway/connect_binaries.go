@@ -13,16 +13,26 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
 var errConnectBinariesUnavailable = errors.New("connect binaries unavailable")
 
 const (
-	codeConnectBinaryNotFound      = "connect.binary_not_found"
-	codeConnectBinariesUnavailable = "connect.binaries_unavailable"
-	codeConnectGatewayURLMissing   = "connect.gateway_url_unavailable"
-	msgNoConnectBinariesAvailable  = "no gateway-connect binaries available"
+	codeConnectBinaryNotFound       = "connect.binary_not_found"
+	codeConnectBinariesUnavailable  = "connect.binaries_unavailable"
+	codeConnectGatewayURLMissing    = "connect.gateway_url_unavailable"
+	codeConnectExtensionUnavailable = "connect.extension_unavailable"
+	msgNoConnectBinariesAvailable   = "no gateway-connect binaries available"
+	msgConnectExtensionUnavailable  = "the VS Code extension is not available"
+
+	// connectExtensionTarget and connectExtensionManifestTarget are the download
+	// targets of the OP AI Gateway VS Code extension (VSIX) and its manifest;
+	// connectExtensionFile is the stored VSIX name inside <agentBinaryDir>/vscode.
+	connectExtensionTarget         = "vscode-extension"
+	connectExtensionManifestTarget = "vscode-extension.json"
+	connectExtensionFile           = "op-ai-gateway.vsix"
 	msgConnectGatewayURLMissing    = "no HTTPS gateway URL configured (set OP_AI_GATEWAY_PUBLIC_URL)"
 
 	// defaultPublicURL is the unconfigured PublicURL default (internal/config
@@ -40,6 +50,21 @@ type connectManifest struct {
 	BuiltAt   string        `json:"built_at"`
 	Binaries  []agentBinary `json:"binaries"`
 }
+
+// extensionManifest is <agentBinaryDir>/vscode/manifest.json, written by the
+// agent-builder next to the VSIX it describes.
+type extensionManifest struct {
+	Schema   int    `json:"schema"`
+	Version  string `json:"version"`
+	Filename string `json:"filename"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256"`
+	BuiltAt  string `json:"built_at"`
+}
+
+// extensionVersionPattern limits the version that ends up in the attachment
+// name to plain semver characters.
+var extensionVersionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+-]*$`)
 
 type connectBinariesResponse struct {
 	Version    string        `json:"version"`
@@ -76,6 +101,62 @@ func loadConnectManifest(dir string) (connectManifest, error) {
 		return connectManifest{}, errConnectBinariesUnavailable
 	}
 	return m, nil
+}
+
+// loadExtensionManifest reads <agentBinaryDir>/vscode/manifest.json. Any
+// problem (distribution off, not built, unreadable, malformed, no version or
+// checksum) reads as unavailable: the extension is optional.
+func loadExtensionManifest(agentBinaryDir string) (extensionManifest, error) {
+	if agentBinaryDir == "" {
+		return extensionManifest{}, errConnectBinariesUnavailable
+	}
+	raw, err := os.ReadFile(filepath.Join(agentBinaryDir, "vscode", "manifest.json"))
+	if err != nil {
+		return extensionManifest{}, errConnectBinariesUnavailable
+	}
+	var m extensionManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return extensionManifest{}, err
+	}
+	if !extensionVersionPattern.MatchString(m.Version) || m.SHA256 == "" {
+		return extensionManifest{}, errConnectBinariesUnavailable
+	}
+	return m, nil
+}
+
+// serveConnectExtension serves the VSIX (target vscode-extension) or its
+// manifest (vscode-extension.json); 404 connect.extension_unavailable when the
+// manifest or the file is missing or unreadable. The VSIX always carries
+// X-Checksum-SHA256, which the extension's self-update requires.
+func (s *Server) serveConnectExtension(w http.ResponseWriter, r *http.Request, target string) {
+	setConnectNoStore(w)
+	unavailable := func() {
+		writeJSON(w, http.StatusNotFound, apierror.Response(codeConnectExtensionUnavailable, msgConnectExtensionUnavailable, ""))
+	}
+	m, err := loadExtensionManifest(s.agentBinaryDir)
+	if err != nil {
+		unavailable()
+		return
+	}
+	f, err := os.Open(filepath.Join(s.agentBinaryDir, "vscode", connectExtensionFile))
+	if err != nil {
+		unavailable()
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		unavailable()
+		return
+	}
+	if target == connectExtensionManifestTarget {
+		writeJSON(w, http.StatusOK, m)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="op-ai-gateway-`+m.Version+`.vsix"`)
+	w.Header().Set("X-Checksum-SHA256", strings.ToLower(m.SHA256))
+	http.ServeContent(w, r, connectExtensionFile, info.ModTime(), f)
 }
 
 // connectGatewayURL picks the gateway root put into gateway-connect.json: the
@@ -249,6 +330,12 @@ func (s *Server) handleConnectDownload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveConnectTarget(w http.ResponseWriter, r *http.Request, target string) {
 	if target == "config" {
 		s.serveConnectConfig(w, r)
+		return
+	}
+	// The extension is independent of the gateway-connect binaries and has its own
+	// manifest, so it is served before the connect manifest is loaded.
+	if target == connectExtensionTarget || target == connectExtensionManifestTarget {
+		s.serveConnectExtension(w, r, target)
 		return
 	}
 	dir := connectDir(s.agentBinaryDir)

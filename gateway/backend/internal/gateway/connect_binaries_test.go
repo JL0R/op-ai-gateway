@@ -468,3 +468,107 @@ func TestPortalConnectConfigRefusesProxiedLocalhostHost(t *testing.T) {
 		}
 	}
 }
+
+const extensionManifestBody = `{"schema":1,"version":"0.2.0","filename":"op-ai-gateway.vsix","size":9,"sha256":"abc123","built_at":"2026-12-14T00:00:00Z"}`
+
+// writeExtensionDir adds <root>/vscode/{manifest.json,op-ai-gateway.vsix} to root.
+func writeExtensionDir(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(root, "vscode")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, dir, extensionManifestBody)
+	if err := os.WriteFile(filepath.Join(dir, "op-ai-gateway.vsix"), []byte("PK-vsix!!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectDownloadServesExtension(t *testing.T) {
+	root := t.TempDir() // no gateway-connect binaries: the extension is independent
+	writeExtensionDir(t, root)
+	srv := newAgentBinTestServer(t, root)
+	rec := connectGet(t, srv, "/api/connect/v1/download/vscode-extension", devAuth)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Checksum-SHA256") != "abc123" {
+		t.Errorf("checksum header = %q", rec.Header().Get("X-Checksum-SHA256"))
+	}
+	if rec.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Errorf("content-type = %q", rec.Header().Get("Content-Type"))
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename="op-ai-gateway-0.2.0.vsix"` {
+		t.Errorf("content-disposition = %q", cd)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("cache-control = %q", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Body.String() != "PK-vsix!!" {
+		t.Errorf("body = %q", rec.Body.String())
+	}
+}
+
+func TestConnectDownloadExtensionManifest(t *testing.T) {
+	root := writeConnectDir(t)
+	writeExtensionDir(t, root)
+	srv := newAgentBinTestServer(t, root)
+	rec := connectGet(t, srv, "/api/connect/v1/download/vscode-extension.json", devAuth)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("content-type = %q", ct)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("cache-control = %q", rec.Header().Get("Cache-Control"))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["version"] != "0.2.0" || got["sha256"] != "abc123" || got["filename"] != "op-ai-gateway.vsix" || got["size"] != float64(9) || got["schema"] != float64(1) {
+		t.Errorf("manifest = %v", got)
+	}
+}
+
+func TestConnectDownloadExtensionUnavailable(t *testing.T) {
+	// Nothing built, a manifest without its file, and a malformed manifest.
+	noFile := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(noFile, "vscode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, filepath.Join(noFile, "vscode"), extensionManifestBody)
+	bad := t.TempDir()
+	writeExtensionDir(t, bad)
+	writeManifest(t, filepath.Join(bad, "vscode"), `{not json`)
+	for name, root := range map[string]string{"unbuilt": t.TempDir(), "no vsix file": noFile, "malformed manifest": bad} {
+		srv := newAgentBinTestServer(t, root)
+		for _, target := range []string{"vscode-extension", "vscode-extension.json"} {
+			rec := connectGet(t, srv, "/api/connect/v1/download/"+target, devAuth)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s: status = %d", name, target, rec.Code)
+				continue
+			}
+			requireErrorCode(t, rec.Body.String(), "connect.extension_unavailable")
+		}
+	}
+	// agentBinaryDir unset: distribution off.
+	rec := connectGet(t, newAgentBinTestServer(t, ""), "/api/connect/v1/download/vscode-extension", devAuth)
+	requireErrorCode(t, rec.Body.String(), "connect.extension_unavailable")
+}
+
+func TestConnectDownloadExtensionRequiresGatewayUseToken(t *testing.T) {
+	root := t.TempDir()
+	writeExtensionDir(t, root)
+	srv := newAgentBinTestServer(t, root)
+	for _, target := range []string{"vscode-extension", "vscode-extension.json"} {
+		path := "/api/connect/v1/download/" + target
+		if rec := connectGet(t, srv, path, nil); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s no token: status = %d", target, rec.Code)
+		}
+		if rec := connectGet(t, srv, path, devAuth); rec.Code != http.StatusOK {
+			t.Errorf("%s dev token: status = %d", target, rec.Code)
+		}
+	}
+}
