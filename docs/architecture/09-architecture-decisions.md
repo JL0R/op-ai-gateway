@@ -17019,14 +17019,14 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   `capabilities.fim` is called for FIM on `POST /v1/completions`; any other model is called by the
   extension with a chat prompt on the model's native wire (`pickWire`). BYOK stays a chat-only mode;
   the Extension mode carries ghost text and becomes the recommended VS Code mode.
-- **`POST /v1/completions`** (also `/openai/v1/completions`) is a pure FIM relay, bearer-only like
+- **`POST /v1/completions`** (also `/openai/v1/completions`, described in [Compatibility & Inference §3.12](cross-cutting/compatibility-and-inference.md#312-fim-completions) and the [HTTP API Surface](reference/api-surface.md)) is a pure FIM relay, bearer-only like
   `/v1/decisions`, scope `gateway:use` | `llm:invoke`, body capped at 32 MiB. It accepts a subset of
   OpenAI's legacy shape: `model` and `prompt` (a string) required, `suffix`, `max_tokens`,
   `temperature`, `top_p`, `stop`; unknown fields are ignored, not forwarded. `stream: true` is
   refused (`400 completions.stream_unsupported`): the route never streams to the client. Errors:
   `completions.model_required`, `completions.prompt_required`, `completions.suffix_invalid`,
   `completions.upstream_error`.
-- **Capability verdict `fim`**, a manual-only gate like `realtime`. The request carries `fim`, so
+- **Capability verdict `fim`** ([Data Model](reference/data-model.md), [§3.12](cross-cutting/compatibility-and-inference.md#312-fim-completions) item 4), a manual-only gate like `realtime`. The request carries `fim`, so
   only a mapping with a `fim: yes` verdict is a candidate, and only when its effective kind is
   `llama_cpp`, `llama_swap` or `ollama` (directly or as an agent-launched runtime spec); otherwise
   `404 routing.model_not_capable` (`routing.no_model_route` for an unknown name). A `yes` on any
@@ -17042,10 +17042,10 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   per call with `provider_path` `/infill` or `/api/generate` and the upstream's token counts. The
   coarse flavor stays `openai`; the capability gate alone narrows candidates, and requests with a
   required capability stay off vendor accounts except for the Copilot case below.
-- **Listing.** `/v1/models` gains `capabilities.fim` (boolean), folded fail-closed over the name's
+- **Listing** ([§9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients)). `/v1/models` gains `capabilities.fim` (boolean), folded fail-closed over the name's
   offerable backends, and every row with it gets `completions` in `api`. A local FIM model keeps
   `kind: "chat"`; `native_api` is unchanged. The LM Studio listing does not get the key.
-- **Copilot's completion models through the Copilot vendor.** The token exchange also keeps
+- **Copilot's completion models through the Copilot vendor** ([External Vendor Accounts §4.8](cross-cutting/external-vendor-accounts.md#48-github-copilot)). The token exchange also keeps
   `endpoints.proxy`, validated as strictly as the API host (https, no userinfo, port, path, query
   or fragment; host `proxy.githubcopilot.com`, `proxy.<label>.githubcopilot.com` or
   `copilot-proxy.githubusercontent.com`); an unacceptable or absent proxy disables completions for
@@ -17058,7 +17058,7 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   the one JSON answer. These rows appear only in `/v1/models?flavors=all`, with `kind: "completion"`;
   the default listing is unchanged, and chat readers skip non-chat kinds already. On paid Copilot
   plans code completions do not consume premium requests.
-- **Extension.** An inline completion provider (stable API) waits 250 ms after each call and
+- **Extension** ([Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension)). An inline completion provider (stable API) waits 250 ms after each call and
   returns nothing when cancelled meanwhile, aborts the in-flight fetch on cancellation, and keeps at
   most one request in flight; explicit triggers skip the debounce; a small cache answers
   typing-through. Context is the document only: prefix up to 6000 and suffix up to 2000 characters,
@@ -17071,11 +17071,13 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   at most once a minute per message, never to a notification; 401 offers the existing sign-in.
   `opAiGateway.completions.enable` is a per-language switch (default on, except `plaintext`,
   `markdown`, `scminput`).
-- **gateway-connect switches Copilot's own completions off in both VS Code modes.** Two more
+- **gateway-connect switches Copilot's own completions off in both VS Code modes** ([§5.5](05-building-block-view.md#55-level-2--gateway-connect-components)). Two more
   managed keys with recorded previous values: `github.copilot.enable` → `{"*": false}` (the whole
   object, so no language entry turns it back on) and `github.copilot.nextEditSuggestions.enabled`
   → `false`. `off` restores them; a mode switch keeps them; `status` warns while either differs;
-  `update` and `on` take them over for existing installations. The extension writes no Copilot
+  `update` and `on` take them over for existing installations, and `update` while the gateway is on
+  sets them back even when the user switched them on again (the recorded previous value stays, so
+  `off` still restores it). The extension writes no Copilot
   setting, so two writers never disagree; its direct-Copilot guard names the keys while they are
   still on.
 
@@ -17095,7 +17097,7 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   FIM template or have no FIM API. Also out: next edit suggestions, streaming on `/v1/completions`,
   and neighbouring-file context.
 
-**Consequence:** ghost text is off until a user picks a model, and a chat model is slower than a
+**Consequence** (the open risk is in [Risks §11.1](11-risks-and-technical-debt.md#111-operational-risks)): ghost text is off until a user picks a model, and a chat model is slower than a
 FIM one. FIM works only on mappings someone marked `fim: yes` (or an agent-launched Ollama child
 that reports insert support) and on Copilot's completion models. That Copilot stays silent while
 signed in with the two settings off is read from the bundle, not run; until gateway-connect has

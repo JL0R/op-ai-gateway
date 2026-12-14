@@ -1027,6 +1027,24 @@ plausible-looking validation rule would break the normal case:
   agent's clamp and, behind it, the 1 MiB telemetry frame — not anything the
   gateway checks on receipt ([Telemetry, Usage Analytics & Observability
   §8.4.3](../cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests)).
+- **`fim` is the verdict `POST /v1/completions` is gated on**
+  ([Compatibility & Inference §3.12](../cross-cutting/compatibility-and-inference.md#312-fim-completions),
+  [ADR-149](../09-architecture-decisions.md#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off)).
+  It is a gate name (`routing.CapabilityFIM`) with one derivation,
+  `routing.SatisfiesFIM`, which the routing gate and the portal's listing fold both call: a
+  mapping serves FIM on a literal `fim: yes` row, or on an `insert: yes` row whose source is
+  `ollama_api_show` (Ollama's own `insert` capability, which the agent's Ollama probe passes
+  through verbatim; an `insert` row of any other source, a manual one included, is inert), and in
+  either case only while no `fim: no` row opts it out. A manual `fim: no` therefore overrides both
+  the derived `insert` and an agent's own `fim: yes`. `fim` is **not** on the agent ingest's
+  reserved names, so a `server_agent` runtime may report `fim: yes` itself on the open list.
+  Whichever way the row arises, the request is served only by an effective kind in
+  `routing.FIMKinds` (`llama_cpp`, `llama_swap`, `ollama`, directly or as a runtime spec's type;
+  any other resolves to `404 routing.model_not_capable`), and a manual `fim: yes` on any other
+  effective kind is refused at the portal's write path with `400 mapping.fim_unsupported_kind`
+  (`no` and the reset `""` are always accepted). A Copilot completion vendor row is not a
+  mapping and stores no capability row: the listing marks it `fim` itself.
+
 - **`source` is a precedence RANK, and it is what this table has instead of
   `metrics_locked`.** `manual` (3) outranks `vision_benchmark` (2), which
   outranks

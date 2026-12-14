@@ -40,6 +40,10 @@ servers, models, launch specifications, users, and policies in a bilingual
   calling, and image input included; unified model discovery (`/v1/models`,
   `/anthropic/v1/models`, and an LM Studio-shaped `/api/v1/models`) that
   reports a model's context window when it is known.
+- **Fill-in-the-middle completions** (`/v1/completions`, not streamed) for editor
+  ghost text, relayed to llama.cpp, llama-swap or Ollama models marked `fim` and
+  to GitHub Copilot's completion models; the VS Code extension shows them as
+  inline suggestions.
 - **Image generation and editing** (`/v1/images/generations`,
   `/v1/images/edits`) relayed to stable-diffusion.cpp's `sd-server`.
 - **Text-to-speech** (`/v1/audio/speech`, WAV or PCM, also streamed; voice discovery
@@ -127,10 +131,10 @@ servers, models, launch specifications, users, and policies in a bilingual
   through the gateway (portal, or the agent-token endpoint over the mesh).
 - **gateway-connect**: a cross-compiled setup program (macOS, Windows, Linux)
   that connects Claude Desktop, Claude Code, Codex (app and CLI), the GitHub
-  Copilot CLI, VS Code (Copilot Chat, agent mode, and ghost text via the OP AI
-  Gateway extension) and the GitHub Copilot app to the gateway: setup with
-  masked token entry, switch the gateway on and off, and
-  update the model list. It is downloaded from the portal's **API-Tokens**
+  Copilot CLI and VS Code (Copilot Chat, agent mode, and ghost text via the
+  OP AI Gateway extension) to the gateway, and prints the values to enter by
+  hand in the GitHub Copilot app: setup with masked token entry, switch the
+  gateway on and off, and update the model list. It is downloaded from the portal's **API-Tokens**
   view together with a token-free config file that carries the gateway URL
   (see the German user guide, [`gateway-connect/README.md`](gateway-connect/README.md)).
 - Optional **NetBird mesh** integration with gateway-managed peers and access
@@ -306,7 +310,7 @@ Create an API token in the portal (**API Tokens**), then:
 | opencode | `scripts/gen-opencode-config.sh --url http://<gateway> --token <api-token>` writes an `opencode.json` with each model's context window |
 | Generic / mixed | Unprefixed `/v1/*` accepts both flavors' inference calls |
 
-**Claude Desktop, Claude Code, Codex, GitHub Copilot CLI, VS Code and the GitHub Copilot app in one step:** download `gateway-connect` from the portal's **API-Tokens** view (section "Anwendungen anbinden") and run it; it asks for the token with masked input and sets up the programs, switches between gateway and normal account, and updates the model list. See the German user guide [`gateway-connect/README.md`](gateway-connect/README.md).
+**Claude Desktop, Claude Code, Codex, GitHub Copilot CLI and VS Code in one step (and the GitHub Copilot app by hand):** download `gateway-connect` from the portal's **API-Tokens** view (section "Anwendungen anbinden") and run it; it asks for the token with masked input and sets up the programs (for the GitHub Copilot app it prints the values to enter by hand), switches between gateway and normal account, and updates the model list. See the German user guide [`gateway-connect/README.md`](gateway-connect/README.md).
 
 ```bash
 curl -s http://localhost:8080/openai/v1/chat/completions \
@@ -320,7 +324,8 @@ Browsers authenticate with a session cookie + `X-OP-CSRF` header instead.
 endpoints additionally accept the gateway's own internal loopback pair (the
 portal's background runs) — never a browser session; every other inference
 endpoint, including `/v1/responses`, `/v1/messages`, the System One
-`/v1/systemone` and the OpenAI Decisions `/v1/decisions`, is bearer-only. The
+`/v1/systemone`, the OpenAI Decisions `/v1/decisions` and the fill-in-the-middle
+`/v1/completions`, is bearer-only. The
 portal's chat runs each turn as a server-side run and streams it to the
 browser over SSE. The complete endpoint reference is in
 [HTTP API Surface](docs/architecture/reference/api-surface.md).
@@ -406,7 +411,7 @@ Everything is configured through `OP_AI_GATEWAY_*` environment variables
 | **Portal** | `gateway/frontend/` (React + TypeScript + Vite + MUI) | Administration, server/model/runtime management, analytics, and the chat (text, image, speech, transcription, Voice Chat). Served under `/portal/`. |
 | **E2E tests** | `gateway/e2e/` (Playwright) | The end-to-end suites against a real gateway and the built portal. |
 | **Server-Agent** | `server-agent/` (Go module `op-ai-server-agent`) | Standalone binary installed next to an AI server; reports host/GPU/power/temperature/hardware telemetry, can terminate mesh TLS in front of the local server, and starts/stops the local model server processes (and RPC cluster members) on demand. See [`server-agent/README.md`](server-agent/README.md). |
-| **gateway-connect** | `gateway-connect/` (Go module `op-ai-gateway-connect`) | Cross-compiled client setup program (no Python): connects Claude Desktop, Claude Code, Codex, the GitHub Copilot CLI, VS Code and the GitHub Copilot app to the gateway; offered for download in the portal. See [`gateway-connect/README.md`](gateway-connect/README.md) (German user guide). |
+| **gateway-connect** | `gateway-connect/` (Go module `op-ai-gateway-connect`) | Cross-compiled client setup program (no Python): connects Claude Desktop, Claude Code, Codex, the GitHub Copilot CLI and VS Code to the gateway and prints the setup values for the GitHub Copilot app; offered for download in the portal. See [`gateway-connect/README.md`](gateway-connect/README.md) (German user guide). |
 | **Deploy** | `gateway/deploy/` | Dockerfiles, `docker-compose*.yml`, `k8s/`, `k8s-no-netbird/`, `nginx/`, deployable `themes/`, and operator runbooks. See [`gateway/deploy/README.md`](gateway/deploy/README.md). |
 | **Docs** | `docs/architecture/` | arc42 architecture documentation — the reference for how the system is built and why. |
 | **Scripts** | `scripts/` | The dev stack, the docs consistency check, the opencode config generator, the Sonar gate, git hooks. |

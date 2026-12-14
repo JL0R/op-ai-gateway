@@ -1359,6 +1359,91 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /v1/completions:
+    post:
+      tags: [inference]
+      summary: Fill-in-the-middle completion (editor ghost text)
+      description: >
+        Bearer-only (scope `gateway:use` or `llm:invoke`): a portal session
+        cookie and the internal loopback are no way in. A subset of OpenAI's
+        legacy completions request, relayed to the model's own FIM endpoint
+        and answered as one JSON `text_completion`. Required: a non-blank
+        string `model` (400 `completions.model_required`) and a string
+        `prompt`, the text before the cursor, where an empty string is valid
+        and an array or token list is refused (400
+        `completions.prompt_required`). `suffix` is the text after the cursor
+        (string or null; 400 `completions.suffix_invalid`). The route never
+        streams: `stream` must be absent, `null` or `false` (400
+        `completions.stream_unsupported`). `max_tokens` defaults to 16 when
+        absent; a sampling field of the wrong type is read as absent and
+        every other field is ignored. The body is capped at 32 MiB (413
+        `request.body_too_large`). Admission takes a mapping with the `fim`
+        capability verdict whose effective kind is `llama_cpp`, `llama_swap`
+        or `ollama` (directly or as an agent-launched runtime spec's type),
+        or a GitHub Copilot account's completion model; any other name is 404
+        `routing.model_not_capable` (404 `routing.no_model_route` for an
+        unknown one). Dispatch: llama.cpp and llama-swap `POST /infill`,
+        Ollama `POST /api/generate` with `suffix`, Copilot
+        `POST <proxy>/v1/engines/<model>/completions`. A non-2xx upstream
+        answer keeps its status under the Error code
+        `completions.upstream_error`; an answer the gateway cannot read,
+        translate or buffer is 502 with the same code. Beyond those it answers
+        the same statuses as every other inference path (429/402 from the
+        principal limiter, 503 from the capacity queue or no healthy host).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CompletionsRequest' }
+      responses:
+        '200':
+          description: The completion, one choice.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413':
+          description: The Error envelope with code `request.body_too_large`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: The Error envelope with code `completions.upstream_error`; the gateway could not read, translate or buffer the upstream's answer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /openai/v1/completions:
+    post:
+      tags: [inference]
+      summary: Alias of /v1/completions
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CompletionsRequest' }
+      responses:
+        '200':
+          description: As /v1/completions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CompletionsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413':
+          description: The Error envelope with code `request.body_too_large`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: The Error envelope with code `completions.upstream_error`, as /v1/completions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/systemone/models:
     get:
       tags: [inference]
@@ -1398,7 +1483,10 @@ paths:
         (the wires it can be called on, native first) and `kind`. The query
         `flavors=all` lists every row with the openai or the anthropic flavor
         and leaves out generated Claude alias rows; any other value keeps the
-        default row set. Alias: /openai/v1/models.
+        default row set, and then also lists GitHub Copilot's completion models
+        (`kind` `completion`, `api` `[completions]`, `capabilities.fim` true).
+        `capabilities.fim` says whether POST /v1/completions serves the name;
+        a row with it also lists `completions` in `api`. Alias: /openai/v1/models.
       parameters:
         - name: flavors
           in: query
@@ -7810,6 +7898,67 @@ components:
             level index, `label`, `probability`), in the request's order.
           items: { type: object, additionalProperties: true }
       additionalProperties: true
+    CompletionsRequest:
+      type: object
+      description: >
+        The body of POST /v1/completions, the subset of OpenAI's legacy
+        completions request the gateway reads. Other fields are ignored and
+        reach no upstream.
+      required: [model, prompt]
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: The gateway model name; it needs the `fim` capability.
+        prompt:
+          type: string
+          description: The text before the cursor; an empty string is valid.
+        suffix:
+          type: [string, 'null']
+          description: The text after the cursor.
+        max_tokens:
+          type: integer
+          description: The token budget; 16 when absent.
+        temperature: { type: number }
+        top_p: { type: number }
+        stop:
+          description: One stop sequence or a list of them.
+          oneOf:
+            - { type: string }
+            - type: array
+              items: { type: string }
+        stream:
+          type: [boolean, 'null']
+          description: Absent, null or false; true is 400 `completions.stream_unsupported`.
+      additionalProperties: true
+    CompletionsResponse:
+      type: object
+      description: OpenAI's `text_completion` with the single choice the gateway builds.
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id: { type: string, description: '`cmpl-` and the gateway request id.' }
+        object: { type: string, const: text_completion }
+        created: { type: integer }
+        model: { type: string, description: The model name the client asked for. }
+        choices:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            required: [index, text, finish_reason]
+            properties:
+              index: { type: integer, const: 0 }
+              text: { type: string }
+              logprobs: { type: 'null' }
+              finish_reason: { type: string, enum: [stop, length] }
+        usage:
+          type: object
+          required: [prompt_tokens, completion_tokens, total_tokens]
+          properties:
+            prompt_tokens: { type: integer, minimum: 0 }
+            completion_tokens: { type: integer, minimum: 0 }
+            total_tokens: { type: integer, minimum: 0 }
     SystemOneModelList:
       type: object
       description: The listing of GET /v1/systemone/models.
@@ -7863,11 +8012,14 @@ components:
                 allOf:
                   - { $ref: '#/components/schemas/ModelCapabilities' }
                   - type: object
-                    required: [reasoning]
+                    required: [reasoning, fim]
                     properties:
                       reasoning:
                         type: boolean
                         description: True when the model has reasoning levels (see the `reasoning` property).
+                      fim:
+                        type: boolean
+                        description: True when POST /v1/completions can serve the name; folded fail-closed over its offerable backends. Not on /api/v1/models.
               native_api:
                 type: string
                 enum: [messages, responses, chat_completions]
@@ -7881,15 +8033,21 @@ components:
                   chat_completions); read `kind` to tell them apart.
               api:
                 type: array
-                items: { type: string, enum: [messages, chat_completions, responses] }
+                items: { type: string, enum: [messages, chat_completions, responses, completions] }
                 description: >
                   The wires the row can be called on: messages (anthropic
                   flavor), chat_completions (openai flavor), responses (openai
-                  flavor, only when it is the native wire); the native wire first.
+                  flavor, only when it is the native wire); the native wire
+                  first. `completions` is appended last on a row with
+                  `capabilities.fim` (POST /v1/completions).
               kind:
                 type: string
-                enum: [chat, embedding, rerank, transcription, speech, image, decision]
-                description: What the row is for; chat when no specialised capability applies.
+                enum: [chat, embedding, rerank, transcription, speech, image, decision, completion]
+                description: >
+                  What the row is for; chat when no specialised capability
+                  applies (a local FIM model stays chat). `completion` is a
+                  GitHub Copilot completion model, listed only under
+                  `flavors=all`, which only POST /v1/completions serves.
               context_length:
                 type: integer
                 minimum: 1

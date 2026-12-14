@@ -691,20 +691,20 @@ grant can be asked about** (neither a user id nor, for a service token, a servic
 a **server-override** is set, the request is
 **capability-gated** (`RequiredCapabilities` non-empty, e.g. vision/image/speech/transcription)
 **with three exceptions**, or the flavor is **images** (`openai_images`) without the second
-exception. The third is a **fill-in-the-middle request** (`isVendorCompletionsRequest`:
-`POST /v1/completions`, the `openai` flavor with exactly `[fim]`): only a GitHub Copilot
-completion row builds a target for it (§4.8), every other account's row fails closed, so FIM
-never reaches another vendor. The second exception is an **images request** (`isVendorImagesRequest`): the
+exception. The first exception is a
+**decision request**: the decisions flavor with exactly the derived `[any_decision]` list that both
+decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)); for it only an OpenAI api-key account's decision model
+(§4.2, *Api-key Decisions*), a GitHub Copilot decision row (§4.8) or an emulating OpenAI subscription
+(§4.2, *Subscription decision emulation*) is considered. The second exception is an **images request**
+(`isVendorImagesRequest`): the
 `openai_images` flavor with exactly the one capability its endpoint derives (`image` for
 `/v1/images/generations`, `image_edit` for `/v1/images/edits`). Only a GitHub Copilot
 account is asked for its rows then, and only a row that lists that images endpoint builds a
 target (§4.8); every other account is skipped, so an image never reaches another vendor.
-The first exception is a
-**decision request**: the decisions flavor with exactly the derived `[any_decision]` list that both
-decision endpoints carry (`isVendorDecisionRequest`, [ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)). It is one of the two
-capability lists that opt into this path, and for it only an OpenAI api-key account's decision model
-(§4.2, *Api-key Decisions*), a GitHub Copilot decision row (§4.8) or an emulating OpenAI subscription
-(§4.2, *Subscription decision emulation*) is considered; every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
+The third is a **fill-in-the-middle request** (`isVendorCompletionsRequest`:
+`POST /v1/completions`, the `openai` flavor with exactly `[fim]`): only a GitHub Copilot
+completion row builds a target for it (§4.8), every other account's row fails closed, so FIM
+never reaches another vendor. These are the three capability lists that opt into this path; every other list (`image`, `image_edit`, `speech`, `transcription`, and any other)
 still skips the branch, and a request on the decisions flavor **without** the `[any_decision]` list is
 declined too (previously such a request, carrying no list, would have been admitted and matched a vendor
 model by name). A speech request (`/v1/audio/speech`,
@@ -1769,11 +1769,26 @@ port, path, query or fragment; `proxy.githubcopilot.com`,
 `proxy.<label>.githubcopilot.com` or `copilot-proxy.githubusercontent.com`); an absent or
 unacceptable one leaves completions unavailable for the account (no default is assumed)
 and changes nothing for chat. A stored set without a proxy host is re-exchanged once by
-the first completions dispatch (the exchange backoff applies, and an exchange that still
-names none starts it); without a valid proxy host the dispatch fails closed like a Copilot
+the first completions dispatch. That re-exchange has **its own backoff key**
+(`copilotProxyBackoffKey`, the account id plus `\x00proxy`), separate from the account's
+chat exchange key: an exchange that still names no proxy host starts only the proxy key
+(30 seconds, so a typing user does not re-run it per keystroke) and never holds back the exchange a chat request
+needs, while a failed chat exchange does hold the proxy re-exchange back. Without a valid proxy host the dispatch fails closed like a Copilot
 target without an API host. `/v1/models?flavors=all` lists the rows with `kind`
 `completion`, `api` `["completions"]` and `capabilities.fim: true`; the default listing
 and the portal model list do not. REVERSE-ENGINEERED / VERIFY-LIVE.
+
+Two consequences of that design are deliberate. **A name collision under-advertises, never
+over-advertises.** A completion model whose name is also a chat row's name (a vendor chat row, a
+local model or an alias of the same name) is still routed to Copilot on `/v1/completions`, since
+only the completion row has the `fim` verdict, but the listing offers a name as one kind only
+(`vendorCompletionRows`) and lists it as the chat row, with `capabilities.fim` false: a client
+reading the listing does not learn that the name can fill in the middle, and none is ever told it can
+when it cannot. **A rejected forced re-exchange affects chat too.** The proxy re-exchange is a real
+token exchange: when GitHub rejects it (`ErrAuthRejected`) or the account has no Copilot seat
+(`ErrCopilotNoSeat`), the account is marked `needs_reconnect` exactly as for any other dispatch
+refresh, which stops chat on it as well, not only completions. (Only an exchange that succeeds
+and names no usable proxy host is confined to completions, as described above.)
 
 **Dispatch: the host and the bearer travel together.** `copilotAuthCtx`
 (`internal/gateway/server.go`) resolves the account's bearer and its re-validated API

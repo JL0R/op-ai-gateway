@@ -361,7 +361,10 @@ Code-Vervollständigung von GitHub Copilot ab (`github.copilot.enable` auf
 weil sie am Gateway vorbeiläuft. `off` stellt die früheren Werte wieder her;
 ein danach selbst geänderter Wert bleibt unberührt. `status` warnt, solange
 eine der beiden Einstellungen wieder an ist; `update` bzw. `on` schaltet sie
-auch bei einer älteren Einrichtung ab. **Ghost Text** (Code-Vervollständigung
+auch bei einer älteren Einrichtung ab. Solange das Gateway an ist, setzt
+`update` sie auch dann wieder ab, wenn sie selbst wieder eingeschaltet wurden;
+der gemerkte frühere Wert bleibt dabei erhalten und kommt mit `off` zurück.
+**Ghost Text** (Code-Vervollständigung
 über das Gateway) gibt es nur im Extension-Modus: Dort den Befehl **„OP AI
 Gateway: Select completion model“** ausführen und ein Modell wählen.
 
@@ -411,9 +414,9 @@ ohne eine schickt die Erweiterung erst nach einer Auswahl eine Stufe.
 | Datei | Inhalt |
 |---|---|
 | `chatLanguageModels.json` im VS-Code-Benutzerverzeichnis | nur BYOK: Gruppe „OP AI Gateway“ mit Modellen und Adressen, **ohne** Token |
-| `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell) |
+| `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell), `github.copilot.enable` (`{"*": false}`) und `github.copilot.nextEditSuggestions.enabled` (`false`) (Copilots eigene Code-Vervollständigung aus) |
 | `globalStorage/op-ai-gateway.op-ai-gateway/handoff.json` im Benutzerverzeichnis | nur Extension: Übergabedatei mit Adresse, Token und Prüfsumme der installierten Erweiterung (0600), wird nie gesichert und von der Erweiterung gelöscht |
-| `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der vier Einstellungen, eine gespeicherte Gruppe; **kein** Token |
+| `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der sechs Einstellungen, eine gespeicherte Gruppe; **kein** Token |
 
 Das Benutzerverzeichnis ist unter macOS
 `~/Library/Application Support/Code/User`, unter Linux `~/.config/Code/User`,
