@@ -894,3 +894,80 @@ func TestCapabilityRowsSatisfyTranscriptionIsALiteralYes(t *testing.T) {
 		}
 	}
 }
+
+// fimGateFilter runs filterCapable for RequiredCapabilities ["fim"] over the
+// standard two-member store with rows seeded on map_a only (map_b stays
+// without any row, so it is never a candidate). It returns the surviving map
+// IDs and the error.
+func fimGateFilter(t *testing.T, rows []CapabilityRow) ([]string, error) {
+	t.Helper()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mem := seededGroupStore(t, now)
+	for i := range rows {
+		rows[i].CheckedAt = now
+	}
+	if err := mem.UpsertMappingCapabilities(context.Background(), "map_a", rows); err != nil {
+		t.Fatalf("seed map_a capabilities: %v", err)
+	}
+	r := NewResolver(&capabilityGateStore{resolverStore: mem}, func() time.Time { return now }, nil)
+	got, err := r.filterCapable(context.Background(), imageGateCandidates()[:1], []string{CapabilityFIM}, "", false)
+	ids := make([]string, 0, len(got))
+	for _, c := range got {
+		ids = append(ids, c.Mapping.ID)
+	}
+	return ids, err
+}
+
+func requireFIMCandidate(t *testing.T, rows []CapabilityRow) {
+	t.Helper()
+	ids, err := fimGateFilter(t, rows)
+	if err != nil || !reflect.DeepEqual(ids, []string{"map_a"}) {
+		t.Fatalf("candidates = %v, err = %v, want [map_a]", ids, err)
+	}
+}
+
+// requireFIMNotCapable asserts the sole mapping behind "coder-a" is refused as
+// not capable (not as an unknown model) for a fim request.
+func requireFIMNotCapable(t *testing.T, rows []CapabilityRow) {
+	t.Helper()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mem := seededGroupStore(t, now)
+	for i := range rows {
+		rows[i].CheckedAt = now
+	}
+	if err := mem.UpsertMappingCapabilities(context.Background(), "map_a", rows); err != nil {
+		t.Fatalf("seed map_a capabilities: %v", err)
+	}
+	r := NewResolver(mem, func() time.Time { return now }, nil)
+	_, err := r.Resolve(context.Background(), auth.Token{}, inference.Request{
+		Model: "coder-a", APIFlavor: "openai_chat_completions", RequiredCapabilities: []string{CapabilityFIM},
+	})
+	if !errors.Is(err, ErrModelNotCapable) {
+		t.Fatalf("err = %v, want ErrModelNotCapable", err)
+	}
+}
+
+func TestFilterCapableAdmitsFIMYes(t *testing.T) {
+	requireFIMCandidate(t, []CapabilityRow{{Capability: CapabilityFIM, Verdict: CapabilityYes, Source: CapabilitySourceManual}})
+}
+
+func TestFilterCapableDerivesFIMFromOllamaInsert(t *testing.T) {
+	requireFIMCandidate(t, []CapabilityRow{{Capability: CapabilityOllamaInsert, Verdict: CapabilityYes, Source: CapabilitySourceOllamaAPIShow}})
+}
+
+func TestFilterCapableManualFIMNoOverridesInsert(t *testing.T) {
+	requireFIMNotCapable(t, []CapabilityRow{
+		{Capability: CapabilityOllamaInsert, Verdict: CapabilityYes, Source: CapabilitySourceOllamaAPIShow},
+		{Capability: CapabilityFIM, Verdict: CapabilityNo, Source: CapabilitySourceManual},
+	})
+}
+
+func TestFilterCapableIgnoresInsertFromOtherSource(t *testing.T) {
+	requireFIMNotCapable(t, []CapabilityRow{{Capability: CapabilityOllamaInsert, Verdict: CapabilityYes, Source: CapabilitySourceManual}})
+}
+
+func TestSatisfiesFIMFailsClosedOnNoRows(t *testing.T) {
+	if SatisfiesFIM(nil) {
+		t.Fatal("SatisfiesFIM(nil) = true, want false")
+	}
+}

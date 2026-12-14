@@ -2001,6 +2001,25 @@ const (
 	// realtime_proxy.
 	CapabilityRealtime = "realtime"
 
+	// CapabilityFIM means the model may be the target of POST /v1/completions,
+	// the fill-in-the-middle (prompt + suffix) route behind editor ghost text.
+	// It is orthogonal to chat: a model may answer chat and not FIM.
+	//
+	// The row is MANUAL by default: llama.cpp's /props carries no FIM field
+	// and the gateway reads no Ollama /api/show capabilities for a direct
+	// application, so an operator states it (fim:yes), and only on a mapping
+	// whose effective kind serves FIM (KindServesFIM). It is also DERIVED
+	// (SatisfiesFIM): an agent-launched Ollama child reports insert:yes from
+	// ollama_api_show (CapabilityOllamaInsert) when the model supports FIM,
+	// which satisfies fim unless a manual fim:no row opts the mapping out.
+	CapabilityFIM = "fim"
+
+	// CapabilityOllamaInsert is Ollama's own "insert" capability name (the
+	// /api/show capabilities list), the signal SatisfiesFIM derives fim from.
+	// Only a row from CapabilitySourceOllamaAPIShow counts: the name is not
+	// reserved, so a manual or foreign-sourced insert row is inert.
+	CapabilityOllamaInsert = "insert"
+
 	// CapabilityTranscriptionStreaming means the model can answer a STREAMED
 	// transcription: POST /v1/audio/transcriptions with stream=true. It refines
 	// CapabilityTranscription rather than standing beside it, and it is the one

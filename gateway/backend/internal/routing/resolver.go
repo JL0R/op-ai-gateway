@@ -2066,6 +2066,12 @@ func capabilityRowsSatisfy(rows []CapabilityRow, required []string) bool {
 			}
 			continue
 		}
+		if name == CapabilityFIM {
+			if !SatisfiesFIM(rows) {
+				return false
+			}
+			continue
+		}
 		// CapabilityAnyDecision is derived, never stored: the mapping answers
 		// either decision endpoint (System One or OpenAI /v1/decisions). A
 		// row of that name is inert, like an image_edit:yes row.
@@ -2130,6 +2136,29 @@ func ImpliedImageEdit(rows []CapabilityRow) bool {
 	byName := CapabilityRowsByName(rows)
 	return byName[CapabilityImage].Verdict == CapabilityYes &&
 		byName[CapabilityImageEdit].Verdict != CapabilityNo
+}
+
+// SatisfiesFIM is THE fim derivation, the one function the routing gate
+// (capabilityRowsSatisfy) and the portal's models-listing fold both call: a
+// mapping serves fill-in-the-middle on a literal fim:yes row, or on an
+// insert:yes row that the Ollama /api/show probe wrote
+// (CapabilitySourceOllamaAPIShow) -- and in either case only while no manual
+// fim:no row opts it out. A manual fim:no beats the derived insert, but a
+// fim:no from any other source does not exist (no probe writes it).
+//
+// An insert:yes row of another source (a manual one included) is inert, and
+// a nil or empty row set is false, so every caller stays fail-closed.
+func SatisfiesFIM(rows []CapabilityRow) bool {
+	byName := CapabilityRowsByName(rows)
+	fim := byName[CapabilityFIM]
+	if fim.Verdict == CapabilityNo {
+		return false
+	}
+	if fim.Verdict == CapabilityYes {
+		return true
+	}
+	insert := byName[CapabilityOllamaInsert]
+	return insert.Verdict == CapabilityYes && insert.Source == CapabilitySourceOllamaAPIShow
 }
 
 // filterServesEndpoint drops candidates whose application does not serve the

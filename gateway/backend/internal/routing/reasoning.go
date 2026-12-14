@@ -321,6 +321,21 @@ func KindTakesTopLevelNoneForOff(kind string) bool {
 	return kind == ProviderLlamaCPP
 }
 
+// KindServesFIM reports whether an effective mapping kind
+// (EffectiveMappingKind) can serve POST /v1/completions: llama.cpp, llama-swap
+// and Ollama accept a suffix for fill-in-the-middle. A manual fim:yes is
+// refused on any other kind.
+func KindServesFIM(kind string) bool {
+	return FIMKinds[kind]
+}
+
+// FIMKinds is the set of effective kinds KindServesFIM accepts.
+var FIMKinds = map[string]bool{
+	ProviderLlamaCPP:  true,
+	ProviderLlamaSwap: true,
+	ProviderOllama:    true,
+}
+
 // EffectiveMappingKind is a mapping's effective upstream kind, the string
 // KindUsesChatTemplateKwargs is asked about: the effective runtime spec type
 // of a server_agent mapping (the zero spec, i.e. custom, when it has no spec
