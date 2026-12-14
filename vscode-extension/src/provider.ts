@@ -27,7 +27,7 @@ interface WireAdapter {
     model: GatewayModel,
     turns: ChatTurn[],
     tools: ToolDef[],
-    opts: { system?: string },
+    opts: { system?: string; effort?: string },
   ): WireRequest;
   parseStream(lines: AsyncIterable<string>, signal: AbortSignal): AsyncIterable<OutEvent>;
 }
@@ -92,14 +92,59 @@ interface RequestOptions {
   readonly tools?: ReadonlyArray<{ name: string; description: string; inputSchema?: object }>;
   /** Not forwarded: the wire adapters send no tool_choice, so the model decides. */
   readonly toolMode?: number;
+  /**
+   * The values of the model's configurationSchema (proposed API chatProvider,
+   * which VS Code honours without the proposal being enabled; older VS Code
+   * leaves it unset).
+   */
+  readonly modelConfiguration?: { readonly [key: string]: unknown };
 }
 interface Cancellation {
   readonly isCancellationRequested: boolean;
   onCancellationRequested(listener: () => void): { dispose(): unknown };
 }
 
-export function toModelInfo(model: GatewayModel): vscode.LanguageModelChatInformation {
+/** The configurationSchema key of the reasoning effort, as Copilot's own models name it. */
+export const EFFORT_KEY = 'reasoningEffort';
+
+// The model info with the per-model configuration of the proposed chatProvider
+// API, which @types/vscode 1.104 does not declare.
+type ModelInfo = vscode.LanguageModelChatInformation & {
+  readonly configurationSchema?: { readonly properties: Record<string, object> };
+};
+
+const levelLabel = (l: string): string => l.charAt(0).toUpperCase() + l.slice(1);
+
+/**
+ * The Effort Level setting of a model with reasoning levels: VS Code shows it
+ * in the model picker (group navigation) and passes the choice as
+ * modelConfiguration.reasoningEffort. The gateway's default is the default;
+ * without one there is none, so a request names no effort until the user picks
+ * one and the upstream default applies.
+ */
+function effortSchema(model: GatewayModel): ModelInfo['configurationSchema'] {
+  const levels = model.reasoningLevels;
+  if (!levels?.length) return undefined;
+  const effort: Record<string, unknown> = {
+    type: 'string',
+    title: 'Effort Level',
+    enum: levels,
+    enumItemLabels: levels.map(levelLabel),
+    group: 'navigation',
+  };
+  if (model.reasoningDefault) effort.default = model.reasoningDefault;
+  return { properties: { [EFFORT_KEY]: effort } };
+}
+
+/** The chosen effort when it is one of the model's levels. */
+function chosenEffort(model: GatewayModel, options: RequestOptions): string | undefined {
+  const v = options.modelConfiguration?.[EFFORT_KEY];
+  return typeof v === 'string' && model.reasoningLevels?.includes(v) ? v : undefined;
+}
+
+export function toModelInfo(model: GatewayModel): ModelInfo {
   const ctx = model.contextLength;
+  const configurationSchema = effortSchema(model);
   return {
     id: model.id,
     name: model.name,
@@ -110,13 +155,14 @@ export function toModelInfo(model: GatewayModel): vscode.LanguageModelChatInform
     maxOutputTokens:
       ctx !== undefined ? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, ctx) : DEFAULT_MAX_OUTPUT_TOKENS,
     capabilities: { toolCalling: true, imageInput: model.vision },
+    ...(configurationSchema ? { configurationSchema } : {}),
   };
 }
 
 export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
   readonly onDidChangeLanguageModelChatInformation: vscode.Event<void>;
   private models = new Map<string, GatewayModel>();
-  private infos: vscode.LanguageModelChatInformation[] = [];
+  private infos: ModelInfo[] = [];
   private key = '[]';
 
   constructor(private readonly deps: ProviderDeps) {
@@ -133,7 +179,7 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
     return true;
   }
 
-  provideLanguageModelChatInformation(): vscode.LanguageModelChatInformation[] {
+  provideLanguageModelChatInformation(): ModelInfo[] {
     return this.infos;
   }
 
@@ -160,7 +206,10 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
       inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
     }));
     const wire = WIRES[model.wire];
-    const req = wire.buildRequest(model, turns, tools, { system });
+    const req = wire.buildRequest(model, turns, tools, {
+      system,
+      effort: chosenEffort(model, options),
+    });
 
     const ctrl = new AbortController();
     const sub = token.onCancellationRequested(() => ctrl.abort());

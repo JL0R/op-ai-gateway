@@ -160,6 +160,43 @@ describe('toModelInfo', () => {
   });
 });
 
+describe('toModelInfo reasoning effort', () => {
+  it('offers the levels as a per-model Effort Level setting with the gateway default', () => {
+    const info = toModelInfo(
+      model({ reasoningLevels: ['low', 'medium', 'high'], reasoningDefault: 'medium' }),
+    );
+    expect(info).toMatchObject({
+      configurationSchema: {
+        properties: {
+          reasoningEffort: {
+            type: 'string',
+            title: 'Effort Level',
+            enum: ['low', 'medium', 'high'],
+            enumItemLabels: ['Low', 'Medium', 'High'],
+            default: 'medium',
+            group: 'navigation',
+          },
+        },
+      },
+    });
+  });
+
+  it('declares no default without a gateway default, so the upstream default applies', () => {
+    const info = toModelInfo(model({ reasoningLevels: ['off', 'xhigh'] }));
+    const schema = (info as { configurationSchema?: { properties: Record<string, object> } })
+      .configurationSchema;
+    expect(schema?.properties.reasoningEffort).toMatchObject({
+      enum: ['off', 'xhigh'],
+      enumItemLabels: ['Off', 'Xhigh'],
+    });
+    expect(schema?.properties.reasoningEffort).not.toHaveProperty('default');
+  });
+
+  it('offers no setting for a model without levels', () => {
+    expect(toModelInfo(model({ reasoning: true }))).not.toHaveProperty('configurationSchema');
+  });
+});
+
 describe('GatewayChatProvider model list', () => {
   it('reports a change only when the list changed', () => {
     const { provider } = setup(sse('').f, []);
@@ -280,6 +317,35 @@ describe('GatewayChatProvider request mapping', () => {
       'https://gw/v1/chat/completions',
       'https://gw/v1/chat/completions',
     ]);
+  });
+
+  it('forwards the chosen effort on each wire, and only a level the model lists', async () => {
+    const cases: [GatewayModel['wire'], string, Record<string, unknown>][] = [
+      ['messages', 'messages-stream.sse', { output_config: { effort: 'high' } }],
+      ['responses', 'responses-stream.sse', { reasoning: { effort: 'high' } }],
+      ['chat_completions', 'chat-stream.sse', { reasoning_effort: 'high' }],
+    ];
+    for (const [wire, sseFile, want] of cases) {
+      const levels = ['low', 'high'];
+      const send = async (modelConfiguration?: Record<string, unknown>) => {
+        const { calls, f } = sse(fixture(sseFile));
+        const { provider } = setup(f, [model({ id: 'm', wire, reasoningLevels: levels })]);
+        const info = provider.provideLanguageModelChatInformation()[0];
+        await provider.provideLanguageModelChatResponse(
+          info,
+          [{ role: 1, content: [new Text('hi')], name: undefined }],
+          { toolMode: 1, modelConfiguration },
+          { report: () => {} },
+          new Cancel(),
+        );
+        return JSON.parse(calls[0].init.body as string) as Record<string, unknown>;
+      };
+      expect(await send({ reasoningEffort: 'high' })).toMatchObject(want);
+      for (const none of [undefined, {}, { reasoningEffort: 'max' }, { reasoningEffort: 3 }]) {
+        const body = await send(none);
+        for (const key of Object.keys(want)) expect(body).not.toHaveProperty(key);
+      }
+    }
   });
 
   it('hands thinking parts back in order so a signed block is re-sent', async () => {

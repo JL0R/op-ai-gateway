@@ -382,6 +382,19 @@ immer nur eine aktiv, damit kein Modell doppelt erscheint.
   mit `BUILD_AGENTS` gebaut), bricht `setup` ab; dann `--mode byok`
   verwenden. Mehr zur Erweiterung: [`vscode-extension/README.md`](../vscode-extension/README.md).
 
+**Denkaufwand.** Modelle, für die das Gateway Reasoning-Stufen veröffentlicht,
+bekommen in beiden Betriebsarten im Modell-Auswahlmenü von Copilot Chat eine
+Einstellung **„Effort Level“**; die gewählte Stufe geht mit jeder Anfrage an
+das Gateway. Im BYOK-Modus schreibt `gateway-connect` dazu
+`supportsReasoningEffort` (die Stufen) und `reasoningEffortFormat` (das
+Protokoll des Modells) in den Modelleintrag. VS Code schickt dort **immer**
+eine Stufe mit, auch ohne Auswahl: `medium` oder `high`, wenn das Modell sie
+anbietet, sonst die erste Stufe der Liste. Fehlt eine der beiden, setzt
+`gateway-connect` die Standardstufe des Gateways an den Anfang und, wenn es
+keine gibt, `off` ans Ende, damit Reasoning nicht ungewollt abgeschaltet
+wird. Im Extension-Modus ist die Standardstufe des Gateways vorausgewählt;
+ohne eine schickt die Erweiterung erst nach einer Auswahl eine Stufe.
+
 | Datei | Inhalt |
 |---|---|
 | `chatLanguageModels.json` im VS-Code-Benutzerverzeichnis | nur BYOK: Gruppe „OP AI Gateway“ mit Modellen und Adressen, **ohne** Token |

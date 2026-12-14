@@ -77,9 +77,15 @@ describe('GatewayClient.listModels', () => {
           api: ['messages'],
           context_length: 200000,
           capabilities: { vision: true, reasoning: false },
-          reasoning: { levels: ['low', 'high'] },
+          reasoning: { levels: ['low', 'high'], default: 'high' },
         },
         { id: 'm2', api: ['messages'] },
+        // Non-string levels are skipped; a default outside the levels is none.
+        {
+          id: 'm3',
+          api: ['responses'],
+          reasoning: { levels: ['low', 7, '', 'max'], default: 'medium' },
+        },
       ]),
     );
     expect(await c.listModels()).toEqual([
@@ -90,8 +96,18 @@ describe('GatewayClient.listModels', () => {
         contextLength: 200000,
         vision: true,
         reasoning: true,
+        reasoningLevels: ['low', 'high'],
+        reasoningDefault: 'high',
       },
       { id: 'm2', name: 'm2', wire: 'messages', vision: false, reasoning: false },
+      {
+        id: 'm3',
+        name: 'm3',
+        wire: 'responses',
+        vision: false,
+        reasoning: true,
+        reasoningLevels: ['low', 'max'],
+      },
     ]);
   });
 

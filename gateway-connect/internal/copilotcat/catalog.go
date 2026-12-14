@@ -9,6 +9,7 @@ package copilotcat
 import (
 	"context"
 	"op-ai-gateway-connect/internal/gatewayapi"
+	"slices"
 )
 
 // The wires a Copilot client can call a gateway model on, as /v1/models
@@ -36,6 +37,9 @@ type Model struct {
 	// ReasoningLevels are the row's reasoning.levels in listing order; nil
 	// when the row has none.
 	ReasoningLevels []string
+	// ReasoningDefault is the row's reasoning.default when it is one of the
+	// levels, else empty.
+	ReasoningDefault string
 }
 
 // Fetch GETs root+"/v1/models?flavors=all" and returns the chat models in
@@ -123,6 +127,10 @@ func model(row gatewayapi.Row, id, wire string) Model {
 	m.Vision, _ = gatewayapi.Bool(caps, "vision")
 	m.Reasoning, _ = gatewayapi.Bool(caps, "reasoning")
 	m.ReasoningLevels = reasoningLevels(row)
+	reasoning, _ := row["reasoning"].(map[string]any)
+	if def, _ := reasoning["default"].(string); slices.Contains(m.ReasoningLevels, def) {
+		m.ReasoningDefault = def
+	}
 	m.Reasoning = m.Reasoning || len(m.ReasoningLevels) > 0
 	return m
 }

@@ -14,8 +14,10 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway-connect/internal/copilotcat"
 	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
 	"op-ai-gateway-connect/internal/vscodecfg"
 	"os"
 	"path/filepath"
@@ -132,6 +134,7 @@ func threeWires() []map[string]any {
 		{
 			"id": "claude-x", "kind": "chat", "capabilities": map[string]any{"vision": true},
 			"context_length": 200000, "api": []string{"messages", "chat_completions"}, "native_api": "messages",
+			"reasoning": map[string]any{"levels": []string{"low", "medium", "high"}, "default": "medium"},
 		},
 		{"id": "gpt-x-mini", "display_name": "GPT X mini", "kind": "chat", "api": []string{"responses"}, "native_api": "responses"},
 		{"id": "gh/qwen", "kind": "chat", "context_length": 8192, "api": []string{"chat_completions"}, "native_api": "chat_completions"},
@@ -145,6 +148,7 @@ func expectedGroup(root string) map[string]any {
 		"models": []any{
 			map[string]any{
 				"id": "claude-x", "name": "claude-x", "url": root + "/v1/messages", "apiType": "messages",
+				"supportsReasoningEffort": []any{"low", "medium", "high"}, "reasoningEffortFormat": "messages",
 				"toolCalling": true, "vision": true, "maxInputTokens": float64(200000), "maxOutputTokens": float64(16384),
 			},
 			map[string]any{
@@ -1012,4 +1016,80 @@ func TestSetupNotesTheAuthSchemeDoesNotApply(t *testing.T) {
 // schemeNotes returns the warnings about the auth_scheme setting.
 func schemeNotes(warnings []string) []string {
 	return slices.DeleteFunc(slices.Clone(warnings), func(w string) bool { return !strings.Contains(w, "auth_scheme") })
+}
+
+// A model with reasoning levels gets VS Code's Effort Level picker: the
+// levels as supportsReasoningEffort and the body shape of its wire as
+// reasoningEffortFormat. A model without levels gets neither key, so VS Code
+// sends no effort and the upstream default applies.
+func TestModelEntryDeclaresReasoningEffort(t *testing.T) {
+	for _, c := range []struct {
+		wire, format string
+		levels       []string
+	}{
+		{copilotcat.WireMessages, "messages", []string{"low", "medium", "high", "max"}},
+		{copilotcat.WireResponses, "responses", []string{"minimal", "low", "medium", "high"}},
+		{copilotcat.WireChatCompletions, "chat-completions", []string{"low", "high"}},
+		// An unknown wire is declared as chat completions; so is its effort.
+		{"future", "chat-completions", []string{"low"}},
+	} {
+		e := modelEntry("https://gw.example", copilotcat.Model{ID: "m", Name: "m", Wire: c.wire, Reasoning: true, ReasoningLevels: c.levels})
+		if got, want := targetutil.Get(e, "supportsReasoningEffort"), anyList(c.levels...); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: supportsReasoningEffort = %v, want %v", c.wire, got, want)
+		}
+		if f := targetutil.Get(e, "reasoningEffortFormat"); f != c.format {
+			t.Errorf("%s: reasoningEffortFormat = %v, want %q", c.wire, f, c.format)
+		}
+		// Thinking stays off: VS Code would otherwise add its own thinking
+		// parameters, which the effort does not need.
+		for _, key := range []string{"thinking", "adaptiveThinking", "minThinkingBudget", "maxThinkingBudget"} {
+			if v := targetutil.Get(e, key); v != nil {
+				t.Errorf("%s: %s = %v, want unset", c.wire, key, v)
+			}
+		}
+	}
+
+	// The capability flag alone is no level list.
+	e := modelEntry("https://gw.example", copilotcat.Model{ID: "m", Name: "m", Wire: copilotcat.WireMessages, Reasoning: true})
+	for _, key := range []string{"supportsReasoningEffort", "reasoningEffortFormat"} {
+		if v := targetutil.Get(e, key); v != nil {
+			t.Errorf("no levels: %s = %v, want unset", key, v)
+		}
+	}
+}
+
+// VS Code sends a level on every request once a model has the picker: the
+// user's pick, else medium or high (by model family) when listed, else the
+// first level. Unless both are listed, the first level is therefore the
+// gateway's default, and never off without one.
+func TestModelEntryOrdersEffortLevelsForVSCodeDefault(t *testing.T) {
+	for _, c := range []struct {
+		name, def string
+		levels    []string
+		want      []any
+	}{
+		{"listing order without a default", "", []string{"low", "medium", "high"}, anyList("low", "medium", "high")},
+		// VS Code picks medium or high here whatever the order.
+		{"listing order with medium and high", "low", []string{"off", "low", "medium", "high"}, anyList("off", "low", "medium", "high")},
+		{"default first", "high", []string{"off", "low", "high", "xhigh"}, anyList("high", "off", "low", "xhigh")},
+		{"default already first", "low", []string{"low", "high"}, anyList("low", "high")},
+		{"off last without a default", "", []string{"off", "low", "high"}, anyList("low", "high", "off")},
+		{"off as the default stays first", "off", []string{"off", "low"}, anyList("off", "low")},
+	} {
+		e := modelEntry("https://gw.example", copilotcat.Model{
+			ID: "m", Name: "m", Wire: copilotcat.WireChatCompletions, Reasoning: true,
+			ReasoningLevels: c.levels, ReasoningDefault: c.def,
+		})
+		if got := targetutil.Get(e, "supportsReasoningEffort"); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: supportsReasoningEffort = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func anyList(s ...string) []any {
+	out := make([]any, len(s))
+	for i, v := range s {
+		out[i] = v
+	}
+	return out
 }

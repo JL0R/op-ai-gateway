@@ -85,6 +85,10 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 				"id": "gh/qwen", "kind": "chat", "api": []string{"chat_completions"}, "native_api": "chat_completions",
 				"reasoning": map[string]any{"levels": []string{"low", "high"}, "default": "low"},
 			},
+			{
+				"id": "odd", "kind": "chat", "api": []string{"chat_completions"},
+				"reasoning": map[string]any{"levels": []string{"low"}, "default": "high"},
+			},
 			{"id": "embed", "kind": "embedding", "api": []string{"chat_completions"}, "native_api": "chat_completions"},
 			{"id": "voice", "kind": "speech", "api": []string{"chat_completions"}},
 			{
@@ -96,10 +100,15 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 		want := []Model{
 			{
 				ID: "claude-x", Name: "claude-x", Wire: WireMessages, ContextLength: 200000, Vision: true,
-				Reasoning: true, ReasoningLevels: []string{"low", "medium", "high"},
+				Reasoning: true, ReasoningLevels: []string{"low", "medium", "high"}, ReasoningDefault: "medium",
 			},
 			{ID: "gpt-x", Name: "gpt-x", Wire: WireChatCompletions, Reasoning: true},
-			{ID: "gh/qwen", Name: "gh/qwen", Wire: WireChatCompletions, Reasoning: true, ReasoningLevels: []string{"low", "high"}},
+			{
+				ID: "gh/qwen", Name: "gh/qwen", Wire: WireChatCompletions, Reasoning: true,
+				ReasoningLevels: []string{"low", "high"}, ReasoningDefault: "low",
+			},
+			// A default outside the levels is no default.
+			{ID: "odd", Name: "odd", Wire: WireChatCompletions, Reasoning: true, ReasoningLevels: []string{"low"}},
 		}
 		if !reflect.DeepEqual(models, want) {
 			t.Fatalf("models = %+v, want %+v", models, want)

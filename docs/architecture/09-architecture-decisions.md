@@ -16894,10 +16894,85 @@ named profiles (`User/profiles/<id>/…`) keep their own `settings.json` and
 `chatLanguageModels.json` and are not covered in this version. The clients' provider formats and
 VS Code's settings are not contracts, as for the other targets.
 
+**Amended by [ADR-148](#adr-148--vs-code-offers-a-gateway-models-reasoning-levels-as-an-effort-picker-byok-through-the-custom-endpoints-effort-fields-the-extension-through-the-per-model-configuration-schema)
+(reasoning effort).** Both VS Code modes declare a model's reasoning levels: BYOK writes
+`supportsReasoningEffort` and `reasoningEffortFormat` into each model entry, and the extension
+declares an Effort Level setting per model and forwards the chosen level on the model's wire;
+the extension no longer leaves the effort to the backend in every case.
+
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.5](05-building-block-view.md#55-level-2--gateway-connect-components),
 [Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
 [Deployment View §7.7](07-deployment-view.md#77-gateway-connect-distribution),
 [API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Risks](11-risks-and-technical-debt.md),
+[gateway-connect user guide](../../gateway-connect/README.md).
+
+## ADR-148 — VS Code offers a gateway model's reasoning levels as an effort picker: BYOK through the Custom Endpoint's effort fields, the extension through the per-model configuration schema
+
+**Context:** the model listing publishes a model's reasoning levels and default
+(`reasoning: {levels, default}`, [Compatibility & Inference §9.2](cross-cutting/compatibility-and-inference.md#92-per-model-reasoning-levels)),
+and the gateway reads an effort from every wire. Under
+[ADR-147](#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it)
+neither VS Code mode used them, so every model ran at the backend's default. VS Code 1.150
+offers two ways to pick one. Copilot Chat's Custom Endpoint models take `supportsReasoningEffort`
+(the levels) and `reasoningEffortFormat` (`messages`, `responses` or `chat-completions`) and then
+show an "Effort Level" picker and send the pick as `output_config.effort`, `reasoning.effort` or
+`reasoning_effort`. A language-model provider can declare a per-model `configurationSchema` on
+its model information and receives the chosen values as `options.modelConfiguration`; both belong
+to the proposed `chatProvider` API, but VS Code 1.150's extension host copies the schema and passes
+the values for every provider, without the proposal enabled. Neither mode lets the user pick
+"no effort" once a picker exists: VS Code then sends a level on every request.
+
+**Decision:**
+
+- **BYOK.** Each model whose row has non-empty `reasoning.levels` gets `supportsReasoningEffort`
+  and `reasoningEffortFormat` equal to its `apiType`. `thinking`, `adaptiveThinking` and
+  `min`/`maxThinkingBudget` stay unset: Copilot Chat adds the effort to the Messages body
+  independently of them (its Custom Endpoint applies the effort for all three formats), and
+  `thinking` would make it add its own thinking parameters and drop `temperature`.
+- **BYOK level order.** Without a pick, VS Code sends its own default: `medium` or `high` (by
+  model family) when listed, else the first level; a Custom Endpoint model cannot declare one.
+  Unless both `medium` and `high` are listed, gateway-connect therefore writes the gateway's
+  default first and, when there is none, moves `off` to the end, so the implicit pick is the
+  gateway's default where VS Code allows it and never turns reasoning off.
+- **Extension.** A model with levels declares `configurationSchema.properties.reasoningEffort`:
+  a string enum of the levels in listing order, labelled with the capitalised level, title
+  "Effort Level", group `navigation` (shown in the model picker), and the gateway's default as
+  its default when there is one. Without a gateway default the schema has no default, so a
+  request names no effort until the user picks one. The provider forwards
+  `modelConfiguration.reasoningEffort` only when it is one of the model's levels, as
+  `output_config.effort` (Messages, with no `thinking`), `reasoning.effort` (Responses) or
+  `reasoning_effort` (Chat Completions). The proposal's types are declared locally
+  (`@types/vscode` 1.104 lacks them); a VS Code that ignores the schema shows no picker and the
+  extension sends no effort, as before.
+- **The gateway is unchanged.** Only mappings of the covered kinds carry levels (§9.2; vendor rows
+  never do), and their effort reaches the upstream on every wire VS Code picks, natively relayed
+  or translated. `TestVSCodeEffortReachesUpstreamOnTheAdvertisedWire` pins it per covered kind
+  and wire.
+
+**Rejected:**
+
+- **Enabling the `chatProvider` proposal** (`enabledApiProposals`). Stable VS Code refuses a
+  proposal outside its allowlist unless started with `--enable-proposed-api`.
+- **A settings.json key per model** for the extension. The picker is where Copilot Chat users
+  choose an effort, and a setting would not show in it.
+- **Ordering the BYOK levels on a replica of VS Code's family rule.** The rule reads model
+  versions from names and changes between releases; reordering only when `medium` or `high` is
+  missing needs none of it.
+- **Withholding the BYOK picker from models without a gateway default.** It would keep the
+  backend default but take the choice away; the implicit pick is instead kept off `off`.
+
+**Consequence:** in BYOK mode every request to a model with levels carries one, and VS Code's
+pick can differ from the gateway's default when `medium` or `high` is listed; a model without a
+gateway default then gets a level instead of the backend's own default, and the picker may list
+the default (or `off`) out of canonical order. In Extension mode the outcome depends on Copilot
+Chat's harness: the Local harness shows "Model default" and sends nothing until a pick, while the
+Copilot agent harness offers only the levels it knows (`off` is not among them in VS Code 1.150)
+and picks its own level for a model without a default. The schema and option fields are a VS Code
+proposal and may change; the behaviour above was checked live against VS Code 1.150 and a
+loopback stub.
+
+→ [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
+[Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
 [gateway-connect user guide](../../gateway-connect/README.md).

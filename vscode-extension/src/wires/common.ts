@@ -30,6 +30,8 @@ export type OutEvent =
 export interface RequestOptions {
   maxTokens?: number;
   system?: string;
+  /** The reasoning effort the user picked, one of the model's levels. */
+  effort?: string;
 }
 
 export interface WireRequest {

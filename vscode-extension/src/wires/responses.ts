@@ -44,6 +44,7 @@ export function buildRequest(
     }));
   }
   if (opts.maxTokens !== undefined) body.max_output_tokens = opts.maxTokens;
+  if (opts.effort) body.reasoning = { effort: opts.effort };
   body.stream = true;
   body.store = false;
   return { path: '/v1/responses', body };
