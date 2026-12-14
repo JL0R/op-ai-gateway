@@ -70,10 +70,13 @@ const (
 	msgExtGhostText     = "Ghost Text: Befehl „OP AI Gateway: Select completion model“ ausführen und ein Modell wählen; GitHub Copilots eigene Code-Vervollständigung ist abgeschaltet."
 	msgCopilotOffNow    = "GitHub Copilots eigene Code-Vervollständigung wurde abgeschaltet."
 	msgExtensionUpdates = "Im Extension-Modus aktualisiert sich die OP-AI-Gateway-Erweiterung selbst (Modellliste und Version); nichts zu tun."
-	msgHandoffPending   = "Token liegt bereit und wird beim nächsten Start von VS Code übernommen"
-	msgExtNotInstalled  = "Die OP-AI-Gateway-Erweiterung ist nicht installiert; gateway-connect vscode setup --mode extension erneut ausführen."
-	msgExtListFailed    = "Die installierten VS-Code-Erweiterungen konnten nicht abgefragt werden (code --list-extensions)."
-	msgPartial          = "Die OP-AI-Gateway-Erweiterung wurde bereits %s, die VS-Code-Dateien aber nicht geändert: %s Denselben Befehl erneut ausführen; er schließt den Vorgang ab."
+	// msgExtensionSelfUpdates is msgExtensionUpdates without "nichts zu tun",
+	// for an update that did switch the Copilot keys off again.
+	msgExtensionSelfUpdates = "Die OP-AI-Gateway-Erweiterung selbst aktualisiert sich im Extension-Modus weiterhin eigenständig (Modellliste und Version)."
+	msgHandoffPending       = "Token liegt bereit und wird beim nächsten Start von VS Code übernommen"
+	msgExtNotInstalled      = "Die OP-AI-Gateway-Erweiterung ist nicht installiert; gateway-connect vscode setup --mode extension erneut ausführen."
+	msgExtListFailed        = "Die installierten VS-Code-Erweiterungen konnten nicht abgefragt werden (code --list-extensions)."
+	msgPartial              = "Die OP-AI-Gateway-Erweiterung wurde bereits %s, die VS-Code-Dateien aber nicht geändert: %s Denselben Befehl erneut ausführen; er schließt den Vorgang ab."
 )
 
 // statusListTimeout bounds the extension listing of status, which must
@@ -374,7 +377,8 @@ func extensionOff(ctx context.Context, o target.Options, l localState, state *sw
 
 // updateExtension has nothing to do for the extension itself; while the
 // gateway is on it switches the Copilot keys off again (also when the state
-// predates them or the user turned them back on).
+// predates them or the user turned them back on). Its message says "nichts zu
+// tun" only when it changed nothing.
 func updateExtension(env target.Env, o target.Options, l localState) (target.Result, error) {
 	if !l.saved.active {
 		return target.Result{Message: msgExtensionUpdates}, nil
@@ -388,7 +392,7 @@ func updateExtension(env target.Env, o target.Options, l localState) (target.Res
 	}
 	res.Message = msgExtensionUpdates
 	if len(edit.set) > 0 && !o.DryRun {
-		res.Message = msgCopilotOffNow + "\n" + msgExtensionUpdates
+		res.Message = msgCopilotOffNow + "\n" + msgExtensionSelfUpdates
 	}
 	return res, nil
 }

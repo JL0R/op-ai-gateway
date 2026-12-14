@@ -393,8 +393,10 @@ Gateway: Select completion model“** ausführen und ein Modell wählen.
   Erweiterung ihre Modellliste und sich selbst aktuell: Sie installiert jeden
   Build des Gateways, dessen Prüfsumme von der installierten abweicht, auch
   bei gleicher Version (Abschalten über die Einstellung
-  `opAiGateway.autoUpdate`); `update` hat in diesem Modus nichts
-  zu tun. Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
+  `opAiGateway.autoUpdate`). `update` muss die Erweiterung in diesem Modus
+  nicht aktualisieren; es schaltet nur GitHub Copilots eigene
+  Code-Vervollständigung wieder ab, falls sie wieder eingeschaltet wurde.
+  Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
   mit `BUILD_AGENTS` gebaut), bricht `setup` ab; dann `--mode byok`
   verwenden. Mehr zur Erweiterung: [`vscode-extension/README.md`](../vscode-extension/README.md).
 

@@ -1326,9 +1326,24 @@ func TestExtensionUpdateMessageMatchesWhatItDid(t *testing.T) {
 	f := newFixture(t)
 	f.extSetup(t, newGateway(t, threeWires()), testToken)
 	res, err := New().Update(context.Background(), f.env, f.opts(nil))
-	if err != nil || strings.Contains(res.Message, "abgeschaltet") {
+	if err != nil || strings.Contains(res.Message, "abgeschaltet") || !strings.Contains(res.Message, "nichts zu tun") {
 		t.Fatalf("no-op update = %+v %v", res, err)
 	}
+	// The user turned Copilot's completions back on: update re-puts the keys
+	// and says so, without claiming there was nothing to do.
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotEnable: json.RawMessage(`{"*": true}`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+	res, err = New().Update(context.Background(), f.env, f.opts(nil))
+	if err != nil || len(res.Changed) == 0 {
+		t.Fatalf("update after the user turned Copilot back on = %+v %v", res, err)
+	}
+	if !strings.Contains(res.Message, msgCopilotOffNow) || strings.Contains(res.Message, "nichts zu tun") {
+		t.Fatalf("update message = %q, want %q and no \"nichts zu tun\"", res.Message, msgCopilotOffNow)
+	}
+	f.wantCopilotOff(t)
 }
 
 func TestExtensionOnAfterAnOldStateOffTakesOverCopilotKeys(t *testing.T) {
