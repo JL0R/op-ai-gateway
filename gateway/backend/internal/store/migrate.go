@@ -5926,19 +5926,23 @@ func migration136Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 }
 
 // migration137Up keeps existing installs working when storage becomes a
-// system-settings module: storage_enabled is seeded "true" when any server
-// already carries the storage role, mirror_enabled "true" when additionally a
-// mirror source exists. A fresh install seeds nothing (both stay off), and a
-// value an admin already stored is never overwritten. The trailing "where"
-// keeps sqlite's parser from misreading ON CONFLICT (a select without a
-// where clause before it is ambiguous there).
+// system-settings module. storage_enabled is seeded "true" when the storage
+// area is already in use: a server carries the storage role, a storage job is
+// queued or running, or a server reports an installed package.
+// mirror_enabled is seeded "true" when a mirror source exists (the mirror
+// still only takes effect while storage is on). A fresh install seeds nothing
+// (both stay off), and a value an admin already stored is never overwritten.
+// The trailing "where" keeps sqlite's parser from misreading ON CONFLICT (a
+// select without a where clause before it is ambiguous there).
 func migration137Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
-	const hasStorage = `exists (select 1 from ai_servers
-		where roles = 'storage' or roles like 'storage,%' or roles like '%,storage' or roles like '%,storage,%')`
+	const storageInUse = `(exists (select 1 from ai_servers
+		where roles = 'storage' or roles like 'storage,%' or roles like '%,storage' or roles like '%,storage,%')
+		or exists (select 1 from storage_jobs where state in ('queued', 'running'))
+		or exists (select 1 from server_installed_packages))`
 	now := time.Now().UTC()
 	for _, st := range []struct{ key, cond string }{
-		{"storage_enabled", hasStorage},
-		{"mirror_enabled", hasStorage + ` and exists (select 1 from mirror_sources)`},
+		{"storage_enabled", storageInUse},
+		{"mirror_enabled", `exists (select 1 from mirror_sources)`},
 	} {
 		if _, err := tx.ExecContext(ctx, dl.rebind(
 			`insert into system_settings (key, value, updated_at)

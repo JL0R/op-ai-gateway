@@ -74,7 +74,7 @@ func TestMigration137StorageWithoutMirrorSources(t *testing.T) {
 	})
 }
 
-func TestMigration137FreshInstallSeedsNothing(t *testing.T) {
+func TestMigration137SourceWithoutStorageRoleSeedsMirror(t *testing.T) {
 	forEachDialectMigratedTo(t, 136, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -84,7 +84,53 @@ func TestMigration137FreshInstallSeedsNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantM137(ctx, t, s, "storage_enabled", "", false)
+		wantM137(ctx, t, s, "mirror_enabled", "true", true)
+	})
+}
+
+func TestMigration137FreshInstallSeedsNothing(t *testing.T) {
+	forEachDialectMigratedTo(t, 136, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		seedM137Server(ctx, t, s, "srv_a", "ai", now)
+		mustExec(ctx, t, s, `insert into storage_jobs (id, kind, state, created_at) values ('sjb_done', 'upload', 'done', ?)`, now)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantM137(ctx, t, s, "storage_enabled", "", false)
 		wantM137(ctx, t, s, "mirror_enabled", "", false)
+	})
+}
+
+func TestMigration137ActiveStorageJobSeedsStorage(t *testing.T) {
+	for _, state := range []string{"queued", "running"} {
+		t.Run(state, func(t *testing.T) {
+			forEachDialectMigratedTo(t, 136, func(t *testing.T, s *SQLStore) {
+				ctx := context.Background()
+				now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+				seedM137Server(ctx, t, s, "srv_a", "ai", now)
+				mustExec(ctx, t, s, `insert into storage_jobs (id, kind, state, created_at) values ('sjb_1', 'upload', ?, ?)`, state, now)
+				if err := s.Migrate(ctx); err != nil {
+					t.Fatal(err)
+				}
+				wantM137(ctx, t, s, "storage_enabled", "true", true)
+				wantM137(ctx, t, s, "mirror_enabled", "", false)
+			})
+		})
+	}
+}
+
+func TestMigration137InstalledPackageSeedsStorage(t *testing.T) {
+	forEachDialectMigratedTo(t, 136, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		seedM137Server(ctx, t, s, "srv_a", "ai", now)
+		mustExec(ctx, t, s, `insert into server_installed_packages (server_id, install_job_id, kind, name, digest, path, files, bytes, installed_at)
+			values ('srv_a', 'sjb_inst', 'model', 'm', 'sha256:00', '/models/m', 1, 1, ?)`, now)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantM137(ctx, t, s, "storage_enabled", "true", true)
 	})
 }
 
@@ -102,5 +148,20 @@ func TestMigration137KeepsExistingValue(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantM137(ctx, t, s, "storage_enabled", "false", true)
+	})
+}
+
+func TestMigration137KeepsStoredMirrorOff(t *testing.T) {
+	forEachDialectMigratedTo(t, 136, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		seedM137Server(ctx, t, s, "srv_a", "ai,storage", now)
+		seedM137Source(ctx, t, s, now)
+		mustExec(ctx, t, s, `insert into system_settings (key, value, updated_at) values ('mirror_enabled', 'false', ?)`, now)
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantM137(ctx, t, s, "storage_enabled", "true", true)
+		wantM137(ctx, t, s, "mirror_enabled", "false", true)
 	})
 }
