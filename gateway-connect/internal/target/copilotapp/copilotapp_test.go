@@ -47,9 +47,9 @@ func TestSetupPrintsValuesPerWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"Anthropic", "Basis-URL: " + url + "\n", "Modelle: claude-x",
-		"OpenAI (Responses)", "Basis-URL: " + url + "/v1\n", "Modelle: gpt-x, gpt-y",
-		"OpenAI (Chat Completions)", "Modelle: gh/qwen",
+		"Anthropic\n  Typ: anthropic\n", "Basis-URL: " + url + "\n", "Modelle: claude-x",
+		"OpenAI (Responses)\n  Typ: openai\n", "Basis-URL: " + url + "/v1\n", "Modelle: gpt-x, gpt-y",
+		"OpenAI (Chat Completions)\n  Typ: openai\n", "Modelle: gh/qwen",
 		"Gateway-Token als API-Schlüssel eintragen",
 		"Die Copilot App verlangt eine GitHub-Anmeldung; GitHub-Modelle bleiben dort auswählbar.",
 	} {
@@ -109,7 +109,7 @@ func TestManualActionsAndStatus(t *testing.T) {
 		t.Errorf("Update err = %v", err)
 	}
 	st := app.Status(context.Background(), target.Env{}, target.Options{})
-	if !st.Configured || !strings.Contains(st.Detail, "manuell") {
+	if st.Configured || st.Active || !strings.Contains(st.Detail, "von Hand") {
 		t.Errorf("status = %+v", st)
 	}
 }

@@ -25,7 +25,7 @@ const (
 	msgSignIn   = "Die Copilot App verlangt eine GitHub-Anmeldung; GitHub-Modelle bleiben dort auswählbar."
 	msgIntro    = "In der Copilot App unter Einstellungen → Model providers je Protokoll einen Provider anlegen:"
 	msgKey      = "API-Schlüssel: Gateway-Token als API-Schlüssel eintragen (wird hier nicht angezeigt)."
-	detail      = "manuell (Werte mit setup ausgeben)"
+	detail      = "von Hand eingerichtet, nicht prüfbar; Werte mit setup ausgeben"
 )
 
 // wires lists the provider kind the app offers per wire, in print order.
@@ -53,9 +53,10 @@ func (app) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return a == target.ActionSetup
 }
 
-// Status cannot see the app's settings: it always reports the manual state.
+// Status cannot see the app's settings, so it claims no state: not
+// configured, with a detail that says the app is set up by hand.
 func (app) Status(context.Context, target.Env, target.Options) target.Status {
-	return target.Status{Configured: true, Detail: detail}
+	return target.Status{Detail: detail}
 }
 
 // Setup fetches the chat models with the token and prints, per wire, the
@@ -95,6 +96,8 @@ func render(root string, models []copilotcat.Model) string {
 	return b.String()
 }
 
+// Switch and Update are a defensive fallback: Supports is setup only, so the
+// CLI never reaches them.
 func (app) Switch(context.Context, target.Env, bool, target.Options) (target.Result, error) {
 	return target.Result{}, targetutil.Fail(msgManual)
 }
