@@ -101,7 +101,7 @@ func TestManualActionsAndStatus(t *testing.T) {
 		t.Error("only setup needs credentials")
 	}
 	for _, on := range []bool{true, false} {
-		if _, err := app.Switch(context.Background(), target.Env{}, on, target.Options{}); err == nil || !strings.Contains(err.Error(), "von Hand") {
+		if _, err := app.Switch(context.Background(), target.Env{}, on, target.Options{}); err == nil || !strings.Contains(err.Error(), "Einrichtung von Hand") {
 			t.Errorf("Switch(%v) err = %v", on, err)
 		}
 	}
@@ -109,7 +109,7 @@ func TestManualActionsAndStatus(t *testing.T) {
 		t.Errorf("Update err = %v", err)
 	}
 	st := app.Status(context.Background(), target.Env{}, target.Options{})
-	if st.Configured || st.Active || !strings.Contains(st.Detail, "von Hand") {
+	if st.Configured || st.Active || !strings.Contains(st.Detail, "Einrichtung von Hand") {
 		t.Errorf("status = %+v", st)
 	}
 }

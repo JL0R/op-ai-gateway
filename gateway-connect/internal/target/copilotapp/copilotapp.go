@@ -25,7 +25,7 @@ const (
 	msgSignIn   = "Die Copilot App verlangt eine GitHub-Anmeldung; GitHub-Modelle bleiben dort auswählbar."
 	msgIntro    = "In der Copilot App unter Einstellungen → Model providers je Protokoll einen Provider anlegen:"
 	msgKey      = "API-Schlüssel: Gateway-Token als API-Schlüssel eintragen (wird hier nicht angezeigt)."
-	detail      = "von Hand eingerichtet, nicht prüfbar; Werte mit setup ausgeben"
+	detail      = "Einrichtung von Hand in der App, von gateway-connect nicht prüfbar; Werte mit setup ausgeben"
 )
 
 // wires lists the provider kind the app offers per wire, in print order.
