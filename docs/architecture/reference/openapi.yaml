@@ -7837,7 +7837,9 @@ components:
                 enum: [messages, responses, chat_completions]
                 description: >
                   The wire the gateway forwards the model on untranslated.
-                  Omitted when the row has no known native wire. A row of any
+                  Emitted only when that wire is also in `api` (an endpoint the
+                  gateway accepts for the name); otherwise omitted and clients
+                  fall back to the first `api` entry. A row of any
                   kind carries it (an image-only local model reports
                   chat_completions); read `kind` to tell them apart.
               api:

@@ -2128,10 +2128,12 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 		"api":          modelAPIs(m),
 		"kind":         modelKind(m),
 	}
-	// native_api is the wire the gateway forwards the model on untranslated; it
-	// is left out when the row has no known native wire. Every row with one
-	// carries it whatever its kind, which is why kind exists.
-	if m.NativeAPI != "" {
+	// native_api is the wire the gateway forwards the model on untranslated.
+	// Clients send on it, so it is emitted only when it is an endpoint the
+	// gateway accepts for this name (it is in api); otherwise it is left out and
+	// clients fall back to the first api entry. Every such row carries it
+	// whatever its kind, which is why kind exists.
+	if apis := item["api"].([]string); m.NativeAPI != "" && slices.Contains(apis, m.NativeAPI) {
 		item["native_api"] = m.NativeAPI
 	}
 	// context_length is the usable window in tokens, the standard location
