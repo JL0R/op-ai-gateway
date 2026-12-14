@@ -5,7 +5,7 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { expect, request as apiRequest, test, type APIRequestContext, type APIResponse, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 import { createStreamHolds, sseFrame, type Hold } from "../e2e/stream-stub";
 
 // POST /v1/audio/transcriptions, proven across a real process boundary. The
@@ -536,7 +536,7 @@ test("1 — an audio_cpp application created through the portal form is probed, 
   // the application up.
   await page.getByRole("link", { name: t.servers }).click();
   await expect(row(SERVER_NAME)).toBeVisible();
-  await row(SERVER_NAME).getByRole("button", { name: t.applicationManage }).click();
+  await clickRowAction(row(SERVER_NAME), t.applicationManage);
   await page.getByRole("button", { name: t.applicationCreate }).click();
   await page.getByRole("combobox", { name: t.applicationType }).click();
   await page.getByRole("option", { name: "audio_cpp", exact: true }).click();

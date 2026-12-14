@@ -116,6 +116,19 @@ function makeSystemSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemS
 
 const t = messages.de;
 
+// Server rows always keep their actions in the kebab row menu. MUI closes the menu
+// after an item click, so every action re-opens it; scope to a row when the list
+// renders several servers (an unscoped lookup would match every row's menu button).
+async function openRowMenu(row?: HTMLElement) {
+  const scope = row ? within(row) : screen;
+  fireEvent.click(await scope.findByRole('button', { name: t.listRowMenu }));
+}
+
+async function clickRowAction(name: string, row?: HTMLElement) {
+  await openRowMenu(row);
+  fireEvent.click(await screen.findByRole('menuitem', { name }));
+}
+
 function makeServer(id: string, health: ServerHealthStatus): PortalServer {
   return {
     id,
@@ -447,7 +460,13 @@ function baseServerListApi(): ServerListApi {
   };
 }
 
-function renderList(servers: PortalServer[]) {
+function renderList(
+  servers: PortalServer[],
+  modules: { storageEnabled: boolean; mirrorEnabled: boolean } = {
+    storageEnabled: true,
+    mirrorEnabled: true,
+  },
+) {
   const fakeApi = {
     ...baseServerListApi(),
     adminUsers: vi.fn(async () => ({ data: [] })),
@@ -458,8 +477,8 @@ function renderList(servers: PortalServer[]) {
   render(
     <ToastProvider>
       <ServerList
-        storageEnabled
-        mirrorEnabled
+        storageEnabled={modules.storageEnabled}
+        mirrorEnabled={modules.mirrorEnabled}
         t={t}
         api={fakeApi}
         servers={servers}
@@ -486,6 +505,20 @@ describe('ServerList health chip', () => {
     expect(t.healthUnhealthy).toBe('Nicht verfügbar');
     expect(messages.en.healthUnhealthy).toBe('Unavailable');
     expect(screen.getByText('Nicht verfügbar')).toBeInTheDocument();
+  });
+});
+
+describe('ServerList row actions', () => {
+  // The storage and mirror switches hide row actions; the row layout must not
+  // depend on them, so every combination keeps the actions in the row menu.
+  it.each([
+    { storageEnabled: true, mirrorEnabled: true },
+    { storageEnabled: true, mirrorEnabled: false },
+    { storageEnabled: false, mirrorEnabled: false },
+  ])('collapses the actions into the row menu (%o)', (modules) => {
+    renderList([makeServer('srv_1', 'healthy')], modules);
+    expect(screen.getByRole('button', { name: t.listRowMenu })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: t.serverActionEdit })).not.toBeInTheDocument();
   });
 });
 
@@ -783,7 +816,7 @@ describe('ServerList energy config', () => {
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     expect(screen.getByLabelText(t.serverEstimatedWatts)).toHaveValue(500);
     expect(screen.getByLabelText(t.serverIdleWatts)).toHaveValue(60);
     expect(screen.getByLabelText(t.serverPricePerKwh)).toHaveValue(30);
@@ -840,7 +873,7 @@ describe('ServerList energy config', () => {
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     fireEvent.change(screen.getByLabelText(t.serverEstimatedWatts), { target: { value: '250' } });
     // 30 eur_cent == 0.3 EUR — must be normalized before hitting setServerEnergy.
     fireEvent.change(screen.getByLabelText(t.serverPricePerKwh), { target: { value: '30' } });
@@ -881,7 +914,7 @@ describe('ServerList energy config', () => {
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     const priceField = screen.getByLabelText(t.serverPricePerKwh) as HTMLInputElement;
     fireEvent.change(priceField, { target: { value: '30' } });
 
@@ -947,7 +980,7 @@ describe('ServerList energy config', () => {
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
 
     // The stored unit is "usd", but the factor is 0 -> the field must show the
     // eur_cent-converted price (30), never 0 (which fromEur(0.3,"usd",0) would give).
@@ -1147,7 +1180,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await screen.findByText(t.serverAdminGroupsSectionTitle);
     // Pre-filled with the server's own linked group.
     expect(screen.getByText('Group A')).toBeInTheDocument();
@@ -1193,7 +1226,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await screen.findByText(t.serverAdminGroupsSectionTitle);
     expect(screen.getByRole('button', { name: t.serverAdminGroupsSave })).toBeEnabled();
 
@@ -1247,7 +1280,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await screen.findByText(t.serverAdminGroupsSectionTitle);
     // Candidates span two system groups -> the system-group step appears first,
     // and no admin-group picker until one is chosen. Save stays disabled.
@@ -1306,7 +1339,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       </ToastProvider>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await screen.findByText(t.serverAdminGroupsSectionTitle);
     // One system group, one admin group -> both derived as text, no picker,
     // Save enabled off the auto-selected id.
@@ -1356,9 +1389,8 @@ describe('ServerList performance sub-view', () => {
       </ToastProvider>,
     );
 
-    // The server row renders its actions as inline icon buttons (maxInline 5);
-    // the "Leistung" action is a directly-labelled button.
-    fireEvent.click(screen.getByRole('button', { name: t.serverPerformance }));
+    // The server row keeps its actions in the row menu; "Leistung" is one of its entries.
+    await clickRowAction(t.serverPerformance);
 
     // The sub-view mounted: the breadcrumb carries the server name, the empty
     // state renders (no history + the server never reported), the section fetched
@@ -1419,7 +1451,7 @@ describe('ServerList benchmark', () => {
     // The removed capacity action must be gone; only one "Benchmark" action remains.
     expect(screen.queryByRole('button', { name: t.runCapacityBenchmark })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: t.runBenchmark }));
+    await clickRowAction(t.runBenchmark);
 
     // It navigates to the consolidated area (never starts a run): the section
     // heading + the benchmarkArea breadcrumb crumb render, and no run was POSTed.
@@ -1747,7 +1779,7 @@ describe('ServerList NetBird', () => {
       ],
       regenerateNetbirdKey,
     });
-    // With 8 actions on a NetBird server the row collapses into a kebab menu.
+    // The row actions live in the kebab row menu.
     fireEvent.click(await screen.findByRole('button', { name: t.listRowMenu }));
     fireEvent.click(await screen.findByRole('menuitem', { name: t.serverNetbirdRegenerate }));
     // Confirm the destructive action, then the display-once reveal shows the key.
@@ -1758,7 +1790,7 @@ describe('ServerList NetBird', () => {
 
   it('shows the ENROLL action for a NON-netbird server when the module is enabled and reveals the key', async () => {
     const regenerateNetbirdKey = vi.fn(async () => ({ setup_key: 'SK-enroll-1' }));
-    // A plain (non-netbird) server; the module gate resolves async → 8 actions → kebab.
+    // A plain (non-netbird) server; the module gate resolves async; the row actions live in the kebab menu.
     renderNb({
       moduleEnabled: true,
       servers: [makeServer('plain', 'healthy')],
@@ -2257,8 +2289,7 @@ describe('ServerList NetBird', () => {
 
   // --- Part B: opt-in "also delete NetBird peer + setup key" on server delete ---
 
-  // Module-on NetBird/non-NetBird servers carry 7 row actions → kebab menu. Open it
-  // then pick Delete to reach the confirm dialog.
+  // The row actions live in the kebab row menu. Open it then pick Delete to reach the confirm dialog.
   async function openDeleteDialog(rowName?: string) {
     const scope = rowName ? within(screen.getByText(rowName).closest('tr') as HTMLElement) : screen;
     fireEvent.click(await scope.findByRole('button', { name: t.listRowMenu }));
@@ -2307,13 +2338,13 @@ describe('ServerList NetBird', () => {
   });
 
   it('hides the delete-peer checkbox when the module is disabled (even for a NetBird server)', async () => {
-    // Module off → 6 row actions → the delete action renders as a direct button.
+    // Module off → the delete action is still reached through the kebab row menu.
     const { fakeApi } = renderNb({
       moduleEnabled: false,
       servers: [nbServer('nb-del', { netbird_peer_id: 'peer-1' })],
     });
     await waitFor(() => expect(fakeApi.netbirdEnabled).toHaveBeenCalled());
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionDelete }));
+    await clickRowAction(t.serverActionDelete);
     expect(screen.getByText(t.serverDeleteConfirm)).toBeInTheDocument();
     expect(
       screen.queryByRole('checkbox', { name: t.serverNetbirdDeletePeer }),
@@ -3247,11 +3278,10 @@ describe('ServerList managed_runtime_only control', () => {
     );
   }
 
-  // NetBird stays off in every test here, so the row has 9 actions and
-  // ListTable renders them inline -- the edit action is a plain button, with no
-  // menu to open (and hence no aria-hidden overlay over the form behind it).
-  function openEditForm() {
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+  // The row actions always live in the kebab row menu, so the edit action is
+  // reached through it.
+  async function openEditForm() {
+    await clickRowAction(t.serverActionEdit);
   }
 
   // A PATCH stub whose response is a valid PortalServer. Deliberately NOT
@@ -3282,14 +3312,14 @@ describe('ServerList managed_runtime_only control', () => {
   it('reflects the edited server current value in both directions', async () => {
     const on = { ...makeServer('srv-on', 'healthy'), managed_runtime_only: true };
     renderForm(managedApi(), [on]);
-    openEditForm();
+    await openEditForm();
     expect(screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel })).toBeChecked();
     cleanup();
 
     // A server DTO that omits the field entirely (the optional-for-fixtures
     // case) must read as "off", never as undefined-ish checked.
     renderForm(managedApi(), [makeServer('srv-off', 'healthy')]);
-    openEditForm();
+    await openEditForm();
     expect(
       screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }),
     ).not.toBeChecked();
@@ -3339,7 +3369,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = makeServer('srv-e', 'healthy');
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     fireEvent.click(screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }));
     fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
     await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3350,7 +3380,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-e', 'healthy'), managed_runtime_only: true };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     fireEvent.click(screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }));
     fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
     await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3373,7 +3403,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-e', 'healthy'), managed_runtime_only: true };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     fireEvent.change(screen.getByLabelText(t.serverNameLabel), { target: { value: 'renamed' } });
     fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
     await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3386,7 +3416,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = makeServer('srv-e', 'healthy');
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     const box = screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel });
     fireEvent.click(box);
     fireEvent.click(box);
@@ -3399,7 +3429,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-e', 'healthy'), lan_address: '192.168.1.5' };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     // Untouched: neither field is part of the PATCH.
     fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
     await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3411,7 +3441,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-e', 'healthy'), lan_address: '192.168.1.5' };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     expect(screen.getByLabelText(t.serverLanAddressLabel)).toHaveValue('192.168.1.5');
     fireEvent.change(screen.getByLabelText(t.serverLanAddressLabel), {
       target: { value: '10.0.0.7' },
@@ -3429,7 +3459,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-e', 'healthy'), lan_address: '192.168.1.5' };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server]);
-    openEditForm();
+    await openEditForm();
     fireEvent.change(screen.getByLabelText(t.serverLanAddressLabel), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
     await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3476,10 +3506,10 @@ describe('ServerList managed_runtime_only control', () => {
         .getAllByRole('option')
         .map((o) => o.textContent);
 
-    it('offers auto, every reported interface and manual', () => {
+    it('offers auto, every reported interface and manual', async () => {
       // NetBird-enabled: a non-NetBird server with a domain words auto by the domain.
       renderForm(managedApi({}), [lanServer({ netbird_enabled: true })]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()).toEqual([
         t.serverLanSourceAuto('192.0.2.10', 'eth0'),
@@ -3489,14 +3519,14 @@ describe('ServerList managed_runtime_only control', () => {
       ]);
     });
 
-    it('words a domain-based automatic choice by the domain', () => {
+    it('words a domain-based automatic choice by the domain', async () => {
       const server = lanServer({ lan: lan({ source: 'domain', address: '', interface_name: '' }) });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       expect(sourceSelect()).toHaveTextContent(t.serverLanSourceAutoDomain(server.domain));
     });
 
-    it('does not claim auto resolves to the stored manual or interface address', () => {
+    it('does not claim auto resolves to the stored manual or interface address', async () => {
       const manual = lanServer({
         lan_source: 'manual',
         lan_address: '203.0.113.9',
@@ -3509,7 +3539,7 @@ describe('ServerList managed_runtime_only control', () => {
         }),
       });
       renderForm(managedApi({}), [manual]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()[0]).toBe(t.serverLanSourceAuto('192.0.2.10', 'eth0'));
       cleanup();
@@ -3520,12 +3550,12 @@ describe('ServerList managed_runtime_only control', () => {
         lan: lan({ source: 'interface', address: '198.51.100.4', interface_name: 'br0' }),
       });
       renderForm(managedApi({}), [stored]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()[0]).toBe(t.serverLanSourceAuto('192.0.2.10', 'eth0'));
     });
 
-    it('words auto by the domain for a non-NetBird server even with a stored manual choice', () => {
+    it('words auto by the domain for a non-NetBird server even with a stored manual choice', async () => {
       const server = lanServer({
         lan_source: 'manual',
         lan_address: '203.0.113.9',
@@ -3533,7 +3563,7 @@ describe('ServerList managed_runtime_only control', () => {
         lan: lan({ source: 'manual', address: '203.0.113.9' }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()[0]).toBe(t.serverLanSourceAutoDomain(server.domain));
     });
@@ -3542,7 +3572,7 @@ describe('ServerList managed_runtime_only control', () => {
       const server = lanServer({ lan_source: '', lan_address: '203.0.113.9', lan: undefined });
       const updateServer = echoUpdate(server);
       renderForm(managedApi({ updateServer }), [server]);
-      openEditForm();
+      await openEditForm();
       expect(sourceSelect()).toHaveTextContent(t.serverLanSourceManual);
       fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
       await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
@@ -3550,13 +3580,13 @@ describe('ServerList managed_runtime_only control', () => {
       expect(updateServer.mock.calls[0][1]).not.toHaveProperty('lan_address');
     });
 
-    it('names the dialed host name in a domain fallback and no id when none is stored', () => {
+    it('names the dialed host name in a domain fallback and no id when none is stored', async () => {
       const server = lanServer({
         lan_source: 'auto',
         lan: lan({ source: 'domain', fallback: true, address: '', interface_id: 'if-eth0' }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       expect(
         screen.getByText(t.serverLanFallbackWarningUnnamed(server.domain)),
       ).toBeInTheDocument();
@@ -3566,7 +3596,7 @@ describe('ServerList managed_runtime_only control', () => {
       const server = lanServer();
       const updateServer = echoUpdate(server);
       renderForm(managedApi({ updateServer }), [server]);
-      openEditForm();
+      await openEditForm();
       fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
       await waitFor(() => expect(updateServer).toHaveBeenCalledTimes(1));
       const untouched = updateServer.mock.calls[0][1];
@@ -3577,7 +3607,7 @@ describe('ServerList managed_runtime_only control', () => {
       cleanup();
       updateServer.mockClear();
       renderForm(managedApi({ updateServer }), [server]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       fireEvent.click(screen.getByRole('option', { name: 'eth0 — 192.0.2.10' }));
       fireEvent.click(screen.getByRole('button', { name: t.serverActionSave }));
@@ -3592,7 +3622,7 @@ describe('ServerList managed_runtime_only control', () => {
       const server = lanServer();
       const updateServer = echoUpdate(server);
       renderForm(managedApi({ updateServer }), [server]);
-      openEditForm();
+      await openEditForm();
       expect(screen.queryByLabelText(t.serverLanAddressLabel)).not.toBeInTheDocument();
       fireEvent.mouseDown(sourceSelect());
       fireEvent.click(screen.getByRole('option', { name: t.serverLanSourceManual }));
@@ -3607,14 +3637,14 @@ describe('ServerList managed_runtime_only control', () => {
       });
     });
 
-    it('keeps a missing stored interface selectable and warns about the fallback', () => {
+    it('keeps a missing stored interface selectable and warns about the fallback', async () => {
       const server = lanServer({
         lan_source: 'interface',
         lan_interface_id: 'if-gone',
         lan: lan({ source: 'auto', fallback: true }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       expect(sourceSelect()).toHaveTextContent(`if-gone (${t.serverLanInterfaceMissing})`);
       expect(
         screen.getByText(t.serverLanFallbackWarning('if-gone', '192.0.2.10')),
@@ -3632,7 +3662,7 @@ describe('ServerList managed_runtime_only control', () => {
       });
       const updateServer = echoUpdate(server);
       renderForm(managedApi({ updateServer }), [server]);
-      openEditForm();
+      await openEditForm();
       expect(sourceSelect()).toHaveTextContent('eth0 — 192.0.2.10');
       expect(sourceSelect()).not.toHaveTextContent(t.serverLanInterfaceMissing);
       expect(
@@ -3647,7 +3677,7 @@ describe('ServerList managed_runtime_only control', () => {
       expect(updateServer.mock.calls[0][1]).not.toHaveProperty('lan_interface_id');
     });
 
-    it('matches a choice stored by name against the reported names', () => {
+    it('matches a choice stored by name against the reported names', async () => {
       const server = lanServer({
         lan_source: 'interface',
         lan_interface_id: 'br0',
@@ -3660,12 +3690,12 @@ describe('ServerList managed_runtime_only control', () => {
         }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       expect(sourceSelect()).toHaveTextContent('br0 — 198.51.100.4, 198.51.100.5');
       expect(sourceSelect()).not.toHaveTextContent(t.serverLanInterfaceMissing);
     });
 
-    it('words auto by the domain for a non-NetBird server whose chosen interface is missing', () => {
+    it('words auto by the domain for a non-NetBird server whose chosen interface is missing', async () => {
       const server = lanServer({
         lan_source: 'interface',
         lan_interface_id: 'if-gone',
@@ -3673,37 +3703,37 @@ describe('ServerList managed_runtime_only control', () => {
         lan: lan({ source: 'auto', fallback: true }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()[0]).toBe(t.serverLanSourceAutoDomain(server.domain));
     });
 
-    it('shows the agent_key hint when ids are name-based', () => {
+    it('shows the agent_key hint when ids are name-based', async () => {
       renderForm(managedApi({}), [lanServer({ lan: lan({ keyed_ids: false }) })]);
-      openEditForm();
+      await openEditForm();
       expect(screen.getByText(t.serverLanAgentKeyHint)).toBeInTheDocument();
       expect(screen.queryByText(t.serverLanNotReportedHint)).not.toBeInTheDocument();
     });
 
-    it('does not show the agent_key hint without interfaces', () => {
+    it('does not show the agent_key hint without interfaces', async () => {
       renderForm(managedApi({}), [lanServer({ lan: lan({ keyed_ids: true, interfaces: [] }) })]);
-      openEditForm();
+      await openEditForm();
       expect(screen.queryByText(t.serverLanAgentKeyHint)).not.toBeInTheDocument();
     });
 
-    it('offers only auto and manual when the agent reports no interfaces', () => {
+    it('offers only auto and manual when the agent reports no interfaces', async () => {
       const server = lanServer({
         netbird_enabled: true,
         lan: lan({ reported: false, interfaces: [], address: '', interface_name: '' }),
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       expect(screen.getByText(t.serverLanNotReportedHint)).toBeInTheDocument();
       fireEvent.mouseDown(sourceSelect());
       expect(optionNames()).toEqual([t.serverLanSourceAutoNone, t.serverLanSourceManual]);
     });
 
-    it("lists the server's address changes from every cluster, newest first, at most 5", () => {
+    it("lists the server's address changes from every cluster, newest first, at most 5", async () => {
       const change = (i: number, head_name: string, relaunched: boolean) => ({
         head_spec_id: head_name ? `spec-${i}` : '',
         head_name,
@@ -3724,7 +3754,7 @@ describe('ServerList managed_runtime_only control', () => {
         ],
       });
       renderForm(managedApi({}), [server]);
-      openEditForm();
+      await openEditForm();
       const box = screen.getByTestId('server-lan-address-changes');
       expect(within(box).getByText(t.serverLanAddressChangesTitle)).toBeInTheDocument();
       const items = within(box).getAllByRole('listitem');
@@ -3739,7 +3769,7 @@ describe('ServerList managed_runtime_only control', () => {
   it('shows the NetBird mesh IP read-only when the server has one', async () => {
     const server = { ...makeServer('srv-e', 'healthy'), netbird_ip: '100.64.0.5' };
     renderForm(managedApi({ updateServer: echoUpdate(server) }), [server]);
-    openEditForm();
+    await openEditForm();
     expect(screen.getByLabelText(t.serverNetbirdIpLabel)).toHaveValue('100.64.0.5');
     expect(screen.getByLabelText(t.serverNetbirdIpLabel)).toHaveAttribute('readonly');
   });
@@ -3755,7 +3785,7 @@ describe('ServerList managed_runtime_only control', () => {
     const server = { ...makeServer('srv-own', 'healthy'), managed_runtime_only: true };
     const updateServer = echoUpdate(server);
     renderForm(managedApi({ updateServer }), [server], 'user');
-    openEditForm();
+    await openEditForm();
     // Present and correctly seeded for role="user"...
     const box = screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel });
     expect(box).toBeChecked();
@@ -3772,7 +3802,7 @@ describe('ServerList managed_runtime_only control', () => {
 
   it('offers the control to an admin as well', async () => {
     renderForm(managedApi(), [makeServer('srv-adm', 'healthy')], 'admin');
-    openEditForm();
+    await openEditForm();
     expect(
       screen.getByRole('checkbox', { name: t.serverManagedRuntimeOnlyLabel }),
     ).toBeInTheDocument();
@@ -3825,31 +3855,35 @@ describe('ServerList storage section and roles', () => {
   it('offers no Applications or Benchmark action for a storage-only server', async () => {
     renderStorage({}, [storageServer]);
     await screen.findByText('Server stor');
-    expect(screen.queryByRole('button', { name: t.applicationManage })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: t.runBenchmark })).not.toBeInTheDocument();
+    await openRowMenu();
+    expect(screen.queryByRole('menuitem', { name: t.applicationManage })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.runBenchmark })).not.toBeInTheDocument();
     // The role-independent actions stay.
-    expect(screen.getByRole('button', { name: t.agentToken })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: t.serverPerformance })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: t.serverAvailability })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: t.serverHardware })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: t.serverResourceGroupsAction })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.agentToken })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.serverPerformance })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.serverAvailability })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.serverHardware })).toBeInTheDocument();
+    expect(
+      screen.getByRole('menuitem', { name: t.serverResourceGroupsAction }),
+    ).toBeInTheDocument();
   });
 
   it('offers the catalog and jobs views for a storage-role server only', async () => {
     renderStorage({}, [storageServer]);
     await screen.findByText('Server stor');
-    fireEvent.click(screen.getByRole('button', { name: t.storageActionJobs }));
+    await clickRowAction(t.storageActionJobs);
     expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: t.back }));
-    fireEvent.click(await screen.findByRole('button', { name: t.storageActionCatalog }));
+    await clickRowAction(t.storageActionCatalog);
     expect(await screen.findByText(t.storageCatalogEmpty)).toBeInTheDocument();
   });
 
   it('keeps the Applications and Benchmark actions for a server that also has the ai role', async () => {
     renderStorage({}, [dualServer]);
     await screen.findByText('Server dual');
-    expect(screen.getByRole('button', { name: t.applicationManage })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: t.runBenchmark })).toBeInTheDocument();
+    await openRowMenu();
+    expect(screen.getByRole('menuitem', { name: t.applicationManage })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.runBenchmark })).toBeInTheDocument();
   });
 
   it('sends roles: [storage] when creating from the storage section', async () => {
@@ -3933,7 +3967,7 @@ describe('ServerList storage section and roles', () => {
   it('asks for the candidates by the server roles in the edit dialog', async () => {
     const serverAdminGroupCandidates = vi.fn(async () => defaultAdminGroupCandidates);
     renderStorage({ serverAdminGroupCandidates }, [dualServer]);
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await waitFor(() =>
       expect(serverAdminGroupCandidates).toHaveBeenLastCalledWith(['ai', 'storage']),
     );
@@ -3945,7 +3979,7 @@ describe('ServerList storage section and roles', () => {
       roles: ['ai' as const, 'storage' as const],
     }));
     renderStorage({ setServerRoles }, [storageServer]);
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     const aiBox = await screen.findByRole('checkbox', { name: t.serverRoleAi });
     expect(aiBox).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: t.serverRoleStorage })).toBeChecked();
@@ -3960,7 +3994,7 @@ describe('ServerList storage section and roles', () => {
       throw new PortalApiError(409, 'server.role_in_use', 'role in use');
     });
     renderStorage({ setServerRoles }, [dualServer]);
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     fireEvent.click(await screen.findByRole('checkbox', { name: t.serverRoleAi }));
     fireEvent.click(screen.getByRole('button', { name: t.serverRolesSave }));
     const panel = screen.getByRole('button', { name: t.serverRolesSave }).closest('section')!;
@@ -3974,7 +4008,7 @@ describe('ServerList storage section and roles', () => {
       throw new PortalApiError(403, 'server.role_right_missing', 'missing');
     });
     renderStorage({ setServerRoles }, [dualServer]);
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     fireEvent.click(await screen.findByRole('checkbox', { name: t.serverRoleStorage }));
     fireEvent.click(screen.getByRole('button', { name: t.serverRolesSave }));
     expect(
@@ -4015,7 +4049,7 @@ describe('ServerList copy jobs action', () => {
 
   it('opens the server-scope copy jobs of an AI server from the AI section', async () => {
     const fakeApi = renderIn('ai', [aiServer]);
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionCopyJobs }));
+    await clickRowAction(t.serverActionCopyJobs);
     expect(await screen.findByText(t.storageJobsNoneActive)).toBeInTheDocument();
     expect(fakeApi.listServerStorageJobs).toHaveBeenCalledWith('ai1', { active: true });
     expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
@@ -4028,11 +4062,15 @@ describe('ServerList copy jobs action', () => {
   it('offers it for an AI-role server only, and not in the storage section', async () => {
     renderIn('storage', [dual]);
     await screen.findByText('Server dual');
-    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+    await openRowMenu();
+    expect(await screen.findByRole('menuitem', { name: t.serverActionEdit })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.serverActionCopyJobs })).toBeNull();
     cleanup();
     renderIn('ai', [storageOnly]);
     await screen.findByText('Server stor');
-    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
+    await openRowMenu();
+    expect(await screen.findByRole('menuitem', { name: t.serverActionEdit })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.serverActionCopyJobs })).toBeNull();
   });
 });
 
@@ -4071,7 +4109,8 @@ describe('ServerList mirror action', () => {
         throw new PortalApiError(404, 'server.not_found', 'gone');
       }),
     });
-    const actions = await screen.findAllByRole('button', { name: t.mirrorServerAction });
+    await openRowMenu();
+    const actions = await screen.findAllByRole('menuitem', { name: t.mirrorServerAction });
     expect(actions).toHaveLength(1);
     fireEvent.click(actions[0]);
     expect(
@@ -4087,7 +4126,7 @@ describe('ServerList mirror action', () => {
         throw new PortalApiError(404, 'server.not_found', 'gone');
       }),
     });
-    fireEvent.click(await screen.findByRole('button', { name: t.mirrorServerAction }));
+    await clickRowAction(t.mirrorServerAction);
     expect(
       await screen.findByRole('heading', { name: t.mirrorServerTitle('Server ai1') }),
     ).toBeInTheDocument();
@@ -4133,7 +4172,7 @@ describe('switching between the AI and storage nav entries', () => {
     } as unknown as Parameters<typeof viewRegistry.servers.render>[0];
 
     const { rerender } = render(<ToastProvider>{viewRegistry.servers.render(ctx)}</ToastProvider>);
-    fireEvent.click(screen.getByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     expect(await screen.findByText(t.serverEditTitle, { selector: 'h2' })).toBeInTheDocument();
 
     rerender(<ToastProvider>{viewRegistry.storageServers.render(ctx)}</ToastProvider>);
@@ -4179,18 +4218,19 @@ describe('ServerList follows the storage and mirror switches', () => {
   it('offers no copy-jobs action while storage is off, but still the AI actions', async () => {
     renderSwitch('ai', [aiServer], { storageEnabled: false, mirrorEnabled: false });
     await screen.findByText('Server ai1');
-    expect(screen.queryByRole('button', { name: t.serverActionCopyJobs })).toBeNull();
-    expect(screen.getByRole('button', { name: t.applicationManage })).toBeInTheDocument();
+    await openRowMenu();
+    expect(await screen.findByRole('menuitem', { name: t.applicationManage })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.serverActionCopyJobs })).toBeNull();
   });
 
   it('offers the storage role only when storage is on or the server already holds it', async () => {
     renderSwitch('ai', [aiServer], { storageEnabled: false, mirrorEnabled: false });
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     await screen.findByRole('checkbox', { name: t.serverRoleAi });
     expect(screen.queryByRole('checkbox', { name: t.serverRoleStorage })).toBeNull();
     cleanup();
     renderSwitch('ai', [dual], { storageEnabled: false, mirrorEnabled: false });
-    fireEvent.click(await screen.findByRole('button', { name: t.serverActionEdit }));
+    await clickRowAction(t.serverActionEdit);
     expect(await screen.findByRole('checkbox', { name: t.serverRoleStorage })).toBeChecked();
   });
 
@@ -4204,12 +4244,18 @@ describe('ServerList follows the storage and mirror switches', () => {
   it('offers no mirror action while the mirror is off, in either section', async () => {
     renderSwitch('ai', [aiServer], { storageEnabled: true, mirrorEnabled: false });
     await screen.findByText('Server ai1');
-    expect(screen.queryByRole('button', { name: t.mirrorServerAction })).toBeNull();
-    expect(screen.getByRole('button', { name: t.serverActionCopyJobs })).toBeInTheDocument();
+    await openRowMenu();
+    expect(
+      await screen.findByRole('menuitem', { name: t.serverActionCopyJobs }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.mirrorServerAction })).toBeNull();
     cleanup();
     renderSwitch('storage', [dual], { storageEnabled: true, mirrorEnabled: false });
     await screen.findByText('Server dual');
-    expect(screen.queryByRole('button', { name: t.mirrorServerAction })).toBeNull();
-    expect(screen.getByRole('button', { name: t.storageActionCatalog })).toBeInTheDocument();
+    await openRowMenu();
+    expect(
+      await screen.findByRole('menuitem', { name: t.storageActionCatalog }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: t.mirrorServerAction })).toBeNull();
   });
 });

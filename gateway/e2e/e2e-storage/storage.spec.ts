@@ -9,7 +9,7 @@ import * as path from "node:path";
 import * as zlib from "node:zlib";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 import {
   AI_ROUTER_PORT,
   HF_STUB_PORT,
@@ -227,10 +227,10 @@ async function openStorageList(): Promise<void> {
 
 async function openCatalog(): Promise<void> {
   await openStorageList();
-  await page
-    .getByRole("row", { name: new RegExp(SERVER_NAME) })
-    .getByRole("button", { name: t.storageActionCatalog })
-    .click();
+  await clickRowAction(
+    page.getByRole("row", { name: new RegExp(SERVER_NAME) }),
+    t.storageActionCatalog,
+  );
   await expect(
     page.getByRole("heading", { name: new RegExp(t.storageCatalogTitle) }),
   ).toBeVisible();
@@ -308,7 +308,7 @@ async function openCopyJobs(): Promise<void> {
   await page.getByRole("link", { name: t.servers, exact: true }).click();
   const row = page.getByRole("row", { name: new RegExp(AI_SERVER_NAME) });
   await expect(row).toBeVisible();
-  await row.getByRole("button", { name: t.serverActionCopyJobs }).click();
+  await clickRowAction(row, t.serverActionCopyJobs);
   await expect(page.getByText(t.storageJobsActive)).toBeVisible();
 }
 
@@ -614,10 +614,10 @@ test("4 — a Hugging Face repository (paginated tree, cross-host LFS redirect w
 
 test("5 — the jobs view lists the finished uploads and the import", async () => {
   await openStorageList();
-  await page
-    .getByRole("row", { name: new RegExp(SERVER_NAME) })
-    .getByRole("button", { name: t.storageActionJobs })
-    .click();
+  await clickRowAction(
+    page.getByRole("row", { name: new RegExp(SERVER_NAME) }),
+    t.storageActionJobs,
+  );
   await expect(page.getByText(t.storageJobsNoneActive)).toBeVisible({
     timeout: 30000,
   });
@@ -999,7 +999,7 @@ async function openInstalledPackages(): Promise<void> {
   await page.getByRole("link", { name: t.servers, exact: true }).click();
   const row = page.getByRole("row", { name: new RegExp(AI_SERVER_NAME) });
   await expect(row).toBeVisible();
-  await row.getByRole("button", { name: t.serverActionCopyJobs }).click();
+  await clickRowAction(row, t.serverActionCopyJobs);
   await expect(
     page.getByRole("heading", { name: t.installedPackagesTitle }),
   ).toBeVisible();
