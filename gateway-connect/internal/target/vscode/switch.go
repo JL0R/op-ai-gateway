@@ -230,7 +230,7 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		return res, err
 	}
 	if on {
-		res.Message = msgRestart + "\n" + oneTimeSteps(restored)
+		res.Message = msgRestart + "\n" + oneTimeSteps(restored, false)
 	} else {
 		res.Message = msgRestartGitHub
 	}

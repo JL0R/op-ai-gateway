@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/vscodecfg"
 	"os"
@@ -406,63 +407,72 @@ func TestByokSetupKeepsSettingsFileMode(t *testing.T) {
 
 func TestByokSetupRejectsWithoutContactingTheGateway(t *testing.T) {
 	g := newGateway(t, threeWires())
-	f := newFixture(t)
 	conn := target.Connection{Root: g.url, Token: testToken}
+	withMode := func(extra map[string]string) func(fixture) target.Options {
+		return func(f fixture) target.Options { return f.opts(extra) }
+	}
 	for _, c := range []struct {
 		name    string
-		prepare func()
-		opts    target.Options
+		prepare func(f fixture)
+		opts    func(f fixture) target.Options
 		conn    target.Connection
 		want    []string
+		// preflight: PreflightSetup rejects the case too.
+		preflight bool
 	}{
-		{name: "extension mode", opts: f.opts(map[string]string{flagMode: modeExtension}), conn: conn, want: []string{"noch nicht verfügbar"}},
-		{name: "invalid mode", opts: f.opts(map[string]string{flagMode: "other"}), conn: conn, want: []string{"byok", "extension"}},
-		{name: "missing mode", opts: f.opts(nil), conn: conn, want: []string{"--mode"}},
+		{name: "extension mode", opts: withMode(map[string]string{flagMode: modeExtension}), conn: conn, want: []string{"noch nicht verfügbar"}, preflight: true},
+		{name: "invalid mode", opts: withMode(map[string]string{flagMode: "other"}), conn: conn, want: []string{"byok", "extension"}, preflight: true},
+		{name: "missing mode", opts: withMode(nil), conn: conn, want: []string{"--mode"}, preflight: true},
 		{
-			name: "no VS Code", opts: target.Options{Extra: map[string]string{flagMode: modeBYOK, flagUserDir: filepath.Join(f.env.Home, "nope")}},
-			conn: conn, want: []string{"--user-dir", "--flavor"},
+			name: "no VS Code",
+			opts: func(f fixture) target.Options {
+				return target.Options{Extra: map[string]string{flagMode: modeBYOK, flagUserDir: filepath.Join(f.env.Home, "nope")}}
+			},
+			conn: conn, want: []string{"--user-dir", "--flavor"}, preflight: true,
 		},
-		{name: "bad flavor", opts: f.opts(map[string]string{flagMode: modeBYOK, flagFlavor: "nightly"}), conn: conn, want: []string{"stable", "insiders"}},
-		{name: "bad url", opts: f.setupOpts(), conn: target.Connection{Root: "ftp://x", Token: testToken}},
-		{name: "bad token", opts: f.setupOpts(), conn: target.Connection{Root: g.url, Token: "a b"}, want: []string{"Token"}},
+		{name: "bad flavor", opts: withMode(map[string]string{flagMode: modeBYOK, flagFlavor: "nightly"}), conn: conn, want: []string{"stable", "insiders"}, preflight: true},
+		{name: "bad url", opts: fixture.setupOpts, conn: target.Connection{Root: "ftp://x", Token: testToken}, want: []string{"Gateway-URL"}, preflight: true},
+		{name: "bad token", opts: fixture.setupOpts, conn: target.Connection{Root: g.url, Token: "a b"}, want: []string{"Token"}},
 		{
-			name: "broken settings", prepare: func() { writeFile(t, f.settingsPath(), "[1]") },
-			opts: f.setupOpts(), conn: conn, want: []string{"settings.json"},
+			name: "broken settings", prepare: func(f fixture) { writeFile(t, f.settingsPath(), "[1]") },
+			opts: fixture.setupOpts, conn: conn, want: []string{"settings.json"},
 		},
 		{
-			name: "broken groups", prepare: func() { writeFile(t, f.settingsPath(), "{}"); writeFile(t, f.groupsPath(), "{}") },
-			opts: f.setupOpts(), conn: conn, want: []string{"chatLanguageModels.json"},
+			name: "broken groups", prepare: func(f fixture) { writeFile(t, f.groupsPath(), "{}") },
+			opts: fixture.setupOpts, conn: conn, want: []string{"chatLanguageModels.json"},
 		},
 		{
-			name: "broken state", prepare: func() { _ = os.Remove(f.groupsPath()); writeFile(t, f.statePath(), `{"schema": 2}`) },
-			opts: f.setupOpts(), conn: conn, want: []string{"gateway-switch-state.json"},
+			name: "broken state", prepare: func(f fixture) { writeFile(t, f.statePath(), `{"schema": 2}`) },
+			opts: fixture.setupOpts, conn: conn, want: []string{"gateway-switch-state.json"},
 		},
 	} {
-		name := c.name
-		if c.prepare != nil {
-			c.prepare()
-		}
-		_, err := New().Setup(context.Background(), f.env, c.conn, c.opts)
-		if err == nil {
-			t.Errorf("%s: no error", name)
-			continue
-		}
-		for _, w := range c.want {
-			if !strings.Contains(err.Error(), w) {
-				t.Errorf("%s: %q lacks %q", name, err, w)
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			if c.prepare != nil {
+				c.prepare(f)
 			}
-		}
-		if p, ok := New().(target.Preflighter); ok && name != "bad token" && !strings.HasPrefix(name, "broken") {
-			if err := p.PreflightSetup(context.Background(), f.env, c.conn.Root, c.opts); err == nil {
-				t.Errorf("%s: preflight accepted", name)
+			groupsBefore, _ := os.ReadFile(f.groupsPath())
+			_, err := New().Setup(context.Background(), f.env, c.conn, c.opts(f))
+			if err == nil {
+				t.Fatal("no error")
 			}
-		}
+			for _, w := range c.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("%q lacks %q", err, w)
+				}
+			}
+			if c.preflight {
+				if err := New().(target.Preflighter).PreflightSetup(context.Background(), f.env, c.conn.Root, c.opts(f)); err == nil {
+					t.Error("preflight accepted")
+				}
+			}
+			if groupsAfter, _ := os.ReadFile(f.groupsPath()); !bytes.Equal(groupsAfter, groupsBefore) {
+				t.Error("chatLanguageModels.json written")
+			}
+		})
 	}
 	if uris, _ := g.seen(); len(uris) != 0 {
 		t.Fatalf("gateway contacted: %v", uris)
-	}
-	if _, err := os.Stat(f.groupsPath()); err == nil {
-		t.Fatal("chatLanguageModels.json written")
 	}
 }
 
@@ -486,7 +496,8 @@ func TestSetupChoicesAskForTheMode(t *testing.T) {
 
 func TestSetupPrintsSignOutStep(t *testing.T) {
 	f := newFixture(t)
-	res := f.setup(t, newGateway(t, threeWires()))
+	g := newGateway(t, threeWires())
+	res := f.setup(t, g)
 	for _, want := range []string{"Konten-Menü", "GitHub Copilot", "abmelden", "„Chat: Sprachmodelle verwalten“", "OP AI Gateway", "API-Schlüssel"} {
 		if !strings.Contains(res.Message, want) {
 			t.Errorf("message lacks %q:\n%s", want, res.Message)
@@ -494,9 +505,15 @@ func TestSetupPrintsSignOutStep(t *testing.T) {
 	}
 	// Once VS Code holds the key, setup no longer asks for it.
 	f.enterAPIKey(t)
-	res = f.setup(t, newGateway(t, threeWires()))
+	res = f.setup(t, g)
 	if !strings.Contains(res.Message, "Konten-Menü") || strings.Contains(res.Message, "API-Schlüssel") {
 		t.Errorf("message with key entered:\n%s", res.Message)
+	}
+	// Another gateway needs its token: VS Code's key reference stays, but
+	// setup asks to enter the token again.
+	res = f.setup(t, newGateway(t, threeWires()))
+	if !strings.Contains(res.Message, "API-Schlüssel") || f.ours(t)["apiKey"] != apiKeyRef {
+		t.Errorf("message after a gateway change:\n%s", res.Message)
 	}
 }
 
@@ -506,8 +523,12 @@ func runUpdate(t *testing.T, f fixture, token string) (target.Result, error) {
 	if !ok {
 		t.Fatal("vscode is no TokenActor")
 	}
-	if err := ta.PreflightToken(context.Background(), f.env, target.ActionUpdate, f.opts(nil)); err != nil {
+	need, err := ta.NeedsToken(context.Background(), f.env, target.ActionUpdate, f.opts(nil))
+	if err != nil {
 		return target.Result{}, err
+	}
+	if !need {
+		t.Fatal("update needs no token")
 	}
 	return ta.RunWithToken(context.Background(), f.env, target.ActionUpdate, token, f.opts(nil))
 }
@@ -585,11 +606,11 @@ func TestUpdateFollowsTheUtilityModelUnlessTheUserChangedIt(t *testing.T) {
 func TestUpdateBeforeSetupFailsBeforeTheTokenPrompt(t *testing.T) {
 	f := newFixture(t)
 	ta := New().(target.TokenActor)
-	err := ta.PreflightToken(context.Background(), f.env, target.ActionUpdate, f.opts(nil))
+	_, err := ta.NeedsToken(context.Background(), f.env, target.ActionUpdate, f.opts(nil))
 	if err == nil || !strings.Contains(err.Error(), "setup") {
 		t.Fatalf("preflight: %v", err)
 	}
-	if err := ta.PreflightToken(context.Background(), f.env, target.ActionUpdate, f.opts(map[string]string{flagMode: modeBYOK})); err == nil || !strings.Contains(err.Error(), "--mode") {
+	if _, err := ta.NeedsToken(context.Background(), f.env, target.ActionUpdate, f.opts(map[string]string{flagMode: modeBYOK})); err == nil || !strings.Contains(err.Error(), "--mode") {
 		t.Fatalf("--mode on update: %v", err)
 	}
 }
@@ -663,6 +684,7 @@ func TestOffRemovesGroupAndRevertsManagedKeysOnly(t *testing.T) {
 func TestOnRestores(t *testing.T) {
 	g := newGateway(t, threeWires())
 	f := newFixture(t)
+	writeFile(t, f.groupsPath(), "[\n\t// mine\n\t"+userGroup+"\n]\n")
 	writeFile(t, f.settingsPath(), userSettings)
 	f.setup(t, g)
 	f.enterAPIKey(t)
@@ -681,6 +703,12 @@ func TestOnRestores(t *testing.T) {
 	want["apiKey"] = apiKeyRef
 	if ours := f.ours(t); !reflect.DeepEqual(ours, want) {
 		t.Fatalf("restored group = %v", ours)
+	}
+	if groups := string(readFile(t, f.groupsPath())); !strings.Contains(groups, "\t// mine\n\t{\n\t\t\"name\": \"Mine\"") {
+		t.Errorf("chatLanguageModels.json lost the user's comment:\n%s", groups)
+	}
+	if settings := string(readFile(t, f.settingsPath())); !strings.Contains(settings, "\t// my editor\n\t\"editor.fontSize\": 14, // keep\n") {
+		t.Errorf("settings.json lost the user's comments:\n%s", settings)
 	}
 	f.wantSetting(t, "chat.agentHost.byokModels.enabled", true)
 	f.wantSetting(t, "chat.byokUtilityModelDefault", "mainAgent")
@@ -779,6 +807,128 @@ func TestTargetIdentity(t *testing.T) {
 	for _, a := range []target.Action{target.ActionSetup, target.ActionOn, target.ActionOff, target.ActionUpdate} {
 		if !v.Supports(a) {
 			t.Errorf("%s unsupported", a)
+		}
+	}
+}
+
+// stateJSON returns the decoded switch state.
+func (f fixture) stateJSON(t *testing.T) map[string]any {
+	t.Helper()
+	var v map[string]any
+	if err := json.Unmarshal(readFile(t, f.statePath()), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestSetupWhileOffKeepsTheApiKeyRef(t *testing.T) {
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	writeFile(t, f.settingsPath(), userSettings)
+	f.setup(t, g)
+	f.enterAPIKey(t)
+	f.switchTo(t, false)
+
+	res := f.setup(t, g)
+
+	if ours := f.ours(t); ours["apiKey"] != apiKeyRef {
+		t.Fatalf("apiKey = %v", ours["apiKey"])
+	}
+	if strings.Contains(res.Message, "API-Schlüssel") {
+		t.Errorf("setup asks for a key VS Code already holds:\n%s", res.Message)
+	}
+	if st := f.stateJSON(t); st["group"] != nil {
+		t.Errorf("stored group kept while on: %v", st["group"])
+	}
+	// Off still restores the user's values from before.
+	f.switchTo(t, false)
+	f.wantSetting(t, "chat.utilityModel", "mine/x")
+	f.wantSetting(t, "chat.agentHost.byokModels.enabled", false)
+}
+
+func TestStatusWarnsAboutABrokenState(t *testing.T) {
+	f := newFixture(t)
+	f.setup(t, newGateway(t, threeWires()))
+	f.enterAPIKey(t)
+	for _, on := range []bool{true, false} {
+		if !on {
+			writeFile(t, f.statePath(), `{"schema": 1, "mode": "byok", "settings": {}, "group": null}`)
+			f.switchTo(t, false)
+		}
+		writeFile(t, f.statePath(), `{"schema": 2}`)
+		st := New().Status(context.Background(), f.env, f.opts(nil))
+		if !slices.Contains(st.Warnings, msgBrokenState) {
+			t.Errorf("on=%v: warnings = %v", on, st.Warnings)
+		}
+	}
+}
+
+func TestUpdateClearsAStaleStoredGroup(t *testing.T) {
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	f.setup(t, g)
+	groups := readFile(t, f.groupsPath())
+	f.switchTo(t, false)
+	// The group is back in the file while the state still stores it.
+	writeFile(t, f.groupsPath(), string(groups))
+	if _, err := runUpdate(t, f, testToken); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.stateJSON(t); st["group"] != nil {
+		t.Fatalf("stale stored group kept: %v", st["group"])
+	}
+}
+
+func TestMissingStateWhileOnDerivesTheOwnedKeys(t *testing.T) {
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	f.setup(t, g)
+	if err := os.Remove(f.statePath()); err != nil {
+		t.Fatal(err)
+	}
+	src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{"chat.utilitySmallModel": "mine/z"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.settingsPath(), string(src))
+	rows := threeWires()
+	rows[1]["id"] = "gpt-y-mini"
+	g.setRows(rows)
+
+	if _, err := runUpdate(t, f, testToken); err != nil {
+		t.Fatal(err)
+	}
+	f.wantSetting(t, "chat.utilityModel", "customendpoint/gpt-y-mini")
+	f.wantSetting(t, "chat.utilitySmallModel", "mine/z")
+	settings, _ := f.stateJSON(t)["settings"].(map[string]any)
+	if len(settings) != 3 {
+		t.Fatalf("state settings = %v", settings)
+	}
+
+	f.switchTo(t, false)
+	f.wantSetting(t, "chat.agentHost.byokModels.enabled", nil)
+	f.wantSetting(t, "chat.byokUtilityModelDefault", nil)
+	f.wantSetting(t, "chat.utilityModel", nil)
+	f.wantSetting(t, "chat.utilitySmallModel", "mine/z")
+}
+
+func TestSetupNotesTheBearerScheme(t *testing.T) {
+	for _, c := range []struct {
+		scheme gatewayapi.AuthScheme
+		note   bool
+	}{{"", false}, {gatewayapi.Bearer, false}, {gatewayapi.XAPIKey, true}} {
+		g := newGateway(t, threeWires())
+		f := newFixture(t)
+		res, err := New().Setup(context.Background(), f.env, target.Connection{Root: g.url, Token: testToken, Scheme: c.scheme}, f.setupOpts())
+		if err != nil {
+			t.Fatal(err)
+		}
+		noted := slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Authorization: Bearer") })
+		if noted != c.note {
+			t.Errorf("scheme %q: warnings = %v", c.scheme, res.Warnings)
+		}
+		if _, auths := g.seen(); auths[0] != "Bearer "+testToken {
+			t.Errorf("scheme %q: models fetched with %q", c.scheme, auths[0])
 		}
 	}
 }

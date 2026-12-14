@@ -32,12 +32,13 @@ const (
 	prefixUpdate = "copilot-cli-update-"
 	stateName    = "state.json"
 
-	msgRestart  = "Copilot CLI neu starten; Modelle wählen mit /model oder --model <Provider>/<Modell-ID>, z. B. --model %s/%s."
-	msgCurrent  = "Die Copilot-CLI-Modellliste ist aktuell."
-	msgChanged  = "Copilot-Dateien wurden parallel geändert; den Vorgang erneut starten."
-	msgNoModels = "Das Gateway bietet keine Chat-Modelle an; nichts geändert."
-	msgBadToken = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
-	msgFailed   = "Copilot-CLI-Einrichtung fehlgeschlagen; providers.json und Zugriffsrechte prüfen."
+	msgRestart    = "Copilot CLI neu starten; Modelle wählen mit /model oder --model <Provider>/<Modell-ID>, z. B. --model %s/%s."
+	msgCurrent    = "Die Copilot-CLI-Modellliste ist aktuell."
+	msgChanged    = "Copilot-Dateien wurden parallel geändert; den Vorgang erneut starten."
+	msgNoModels   = "Das Gateway bietet keine Chat-Modelle an; nichts geändert."
+	msgBearerOnly = "Die Einstellung x-api-key (auth_scheme) gilt für die Copilot CLI nicht: sie sendet den Gateway-Token immer als „Authorization: Bearer“."
+	msgBadToken   = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
+	msgFailed     = "Copilot-CLI-Einrichtung fehlgeschlagen; providers.json und Zugriffsrechte prüfen."
 )
 
 type cli struct{}
@@ -154,6 +155,9 @@ func (cli) Setup(ctx context.Context, env target.Env, c target.Connection, o tar
 		return target.Result{}, targetutil.Fail(msgBadToken)
 	}
 	res, err := syncProviders(ctx, env, o, syncRequest{conn: &connection{root: root, token: c.Token}, setup: &offline})
+	if err == nil && c.Scheme != "" && c.Scheme != gatewayapi.Bearer {
+		res.Warnings = append(res.Warnings, msgBearerOnly)
+	}
 	return res, targetutil.Translate(err, msgFailed, msgFailed)
 }
 

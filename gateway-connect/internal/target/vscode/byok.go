@@ -4,6 +4,7 @@
 package vscode
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"op-ai-gateway-connect/internal/copilotcat"
@@ -29,6 +30,7 @@ const (
 
 	msgGroupsShape = "chatLanguageModels.json ist keine gültige JSONC-Liste; nichts geändert."
 	msgGroupURLs   = "Die Modelle der Gruppe OP AI Gateway nennen verschiedene oder ungültige Gateway-Adressen; gateway-connect vscode setup erneut ausführen."
+	msgBearerOnly  = "Die Einstellung x-api-key (auth_scheme) gilt für VS Code nicht: Copilot Chat sendet den Gateway-Token immer als „Authorization: Bearer“."
 	msgNotSetUp    = "VS Code hat keine Gruppe OP AI Gateway; zuerst gateway-connect vscode setup ausführen."
 )
 
@@ -244,8 +246,39 @@ func loadLocal(env target.Env, o target.Options, setup bool) (localState, error)
 	if l.settings, err = readSettings(l.p.settings); err != nil {
 		return l, err
 	}
-	l.stateSnap, l.saved, err = loadState(l.p.state)
-	return l, err
+	if l.stateSnap, l.saved, err = loadState(l.p.state); err != nil {
+		return l, err
+	}
+	if group := l.groups.gateway(); group != nil && !l.stateSnap.Exists {
+		// The state file is gone while the gateway is on: the keys that
+		// still hold what gateway-connect sets for this group are its own
+		// (their earlier values are unknown, so off removes them).
+		l.saved = switchState{mode: modeBYOK, settings: ownedEntries(l.settings, group)}
+	}
+	return l, nil
+}
+
+// ownedEntries are the entries of the managed keys that hold what
+// gateway-connect sets for the models of group.
+func ownedEntries(settings settingsDoc, group *jsonobj.Object) map[string]entry {
+	var models []copilotcat.Model
+	for _, m := range groupModels(group) {
+		if o, ok := m.(*jsonobj.Object); ok {
+			if id, _ := targetutil.Get(o, "id").(string); id != "" {
+				models = append(models, copilotcat.Model{ID: id})
+			}
+		}
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	out := map[string]entry{}
+	for key, v := range gatewaySettings(models) {
+		if cur, ok := settings.value(key); ok && jsonobj.Equal(cur, v) {
+			out[key] = entry{gateway: v}
+		}
+	}
+	return out
 }
 
 // fetchModels lists the gateway's chat models with the typed token.
@@ -284,11 +317,13 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	if err != nil {
 		return target.Result{}, err
 	}
-	current := l.groups.gateway()
-	group := gatewayGroup(current, root, models)
+	active := l.groups.gateway() != nil
+	// The group off stored still carries VS Code's apiKey reference.
+	base := cmp.Or(l.groups.gateway(), l.saved.group)
+	group := gatewayGroup(base, root, models)
 	edit := l.settings.edit()
-	entries := takeOver(edit, l.saved.settings, gatewaySettings(models), current != nil)
-	// Setup turns the gateway on: a group stored by off is replaced.
+	entries := takeOver(edit, l.saved.settings, gatewaySettings(models), active)
+	// Setup turns the gateway on: the group lives in the file again.
 	state := switchState{mode: modeBYOK, settings: entries}
 	groups, err := l.groups.withGroup(group)
 	if err != nil {
@@ -299,23 +334,34 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 		return target.Result{}, err
 	}
 	res.Warnings = append(warnings, res.Warnings...)
+	if c.Scheme != "" && c.Scheme != gatewayapi.Bearer {
+		res.Warnings = append(res.Warnings, msgBearerOnly)
+	}
 	if !o.DryRun {
-		res.Message = msgRestart + "\n" + oneTimeSteps(group)
+		// A key VS Code holds for another gateway must be entered again.
+		newKey := false
+		if base != nil {
+			oldRoot, _ := groupRoot(base)
+			newKey = oldRoot != root
+		}
+		res.Message = msgRestart + "\n" + oneTimeSteps(group, newKey)
 	}
 	return res, nil
 }
 
 // oneTimeSteps is what the user does once in VS Code: sign out of GitHub
-// Copilot and, while the group has no key, enter the token.
-func oneTimeSteps(group *jsonobj.Object) string {
-	if hasAPIKey(group) {
+// Copilot and, while the group has no key or newKey is set, enter the
+// token.
+func oneTimeSteps(group *jsonobj.Object, newKey bool) string {
+	if hasAPIKey(group) && !newKey {
 		return "Einmalig in VS Code: " + msgSignOut
 	}
 	return "Einmalig in VS Code:\n  1. " + msgSignOut + "\n  2. " + msgEnterToken
 }
 
 // Update needs the token, which VS Code keeps to itself; the CLI runs it
-// through RunWithToken.
+// through NeedsToken and RunWithToken, so a direct call fails on the
+// missing token.
 func (vscode) Update(ctx context.Context, env target.Env, o target.Options) (target.Result, error) {
 	return vscode{}.RunWithToken(ctx, env, target.ActionUpdate, "", o)
 }
@@ -375,6 +421,8 @@ func update(ctx context.Context, env target.Env, token string, o target.Options)
 		state.settings = retarget(state.settings, gatewaySettings(models))
 	} else {
 		state.settings = follow(edit, state.settings, gatewaySettings(models))
+		// The group is in the file; a copy left from an earlier off is stale.
+		state.group = nil
 		if groups, err = l.groups.withGroup(group); err != nil {
 			return target.Result{}, err
 		}

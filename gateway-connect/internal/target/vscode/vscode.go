@@ -176,14 +176,18 @@ func (vscode) PreflightSetup(_ context.Context, env target.Env, rawURL string, o
 	return err
 }
 
-// PreflightToken rejects an update that cannot run (no gateway set up,
-// unreadable files) before the token prompt.
-func (vscode) PreflightToken(_ context.Context, env target.Env, _ target.Action, o target.Options) error {
+// NeedsToken: update always needs the token (VS Code keeps it to itself);
+// it is rejected before the prompt when there is no gateway group to
+// refresh or a file cannot be read. On and off never need it.
+func (vscode) NeedsToken(_ context.Context, env target.Env, a target.Action, o target.Options) (bool, error) {
+	if a != target.ActionUpdate {
+		return false, nil
+	}
 	if err := rejectModeFlag(o); err != nil {
-		return err
+		return false, err
 	}
 	_, err := loadUpdate(env, o)
-	return targetutil.Translate(err, msgFailed, msgFailed)
+	return true, targetutil.Translate(err, msgFailed, msgFailed)
 }
 
 // validToken accepts a non-empty printable-ASCII token without surrounding
@@ -203,7 +207,8 @@ func validToken(token string) bool {
 // Status: Installed when the user directory exists or the code CLI is
 // found; Active when chatLanguageModels.json holds the gateway group;
 // Configured also when off stored it. Detail names the mode, the gateway
-// and the number of models. It never fails.
+// and the number of models; Warnings name a broken switch state and,
+// while active, a key VS Code does not hold yet. It never fails.
 func (vscode) Status(_ context.Context, env target.Env, o target.Options) target.Status {
 	p, err := locate(env, o)
 	if err != nil || !isDir(p.userDir) && (o.Extra[flagUserDir] != "" || p.cli == "") {
@@ -215,10 +220,13 @@ func (vscode) Status(_ context.Context, env target.Env, o target.Options) target
 		return st
 	}
 	_, saved, stateErr := loadState(p.state)
+	if stateErr != nil {
+		st.Warnings = append(st.Warnings, msgBrokenState)
+	}
 	group := groups.gateway()
 	st.Active = group != nil
 	if !st.Active {
-		if stateErr != nil || saved.group == nil {
+		if saved.group == nil {
 			return st
 		}
 		group = saved.group
@@ -229,10 +237,7 @@ func (vscode) Status(_ context.Context, env target.Env, o target.Options) target
 		gateway = gwurl.ClaudeDisplayName(root)
 	}
 	st.Detail = targetutil.JoinDetail("Modus BYOK", gateway, strconv.Itoa(modelCount(group))+" Modelle")
-	switch {
-	case st.Active && stateErr != nil:
-		st.Warnings = append(st.Warnings, msgBrokenState)
-	case st.Active && !hasAPIKey(group):
+	if st.Active && !hasAPIKey(group) {
 		st.Warnings = append(st.Warnings, msgKeyMissing)
 	}
 	return st

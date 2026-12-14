@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway-connect/internal/fsx"
+	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/jsonobj"
 	"op-ai-gateway-connect/internal/target"
 	"os"
@@ -582,5 +583,23 @@ func TestFlagPathsOverrideEnvironment(t *testing.T) {
 	res := setup(t, env, g, o)
 	if !reflect.DeepEqual(res.Changed, []string{filepath.Join(dir, "flag.json"), defaultStatePath(env)}) || !strings.HasPrefix(res.BackupDir, filepath.Join(dir, "bk")) {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestSetupNotesTheBearerScheme(t *testing.T) {
+	for _, c := range []struct {
+		scheme gatewayapi.AuthScheme
+		note   bool
+	}{{"", false}, {gatewayapi.Bearer, false}, {gatewayapi.XAPIKey, true}} {
+		g := newGateway(t, threeWires())
+		env := testEnv(t, nil)
+		res, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: testToken, Scheme: c.scheme}, withOffline(opts(false), ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		noted := slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Authorization: Bearer") })
+		if noted != c.note {
+			t.Errorf("scheme %q: warnings = %v", c.scheme, res.Warnings)
+		}
 	}
 }

@@ -268,12 +268,17 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 		res target.Result
 		err error
 	)
-	ta, tokenActor := t.(target.TokenActor)
+	needToken, err := needsToken(ctx, d, t, a, o)
+	if err != nil {
+		return err
+	}
 	switch {
 	case a == target.ActionSetup:
 		res, err = runSetup(ctx, d, t, g, o)
-	case tokenActor && t.NeedsCredentials(a, o):
-		res, err = runWithToken(ctx, d, ta, a, o)
+	case needToken:
+		res, err = withTokenRetries(ctx, d, func(token string) (target.Result, error) {
+			return t.(target.TokenActor).RunWithToken(ctx, d.Env, a, token, o)
+		})
 	case a == target.ActionOn:
 		res, err = t.Switch(ctx, d.Env, true, o)
 	case a == target.ActionOff:
@@ -386,15 +391,15 @@ func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root st
 	})
 }
 
-// runWithToken runs an action other than setup that needs the token: the
-// target's preflight first, then the token prompt with retries.
-func runWithToken(ctx context.Context, d Deps, t target.TokenActor, a target.Action, o target.Options) (target.Result, error) {
-	if err := t.PreflightToken(ctx, d.Env, a, o); err != nil {
-		return target.Result{}, err
+// needsToken reports whether an action other than setup needs the token:
+// the target may need it (NeedsCredentials) and, being a TokenActor, needs
+// it now. A TokenActor's rejection comes before any prompt.
+func needsToken(ctx context.Context, d Deps, t target.Target, a target.Action, o target.Options) (bool, error) {
+	ta, ok := t.(target.TokenActor)
+	if a == target.ActionSetup || !ok || !t.NeedsCredentials(a, o) {
+		return false, nil
 	}
-	return withTokenRetries(ctx, d, func(token string) (target.Result, error) {
-		return t.RunWithToken(ctx, d.Env, a, token, o)
-	})
+	return ta.NeedsToken(ctx, d.Env, a, o)
 }
 
 // withTokenRetries prompts for the token and runs run with it, asking

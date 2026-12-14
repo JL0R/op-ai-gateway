@@ -40,8 +40,11 @@ type Target struct {
 	// TokenActions are the actions besides setup that need the token; the
 	// CLI runs them through RunWithToken.
 	TokenActions []target.Action
-	// TokenPreflightErr is returned by PreflightToken.
-	TokenPreflightErr error
+	// TokenNotNeeded are TokenActions for which NeedsToken reports that
+	// the token is not needed this time.
+	TokenNotNeeded []target.Action
+	// NeedsTokenErr is returned by NeedsToken.
+	NeedsTokenErr error
 	// TokenErrs are returned by successive RunWithToken calls.
 	TokenErrs []error
 
@@ -84,9 +87,9 @@ func (f *Target) NeedsCredentials(a target.Action, _ target.Options) bool {
 	return f.NeedsCreds && a == target.ActionSetup || slices.Contains(f.TokenActions, a)
 }
 
-// PreflightToken implements target.TokenActor.
-func (f *Target) PreflightToken(context.Context, target.Env, target.Action, target.Options) error {
-	return f.TokenPreflightErr
+// NeedsToken implements target.TokenActor.
+func (f *Target) NeedsToken(_ context.Context, _ target.Env, a target.Action, _ target.Options) (bool, error) {
+	return !slices.Contains(f.TokenNotNeeded, a), f.NeedsTokenErr
 }
 
 // RunWithToken implements target.TokenActor.

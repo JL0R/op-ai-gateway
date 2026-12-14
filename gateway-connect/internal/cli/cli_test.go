@@ -593,7 +593,7 @@ func TestRunUpdatePromptsForTheTokenWhenTheTargetNeedsIt(t *testing.T) {
 func TestRunTokenPreflightFailsBeforeThePrompt(t *testing.T) {
 	f := newFake()
 	f.TokenActions = []target.Action{target.ActionUpdate}
-	f.TokenPreflightErr = userError("Zuerst setup ausführen.")
+	f.NeedsTokenErr = userError("Zuerst setup ausführen.")
 	r := newRig(t, secret+"\r", f)
 	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 1 {
 		t.Fatalf("code %d", code)
@@ -611,5 +611,23 @@ func TestRunUpdateWithoutTokenNeedCallsUpdate(t *testing.T) {
 	}
 	if len(f.Calls) != 1 || f.Calls[0].Method != "Update" {
 		t.Fatalf("calls %+v", f.Calls)
+	}
+}
+
+func TestRunSkipsTheTokenPromptWhenTheTargetNeedsNoTokenThisTime(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionOn, target.ActionUpdate}
+	f.TokenNotNeeded = []target.Action{target.ActionOn, target.ActionUpdate}
+	r := newRig(t, "", f)
+	for _, args := range [][]string{{"claude-code", "on"}, {"claude-code", "update"}} {
+		if code := Run(context.Background(), args, r.deps); code != 0 {
+			t.Fatalf("%v: code %d err %q", args, code, r.errw.String())
+		}
+	}
+	if len(f.Calls) != 2 || f.Calls[0].Method != "Switch" || !f.Calls[0].On || f.Calls[1].Method != "Update" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if strings.Contains(r.out.String(), "Gateway-Token") {
+		t.Fatalf("token prompted: %q", r.out.String())
 	}
 }
