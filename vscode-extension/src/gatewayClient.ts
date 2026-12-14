@@ -132,3 +132,19 @@ function toModel(row: Row, id: string, wire: Wire): GatewayModel {
   }
   return model;
 }
+
+const MAX_ERROR_LENGTH = 500;
+
+/** The gateway's error message of a failed response, else the HTTP status. */
+export async function errorText(res: Response): Promise<string> {
+  let message = '';
+  try {
+    const payload = asRecord(JSON.parse(await res.text()));
+    const str = (v: unknown) => (typeof v === 'string' ? v : '');
+    message = str(payload.error) || str(asRecord(payload.error).message) || str(payload.message);
+  } catch {
+    // not JSON: fall back to the status
+  }
+  if (message) return message.slice(0, MAX_ERROR_LENGTH);
+  return `Gateway answered HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+}

@@ -13,7 +13,7 @@ import {
 import { GatewayClient, type GatewayModel } from './gatewayClient';
 import { DIRECT_COPILOT_WARNING, createDirectCopilotGuard } from './guard';
 import { GatewayChatProvider, type PartClasses } from './provider';
-import { runSelfUpdate } from './selfUpdate';
+import { type InstalledBuild, runSelfUpdate } from './selfUpdate';
 import { StatusBar } from './status';
 import { createWarningReporter } from './warnings';
 
@@ -21,6 +21,7 @@ const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const SIGN_IN_ACTION = 'OP AI Gateway: Sign in';
 const RELOAD_ACTION = 'Neu laden';
+const EXTENSION_ID = 'op-ai-gateway.op-ai-gateway';
 
 // Part classes newer than the @types/vscode floor are looked up at runtime;
 // without them data parts and thinking are dropped.
@@ -54,15 +55,17 @@ export function activate(context: vscode.ExtensionContext): void {
   >;
 
   let signInOffered = false;
-  const offerSignIn = (): void => {
+  const offerSignIn = (reason: 'signedOut' | 'rejected'): void => {
     if (signInOffered) return;
     signInOffered = true;
-    void vscode.window
-      .showErrorMessage('OP AI Gateway rejected the request: sign in again.', SIGN_IN_ACTION)
-      .then((pick) => {
-        signInOffered = false;
-        if (pick === SIGN_IN_ACTION) void vscode.commands.executeCommand('opAiGateway.signIn');
-      });
+    const message =
+      reason === 'signedOut'
+        ? 'Not signed in to OP AI Gateway.'
+        : 'OP AI Gateway rejected the token: sign in again.';
+    void vscode.window.showErrorMessage(message, SIGN_IN_ACTION).then((pick) => {
+      signInOffered = false;
+      if (pick === SIGN_IN_ACTION) void vscode.commands.executeCommand('opAiGateway.signIn');
+    });
   };
 
   const provider = new GatewayChatProvider({
@@ -129,16 +132,20 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  let installedVersion = String(context.extension.packageJSON.version ?? '');
+  let currentVersion = String(context.extension.packageJSON.version ?? '');
+  // The build installed this session: not offered again before a reload, even
+  // when the VSIX's own version differs from the gateway's manifest.
+  let installed: InstalledBuild | undefined;
   let updating = false;
   const selfUpdate = async (): Promise<void> => {
     if (updating) return;
     if (!vscode.workspace.getConfiguration('opAiGateway').get<boolean>('autoUpdate', true)) return;
-    const creds = await loadCredentials(secrets, state);
-    if (!creds) return;
     updating = true;
+    let result: InstalledBuild | undefined;
     try {
-      const result = await runSelfUpdate(new GatewayClient(creds), installedVersion, {
+      const creds = await loadCredentials(secrets, state);
+      if (!creds) return;
+      result = await runSelfUpdate(new GatewayClient(creds), currentVersion, {
         install: (path) =>
           Promise.resolve(
             vscode.commands.executeCommand(
@@ -146,23 +153,27 @@ export function activate(context: vscode.ExtensionContext): void {
               vscode.Uri.file(path),
             ),
           ),
+        skip: installed,
         log: (m) => out.appendLine(m),
       });
-      if (!result) return;
-      installedVersion = result.version;
-      out.appendLine(`Installed version ${result.version} from the gateway.`);
-      const pick = await vscode.window.showInformationMessage(
-        `OP AI Gateway wurde auf Version ${result.version} aktualisiert.`,
-        RELOAD_ACTION,
-      );
-      if (pick === RELOAD_ACTION) {
-        await vscode.commands.executeCommand('workbench.action.reloadWindow');
-      }
     } catch (e) {
       // runSelfUpdate logs its own failures; this catches the VS Code calls around it.
       out.appendLine(`Self-update failed: ${e instanceof Error ? e.message : 'unknown error'}`);
     } finally {
+      // Settled before the notification below, which may never be answered.
       updating = false;
+    }
+    if (!result) return;
+    installed = result;
+    const reported: unknown = vscode.extensions.getExtension(EXTENSION_ID)?.packageJSON?.version;
+    currentVersion = typeof reported === 'string' && reported ? reported : result.version;
+    out.appendLine(`Installed version ${result.version} from the gateway.`);
+    const pick = await vscode.window.showInformationMessage(
+      `OP AI Gateway wurde auf Version ${result.version} aktualisiert.`,
+      RELOAD_ACTION,
+    );
+    if (pick === RELOAD_ACTION) {
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
     }
   };
 

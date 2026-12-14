@@ -4,7 +4,7 @@
 // The language-model chat provider. Only types come from `vscode`: the part
 // classes, roles and UI hooks are injected so the mapping runs under vitest.
 import type * as vscode from 'vscode';
-import type { GatewayClient, GatewayModel, Wire } from './gatewayClient';
+import { type GatewayClient, type GatewayModel, type Wire, errorText } from './gatewayClient';
 import {
   type ChatTurn,
   type OutEvent,
@@ -77,8 +77,8 @@ export interface ProviderDeps {
   roles: Roles;
   /** A client for the stored credentials, undefined when signed out. */
   client(): Promise<GatewayClient | undefined>;
-  /** Offers the sign-in (401 or signed out); must not block. */
-  onUnauthorized(): void;
+  /** Offers the sign-in: signed out, or the gateway answered 401. Must not block. */
+  onUnauthorized(reason: 'signedOut' | 'rejected'): void;
   onDidChange: vscode.Event<void>;
 }
 
@@ -148,7 +148,7 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
     if (!model) throw new Error(`OP AI Gateway does not offer the model ${info.id}.`);
     const client = await this.deps.client();
     if (!client) {
-      this.deps.onUnauthorized();
+      this.deps.onUnauthorized('signedOut');
       throw new Error('Not signed in to OP AI Gateway.');
     }
     if (token.isCancellationRequested) return;
@@ -180,7 +180,7 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
       }
       if (!res.ok) {
         const message = client.redact(await errorText(res));
-        if (res.status === 401) this.deps.onUnauthorized();
+        if (res.status === 401) this.deps.onUnauthorized('rejected');
         throw new Error(message);
       }
       if (!res.body) throw new Error('Gateway sent an empty response.');
@@ -312,24 +312,6 @@ function partChars(p: unknown, parts: PartClasses): number {
     return (Array.isArray(p.value) ? p.value.join('') : p.value).length;
   }
   return 0;
-}
-
-const MAX_ERROR_LENGTH = 500;
-
-/** The gateway's error message of a failed response, else the HTTP status. */
-async function errorText(res: Response): Promise<string> {
-  let message = '';
-  try {
-    const payload = asObject(JSON.parse(await res.text()));
-    message =
-      asString(payload.error) ||
-      asString(asObject(payload.error).message) ||
-      asString(payload.message);
-  } catch {
-    // not JSON: fall back to the status
-  }
-  if (message) return message.slice(0, MAX_ERROR_LENGTH);
-  return `Gateway answered HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
 }
 
 /** Splits a UTF-8 byte stream into lines; a trailing CR is dropped. */

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { GatewayClient } from './gatewayClient';
+import { type GatewayClient, errorText } from './gatewayClient';
 import { asObject, asString } from './wires/common';
 
 export const MANIFEST_PATH = '/api/connect/v1/download/vscode-extension.json';
@@ -21,6 +21,13 @@ export interface UpdateOptions {
   install(vsixPath: string): Promise<unknown>;
   /** Directory for the download; os.tmpdir() by default. */
   tmpDir?: string;
+  /** A build installed earlier: skipped while the manifest still names it. */
+  skip?: InstalledBuild;
+}
+
+export interface InstalledBuild {
+  version: string;
+  sha256: string;
 }
 
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -32,21 +39,21 @@ async function get(client: Client, path: string, what: string): Promise<Response
   } catch {
     throw new Error('Gateway unreachable');
   }
-  if (!res.ok) throw new Error(`${what}: gateway answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`${what}: ${await errorText(res)}`);
   return res;
 }
 
 /**
  * Installs the gateway's extension build when its version differs from
- * `currentVersion`. Returns the installed version, undefined when there was
- * nothing to do. Throws on any failure, a checksum mismatch included; the
- * downloaded file never outlives the call.
+ * `currentVersion` and it is not `opts.skip`. Returns the installed build,
+ * undefined when there was nothing to do. Throws on any failure, a checksum
+ * mismatch included; the downloaded file never outlives the call.
  */
 export async function checkForUpdate(
   client: Client,
   currentVersion: string,
   opts: UpdateOptions,
-): Promise<{ version: string } | undefined> {
+): Promise<InstalledBuild | undefined> {
   const manifestRes = await get(client, MANIFEST_PATH, 'Update check failed');
   let manifest: Record<string, unknown>;
   try {
@@ -60,6 +67,9 @@ export async function checkForUpdate(
     throw new Error('Update check failed: incomplete version information');
   }
   if (version === currentVersion) return undefined;
+  if (opts.skip && opts.skip.version === version && opts.skip.sha256.toLowerCase() === expected) {
+    return undefined;
+  }
 
   const download = await get(client, DOWNLOAD_PATH, 'Update download failed');
   const header = (download.headers.get(CHECKSUM_HEADER) ?? '').trim().toLowerCase();
@@ -79,7 +89,7 @@ export async function checkForUpdate(
   } finally {
     await unlink(path).catch(() => {});
   }
-  return { version };
+  return { version, sha256: expected };
 }
 
 /**
@@ -90,7 +100,7 @@ export async function runSelfUpdate(
   client: Pick<GatewayClient, 'request' | 'redact'>,
   currentVersion: string,
   opts: UpdateOptions & { log(message: string): void },
-): Promise<{ version: string } | undefined> {
+): Promise<InstalledBuild | undefined> {
   try {
     return await checkForUpdate(client, currentVersion, opts);
   } catch (e) {

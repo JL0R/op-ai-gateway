@@ -311,19 +311,23 @@ describe('GatewayChatProvider response', () => {
     const { f } = sse(fixture('messages-stream.sse'));
     const { provider } = setup(f, [model({ id: 'claude', wire: 'messages' })]);
     const reported = await run(provider, 'claude', [{ role: 1, content: [new Text('q')] }]);
-    expect(reported.length).toBeGreaterThan(0);
-    const kinds = reported.map((p) => (p as object).constructor.name);
-    expect(kinds).toContain('Text');
-    expect(kinds).toContain('ToolCall');
-    expect(kinds).toContain('Thinking');
-    const signed = reported.filter(
-      (p): p is Thinking => p instanceof Thinking && p.metadata?.signature !== undefined,
-    );
-    expect(signed).toHaveLength(1);
-    expect(signed[0].value).toBe('');
-    const call = reported.find((p): p is ToolCall => p instanceof ToolCall);
-    expect(call?.callId).toBeTruthy();
-    expect(call?.input).toBeTypeOf('object');
+    expect(reported).toEqual([
+      new Thinking('Let me ', undefined, undefined),
+      new Thinking('read the file.', undefined, undefined),
+      new Thinking('', undefined, { signature: 'sig-abc==' }),
+      new Text('Reading '),
+      new Text('hello.txt'),
+      new ToolCall('toolu_1', 'view', { path: '/tmp/work/hello.txt' }),
+    ]);
+    // toEqual ignores classes; check them in order too.
+    expect(reported.map((p) => (p as object).constructor.name)).toEqual([
+      'Thinking',
+      'Thinking',
+      'Thinking',
+      'Text',
+      'Text',
+      'ToolCall',
+    ]);
   });
 
   it('drops thinking silently when the API has no thinking part', async () => {
@@ -391,6 +395,7 @@ describe('GatewayChatProvider response', () => {
       (e: Error) => e,
     );
     expect(signIn).toHaveBeenCalledTimes(1);
+    expect(signIn).toHaveBeenCalledWith('rejected');
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain('bad token');
     expect((err as Error).message).not.toContain(TOKEN);
@@ -432,6 +437,7 @@ describe('GatewayChatProvider response', () => {
       run(provider, 'claude', [{ role: 1, content: [new Text('q')] }]),
     ).rejects.toThrow();
     expect(signIn).toHaveBeenCalledTimes(1);
+    expect(signIn).toHaveBeenCalledWith('signedOut');
     expect(calls).toHaveLength(0);
   });
 

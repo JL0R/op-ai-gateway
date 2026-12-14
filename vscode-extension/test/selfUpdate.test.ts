@@ -33,22 +33,31 @@ function gateway(
     bytes?: Uint8Array;
     header?: string | null;
     downloadStatus?: number;
+    /** Body and status text of a non-2xx answer. */
+    errorBody?: string;
+    statusText?: string;
   } = {},
 ) {
   const calls: Call[] = [];
   const f = (async (url: string, init: Call['init']) => {
     calls.push({ url, init });
     if (url.endsWith(MANIFEST_PATH)) {
+      const status = opts.manifestStatus ?? 200;
       return new Response(
-        JSON.stringify(opts.manifest ?? { version: '0.3.0', sha256: SHA, size: VSIX.length }),
-        { status: opts.manifestStatus ?? 200 },
+        status !== 200 && opts.errorBody !== undefined
+          ? opts.errorBody
+          : JSON.stringify(opts.manifest ?? { version: '0.3.0', sha256: SHA, size: VSIX.length }),
+        { status, statusText: opts.statusText },
       );
     }
     if (url.endsWith(DOWNLOAD_PATH)) {
       const headers: Record<string, string> = {};
       const h = opts.header === undefined ? SHA : opts.header;
       if (h !== null) headers['X-Checksum-SHA256'] = h;
-      return new Response(opts.bytes ?? VSIX, { status: opts.downloadStatus ?? 200, headers });
+      const status = opts.downloadStatus ?? 200;
+      const body =
+        status !== 200 && opts.errorBody !== undefined ? opts.errorBody : (opts.bytes ?? VSIX);
+      return new Response(body, { status, statusText: opts.statusText, headers });
     }
     return new Response('not found', { status: 404 });
   }) as unknown as typeof fetch;
@@ -73,6 +82,7 @@ describe('checkForUpdate', () => {
     });
     expect(await checkForUpdate(client, '0.2.0', { install, tmpDir: dir })).toEqual({
       version: '0.3.0',
+      sha256: SHA,
     });
     expect(calls.map((c) => c.url)).toEqual([
       `https://gw${MANIFEST_PATH}`,
@@ -88,6 +98,34 @@ describe('checkForUpdate', () => {
     if (process.platform !== 'win32') expect(seen?.mode).toBe(0o600);
     expect(new Uint8Array(seen!.bytes)).toEqual(VSIX);
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('skips the manifest version and checksum installed earlier this session', async () => {
+    const { calls, client } = gateway();
+    const install = vi.fn();
+    expect(
+      await checkForUpdate(client, '0.2.0', {
+        install,
+        tmpDir: dir,
+        skip: { version: '0.3.0', sha256: SHA },
+      }),
+    ).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it('installs a rebuilt VSIX of the same version (new checksum)', async () => {
+    const { client } = gateway();
+    const install = vi.fn();
+    const old = createHash('sha256').update('old build').digest('hex');
+    expect(
+      await checkForUpdate(client, '0.2.0', {
+        install,
+        tmpDir: dir,
+        skip: { version: '0.3.0', sha256: old },
+      }),
+    ).toEqual({ version: '0.3.0', sha256: SHA });
+    expect(install).toHaveBeenCalledTimes(1);
   });
 
   it('rejects a download whose checksum differs from the manifest', async () => {
@@ -127,6 +165,7 @@ describe('checkForUpdate', () => {
     const install = vi.fn();
     expect(await checkForUpdate(client, '0.2.0', { install, tmpDir: dir })).toEqual({
       version: '0.3.0',
+      sha256: SHA,
     });
   });
 
@@ -172,11 +211,29 @@ describe('runSelfUpdate', () => {
     }
   });
 
+  it('redacts a token the gateway reflects in an error answer', async () => {
+    const reflected = [
+      { manifestStatus: 500, errorBody: JSON.stringify({ error: { message: `denied ${TOKEN}` } }) },
+      { downloadStatus: 403, errorBody: JSON.stringify({ message: `denied ${TOKEN}` }) },
+      { manifestStatus: 502, errorBody: '<html>', statusText: `denied ${TOKEN}` },
+    ];
+    for (const opts of reflected) {
+      const log = vi.fn();
+      const { client } = gateway(opts);
+      await runSelfUpdate(client, '0.2.0', { install: vi.fn(), tmpDir: dir, log });
+      expect(log).toHaveBeenCalledTimes(1);
+      const [line] = log.mock.calls[0];
+      expect(line).toContain('denied ***');
+      expect(line).not.toContain(TOKEN);
+    }
+  });
+
   it('returns the installed version', async () => {
     const { client } = gateway();
     const log = vi.fn();
     expect(await runSelfUpdate(client, '0.2.0', { install: vi.fn(), tmpDir: dir, log })).toEqual({
       version: '0.3.0',
+      sha256: SHA,
     });
   });
 });
