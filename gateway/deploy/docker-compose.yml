@@ -104,11 +104,15 @@ services:
       - "8080"
     restart: unless-stopped
 
-  # One-shot agent cross-compiler. Populates the agent-bin volume with the
-  # server-agent binaries + manifest.json for the portal/curl download feature.
-  # Gated by BUILD_AGENTS (default false in .env): false → instant no-op that keeps
-  # the last build (fast deploy); true → rebuilds all targets (slow). To ship a new
-  # agent: `docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d`.
+  # One-shot agent cross-compiler. Populates the agent-bin volume for the portal/curl
+  # download feature: the server-agent binaries + manifest.json at the top, the
+  # gateway-connect binaries + manifest.json under connect/, and the VS Code extension
+  # VSIX + manifest.json under vscode/. Gated by BUILD_AGENTS (default false in .env):
+  # false → instant no-op that keeps the last build (fast deploy); true → rebuilds all
+  # targets (slow). The Go sources and the VSIX are baked into the image at image build
+  # time (the VSIX is packaged in a Node stage), so a new agent, gateway-connect or
+  # extension needs an image rebuild, not only BUILD_AGENTS=true:
+  # `docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d`.
   agent-builder:
     build:
       context: ../..
@@ -194,7 +198,8 @@ services:
 volumes:
   gwdata: {}
   pgdata: {}
-  # Holds the cross-compiled server-agent binaries + manifest.json (written by
+  # Holds the cross-compiled server-agent binaries + manifest.json, the gateway-connect
+  # binaries under connect/ and the VS Code extension VSIX under vscode/ (written by
   # agent-builder, served read-only by backend). Persistent so a BUILD_AGENTS=false
   # deploy reuses the previous build.
   agent-bin: {}
