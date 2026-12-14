@@ -16794,7 +16794,11 @@ not say.
     from a reference into its own secret storage that its model-management UI creates; a written
     key is ignored. So gateway-connect never writes the key: setup tells the user to enter the
     token once in VS Code, `status` warns while the group has no key reference, and `update` asks
-    for the token to read the model list and keeps it nowhere.
+    for the token to read the model list and keeps it nowhere. The key is entered by right-clicking
+    any OP AI Gateway model in "Chat: Manage Language Models" and choosing "Update API Key" (it
+    applies to the whole group); the group's own header row, with its key entry, is shown only
+    while more than one group exists, which after signing out of GitHub Copilot is usually not
+    the case.
   - **Extension** downloads the OP AI Gateway extension from the gateway with the token, installs
     it with `code --install-extension` and hands it the token through a one-time handoff file
     (below). The extension then keeps its model list and itself current, so `update` has nothing

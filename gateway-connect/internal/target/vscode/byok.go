@@ -30,8 +30,13 @@ const (
 
 	msgGroupsShape = "chatLanguageModels.json ist keine gültige JSONC-Liste; nichts geändert."
 	msgGroupURLs   = "Die Modelle der Gruppe OP AI Gateway nennen verschiedene oder ungültige Gateway-Adressen; gateway-connect vscode setup erneut ausführen."
-	msgBearerOnly  = "Die Einstellung x-api-key (auth_scheme) gilt für VS Code nicht: Copilot Chat sendet den Gateway-Token immer als „Authorization: Bearer“."
-	msgNotSetUp    = "VS Code hat keine Gruppe OP AI Gateway; zuerst gateway-connect vscode setup ausführen."
+	// gateway-connect.json's auth_scheme chooses the header in neither mode:
+	// in BYOK mode Copilot Chat picks it per model (VS Code reserves
+	// Authorization, so no setting can add one), and the extension always
+	// sends a bearer.
+	msgSchemeBYOK      = "Die Einstellung x-api-key (auth_scheme) gilt für VS Code nicht: Copilot Chat wählt den Header selbst und sendet den Gateway-Token für ein Messages-Modell als „x-api-key“, für jedes andere als „Authorization: Bearer“."
+	msgSchemeExtension = "Die Einstellung x-api-key (auth_scheme) gilt für VS Code nicht: die Erweiterung OP AI Gateway sendet den Gateway-Token immer als „Authorization: Bearer“."
+	msgNotSetUp        = "VS Code hat keine Gruppe OP AI Gateway; zuerst gateway-connect vscode setup ausführen."
 )
 
 // wireAPI maps a wire to VS Code's apiType and the gateway path.
@@ -346,7 +351,11 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 	}
 	res.Warnings = append(warnings, res.Warnings...)
 	if c.Scheme != "" && c.Scheme != gatewayapi.Bearer {
-		res.Warnings = append(res.Warnings, msgBearerOnly)
+		if mode == modeExtension {
+			res.Warnings = append(res.Warnings, msgSchemeExtension)
+		} else {
+			res.Warnings = append(res.Warnings, msgSchemeBYOK)
+		}
 	}
 	return res, nil
 }

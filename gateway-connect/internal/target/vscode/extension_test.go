@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"op-ai-gateway-connect/internal/gatewayapi"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/vscodecfg"
 	"os"
@@ -259,7 +260,7 @@ func TestExtensionSetupInstallsAndWritesHandoff(t *testing.T) {
 			t.Errorf("message lacks %q:\n%s", want, res.Message)
 		}
 	}
-	if strings.Contains(res.Message, "API-Schlüssel") {
+	if strings.Contains(res.Message, "Update API Key") || strings.Contains(res.Message, "API-Schlüssel") {
 		t.Errorf("message asks for an API key:\n%s", res.Message)
 	}
 	if !slices.Contains(res.Changed, f.handoffPath()) {
@@ -437,7 +438,7 @@ func TestSwitchExtensionToByokUninstalls(t *testing.T) {
 	if ours := f.ours(t); !reflect.DeepEqual(ours, want) {
 		t.Fatalf("group = %v", ours)
 	}
-	if strings.Contains(res.Message, "API-Schlüssel") {
+	if strings.Contains(res.Message, "Update API Key") {
 		t.Errorf("setup asks for a key VS Code already holds:\n%s", res.Message)
 	}
 	f.wantSetting(t, "chat.utilityModel", "customendpoint/gpt-x-mini")
@@ -740,5 +741,31 @@ func TestFailedWriteAfterUninstallSaysRerunCompletes(t *testing.T) {
 	}
 	if _, err := os.Stat(f.handoffPath()); !os.IsNotExist(err) {
 		t.Errorf("handoff kept: %v", err)
+	}
+}
+
+// TestExtensionSetupNotesTheAuthSchemeDoesNotApply: in Extension mode the
+// extension sends the bearer on every wire, so a configured x-api-key scheme
+// gets a note that says so, not the BYOK one about Copilot Chat's per-model
+// choice.
+func TestExtensionSetupNotesTheAuthSchemeDoesNotApply(t *testing.T) {
+	newFakeCLI(t)
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	res, err := New().Setup(context.Background(), f.env, target.Connection{Root: g.url, Token: testToken, Scheme: gatewayapi.XAPIKey}, f.extOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := schemeNotes(res.Warnings)
+	if len(notes) != 1 {
+		t.Fatalf("warnings = %v", res.Warnings)
+	}
+	for _, want := range []string{"Erweiterung OP AI Gateway", "„Authorization: Bearer“"} {
+		if !strings.Contains(notes[0], want) {
+			t.Errorf("note lacks %q: %s", want, notes[0])
+		}
+	}
+	if strings.Contains(notes[0], "Copilot Chat") {
+		t.Errorf("extension note speaks of Copilot Chat's header choice: %s", notes[0])
 	}
 }

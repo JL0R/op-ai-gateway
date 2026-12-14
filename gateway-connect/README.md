@@ -203,8 +203,13 @@ Optionen je Anwendung (vollständige Liste: `gateway-connect --help`):
 | `copilot-app` | keine |
 
 `--auth-scheme` ist `bearer` (Standard, richtig für dieses Gateway) oder
-`x-api-key` (für andere Gateways). Die Copilot-Programme senden den Token
-immer als `Authorization: Bearer`.
+`x-api-key` (für andere Gateways). Für die Copilot-Programme gilt die
+Einstellung nicht, sie wählen den Header selbst: Die Copilot CLI und die
+VS-Code-Erweiterung senden den Token immer als `Authorization: Bearer`,
+Copilot Chat im BYOK-Modus für ein Messages-Modell als `x-api-key` und für
+jedes andere als `Authorization: Bearer`. Das Gateway nimmt `x-api-key` auf
+seinen Anthropic-Routen (`/v1/messages` und verwandte) an, wenn kein
+`Authorization`-Header mitkommt.
 
 Fehlt bei `setup` die Wahl `--offline` (Copilot CLI) bzw. `--mode` (VS Code),
 fragt das Programm sie vor Adresse und Token im Menü ab; ohne interaktives
@@ -354,7 +359,12 @@ immer nur eine aktiv, damit kein Modell doppelt erscheint.
   Übersetzung bedient. VS Code nimmt den Schlüssel einer solchen Gruppe nur
   aus seinem eigenen Geheimspeicher an; `gateway-connect` schreibt ihn daher
   **nicht**. Den Token einmal in VS Code eintragen: Befehl
-  **„Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel**.
+  **„Chat: Manage Language Models“** (deutsche Oberfläche: „Chat:
+  Sprachmodelle verwalten“) öffnen, ein beliebiges Modell der Gruppe
+  OP AI Gateway mit der rechten Maustaste anklicken und **„Update API Key“**
+  wählen; der Schlüssel gilt für die ganze Gruppe. (Die Kopfzeile der Gruppe
+  mit dem Zahnrad zeigt VS Code nur, solange es mehr als eine Gruppe gibt,
+  nach dem Abmelden von GitHub Copilot also meist nicht.)
   `status` warnt, solange er fehlt. `update` fragt den Token jedes Mal ab, um
   die Modellliste zu lesen, und speichert ihn nirgends.
 - **Extension** (`--mode extension`): `gateway-connect` lädt die

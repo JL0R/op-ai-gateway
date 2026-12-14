@@ -57,8 +57,11 @@ const (
 	msgStoredUpdated = "Die gespeicherte Gateway-Modellliste wurde aktualisiert; sie gilt nach gateway-connect vscode on."
 	msgRestart       = "VS Code neu starten; die Gateway-Modelle stehen in der Chat-Modellauswahl unter OP AI Gateway."
 	msgSignOut       = "Über das Konten-Menü (Personensymbol unten links) von GitHub Copilot abmelden; sonst kann Copilot Chat weiter GitHub statt des Gateways nutzen."
-	msgEnterToken    = "Den Gateway-Token einmal in VS Code eingeben: Befehl „Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel. gateway-connect speichert ihn nicht."
-	msgKeyMissing    = "In VS Code ist für OP AI Gateway noch kein API-Schlüssel eingetragen: Befehl „Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel."
+	// The key is entered through a model's context menu: VS Code shows the
+	// group's own row (with the gear) only while more than one group exists,
+	// which after signing out of GitHub Copilot is usually not the case.
+	msgEnterToken = "Den Gateway-Token einmal in VS Code eingeben: Befehl „Chat: Manage Language Models“ (deutsche Oberfläche: „Chat: Sprachmodelle verwalten“) öffnen, ein beliebiges Modell der Gruppe OP AI Gateway mit der rechten Maustaste anklicken und „Update API Key“ wählen; der Schlüssel gilt für die ganze Gruppe. gateway-connect speichert ihn nicht."
+	msgKeyMissing = "In VS Code ist für OP AI Gateway noch kein API-Schlüssel eingetragen: im Befehl „Chat: Manage Language Models“ (deutsche Oberfläche: „Chat: Sprachmodelle verwalten“) ein Modell der Gruppe OP AI Gateway mit der rechten Maustaste anklicken und „Update API Key“ wählen."
 )
 
 // locateInstall finds VS Code; the tests point its CLI at a fake.

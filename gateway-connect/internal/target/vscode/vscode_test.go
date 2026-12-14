@@ -549,21 +549,26 @@ func TestSetupPrintsSignOutStep(t *testing.T) {
 	f := newFixture(t)
 	g := newGateway(t, threeWires())
 	res := f.setup(t, g)
-	for _, want := range []string{"Konten-Menü", "GitHub Copilot", "abmelden", "„Chat: Sprachmodelle verwalten“", "OP AI Gateway", "API-Schlüssel"} {
+	// The key is entered through a model's context menu: the group's own row
+	// (with the gear) is shown only while more than one group exists.
+	for _, want := range []string{"Konten-Menü", "GitHub Copilot", "abmelden", "„Chat: Manage Language Models“", "„Chat: Sprachmodelle verwalten“", "rechten Maustaste", "OP AI Gateway", "„Update API Key“", "ganze Gruppe"} {
 		if !strings.Contains(res.Message, want) {
 			t.Errorf("message lacks %q:\n%s", want, res.Message)
 		}
 	}
+	if strings.Contains(res.Message, "→ API-Schlüssel") {
+		t.Errorf("message names the group-row path that is missing with one group:\n%s", res.Message)
+	}
 	// Once VS Code holds the key, setup no longer asks for it.
 	f.enterAPIKey(t)
 	res = f.setup(t, g)
-	if !strings.Contains(res.Message, "Konten-Menü") || strings.Contains(res.Message, "API-Schlüssel") {
+	if !strings.Contains(res.Message, "Konten-Menü") || strings.Contains(res.Message, "Update API Key") {
 		t.Errorf("message with key entered:\n%s", res.Message)
 	}
 	// Another gateway needs its token: VS Code's key reference stays, but
 	// setup asks to enter the token again.
 	res = f.setup(t, newGateway(t, threeWires()))
-	if !strings.Contains(res.Message, "API-Schlüssel") || f.ours(t)["apiKey"] != apiKeyRef {
+	if !strings.Contains(res.Message, "Update API Key") || f.ours(t)["apiKey"] != apiKeyRef {
 		t.Errorf("message after a gateway change:\n%s", res.Message)
 	}
 }
@@ -835,7 +840,7 @@ func TestStatusModeByok(t *testing.T) {
 	if !st.Configured || !st.Active || !strings.Contains(st.Detail, "BYOK") || !strings.Contains(st.Detail, "3 Modelle") {
 		t.Fatalf("after setup = %+v", st)
 	}
-	if len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "API-Schlüssel") {
+	if len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "noch kein API-Schlüssel") || !strings.Contains(st.Warnings[0], "„Update API Key“") || !strings.Contains(st.Warnings[0], "„Chat: Manage Language Models“") {
 		t.Fatalf("warnings without key = %v", st.Warnings)
 	}
 	f.enterAPIKey(t)
@@ -891,7 +896,7 @@ func TestSetupWhileOffKeepsTheApiKeyRef(t *testing.T) {
 	if ours := f.ours(t); ours["apiKey"] != apiKeyRef {
 		t.Fatalf("apiKey = %v", ours["apiKey"])
 	}
-	if strings.Contains(res.Message, "API-Schlüssel") {
+	if strings.Contains(res.Message, "Update API Key") {
 		t.Errorf("setup asks for a key VS Code already holds:\n%s", res.Message)
 	}
 	if st := f.stateJSON(t); st["group"] != nil {
@@ -969,7 +974,11 @@ func TestMissingStateWhileOnDerivesTheOwnedKeys(t *testing.T) {
 	f.wantSetting(t, "chat.utilitySmallModel", "mine/z")
 }
 
-func TestSetupNotesTheBearerScheme(t *testing.T) {
+// TestSetupNotesTheAuthSchemeDoesNotApply: a configured x-api-key scheme gets a
+// note that it does not apply, saying who picks the header instead. In BYOK
+// mode Copilot Chat does, per model (x-api-key for a Messages model, a bearer
+// otherwise).
+func TestSetupNotesTheAuthSchemeDoesNotApply(t *testing.T) {
 	for _, c := range []struct {
 		scheme gatewayapi.AuthScheme
 		note   bool
@@ -980,12 +989,27 @@ func TestSetupNotesTheBearerScheme(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		noted := slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "Authorization: Bearer") })
-		if noted != c.note {
+		notes := schemeNotes(res.Warnings)
+		if (len(notes) == 1) != c.note || len(notes) > 1 {
 			t.Errorf("scheme %q: warnings = %v", c.scheme, res.Warnings)
+		}
+		for _, n := range notes {
+			for _, want := range []string{"Copilot Chat", "Messages-Modell", "„x-api-key“", "„Authorization: Bearer“"} {
+				if !strings.Contains(n, want) {
+					t.Errorf("scheme %q: note lacks %q: %s", c.scheme, want, n)
+				}
+			}
+			if strings.Contains(n, "immer") {
+				t.Errorf("scheme %q: note claims one header for every model: %s", c.scheme, n)
+			}
 		}
 		if _, auths := g.seen(); auths[0] != "Bearer "+testToken {
 			t.Errorf("scheme %q: models fetched with %q", c.scheme, auths[0])
 		}
 	}
+}
+
+// schemeNotes returns the warnings about the auth_scheme setting.
+func schemeNotes(warnings []string) []string {
+	return slices.DeleteFunc(slices.Clone(warnings), func(w string) bool { return !strings.Contains(w, "auth_scheme") })
 }
