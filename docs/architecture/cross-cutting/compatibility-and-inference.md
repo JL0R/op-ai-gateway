@@ -2632,8 +2632,7 @@ answer translators `internal/compat/completions.go`.
    An absent sampling field is left out of the upstream body. The relay is the native-passthrough path with a
    buffered rewrite: a `server_agent` child is reached through the agent's router like any other native call,
    and a gone instance is re-selected as on the other native routes. (`OllamaClient.ProxyNative` serves
-   `/api/generate` only; an Ollama application's `/v1/responses` and `/v1/messages` passthrough stays refused as
-   before this route existed.)
+   `/api/generate` and the coding-agent passthrough's `/v1/responses` and `/v1/messages`, §8.)
 6. **Copilot completion models.** A Copilot account's `capabilities.type: "completion"` models are stored as vendor rows
    with the marker endpoint `/v1/completions` (§9.7 and [External Vendor Accounts §4.8](external-vendor-accounts.md#48-github-copilot)).
    Only a `[fim]` request reaches them, and only a Copilot account's rows build a target for it
@@ -3644,7 +3643,7 @@ and Codex 0.137.0 through a gateway relaying a loopback agent stub):
 | Client | `internal/provider/*.go` | `Complete` | `CompleteStream` | `NativeProxyClient` | `ModelLister` |
 |---|---|---|---|---|---|
 | Mock | `mock.go` | echoes the request text | word-by-word chunks | canned Responses-shaped SSE; for a `/v1/images/` path, a one-image generations body (`{created, output_format, data:[{b64_json}]}`) | 2 fixed names |
-| Ollama | `ollama.go` | `POST /api/chat` | `POST /api/chat` (stream:true, NDJSON) | — | `GET /api/tags` |
+| Ollama | `ollama.go` | `POST /api/chat` | `POST /api/chat` (stream:true, NDJSON) | forwards raw body for three paths only: `/api/generate` (FIM, §3.12), `/v1/responses` and `/v1/messages` (the coding-agent passthrough, below); any other path is `ErrUnavailable` without a call | `GET /api/tags` |
 | OpenAI-compatible (vLLM, llama.cpp, llama-swap, LiteLLM, the server agent, stable-diffusion.cpp, audio.cpp, and the OpenAI-compatible vendor accounts) | `openai_compatible.go` | `POST {prefix}/chat/completions` | `POST {prefix}/chat/completions` (stream:true, SSE) | forwards raw body to `path` with the caller's `Content-Type` (`application/json` on every JSON endpoint) | `GET {prefix}/models`; `GET /sdapi/v1/sd-models` for `stable_diffusion_cpp` (below) |
 | Native Google Gemini (a `google_native` vendor account, provider kind `vendor_gemini`) | `gemini.go` | `POST /v1beta/models/{model}:generateContent` | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` (SSE, no `[DONE]`; complete on a `finishReason`) | forwards raw body to the caller-composed `path` (reserved for the inbound Gemini endpoint, #204) | none (vendor discovery lives in the portal) |
 
@@ -3661,9 +3660,9 @@ method is still `POST`, and the defaults and `applyUpstreamAuth` ordering are
 untouched). Every JSON caller passes `application/json`, the same value the
 method used to hard-code, so a JSON passthrough is byte-for-byte what it was; the
 image edit relay (§3.5) and the transcription relay (§3.7) pass the multipart type
-**with its boundary**, which the upstream needs to read the body. All six implementers
+**with its boundary**, which the upstream needs to read the body. All seven implementers
 (`multiplexer`, `openai_compatible`, `anthropic_messages`, `openai_responses`,
-`gemini`, `mock`) thread it through. The **mock** answers any path under
+`gemini`, `ollama`, `mock`) thread it through. The **mock** answers any path under
 `/v1/images/` — generations and edits alike — with a one-image generations-shaped
 body (`{created, output_format, data:[{b64_json}]}`, a real decodable 1×1 PNG) and
 `Content-Type: application/json`, so an images request round-trips end to end
@@ -3681,8 +3680,15 @@ Selection](routing-and-model-selection.md). One `OpenAICompatibleClient`
 instance is shared across vLLM, llama.cpp, llama-swap, LiteLLM, `server_agent`,
 `stable_diffusion_cpp`, `audio_cpp`, `vllm_sr` and `strata` (`cmd/gateway/main.go`) since they all speak the
 same OpenAI HTTP dialect; only Ollama gets its own client for its distinct
-`/api/chat` NDJSON shape. `stable_diffusion_cpp` cannot borrow the Ollama client
-instead: that client does not implement `NativeProxyClient`, and the images
+`/api/chat` NDJSON shape. Its native relay serves only the paths Ollama itself
+answers: `/api/generate` for FIM, and `/v1/responses` and `/v1/messages`, Ollama's
+OpenAI Responses (since Ollama v0.13.3) and Anthropic Messages (since v0.14.0)
+compatible endpoints, so an Ollama application's `passthrough` responses and
+messages modes — the default of every new application ([ADR-033](../09-architecture-decisions.md#adr-033--endpoint-modes-replace-the-native_-booleans-independent-per-endpoint-disable-per-spec-snapshot)) — relay the
+client's body with only the model mapped ([ADR-150](../09-architecture-decisions.md#adr-150--the-ollama-client-relays-v1responses-and-v1messages-natively-so-an-ollama-applications-default-passthrough-modes-work)). An older Ollama answers
+those two paths `404`, which reaches the client as the upstream's own answer; such
+an application needs its modes set to `translate`. `stable_diffusion_cpp` cannot borrow the Ollama client
+instead: that client refuses every other path, and the images
 relay is a native passthrough; the same holds for `audio_cpp` and the speech relay.
 That shared client also implements the optional `AudioCppModelsProber` capability
 (`ProbeAudioCppModels`, `internal/provider/audiocpp_models.go`): a `GET /v1/models`
