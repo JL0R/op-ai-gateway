@@ -337,6 +337,14 @@ type Target struct {
 	// vendorAccountModelTarget sets it, and only for a decision request; false
 	// on every other target.
 	VendorSystemOneModel bool
+	// CopilotCompletions marks the target of a FILL-IN-THE-MIDDLE request (POST
+	// /v1/completions, exactly [fim]) for a GitHub Copilot completion row
+	// (IsVendorCompletionModel). The gateway dispatches it to the account's
+	// validated PROXY host, not its API host, on
+	// /v1/engines/{ProviderModel}/completions with Openai-Intent copilot-ghost.
+	// Only vendorAccountModelTarget sets it, and only for such a request; false
+	// on every other target. REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotCompletions bool
 	// DecisionEmulated marks the target of a DECISION request served by an
 	// opted-in OpenAI subscription account through its chat model (#380,
 	// withVendorDecisionEmulation: account DecisionEmulation and token
@@ -1265,7 +1273,10 @@ func (r *Resolver) resolveStandard(ctx context.Context, token auth.Token, req in
 //     only a GitHub Copilot account's image rows are considered
 //     (IsVendorImageModel, the row lists the endpoint), so no other vendor
 //     account is ever chosen for one. A request on the images flavor WITHOUT
-//     that requirement is declined.
+//     that requirement is declined. The third opt-in is a fill-in-the-middle
+//     request (isVendorCompletionsRequest: the openai flavor with exactly
+//     [fim]), which only a GitHub Copilot completion row answers
+//     (IsVendorCompletionModel, refused per row by vendorAccountModelTarget).
 //
 // The matched Target is built BY HAND (not via targetFrom, which only knows
 // self-hosted mappings): the sealed account API key is carried as APIToken (the
@@ -1486,8 +1497,14 @@ func (r *Resolver) routableVendorAccounts(ctx context.Context, token auth.Token)
 // (withVendorDecisionEmulation); it fails closed for any other row. An images
 // request (isVendorImagesRequest) builds one only for a GitHub Copilot row
 // that lists the request's images endpoint (copilotImageTarget) and fails
-// closed for every other row and account.
+// closed for every other row and account. A fill-in-the-middle request
+// (isVendorCompletionsRequest) builds one only for a GitHub Copilot completion
+// row (copilotCompletionsTarget) and fails closed for every other row and
+// account, so no other vendor ever receives a [fim] request.
 func vendorAccountModelTarget(acc VendorAccount, m VendorAccountModel, token auth.Token, req inference.Request, apiFlavor string) (Target, bool) {
+	if isVendorCompletionsRequest(req, apiFlavor) {
+		return copilotCompletionsTarget(acc, m, req.Model, apiFlavor)
+	}
 	if isVendorImagesRequest(req, apiFlavor) {
 		return copilotImageTarget(acc, m, req.Model, apiFlavor, req.RequiredCapabilities[0])
 	}

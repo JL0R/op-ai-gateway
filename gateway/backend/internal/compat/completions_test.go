@@ -76,8 +76,9 @@ func TestBuildInfillBody(t *testing.T) {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
 
+	// Without max_tokens the request gets OpenAI's legacy default of 16.
 	got = string(BuildInfillBody(CompletionsRequest{Model: "coder", Prompt: "pre"}, ""))
-	want = `{"input_prefix":"pre","input_suffix":"","stream":false}`
+	want = `{"input_prefix":"pre","input_suffix":"","n_predict":16,"stream":false}`
 	if got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
@@ -92,8 +93,9 @@ func TestBuildOllamaGenerateBody(t *testing.T) {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
 
+	// Without max_tokens the request gets OpenAI's legacy default of 16.
 	got = string(BuildOllamaGenerateBody(CompletionsRequest{Model: "coder", Prompt: "pre"}, "qwen2.5-coder:1.5b"))
-	want = `{"model":"qwen2.5-coder:1.5b","prompt":"pre","suffix":"","stream":false}`
+	want = `{"model":"qwen2.5-coder:1.5b","prompt":"pre","suffix":"","stream":false,"options":{"num_predict":16}}`
 	if got != want {
 		t.Fatalf("body = %s\nwant   %s", got, want)
 	}
@@ -200,6 +202,73 @@ func TestTranslateCompletionsAnswerMalformed(t *testing.T) {
 	for _, body := range []string{``, `not json`, `[]`, `{"done":true}`, `{"response":3}`} {
 		if _, _, err := TranslateOllamaGenerateAnswer([]byte(body), "m", "id", 1); err == nil {
 			t.Fatalf("ollama %q: want an error", body)
+		}
+	}
+}
+
+func TestCompletionsDefaultMaxTokensIsOpenAIs(t *testing.T) {
+	if CompletionsDefaultMaxTokens != 16 {
+		t.Fatalf("CompletionsDefaultMaxTokens = %d, want OpenAI's legacy default 16", CompletionsDefaultMaxTokens)
+	}
+}
+
+func TestBuildCopilotCompletionsBody(t *testing.T) {
+	maxTokens, temp, topP := 128, 0.1, 0.95
+	full := CompletionsRequest{Model: "ghost", Prompt: "if a < b &&", Suffix: "\n}", MaxTokens: &maxTokens, Temperature: &temp, TopP: &topP, Stop: []string{"\n\n"}}
+	got := string(BuildCopilotCompletionsBody(full, "gpt-41-copilot"))
+	want := `{"prompt":"if a < b &&","suffix":"\n}","max_tokens":128,"temperature":0.1,"top_p":0.95,"n":1,"stop":["\n\n"],"stream":false,"model":"gpt-41-copilot"}`
+	if got != want {
+		t.Fatalf("body = %s\nwant   %s", got, want)
+	}
+	got = string(BuildCopilotCompletionsBody(CompletionsRequest{Model: "ghost", Prompt: "pre"}, "gpt-41-copilot"))
+	want = `{"prompt":"pre","suffix":"","max_tokens":16,"n":1,"stream":false,"model":"gpt-41-copilot"}`
+	if got != want {
+		t.Fatalf("body = %s\nwant   %s", got, want)
+	}
+}
+
+func TestTranslateCopilotCompletionsAnswer(t *testing.T) {
+	plain := `{"id":"cmpl-up","object":"text_completion","created":1,"model":"gpt-41-copilot","choices":[{"index":0,"text":"return a + b","finish_reason":"stop","logprobs":null}],"usage":{"prompt_tokens":30,"completion_tokens":5,"total_tokens":35}}`
+	out, u, err := TranslateCopilotCompletionsAnswer([]byte(plain), "ghost", "cmpl-req_9", 1765700002)
+	if err != nil {
+		t.Fatalf("plain: err = %v", err)
+	}
+	got := decodeTextCompletion(t, out)
+	if got.ID != "cmpl-req_9" || got.Created != 1765700002 || got.Model != "ghost" || got.Choices[0].Text != "return a + b" || got.Choices[0].FinishReason != "stop" {
+		t.Fatalf("plain: answer = %+v", got)
+	}
+	if want := (inference.Usage{InputTokens: 30, OutputTokens: 5, TotalTokens: 35}); u != want {
+		t.Fatalf("plain: usage = %+v, want %+v", u, want)
+	}
+
+	sse := "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"text\":\"a\",\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"text\":\" + b\",\"finish_reason\":null}]}\n\n" +
+		"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"length\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	out, u, err = TranslateCopilotCompletionsAnswer([]byte(sse), "ghost", "cmpl-req_10", 1)
+	if err != nil {
+		t.Fatalf("sse: err = %v", err)
+	}
+	got = decodeTextCompletion(t, out)
+	if got.Choices[0].Text != "a + b" || got.Choices[0].FinishReason != "length" {
+		t.Fatalf("sse: choice = %+v, want one collapsed text with finish length", got.Choices[0])
+	}
+	// No usage on the wire: zero counts, no estimate.
+	if u != (inference.Usage{}) || got.Usage.PromptTokens != 0 || got.Usage.CompletionTokens != 0 {
+		t.Fatalf("sse: usage = %+v / %+v, want zero", u, got.Usage)
+	}
+
+	withUsage := "data: {\"choices\":[{\"index\":0,\"text\":\"x\"}]}\r\n\r\n" +
+		"data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\r\n\r\ndata: [DONE]\r\n"
+	if _, u, err = TranslateCopilotCompletionsAnswer([]byte(withUsage), "ghost", "id", 1); err != nil || u != (inference.Usage{InputTokens: 7, OutputTokens: 1, TotalTokens: 8}) {
+		t.Fatalf("sse with usage: usage = %+v err = %v", u, err)
+	}
+}
+
+func TestTranslateCopilotCompletionsAnswerMalformed(t *testing.T) {
+	for _, body := range []string{``, `not json`, `[]`, `{"choices":[]}`, `{"usage":{}}`, `{"choices":[{"text":3}]}`, "data: [DONE]\n\n", "data: not-json\n\n", "event: ping\n\n"} {
+		if _, _, err := TranslateCopilotCompletionsAnswer([]byte(body), "m", "id", 1); err == nil {
+			t.Fatalf("copilot %q: want an error", body)
 		}
 	}
 }

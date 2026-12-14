@@ -7,6 +7,7 @@ import (
 	"context"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"sort"
 )
 
 // ownVendorAccountModels is the single source every principal-facing listing reads
@@ -284,7 +285,10 @@ func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (
 // source of their Image and ImageEdit flags (overlayVendorImageFlags) and of
 // their image redirect candidacy (addVendorImageCandidates). wires is each
 // name's native wire per listed row (vendorNativeAPI), one entry per account
-// row serving it, the vendor half of ModelDTO.NativeAPI. All are nil
+// row serving it, the vendor half of ModelDTO.NativeAPI. completion is the
+// names a row serves as a fill-in-the-middle (ghost text) model
+// (routing.IsVendorCompletionModel: a GitHub Copilot completion row), which
+// have no flavor and become ModelsResponse.Completions. All are nil
 // exactly when no vendor model was read.
 type vendorListing struct {
 	flavors        map[string]map[string]struct{}
@@ -292,6 +296,7 @@ type vendorListing struct {
 	image          map[string]bool
 	imageEdit      map[string]bool
 	wires          map[string][]string
+	completion     map[string]bool
 }
 
 // vendorModelListing is vendorModelFlavorSets with the per-name native
@@ -306,7 +311,7 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 	if owned == nil {
 		return vendorListing{}, loaded
 	}
-	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool), wires: make(map[string][]string)}
+	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool), wires: make(map[string][]string), completion: make(map[string]bool)}
 	for _, am := range owned {
 		for _, m := range am.Models {
 			listing.addModel(am.Account, m, token)
@@ -316,8 +321,13 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 }
 
 // addModel records model m of account acc for token: its served flavors, its
-// decision and image verdicts and its native wire.
+// decision and image verdicts and its native wire, or -- for a completion row,
+// which serves no flavor -- its completion verdict.
 func (l *vendorListing) addModel(acc routing.VendorAccount, m routing.VendorAccountModel, token auth.Token) {
+	if routing.IsVendorCompletionModel(acc, m) {
+		l.completion[m.GatewayModel] = true
+		return
+	}
 	flavors := vendorModelServedFlavors(acc, m, token)
 	if len(flavors) == 0 {
 		return // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
@@ -340,6 +350,32 @@ func (l *vendorListing) addModel(acc routing.VendorAccount, m routing.VendorAcco
 	if routing.IsVendorImageModel(acc, m, routing.CapabilityImageEdit) {
 		l.imageEdit[m.GatewayModel] = true
 	}
+}
+
+// vendorCompletionRows is ModelsResponse.Completions: one row per completion
+// name of vendor (routing.IsVendorCompletionModel) that the listing's flavor
+// map does not already carry, sorted by id, with no flavor, FIM and
+// CompletionOnly set and visibility "shown". A name that is also a chat name
+// (a vendor chat row or a local model of the same name, or an alias) stays
+// that chat row only, which the vendor-name rule lists without fim: the
+// listing does not offer a name as two kinds. REVERSE-ENGINEERED /
+// VERIFY-LIVE (the Copilot completion models behind it).
+func vendorCompletionRows(vendor vendorListing, flavors map[string]map[string]struct{}) []ModelDTO {
+	names := make([]string, 0, len(vendor.completion))
+	for name := range vendor.completion {
+		if _, taken := flavors[name]; !taken {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	out := make([]ModelDTO, 0, len(names))
+	for _, name := range names {
+		out = append(out, ModelDTO{
+			ID: name, DisplayName: listingLabel(name), Flavors: []string{}, Visibility: "shown",
+			FIM: true, CompletionOnly: true, Role: string(routing.RoleOther),
+		})
+	}
+	return out
 }
 
 // vendorModelDecisionOpenAI is the listing's DecisionOpenAI verdict of model m

@@ -690,8 +690,11 @@ self-hosted path — when the module flag is off, the principal has **no identit
 grant can be asked about** (neither a user id nor, for a service token, a service id),
 a **server-override** is set, the request is
 **capability-gated** (`RequiredCapabilities` non-empty, e.g. vision/image/speech/transcription)
-**with two exceptions**, or the flavor is **images** (`openai_images`) without the second
-exception. The second exception is an **images request** (`isVendorImagesRequest`): the
+**with three exceptions**, or the flavor is **images** (`openai_images`) without the second
+exception. The third is a **fill-in-the-middle request** (`isVendorCompletionsRequest`:
+`POST /v1/completions`, the `openai` flavor with exactly `[fim]`): only a GitHub Copilot
+completion row builds a target for it (§4.8), every other account's row fails closed, so FIM
+never reaches another vendor. The second exception is an **images request** (`isVendorImagesRequest`): the
 `openai_images` flavor with exactly the one capability its endpoint derives (`image` for
 `/v1/images/generations`, `image_edit` for `/v1/images/edits`). Only a GitHub Copilot
 account is asked for its rows then, and only a row that lists that images endpoint builds a
@@ -1735,6 +1738,7 @@ The code is `internal/routing/vendor_copilot.go`.
 | `/v1/systemone` | `POST /v1/systemone` | **passthrough** (the value-for-value relay of [ADR-097](../09-architecture-decisions.md#adr-097--system-one-decisions-a-third-non-text-flavor-a-probe-written-decision-capability-and-a-value-for-value-relay-phase-1-of-373)) |
 | `/v1/systemone` | `POST /v1/decisions` | **translate** OpenAI Decisions → System One ([ADR-098](../09-architecture-decisions.md#adr-098--openai-decisions-a-request-flavor-decision-modes-a-probe-written-decision_openai-capability-and-a-system-one-translator-phase-2-of-373)'s translator, which applies to a vendor target unchanged) |
 | `/v1/images/generations`, `/v1/images/edits` | the images endpoint the row lists | **passthrough** relay (OpenAI-compatible client, no path prefix); an edit is served only by a row that lists `/v1/images/edits` |
+| `/v1/completions` (the marker a `completion` model is stored with) | `POST /v1/completions` (exactly `[fim]`) | the FIM relay: `{proxy}/v1/engines/{model}/completions` on the account's **proxy** host with `Openai-Intent: copilot-ghost`, the answer translated to OpenAI's `text_completion` ([ADR-149](../09-architecture-decisions.md#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off)) |
 
 A chat row's native wire is the first of Messages, Responses and Chat Completions it
 lists (`CopilotChatWire`), the one rule the resolver and the listing share. A row with
@@ -1753,6 +1757,23 @@ is routed for. A decision row is a vendor decision model by its endpoints
 verdict mark (`VendorDecisionModel` or `VendorSystemOneModel`) from which the decision
 handlers pick passthrough or translate. Only Copilot accounts serve images on the
 vendor path.
+
+**Completion models (ghost text).** Discovery also keeps the enabled
+`capabilities.type: "completion"` models; they list no `supported_endpoints`, so the
+row stores the marker `/v1/completions`. Such a row serves no flavor and no chat,
+decision or image request: only a `[fim]` request on `POST /v1/completions`
+(`routing.IsVendorCompletionModel`, the target marked `CopilotCompletions`), and only on a
+Copilot account. The token exchange's `endpoints.proxy` is kept beside the API host as
+`proxy_host`, validated like it (`vendorauth.ValidCopilotProxyHost`: https, no userinfo,
+port, path, query or fragment; `proxy.githubcopilot.com`,
+`proxy.<label>.githubcopilot.com` or `copilot-proxy.githubusercontent.com`); an absent or
+unacceptable one leaves completions unavailable for the account (no default is assumed)
+and changes nothing for chat. A stored set without a proxy host is re-exchanged once by
+the first completions dispatch (the exchange backoff applies, and an exchange that still
+names none starts it); without a valid proxy host the dispatch fails closed like a Copilot
+target without an API host. `/v1/models?flavors=all` lists the rows with `kind`
+`completion`, `api` `["completions"]` and `capabilities.fim: true`; the default listing
+and the portal model list do not. REVERSE-ENGINEERED / VERIFY-LIVE.
 
 **Dispatch: the host and the bearer travel together.** `copilotAuthCtx`
 (`internal/gateway/server.go`) resolves the account's bearer and its re-validated API

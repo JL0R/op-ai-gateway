@@ -327,6 +327,16 @@ const (
 	CopilotPluginVersionDefault = "0.78.0"
 	// CopilotDefaultAPIHost is used when the exchange reports no endpoints.api.
 	CopilotDefaultAPIHost = "https://api.githubcopilot.com"
+	// CopilotEndpointCompletions is the marker endpoint a completion model
+	// (capabilities.type "completion", the ghost-text FIM models) is stored
+	// with: Copilot lists no supported_endpoints for them, and the gateway
+	// serves them on its own POST /v1/completions by calling the proxy host's
+	// /v1/engines/{model}/completions. REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotEndpointCompletions = "/v1/completions"
+	// CopilotGhostIntent is the Openai-Intent a completions call carries in
+	// place of CopilotOpenAIIntent, as the Copilot editor plugin's ghost text
+	// does. REVERSE-ENGINEERED / VERIFY-LIVE.
+	CopilotGhostIntent = "copilot-ghost"
 )
 
 // CopilotEndpoints bundles the Copilot URLs and client id so tests and operators

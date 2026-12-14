@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/compat"
 	"op-ai-gateway/internal/inference"
@@ -47,27 +48,49 @@ func completionsInferenceShape(model string) inferenceShape {
 	}
 }
 
-// completionsWire is how one upstream kind serves fill-in-the-middle: the path
-// it is called on, the body built from the client's request and the upstream
-// model, and the translation of its answer into OpenAI's text_completion.
+// completionsWire is how one upstream serves fill-in-the-middle: the path it
+// is called on (a function of the target, since the Copilot path names the
+// model), the body built from the client's request and the upstream model, and
+// the translation of its answer into OpenAI's text_completion.
 type completionsWire struct {
-	path      string
+	path      func(target routing.Target) string
 	build     func(req compat.CompletionsRequest, upstreamModel string) []byte
 	translate func(body []byte, clientModel, id string, created int64) ([]byte, inference.Usage, error)
 }
 
+// fixedPath is a completionsWire path that is the same for every target.
+func fixedPath(path string) func(routing.Target) string {
+	return func(routing.Target) string { return path }
+}
+
 // infillWire is llama.cpp's /infill, which llama-swap proxies by the body's
 // model.
-var infillWire = completionsWire{path: "/infill", build: compat.BuildInfillBody, translate: compat.TranslateInfillAnswer}
+var infillWire = completionsWire{path: fixedPath("/infill"), build: compat.BuildInfillBody, translate: compat.TranslateInfillAnswer}
 
 // ollamaGenerateWire is Ollama's /api/generate with a suffix.
-var ollamaGenerateWire = completionsWire{path: "/api/generate", build: compat.BuildOllamaGenerateBody, translate: compat.TranslateOllamaGenerateAnswer}
+var ollamaGenerateWire = completionsWire{path: fixedPath("/api/generate"), build: compat.BuildOllamaGenerateBody, translate: compat.TranslateOllamaGenerateAnswer}
 
-// completionsWireFor is the FIM wire of target's effective kind (a
-// server_agent child's runtime spec type included); ok is false for a kind
-// that serves no FIM. Its cases are exactly routing.FIMKinds, the kinds a
-// fim:yes verdict may be written for, which a test pins.
+// copilotCompletionsWire is the GitHub Copilot proxy's
+// /v1/engines/{model}/completions for a Copilot completion row
+// (routing.Target.CopilotCompletions); the host is the account's proxy host,
+// substituted at dispatch (copilotAuthCtx). REVERSE-ENGINEERED / VERIFY-LIVE.
+var copilotCompletionsWire = completionsWire{path: copilotEnginesPath, build: compat.BuildCopilotCompletionsBody, translate: compat.TranslateCopilotCompletionsAnswer}
+
+// copilotEnginesPath is the proxy path of target's upstream model, its id
+// path-escaped (a model id may hold "/" or ":", isModelIDByte).
+func copilotEnginesPath(target routing.Target) string {
+	return "/v1/engines/" + url.PathEscape(target.ProviderModel) + "/completions"
+}
+
+// completionsWireFor is the FIM wire of target: the Copilot proxy's for a
+// Copilot completions target, else that of its effective kind (a server_agent
+// child's runtime spec type included); ok is false for a target that serves no
+// FIM. Its kind cases are exactly routing.FIMKinds, the kinds a fim:yes verdict
+// may be written for, which a test pins.
 func completionsWireFor(target routing.Target) (completionsWire, bool) {
+	if target.CopilotCompletions {
+		return copilotCompletionsWire, true
+	}
 	switch target.EffectiveKind() {
 	case routing.ProviderLlamaCPP, routing.ProviderLlamaSwap:
 		return infillWire, true
@@ -134,7 +157,7 @@ func (s *Server) relayCompletions(w http.ResponseWriter, r *http.Request, c comp
 	s.proxyNative(w, r, nativeRelay{
 		token:        c.token,
 		target:       target,
-		path:         wire.path,
+		path:         wire.path(target),
 		raw:          c.raw,
 		pfReq:        c.req,
 		endpoint:     endpointCompletions,

@@ -120,12 +120,15 @@ func isVendorDecisionRequest(req inference.Request, apiFlavor string) bool {
 // vendorAccountRoutingEligible: a request without a capability list, unless it
 // is on the decisions or the images flavor (a decision or images endpoint
 // always carries its requirement), a decision request
-// (isVendorDecisionRequest) or an images request (isVendorImagesRequest).
+// (isVendorDecisionRequest), an images request (isVendorImagesRequest) or a
+// fill-in-the-middle request (isVendorCompletionsRequest), which only a
+// GitHub Copilot completion row serves (vendorAccountModelTarget refuses it on
+// every other row and account).
 func vendorCapabilitiesEligible(req inference.Request, apiFlavor string) bool {
 	if len(req.RequiredCapabilities) == 0 {
 		return apiFlavor != APIFlavorDecisions && apiFlavor != APIFlavorOpenAIImages
 	}
-	return isVendorDecisionRequest(req, apiFlavor) || isVendorImagesRequest(req, apiFlavor)
+	return isVendorDecisionRequest(req, apiFlavor) || isVendorImagesRequest(req, apiFlavor) || isVendorCompletionsRequest(req, apiFlavor)
 }
 
 // withVendorDecisionRoute turns an OpenAI api-key account's target into the

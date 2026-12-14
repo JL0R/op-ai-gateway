@@ -14,7 +14,8 @@ import (
 
 // Fill-in-the-middle for POST /v1/completions (ADR-149): the request subset of
 // OpenAI's legacy completions the gateway accepts, the body each FIM upstream
-// is sent (llama.cpp's /infill, Ollama's /api/generate with a suffix), and the
+// is sent (llama.cpp's /infill, Ollama's /api/generate with a suffix, the
+// GitHub Copilot proxy's /v1/engines/{model}/completions), and the
 // translation of each upstream's answer into OpenAI's text_completion. Every
 // function here is pure: no I/O, no HTTP.
 
@@ -27,6 +28,23 @@ const (
 	CodeCompletionsSuffixInvalid     = "completions.suffix_invalid"
 	CodeCompletionsStreamUnsupported = "completions.stream_unsupported"
 )
+
+// CompletionsDefaultMaxTokens is the token budget a /v1/completions request
+// gets when it names no max_tokens: OpenAI's legacy completions default, sent
+// to every upstream (llama.cpp's n_predict, Ollama's options.num_predict,
+// Copilot's max_tokens) so a ghost-text request without a budget cannot run to
+// the upstream's own, much larger, default.
+const CompletionsDefaultMaxTokens = 16
+
+// completionsMaxTokens is req's max_tokens, or CompletionsDefaultMaxTokens
+// when the client sent none.
+func completionsMaxTokens(req CompletionsRequest) *int {
+	if req.MaxTokens != nil {
+		return req.MaxTokens
+	}
+	n := CompletionsDefaultMaxTokens
+	return &n
+}
 
 // The finish reasons of an OpenAI text_completion choice the translators emit.
 const (
@@ -148,14 +166,15 @@ type infillBody struct {
 
 // BuildInfillBody is the llama.cpp (and llama-swap) /infill body for req:
 // input_prefix and input_suffix from prompt and suffix, n_predict from
-// max_tokens, the sampling fields and stop as sent, stream false, and model
-// upstreamModel when it is not "". Absent optionals are left out.
+// max_tokens (CompletionsDefaultMaxTokens when absent), the sampling fields and
+// stop as sent, stream false, and model upstreamModel when it is not "".
+// Absent optionals are left out.
 func BuildInfillBody(req CompletionsRequest, upstreamModel string) []byte {
 	// Marshal cannot fail on this type (strings, numbers and a string slice).
 	out, _ := marshalNoEscape(infillBody{
 		InputPrefix: req.Prompt,
 		InputSuffix: req.Suffix,
-		NPredict:    req.MaxTokens,
+		NPredict:    completionsMaxTokens(req),
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stop:        req.Stop,
@@ -185,14 +204,57 @@ type ollamaGenerateOptions struct {
 // BuildOllamaGenerateBody is the Ollama /api/generate body for req: model
 // upstreamModel, prompt, suffix (always sent: it is what makes Ollama render
 // the model's FIM template), stream false, and options with num_predict from
-// max_tokens and the sampling fields and stop as sent -- options left out
-// altogether when the client sent none of them.
+// max_tokens (CompletionsDefaultMaxTokens when absent) and the sampling fields
+// and stop as sent.
 func BuildOllamaGenerateBody(req CompletionsRequest, upstreamModel string) []byte {
-	body := ollamaGenerateBody{Model: upstreamModel, Prompt: req.Prompt, Suffix: req.Suffix}
-	if req.MaxTokens != nil || req.Temperature != nil || req.TopP != nil || len(req.Stop) > 0 {
-		body.Options = &ollamaGenerateOptions{NumPredict: req.MaxTokens, Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop}
+	body := ollamaGenerateBody{
+		Model: upstreamModel, Prompt: req.Prompt, Suffix: req.Suffix,
+		Options: &ollamaGenerateOptions{NumPredict: completionsMaxTokens(req), Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop},
 	}
 	out, _ := marshalNoEscape(body)
+	return out
+}
+
+// copilotCompletionsBody is the GitHub Copilot proxy's POST
+// /v1/engines/{model}/completions body: OpenAI's legacy completions with one
+// choice. REVERSE-ENGINEERED / VERIFY-LIVE.
+type copilotCompletionsBody struct {
+	Prompt      string   `json:"prompt"`
+	Suffix      string   `json:"suffix"`
+	MaxTokens   *int     `json:"max_tokens"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	TopP        *float64 `json:"top_p,omitempty"`
+	N           int      `json:"n"`
+	Stop        []string `json:"stop,omitempty"`
+	Stream      bool     `json:"stream"`
+	Model       string   `json:"model,omitempty"`
+}
+
+// copilotCompletionsStream is the stream value BuildCopilotCompletionsBody
+// sends. false until the live check shows the proxy only streams; then this
+// constant is the one thing to flip, since TranslateCopilotCompletionsAnswer
+// already reads an SSE body as well as a plain JSON one.
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+const copilotCompletionsStream = false
+
+// BuildCopilotCompletionsBody is the Copilot completions body for req: prompt
+// and suffix, max_tokens (CompletionsDefaultMaxTokens when absent), the
+// sampling fields and stop as sent, n 1, stream copilotCompletionsStream, and
+// model upstreamModel when it is not "" (the path names the model too; the
+// body's copy keeps the relay's model rewrite a no-op).
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+func BuildCopilotCompletionsBody(req CompletionsRequest, upstreamModel string) []byte {
+	out, _ := marshalNoEscape(copilotCompletionsBody{
+		Prompt:      req.Prompt,
+		Suffix:      req.Suffix,
+		MaxTokens:   completionsMaxTokens(req),
+		Temperature: req.Temperature,
+		TopP:        req.TopP,
+		N:           1,
+		Stop:        req.Stop,
+		Stream:      copilotCompletionsStream,
+		Model:       upstreamModel,
+	})
 	return out
 }
 
@@ -272,6 +334,98 @@ func TranslateOllamaGenerateAnswer(body []byte, clientModel, id string, created 
 		finish = completionsFinishLength
 	}
 	return buildTextCompletion(clientModel, id, created, *a.Response, finish, a.PromptEvalCount, a.EvalCount)
+}
+
+// copilotCompletionsChunk is one OpenAI legacy completions document as the
+// Copilot proxy answers it: the whole answer, or one SSE data frame of a
+// streamed one. Usage is a pointer so a frame without it is told apart.
+type copilotCompletionsChunk struct {
+	Choices []struct {
+		Index        int     `json:"index"`
+		Text         *string `json:"text"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// TranslateCopilotCompletionsAnswer turns the Copilot proxy's completions
+// answer into an OpenAI text_completion with id, created and model
+// clientModel. It reads both shapes the proxy may answer with
+// (REVERSE-ENGINEERED / VERIFY-LIVE): one JSON document, or an SSE body whose
+// data frames each carry a piece of choice 0's text, ended by "data: [DONE]".
+// The pieces of choice 0 are joined into the one text; finish_reason is
+// "length" when the last one the answer names is "length", else "stop". The
+// usage is the answer's usage (the last frame carrying one) and zero prompt
+// and completion tokens when it has none -- the gateway does not estimate. An
+// answer with no choice-0 text at all, or a frame that is not JSON, is an
+// error.
+func TranslateCopilotCompletionsAnswer(body []byte, clientModel, id string, created int64) ([]byte, inference.Usage, error) {
+	chunks, err := copilotCompletionsChunks(body)
+	if err != nil {
+		return nil, inference.Usage{}, err
+	}
+	var text strings.Builder
+	seen := false
+	finish := completionsFinishStop
+	promptTokens, completionTokens := 0, 0
+	for _, c := range chunks {
+		for _, ch := range c.Choices {
+			if ch.Index != 0 {
+				continue
+			}
+			if ch.Text != nil {
+				seen = true
+				text.WriteString(*ch.Text)
+			}
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				finish = completionsFinishStop
+				if *ch.FinishReason == completionsFinishLength {
+					finish = completionsFinishLength
+				}
+			}
+		}
+		if c.Usage != nil {
+			promptTokens, completionTokens = c.Usage.PromptTokens, c.Usage.CompletionTokens
+		}
+	}
+	if !seen {
+		return nil, inference.Usage{}, fmt.Errorf("%w: the Copilot answer has no completion text", errCompletionsAnswer)
+	}
+	return buildTextCompletion(clientModel, id, created, text.String(), finish, promptTokens, completionTokens)
+}
+
+// copilotCompletionsChunks decodes body as one JSON document when it starts
+// with "{", else as an SSE stream: every "data:" line up to "data: [DONE]" is
+// one document; other lines (event names, comments, blanks) are skipped.
+func copilotCompletionsChunks(body []byte) ([]copilotCompletionsChunk, error) {
+	trimmed := bytes.TrimSpace(body)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var c copilotCompletionsChunk
+		if err := json.Unmarshal(trimmed, &c); err != nil {
+			return nil, fmt.Errorf("%w: %v", errCompletionsAnswer, err)
+		}
+		return []copilotCompletionsChunk{c}, nil
+	}
+	var chunks []copilotCompletionsChunk
+	for _, line := range strings.Split(string(trimmed), "\n") {
+		data, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "data:")
+		if !ok {
+			continue
+		}
+		data = strings.TrimSpace(data)
+		if data == "[DONE]" {
+			break
+		}
+		var c copilotCompletionsChunk
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			return nil, fmt.Errorf("%w: an SSE frame is not JSON: %v", errCompletionsAnswer, err)
+		}
+		chunks = append(chunks, c)
+	}
+	return chunks, nil
 }
 
 // textCompletionAnswer is OpenAI's legacy completions answer with one choice.

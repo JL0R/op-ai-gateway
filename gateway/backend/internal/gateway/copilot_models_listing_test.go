@@ -82,6 +82,7 @@ func TestModelKind(t *testing.T) {
 		"speech":        {Speech: true},
 		"image":         {Image: true},
 		"decision":      {Decision: true},
+		"completion":    {CompletionOnly: true, FIM: true},
 		"chat":          {},
 	}
 	for want, m := range cases {

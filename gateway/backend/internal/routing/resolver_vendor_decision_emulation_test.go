@@ -280,6 +280,7 @@ var vendorDecisionEmulationTargetMayBeZero = map[string]bool{
 	"VendorGroupID":               true, // set only by the group resolver after it picks a member
 	"VendorDecisionModel":         true, // no native decision verdict on an emulated target
 	"VendorSystemOneModel":        true, // no native System One verdict on an emulated target
+	"CopilotCompletions":          true, // an emulated decision target is no FIM target
 	"VendorShareUsageWithMembers": true, // the owner opt-in; this fixture leaves it off
 	"ServerID":                    true, // no on-prem server
 	"APIToken":                    true, // bearer resolved at dispatch, not carried here

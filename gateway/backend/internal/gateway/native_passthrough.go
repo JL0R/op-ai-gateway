@@ -245,13 +245,18 @@ func upstreamPath(target routing.Target, apiFlavor string, endpoint sessionEndpo
 		return ""
 	}
 	// Fill-in-the-middle has no EndpointMode and no translate fallback either:
-	// the path is the FIM endpoint of the target's effective kind (a
-	// server_agent child's spec type included), /infill or /api/generate, and
-	// "" for a kind without one -- no upstream is ever called for it
-	// (resolveCompletionsTarget refuses it first).
+	// the path is the target's FIM endpoint (completionsWireFor): the Copilot
+	// proxy's /v1/engines/{model}/completions for a Copilot completions target,
+	// else that of its effective kind (a server_agent child's spec type
+	// included), /infill or /api/generate, and "" for a kind without one -- no
+	// upstream is ever called for it (resolveCompletionsTarget refuses it
+	// first).
 	if apiFlavor == apiFlavorOpenAICompletions {
-		wire, _ := completionsWireFor(target)
-		return wire.path
+		wire, ok := completionsWireFor(target)
+		if !ok {
+			return ""
+		}
+		return wire.path(target)
 	}
 	// images has no EndpointMode to look up (see endpointModeFor's doc comment)
 	// and no translate fallback either, so it is answered here, before the

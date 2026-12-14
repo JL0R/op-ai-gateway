@@ -138,6 +138,32 @@ func CopilotDevicePoll(ctx context.Context, c *http.Client, ep CopilotEndpoints,
 // or api.<label>.githubcopilot.com. There is deliberately no bypass: the host
 // receives the Copilot bearer.
 func ValidCopilotAPIHost(raw string) (string, bool) {
+	host, ok := copilotRootHost(raw)
+	if !ok || !copilotLabelledHost(host, "api") {
+		return "", false
+	}
+	return "https://" + host, true
+}
+
+// ValidCopilotProxyHost is ValidCopilotAPIHost for the completions proxy root
+// the exchange reports as endpoints.proxy: the same URL rules (https, no
+// userinfo, port, path, query or fragment, lower case) with host
+// proxy.githubcopilot.com, proxy.<label>.githubcopilot.com or
+// copilot-proxy.githubusercontent.com. It is as strict as the API host's
+// check because the proxy host receives the Copilot bearer too.
+// REVERSE-ENGINEERED / VERIFY-LIVE.
+func ValidCopilotProxyHost(raw string) (string, bool) {
+	host, ok := copilotRootHost(raw)
+	if !ok || (host != "copilot-proxy.githubusercontent.com" && !copilotLabelledHost(host, "proxy")) {
+		return "", false
+	}
+	return "https://" + host, true
+}
+
+// copilotRootHost is the host of raw when raw is a bare https root: no
+// userinfo, port, path (a lone "/" is fine), query or fragment, and a host
+// already in lower case.
+func copilotRootHost(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Port() != "" ||
@@ -148,14 +174,18 @@ func ValidCopilotAPIHost(raw string) (string, bool) {
 	if host != strings.ToLower(host) || host != u.Host {
 		return "", false
 	}
-	if host != "api.githubcopilot.com" {
-		label, ok := strings.CutPrefix(host, "api.")
-		label, ok2 := strings.CutSuffix(label, ".githubcopilot.com")
-		if !ok || !ok2 || !validDNSLabel(label) {
-			return "", false
-		}
+	return host, true
+}
+
+// copilotLabelledHost reports whether host is <service>.githubcopilot.com or
+// <service>.<label>.githubcopilot.com with label one DNS label.
+func copilotLabelledHost(host, service string) bool {
+	if host == service+".githubcopilot.com" {
+		return true
 	}
-	return "https://" + host, true
+	label, ok := strings.CutPrefix(host, service+".")
+	label, ok2 := strings.CutSuffix(label, ".githubcopilot.com")
+	return ok && ok2 && validDNSLabel(label)
 }
 
 func validDNSLabel(s string) bool {
@@ -173,7 +203,12 @@ func validDNSLabel(s string) bool {
 // ExchangeCopilotToken trades the GitHub token for a short-lived Copilot bearer.
 // 401/403 match ErrAuthRejected, 404 is ErrCopilotNoSeat, an endpoints.api that
 // fails ValidCopilotAPIHost is ErrBadTokenResponse (no token is returned); an
-// absent one falls back to CopilotDefaultAPIHost. Redirects are not followed.
+// absent one falls back to CopilotDefaultAPIHost. endpoints.proxy, the
+// completions proxy root, is kept as ProxyHost when it passes
+// ValidCopilotProxyHost; an absent or unacceptable one leaves ProxyHost empty
+// (no default is assumed) and fails nothing: it only disables the completion
+// models, chat keeps the token. REVERSE-ENGINEERED / VERIFY-LIVE (the proxy
+// field). Redirects are not followed.
 func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, githubToken string) (TokenSet, error) {
 	if githubToken == "" {
 		return TokenSet{}, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
@@ -203,7 +238,8 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 		RefreshIn any    `json:"refresh_in"`
 		SKU       string `json:"sku"`
 		Endpoints struct {
-			API string `json:"api"`
+			API   string `json:"api"`
+			Proxy string `json:"proxy"`
 		} `json:"endpoints"`
 	}
 	if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil {
@@ -219,7 +255,8 @@ func ExchangeCopilotToken(ctx context.Context, c *http.Client, ep CopilotEndpoin
 			return TokenSet{}, fmt.Errorf("%w: unacceptable API host", ErrBadTokenResponse)
 		}
 	}
-	ts := TokenSet{AccessToken: resp.Token, PlanType: resp.SKU, GitHubToken: githubToken, APIHost: host}
+	proxy, _ := ValidCopilotProxyHost(resp.Endpoints.Proxy)
+	ts := TokenSet{AccessToken: resp.Token, PlanType: resp.SKU, GitHubToken: githubToken, APIHost: host, ProxyHost: proxy}
 	ts.ExpiresAt = copilotTokenExpiry(resp.ExpiresAt, resp.RefreshIn)
 	return ts, nil
 }
@@ -248,6 +285,8 @@ func CopilotNeedsExchange(ts TokenSet, buffer time.Duration) bool {
 // missing, has no API host, has no known expiry, or is within buffer of expiring. The GitHub
 // token is kept. (An unknown expiry re-exchanges because the bearer is only
 // minutes old by design; unlike a refresh token the GitHub token is not burned.)
+// A missing proxy host alone does not re-exchange: chat does not need one, and
+// the completions dispatch asks for that exchange itself (ReexchangeCopilot).
 func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, ts TokenSet, buffer time.Duration) (TokenSet, bool, error) {
 	if ts.GitHubToken == "" {
 		return TokenSet{}, false, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
@@ -255,9 +294,24 @@ func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints
 	if !CopilotNeedsExchange(ts, buffer) {
 		return ts, false, nil
 	}
-	fresh, err := ExchangeCopilotToken(ctx, c, ep, h, ts.GitHubToken)
+	fresh, err := ReexchangeCopilot(ctx, c, ep, h, ts)
 	if err != nil {
 		return TokenSet{}, false, err
+	}
+	return fresh, true, nil
+}
+
+// ReexchangeCopilot exchanges ts's GitHub token for a new Copilot bearer
+// whatever the state of the current one, keeping the GitHub token and the
+// account id and plan when the answer names none. The completions dispatch
+// uses it for a set stored without a proxy host.
+func ReexchangeCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints, h CopilotHeaders, ts TokenSet) (TokenSet, error) {
+	if ts.GitHubToken == "" {
+		return TokenSet{}, fmt.Errorf("%w: no GitHub token", ErrAuthRejected)
+	}
+	fresh, err := ExchangeCopilotToken(ctx, c, ep, h, ts.GitHubToken)
+	if err != nil {
+		return TokenSet{}, err
 	}
 	if fresh.AccountID == "" {
 		fresh.AccountID = ts.AccountID
@@ -265,7 +319,7 @@ func EnsureFreshCopilot(ctx context.Context, c *http.Client, ep CopilotEndpoints
 	if fresh.PlanType == "" {
 		fresh.PlanType = ts.PlanType
 	}
-	return fresh, true, nil
+	return fresh, nil
 }
 
 // Overage values reported by FetchCopilotUsage. They mirror routing.VendorOverage*,
@@ -303,9 +357,12 @@ func ValidateCopilotGitHubToken(ctx context.Context, c *http.Client, ep CopilotE
 // DiscoverCopilotModels lists GET <apiHost>/models with the Copilot bearer. The
 // apiHost must pass ValidCopilotAPIHost, else nothing is sent and the answer is
 // DiscoveryUnverifiable (it cannot be verified, and the bearer must not leave).
-// A model is kept iff capabilities.type is chat, decisions or image, it offers at
-// least one CopilotServableEndpoints entry, and policy.state is absent or
-// "enabled". Endpoints is the servable subset in Copilot's order.
+// A model is kept iff policy.state is absent or "enabled" and either
+// capabilities.type is chat, decisions or image and it offers at least one
+// CopilotServableEndpoints entry (Endpoints is the servable subset in
+// Copilot's order), or capabilities.type is completion, a ghost-text FIM
+// model, whose Endpoints is the marker CopilotEndpointCompletions whatever it
+// lists (REVERSE-ENGINEERED / VERIFY-LIVE).
 func DiscoverCopilotModels(ctx context.Context, c *http.Client, apiHost, bearer string, h CopilotHeaders) ([]DiscoveredModel, DiscoveryStatus) {
 	host, ok := ValidCopilotAPIHost(apiHost)
 	if !ok {
@@ -344,6 +401,11 @@ func parseCopilotModels(body []byte) []DiscoveredModel {
 		}
 		switch m.Capabilities.Type {
 		case "chat", "decisions", "image":
+		case "completion":
+			dm := newDiscoveredModel(m.ID, m.Name)
+			dm.Endpoints = []string{CopilotEndpointCompletions}
+			out = append(out, dm)
+			continue
 		default:
 			continue
 		}

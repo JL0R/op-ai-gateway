@@ -542,31 +542,44 @@ func TestCompletionsRejectsAGet(t *testing.T) {
 }
 
 // The Ollama native relay serves /v1/completions only: an Ollama application
-// whose /v1/responses mode is passthrough keeps the refusal it had before the
-// relay existed (502 provider.unavailable, no upstream call).
+// whose /v1/responses or /v1/messages mode is passthrough keeps the refusal it
+// had before the relay existed (502 provider.unavailable, no upstream call).
 func TestOllamaResponsesPassthroughStillRefused(t *testing.T) {
-	up, calls := newCompletionsUpstream(t, http.StatusOK, `{"id":"resp_1"}`)
-	srv := newCompletionsTestServer(t, up.URL, completionsFixture{appType: routing.ProviderOllama, caps: fimYes()})
-	ctx := context.Background()
-	app, err := srv.Routes.ApplicationByID(ctx, "app-fim")
-	if err != nil {
-		t.Fatalf("ApplicationByID: %v", err)
-	}
-	app.ResponsesMode = routing.EndpointModePassthrough
-	if err := srv.Routes.UpdateApplication(ctx, app); err != nil {
-		t.Fatalf("UpdateApplication: %v", err)
-	}
+	for _, tc := range []struct {
+		path, body string
+		set        func(*routing.Application)
+	}{
+		{"/v1/responses", `{"model":"coder","input":"hi"}`, func(app *routing.Application) { app.ResponsesMode = routing.EndpointModePassthrough }},
+		{"/v1/messages", `{"model":"coder","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, func(app *routing.Application) {
+			app.APIFlavors = []string{routing.APIFlavorOpenAI, routing.APIFlavorAnthropic}
+			app.MessagesMode = routing.EndpointModePassthrough
+		}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			up, calls := newCompletionsUpstream(t, http.StatusOK, `{"id":"resp_1"}`)
+			srv := newCompletionsTestServer(t, up.URL, completionsFixture{appType: routing.ProviderOllama, caps: fimYes()})
+			ctx := context.Background()
+			app, err := srv.Routes.ApplicationByID(ctx, "app-fim")
+			if err != nil {
+				t.Fatalf("ApplicationByID: %v", err)
+			}
+			tc.set(&app)
+			if err := srv.Routes.UpdateApplication(ctx, app); err != nil {
+				t.Fatalf("UpdateApplication: %v", err)
+			}
 
-	rec := postImagesWithHeaders(t, srv, "/v1/responses", `{"model":"coder","input":"hi"}`, map[string]string{"Authorization": "Bearer dev-secret"})
+			rec := postImagesWithHeaders(t, srv, tc.path, tc.body, map[string]string{"Authorization": "Bearer dev-secret"})
 
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502; body = %s", rec.Code, rec.Body.String())
-	}
-	requireErrorCode(t, rec.Body.String(), "provider.unavailable")
-	if calls.calls() != 0 {
-		t.Fatalf("upstream calls = %d, want 0", calls.calls())
-	}
-	if got := lastUsageEvent(t, srv); got.ErrorCode != "provider.unavailable" || got.HTTPStatus != http.StatusBadGateway {
-		t.Fatalf("row = %+v, want a provider.unavailable 502 row", got)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502; body = %s", rec.Code, rec.Body.String())
+			}
+			requireErrorCode(t, rec.Body.String(), "provider.unavailable")
+			if calls.calls() != 0 {
+				t.Fatalf("upstream calls = %d, want 0", calls.calls())
+			}
+			if got := lastUsageEvent(t, srv); got.ErrorCode != "provider.unavailable" || got.HTTPStatus != http.StatusBadGateway {
+				t.Fatalf("row = %+v, want a provider.unavailable 502 row", got)
+			}
+		})
 	}
 }

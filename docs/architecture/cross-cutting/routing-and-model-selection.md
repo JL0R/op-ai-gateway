@@ -1321,8 +1321,11 @@ mapping with a spec, else the application type).
 ([ADR-100](../09-architecture-decisions.md#adr-100--openai-vendor-decisions-the-decisions-api-on-api-key-accounts-a-system-one-translate-route-and-systemone_mode-auto-and-translate-phase-4-of-373)). `vendorAccountRoutingEligible` calls `vendorCapabilitiesEligible`: a request with no capability
 list is eligible unless it is on the decisions flavor (a decision endpoint always carries its list, so one
 without it is declined), and a request with a list is eligible only when it is a decision request
-(`isVendorDecisionRequest`: the decisions flavor and exactly `[any_decision]`). Every other list (`image`,
-`image_edit`, `speech`, `transcription`, `decision`, ...) still keeps the request on the self-hosted path. For a
+(`isVendorDecisionRequest`: the decisions flavor and exactly `[any_decision]`), an images request
+(`isVendorImagesRequest`, GitHub Copilot image rows only) or a fill-in-the-middle request
+(`isVendorCompletionsRequest`: the `openai` flavor and exactly `[fim]`, GitHub Copilot completion rows only,
+[External Vendor Accounts §4.8](external-vendor-accounts.md#48-github-copilot)). Every other list (`speech`,
+`transcription`, `decision`, ...) still keeps the request on the self-hosted path. For a
 decision request `vendorAccountServes` passes only an **OpenAI api-key** account (before any model row is read), and
 `vendorAccountModelTarget` builds a target only for a **decision model** (`routing.IsVendorDecisionModel`: that
 account type and an upstream id in the fixed `routing.IsOpenAIDecisionModel` allowlist, today `gpt-6-luna`), with
