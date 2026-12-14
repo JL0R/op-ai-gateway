@@ -2068,7 +2068,9 @@ func (s *Server) authenticateCredential(w http.ResponseWriter, credential string
 //   - a request with an Authorization header (whatever its value, empty
 //     included) is authenticated by that header alone, exactly as every other
 //     route: x-api-key is then ignored, so a refused Authorization is never
-//     rescued by it;
+//     rescued by it. A present-but-empty Authorization counts as present and
+//     so fails closed; this differs on purpose from realtimeAuthRequest, which
+//     treats an empty Authorization (Get == "") as absent;
 //   - otherwise a non-blank x-api-key is the token secret and is presented as a
 //     bearer, so it takes the same lookup (hash, active, expiry, service) and the
 //     same scopes as one. A "Bearer " prefix inside x-api-key is not special-cased:

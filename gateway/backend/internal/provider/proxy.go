@@ -256,14 +256,15 @@ func dialNativeWebSocket(ctx context.Context, httpClient *http.Client, target ro
 }
 
 // webSocketDialHeader is the handshake header DialWebSocket sends: header without
-// Origin, the client credentials and the Sec-WebSocket-* fields, then the upstream
-// credential from ctx.
+// Origin, the client credentials (Authorization, Cookie and X-Api-Key, the header
+// the gateway token arrives in on the Anthropic routes) and the Sec-WebSocket-*
+// fields, then the upstream credential from ctx.
 func webSocketDialHeader(ctx context.Context, header http.Header) http.Header {
 	h := header.Clone()
 	if h == nil {
 		h = http.Header{}
 	}
-	for _, name := range []string{"Origin", "Authorization", "Cookie"} {
+	for _, name := range []string{"Origin", "Authorization", "Cookie", "X-Api-Key"} {
 		h.Del(name)
 	}
 	for name := range h {

@@ -188,18 +188,21 @@ func TestXAPIKeyResolvesThroughTheSQLStore(t *testing.T) {
 	route := anthropicRoute{http.MethodPost, "/v1/messages/count_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`}
 
 	for _, tc := range []struct {
+		name string
 		key  string
 		want int
 	}{
-		{"sql-secret", http.StatusOK},
-		{"expired-secret", http.StatusUnauthorized},
-		{"unknown-secret", http.StatusUnauthorized},
+		{"active token", "sql-secret", http.StatusOK},
+		{"expired token", "expired-secret", http.StatusUnauthorized},
+		{"unknown token", "unknown-secret", http.StatusUnauthorized},
 	} {
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, anthropicCredentialRequest(route, nil, strPtr(tc.key)))
-		if rec.Code != tc.want {
-			t.Fatalf("x-api-key %s: status = %d, want %d, body = %s", tc.key, rec.Code, tc.want, rec.Body.String())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, anthropicCredentialRequest(route, nil, strPtr(tc.key)))
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d, body = %s", rec.Code, tc.want, rec.Body.String())
+			}
+		})
 	}
 }
 
