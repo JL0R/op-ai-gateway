@@ -79,7 +79,9 @@ they are still on, the extension warns about it.
 - `OP AI Gateway: Refresh models`
 - `OP AI Gateway: Select completion model`
 
-The model list refreshes on start, every 15 minutes and on demand. While VS
+The model list refreshes on start, every 15 minutes and on demand; a
+refresh on demand also retries ghost text after the gateway rejected the
+token. While VS
 Code is also signed in to GitHub Copilot, a status-bar warning shows that
 requests to Copilot's own models bypass the gateway; sign out of GitHub
 Copilot in VS Code (Accounts menu) to use the gateway only.
@@ -96,6 +98,15 @@ Copilot in VS Code (Accounts menu) to use the gateway only.
   differs from the running one. A VSIX installed by hand over a known build
   keeps that build's checksum, so the next update comes with the gateway's
   next build. Downloads are verified against the gateway's SHA-256 checksum.
+- `opAiGateway.completions.model` (default `""`): the gateway model id used
+  for ghost text; empty turns ghost text off. Pick one with
+  `OP AI Gateway: Select completion model`. Copilot's completion models
+  appear in the picker only when your gateway token may use the Copilot
+  vendor account (the token's vendor access).
+- `opAiGateway.completions.enable` (default on for every language except
+  `plaintext`, `markdown` and `scminput`): turns ghost text on or off per
+  language id; `"*"` is the fallback, the same shape as
+  `github.copilot.enable`.
 
 ## Security note
 
