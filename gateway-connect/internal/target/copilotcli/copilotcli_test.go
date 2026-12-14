@@ -74,6 +74,7 @@ func threeWires() []map[string]any {
 		{
 			"id": "claude-x", "kind": "chat", "capabilities": map[string]any{"vision": true, "reasoning": true},
 			"context_length": 200000, "api": []string{"messages", "chat_completions"}, "native_api": "messages",
+			"reasoning": map[string]any{"levels": []string{"low", "medium", "high"}, "default": "medium"},
 		},
 		{"id": "gpt-x", "kind": "chat", "capabilities": map[string]any{"vision": false, "reasoning": true}, "api": []string{"responses", "chat_completions"}, "native_api": "responses"},
 		{"id": "gh/qwen", "kind": "chat", "context_length": 32768, "api": []string{"chat_completions"}, "native_api": "chat_completions"},
@@ -165,22 +166,30 @@ func expectedGatewayProviders(root, token string) []any {
 	}
 }
 
-func supports(vision, reasoning bool) map[string]any {
-	return map[string]any{"supports": map[string]any{
-		"toolCalls": true, "streaming": true, "vision": vision, "reasoning_effort": reasoning,
-	}}
+// supports is the expected capabilities object; reasoning_effort is the
+// list of levels and absent without levels.
+func supports(vision bool, levels ...string) map[string]any {
+	s := map[string]any{"toolCalls": true, "streaming": true, "vision": vision}
+	if len(levels) > 0 {
+		effort := make([]any, len(levels))
+		for i, l := range levels {
+			effort[i] = l
+		}
+		s["reasoning_effort"] = effort
+	}
+	return map[string]any{"supports": s}
 }
 
 func expectedGatewayModels() []any {
 	return []any{
 		map[string]any{
 			"id": "claude-x", "provider": "op-ai-gateway-messages", "name": "claude-x",
-			"maxContextWindowTokens": float64(200000), "capabilities": supports(true, true),
+			"maxContextWindowTokens": float64(200000), "capabilities": supports(true, "low", "medium", "high"),
 		},
-		map[string]any{"id": "gpt-x", "provider": "op-ai-gateway-responses", "name": "gpt-x", "capabilities": supports(false, true)},
+		map[string]any{"id": "gpt-x", "provider": "op-ai-gateway-responses", "name": "gpt-x", "capabilities": supports(false)},
 		map[string]any{
 			"id": "gh/qwen", "provider": "op-ai-gateway-chat", "name": "gh/qwen",
-			"maxContextWindowTokens": float64(32768), "capabilities": supports(false, false),
+			"maxContextWindowTokens": float64(32768), "capabilities": supports(false),
 		},
 	}
 }
@@ -260,7 +269,7 @@ func TestSetupWritesProvidersPerWire(t *testing.T) {
 		want := map[string]any{
 			"providers": []any{expectedGatewayProviders(g.url, testToken)[2]},
 			"models": []any{map[string]any{
-				"id": "local", "provider": "op-ai-gateway-chat", "name": "local", "capabilities": supports(false, false),
+				"id": "local", "provider": "op-ai-gateway-chat", "name": "local", "capabilities": supports(false),
 			}},
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -324,6 +333,36 @@ func TestSetupWritesProvidersPerWire(t *testing.T) {
 	})
 }
 
+func TestSetupRefusesSymlinkedProvidersFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symbolic links needs extra rights on Windows")
+	}
+	g := newGateway(t, threeWires())
+	env := testEnv(t, nil)
+	linkTarget := filepath.Join(t.TempDir(), "linkTarget.json")
+	writeFile(t, linkTarget, `{"providers": []}`)
+	path := defaultProvidersPath(env)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkTarget, path); err != nil {
+		t.Fatal(err)
+	}
+	_, err := New().Setup(context.Background(), env, target.Connection{Root: g.url, Token: testToken}, opts(false))
+	if err == nil || !strings.Contains(err.Error(), "symbolische") {
+		t.Fatalf("err = %v, want the symlink refusal", err)
+	}
+	if raw, _ := os.ReadFile(linkTarget); string(raw) != `{"providers": []}` {
+		t.Fatalf("link target changed to %q", raw)
+	}
+	if uris, _ := g.seen(); len(uris) != 0 {
+		t.Fatalf("gateway contacted: %q", uris)
+	}
+	if _, err := New().Update(context.Background(), env, opts(false)); err == nil {
+		t.Fatal("update followed the symbolic link")
+	}
+}
+
 func TestUpdateReadsTokenBackAndRefreshesModels(t *testing.T) {
 	g := newGateway(t, threeWires())
 	env := testEnv(t, nil)
@@ -350,7 +389,7 @@ func TestUpdateReadsTokenBackAndRefreshesModels(t *testing.T) {
 	want := map[string]any{
 		"providers": []any{asJSON(t, userProvider), expectedGatewayProviders(g.url, "tok-new")[1]},
 		"models": []any{asJSON(t, userModel), map[string]any{
-			"id": "gpt-y", "provider": "op-ai-gateway-responses", "name": "gpt-y", "capabilities": supports(true, false),
+			"id": "gpt-y", "provider": "op-ai-gateway-responses", "name": "gpt-y", "capabilities": supports(true),
 		}},
 	}
 	if !reflect.DeepEqual(got, want) {

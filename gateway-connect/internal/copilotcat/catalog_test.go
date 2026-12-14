@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway-connect/internal/gatewayapi"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -49,6 +50,12 @@ func newGateway(t *testing.T, rows []map[string]any) *gateway {
 	return g
 }
 
+func (g *gateway) seen() (uris, auths []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.uris), slices.Clone(g.auths)
+}
+
 func fetch(t *testing.T, g *gateway) ([]Model, []string) {
 	t.Helper()
 	models, warnings, err := Fetch(context.Background(), gatewayapi.New(testToken, gatewayapi.Bearer, 5*time.Second), g.url)
@@ -65,10 +72,12 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 				"id": "claude-x", "object": "model", "kind": "chat",
 				"capabilities":   map[string]any{"vision": true, "reasoning": true, "trained_for_tool_use": true},
 				"context_length": 200000, "api": []string{"messages", "chat_completions"}, "native_api": "messages",
+				"reasoning": map[string]any{"levels": []string{"low", "medium", "high"}, "default": "medium"},
 			},
 			// No native_api (native wire not accepted): the first api entry.
+			// The reasoning flag without levels gives no levels.
 			{
-				"id": "gpt-x", "kind": "chat", "capabilities": map[string]any{"vision": false, "reasoning": false},
+				"id": "gpt-x", "kind": "chat", "capabilities": map[string]any{"vision": false, "reasoning": true},
 				"api": []string{"responses", "chat_completions"},
 			},
 			// Reasoning levels without the capability flag still count.
@@ -85,9 +94,12 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 		})
 		models, warnings := fetch(t, g)
 		want := []Model{
-			{ID: "claude-x", Name: "claude-x", Wire: WireMessages, ContextLength: 200000, Vision: true, Reasoning: true},
-			{ID: "gpt-x", Name: "gpt-x", Wire: WireResponses},
-			{ID: "gh/qwen", Name: "gh/qwen", Wire: WireChatCompletions, Reasoning: true},
+			{
+				ID: "claude-x", Name: "claude-x", Wire: WireMessages, ContextLength: 200000, Vision: true,
+				Reasoning: true, ReasoningLevels: []string{"low", "medium", "high"},
+			},
+			{ID: "gpt-x", Name: "gpt-x", Wire: WireResponses, Reasoning: true},
+			{ID: "gh/qwen", Name: "gh/qwen", Wire: WireChatCompletions, Reasoning: true, ReasoningLevels: []string{"low", "high"}},
 		}
 		if !reflect.DeepEqual(models, want) {
 			t.Fatalf("models = %+v, want %+v", models, want)
@@ -95,11 +107,12 @@ func TestFetchKeepsChatRowsAndPicksWire(t *testing.T) {
 		if len(warnings) != 0 {
 			t.Fatalf("warnings = %q, want none", warnings)
 		}
-		if !reflect.DeepEqual(g.uris, []string{"/v1/models?flavors=all"}) {
-			t.Fatalf("requests = %q", g.uris)
+		uris, auths := g.seen()
+		if !reflect.DeepEqual(uris, []string{"/v1/models?flavors=all"}) {
+			t.Fatalf("requests = %q", uris)
 		}
-		if g.auths[0] != "Bearer "+testToken {
-			t.Fatalf("Authorization = %q", g.auths[0])
+		if auths[0] != "Bearer "+testToken {
+			t.Fatalf("Authorization = %q", auths[0])
 		}
 	})
 

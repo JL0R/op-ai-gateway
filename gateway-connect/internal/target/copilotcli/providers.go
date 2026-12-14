@@ -93,7 +93,10 @@ func storedConnection(current *jsonobj.Object) (connection, error) {
 		token, _ := field(p, "bearerToken").(string)
 		base, _ := field(p, "baseUrl").(string)
 		if name != providerMessages {
-			// The OpenAI-type providers point at <root>/v1.
+			// The OpenAI-type providers point at <root>/v1. Trim exactly that
+			// before ClaudeRoot: for a root ending in /anthropic, ClaudeRoot
+			// would strip /anthropic/v1 and yield a different root than the
+			// messages provider's.
 			base = strings.TrimSuffix(strings.TrimRight(base, "/"), "/v1")
 		}
 		root, err := gwurl.ClaudeRoot(base)
@@ -204,7 +207,15 @@ func modelEntry(m copilotcat.Model, provider string) *jsonobj.Object {
 	supports.Set("toolCalls", true)
 	supports.Set("streaming", true)
 	supports.Set("vision", m.Vision)
-	supports.Set("reasoning_effort", m.Reasoning)
+	if len(m.ReasoningLevels) > 0 {
+		// The CLI expects the list of effort levels; a boolean makes it
+		// ignore the entry's reasoning effort.
+		levels := make([]any, len(m.ReasoningLevels))
+		for i, l := range m.ReasoningLevels {
+			levels[i] = l
+		}
+		supports.Set("reasoning_effort", levels)
+	}
 	caps := &jsonobj.Object{}
 	caps.Set("supports", supports)
 	e.Set("capabilities", caps)

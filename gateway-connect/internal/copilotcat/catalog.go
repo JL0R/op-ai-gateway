@@ -19,8 +19,9 @@ const (
 	WireChatCompletions = "chat_completions"
 )
 
-// msgNoWire is reported once per fetch when a row carries no known wire.
-const msgNoWire = "Das Gateway liefert keine Protokollangaben; Modelle ohne Angabe werden über Chat Completions angebunden."
+// msgNoWire is reported once per fetch when a row carries no known wire
+// (an older gateway without protocol data, or only unknown wires).
+const msgNoWire = "Für einige Modelle liefert das Gateway keine bekannte Protokollangabe; sie werden über Chat Completions angebunden."
 
 // Model is one gateway chat model as a Copilot client declares it.
 type Model struct {
@@ -28,8 +29,13 @@ type Model struct {
 	// Wire is WireMessages, WireResponses or WireChatCompletions.
 	Wire string
 	// ContextLength is the usable context window in tokens; 0 when unknown.
-	ContextLength     int
-	Vision, Reasoning bool
+	ContextLength int
+	Vision        bool
+	// Reasoning reports capabilities.reasoning or non-empty reasoning levels.
+	Reasoning bool
+	// ReasoningLevels are the row's reasoning.levels in listing order; nil
+	// when the row has none.
+	ReasoningLevels []string
 }
 
 // Fetch GETs root+"/v1/models?flavors=all" and returns the chat models in
@@ -105,9 +111,20 @@ func model(row gatewayapi.Row, id, wire string) Model {
 	caps, _ := row["capabilities"].(map[string]any)
 	m.Vision, _ = gatewayapi.Bool(caps, "vision")
 	m.Reasoning, _ = gatewayapi.Bool(caps, "reasoning")
-	if reasoning, _ := row["reasoning"].(map[string]any); reasoning != nil {
-		levels, _ := reasoning["levels"].([]any)
-		m.Reasoning = m.Reasoning || len(levels) > 0
-	}
+	m.ReasoningLevels = reasoningLevels(row)
+	m.Reasoning = m.Reasoning || len(m.ReasoningLevels) > 0
 	return m
+}
+
+// reasoningLevels returns the non-empty string entries of reasoning.levels.
+func reasoningLevels(row gatewayapi.Row) []string {
+	reasoning, _ := row["reasoning"].(map[string]any)
+	raw, _ := reasoning["levels"].([]any)
+	var levels []string
+	for _, v := range raw {
+		if s, _ := v.(string); s != "" {
+			levels = append(levels, s)
+		}
+	}
+	return levels
 }
