@@ -19,6 +19,13 @@ const CHARS_PER_TOKEN = 3;
 const DEFAULT_DEBOUNCE_MS = 250;
 const ERROR_THROTTLE_MS = 60_000;
 
+/**
+ * The code of a non-2xx the gateway relayed from the completions upstream (a
+ * Copilot proxy or an inference server with its own API key). Its 401 is the
+ * upstream's credentials, not the gateway token: no sign-in prompt, no latch.
+ */
+const UPSTREAM_ERROR_CODE = 'completions.upstream_error';
+
 export const NOT_FIM_CAPABLE_MESSAGE =
   'The selected completion model is not (or no longer) FIM-capable.';
 
@@ -31,7 +38,7 @@ export interface EngineDeps {
   client(): Promise<GatewayClient | undefined>;
   /** The selected completion model, undefined when off or gone. */
   model(): GatewayModel | undefined;
-  /** The gateway answered 401. Must not block. */
+  /** The gateway rejected the token (a 401 not relayed from the upstream). Must not block. */
   onUnauthorized(): void;
   /** A failure worth showing; called at most once a minute per message. */
   onError(message: string): void;
@@ -154,7 +161,7 @@ export class CompletionEngine {
       }
       if (!res.ok) {
         if (ctrl.signal.aborted) return undefined;
-        if (res.status === 401) {
+        if (res.status === 401 && (await errorCode(res.clone())) !== UPSTREAM_ERROR_CODE) {
           this.latch = { modelId: model.id, client };
           this.deps.onUnauthorized();
         } else if (

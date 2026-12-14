@@ -228,6 +228,33 @@ describe('CompletionEngine', () => {
     expect(await t.engine.complete(t.req('b', true), live)).toBe('abc');
   });
 
+  it('treats a 401 from the gateway itself as a token rejection', async () => {
+    const t = setup([fail(401, { error: { code: 'auth.invalid_token', message: 'no' } })]);
+    await t.engine.complete(t.req('a', true), live);
+    expect(t.unauthorized).toHaveBeenCalledTimes(1);
+    expect(t.errors).toEqual([]);
+  });
+
+  it('reports an upstream 401/403 relayed as completions.upstream_error without latching', async () => {
+    const upstream = (status: number) =>
+      fail(status, {
+        error: { code: 'completions.upstream_error', message: `upstream said ${status}` },
+      });
+    const t = setup([upstream(401), upstream(401), upstream(403), fimOk('abc')]);
+    expect(await t.engine.complete(t.req('a', true), live)).toBeUndefined();
+    expect(await t.engine.complete(t.req('b', true), live)).toBeUndefined();
+    expect(await t.engine.complete(t.req('c', true), live)).toBeUndefined();
+    expect(t.unauthorized).not.toHaveBeenCalled();
+    // throttled like any other failure: the second 401 is not reported again
+    expect(t.errors).toEqual([
+      'Completion request failed: upstream said 401',
+      'Completion request failed: upstream said 403',
+    ]);
+    // no latch: the next call is sent
+    expect(await t.engine.complete(t.req('d', true), live)).toBe('abc');
+    expect(t.client.request).toHaveBeenCalledTimes(4);
+  });
+
   it('reports a failure once a minute per message', async () => {
     const t = setup([fail(500, { error: 'boom' })]);
     await t.engine.complete(t.req('a', true), live);

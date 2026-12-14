@@ -340,7 +340,12 @@ export function activate(context: vscode.ExtensionContext): void {
       ghostClient.reset();
       await refresh();
     }),
-    vscode.commands.registerCommand('opAiGateway.refreshModels', refresh),
+    // A manual refresh also lifts the ghost-text 401 latch (a fresh client
+    // instance), so a token fixed on the gateway side works without a re-sign-in.
+    vscode.commands.registerCommand('opAiGateway.refreshModels', async () => {
+      ghostClient.reset();
+      await refresh();
+    }),
   );
 
   void checkGuard();
