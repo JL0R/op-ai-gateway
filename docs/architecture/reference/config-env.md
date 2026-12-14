@@ -230,6 +230,25 @@ and, for what discovery does with the version,
 The subscription path additionally requires `OP_AI_GATEWAY_CAPTURE_ENCRYPTION_KEY`
 (above) on a disk-backed store.
 
+### Storage module (system settings, no env-var form)
+
+Storage (storage servers, the catalog, uploads, Hugging Face import, copies onto AI servers,
+installed packages) and its mirror are governed by **two system settings** held in the
+`system_settings` store and edited in the portal's System settings, in the **Storage** panel
+(no `OP_AI_GATEWAY_*` env var or config-file key):
+
+| System setting | Values | Default | Effect |
+|---|---|---|---|
+| `storage_enabled` | `bool` | **off** | The master module switch (absent, blank or unparseable reads off). When off the storage navigation, row actions and role option are hidden, every storage portal route answers `409 storage.module_disabled`, and the agents get no `storage`, `target` or `mirror` part in their transfer documents and no storage NetBird policies. A pause: nothing stored is deleted. Switching it off while a storage job is queued or running is refused with `409 storage.module_in_use`. |
+| `mirror_enabled` | `bool` | **off** | The mirror sub-switch. The mirror is effective only while `storage_enabled` is on as well; the setting stays writable while storage is off but has no effect, and the portal shows its checkbox disabled. When the mirror is off the mirror routes answer `409 mirror.module_disabled`, the documents carry no mirror part and the mirror NetBird policies are removed. Switching the effective mirror off while a prefill run or a cache delete is queued or running is refused with `409 mirror.module_in_use`. |
+
+An installation that already uses storage is switched on by migration 137 (`storage_enabled`
+where a server holds the `storage` role, `mirror_enabled` where additionally a mirror source
+exists); a new installation starts with both off. The agent's local settings (`mirror_dir`,
+`mirror_client`, `mirror_allow_internet`) are separate and unchanged. See
+[Storage Servers §25](../cross-cutting/storage-servers.md#25-the-module-switch) and
+[ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running).
+
 ### Anthropic prompt caching (system setting, no env-var form)
 
 One further system setting, held in `system_settings` and edited in the portal's

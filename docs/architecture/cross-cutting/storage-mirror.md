@@ -54,7 +54,8 @@ with the existing per-server peer keys; metadata is never synced and sync never 
 [ADR-133](../09-architecture-decisions.md#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 (desired-state documents, results reported upward) and
 [ADR-136](../09-architecture-decisions.md#adr-136--storage-copy-reachability-is-a-gateway-managed-netbird-family-with-a-24-h-linger)
-(a gateway-managed NetBird family per storage server).
+(a gateway-managed NetBird family per storage server); the gateway-side module switch is
+[ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running).
 
 ## Intent, guarantees and the approaches taken
 
@@ -130,6 +131,18 @@ agent that does not declare them is delivered nothing, and the portal hides what
   server, and the mirror status of an AI server ([§12](#12-rights-and-the-portal)).
 
 ## 2. Local hard switches
+
+The gateway has a switch of its own above these: the system settings `storage_enabled` and
+`mirror_enabled` ([Storage Servers §25](storage-servers.md#25-the-module-switch), [ADR-146](../09-architecture-decisions.md#adr-146--storage-is-a-system-settings-module-and-the-mirror-its-sub-switch-off-pauses-through-the-existing-role-and-document-paths-and-is-refused-while-work-is-running)).
+The mirror is **effective** only while both are on. Off, the gateway sends no mirror part
+(`storage.mirror` on the storage server, `mirror` on the AI server) and removes the mirror
+NetBird policies; the agent then behaves as if no mirror were configured, and it deletes
+nothing (its store and every stored source, profile and cache entry stay). The two kinds of
+switch are independent and both must allow a mirror: `mirror_enabled` is the administrator's
+choice at the gateway and nothing on an agent changes it, while the agent's `mirror_client` and
+`mirror_allow_internet` below are local opt-ins that nothing the gateway sends can turn on.
+Switching `mirror_enabled` on does not make an AI server a mirror client; its agent still needs
+`mirror_client`.
 
 Two agent settings are local opt-ins that nothing the gateway sends can turn on
 ([config-env](../reference/config-env.md#agent-op_agent_)):
@@ -1957,6 +1970,13 @@ one storage server thus learns nothing about the rest of the fleet.
 listings); an unknown or expired listing, or one of another server, is
 `404 mirror.cache_list_expired`.
 
+While the mirror is off the portal's mirror routes answer `409 mirror.module_disabled` (and
+`409 storage.module_disabled` while storage is off, the master answering first, [Storage Servers
+§25](storage-servers.md#25-the-module-switch)), the **Mirror** area, the mirror section of the
+storage server page and the mirror action of the AI server row are hidden, and the mirror
+cannot be switched off while a prefill run or a cache delete is queued or running
+(`409 mirror.module_in_use` on the system-settings write). The agent-facing routes stay open.
+
 The portal's **Mirror** area is shown in system admin mode only. A profile marks one primary
 source per type whose descriptor sets `primary` (the editor offers the flag only there), and its
 prefill editor shows structured fields for a `huggingface` entry (repository, type, revision,
@@ -2043,6 +2063,11 @@ serves (and is not known to lack `mirror_client`), and from every other storage 
 serves a source. There is no linger. Sync uses these storage-to-storage rules unchanged: every
 storage server serving a source already has a rule into every other one's listen port, both
 directions, so a sync pass needs no rule of its own (pinned by the existing NetBird rule test).
+
+While the mirror is effectively off (storage off, or the `mirror_enabled` switch off) this family
+desires no rules, so its managed policies are removed; switching it on restores them through the
+same reconcile. A pass that cannot read the switches is skipped rather than guessed
+([Storage Servers §25](storage-servers.md#25-the-module-switch)).
 
 **Trust model.** The mirror guarantees completeness and integrity, not trust:
 
@@ -2289,4 +2314,8 @@ malformed `after`, `limit` or `key`), `mirror.io_failed`. Sync pass results
 ([§3.14](#314-sync-between-storage-servers)): `mirror.peer_unreachable`, `mirror.peer_failed`,
 `mirror.space_exhausted`, `mirror.sync_disk_low`, `mirror.integrity_failed`, `mirror.io_failed`,
 or the peer's own mirror code.
+Module switch: `mirror.module_disabled` (`409`, every mirror portal route while storage is on and
+the mirror is off; with storage off the same routes answer `storage.module_disabled`),
+`mirror.module_in_use` (`409`, the system-settings write that would switch the effective mirror
+off while a prefill run or a cache delete is queued or running).
 Portal API: see [API surface](../reference/api-surface.md#storage-mirror).
