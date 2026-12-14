@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
 
 let counter = 0;
@@ -10,6 +10,13 @@ let counter = 0;
 export function uniqueEmail(prefix = "e2e"): string {
   counter += 1;
   return `${prefix}-${Date.now()}-${counter}@example.test`;
+}
+
+// Server rows always keep their actions in the row menu ("Aktionen"):
+// opens that menu on `row` and clicks the menu item named `name`.
+export async function clickRowAction(row: Locator, name: string): Promise<void> {
+  await row.getByRole("button", { name: messages.de.listRowMenu }).click();
+  await row.page().getByRole("menuitem", { name }).click();
 }
 
 export async function login(page: Page, email: string, password: string): Promise<void> {

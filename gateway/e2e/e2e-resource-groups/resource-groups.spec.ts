@@ -3,7 +3,7 @@
 
 import { expect, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login, setPassword, uniqueEmail } from "../e2e/helpers";
+import { clickRowAction, login, setPassword, uniqueEmail } from "../e2e/helpers";
 import {
   RESOURCE_GROUPS_ADMIN_EMAIL,
   RESOURCE_GROUPS_ADMIN_NAME,
@@ -893,7 +893,7 @@ test.describe("Resource Groups — server-owner self-service membership", () => 
     expect(serversFetch.ok()).toBe(true);
     const xRow = uPage.getByRole("row", { name: new RegExp(OWN_SERVER_X) });
     await expect(xRow).toBeVisible();
-    await xRow.getByRole("button", { name: t.serverResourceGroupsAction }).click();
+    await clickRowAction(xRow, t.serverResourceGroupsAction);
     const rgSwitch = uPage.getByRole("switch", { name: OWN_RG });
     await expect(rgSwitch).toBeVisible();
     await expect(rgSwitch).not.toBeChecked();

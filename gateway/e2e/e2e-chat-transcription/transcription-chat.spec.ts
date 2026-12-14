@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 import { createStreamHolds, sseFrame, type Hold } from "../e2e/stream-stub";
 
 // A speech-to-text turn in the PORTAL CHAT, proven across a real process boundary.
@@ -723,7 +723,7 @@ test("1 — an audio_cpp application created through the portal form is probed, 
   // application up.
   await page.getByRole("link", { name: t.servers }).click();
   await expect(row(SERVER_NAME)).toBeVisible();
-  await row(SERVER_NAME).getByRole("button", { name: t.applicationManage }).click();
+  await clickRowAction(row(SERVER_NAME), t.applicationManage);
   await page.getByRole("button", { name: t.applicationCreate }).click();
   await page.getByRole("combobox", { name: t.applicationType }).click();
   await page.getByRole("option", { name: "audio_cpp", exact: true }).click();
