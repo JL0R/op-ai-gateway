@@ -67,6 +67,52 @@ describe('GatewayClient.listModels', () => {
     expect((await c.listModels()).map((m) => m.id)).toEqual(['chat', 'old']);
   });
 
+  it('keeps completion rows with fim', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([
+        { id: 'chat', kind: 'chat', api: ['responses'] },
+        {
+          id: 'ghost',
+          kind: 'completion',
+          api: ['completions'],
+          capabilities: { fim: true },
+        },
+      ]),
+    );
+    const models = await c.listModels();
+    expect(models.map((m) => [m.id, m.kind, m.fim, m.wire])).toEqual([
+      ['chat', 'chat', false, 'responses'],
+      ['ghost', 'completion', true, 'chat_completions'],
+    ]);
+  });
+
+  it('reads capabilities.fim', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([
+        { id: 'a', api: ['messages'], capabilities: { fim: true } },
+        { id: 'b', api: ['messages'], capabilities: { fim: 'yes' } },
+        { id: 'c', api: ['messages'], capabilities: { vision: true } },
+      ]),
+    );
+    expect((await c.listModels()).map((m) => [m.id, m.fim])).toEqual([
+      ['a', true],
+      ['b', false],
+      ['c', false],
+    ]);
+  });
+
+  it('completion rows do not trigger the no-wire warning', async () => {
+    const c = new GatewayClient(
+      { url: 'https://gw', token: TOKEN },
+      reply([{ id: 'ghost', kind: 'completion', api: ['completions'] }]),
+    );
+    await c.listModels();
+    expect(c.warnings).toEqual([]);
+    expect(c.fallbackIds).toEqual([]);
+  });
+
   it('maps name, context length, vision and reasoning', async () => {
     const c = new GatewayClient(
       { url: 'https://gw', token: TOKEN },
@@ -93,17 +139,29 @@ describe('GatewayClient.listModels', () => {
         id: 'm1',
         name: 'Model One',
         wire: 'messages',
+        kind: 'chat',
+        fim: false,
         contextLength: 200000,
         vision: true,
         reasoning: true,
         reasoningLevels: ['low', 'high'],
         reasoningDefault: 'high',
       },
-      { id: 'm2', name: 'm2', wire: 'messages', vision: false, reasoning: false },
+      {
+        id: 'm2',
+        name: 'm2',
+        wire: 'messages',
+        kind: 'chat',
+        fim: false,
+        vision: false,
+        reasoning: false,
+      },
       {
         id: 'm3',
         name: 'm3',
         wire: 'responses',
+        kind: 'chat',
+        fim: false,
         vision: false,
         reasoning: true,
         reasoningLevels: ['low', 'max'],

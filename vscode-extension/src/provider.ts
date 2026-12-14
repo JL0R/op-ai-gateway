@@ -170,7 +170,8 @@ export class GatewayChatProvider implements vscode.LanguageModelChatProvider {
   }
 
   /** Replaces the cached list; true when it changed. */
-  setModels(models: GatewayModel[]): boolean {
+  setModels(all: GatewayModel[]): boolean {
+    const models = all.filter((m) => m.kind === 'chat');
     const key = JSON.stringify(models);
     if (key === this.key) return false;
     this.key = key;

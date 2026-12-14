@@ -9,7 +9,12 @@ export type Wire = 'messages' | 'responses' | 'chat_completions';
 export interface GatewayModel {
   id: string;
   name: string;
+  /** Never used for a completion row (placeholder chat_completions). */
   wire: Wire;
+  /** `completion` rows (Copilot ghost-text models) are not chat models. */
+  kind: 'chat' | 'completion';
+  /** The row's capabilities.fim: the model takes fill-in-the-middle prompts. */
+  fim: boolean;
   contextLength?: number;
   vision: boolean;
   reasoning: boolean;
@@ -98,22 +103,23 @@ export class GatewayClient {
     for (const raw of rows) {
       const row = asRecord(raw);
       const id = typeof row.id === 'string' ? row.id : '';
-      const chat = !('kind' in row) || row.kind === 'chat';
-      if (!id || seen.has(id) || !chat || row.original_model_id != null) continue;
+      const kind = !('kind' in row) || row.kind === 'chat' ? 'chat' : row.kind;
+      if (!id || seen.has(id) || row.original_model_id != null) continue;
+      if (kind !== 'chat' && kind !== 'completion') continue;
       seen.add(id);
-      let wire = pickWire(row);
+      let wire = kind === 'chat' ? pickWire(row) : undefined;
       if (!wire) {
         wire = 'chat_completions';
-        this.fallbackIds.push(id);
+        if (kind === 'chat') this.fallbackIds.push(id);
       }
-      models.push(toModel(row, id, wire));
+      models.push(toModel(row, id, wire, kind));
     }
     if (this.fallbackIds.length > 0) this.warnings.push(NO_WIRE_WARNING);
     return models;
   }
 }
 
-function toModel(row: Row, id: string, wire: Wire): GatewayModel {
+function toModel(row: Row, id: string, wire: Wire, kind: 'chat' | 'completion'): GatewayModel {
   const caps = asRecord(row.capabilities);
   const reasoning = asRecord(row.reasoning);
   const levels = Array.isArray(reasoning.levels)
@@ -129,6 +135,8 @@ function toModel(row: Row, id: string, wire: Wire): GatewayModel {
     id,
     name,
     wire,
+    kind,
+    fim: caps.fim === true,
     vision: caps.vision === true,
     reasoning: caps.reasoning === true || levels.length > 0,
   };

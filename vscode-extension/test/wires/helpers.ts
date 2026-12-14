@@ -47,6 +47,8 @@ export const model = (over: Partial<GatewayModel> = {}): GatewayModel => ({
   id: 'model-x',
   name: 'Model X',
   wire: 'messages',
+  kind: 'chat',
+  fim: false,
   vision: true,
   reasoning: true,
   ...over,
