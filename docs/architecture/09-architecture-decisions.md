@@ -16835,8 +16835,9 @@ not say.
   installed build's, which it keeps in global state (handed over as `vsix_sha256` by
   gateway-connect, which writes the SHA-256 it verified, and stored after each self-update). A
   rebuilt VSIX of an unchanged version is therefore installed too. While the installed build's
-  SHA-256 is unknown (a manual install, an older gateway-connect) it falls back to comparing the
-  versions.
+  SHA-256 is unknown (a first install by hand, an older gateway-connect) it falls back to
+  comparing the versions; a VSIX installed by hand over a known build keeps that build's SHA-256,
+  so the next update follows the gateway's next build.
 - **The VSIX check guards the transport, not the source.** gateway-connect and the extension
   install a VSIX only when its SHA-256 matches both the manifest and the download's
   `X-Checksum-SHA256` (the extension also checks the size). That catches a corrupt or truncated

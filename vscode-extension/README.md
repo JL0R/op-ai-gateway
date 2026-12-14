@@ -55,9 +55,10 @@ Copilot in VS Code (Accounts menu) to use the gateway only.
   whenever its SHA-256 checksum differs from the installed build's (which
   `gateway-connect` hands over and each update records), so a rebuilt VSIX
   of the same version is picked up too. While the installed build is
-  unknown (for example after a manual install), a build is installed when
-  its version differs from the running one. Downloads are verified against
-  the gateway's SHA-256 checksum.
+  unknown (a first install by hand), a build is installed when its version
+  differs from the running one. A VSIX installed by hand over a known build
+  keeps that build's checksum, so the next update comes with the gateway's
+  next build. Downloads are verified against the gateway's SHA-256 checksum.
 
 ## Security note
 
