@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 import {
   CERTS_ADMIN_EMAIL,
   CERTS_ADMIN_NAME,
@@ -366,7 +366,7 @@ async function createServerRaw(page: Page, opts: { name: string; domain: string;
 /** Opens the edit-form for the server row named `serverName` (mirrors e2e-servers/servers.spec.ts's openEditServer). */
 async function openEditServer(page: Page, serverName: string): Promise<void> {
   const row = page.getByRole("row", { name: new RegExp(escapeRegExp(serverName)) });
-  await row.getByRole("button", { name: t.serverActionEdit }).click();
+  await clickRowAction(row, t.serverActionEdit);
 }
 
 /**

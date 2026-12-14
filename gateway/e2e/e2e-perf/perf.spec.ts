@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expect, test } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 
 const t = messages.de;
 const GW = "http://127.0.0.1:8091";
@@ -194,10 +194,9 @@ test.describe("live agent Performance tab", () => {
     await login(page, "dev@example.test", "dev-secret");
 
     // Navigate to the AI-Servers view and open the mock-server row's Leistung
-    // action. The five row actions render inline (icons), so it is a button whose
-    // accessible name is t.serverPerformance; only one server is seeded.
+    // action from the row menu; only one server is seeded.
     await page.getByRole("link", { name: t.servers }).click();
-    await page.getByRole("button", { name: t.serverPerformance }).click();
+    await clickRowAction(page.getByRole("row", { name: /Mock Server/ }), t.serverPerformance);
 
     // The sub-view breadcrumb + panel carry the seeded server name.
     await expect(page.getByText("Mock Server").first()).toBeVisible();

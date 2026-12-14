@@ -3,7 +3,7 @@
 
 import { expect, test, type Browser, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login, setPassword, uniqueEmail } from "../e2e/helpers";
+import { clickRowAction, login, setPassword, uniqueEmail } from "../e2e/helpers";
 import { SERVERS_ADMIN_EMAIL, SERVERS_ADMIN_NAME, SERVERS_ADMIN_PASSWORD } from "../playwright.servers.config";
 
 const t = messages.de;
@@ -242,7 +242,7 @@ async function createServer(
 /** Opens the edit-form for the server row named `serverName`. */
 async function openEditServer(page: Page, serverName: string): Promise<void> {
   const row = page.getByRole("row", { name: new RegExp(serverName) });
-  await row.getByRole("button", { name: t.serverActionEdit }).click();
+  await clickRowAction(row, t.serverActionEdit);
 }
 
 /**

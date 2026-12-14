@@ -2074,7 +2074,10 @@ export function ServerList({
           columns={columns}
           rowKey={(s) => s.id}
           actions={rowActions}
-          maxInlineActions={isStorage ? 12 : 11}
+          // Always the row menu: the module switches (storage, mirror,
+          // NetBird) hide row actions, and a count-based inline cap would
+          // flip the row layout whenever one of them changes.
+          maxInlineActions={0}
           storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
           minWidth={860}
           labels={listTableLabels(t)}

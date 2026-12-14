@@ -1320,6 +1320,15 @@ afterEach(() => {
   delete document.documentElement.dataset.mode;
 });
 
+// Server rows always keep their actions in the kebab row menu ("Aktionen"); MUI
+// closes the menu after an item click, so every action re-opens it. Scope to a
+// row when the list holds several servers.
+async function clickRowAction(name: string, row?: HTMLElement) {
+  const scope = row ? within(row) : screen;
+  fireEvent.click(await scope.findByRole('button', { name: 'Aktionen' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name }));
+}
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -1948,7 +1957,7 @@ describe('App', () => {
 
     // Edit opens the sub-view mask; for a non-admin it has no owner picker, and the
     // name field is a plain "Name" label prefilled with the edited server's name.
-    fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+    await clickRowAction('Bearbeiten');
     const nameField = await screen.findByLabelText('Name');
     expect(nameField).toHaveValue('GPU 1');
     expect(screen.queryByLabelText('Besitzer')).not.toBeInTheDocument();
@@ -1960,7 +1969,7 @@ describe('App', () => {
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+    await clickRowAction('Bearbeiten');
 
     // The owner picker is now a searchable multi-select (chips) inside the edit
     // mask; the existing owner is preselected as a "Dev User" chip. findBy waits
@@ -1978,7 +1987,7 @@ describe('App', () => {
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+    await clickRowAction('Bearbeiten');
     const form = (await screen.findByRole('heading', { name: 'Server bearbeiten' })).closest(
       'section',
     ) as HTMLElement;
@@ -2012,7 +2021,7 @@ describe('App', () => {
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+    await clickRowAction('Bearbeiten');
     const form = (await screen.findByRole('heading', { name: 'Server bearbeiten' })).closest(
       'section',
     ) as HTMLElement;
@@ -2040,7 +2049,7 @@ describe('App', () => {
 
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
-    fireEvent.click(screen.getByRole('button', { name: 'Löschen' }));
+    await clickRowAction('Löschen');
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Löschen' }));
 
@@ -2053,7 +2062,7 @@ describe('App', () => {
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Anwendungen' }));
+    await clickRowAction('Anwendungen');
     expect(
       await screen.findByRole('heading', { name: 'Anwendungen', level: 2 }),
     ).toBeInTheDocument();
@@ -2120,7 +2129,7 @@ describe('App', () => {
 
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
-    fireEvent.click(screen.getByRole('button', { name: 'Anwendungen' }));
+    await clickRowAction('Anwendungen');
     await screen.findByText('http://gpu1.example.test:11434');
 
     fireEvent.click(screen.getByRole('button', { name: 'Modell-Zuordnungen' }));
@@ -2199,7 +2208,7 @@ describe('App', () => {
 
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
-    fireEvent.click(screen.getByRole('button', { name: 'Anwendungen' }));
+    await clickRowAction('Anwendungen');
     await screen.findByText('http://gpu1.example.test:11434');
     fireEvent.click(screen.getByRole('button', { name: 'Modell-Zuordnungen' }));
     await screen.findByRole('heading', { name: 'Modell-Zuordnungen', level: 2 });
@@ -2296,7 +2305,7 @@ describe('App', () => {
 
     await gotoNav('AI Server');
     await screen.findByText('GPU 1');
-    fireEvent.click(screen.getByRole('button', { name: 'Anwendungen' }));
+    await clickRowAction('Anwendungen');
 
     // open app_1's mappings and sync to render a summary
     const app1Row = (await screen.findByText('http://gpu1.example.test:11434')).closest(
@@ -2364,7 +2373,7 @@ describe('App', () => {
     await screen.findByText('GPU 1');
 
     // applications sub-view: exactly one back control (the breadcrumb "Zurück")
-    fireEvent.click(screen.getByRole('button', { name: 'Anwendungen' }));
+    await clickRowAction('Anwendungen');
     await screen.findByText('http://gpu1.example.test:11434');
     expect(screen.getAllByRole('button', { name: 'Zurück' })).toHaveLength(1);
 
@@ -2393,7 +2402,7 @@ describe('App', () => {
 
     // The reporting-agent panel is now its own sub-view, reached via the server
     // row's "Server-Reporting-Agent" action (no longer nested under Anwendungen).
-    fireEvent.click(screen.getByRole('button', { name: 'Server-Reporting-Agent' }));
+    await clickRowAction('Server-Reporting-Agent');
 
     const agentPanel = (
       await screen.findByRole('heading', { name: 'Server-Reporting-Agent', level: 2 })
@@ -2458,7 +2467,7 @@ describe('App', () => {
 
     // open server A (GPU 1) and generate its reporting token
     const rowA = screen.getByText('GPU 1').closest('tr') as HTMLTableRowElement;
-    fireEvent.click(within(rowA).getByRole('button', { name: 'Server-Reporting-Agent' }));
+    await clickRowAction('Server-Reporting-Agent', rowA);
 
     const panelA = (
       await screen.findByRole('heading', { name: 'Server-Reporting-Agent', level: 2 })
@@ -2476,7 +2485,7 @@ describe('App', () => {
 
     // open server B (GPU Beta): its panel remounts fresh and must not show A's secret
     const rowB = screen.getByText('GPU Beta').closest('tr') as HTMLTableRowElement;
-    fireEvent.click(within(rowB).getByRole('button', { name: 'Server-Reporting-Agent' }));
+    await clickRowAction('Server-Reporting-Agent', rowB);
 
     const panelB = (
       await screen.findByRole('heading', { name: 'Server-Reporting-Agent', level: 2 })

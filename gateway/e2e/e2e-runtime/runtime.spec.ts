@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expect, request as apiRequest, test, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { messages } from "../../frontend/src/i18n";
-import { login } from "../e2e/helpers";
+import { clickRowAction, login } from "../e2e/helpers";
 import { RUNTIME_AGENT_BIN, RUNTIME_ROUTER_PORT, RUNTIME_STUB_BIN } from "../playwright.runtime.config";
 
 // The agent-managed model runtime, proven across REAL process boundaries.
@@ -586,7 +586,7 @@ test("1 — an AI server and a server_agent application, created through the por
   // below). The health interval is pinned to the 5s minimum so a probe that
   // happens to fire before the router is bound is corrected quickly instead of
   // leaving the application unreachable for the 30s system default.
-  await row(SERVER_NAME).getByRole("button", { name: t.applicationManage }).click();
+  await clickRowAction(row(SERVER_NAME), t.applicationManage);
   await page.getByRole("button", { name: t.applicationCreate }).click();
   await page.getByRole("combobox", { name: t.applicationType }).click();
   await page.getByRole("option", { name: "server_agent", exact: true }).click();
