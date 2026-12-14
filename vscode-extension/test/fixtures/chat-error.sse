@@ -1,0 +1,6 @@
+data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"local-qwen","choices":[{"index":0,"delta":{"content":"Partial"},"finish_reason":null}]}
+
+data: {"error":{"code":"provider_error","message":"The upstream provider failed."}}
+
+data: [DONE]
+
