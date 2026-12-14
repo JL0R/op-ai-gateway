@@ -1298,34 +1298,47 @@ func (r *Resolver) resolveVendorAccount(ctx context.Context, token auth.Token, r
 	}
 	decision := isVendorDecisionRequest(req, apiFlavor)
 	for _, acc := range accounts {
-		if !r.vendorAccountUsable(acc, token, apiFlavor, decision) {
-			continue
+		t, ok, err := r.vendorAccountServes(ctx, acc, token, req, apiFlavor, decision, credits)
+		if err != nil || ok {
+			return t, ok, err
 		}
-		prefix, allowed := TokenVendorPrefix(token, acc)
-		if !allowed {
-			continue
-		}
-		models, err := r.store.VendorAccountModels(ctx, acc.ID)
-		if err != nil {
-			return Target{}, false, fmt.Errorf("resolve vendor account models: %w", err)
-		}
-		t, ok := vendorAccountModelMatch(acc, models, token, prefix, req, apiFlavor)
-		if !ok {
-			continue
-		}
-		// A Copilot account whose included credits are used up (and that may not
-		// run into billed overage) is skipped like an unusable one. Checked only
-		// for the account whose row matched, so no other request pays the usage
-		// read or fails on it. The skip is noted for the credits refusal.
-		if u, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock()); err != nil {
-			return Target{}, false, err
-		} else if exhausted {
-			credits.note(u, vendorUsageFiguresVisible(token, acc))
-			continue
-		}
-		return t, true, nil
 	}
 	return Target{}, false, nil
+}
+
+// vendorAccountServes is resolveVendorAccount's step for ONE account: the
+// dispatch target when acc is usable, the token may use it, one of its model
+// rows matches the request and (for a Copilot account) its included credits are
+// not used up; ok false means the loop moves on to the next account. A Copilot
+// account whose credits are used up (and that may not run into billed overage)
+// is skipped like an unusable one; that is checked only for the account whose
+// row matched, so no other request pays the usage read or fails on it, and the
+// skip is noted in credits for the credits refusal.
+func (r *Resolver) vendorAccountServes(ctx context.Context, acc VendorAccount, token auth.Token, req inference.Request, apiFlavor string, decision bool, credits *copilotCreditsSkips) (Target, bool, error) {
+	if !r.vendorAccountUsable(acc, token, apiFlavor, decision) {
+		return Target{}, false, nil
+	}
+	prefix, allowed := TokenVendorPrefix(token, acc)
+	if !allowed {
+		return Target{}, false, nil
+	}
+	models, err := r.store.VendorAccountModels(ctx, acc.ID)
+	if err != nil {
+		return Target{}, false, fmt.Errorf("resolve vendor account models: %w", err)
+	}
+	t, ok := vendorAccountModelMatch(acc, models, token, prefix, req, apiFlavor)
+	if !ok {
+		return Target{}, false, nil
+	}
+	u, exhausted, err := r.copilotAccountExhausted(ctx, acc, r.clock())
+	if err != nil {
+		return Target{}, false, err
+	}
+	if exhausted {
+		credits.note(u, vendorUsageFiguresVisible(token, acc))
+		return Target{}, false, nil
+	}
+	return t, true, nil
 }
 
 // vendorAccountUsable is resolveVendorAccount's per-account gate, before any
