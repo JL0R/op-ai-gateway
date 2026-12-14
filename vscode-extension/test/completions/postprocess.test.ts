@@ -66,4 +66,26 @@ describe('cleanCompletion', () => {
   it('strips a lone closing fence', () => {
     expect(cleanCompletion('foo\n```', ctx({ multiline: true }))).toBe('foo');
   });
+
+  describe('chat restating the cursor line', () => {
+    const chat = (raw: string, prefix: string, suffix = '') =>
+      cleanCompletion(raw, ctx({ prefix, suffix }), { chat: true });
+
+    it('drops the restated line start', () => {
+      expect(chat('return a + b', '    return ')).toBe('a + b');
+      expect(chat('return a + b', '    ret')).toBe('urn a + b');
+      expect(chat('x = foo(a, b)', '    x = foo(')).toBe('a, b)');
+      expect(chat('x = foo(a, b)', '    x = foo(', ')')).toBe('a, b');
+      expect(chat('    return a + b', '    return ')).toBe('a + b');
+    });
+
+    it('leaves a plain continuation and mid-token overlaps alone', () => {
+      expect(chat('a + b', '    return ')).toBe('a + b');
+      expect(chat('al + 1', '    total')).toBe('al + 1');
+    });
+
+    it('is not applied to FIM answers', () => {
+      expect(cleanCompletion('return a + b', ctx({ prefix: '    return ' }))).toBe('return a + b');
+    });
+  });
 });

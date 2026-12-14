@@ -281,4 +281,12 @@ describe('CompletionEngine', () => {
     expect(await t.engine.complete(t.req('Pa', false, 'bc;'), live)).toBeUndefined();
     expect(t.client.request).toHaveBeenCalledTimes(1);
   });
+
+  it('drops a restated line start on the chat path only', async () => {
+    const t = setup([new Response(chatSse({ content: 'return a + b' }))]);
+    t.state.model = chatModel;
+    expect(await t.engine.complete(t.req('    return ', true), live)).toBe('a + b');
+    const f = setup([fimOk('return a + b')]);
+    expect(await f.engine.complete(f.req('    return ', true), live)).toBe('return a + b');
+  });
 });

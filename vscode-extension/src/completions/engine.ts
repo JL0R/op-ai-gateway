@@ -177,7 +177,7 @@ export class CompletionEngine {
     }
     if (ctrl.signal.aborted) return undefined;
     this.deps.onSuccess?.();
-    const completion = cleanCompletion(raw, ctx);
+    const completion = cleanCompletion(raw, ctx, { chat: !model.fim });
     if (completion === undefined) return undefined;
     this.cache = { modelId: model.id, path: req.path, prefix: rawPrefix, completion };
     return completion;
