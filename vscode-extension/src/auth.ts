@@ -27,19 +27,49 @@ export interface StateStore {
   update(key: string, value: unknown): PromiseLike<void>;
 }
 
-/** Trims whitespace and trailing slashes; undefined unless http(s). */
+// API suffixes a pasted URL may carry; the extension appends its own paths
+// to the gateway root (gateway-connect's ClaudeRoot strips the same).
+const API_SUFFIXES = ['/anthropic/v1/models', '/anthropic/v1', '/v1/models', '/v1'];
+
+/**
+ * Plain HTTP is allowed only for these hosts (as gateway-connect's
+ * gwurl.IsLoopback): localhost, *.localhost, 127.0.0.0/8 and [::1]. `host`
+ * is a WHATWG URL hostname, so it is lower-case and IPv4 is canonical.
+ */
+function isLoopback(host: string): boolean {
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === '[::1]'
+  );
+}
+
+/**
+ * Returns the gateway root of an http(s) URL, undefined when it is not
+ * acceptable: https, or http for a loopback host only; no credentials, query
+ * or fragment. Trailing slashes and a pasted API suffix (/v1, /v1/models,
+ * /anthropic/v1[/models]) are removed; another path prefix is kept.
+ */
 export function normalizeUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim().replace(/\/+$/, '');
+  const trimmed = raw.trim();
+  if (trimmed.includes('?') || trimmed.includes('#')) return undefined;
+  let u: URL;
   try {
-    const u = new URL(trimmed);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
-    // Credentials never belong in the stored URL.
-    if (u.username || u.password) return undefined;
+    u = new URL(trimmed);
   } catch {
     return undefined;
   }
-  return trimmed;
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopback(u.hostname))) {
+    return undefined;
+  }
+  // Credentials never belong in the stored URL.
+  if (u.username || u.password) return undefined;
+  let path = u.pathname.replace(/\/+$/, '');
+  const suffix = API_SUFFIXES.find((s) => path.endsWith(s));
+  if (suffix) path = path.slice(0, -suffix.length).replace(/\/+$/, '');
+  return `${u.protocol}//${u.host}${path}`;
 }
 
 export async function storeCredentials(
@@ -141,7 +171,9 @@ async function consume(
   const url = normalizeUrl(rec.gateway_url);
   const token = typeof rec.token === 'string' ? rec.token.trim() : '';
   if (!url || !token) {
-    warn('Handoff file ignored: it needs an http(s) gateway_url without credentials, and a token.');
+    warn(
+      'Handoff file ignored: it needs a token and an https gateway_url (http only for a loopback host) without credentials, query or fragment.',
+    );
     return undefined;
   }
   const creds = { url, token };
@@ -149,7 +181,8 @@ async function consume(
   try {
     await unlink(path);
   } catch (e) {
-    if (errCode(e) !== 'ENOENT') throw e;
+    // The sign-in stands; a leftover file is consumed again next time.
+    if (errCode(e) !== 'ENOENT') warn('Handoff file could not be deleted.');
   }
   return creds;
 }

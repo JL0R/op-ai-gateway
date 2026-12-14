@@ -16,7 +16,10 @@ import {
   type StateStore,
 } from '../src/auth';
 
-const hooks = vi.hoisted(() => ({ openError: undefined as NodeJS.ErrnoException | undefined }));
+const hooks = vi.hoisted(() => ({
+  openError: undefined as NodeJS.ErrnoException | undefined,
+  unlinkError: undefined as NodeJS.ErrnoException | undefined,
+}));
 vi.mock('node:fs/promises', async (orig) => {
   const real = await orig<typeof import('node:fs/promises')>();
   return {
@@ -24,6 +27,10 @@ vi.mock('node:fs/promises', async (orig) => {
     open: (...args: Parameters<typeof real.open>) => {
       if (hooks.openError) return Promise.reject(hooks.openError);
       return real.open(...args);
+    },
+    unlink: (...args: Parameters<typeof real.unlink>) => {
+      if (hooks.unlinkError) return Promise.reject(hooks.unlinkError);
+      return real.unlink(...args);
     },
   };
 });
@@ -68,6 +75,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   hooks.openError = undefined;
+  hooks.unlinkError = undefined;
   vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
@@ -135,6 +143,25 @@ describe('consumeHandoff', () => {
     expect(warnings).toHaveLength(0);
   });
 
+  it('still signs in when the file cannot be deleted, and says so', async () => {
+    await write({ gateway_url: 'https://gw.example.com', token: 'tok-secret' });
+    hooks.unlinkError = Object.assign(new Error('busy'), { code: 'EPERM' });
+    const warnings: string[] = [];
+    const creds = await consumeHandoff(dir, secrets, state, (m) => warnings.push(m));
+    expect(creds).toEqual({ url: 'https://gw.example.com', token: 'tok-secret' });
+    expect(secrets.data.get(SECRET_KEY)).toBe('tok-secret');
+    expect(warnings).toEqual(['Handoff file could not be deleted.']);
+  });
+
+  it('refuses a plain-http gateway_url for a remote host', async () => {
+    await write({ gateway_url: 'http://10.0.0.5', token: 'tok-secret' });
+    const warnings: string[] = [];
+    expect(await consumeHandoff(dir, secrets, state, (m) => warnings.push(m))).toBeUndefined();
+    expect(secrets.data.size).toBe(0);
+    expect(warnings).toHaveLength(1);
+    expect(warnings.join()).not.toContain('tok-secret');
+  });
+
   it('shares one consume between concurrent callers', async () => {
     await write({ gateway_url: 'https://gw.example.com', token: 'tok-1' });
     const [a, b] = await Promise.all([
@@ -152,6 +179,37 @@ describe('normalizeUrl', () => {
     expect(normalizeUrl('https://user@gw.example.com')).toBeUndefined();
     expect(normalizeUrl('ftp://gw')).toBeUndefined();
     expect(normalizeUrl('https://gw.example.com//')).toBe('https://gw.example.com');
+  });
+
+  it('allows plain http only for a loopback host', () => {
+    expect(normalizeUrl('http://10.0.0.5')).toBeUndefined();
+    expect(normalizeUrl('http://gw.example.com')).toBeUndefined();
+    expect(normalizeUrl('http://localhost.example.com')).toBeUndefined();
+    expect(normalizeUrl('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080');
+    expect(normalizeUrl('http://127.1.2.3')).toBe('http://127.1.2.3');
+    expect(normalizeUrl('http://localhost')).toBe('http://localhost');
+    expect(normalizeUrl('http://LOCALHOST:3000/')).toBe('http://localhost:3000');
+    expect(normalizeUrl('http://x.localhost')).toBe('http://x.localhost');
+    expect(normalizeUrl('http://[::1]:8080')).toBe('http://[::1]:8080');
+    expect(normalizeUrl('https://10.0.0.5')).toBe('https://10.0.0.5');
+  });
+
+  it('rejects a query or fragment', () => {
+    expect(normalizeUrl('https://gw/?x')).toBeUndefined();
+    expect(normalizeUrl('https://gw/?')).toBeUndefined();
+    expect(normalizeUrl('https://gw/#f')).toBeUndefined();
+    expect(normalizeUrl('https://gw#')).toBeUndefined();
+  });
+
+  it('strips a pasted API suffix but keeps a path prefix', () => {
+    expect(normalizeUrl('https://gw/v1')).toBe('https://gw');
+    expect(normalizeUrl('https://gw/v1/')).toBe('https://gw');
+    expect(normalizeUrl('https://gw/v1/models')).toBe('https://gw');
+    expect(normalizeUrl('https://gw/anthropic/v1')).toBe('https://gw');
+    expect(normalizeUrl('https://gw/anthropic/v1/models')).toBe('https://gw');
+    expect(normalizeUrl('https://gw/prefix/v1')).toBe('https://gw/prefix');
+    expect(normalizeUrl('https://gw/prefix')).toBe('https://gw/prefix');
+    expect(normalizeUrl('https://v1')).toBe('https://v1');
   });
 });
 

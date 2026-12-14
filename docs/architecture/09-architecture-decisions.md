@@ -16838,8 +16838,9 @@ not say.
   download and a VSIX swapped between two builds. It does not defend against a compromised
   gateway, which serves the manifest, the header and the file alike: the gateway is the trust
   anchor, and the VSIX is unsigned. Over plain `http://` there is no integrity at all.
-  gateway-connect accepts `http://` only for a loopback gateway; the extension's manual sign-in
-  accepts any `http(s)` URL.
+  gateway-connect and the extension (its manual sign-in and the handoff file alike) accept
+  `http://` only for a loopback gateway (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`), and
+  neither accepts credentials, a query or a fragment in the URL.
 
 **Rejected:**
 

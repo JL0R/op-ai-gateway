@@ -28,8 +28,10 @@ token is kept in VS Code's secret storage only. A handoff file is refused
 when it is a symbolic link and, outside Windows, when it belongs to another
 user or others can read it (it must be 0600).
 
-Use an `https://` gateway URL. Over plain `http://` the token and every
-request travel unencrypted, and the update check below has nothing to rely on.
+The gateway URL must use `https://`; plain `http://` is accepted only for a
+gateway on this machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`).
+It must not contain credentials, a query or a fragment. A pasted `/v1`,
+`/v1/models` or `/anthropic/v1` suffix is removed.
 
 ## Commands
 
@@ -56,8 +58,8 @@ size the gateway publishes. That protects against a corrupt, truncated or
 mismatched download, not against a compromised gateway: the gateway serves
 the checksum and the file alike, and the extension is not signed. Your
 gateway is the trust anchor; install and update the extension only from a
-gateway you trust, over `https://`. Over plain `http://` there is no
-integrity protection at all.
+gateway you trust. The extension talks plain `http://` only to a loopback
+gateway; any other gateway needs `https://`.
 
 ## License
 

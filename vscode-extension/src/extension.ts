@@ -195,7 +195,10 @@ export function activate(context: vscode.ExtensionContext): void {
       title: 'OP AI Gateway: URL',
       prompt: 'Gateway URL, e.g. https://gateway.example.com',
       ignoreFocusOut: true,
-      validateInput: (v) => (normalizeUrl(v) ? undefined : 'Enter an http(s) URL'),
+      validateInput: (v) =>
+        normalizeUrl(v)
+          ? undefined
+          : 'Enter an https:// URL without credentials, query or fragment (http:// only for localhost or a loopback IP)',
     });
     const normalized = normalizeUrl(url);
     if (!normalized) return undefined;
