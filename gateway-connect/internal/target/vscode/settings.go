@@ -199,9 +199,11 @@ func takeOver(e *settingsEdit, old map[string]entry, values map[string]any, acti
 }
 
 // follow moves the managed keys that still hold what gateway-connect set
-// to the new values; a key the user changed keeps the user's value. Keys
-// without an entry are not managed, except the Copilot keys: a state from
-// before they existed gets them taken over now.
+// to the new values; a key the user changed keeps the user's value. The
+// Copilot keys are the exception: while the gateway is on they are set back
+// to the gateway value even when the user changed them (the recorded value
+// from before stays, so off still restores it), and a state from before
+// they existed gets them taken over now.
 func follow(e *settingsEdit, entries map[string]entry, values map[string]any) map[string]entry {
 	out := map[string]entry{}
 	for _, key := range managedKeys {
@@ -219,6 +221,9 @@ func follow(e *settingsEdit, entries map[string]entry, values map[string]any) ma
 			v = en.gateway
 		}
 		if cur, present := e.doc.value(key); present && jsonobj.Equal(cur, en.gateway) {
+			e.put(key, v)
+		} else if cv, copilot := copilotSettings()[key]; copilot {
+			v = cv
 			e.put(key, v)
 		}
 		en.gateway = v

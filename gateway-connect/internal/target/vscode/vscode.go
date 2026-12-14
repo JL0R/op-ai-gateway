@@ -101,7 +101,7 @@ func (vscode) NeedsCredentials(a target.Action, _ target.Options) bool {
 func (vscode) SetupChoices(target.Env, target.Options) []target.SetupChoice {
 	return []target.SetupChoice{{
 		Flag:  flagMode,
-		Title: "VS Code anbinden über [B]YOK oder die [E]xtension?",
+		Title: "VS Code anbinden über die [E]xtension oder [B]YOK?",
 		Options: []target.ChoiceOption{
 			{Value: modeExtension, Label: "Extension: Chat und Ghost Text (Code-Vervollständigung); gateway-connect installiert die OP-AI-Gateway-Erweiterung und übergibt ihr den Token"},
 			{Value: modeBYOK, Label: "BYOK: nur Chat (Custom Endpoint in Copilot Chat); den Token einmal in VS Code eingeben"},

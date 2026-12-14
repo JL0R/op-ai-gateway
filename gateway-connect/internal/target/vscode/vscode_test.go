@@ -537,7 +537,7 @@ func TestSetupChoicesAskForTheMode(t *testing.T) {
 		t.Fatal("vscode is no SetupChooser")
 	}
 	choices := c.SetupChoices(target.Env{}, target.Options{})
-	if len(choices) != 1 || choices[0].Flag != flagMode || choices[0].Title != "VS Code anbinden über [B]YOK oder die [E]xtension?" {
+	if len(choices) != 1 || choices[0].Flag != flagMode || choices[0].Title != "VS Code anbinden über die [E]xtension oder [B]YOK?" {
 		t.Fatalf("choices = %+v", choices)
 	}
 	var values []string
@@ -1271,4 +1271,78 @@ func TestSetupOutputNamesGhostTextSteps(t *testing.T) {
 	if !strings.Contains(res.Message, "OP AI Gateway: Select completion model") {
 		t.Errorf("Extension message lacks the command:\n%s", res.Message)
 	}
+}
+
+func TestUpdateSwitchesReenabledCopilotCompletionsOffAgain(t *testing.T) {
+	for _, mode := range []string{modeBYOK, modeExtension} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			writeFile(t, f.settingsPath(), userCopilotSettings)
+			g := newGateway(t, threeWires())
+			if mode == modeExtension {
+				newFakeCLI(t)
+			}
+			if _, err := New().Setup(context.Background(), f.env, target.Connection{Root: g.url, Token: testToken}, f.opts(map[string]string{flagMode: mode})); err != nil {
+				t.Fatal(err)
+			}
+			f.enterAPIKey2(t, mode)
+			src, err := vscodecfg.SetKeys(readFile(t, f.settingsPath()), map[string]any{keyCopilotEnable: json.RawMessage(`{"*": true}`)}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, f.settingsPath(), string(src))
+			v := New()
+			if st := v.Status(context.Background(), f.env, f.opts(nil)); !slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+				t.Fatalf("no warning: %v", st.Warnings)
+			}
+			if mode == modeExtension {
+				if _, err := v.Update(context.Background(), f.env, f.opts(nil)); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := runUpdate(t, f, testToken); err != nil {
+				t.Fatal(err)
+			}
+			f.wantCopilotOff(t)
+			if st := v.Status(context.Background(), f.env, f.opts(nil)); slices.Contains(st.Warnings, msgCopilotCompletionsOn) {
+				t.Fatalf("still warns: %v", st.Warnings)
+			}
+			f.switchTo(t, false)
+			f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true, "python": true})
+			f.wantSetting(t, keyCopilotNES, nil)
+		})
+	}
+}
+
+// enterAPIKey2 enters the API key in BYOK mode only.
+func (f fixture) enterAPIKey2(t *testing.T, mode string) {
+	t.Helper()
+	if mode == modeBYOK {
+		f.enterAPIKey(t)
+	}
+}
+
+func TestExtensionUpdateMessageMatchesWhatItDid(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	f.extSetup(t, newGateway(t, threeWires()), testToken)
+	res, err := New().Update(context.Background(), f.env, f.opts(nil))
+	if err != nil || strings.Contains(res.Message, "abgeschaltet") {
+		t.Fatalf("no-op update = %+v %v", res, err)
+	}
+}
+
+func TestExtensionOnAfterAnOldStateOffTakesOverCopilotKeys(t *testing.T) {
+	newFakeCLI(t)
+	f := newFixture(t)
+	g := newGateway(t, threeWires())
+	f.extSetup(t, g, testToken)
+	f.switchTo(t, false)
+	f.writeOldState(t)
+	if _, err := New().(target.TokenActor).RunWithToken(context.Background(), f.env, target.ActionOn, testToken, f.opts(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f.wantCopilotOff(t)
+	f.switchTo(t, false)
+	f.wantSetting(t, keyCopilotEnable, map[string]any{"*": true})
+	f.wantSetting(t, keyCopilotNES, nil)
 }

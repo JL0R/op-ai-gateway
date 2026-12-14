@@ -373,7 +373,8 @@ func extensionOff(ctx context.Context, o target.Options, l localState, state *sw
 }
 
 // updateExtension has nothing to do for the extension itself; while the
-// gateway is on it takes the Copilot keys over when the state predates them.
+// gateway is on it switches the Copilot keys off again (also when the state
+// predates them or the user turned them back on).
 func updateExtension(env target.Env, o target.Options, l localState) (target.Result, error) {
 	if !l.saved.active {
 		return target.Result{Message: msgExtensionUpdates}, nil
@@ -386,7 +387,7 @@ func updateExtension(env target.Env, o target.Options, l localState) (target.Res
 		return target.Result{}, err
 	}
 	res.Message = msgExtensionUpdates
-	if len(res.Changed) > 0 && !o.DryRun {
+	if len(edit.set) > 0 && !o.DryRun {
 		res.Message = msgCopilotOffNow + "\n" + msgExtensionUpdates
 	}
 	return res, nil
