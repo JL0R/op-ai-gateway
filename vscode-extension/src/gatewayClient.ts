@@ -34,6 +34,8 @@ const asRecord = (v: unknown): Row => (v && typeof v === 'object' ? (v as Row) :
 export class GatewayClient {
   /** Warnings of the last listModels call. */
   warnings: string[] = [];
+  /** Ids of the rows that fell back to chat_completions in the last call. */
+  fallbackIds: string[] = [];
 
   constructor(
     private readonly creds: Credentials,
@@ -42,6 +44,7 @@ export class GatewayClient {
 
   async listModels(): Promise<GatewayModel[]> {
     this.warnings = [];
+    this.fallbackIds = [];
     let res: Response;
     try {
       res = await this.fetchImpl(`${this.creds.url}/v1/models?flavors=all`, {
@@ -62,7 +65,6 @@ export class GatewayClient {
 
     const seen = new Set<string>();
     const models: GatewayModel[] = [];
-    let fallback = false;
     for (const raw of rows) {
       const row = asRecord(raw);
       const id = typeof row.id === 'string' ? row.id : '';
@@ -72,11 +74,11 @@ export class GatewayClient {
       let wire = pickWire(row);
       if (!wire) {
         wire = 'chat_completions';
-        fallback = true;
+        this.fallbackIds.push(id);
       }
       models.push(toModel(row, id, wire));
     }
-    if (fallback) this.warnings.push(NO_WIRE_WARNING);
+    if (this.fallbackIds.length > 0) this.warnings.push(NO_WIRE_WARNING);
     return models;
   }
 }

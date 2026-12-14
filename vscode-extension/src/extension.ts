@@ -12,6 +12,7 @@ import {
 } from './auth';
 import { GatewayClient, type GatewayModel } from './gatewayClient';
 import { StatusBar } from './status';
+import { createWarningReporter } from './warnings';
 
 export function activate(context: vscode.ExtensionContext): void {
   const out = vscode.window.createOutputChannel('OP AI Gateway');
@@ -31,24 +32,41 @@ export function activate(context: vscode.ExtensionContext): void {
     provideTokenCount: async () => 0,
   };
 
+  // The last handoff refusal stays visible in the tooltip until a sign-in
+  // succeeds.
+  let handoffWarning: string | undefined;
+  let generation = 0;
+  const reportWarnings = createWarningReporter((m) => out.appendLine(m));
+
   const refresh = async (): Promise<void> => {
+    const mine = ++generation;
     const creds = await loadCredentials(secrets, state);
+    if (mine !== generation) return;
     if (!creds) {
       models = [];
-      status.set('signedOut');
+      status.set('signedOut', handoffWarning);
       modelsChanged.fire();
       return;
     }
     const client = new GatewayClient(creds);
+    let failure: string | undefined;
+    let result: GatewayModel[] = [];
     try {
-      models = await client.listModels();
-      for (const w of client.warnings) out.appendLine(w);
-      status.set('reachable', `${models.length} models`);
+      result = await client.listModels();
     } catch (e) {
-      models = [];
-      const msg = e instanceof Error ? e.message : 'Gateway unreachable';
-      out.appendLine(`Model list failed: ${msg}`);
-      status.set('unreachable', msg);
+      failure = e instanceof Error ? e.message : 'Gateway unreachable';
+    }
+    if (mine !== generation) return; // a newer refresh superseded this one
+    models = result;
+    if (failure === undefined) {
+      reportWarnings(client);
+      status.set(
+        'reachable',
+        [`${models.length} models`, handoffWarning].filter(Boolean).join('\n'),
+      );
+    } else {
+      out.appendLine(`Model list failed: ${failure}`);
+      status.set('unreachable', [failure, handoffWarning].filter(Boolean).join('\n'));
     }
     modelsChanged.fire();
   };
@@ -74,7 +92,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const warn = (m: string) => {
     out.appendLine(m);
-    status.set('signedOut', m);
+    handoffWarning = m;
   };
 
   context.subscriptions.push(
@@ -83,8 +101,12 @@ export function activate(context: vscode.ExtensionContext): void {
     modelsChanged,
     vscode.lm.registerLanguageModelChatProvider('op-ai-gateway', provider),
     vscode.commands.registerCommand('opAiGateway.signIn', async () => {
-      const creds = (await consumeHandoff(storageDir, secrets, state, warn)) ?? (await prompt());
-      if (creds) await storeCredentials(creds, secrets, state);
+      const handoff = await consumeHandoff(storageDir, secrets, state, warn);
+      const creds = handoff ?? (await prompt());
+      if (creds) {
+        if (!handoff) await storeCredentials(creds, secrets, state);
+        handoffWarning = undefined;
+      }
       await refresh();
     }),
     vscode.commands.registerCommand('opAiGateway.signOut', async () => {
@@ -95,7 +117,11 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void (async () => {
-    await consumeHandoff(storageDir, secrets, state, warn);
+    try {
+      if (await consumeHandoff(storageDir, secrets, state, warn)) handoffWarning = undefined;
+    } catch {
+      warn('Handoff file could not be consumed.');
+    }
     await refresh();
   })();
 }
