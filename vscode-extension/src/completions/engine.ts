@@ -5,10 +5,9 @@
 // a typing-through cache and error throttling. Pure module: no `vscode` import,
 // the provider (Task 8) wraps it.
 import { type GatewayClient, type GatewayModel, errorText } from '../gatewayClient';
-import { bodyLines } from '../provider';
-import { asObject, asString } from '../wires/common';
+import { asObject, asString, bodyLines } from '../wires/common';
 import { WIRES } from '../wires';
-import { extractContext } from './context';
+import { type CompletionContext, extractContext } from './context';
 import { cleanCompletion } from './postprocess';
 import { CHAT_MAX_TOKENS, FIM_MAX_TOKENS, chatRequest, fimRequest } from './requests';
 
@@ -24,7 +23,11 @@ export const NOT_FIM_CAPABLE_MESSAGE =
   'The selected completion model is not (or no longer) FIM-capable.';
 
 export interface EngineDeps {
-  /** A client for the stored credentials, undefined when signed out. */
+  /**
+   * A client for the stored credentials, undefined when signed out. Must return
+   * a stable instance per credential set: a different instance means the
+   * credentials changed and lifts the 401 latch.
+   */
   client(): Promise<GatewayClient | undefined>;
   /** The selected completion model, undefined when off or gone. */
   model(): GatewayModel | undefined;
@@ -104,7 +107,7 @@ export class CompletionEngine {
     if (!model) return undefined;
     const rawPrefix = req.text.slice(0, req.offset);
     const hit = this.fromCache(model, rawPrefix, req.path);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) return cleanCompletion(hit, this.contextFor(model, req));
 
     if (!req.explicit) {
       const sleep = this.deps.sleep ?? defaultSleep;
@@ -119,15 +122,7 @@ export class CompletionEngine {
       this.latch = undefined;
     }
 
-    const maxTokens = model.fim ? FIM_MAX_TOKENS : CHAT_MAX_TOKENS;
-    const ctx = extractContext(req.text, req.offset, {
-      maxPrefixChars: MAX_PREFIX_CHARS,
-      maxSuffixChars: MAX_SUFFIX_CHARS,
-      maxPromptChars:
-        model.contextLength === undefined
-          ? undefined
-          : Math.max(0, (model.contextLength - maxTokens) * CHARS_PER_TOKEN),
-    });
+    const ctx = this.contextFor(model, req);
     const wireReq = model.fim
       ? fimRequest(model, ctx)
       : chatRequest(model, ctx, { path: req.path, languageId: req.languageId });
@@ -180,6 +175,18 @@ export class CompletionEngine {
     return completion;
   }
 
+  private contextFor(model: GatewayModel, req: EngineRequest): CompletionContext {
+    const maxTokens = model.fim ? FIM_MAX_TOKENS : CHAT_MAX_TOKENS;
+    return extractContext(req.text, req.offset, {
+      maxPrefixChars: MAX_PREFIX_CHARS,
+      maxSuffixChars: MAX_SUFFIX_CHARS,
+      maxPromptChars:
+        model.contextLength === undefined
+          ? undefined
+          : Math.max(0, (model.contextLength - maxTokens) * CHARS_PER_TOKEN),
+    });
+  }
+
   private fromCache(model: GatewayModel, prefix: string, path: string): string | undefined {
     const c = this.cache;
     if (c?.modelId !== model.id || c.path !== path || !prefix.startsWith(c.prefix))
@@ -195,6 +202,9 @@ export class CompletionEngine {
     const now = (this.deps.now ?? Date.now)();
     const last = this.lastReported.get(message);
     if (last !== undefined && now - last < ERROR_THROTTLE_MS) return;
+    for (const [m, at] of this.lastReported) {
+      if (now - at >= ERROR_THROTTLE_MS) this.lastReported.delete(m);
+    }
     this.lastReported.set(message, now);
     this.deps.onError(message);
   }

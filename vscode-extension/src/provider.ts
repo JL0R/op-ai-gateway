@@ -12,6 +12,7 @@ import {
   type ToolDef,
   asObject,
   asString,
+  bodyLines,
 } from './wires/common';
 import { WIRES } from './wires';
 
@@ -343,28 +344,4 @@ function partChars(p: unknown, parts: PartClasses): number {
     return (Array.isArray(p.value) ? p.value.join('') : p.value).length;
   }
   return 0;
-}
-
-/** Splits a UTF-8 byte stream into lines; a trailing CR is dropped. */
-export async function* bodyLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  const strip = (l: string) => (l.endsWith('\r') ? l.slice(0, -1) : l);
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        yield strip(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
-    }
-    buf += decoder.decode();
-    if (buf) yield strip(buf);
-  } finally {
-    reader.cancel().catch(() => {});
-  }
 }

@@ -19,9 +19,8 @@ export interface ContextLimits {
 }
 
 /**
- * The last `max` characters of the prefix, starting at a line start. The
- * cursor's own line is never cut: when no line start lies in the window, the
- * whole own line stays.
+ * The last `max` characters of the prefix, starting at a line start. When no
+ * line start lies in the window, the cursor's own line is capped by characters.
  */
 function trimPrefix(prefix: string, max: number): string {
   if (prefix.length <= max) return prefix;
@@ -29,19 +28,21 @@ function trimPrefix(prefix: string, max: number): string {
   if (cut > 0 && prefix[cut - 1] === '\n') return prefix.slice(cut);
   const nl = prefix.indexOf('\n', cut);
   if (nl >= 0) return prefix.slice(nl + 1);
-  return prefix.slice(prefix.lastIndexOf('\n') + 1);
+  // Only the cursor's own line is left: keep the characters nearest the cursor.
+  const own = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  return own.slice(own.length - Math.max(0, Math.min(own.length, max)));
 }
 
 /**
- * The first `max` characters of the suffix, ending at a line end. The rest of
- * the cursor's own line is never cut.
+ * The first `max` characters of the suffix, ending at a line end; the rest of
+ * the cursor's own line is capped by characters when it alone exceeds `max`.
  */
 function trimSuffix(suffix: string, max: number): string {
   if (suffix.length <= max) return suffix;
   const nl = suffix.lastIndexOf('\n', Math.max(0, max));
-  if (nl >= 0) return suffix.slice(0, nl);
-  const first = suffix.indexOf('\n');
-  return first < 0 ? suffix : suffix.slice(0, first);
+  // No line end in the window: cap the rest of the cursor's line by characters.
+  const head = nl >= 0 ? suffix.slice(0, nl) : suffix.slice(0, Math.max(0, max));
+  return head.endsWith('\r') ? head.slice(0, -1) : head;
 }
 
 export function extractContext(

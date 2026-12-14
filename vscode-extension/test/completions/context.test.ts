@@ -44,14 +44,29 @@ describe('extractContext', () => {
     expect(ctx.prefix.length + ctx.suffix.length).toBeLessThanOrEqual(500);
   });
 
-  it('never cuts the cursor line', () => {
-    const own = 'y'.repeat(7000);
-    const text = 'a\nb\n' + own + 'END';
-    const ctx = extractContext(text, text.length - 3, limits);
-    expect(ctx.prefix).toBe(own);
-    const rest = 'z'.repeat(3000);
-    const t2 = 'q' + rest + '\nnext';
-    expect(extractContext(t2, 1, limits).suffix).toBe(rest);
+  it('caps an overlong cursor line by characters, keeping the chars nearest the cursor', () => {
+    const text = 'a\n' + 'p'.repeat(7000) + 'CUR' + 'S' + 'q'.repeat(3000) + '\nnext';
+    const offset = 2 + 7000 + 3;
+    const ctx = extractContext(text, offset, limits);
+    expect(ctx.prefix).toBe(('p'.repeat(7000) + 'CUR').slice(-6000));
+    expect(ctx.suffix).toBe(('S' + 'q'.repeat(3000)).slice(0, 2000));
+    const small = extractContext('x'.repeat(5000) + '|' + 'y'.repeat(5000), 5000, {
+      ...limits,
+      maxPromptChars: 1000,
+    });
+    expect(small.prefix.length + small.suffix.length).toBeLessThanOrEqual(1000);
+  });
+
+  it('cuts at CRLF line boundaries', () => {
+    const text = Array.from({ length: 300 }, (_, i) => `${i}`.padEnd(48, 'x') + '\r\n').join('');
+    const mid = text.length / 2;
+    const ctx = extractContext(text, mid, limits);
+    expect(ctx.prefix.length).toBeLessThanOrEqual(6000);
+    expect(ctx.prefix.startsWith('\n')).toBe(false);
+    expect(text[mid - ctx.prefix.length - 1]).toBe('\n');
+    expect(ctx.suffix.endsWith('\r')).toBe(false);
+    expect(ctx.suffix.length).toBeLessThanOrEqual(2000);
+    expect(extractContext('a\r\n\r\nb', 3, limits).multiline).toBe(true);
   });
 
   it('is multiline on a blank line and single-line after text', () => {

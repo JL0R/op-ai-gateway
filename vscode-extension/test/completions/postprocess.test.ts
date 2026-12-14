@@ -47,4 +47,23 @@ describe('cleanCompletion', () => {
     expect(cleanCompletion('a\nb\nc', ctx({ multiline: false }))).toBe('a');
     expect(cleanCompletion('a\nb', ctx({ multiline: true }))).toBe('a\nb');
   });
+
+  it('cuts only whole lines of the suffix', () => {
+    expect(cleanCompletion('foo()', ctx({ prefix: 'console.log(', suffix: ');' }))).toBe('foo()');
+    expect(cleanCompletion('foo();', ctx({ prefix: 'console.log(', suffix: ');' }))).toBe('foo(');
+    expect(cleanCompletion('a;\nb;\n}\n}', ctx({ suffix: '\n}\n}\nrest', multiline: true }))).toBe(
+      'a;\nb;',
+    );
+    expect(cleanCompletion('a;\n)', ctx({ suffix: '\n}', multiline: true }))).toBe('a;\n)');
+  });
+
+  it('drops a repeated last non-blank line in multiline mode too', () => {
+    expect(
+      cleanCompletion('const a = 1;', ctx({ prefix: 'const a = 1;\n', multiline: true })),
+    ).toBeUndefined();
+  });
+
+  it('strips a lone closing fence', () => {
+    expect(cleanCompletion('foo\n```', ctx({ multiline: true }))).toBe('foo');
+  });
 });

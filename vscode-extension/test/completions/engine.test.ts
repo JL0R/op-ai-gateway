@@ -231,4 +231,27 @@ describe('CompletionEngine', () => {
     const body = JSON.parse(t.calls[0]!.init.body as string) as { prompt: string; suffix: string };
     expect(body.prompt.length + body.suffix.length).toBeLessThanOrEqual((1128 - 128) * 3);
   });
+
+  it('does not use the cache for another model, path, or a fully typed completion', async () => {
+    const t = setup([fimOk('abc')]);
+    await t.engine.complete(t.req('P', true), live);
+    t.state.model = model({ id: 'fim-2', fim: true });
+    await t.engine.complete(t.req('Pa', true), live);
+    expect(t.client.request).toHaveBeenCalledTimes(2);
+    t.state.model = fimModel;
+    await t.engine.complete(t.req('P', true), live);
+    expect(t.client.request).toHaveBeenCalledTimes(3);
+    await t.engine.complete({ ...t.req('Pa', true), path: 'b.ts' }, live);
+    expect(t.client.request).toHaveBeenCalledTimes(4);
+    await t.engine.complete(t.req('P', true), live);
+    await t.engine.complete(t.req('Pabc', true), live);
+    expect(t.client.request).toHaveBeenCalledTimes(6);
+  });
+
+  it('re-applies the suffix dedupe to a cache hit', async () => {
+    const t = setup([fimOk('abc;')]);
+    await t.engine.complete(t.req('P', true), live);
+    expect(await t.engine.complete(t.req('Pa', false, 'bc;'), live)).toBeUndefined();
+    expect(t.client.request).toHaveBeenCalledTimes(1);
+  });
 });

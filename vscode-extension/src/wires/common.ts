@@ -157,3 +157,27 @@ export const base64 = (data: Uint8Array): string => Buffer.from(data).toString('
 
 export const dataUrl = (mime: string, data: Uint8Array): string =>
   `data:${mime};base64,${base64(data)}`;
+
+/** Splits a UTF-8 byte stream into lines; a trailing CR is dropped. */
+export async function* bodyLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  const strip = (l: string) => (l.endsWith('\r') ? l.slice(0, -1) : l);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        yield strip(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+      }
+    }
+    buf += decoder.decode();
+    if (buf) yield strip(buf);
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}

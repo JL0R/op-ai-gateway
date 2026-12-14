@@ -5,11 +5,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { GatewayClient, type GatewayModel } from '../src/gatewayClient';
 import {
   GatewayChatProvider,
-  bodyLines,
   toModelInfo,
   type PartClasses,
   type ProviderDeps,
 } from '../src/provider';
+import { bodyLines } from '../src/wires/common';
 import { PNG, PNG_B64, fixture, model } from './wires/helpers';
 
 const TOKEN = 'tok-secret-123';
