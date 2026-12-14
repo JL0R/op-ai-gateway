@@ -2643,7 +2643,7 @@ answer translators `internal/compat/completions.go`.
    https, no userinfo, port, path, query or fragment, and host `proxy.githubcopilot.com`,
    `proxy.<label>.githubcopilot.com` or `copilot-proxy.githubusercontent.com`), because the Copilot bearer travels
    with it. It carries the Copilot bearer, the static Copilot headers and `Openai-Intent: copilot-ghost`
-   (`vendorauth.CopilotGhostIntent`). An account whose exchange names no valid proxy host **fails closed** for
+   (`vendorauth.CopilotGhostIntent`), and no `X-Initiator` (a chat-only premium-request signal). An account whose exchange names no valid proxy host **fails closed** for
    completions (no default host is assumed, no bearer is sent) and chat is unaffected; the re-exchange a set
    without a proxy host triggers has its own backoff key and window (5 minutes), separate from chat's (30 seconds). The gateway sends
    `stream: true` upstream (`copilotCompletionsStream`), because the proxy refuses `stream: false` (verified live: it

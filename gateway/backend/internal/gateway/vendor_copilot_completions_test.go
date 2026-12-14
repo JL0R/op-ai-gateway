@@ -68,7 +68,7 @@ func newCopilotCompletionsE2E(t *testing.T, ts vendorauth.TokenSet, exchange ven
 // completions dispatch sent: the account's proxy host and the engines path,
 // the Copilot bearer as the only credential, the static headers at the
 // operator's versions with Openai-Intent copilot-ghost in place of the chat
-// intent, and the completions body.
+// intent, no X-Initiator, and the completions body.
 func assertCopilotCompletionsWire(t *testing.T, got copilotUpstreamRequest) {
 	t.Helper()
 	if got.dialed != copilotDispatchProxy {
@@ -88,6 +88,10 @@ func assertCopilotCompletionsWire(t *testing.T, got copilotUpstreamRequest) {
 		if vals := got.header.Values(name); len(vals) != 1 || vals[0] != value {
 			t.Fatalf("%s = %q, want exactly [%q]", name, vals, value)
 		}
+	}
+	// X-Initiator is the chat path's premium-request signal; ghost text sends none.
+	if vals := got.header.Values("X-Initiator"); len(vals) != 0 {
+		t.Fatalf("X-Initiator = %q, want none on a completions call", vals)
 	}
 	for name, vals := range got.header {
 		for _, v := range vals {

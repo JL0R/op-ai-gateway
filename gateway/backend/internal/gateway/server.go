@@ -2797,7 +2797,9 @@ func (s *Server) subscriptionAuthCtx(ctx context.Context, target routing.Target)
 //
 // A completions target (routing.Target.CopilotCompletions, ghost text) is sent
 // to the account's validated PROXY host instead of its API host, with
-// Openai-Intent copilot-ghost laid over the static set's chat intent. A token
+// Openai-Intent copilot-ghost laid over the static set's chat intent, and
+// without X-Initiator: who started a turn is a chat (premium-request) notion
+// that a ghost-text call does not have. A token
 // set without a proxy host is re-exchanged once for it
 // (resolveSubscriptionCredential). REVERSE-ENGINEERED / VERIFY-LIVE.
 //
@@ -2820,10 +2822,11 @@ func (s *Server) copilotAuthCtx(ctx context.Context, target routing.Target) cont
 	if !ok || host == "" {
 		return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", "", headers), "")
 	}
-	headers = overlayHeaders(headers, map[string]string{
-		"X-Request-Id": newCopilotRequestID(),
-		"X-Initiator":  copilotInitiatorFromContext(ctx),
-	})
+	perRequest := map[string]string{"X-Request-Id": newCopilotRequestID()}
+	if !target.CopilotCompletions {
+		perRequest["X-Initiator"] = copilotInitiatorFromContext(ctx)
+	}
+	headers = overlayHeaders(headers, perRequest)
 	return provider.WithUpstreamAuthEndpoint(provider.WithUpstreamAuthHeaders(ctx, "", cred.bearer, headers), host)
 }
 

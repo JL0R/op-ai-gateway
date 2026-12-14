@@ -1825,7 +1825,7 @@ fails **closed**, because there is no default host the bearer could safely go to
 | `User-Agent` | `GitHubCopilotChat/<plugin version>` |
 | `Openai-Intent` | `conversation-panel` |
 | `X-Request-Id` | a fresh random id per dispatch attempt |
-| `X-Initiator` | `user` or `agent` (below) |
+| `X-Initiator` | `user` or `agent` (below); not sent on a completions (ghost-text) call |
 
 The two versions default to VS Code 1.150.0 and the Copilot Chat 0.78.0 it ships
 (Copilot draws a "please update your client" warning for an old pair) and are
@@ -1848,7 +1848,9 @@ Codex's `<environment_context>` messages) is allowed, any other user text, an im
 file makes it `user`. Both readings, of the relayed body on a passthrough and of the
 neutral request on a translate, reduce the conversation to one sequence of turn kinds
 and share one decision (`internal/gateway/copilot_initiator.go`). Ambiguity resolves to
-`user`: the header must never make a request look cheaper than it is. Under GitHub's
+`user`: the header must never make a request look cheaper than it is. A completions
+(ghost-text) call to the proxy carries no `X-Initiator` at all: who started a turn is a chat
+notion (premium requests), and a code completion is neither a user nor an agent turn. Under GitHub's
 token-based billing it is not expected to change the price; whether GitHub still meters
 anything by it is VERIFY-LIVE.
 
