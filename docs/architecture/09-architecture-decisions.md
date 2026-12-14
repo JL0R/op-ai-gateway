@@ -16809,7 +16809,7 @@ not say.
     backups; after `off` it is in `gateway-switch-state.json` instead.
   - VS Code BYOK: VS Code's secret storage only; no file gateway-connect writes holds it.
   - VS Code Extension: the handoff file `<user-dir>/globalStorage/op-ai-gateway.op-ai-gateway/handoff.json`
-    (`{gateway_url, token}`, 0600, never copied into a backup), which the extension moves into
+    (`{gateway_url, token, vsix_sha256}`, 0600, never copied into a backup), which the extension moves into
     `SecretStorage` on activation and deletes. It refuses a symbolic link and, off Windows, a file
     of another owner or one readable by group or others. The switch state holds the gateway URL,
     never the token. "OP AI Gateway: Sign in" takes a token by hand, "Sign out" removes it.
@@ -16830,8 +16830,13 @@ not say.
   The version is the extension's `package.json` version, which CI keeps equal to the
   `gateway-connect` version. The token route `/api/connect/v1/download/vscode-extension` (with
   `X-Checksum-SHA256`) and `…/vscode-extension.json` serve them. The extension checks the manifest
-  on start and daily (`opAiGateway.autoUpdate`, default on) and installs the served VSIX whenever
-  its version differs from the running one.
+  on start and daily (`opAiGateway.autoUpdate`, default on) and follows the gateway's build, not
+  just its version: it installs the served VSIX whenever the manifest's SHA-256 differs from the
+  installed build's, which it keeps in global state (handed over as `vsix_sha256` by
+  gateway-connect, which writes the SHA-256 it verified, and stored after each self-update). A
+  rebuilt VSIX of an unchanged version is therefore installed too. While the installed build's
+  SHA-256 is unknown (a manual install, an older gateway-connect) it falls back to comparing the
+  versions.
 - **The VSIX check guards the transport, not the source.** gateway-connect and the extension
   install a VSIX only when its SHA-256 matches both the manifest and the download's
   `X-Checksum-SHA256` (the extension also checks the size). That catches a corrupt or truncated
@@ -16868,7 +16873,7 @@ through `call`, which expands `%VAR%` references in the arguments a second time 
 inside quoted arguments, so such arguments reach the CLI altered; it has not run on a real Windows
 host yet. A name whose backends differ, and a local model hidden from the caller that shares a
 vendor model's name, get no native wire and are sent on Chat Completions, losing thinking and
-caching but nothing else. The extension installs whatever version the gateway serves, an older one
+caching but nothing else. The extension installs whatever build the gateway serves, an older one
 after a gateway rollback included. The clients' provider formats and VS Code's settings are not
 contracts, as for the other targets.
 

@@ -10,6 +10,14 @@ import { join } from 'node:path';
 export const HANDOFF_FILE = 'handoff.json';
 export const SECRET_KEY = 'opAiGateway.token';
 export const URL_KEY = 'opAiGateway.url';
+/**
+ * Global-state key of the SHA-256 of the installed extension build (set by
+ * the handoff and by the self-update); the self-update compares it with the
+ * gateway's manifest.
+ */
+export const INSTALLED_SHA_KEY = 'opAiGateway.installedSha256';
+
+const SHA256 = /^[0-9a-f]{64}$/;
 
 export interface Credentials {
   url: string;
@@ -98,8 +106,10 @@ export async function signOut(secrets: SecretStore, state: StateStore): Promise<
 const inflight = new Map<string, Promise<Credentials | undefined>>();
 
 /**
- * Consumes <storageDir>/handoff.json ({gateway_url, token}): stores token and
- * URL and deletes the file. A file the user does not own, a symlink, or one
+ * Consumes <storageDir>/handoff.json ({gateway_url, token, vsix_sha256?}):
+ * stores token and URL and deletes the file. vsix_sha256, the build
+ * gateway-connect installed, is stored under INSTALLED_SHA_KEY; a handoff
+ * without a valid one forgets an earlier value, which may name another build. A file the user does not own, a symlink, or one
  * readable by group/other (non-Windows) is refused and left in place.
  * Warnings never contain file content. Concurrent calls for the same
  * directory share one in-flight consume. The storage directory's own
@@ -178,6 +188,8 @@ async function consume(
   }
   const creds = { url, token };
   await storeCredentials(creds, secrets, state);
+  const sha = typeof rec.vsix_sha256 === 'string' ? rec.vsix_sha256.toLowerCase() : '';
+  await state.update(INSTALLED_SHA_KEY, SHA256.test(sha) ? sha : undefined);
   try {
     await unlink(path);
   } catch (e) {

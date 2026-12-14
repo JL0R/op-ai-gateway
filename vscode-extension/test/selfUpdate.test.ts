@@ -128,6 +128,49 @@ describe('checkForUpdate', () => {
     expect(install).toHaveBeenCalledTimes(1);
   });
 
+  it('installs a different build of the same version when the installed build is known', async () => {
+    const { calls, client } = gateway({
+      manifest: { version: '0.2.0', sha256: SHA, size: VSIX.length },
+    });
+    const install = vi.fn();
+    const old = createHash('sha256').update('old build').digest('hex');
+    expect(
+      await checkForUpdate(client, '0.2.0', { install, tmpDir: dir, installedSha256: old }),
+    ).toEqual({ version: '0.2.0', sha256: SHA });
+    expect(calls).toHaveLength(2);
+    expect(install).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips the installed build even when the versions differ', async () => {
+    const { calls, client } = gateway();
+    const install = vi.fn();
+    expect(
+      await checkForUpdate(client, '0.2.0', {
+        install,
+        tmpDir: dir,
+        installedSha256: SHA.toUpperCase(),
+      }),
+    ).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it('compares versions when the installed build is unknown', async () => {
+    for (const installedSha256 of [undefined, '', 'not-a-sha']) {
+      const same = gateway({ manifest: { version: '0.2.0', sha256: SHA } });
+      const install = vi.fn();
+      expect(
+        await checkForUpdate(same.client, '0.2.0', { install, tmpDir: dir, installedSha256 }),
+      ).toBeUndefined();
+      expect(install).not.toHaveBeenCalled();
+      const newer = gateway();
+      expect(
+        await checkForUpdate(newer.client, '0.2.0', { install, tmpDir: dir, installedSha256 }),
+      ).toEqual({ version: '0.3.0', sha256: SHA });
+      expect(install).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('rejects a download whose checksum differs from the manifest', async () => {
     const other = createHash('sha256').update('other').digest('hex');
     const { client } = gateway({ manifest: { version: '0.3.0', sha256: other }, header: other });

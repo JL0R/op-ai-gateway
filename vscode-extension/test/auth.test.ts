@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   HANDOFF_FILE,
+  INSTALLED_SHA_KEY,
   normalizeUrl,
   SECRET_KEY,
   URL_KEY,
@@ -89,6 +90,28 @@ describe('consumeHandoff', () => {
     expect(state.data.get(URL_KEY)).toBe('https://gw.example.com');
     await expect(stat(file())).rejects.toThrow();
     expect(await consumeHandoff(dir, secrets, state)).toBeUndefined();
+  });
+
+  it('stores the installed build checksum the handoff names', async () => {
+    const sha = 'AB'.repeat(32);
+    await write({ gateway_url: 'https://gw.example.com', token: 'tok-1', vsix_sha256: sha });
+    expect(await consumeHandoff(dir, secrets, state)).toEqual({
+      url: 'https://gw.example.com',
+      token: 'tok-1',
+    });
+    expect(state.data.get(INSTALLED_SHA_KEY)).toBe(sha.toLowerCase());
+  });
+
+  it('forgets an earlier build checksum when the handoff names none or an invalid one', async () => {
+    for (const vsix_sha256 of [undefined, 'abc', 42, 'zz'.repeat(32)]) {
+      await state.update(INSTALLED_SHA_KEY, 'cd'.repeat(32));
+      await write({ gateway_url: 'https://gw.example.com', token: 'tok-1', vsix_sha256 });
+      expect(await consumeHandoff(dir, secrets, state)).toEqual({
+        url: 'https://gw.example.com',
+        token: 'tok-1',
+      });
+      expect(state.data.has(INSTALLED_SHA_KEY)).toBe(false);
+    }
   });
 
   it('returns undefined when there is no file', async () => {

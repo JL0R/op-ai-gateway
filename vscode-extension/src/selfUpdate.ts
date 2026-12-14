@@ -23,6 +23,12 @@ export interface UpdateOptions {
   tmpDir?: string;
   /** A build installed earlier: skipped while the manifest still names it. */
   skip?: InstalledBuild;
+  /**
+   * SHA-256 of the installed build, when known (stored by the handoff or an
+   * earlier self-update). It decides alone: the manifest's build is due
+   * when its checksum differs, whatever the versions say.
+   */
+  installedSha256?: string;
 }
 
 export interface InstalledBuild {
@@ -44,8 +50,10 @@ async function get(client: Client, path: string, what: string): Promise<Response
 }
 
 /**
- * Installs the gateway's extension build when its version differs from
- * `currentVersion` and it is not `opts.skip`. Returns the installed build,
+ * Installs the gateway's extension build when it differs from the installed
+ * one: by checksum when `opts.installedSha256` is known, else when its
+ * version differs from `currentVersion`; never when it is `opts.skip`.
+ * Returns the installed build,
  * undefined when there was nothing to do. Throws on any failure, a checksum
  * mismatch included; the downloaded file never outlives the call.
  */
@@ -66,7 +74,10 @@ export async function checkForUpdate(
   if (!version || !SHA256.test(expected)) {
     throw new Error('Update check failed: incomplete version information');
   }
-  if (version === currentVersion) return undefined;
+  const installed = (opts.installedSha256 ?? '').toLowerCase();
+  if (SHA256.test(installed) ? installed === expected : version === currentVersion) {
+    return undefined;
+  }
   if (opts.skip && opts.skip.version === version && opts.skip.sha256.toLowerCase() === expected) {
     return undefined;
   }

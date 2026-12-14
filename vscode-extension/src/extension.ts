@@ -3,6 +3,7 @@
 
 import * as vscode from 'vscode';
 import {
+  INSTALLED_SHA_KEY,
   consumeHandoff,
   loadCredentials,
   normalizeUrl,
@@ -134,7 +135,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let currentVersion = String(context.extension.packageJSON.version ?? '');
   // The build installed this session: not offered again before a reload, even
-  // when the VSIX's own version differs from the gateway's manifest.
+  // when the VSIX's own version differs from the gateway's manifest. Its
+  // checksum is also stored (INSTALLED_SHA_KEY), which keys the check across
+  // sessions.
   let installed: InstalledBuild | undefined;
   let updating = false;
   const selfUpdate = async (): Promise<void> => {
@@ -154,8 +157,10 @@ export function activate(context: vscode.ExtensionContext): void {
             ),
           ),
         skip: installed,
+        installedSha256: state.get<string>(INSTALLED_SHA_KEY),
         log: (m) => out.appendLine(m),
       });
+      if (result) await state.update(INSTALLED_SHA_KEY, result.sha256);
     } catch (e) {
       // runSelfUpdate logs its own failures; this catches the VS Code calls around it.
       out.appendLine(`Self-update failed: ${e instanceof Error ? e.message : 'unknown error'}`);

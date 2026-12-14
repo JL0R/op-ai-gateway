@@ -2,7 +2,7 @@
   "name": "op-ai-gateway",
   "displayName": "OP AI Gateway",
   "description": "Use the models of your OP AI Gateway in GitHub Copilot Chat.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "op-ai-gateway",
   "license": "AGPL-3.0-only",
   "repository": {

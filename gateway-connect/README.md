@@ -364,8 +364,10 @@ immer nur eine aktiv, damit kein Modell doppelt erscheint.
   privaten Übergabedatei, die die Erweiterung beim nächsten Start in den
   Geheimspeicher von VS Code übernimmt und löscht (`status` zeigt
   „Token liegt bereit …“, solange das nicht geschehen ist). Danach hält die
-  Erweiterung ihre Modellliste und sich selbst aktuell (Abschalten über die
-  Einstellung `opAiGateway.autoUpdate`); `update` hat in diesem Modus nichts
+  Erweiterung ihre Modellliste und sich selbst aktuell: Sie installiert jeden
+  Build des Gateways, dessen Prüfsumme von der installierten abweicht, auch
+  bei gleicher Version (Abschalten über die Einstellung
+  `opAiGateway.autoUpdate`); `update` hat in diesem Modus nichts
   zu tun. Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
   mit `BUILD_AGENTS` gebaut), bricht `setup` ab; dann `--mode byok`
   verwenden. Mehr zur Erweiterung: [`vscode-extension/README.md`](../vscode-extension/README.md).
@@ -374,7 +376,7 @@ immer nur eine aktiv, damit kein Modell doppelt erscheint.
 |---|---|
 | `chatLanguageModels.json` im VS-Code-Benutzerverzeichnis | nur BYOK: Gruppe „OP AI Gateway“ mit Modellen und Adressen, **ohne** Token |
 | `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell) |
-| `globalStorage/op-ai-gateway.op-ai-gateway/handoff.json` im Benutzerverzeichnis | nur Extension: Übergabedatei mit Adresse und Token (0600), wird nie gesichert und von der Erweiterung gelöscht |
+| `globalStorage/op-ai-gateway.op-ai-gateway/handoff.json` im Benutzerverzeichnis | nur Extension: Übergabedatei mit Adresse, Token und Prüfsumme der installierten Erweiterung (0600), wird nie gesichert und von der Erweiterung gelöscht |
 | `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der vier Einstellungen, eine gespeicherte Gruppe; **kein** Token |
 
 Das Benutzerverzeichnis ist unter macOS

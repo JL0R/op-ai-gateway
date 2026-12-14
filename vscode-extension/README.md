@@ -46,10 +46,15 @@ Copilot in VS Code (Accounts menu) to use the gateway only.
 
 ## Settings
 
-- `opAiGateway.autoUpdate` (default `true`): install new versions of this
-  extension from the gateway, checked on start and daily. A version is
-  installed whenever it differs from the running one. Downloads are verified
-  against the gateway's SHA-256 checksum.
+- `opAiGateway.autoUpdate` (default `true`): install new builds of this
+  extension from the gateway, checked on start and daily. The extension
+  follows the gateway's build, not just its version: a build is installed
+  whenever its SHA-256 checksum differs from the installed build's (which
+  `gateway-connect` hands over and each update records), so a rebuilt VSIX
+  of the same version is picked up too. While the installed build is
+  unknown (for example after a manual install), a build is installed when
+  its version differs from the running one. Downloads are verified against
+  the gateway's SHA-256 checksum.
 
 ## Security note
 

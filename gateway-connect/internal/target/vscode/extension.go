@@ -163,35 +163,35 @@ func leaveExtension(ctx context.Context, l localState, dryRun bool) (bool, error
 }
 
 // downloadExtension fetches the extension's manifest and VSIX with the
-// token (as a bearer header only) and returns the VSIX once its SHA-256
-// matches both the download's X-Checksum-SHA256 header and the manifest.
-// The manifest has the normal request timeout, the VSIX at least
-// vsixTimeout.
-func downloadExtension(ctx context.Context, root, token string, o target.Options) ([]byte, error) {
+// token (as a bearer header only) and returns the VSIX and its lower-case
+// hex SHA-256 once that matches both the download's X-Checksum-SHA256
+// header and the manifest. The manifest has the normal request timeout,
+// the VSIX at least vsixTimeout.
+func downloadExtension(ctx context.Context, root, token string, o target.Options) (vsix []byte, sum string, err error) {
 	c := gatewayapi.New(token, gatewayapi.Bearer, o.Timeout)
 	c.Flavor = gatewayapi.FlavorOpenAI
 	_, raw, err := c.Get(ctx, root+manifestURLPath, maxManifest)
 	if err != nil {
-		return nil, downloadError(err)
+		return nil, "", downloadError(err)
 	}
 	var m struct {
 		SHA256 string `json:"sha256"`
 	}
 	if err := json.Unmarshal(raw, &m); err != nil || !isSHA256(m.SHA256) {
-		return nil, targetutil.Fail(msgBadManifest)
+		return nil, "", targetutil.Fail(msgBadManifest)
 	}
 	c.Header = http.Header{"Accept": {"application/octet-stream"}}
 	c.Timeout = max(o.Timeout, vsixTimeout)
 	header, vsix, err := c.Get(ctx, root+extensionURLPath, maxVSIX)
 	if err != nil {
-		return nil, downloadError(err)
+		return nil, "", downloadError(err)
 	}
-	sum := sha256.Sum256(vsix)
-	got := hex.EncodeToString(sum[:])
-	if !strings.EqualFold(header.Get("X-Checksum-SHA256"), got) || !strings.EqualFold(m.SHA256, got) {
-		return nil, targetutil.Fail(msgChecksum)
+	digest := sha256.Sum256(vsix)
+	sum = hex.EncodeToString(digest[:])
+	if !strings.EqualFold(header.Get("X-Checksum-SHA256"), sum) || !strings.EqualFold(m.SHA256, sum) {
+		return nil, "", targetutil.Fail(msgChecksum)
 	}
-	return vsix, nil
+	return vsix, sum, nil
 }
 
 // downloadError names a gateway without the extension (404
@@ -230,13 +230,15 @@ func installExtension(ctx context.Context, cli string, vsix []byte) error {
 }
 
 // handoffChange writes the handoff file: the gateway root (the extension
-// appends its paths) and the token. It replaces an unconsumed earlier one
-// and, holding the token, is private and never backed up.
-func handoffChange(snap fsx.Snapshot, root, token string) (fsx.Change, error) {
+// appends its paths), the token and the SHA-256 of the VSIX just installed
+// (the extension keys its self-update on it). It replaces an unconsumed
+// earlier one and, holding the token, is private and never backed up.
+func handoffChange(snap fsx.Snapshot, root, token, vsixSHA256 string) (fsx.Change, error) {
 	data, err := json.Marshal(struct {
 		GatewayURL string `json:"gateway_url"`
 		Token      string `json:"token"`
-	}{root, token})
+		VSIXSHA256 string `json:"vsix_sha256,omitempty"`
+	}{root, token, vsixSHA256})
 	return fsx.Change{Expected: snap, Data: append(data, '\n'), Secret: true}, err
 }
 
@@ -251,7 +253,7 @@ func removeHandoff(snap fsx.Snapshot) fsx.Change {
 // the extension's models. Nothing is written when the download or the
 // install fails.
 func setupExtension(ctx context.Context, env target.Env, o target.Options, l localState, root, token string, models []copilotcat.Model) (target.Result, error) {
-	vsix, err := downloadExtension(ctx, root, token, o)
+	vsix, sum, err := downloadExtension(ctx, root, token, o)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -275,7 +277,7 @@ func setupExtension(ctx context.Context, env target.Env, o target.Options, l loc
 	if err != nil {
 		return target.Result{}, err
 	}
-	handoff, err := handoffChange(l.handoff, root, token)
+	handoff, err := handoffChange(l.handoff, root, token, sum)
 	if err != nil {
 		return target.Result{}, err
 	}
@@ -308,7 +310,7 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 		if !validToken(token) {
 			return target.Result{}, targetutil.Fail(msgBadToken)
 		}
-		vsix, err := downloadExtension(ctx, state.gateway, token, o)
+		vsix, sum, err := downloadExtension(ctx, state.gateway, token, o)
 		if err != nil {
 			return target.Result{}, err
 		}
@@ -319,7 +321,7 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 			step = stepInstalled
 		}
 		state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
-		if handoff, err = handoffChange(l.handoff, state.gateway, token); err != nil {
+		if handoff, err = handoffChange(l.handoff, state.gateway, token, sum); err != nil {
 			return target.Result{}, err
 		}
 	} else {

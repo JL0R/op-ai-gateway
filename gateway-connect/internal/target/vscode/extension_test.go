@@ -225,7 +225,9 @@ func TestExtensionSetupInstallsAndWritesHandoff(t *testing.T) {
 	}
 	code.tmpEmpty(t)
 
-	if got := f.handoff(t); !reflect.DeepEqual(got, map[string]any{"gateway_url": g.url, "token": testToken}) {
+	// vsix_sha256 names the verified build the extension now runs.
+	want := map[string]any{"gateway_url": g.url, "token": testToken, "vsix_sha256": sha(g.ext.vsix)}
+	if got := f.handoff(t); !reflect.DeepEqual(got, want) {
 		t.Fatalf("handoff = %v", got)
 	}
 	assertMode(t, f.handoffPath(), 0o600)
@@ -356,7 +358,7 @@ func TestSecondSetupReplacesHandoff(t *testing.T) {
 	// VS Code was not started: the first handoff is still there.
 	res := f.extSetup(t, g, "second-token-2")
 
-	if got := f.handoff(t); !reflect.DeepEqual(got, map[string]any{"gateway_url": g.url, "token": "second-token-2"}) {
+	if got := f.handoff(t); !reflect.DeepEqual(got, map[string]any{"gateway_url": g.url, "token": "second-token-2", "vsix_sha256": sha(g.ext.vsix)}) {
 		t.Fatalf("handoff = %v", got)
 	}
 	assertMode(t, f.handoffPath(), 0o600)
@@ -506,8 +508,8 @@ func TestOffUninstallsAndRevertsKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoToken(t, res)
-	if !code.installed(t) || f.handoff(t)["token"] != testToken {
-		t.Fatal("on did not reinstall and hand the token over")
+	if h := f.handoff(t); !code.installed(t) || h["token"] != testToken || h["vsix_sha256"] != sha(g.ext.vsix) {
+		t.Fatalf("on did not reinstall and hand the token and build over: %v", h)
 	}
 	f.wantSetting(t, "chat.utilityModel", "op-ai-gateway/gpt-x-mini")
 	f.wantSetting(t, "chat.agentHost.byokModels.enabled", true)
