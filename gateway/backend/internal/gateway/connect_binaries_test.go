@@ -559,16 +559,34 @@ func TestConnectDownloadExtensionUnavailable(t *testing.T) {
 }
 
 func TestConnectDownloadExtensionRequiresGatewayUseToken(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	tokens := auth.NewTokenStore()
+	directory := portal.NewMemoryDirectory(tokens)
+	directory.AddUser(store.User{ID: "usr_dev", Email: "dev@example.test", DisplayName: "Dev", Role: "system_admin", Status: store.UserStatusActive, PreferredLanguage: "de", CreatedAt: now, UpdatedAt: now})
+	for id, tok := range map[string][2]string{"tok_use": {`["gateway:use"]`, "use-secret"}, "tok_invoke": {`["llm:invoke"]`, "invoke-secret"}} {
+		if err := directory.CreatePlainToken(context.Background(), store.TokenRecord{ID: id, UserID: "usr_dev", Name: id, Status: store.TokenStatusActive, Scopes: tok[0], CreatedAt: now, UpdatedAt: now}, tok[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorder := usage.NewRecorder()
+	routeStore := routing.NewMemoryStore()
+	seedGatewayTestRoutes(routeStore, now)
+	svc := portal.NewService(portal.ServiceDeps{Users: directory, Tokens: directory, Usage: recorder, Routes: routeStore, Clock: func() time.Time { return now }, ModelLister: provider.NewMock(), SystemSettings: portal.NewMemorySystemSettings()})
 	root := t.TempDir()
 	writeExtensionDir(t, root)
-	srv := newAgentBinTestServer(t, root)
+	srv := New(ServerDeps{Tokens: tokens, Usage: recorder, Provider: provider.NewMock(), Routes: routeStore, Portal: svc, AgentBinaryDir: root})
+	srv.PublicURL = "https://gw.example.test"
+
 	for _, target := range []string{"vscode-extension", "vscode-extension.json"} {
 		path := "/api/connect/v1/download/" + target
 		if rec := connectGet(t, srv, path, nil); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s no token: status = %d", target, rec.Code)
 		}
-		if rec := connectGet(t, srv, path, devAuth); rec.Code != http.StatusOK {
-			t.Errorf("%s dev token: status = %d", target, rec.Code)
+		if rec := connectGet(t, srv, path, map[string]string{"Authorization": "Bearer invoke-secret"}); rec.Code != http.StatusForbidden {
+			t.Errorf("%s llm:invoke-only: status = %d body=%s", target, rec.Code, rec.Body.String())
+		}
+		if rec := connectGet(t, srv, path, map[string]string{"Authorization": "Bearer use-secret"}); rec.Code != http.StatusOK {
+			t.Errorf("%s gateway:use: status = %d body=%s", target, rec.Code, rec.Body.String())
 		}
 	}
 }

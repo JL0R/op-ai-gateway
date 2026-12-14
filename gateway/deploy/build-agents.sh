@@ -87,6 +87,8 @@ publish_vsix() {
   chmod 0644 "$vtmp"
   size="$(wc -c < "$vtmp" | tr -d ' ')"
   sha="$(sha256sum "$vtmp" | awk '{print $1}')"
+  # A reader between these two renames can see a new VSIX with the old manifest; that is
+  # fail-closed: the extension rejects a download whose checksum differs from the manifest.
   mv -f "$vtmp" "$out/op-ai-gateway.vsix"
   tmp="$(mktemp "$out/.manifest.XXXXXX")"
   printf '{"schema":1,"version":"%s","filename":"op-ai-gateway.vsix","size":%s,"sha256":"%s","built_at":"%s"}\n' \

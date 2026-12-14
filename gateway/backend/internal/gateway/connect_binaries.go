@@ -20,19 +20,10 @@ import (
 var errConnectBinariesUnavailable = errors.New("connect binaries unavailable")
 
 const (
-	codeConnectBinaryNotFound       = "connect.binary_not_found"
-	codeConnectBinariesUnavailable  = "connect.binaries_unavailable"
-	codeConnectGatewayURLMissing    = "connect.gateway_url_unavailable"
-	codeConnectExtensionUnavailable = "connect.extension_unavailable"
-	msgNoConnectBinariesAvailable   = "no gateway-connect binaries available"
-	msgConnectExtensionUnavailable  = "the VS Code extension is not available"
-
-	// connectExtensionTarget and connectExtensionManifestTarget are the download
-	// targets of the OP AI Gateway VS Code extension (VSIX) and its manifest;
-	// connectExtensionFile is the stored VSIX name inside <agentBinaryDir>/vscode.
-	connectExtensionTarget         = "vscode-extension"
-	connectExtensionManifestTarget = "vscode-extension.json"
-	connectExtensionFile           = "op-ai-gateway.vsix"
+	codeConnectBinaryNotFound      = "connect.binary_not_found"
+	codeConnectBinariesUnavailable = "connect.binaries_unavailable"
+	codeConnectGatewayURLMissing   = "connect.gateway_url_unavailable"
+	msgNoConnectBinariesAvailable  = "no gateway-connect binaries available"
 	msgConnectGatewayURLMissing    = "no HTTPS gateway URL configured (set OP_AI_GATEWAY_PUBLIC_URL)"
 
 	// defaultPublicURL is the unconfigured PublicURL default (internal/config
@@ -50,6 +41,16 @@ type connectManifest struct {
 	BuiltAt   string        `json:"built_at"`
 	Binaries  []agentBinary `json:"binaries"`
 }
+
+// The OP AI Gateway VS Code extension: its download targets (the VSIX and its
+// manifest), the stored VSIX name inside <agentBinaryDir>/vscode, and the error.
+const (
+	connectExtensionTarget          = "vscode-extension"
+	connectExtensionManifestTarget  = "vscode-extension.json"
+	connectExtensionFile            = "op-ai-gateway.vsix"
+	codeConnectExtensionUnavailable = "connect.extension_unavailable"
+	msgConnectExtensionUnavailable  = "the VS Code extension is not available"
+)
 
 // extensionManifest is <agentBinaryDir>/vscode/manifest.json, written by the
 // agent-builder next to the VSIX it describes.
