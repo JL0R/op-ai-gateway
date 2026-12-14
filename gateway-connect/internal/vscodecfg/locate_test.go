@@ -108,3 +108,14 @@ func TestLocateErrors(t *testing.T) {
 		t.Fatalf("userDirFlag on unknown GOOS: %v", err)
 	}
 }
+
+func TestLocateWindowsAppDataUnset(t *testing.T) {
+	env := target.Env{Home: filepath.Join("C:", "Users", "u"), GOOS: "windows", Getenv: func(string) string { return "" }}
+	got, err := Locate(env, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(env.Home, "AppData", "Roaming", "Code", "User"); got.UserDir != want {
+		t.Fatalf("UserDir = %q, want %q", got.UserDir, want)
+	}
+}

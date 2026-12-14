@@ -94,7 +94,7 @@ func SetKeys(src []byte, set map[string]any, remove []string) ([]byte, error) {
 			return nil, fmt.Errorf("wert für %q: %w", key, err)
 		}
 		replaced := false
-		for i := range obj.Members {
+		for i := len(obj.Members) - 1; i >= 0; i-- { // the last duplicate wins, like GetKey and VS Code
 			if memberName(obj.Members[i]) != key {
 				continue
 			}
@@ -119,6 +119,20 @@ func removeMember(obj *hujson.Object, key string) {
 		}
 		wasLast := i == len(obj.Members)-1
 		trailing := obj.Members[i].Value.AfterExtra != nil
+		// A comment on the previous member's line sits in this member's
+		// leading extra and stays; this member's own same-line comment
+		// follows its comma, in the next member's leading extra (or the
+		// object's tail), and goes with it. Its own leading comments go
+		// with its Name.
+		prevSame, _ := splitSameLine(obj.Members[i].Name.BeforeExtra)
+		if wasLast {
+			_, rest := splitSameLine(obj.AfterExtra)
+			obj.AfterExtra = append(slices.Clone(prevSame), rest...)
+		} else {
+			next := &obj.Members[i+1].Name.BeforeExtra
+			_, rest := splitSameLine(*next)
+			*next = append(slices.Clone(prevSame), rest...)
+		}
 		obj.Members = slices.Delete(obj.Members, i, i+1)
 		if wasLast && len(obj.Members) > 0 {
 			// The new last member takes over the trailing-comma state.
@@ -142,6 +156,13 @@ func appendMember(obj *hujson.Object, key string, val hujson.Value, indent strin
 	if n := len(obj.Members); n > 0 {
 		if obj.Members[n-1].Value.AfterExtra != nil {
 			val.AfterExtra = hujson.Extra{} // keep the file's trailing comma
+		}
+		// A comment on the previous member's line belongs to that member:
+		// it moves behind the comma that now follows it.
+		same, rest := splitSameLine(obj.AfterExtra)
+		if len(same) > 0 {
+			name.BeforeExtra = append(slices.Clone(same), name.BeforeExtra...)
+			obj.AfterExtra = rest
 		}
 	} else if !bytes.Contains(obj.AfterExtra, []byte("\n")) {
 		obj.AfterExtra = append(hujson.Extra("\n"), obj.AfterExtra...)
@@ -170,4 +191,30 @@ func GetKey(src []byte, key string) (json.RawMessage, bool, error) {
 		return json.RawMessage(std), true, nil
 	}
 	return nil, false, nil
+}
+
+// splitSameLine splits extra into the comment that starts on the current line
+// (leading blanks included, a line comment without its newline, a block
+// comment through its closing marker) and the remainder.
+func splitSameLine(extra []byte) (same, rest []byte) {
+	i := 0
+	for i < len(extra) && (extra[i] == ' ' || extra[i] == '\t') {
+		i++
+	}
+	switch {
+	case bytes.HasPrefix(extra[i:], []byte("//")):
+		end := bytes.IndexByte(extra[i:], '\n')
+		if end < 0 {
+			return extra, nil
+		}
+		return extra[:i+end], extra[i+end:]
+	case bytes.HasPrefix(extra[i:], []byte("/*")):
+		end := bytes.Index(extra[i+2:], []byte("*/"))
+		if end < 0 {
+			return nil, extra
+		}
+		n := i + 2 + end + 2
+		return extra[:n], extra[n:]
+	}
+	return nil, extra
 }

@@ -76,7 +76,9 @@ func Locate(env target.Env, userDirFlag, flavorFlag string) (Install, error) {
 
 // findOnPath looks name up in the PATH of env. It mirrors cliversion.Find,
 // except that on Windows VS Code ships a name.cmd launcher rather than an
-// .exe. Relative PATH entries are skipped.
+// .exe. Relative PATH entries are skipped. filepath.SplitList and IsAbs use
+// the host's rules, not env.GOOS; that is fine because in production
+// env.GOOS == runtime.GOOS.
 func findOnPath(env target.Env, name string) (string, bool) {
 	file := name
 	if env.GOOS == "windows" {
