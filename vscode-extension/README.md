@@ -53,11 +53,31 @@ Copilot Chat session type: the Local session shows "Model default" for a
 model without a default level, while the Copilot session offers only the
 levels it knows and preselects one of them.
 
+## Ghost text
+
+The extension also provides ghost text (inline completions) from a gateway
+model. Run `OP AI Gateway: Select completion model` (or click the status bar
+item) to pick one; the choice is stored in `opAiGateway.completions.model`
+and an empty value turns ghost text off, which is the default. The picker lists
+FIM models first (local models the gateway maps for fill-in-the-middle, and
+Copilot's completion models), then ordinary chat models. A FIM model gets the
+text before and after the cursor over `/v1/completions`; a chat model is
+prompted to return only the text to insert, on its own wire.
+
+`opAiGateway.completions.enable` switches ghost text per language id, like
+`github.copilot.enable`; the default turns it off for plain text, Markdown and
+the source control input. Press `Alt+\` to trigger a completion by hand.
+
+`gateway-connect vscode update` turns Copilot's own completions off, so only
+one source shows ghost text. While VS Code is signed in to GitHub Copilot and
+they are still on, the extension warns about it.
+
 ## Commands
 
 - `OP AI Gateway: Sign in`
 - `OP AI Gateway: Sign out`
 - `OP AI Gateway: Refresh models`
+- `OP AI Gateway: Select completion model`
 
 The model list refreshes on start, every 15 minutes and on demand. While VS
 Code is also signed in to GitHub Copilot, a status-bar warning shows that
