@@ -30,9 +30,8 @@ stub on the Mac's LAN address (not loopback) answering streamed text and one `vi
    against the stub although the stub recorded only two requests; most likely a stub SSE detail — the
    Task 5 conformance test against the real gateway settles it.
 8. **Unknown model ids** trigger a token-multiplier warning and default capabilities; the model entry's
-   `modelId` (well-known base id) fixes that. Ruling for Task 6: set `modelId` only when the gateway id
-   minus a leading `gh/` is a known Copilot/vendor name in the listing's `display_name`… — simpler: not
-   set (warning is cosmetic).
+   `modelId` (well-known base id) fixes that. Ruling for Task 6: `modelId` is not set — the gateway
+   listing carries no well-known base id and the warning is cosmetic.
 9. Fixtures: `gateway/backend/internal/gateway/testdata/copilot_cli/{messages,responses,chat_completions}_request.json`
    (the tool-result turn of each wire; token and LAN address absent).
 
