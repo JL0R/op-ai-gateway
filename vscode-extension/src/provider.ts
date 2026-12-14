@@ -4,39 +4,20 @@
 // The language-model chat provider. Only types come from `vscode`: the part
 // classes, roles and UI hooks are injected so the mapping runs under vitest.
 import type * as vscode from 'vscode';
-import { type GatewayClient, type GatewayModel, type Wire, errorText } from './gatewayClient';
+import { type GatewayClient, type GatewayModel, errorText } from './gatewayClient';
 import {
   type ChatTurn,
   type OutEvent,
   type Part,
   type ToolDef,
-  type WireRequest,
   asObject,
   asString,
 } from './wires/common';
-import * as chatCompletions from './wires/chatCompletions';
-import * as messages from './wires/messages';
-import * as responses from './wires/responses';
+import { WIRES } from './wires';
 
 export const FAMILY = 'op-ai-gateway';
 export const DEFAULT_MAX_INPUT_TOKENS = 128000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
-
-interface WireAdapter {
-  buildRequest(
-    model: GatewayModel,
-    turns: ChatTurn[],
-    tools: ToolDef[],
-    opts: { system?: string; effort?: string },
-  ): WireRequest;
-  parseStream(lines: AsyncIterable<string>, signal: AbortSignal): AsyncIterable<OutEvent>;
-}
-
-const WIRES: Record<Wire, WireAdapter> = {
-  messages,
-  responses,
-  chat_completions: chatCompletions,
-};
 
 // A class usable with instanceof, whatever its constructor parameters.
 type Ctor<T> = abstract new (...args: never[]) => T;
