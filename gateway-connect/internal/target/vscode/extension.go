@@ -52,6 +52,13 @@ const (
 	// share of its standard error an error message repeats.
 	cliTimeout  = 2 * time.Minute
 	maxCLIError = 500
+	// vsixTimeout is the least time the VSIX download gets; the manifest
+	// keeps the normal request timeout.
+	vsixTimeout = 5 * time.Minute
+
+	// The CLI step that already ran when a later file write failed.
+	stepInstalled   = "installiert"
+	stepUninstalled = "deinstalliert"
 
 	msgNoCLI            = "Der VS-Code-Befehl code wurde nicht gefunden; in VS Code über die Befehlspalette „Shell Command: Install 'code' command in PATH“ ausführen oder code in den PATH aufnehmen."
 	msgNoCLISetup       = msgNoCLI + " Alternativ --mode byok verwenden."
@@ -64,13 +71,30 @@ const (
 	msgHandoffPending   = "Token liegt bereit und wird beim nächsten Start von VS Code übernommen"
 	msgExtNotInstalled  = "Die OP-AI-Gateway-Erweiterung ist nicht installiert; gateway-connect vscode setup --mode extension erneut ausführen."
 	msgExtListFailed    = "Die installierten VS-Code-Erweiterungen konnten nicht abgefragt werden (code --list-extensions)."
+	msgPartial          = "Die OP-AI-Gateway-Erweiterung wurde bereits %s, die VS-Code-Dateien aber nicht geändert: %s Denselben Befehl erneut ausführen; er schließt den Vorgang ab."
 )
 
-// runCLI runs the code CLI directly, without a shell, and returns its
-// standard output. The token is never an argument or in its environment.
-// A failure becomes a German error with the CLI's trimmed standard error.
-func runCLI(ctx context.Context, cli string, args ...string) ([]byte, error) {
-	run, cancel := context.WithTimeout(ctx, cliTimeout)
+// statusListTimeout bounds the extension listing of status, which must
+// not hang; the tests shorten it.
+var statusListTimeout = 10 * time.Second
+
+// afterCLI explains a failed file write that followed the CLI step step
+// ("" when none ran): the step already happened, and running the same
+// command again completes the change. generic replaces a file-system
+// error's text, as targetutil.Translate does.
+func afterCLI(err error, step, generic string) error {
+	if err == nil || step == "" {
+		return err
+	}
+	return targetutil.Fail(fmt.Sprintf(msgPartial, step, targetutil.Translate(err, generic, generic).Error()))
+}
+
+// runCLI runs the code CLI directly, without a shell, for at most timeout
+// and returns its standard output. The token is never an argument or in
+// its environment. A failure becomes a German error with the CLI's trimmed
+// standard error.
+func runCLI(ctx context.Context, timeout time.Duration, cli string, args ...string) ([]byte, error) {
+	run, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(run, cli, args...)
 	cmd.WaitDelay = 5 * time.Second
@@ -97,10 +121,11 @@ func clip(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// installedVersion asks the code CLI for the installed version of the
-// extension; listed is false when it is not installed.
-func installedVersion(ctx context.Context, cli string) (version string, listed bool, err error) {
-	out, err := runCLI(ctx, cli, "--list-extensions", "--show-versions")
+// installedVersion asks the code CLI, for at most timeout, for the
+// installed version of the extension; listed is false when it is not
+// installed.
+func installedVersion(ctx context.Context, timeout time.Duration, cli string) (version string, listed bool, err error) {
+	out, err := runCLI(ctx, timeout, cli, "--list-extensions", "--show-versions")
 	if err != nil {
 		return "", false, err
 	}
@@ -113,25 +138,26 @@ func installedVersion(ctx context.Context, cli string) (version string, listed b
 	return "", false, nil
 }
 
-// uninstallExtension uninstalls the extension when the code CLI lists it.
-func uninstallExtension(ctx context.Context, cli string) error {
-	_, listed, err := installedVersion(ctx, cli)
+// uninstallExtension uninstalls the extension when the code CLI lists it
+// and reports whether it did.
+func uninstallExtension(ctx context.Context, cli string) (bool, error) {
+	_, listed, err := installedVersion(ctx, cliTimeout, cli)
 	if err != nil || !listed {
-		return err
+		return false, err
 	}
-	_, err = runCLI(ctx, cli, "--uninstall-extension", extensionID)
-	return err
+	_, err = runCLI(ctx, cliTimeout, cli, "--uninstall-extension", extensionID)
+	return err == nil, err
 }
 
-// leaveExtension uninstalls the extension before setup switches to BYOK.
-// While Extension mode is on the code CLI is required; otherwise a
-// missing CLI leaves nothing to uninstall.
-func leaveExtension(ctx context.Context, l localState, dryRun bool) error {
+// leaveExtension uninstalls the extension before setup switches to BYOK
+// and reports whether it did. While Extension mode is on the code CLI is
+// required; otherwise a missing CLI leaves nothing to uninstall.
+func leaveExtension(ctx context.Context, l localState, dryRun bool) (bool, error) {
 	switch {
 	case l.p.cli == "" && l.saved.active:
-		return targetutil.Fail(msgNoCLI)
+		return false, targetutil.Fail(msgNoCLI)
 	case l.p.cli == "" || dryRun:
-		return nil
+		return false, nil
 	}
 	return uninstallExtension(ctx, l.p.cli)
 }
@@ -139,6 +165,8 @@ func leaveExtension(ctx context.Context, l localState, dryRun bool) error {
 // downloadExtension fetches the extension's manifest and VSIX with the
 // token (as a bearer header only) and returns the VSIX once its SHA-256
 // matches both the download's X-Checksum-SHA256 header and the manifest.
+// The manifest has the normal request timeout, the VSIX at least
+// vsixTimeout.
 func downloadExtension(ctx context.Context, root, token string, o target.Options) ([]byte, error) {
 	c := gatewayapi.New(token, gatewayapi.Bearer, o.Timeout)
 	c.Flavor = gatewayapi.FlavorOpenAI
@@ -153,6 +181,7 @@ func downloadExtension(ctx context.Context, root, token string, o target.Options
 		return nil, targetutil.Fail(msgBadManifest)
 	}
 	c.Header = http.Header{"Accept": {"application/octet-stream"}}
+	c.Timeout = max(o.Timeout, vsixTimeout)
 	header, vsix, err := c.Get(ctx, root+extensionURLPath, maxVSIX)
 	if err != nil {
 		return nil, downloadError(err)
@@ -196,7 +225,7 @@ func installExtension(ctx context.Context, cli string, vsix []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = runCLI(ctx, cli, "--install-extension", name, "--force")
+	_, err = runCLI(ctx, cliTimeout, cli, "--install-extension", name, "--force")
 	return err
 }
 
@@ -226,10 +255,12 @@ func setupExtension(ctx context.Context, env target.Env, o target.Options, l loc
 	if err != nil {
 		return target.Result{}, err
 	}
+	step := ""
 	if !o.DryRun {
 		if err := installExtension(ctx, l.p.cli, vsix); err != nil {
 			return target.Result{}, err
 		}
+		step = stepInstalled
 	}
 	stash := l.saved.group
 	if g := l.groups.gateway(); g != nil {
@@ -249,10 +280,13 @@ func setupExtension(ctx context.Context, env target.Env, o target.Options, l loc
 		return target.Result{}, err
 	}
 	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups, handoff)
-	if err == nil && !o.DryRun {
+	if err != nil {
+		return target.Result{}, afterCLI(err, step, msgFailed)
+	}
+	if !o.DryRun {
 		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut
 	}
-	return res, err
+	return res, nil
 }
 
 // switchExtension switches Extension mode: off uninstalls the extension,
@@ -269,6 +303,7 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 	state := l.saved
 	edit := l.settings.edit()
 	var handoff fsx.Change
+	step := ""
 	if on {
 		if !validToken(token) {
 			return target.Result{}, targetutil.Fail(msgBadToken)
@@ -281,6 +316,7 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 			if err := installExtension(ctx, l.p.cli, vsix); err != nil {
 				return target.Result{}, err
 			}
+			step = stepInstalled
 		}
 		state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
 		if handoff, err = handoffChange(l.handoff, state.gateway, token); err != nil {
@@ -288,8 +324,12 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 		}
 	} else {
 		if !o.DryRun {
-			if err := uninstallExtension(ctx, l.p.cli); err != nil {
+			removed, err := uninstallExtension(ctx, l.p.cli)
+			if err != nil {
 				return target.Result{}, err
+			}
+			if removed {
+				step = stepUninstalled
 			}
 		}
 		state.settings = revert(edit, state.settings)
@@ -297,8 +337,11 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 	}
 	state.active = on
 	res, err := apply(env, o, l, prefixSwitch, msgSwitchChanged, state, edit, keepFile(l.groups.snap), handoff)
-	if err != nil || o.DryRun {
-		return res, err
+	if err != nil {
+		return target.Result{}, afterCLI(err, step, msgSwitchFailed)
+	}
+	if o.DryRun {
+		return res, nil
 	}
 	res.Message = msgRestartGitHub
 	if on {
@@ -314,7 +357,7 @@ func extensionStatus(ctx context.Context, p paths, saved switchState) target.Sta
 	st := target.Status{Installed: true, Configured: true, Active: saved.active}
 	version := ""
 	if p.cli != "" {
-		v, listed, err := installedVersion(ctx, p.cli)
+		v, listed, err := installedVersion(ctx, statusListTimeout, p.cli)
 		switch {
 		case err != nil:
 			st.Warnings = append(st.Warnings, msgExtListFailed)

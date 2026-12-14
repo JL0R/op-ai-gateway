@@ -51,10 +51,14 @@ type ApplyResult struct {
 // beforeWrite is a test hook called before the i-th write.
 var beforeWrite func(i int)
 
+// stateFile is one record of the restore info. Secret marks a file whose
+// previous content was deliberately not backed up (Change.Secret), so an
+// empty Backup there is not a missing backup.
 type stateFile struct {
 	Path    string `json:"path"`
 	Backup  string `json:"backup"`
 	Existed bool   `json:"existed"`
+	Secret  bool   `json:"secret,omitempty"`
 }
 
 func (c Change) noop() bool {
@@ -274,7 +278,7 @@ func backupFiles(dir string, todo []Change, stateName string) ([]stateFile, erro
 	files := make([]stateFile, 0, len(todo))
 	used := map[string]bool{stateName: true}
 	for i, c := range todo {
-		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists}
+		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists, Secret: c.Secret}
 		if c.Expected.Exists && !c.Secret {
 			name := filepath.Base(c.Expected.Path)
 			if used[name] {

@@ -9,7 +9,8 @@
 // --install-extension <file> --force, --uninstall-extension <id> and
 // --list-extensions --show-versions. FAKECODE_FAIL makes every call print
 // its value to stderr and exit 1; FAKECODE_VERSION is the version installs
-// report (default 0.1.0).
+// report (default 0.1.0); FAKECODE_SLEEP (a Go duration) delays
+// --list-extensions.
 package main
 
 import (
@@ -21,6 +22,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 const extensionID = "op-ai-gateway.op-ai-gateway"
@@ -57,6 +59,9 @@ func main() {
 		}
 		writeInstalled(dir, slices.Delete(installed, i, i+1))
 	case len(args) == 2 && args[0] == "--list-extensions" && args[1] == "--show-versions":
+		if d, err := time.ParseDuration(os.Getenv("FAKECODE_SLEEP")); err == nil {
+			time.Sleep(d)
+		}
 		version := os.Getenv("FAKECODE_VERSION")
 		if version == "" {
 			version = "0.1.0"

@@ -416,8 +416,22 @@ func TestApplySecretIsKeptOutOfTheBackup(t *testing.T) {
 	if read(t, filepath.Join(res.BackupDir, "settings.json")) != "s0" {
 		t.Fatal("other file not backed up")
 	}
-	if raw := read(t, filepath.Join(res.BackupDir, "restore-info.json")); strings.Contains(raw, "old-secret") {
+	var info struct {
+		Files []struct {
+			Path, Backup    string
+			Existed, Secret bool
+		}
+	}
+	raw := read(t, filepath.Join(res.BackupDir, "restore-info.json"))
+	if strings.Contains(raw, "old-secret") {
 		t.Fatalf("restore info holds the secret: %s", raw)
+	}
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Files) != 2 || !info.Files[0].Secret || !info.Files[0].Existed || info.Files[0].Backup != "" ||
+		info.Files[1].Secret || info.Files[1].Backup != "settings.json" || strings.Count(raw, `"secret"`) != 1 {
+		t.Fatalf("restore info = %s", raw)
 	}
 
 	// A failed run still restores the secret from memory.

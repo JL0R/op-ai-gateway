@@ -50,7 +50,7 @@ type gateway struct {
 type extension struct {
 	vsix                   []byte
 	headerSum, manifestSum string
-	unavailable            bool
+	unavailable, noHeader  bool
 }
 
 const (
@@ -101,7 +101,9 @@ func serveExtension(w http.ResponseWriter, r *http.Request, ext extension) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("X-Checksum-SHA256", cmp.Or(ext.headerSum, correct))
+	if !ext.noHeader {
+		w.Header().Set("X-Checksum-SHA256", cmp.Or(ext.headerSum, correct))
+	}
 	_, _ = w.Write(ext.vsix)
 }
 

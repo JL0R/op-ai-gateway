@@ -357,9 +357,14 @@ func setup(ctx context.Context, env target.Env, c target.Connection, o target.Op
 // VS Code's apiKey reference.
 func setupBYOK(ctx context.Context, env target.Env, o target.Options, l localState, root string, models []copilotcat.Model) (target.Result, error) {
 	var extra []fsx.Change
+	step := ""
 	if l.saved.mode == modeExtension {
-		if err := leaveExtension(ctx, l, o.DryRun); err != nil {
+		removed, err := leaveExtension(ctx, l, o.DryRun)
+		if err != nil {
 			return target.Result{}, err
+		}
+		if removed {
+			step = stepUninstalled
 		}
 		extra = append(extra, removeHandoff(l.handoff))
 	}
@@ -376,8 +381,11 @@ func setupBYOK(ctx context.Context, env target.Env, o target.Options, l localSta
 		return target.Result{}, err
 	}
 	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups, extra...)
-	if err != nil || o.DryRun {
-		return res, err
+	if err != nil {
+		return target.Result{}, afterCLI(err, step, msgFailed)
+	}
+	if o.DryRun {
+		return res, nil
 	}
 	// A key VS Code holds for another gateway must be entered again.
 	newKey := false

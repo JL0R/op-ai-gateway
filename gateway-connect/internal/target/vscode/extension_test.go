@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeCode is the fake code CLI TestMain builds; testCLI is the CLI the
@@ -291,6 +292,7 @@ func TestExtensionSetupRejectsChecksumMismatch(t *testing.T) {
 	}{
 		{"header", extension{headerSum: wrong}, "Prüfsumme"},
 		{"manifest", extension{manifestSum: wrong}, "Prüfsumme"},
+		{"no header", extension{noHeader: true}, "Prüfsumme"},
 		{"unavailable", extension{unavailable: true}, "keine VS-Code-Erweiterung"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -640,6 +642,16 @@ func TestExtensionStatusWarnings(t *testing.T) {
 	if !slices.Contains(st.Warnings, msgExtListFailed) {
 		t.Fatalf("status = %+v", st)
 	}
+	// A hanging CLI costs status a short wait and a warning, not an error.
+	t.Setenv("FAKECODE_FAIL", "")
+	t.Setenv("FAKECODE_SLEEP", "10s")
+	statusListTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { statusListTimeout = 10 * time.Second })
+	start := time.Now()
+	st = New().Status(context.Background(), f.env, f.opts(nil))
+	if !slices.Contains(st.Warnings, msgExtListFailed) || !st.Active || time.Since(start) > 5*time.Second {
+		t.Fatalf("status with a hanging CLI = %+v after %v", st, time.Since(start))
+	}
 	withoutCLI(t)
 	if st := New().Status(context.Background(), f.env, f.opts(nil)); len(st.Warnings) != 0 || !st.Active {
 		t.Fatalf("status without CLI = %+v", st)
@@ -661,5 +673,70 @@ func TestBrokenExtensionStateIsRejected(t *testing.T) {
 		if _, err := New().Switch(context.Background(), f.env, false, f.opts(nil)); err == nil || !strings.Contains(err.Error(), "gateway-switch-state.json") {
 			t.Errorf("%s: %v", bad, err)
 		}
+	}
+}
+
+func TestConsumedHandoffDoesNotBlockOffOrBYOK(t *testing.T) {
+	for _, toBYOK := range []bool{false, true} {
+		code := newFakeCLI(t)
+		g := newGateway(t, threeWires())
+		f := newFixture(t)
+		f.extSetup(t, g, testToken)
+		// The extension consumed the handoff on its first start.
+		if err := os.Remove(f.handoffPath()); err != nil {
+			t.Fatal(err)
+		}
+		if toBYOK {
+			f.setup(t, g)
+			if f.ours(t) == nil {
+				t.Fatal("no BYOK group")
+			}
+		} else {
+			f.switchTo(t, false)
+		}
+		if code.installed(t) {
+			t.Errorf("toBYOK=%v: extension still installed", toBYOK)
+		}
+		if _, err := os.Stat(f.handoffPath()); !os.IsNotExist(err) {
+			t.Errorf("toBYOK=%v: handoff recreated: %v", toBYOK, err)
+		}
+	}
+}
+
+func TestFailedWriteAfterUninstallSaysRerunCompletes(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permissions enforced")
+	}
+	code := newFakeCLI(t)
+	g := newGateway(t, threeWires())
+	f := newFixture(t)
+	f.extSetup(t, g, testToken)
+	own := filepath.Dir(f.statePath())
+	if err := os.Chmod(own, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(own, 0o700) })
+
+	_, err := New().Switch(context.Background(), f.env, false, f.opts(nil))
+	if err == nil || !strings.Contains(err.Error(), "bereits deinstalliert") || !strings.Contains(err.Error(), "Denselben Befehl erneut ausführen") {
+		t.Fatalf("err = %v", err)
+	}
+	if code.installed(t) {
+		t.Error("extension still installed")
+	}
+	if st := f.stateJSON(t); st["active"] != true {
+		t.Fatalf("state changed: %v", st)
+	}
+
+	// Running off again completes the switch.
+	if err := os.Chmod(own, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.switchTo(t, false)
+	if st := f.stateJSON(t); st["active"] != false {
+		t.Fatalf("state after rerun = %v", st)
+	}
+	if _, err := os.Stat(f.handoffPath()); !os.IsNotExist(err) {
+		t.Errorf("handoff kept: %v", err)
 	}
 }
