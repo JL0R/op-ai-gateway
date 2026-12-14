@@ -4,8 +4,9 @@
 
 `gateway-connect` verbindet die Programme auf dem eigenen Rechner mit dem
 Gateway: **Claude Desktop**, **Claude Code im Terminal**, **Codex** (App und
-CLI), die **GitHub Copilot CLI**, **VS Code** (GitHub Copilot Chat) und die
-**GitHub Copilot App**. Das Programm
+CLI), die **GitHub Copilot CLI**, **VS Code** (GitHub Copilot Chat und
+Agent-Modus; Ghost Text mit der OP-AI-Gateway-Erweiterung) und die
+**GitHub-Copilot-App**. Das Programm
 
 - richtet die Verbindung ein (Gateway-Adresse, Token, Modellliste),
 - schaltet zwischen Gateway und normalem Account um (Claude, OpenAI bzw.
@@ -27,8 +28,10 @@ Gateway-Adresse muss nicht getippt werden: Sie steht in der Datei
   ohne ihn bricht das Programm ab, statt den Token sichtbar abzufragen).
 - Das jeweilige Programm muss installiert sein: Claude Desktop, Claude Code
   **ab Version 2.1.242** (`claude --version`; erst ab dieser Version zeigt
-  `/model` die Modellbeschreibungen) bzw. Codex. Findet das Programm ein
-  älteres `claude` im `PATH`, richtet es trotzdem ein und warnt
+  `/model` die Modellbeschreibungen), Codex, die GitHub Copilot CLI, VS Code
+  mit GitHub Copilot Chat (für Ghost Text zusätzlich die
+  OP-AI-Gateway-Erweiterung) oder die GitHub-Copilot-App. Findet das Programm
+  ein älteres `claude` im `PATH`, richtet es trotzdem ein und warnt
   (`Claude Code 2.1.200 ist älter als 2.1.242; …`); `status` zeigt die
   gefundene Version. Unter Windows zählt dafür nur die native `claude.exe`,
   nicht der `.cmd`-Wrapper einer npm-Installation.

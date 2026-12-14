@@ -126,8 +126,10 @@ servers, models, launch specifications, users, and policies in a bilingual
   HTTP/WebSocket; agent binaries and ready-to-use configs are downloadable
   through the gateway (portal, or the agent-token endpoint over the mesh).
 - **gateway-connect**: a cross-compiled setup program (macOS, Windows, Linux)
-  that connects Claude Desktop, Claude Code and Codex (app and CLI) to the
-  gateway: setup with masked token entry, switch the gateway on and off, and
+  that connects Claude Desktop, Claude Code, Codex (app and CLI), the GitHub
+  Copilot CLI, VS Code (Copilot Chat, agent mode, and ghost text via the OP AI
+  Gateway extension) and the GitHub Copilot app to the gateway: setup with
+  masked token entry, switch the gateway on and off, and
   update the model list. It is downloaded from the portal's **API-Tokens**
   view together with a token-free config file that carries the gateway URL
   (see the German user guide, [`gateway-connect/README.md`](gateway-connect/README.md)).
@@ -304,7 +306,7 @@ Create an API token in the portal (**API Tokens**), then:
 | opencode | `scripts/gen-opencode-config.sh --url http://<gateway> --token <api-token>` writes an `opencode.json` with each model's context window |
 | Generic / mixed | Unprefixed `/v1/*` accepts both flavors' inference calls |
 
-**Claude Desktop, Claude Code and Codex in one step:** download `gateway-connect` from the portal's **API-Tokens** view (section "Anwendungen anbinden") and run it; it asks for the token with masked input and sets up the three applications, switches between gateway and normal account, and updates the model list. See the German user guide [`gateway-connect/README.md`](gateway-connect/README.md).
+**Claude Desktop, Claude Code, Codex, GitHub Copilot CLI, VS Code and the GitHub Copilot app in one step:** download `gateway-connect` from the portal's **API-Tokens** view (section "Anwendungen anbinden") and run it; it asks for the token with masked input and sets up the programs, switches between gateway and normal account, and updates the model list. See the German user guide [`gateway-connect/README.md`](gateway-connect/README.md).
 
 ```bash
 curl -s http://localhost:8080/openai/v1/chat/completions \
@@ -404,7 +406,7 @@ Everything is configured through `OP_AI_GATEWAY_*` environment variables
 | **Portal** | `gateway/frontend/` (React + TypeScript + Vite + MUI) | Administration, server/model/runtime management, analytics, and the chat (text, image, speech, transcription, Voice Chat). Served under `/portal/`. |
 | **E2E tests** | `gateway/e2e/` (Playwright) | The end-to-end suites against a real gateway and the built portal. |
 | **Server-Agent** | `server-agent/` (Go module `op-ai-server-agent`) | Standalone binary installed next to an AI server; reports host/GPU/power/temperature/hardware telemetry, can terminate mesh TLS in front of the local server, and starts/stops the local model server processes (and RPC cluster members) on demand. See [`server-agent/README.md`](server-agent/README.md). |
-| **gateway-connect** | `gateway-connect/` (Go module `op-ai-gateway-connect`) | Cross-compiled client setup program (no Python): connects Claude Desktop, Claude Code and Codex to the gateway; offered for download in the portal. See [`gateway-connect/README.md`](gateway-connect/README.md) (German user guide). |
+| **gateway-connect** | `gateway-connect/` (Go module `op-ai-gateway-connect`) | Cross-compiled client setup program (no Python): connects Claude Desktop, Claude Code, Codex, the GitHub Copilot CLI, VS Code and the GitHub Copilot app to the gateway; offered for download in the portal. See [`gateway-connect/README.md`](gateway-connect/README.md) (German user guide). |
 | **Deploy** | `gateway/deploy/` | Dockerfiles, `docker-compose*.yml`, `k8s/`, `k8s-no-netbird/`, `nginx/`, deployable `themes/`, and operator runbooks. See [`gateway/deploy/README.md`](gateway/deploy/README.md). |
 | **Docs** | `docs/architecture/` | arc42 architecture documentation — the reference for how the system is built and why. |
 | **Scripts** | `scripts/` | The dev stack, the docs consistency check, the opencode config generator, the Sonar gate, git hooks. |

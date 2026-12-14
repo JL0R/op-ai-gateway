@@ -246,4 +246,13 @@ describe('ConnectAppsSection', () => {
     const curl = await screen.findByTestId('connect-curl');
     expect(curl.textContent).toContain('/download/windows-amd64');
   });
+
+  it('shows the supported programs', async () => {
+    renderSection(makeApi());
+    await screen.findByTestId('connect-curl');
+    const intro = screen.getByText(/gateway-connect verbindet/);
+    expect(intro.textContent).toContain('GitHub Copilot CLI');
+    expect(intro.textContent).toContain('VS Code');
+    expect(intro.textContent).toContain('Ghost Text');
+  });
 });
