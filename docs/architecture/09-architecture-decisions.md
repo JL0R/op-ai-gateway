@@ -17054,10 +17054,11 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   A `[fim]` request is eligible on a Copilot vendor account for them (vendor-first and fallback
   modes as for chat; other vendors stay excluded) and is dispatched as
   `POST <proxy>/v1/engines/<model>/completions` with the Copilot bearer, the static Copilot headers
-  and `Openai-Intent: copilot-ghost`; if the proxy only streams, the gateway collects the SSE into
+  and `Openai-Intent: copilot-ghost`; the proxy only streams, so the gateway collects the SSE into
   the one JSON answer. These rows appear only in `/v1/models?flavors=all`, with `kind: "completion"`;
   the default listing is unchanged, and chat readers skip non-chat kinds already. On paid Copilot
   plans code completions do not consume premium requests.
+- **Amended after the live check (2026-12-14):** the proxy refuses `stream: false`, so the gateway sends `stream: true` upstream and buffers the SSE into the one JSON answer, and an account whose `/models` names no completion model (what the live list does) gets `gpt-41-copilot` stored as its completion model, as VS Code's own Copilot falls back to it (REVERSE-ENGINEERED / VERIFY-LIVE).
 - **Extension** ([Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension)). An inline completion provider (stable API) waits 250 ms after each call and
   returns nothing when cancelled meanwhile, aborts the in-flight fetch on cancellation, and keeps at
   most one request in flight; explicit triggers skip the debounce; a small cache answers
@@ -17068,7 +17069,9 @@ Copilot 0.78.0, with a loopback stub in an isolated profile and by reading the b
   repeated prefix line. Both paths drop empty results, trim trailing whitespace and cut text that
   duplicates what follows the cursor. A command picks the completion model (off, FIM models, then
   chat models) and a status bar item shows it. Failures go to the output channel and the status bar
-  at most once a minute per message, never to a notification; 401 offers the existing sign-in.
+  at most once a minute per message, never to a notification; a 401 of the gateway itself offers
+  the existing sign-in, while an upstream 401 or 403 the gateway relays as
+  `completions.upstream_error` is an ordinary failure.
   `opAiGateway.completions.enable` is a per-language switch (default on, except `plaintext`,
   `markdown`, `scminput`).
 - **gateway-connect switches Copilot's own completions off in both VS Code modes** ([§5.5](05-building-block-view.md#55-level-2--gateway-connect-components)). Two more

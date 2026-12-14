@@ -2644,10 +2644,14 @@ answer translators `internal/compat/completions.go`.
    with it. It carries the Copilot bearer, the static Copilot headers and `Openai-Intent: copilot-ghost`
    (`vendorauth.CopilotGhostIntent`). An account whose exchange names no valid proxy host **fails closed** for
    completions (no default host is assumed, no bearer is sent) and chat is unaffected; the re-exchange a set
-   without a proxy host triggers has its own backoff key, separate from chat's. The gateway sends
-   `stream: false` (`copilotCompletionsStream`) and the answer translator also reads an SSE body, so a proxy that
-   only streams is collected into the one JSON answer. The Copilot path is reverse-engineered and
-   can be verified live only against a connected account ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
+   without a proxy host triggers has its own backoff key and window (5 minutes), separate from chat's (30 seconds). The gateway sends
+   `stream: true` upstream (`copilotCompletionsStream`), because the proxy refuses `stream: false` (verified live: it
+   answers 400 for a non-streaming request); the relay reads the whole SSE answer, bounded like any completions
+   answer, and `TranslateCopilotCompletionsAnswer` joins it into the one JSON `text_completion` the client gets, so
+   the client never sees a stream. When the account's `/models` names no completion model at all (what the live
+   list does), discovery stores `gpt-41-copilot` (`vendorauth.CopilotDefaultCompletionModel`) as its completion
+   model, as VS Code's own Copilot falls back to it. The headers, that default model id and the endpoint path
+   remain reverse-engineered ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 7. **The answer** is OpenAI's `text_completion`: `id` `cmpl-<request id>`, `object`, `created`, `model` (the name the client asked for,
    not the upstream's), `choices` with the single choice `{index: 0, text, logprobs: null, finish_reason}`, `finish_reason` `length`
    when generation hit the budget (llama.cpp `stop_type: "limit"`, or `stopped_limit` on an older build; Ollama

@@ -1482,16 +1482,18 @@ paths:
         the model is forwarded on untranslated, omitted when unknown or when that wire is not in `api`), `api`
         (the wires it can be called on, native first) and `kind`. The query
         `flavors=all` lists every row with the openai or the anthropic flavor
-        and leaves out generated Claude alias rows; any other value keeps the
-        default row set, and then also lists GitHub Copilot's completion models
-        (`kind` `completion`, `api` `[completions]`, `capabilities.fim` true).
+        and leaves out generated Claude alias rows, followed by GitHub
+        Copilot's completion models (`kind` `completion`, `api`
+        `[completions]`, `capabilities.fim` true; only POST /v1/completions
+        serves them); any other value keeps the default row set, which never
+        carries the completion rows.
         `capabilities.fim` says whether POST /v1/completions serves the name;
         a row with it also lists `completions` in `api`. Alias: /openai/v1/models.
       parameters:
         - name: flavors
           in: query
           required: false
-          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows), followed by GitHub Copilot''s completion models (`kind` `completion`); any other value keeps the default row set, which never carries completion rows.'
           schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
@@ -1509,7 +1511,7 @@ paths:
         - name: flavors
           in: query
           required: false
-          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows), followed by GitHub Copilot''s completion models (`kind` `completion`); any other value keeps the default row set, which never carries completion rows.'
           schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
