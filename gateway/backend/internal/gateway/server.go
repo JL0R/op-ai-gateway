@@ -2116,10 +2116,11 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 // openAIModelItem is one /v1/models entry.
 func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// capabilities is the object /api/v1/models carries plus reasoning (whether
-	// the row has reasoning levels); it is always present (unlike
-	// context_length, which is omitted when the window is unknown).
+	// the row has reasoning levels, exactly when addReasoningMetadata adds the
+	// reasoning key); it is always present (unlike context_length, which is
+	// omitted when the window is unknown).
 	caps := modelCapabilities(m)
-	caps["reasoning"] = m.Reasoning != nil
+	caps["reasoning"] = m.Reasoning != nil && len(m.Reasoning.Levels) > 0
 	apis := modelAPIs(m)
 	item := map[string]any{
 		"id":           m.ID,
@@ -2152,8 +2153,8 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 
 // modelAPIs lists the wires a row can be called on: messages (anthropic
 // flavor), chat_completions (openai flavor) and responses (openai flavor, only
-// when it is the native wire), in that order with the native wire moved first. A native wire
-// the flavors do not offer is not listed.
+// when it is the native wire), in that order with the native wire moved
+// first. A native wire the flavors do not offer is not listed.
 func modelAPIs(m portal.ModelDTO) []string {
 	out := make([]string, 0, 3)
 	if slices.Contains(m.Flavors, routing.APIFlavorAnthropic) {
@@ -2203,13 +2204,14 @@ func allChatFlavorDTOs(models []portal.ModelDTO) []portal.ModelDTO {
 
 // modelCapabilities is the capability object both /v1/models and the LM Studio
 // v2 /api/v1/models carry per model, built by one function so the two listings
-// share it; /v1/models adds a reasoning flag on top (openAIModelItem). vision (accepts image input), image (generates images) and
-// image_edit (edits images) are the fail-closed AND-folds the portal row already
-// carries. trained_for_tool_use is a CONSTANT true: the gateway tracks no
-// per-model tool-support verdict (see #219), so every chat model it lists is
-// advertised tool-capable. vision and trained_for_tool_use are the two keys the
-// LM Studio v2 shape / opencode read (per issue #171's reading of opencode's
-// source); image and image_edit are gateway extensions beyond those two keys.
+// share it; /v1/models adds a reasoning flag on top (openAIModelItem). vision
+// (accepts image input), image (generates images) and image_edit (edits
+// images) are the fail-closed AND-folds the portal row already carries.
+// trained_for_tool_use is a CONSTANT true: the gateway tracks no per-model
+// tool-support verdict (see #219), so every chat model it lists is advertised
+// tool-capable. vision and trained_for_tool_use are the two keys the LM Studio
+// v2 shape / opencode read (per issue #171's reading of opencode's source);
+// image and image_edit are gateway extensions beyond those two keys.
 func modelCapabilities(m portal.ModelDTO) map[string]any {
 	return map[string]any{
 		"vision":               m.Vision,
@@ -2846,10 +2848,10 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string
 	return false
 }
 
-// errUnknownSubscriptionVendor marks a subscription account whose vendor is none of
-// OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet fails closed with it so the
-// caller logs the unknown vendor at Debug and serves no bearer, rather than the
-// generic refresh-failure Warn.
+// errUnknownSubscriptionVendor marks a subscription account whose vendor is
+// none of OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet
+// fails closed with it so the caller logs the unknown vendor at Debug and
+// serves no bearer, rather than the generic refresh-failure Warn.
 var errUnknownSubscriptionVendor = errors.New("subscription account has an unknown vendor")
 
 // refreshSubscriptionTokenSet refreshes ts against the account's OWN token endpoint,

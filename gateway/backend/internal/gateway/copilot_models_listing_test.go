@@ -43,7 +43,10 @@ func TestModelsListingAddsWireAndKind(t *testing.T) {
 		{"responses native, no openai flavor", portal.ModelDTO{ID: "q", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireResponses}, "", []string{"messages"}, "chat", "false"},
 		{"no native wire", portal.ModelDTO{ID: "n", Flavors: []string{routing.APIFlavorOpenAI}}, "", []string{"chat_completions"}, "chat", "false"},
 		{"embedding", portal.ModelDTO{ID: "e", Flavors: []string{routing.APIFlavorOpenAI}, Embedding: true, NativeAPI: portal.WireChatCompletions}, "chat_completions", []string{"chat_completions"}, "embedding", "false"},
-		{"reasoning", portal.ModelDTO{ID: "x", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireMessages, Reasoning: &portal.ModelReasoningDTO{}}, "messages", []string{"messages"}, "chat", "true"},
+		{"reasoning", portal.ModelDTO{ID: "x", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireMessages, Reasoning: &portal.ModelReasoningDTO{Levels: []string{"low", "high"}}}, "messages", []string{"messages"}, "chat", "true"},
+		// A reasoning object without levels gets no reasoning key either
+		// (addReasoningMetadata), so the flag stays false.
+		{"reasoning without levels", portal.ModelDTO{ID: "y", Flavors: []string{routing.APIFlavorAnthropic}, NativeAPI: portal.WireMessages, Reasoning: &portal.ModelReasoningDTO{}}, "messages", []string{"messages"}, "chat", "false"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
