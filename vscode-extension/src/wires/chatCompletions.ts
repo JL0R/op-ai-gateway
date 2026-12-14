@@ -46,10 +46,10 @@ export function buildRequest(
 }
 
 function assistantMessages(turn: ChatTurn): Message[] {
-  let text = '';
+  const texts: string[] = [];
   const toolCalls: Message[] = [];
   for (const p of turn.parts) {
-    if (p.kind === 'text') text += p.text;
+    if (p.kind === 'text' && p.text) texts.push(p.text);
     else if (p.kind === 'toolCall') {
       toolCalls.push({
         id: p.id,
@@ -58,6 +58,8 @@ function assistantMessages(turn: ChatTurn): Message[] {
       });
     }
   }
+  // Separate parts stay apart; a string keeps the widest backend support.
+  const text = texts.join('\n');
   if (!text && toolCalls.length === 0) return [];
   const msg: Message = { role: 'assistant', content: text || null };
   if (toolCalls.length > 0) msg.tool_calls = toolCalls;
@@ -65,23 +67,21 @@ function assistantMessages(turn: ChatTurn): Message[] {
 }
 
 // Tool results go first: they must directly follow the assistant's tool_calls.
-// Content is a plain string unless an image needs the parts form.
+// A single text part is sent as a plain string, anything more as parts.
 function userMessages(model: GatewayModel, turn: ChatTurn): Message[] {
   const out: Message[] = [];
   const parts: Message[] = [];
-  let hasImage = false;
   for (const p of turn.parts) {
     if (p.kind === 'toolResult') {
       out.push({ role: 'tool', tool_call_id: p.callId, content: p.content });
     } else if (p.kind === 'text' && p.text) {
       parts.push({ type: 'text', text: p.text });
     } else if (p.kind === 'image' && model.vision) {
-      hasImage = true;
       parts.push({ type: 'image_url', image_url: { url: dataUrl(p.mime, p.data) } });
     }
   }
   if (parts.length > 0) {
-    const content = hasImage ? parts : parts.map((p) => p.text).join('');
+    const content = parts.length === 1 && parts[0].type === 'text' ? parts[0].text : parts;
     out.push({ role: 'user', content });
   }
   return out;

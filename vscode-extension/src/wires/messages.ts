@@ -6,7 +6,6 @@ import type { GatewayModel } from '../gatewayClient';
 import {
   type ChatTurn,
   type OutEvent,
-  type Part,
   type RequestOptions,
   type ToolDef,
   type WireRequest,
@@ -49,14 +48,39 @@ export function buildRequest(
   return { path: '/v1/messages', body };
 }
 
-// Anthropic wants thinking first in an assistant turn and tool results first in
-// a user turn; everything else keeps its order.
+// Anthropic wants tool results first in a user turn; an assistant turn keeps
+// its order. Adjacent thinking parts (the live deltas of one block plus its
+// closing signature) merge back into one block; a signature ends the block, so
+// two signed blocks in a row stay two.
 function toBlocks(model: GatewayModel, turn: ChatTurn): Block[] {
-  const leads = (p: Part) =>
-    turn.role === 'assistant' ? p.kind === 'thinking' : p.kind === 'toolResult';
-  const ordered = [...turn.parts.filter(leads), ...turn.parts.filter((p) => !leads(p))];
+  const ordered =
+    turn.role === 'user'
+      ? [
+          ...turn.parts.filter((p) => p.kind === 'toolResult'),
+          ...turn.parts.filter((p) => p.kind !== 'toolResult'),
+        ]
+      : turn.parts;
   const blocks: Block[] = [];
+  let thinking: { text: string; signature: string } | undefined;
+  const closeThinking = () => {
+    // Only a signed block can be re-sent; the signature covers the text verbatim.
+    if (thinking?.signature) {
+      blocks.push({ type: 'thinking', thinking: thinking.text, signature: thinking.signature });
+    }
+    thinking = undefined;
+  };
   for (const p of ordered) {
+    if (p.kind === 'thinking') {
+      if (turn.role !== 'assistant') continue;
+      thinking ??= { text: '', signature: '' };
+      thinking.text += p.text;
+      if (p.signature) {
+        thinking.signature = p.signature;
+        closeThinking();
+      }
+      continue;
+    }
+    closeThinking();
     switch (p.kind) {
       case 'text':
         if (p.text) blocks.push({ type: 'text', text: p.text });
@@ -75,14 +99,9 @@ function toBlocks(model: GatewayModel, turn: ChatTurn): Block[] {
       case 'toolResult':
         blocks.push({ type: 'tool_result', tool_use_id: p.callId, content: p.content });
         break;
-      case 'thinking':
-        // Only a signed block can be re-sent; the signature covers the text verbatim.
-        if (turn.role === 'assistant' && p.signature) {
-          blocks.push({ type: 'thinking', thinking: p.text, signature: p.signature });
-        }
-        break;
     }
   }
+  closeThinking();
   return blocks;
 }
 
@@ -92,14 +111,14 @@ interface OpenBlock {
   name: string;
   json: string;
   startInput: object;
-  thinking: string;
   signature: string;
 }
 
 /**
- * Text arrives as deltas; a thinking block is emitted once at its stop with the
- * full text and signature (so it can be re-sent verbatim), a tool_use block once
- * at its stop with the assembled input.
+ * Text and thinking arrive as deltas. A thinking block's signature follows at
+ * its stop as an empty-text thinking event (only when one arrived); the caller
+ * hands the parts back in order and buildRequest merges them. A tool_use block
+ * is emitted once at its stop with the assembled input.
  */
 export async function* parseStream(
   lines: AsyncIterable<string>,
@@ -120,11 +139,12 @@ export async function* parseStream(
           name: asString(cb.name),
           json: '',
           startInput: asObject(cb.input),
-          thinking: asString(cb.thinking),
           signature: asString(cb.signature),
         });
         const text = asString(cb.text);
         if (cb.type === 'text' && text) yield { kind: 'text', text };
+        const thought = asString(cb.thinking);
+        if (cb.type === 'thinking' && thought) yield { kind: 'thinking', text: thought };
         break;
       }
       case 'content_block_delta': {
@@ -139,9 +159,11 @@ export async function* parseStream(
           case 'input_json_delta':
             if (block) block.json += asString(delta.partial_json);
             break;
-          case 'thinking_delta':
-            if (block) block.thinking += asString(delta.thinking);
+          case 'thinking_delta': {
+            const text = asString(delta.thinking);
+            if (text) yield { kind: 'thinking', text };
             break;
+          }
           case 'signature_delta':
             if (block) block.signature += asString(delta.signature);
             break;
@@ -154,10 +176,8 @@ export async function* parseStream(
         if (block?.type === 'tool_use') {
           const input = block.json.trim() ? parseArgs(block.json) : block.startInput;
           yield { kind: 'toolCall', id: block.id, name: block.name, input };
-        } else if (block?.type === 'thinking' && (block.thinking || block.signature)) {
-          yield block.signature
-            ? { kind: 'thinking', text: block.thinking, signature: block.signature }
-            : { kind: 'thinking', text: block.thinking };
+        } else if (block?.type === 'thinking' && block.signature) {
+          yield { kind: 'thinking', text: '', signature: block.signature };
         }
         break;
       }

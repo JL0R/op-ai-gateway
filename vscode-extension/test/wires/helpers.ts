@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GatewayModel } from '../../src/gatewayClient';
+import type { ChatTurn } from '../../src/wires/common';
 
 /** The SSE text of test/fixtures/<name>. */
 export const fixture = (name: string): string =>
@@ -53,3 +54,8 @@ export const model = (over: Partial<GatewayModel> = {}): GatewayModel => ({
 
 export const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
 export const PNG_B64 = 'iVBORw==';
+
+/** A signal that never aborts. */
+export const never = new AbortController().signal;
+
+export const user = (text: string): ChatTurn => ({ role: 'user', parts: [{ kind: 'text', text }] });

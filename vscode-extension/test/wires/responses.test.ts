@@ -12,12 +12,12 @@ import {
   fixture,
   linesOf,
   model,
+  never,
   stallAfter,
+  user,
 } from './helpers';
 
-const never = new AbortController().signal;
 const gpt = model({ id: 'gpt-x', wire: 'responses' });
-const user = (text: string): ChatTurn => ({ role: 'user', parts: [{ kind: 'text', text }] });
 
 describe('responses buildRequest', () => {
   it('builds a stateless text-only body', () => {

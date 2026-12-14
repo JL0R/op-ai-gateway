@@ -2,10 +2,8 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, expect, it } from 'vitest';
-import { parseArgs, parseEventData, sseEvents } from '../../src/wires/common';
-import { collect, linesOf, stallAfter } from './helpers';
-
-const never = new AbortController().signal;
+import { errorMessage, parseArgs, parseEventData, sseEvents } from '../../src/wires/common';
+import { collect, linesOf, never, stallAfter } from './helpers';
 
 describe('sseEvents', () => {
   it('splits events on blank lines, tolerates CRLF and skips comments', async () => {
@@ -95,5 +93,14 @@ describe('parseArgs', () => {
     expect(parseArgs('{"path":')).toEqual({});
     expect(parseArgs('[1,2]')).toEqual({});
     expect(parseArgs('"s"')).toEqual({});
+  });
+});
+
+describe('errorMessage', () => {
+  it('reads error.message, a string error, or a top-level message', () => {
+    expect(errorMessage({ error: { code: 'x', message: 'Rate limited.' } })).toBe('Rate limited.');
+    expect(errorMessage({ error: 'Upstream gone.' })).toBe('Upstream gone.');
+    expect(errorMessage({ type: 'error', message: 'Bad request.' })).toBe('Bad request.');
+    expect(errorMessage({})).toBe('The gateway reported a stream error.');
   });
 });

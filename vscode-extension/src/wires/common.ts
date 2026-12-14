@@ -55,26 +55,29 @@ export async function* sseEvents(
 ): AsyncGenerator<SseEvent> {
   if (signal.aborted) return;
   const it = lines[Symbol.asyncIterator]();
-  let onAbort = (): void => {};
-  const aborted = new Promise<'aborted'>((resolve) => {
-    onAbort = () => resolve('aborted');
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+  // One abort listener for the whole stream: it settles only the read that is
+  // pending at that moment, so nothing accumulates per line.
+  let wake: ((r: 'aborted') => void) | undefined;
+  const onAbort = (): void => wake?.('aborted');
+  signal.addEventListener('abort', onAbort, { once: true });
   let finished = false;
   let event = '';
   let data: string[] = [];
   try {
     for (;;) {
-      const next = it.next();
-      // A next() still pending at abort may reject later; that is not an error.
-      next.catch(() => {});
       let r: IteratorResult<string> | 'aborted';
       try {
-        r = await Promise.race([next, aborted]);
+        r = await new Promise<IteratorResult<string> | 'aborted'>((resolve, reject) => {
+          wake = resolve;
+          // A read still pending at abort may settle later; it is then ignored.
+          it.next().then(resolve, reject);
+        });
       } catch (err) {
         finished = true;
         if (signal.aborted) return;
         throw err;
+      } finally {
+        wake = undefined;
       }
       if (r === 'aborted' || signal.aborted) return;
       if (r.done) {
@@ -139,9 +142,12 @@ export function parseArgs(raw: string): object {
 
 /** The gateway's error message of an error payload, or a generic one. */
 export function errorMessage(payload: Json): string {
-  const err = asObject(payload.error);
+  const err = payload.error;
   return (
-    asString(err.message) || asString(payload.message) || 'The gateway reported a stream error.'
+    asString(err) ||
+    asString(asObject(err).message) ||
+    asString(payload.message) ||
+    'The gateway reported a stream error.'
   );
 }
 

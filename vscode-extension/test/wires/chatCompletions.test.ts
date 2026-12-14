@@ -12,12 +12,12 @@ import {
   fixture,
   linesOf,
   model,
+  never,
   stallAfter,
+  user,
 } from './helpers';
 
-const never = new AbortController().signal;
 const qwen = model({ id: 'local-qwen', wire: 'chat_completions' });
-const user = (text: string): ChatTurn => ({ role: 'user', parts: [{ kind: 'text', text }] });
 
 describe('chat completions buildRequest', () => {
   it('builds a text-only body', () => {
@@ -134,6 +134,45 @@ describe('chat completions buildRequest', () => {
       { role: 'tool', tool_call_id: 'call_1', content: 'A' },
       { role: 'user', content: 'next' },
     ]);
+  });
+
+  it('keeps several text parts apart', () => {
+    const { body } = buildRequest(
+      qwen,
+      [
+        {
+          role: 'user',
+          parts: [
+            { kind: 'text', text: 'first' },
+            { kind: 'text', text: 'second' },
+          ],
+        },
+        {
+          role: 'assistant',
+          parts: [
+            { kind: 'text', text: 'one' },
+            { kind: 'text', text: 'two' },
+          ],
+        },
+      ],
+      [],
+      {},
+    );
+    expect((body as { messages: unknown[] }).messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'first' },
+          { type: 'text', text: 'second' },
+        ],
+      },
+      { role: 'assistant', content: 'one\ntwo' },
+    ]);
+  });
+
+  it('throws a string error of an error chunk', async () => {
+    const sse = 'data: {"error":"Upstream gone."}\n\n';
+    await expect(collect(parseStream(linesOf(sse), never))).rejects.toThrow('Upstream gone.');
   });
 
   it('sends images as image_url data URLs only when the model has vision', () => {

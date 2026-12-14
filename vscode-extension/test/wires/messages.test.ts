@@ -12,12 +12,12 @@ import {
   fixture,
   linesOf,
   model,
+  never,
   stallAfter,
+  user,
 } from './helpers';
 
-const never = new AbortController().signal;
 const claude = model({ id: 'claude-x', wire: 'messages' });
-const user = (text: string): ChatTurn => ({ role: 'user', parts: [{ kind: 'text', text }] });
 
 describe('messages buildRequest', () => {
   it('builds a text-only body', () => {
@@ -156,23 +156,23 @@ describe('messages buildRequest', () => {
 });
 
 describe('messages parseStream', () => {
-  it('emits the signed thinking block, text deltas and one assembled tool call', async () => {
+  it('streams thinking live, then its signature, text deltas and one tool call', async () => {
     const events = await collect(parseStream(linesOf(fixture('messages-stream.sse')), never));
     expect(events).toEqual([
-      { kind: 'thinking', text: 'Let me read the file.', signature: 'sig-abc==' },
+      { kind: 'thinking', text: 'Let me ' },
+      { kind: 'thinking', text: 'read the file.' },
+      { kind: 'thinking', text: '', signature: 'sig-abc==' },
       { kind: 'text', text: 'Reading ' },
       { kind: 'text', text: 'hello.txt' },
       { kind: 'toolCall', id: 'toolu_1', name: 'view', input: { path: '/tmp/work/hello.txt' } },
     ]);
   });
 
-  it('re-sends the signed thinking block verbatim on the next turn', async () => {
+  it('re-sends the streamed thinking as one signed block on the next turn', async () => {
     const events = await collect(parseStream(linesOf(fixture('messages-stream.sse')), never));
-    const parts = events.map((e: OutEvent) => ({ ...e }));
     const turns: ChatTurn[] = [
       user('read hello.txt'),
-      // The provider may hand parts back in any order; thinking must lead.
-      { role: 'assistant', parts: [parts[1], parts[2], parts[3], parts[0]] },
+      { role: 'assistant', parts: events.map((e: OutEvent) => ({ ...e })) },
       { role: 'user', parts: [{ kind: 'toolResult', callId: 'toolu_1', content: 'hi\n' }] },
     ];
     const { body } = buildRequest(claude, turns, [], {});
@@ -183,6 +183,39 @@ describe('messages parseStream', () => {
         { type: 'text', text: 'Reading ' },
         { type: 'text', text: 'hello.txt' },
         { type: 'tool_use', id: 'toolu_1', name: 'view', input: { path: '/tmp/work/hello.txt' } },
+      ],
+    });
+  });
+
+  it('keeps interleaved thinking and tool_use in order and signed blocks apart', () => {
+    const { body } = buildRequest(
+      claude,
+      [
+        user('q'),
+        {
+          role: 'assistant',
+          parts: [
+            { kind: 'thinking', text: 'one ' },
+            { kind: 'thinking', text: 'two', signature: 's1' },
+            { kind: 'thinking', text: 'three', signature: 's2' },
+            { kind: 'toolCall', id: 't1', name: 'view', input: {} },
+            { kind: 'thinking', text: 'four' },
+            { kind: 'thinking', text: '', signature: 's3' },
+            { kind: 'toolCall', id: 't2', name: 'bash', input: {} },
+          ],
+        },
+      ],
+      [],
+      {},
+    );
+    expect((body as { messages: unknown[] }).messages[1]).toEqual({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'one two', signature: 's1' },
+        { type: 'thinking', thinking: 'three', signature: 's2' },
+        { type: 'tool_use', id: 't1', name: 'view', input: {} },
+        { type: 'thinking', thinking: 'four', signature: 's3' },
+        { type: 'tool_use', id: 't2', name: 'bash', input: {} },
       ],
     });
   });
@@ -198,6 +231,7 @@ describe('messages parseStream', () => {
             { kind: 'thinking', text: 'unsigned' },
             { kind: 'thinking', text: 'empty', signature: '' },
             { kind: 'text', text: 'a' },
+            { kind: 'thinking', text: 'trailing' },
           ],
         },
       ],
@@ -210,7 +244,7 @@ describe('messages parseStream', () => {
     });
   });
 
-  it('emits an unsigned thinking block without a signature', async () => {
+  it('emits no signature event for an unsigned thinking block', async () => {
     const sse = [
       'event: content_block_start',
       'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
@@ -264,14 +298,14 @@ describe('messages parseStream', () => {
   it('stops without throwing when aborted', async () => {
     const ctrl = new AbortController();
     const seen: OutEvent[] = [];
-    const lines = fixture('messages-stream.sse').split('\n').slice(0, 21);
-    for await (const e of parseStream(stallAfter(lines), ctrl.signal)) {
+    for await (const e of parseStream(
+      stallAfter(fixture('messages-stream.sse').split('\n')),
+      ctrl.signal,
+    )) {
       seen.push(e);
       ctrl.abort();
     }
-    expect(seen).toEqual([
-      { kind: 'thinking', text: 'Let me read the file.', signature: 'sig-abc==' },
-    ]);
+    expect(seen).toEqual([{ kind: 'thinking', text: 'Let me ' }]);
   });
 
   it('stops without throwing when aborted while the stream stalls', async () => {
@@ -280,6 +314,6 @@ describe('messages parseStream', () => {
     const lines = fixture('messages-stream.sse').split('\n').slice(0, 40);
     // The stall leaves the tool_use block open; its partial call is not emitted.
     const events = await collect(parseStream(stallAfter(lines), ctrl.signal));
-    expect(events.map((e) => e.kind)).toEqual(['thinking', 'text', 'text']);
+    expect(events.map((e) => e.kind)).toEqual(['thinking', 'thinking', 'thinking', 'text', 'text']);
   });
 });
