@@ -174,23 +174,43 @@ func keep(entries []any, key string) []any {
 	return out
 }
 
+// ProviderSpec is how a gateway wire is declared as a provider: its type
+// (anthropic or openai), the OpenAI wire API (empty for anthropic) and the
+// base URL.
+type ProviderSpec struct {
+	Type, WireAPI, BaseURL string
+}
+
+// WireProvider returns the provider declaration for a copilotcat wire on the
+// gateway Claude root (no /v1). Other Copilot targets reuse it so every
+// client gets the same values.
+func WireProvider(wire, root string) ProviderSpec {
+	switch wire {
+	case copilotcat.WireMessages:
+		// The client appends /v1/messages, like Claude Code.
+		return ProviderSpec{Type: "anthropic", BaseURL: root}
+	case copilotcat.WireResponses:
+		return ProviderSpec{Type: "openai", WireAPI: "responses", BaseURL: root + "/v1"}
+	}
+	return ProviderSpec{Type: "openai", WireAPI: "completions", BaseURL: root + "/v1"}
+}
+
 func providerEntry(name string, conn connection) *jsonobj.Object {
-	p := &jsonobj.Object{}
-	p.Set("name", name)
+	wire := copilotcat.WireChatCompletions
 	switch name {
 	case providerMessages:
-		// The CLI appends /v1/messages, like Claude Code.
-		p.Set("type", "anthropic")
-		p.Set("baseUrl", conn.root)
+		wire = copilotcat.WireMessages
 	case providerResponses:
-		p.Set("type", "openai")
-		p.Set("wireApi", "responses")
-		p.Set("baseUrl", conn.root+"/v1")
-	default:
-		p.Set("type", "openai")
-		p.Set("wireApi", "completions")
-		p.Set("baseUrl", conn.root+"/v1")
+		wire = copilotcat.WireResponses
 	}
+	spec := WireProvider(wire, conn.root)
+	p := &jsonobj.Object{}
+	p.Set("name", name)
+	p.Set("type", spec.Type)
+	if spec.WireAPI != "" {
+		p.Set("wireApi", spec.WireAPI)
+	}
+	p.Set("baseUrl", spec.BaseURL)
 	p.Set("bearerToken", conn.token)
 	return p
 }

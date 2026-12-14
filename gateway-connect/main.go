@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway-connect/internal/target/claudecode"
 	"op-ai-gateway-connect/internal/target/claudedesktop"
 	"op-ai-gateway-connect/internal/target/codex"
+	"op-ai-gateway-connect/internal/target/copilotapp"
 	"op-ai-gateway-connect/internal/target/copilotcli"
 	"op-ai-gateway-connect/internal/target/vscode"
 	"os"
@@ -38,7 +39,7 @@ func run(args []string) int {
 	exe, _ := os.Executable()
 	cwd, _ := os.Getwd()
 	return cli.Run(ctx, args, cli.Deps{
-		Targets: []target.Target{claudedesktop.New(), claudecode.New(), codex.New(), copilotcli.New(), vscode.New()},
+		Targets: []target.Target{claudedesktop.New(), claudecode.New(), codex.New(), copilotcli.New(), copilotapp.New(), vscode.New()},
 		Prompt:  prompt.NewStdio(),
 		Env: target.Env{
 			Home:   home,
