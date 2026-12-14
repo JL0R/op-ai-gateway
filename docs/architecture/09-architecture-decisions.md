@@ -596,6 +596,10 @@ defaults of their own and a route settled after the resolve rather than at the g
 (Phase 4).** `systemone_mode` now takes the same four values as `decisions_mode` (`auto` | `passthrough` | `translate` | `disabled`) and
 defaults to `auto` on new rows; existing rows keep their stored `passthrough`.
 
+**Amended by [ADR-150](#adr-150--the-ollama-client-relays-v1responses-and-v1messages-natively-so-an-ollama-applications-default-passthrough-modes-work)
+(Ollama).** The `passthrough` default below assumed every upstream's client relays both endpoints; the Ollama client
+relayed neither until ADR-150, so an Ollama application on its defaults answered `502 provider.unavailable` on both.
+
 **Context:** whether the gateway proxied a Codex (`/v1/responses`) or Claude
 Code (`/v1/messages`) request natively, or translated it to
 `/v1/chat/completions`, was a per-application boolean
@@ -17117,3 +17121,42 @@ by typing on cancels the upstream call, and the row records what the gateway kne
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
 [gateway-connect user guide](../../gateway-connect/README.md).
+
+## ADR-150 — The Ollama client relays `/v1/responses` and `/v1/messages` natively, so an Ollama application's default passthrough modes work
+
+**Context:** [ADR-033](#adr-033--endpoint-modes-replace-the-native_-booleans-independent-per-endpoint-disable-per-spec-snapshot)
+made `passthrough` the default responses and messages mode of every application type, Ollama included, and the
+model listing names a model's native wire from those modes (`native_api` `messages` when the messages mode is
+passthrough, else `responses`, [§9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients)).
+But the Ollama provider client had no native relay, and from
+[ADR-149](#adr-149--vs-code-ghost-text-comes-from-a-gateway-model-fim-over-a-capability-gated-v1completions-a-chat-prompt-in-the-extension-or-copilots-completion-model-through-the-copilot-vendor-gateway-connect-switches-copilots-own-completions-off)
+on one for `/api/generate` only: every `/v1/responses` and `/v1/messages` request to an Ollama application on its
+defaults answered `502 provider.unavailable` without reaching Ollama. Seen live: the VS Code extension picked
+`/v1/messages` for an Ollama model, as the listing said, and every chat request failed; setting the application's
+flavors to `openai` alone worked around it. Ollama serves both endpoints itself: `/v1/responses` since v0.13.3
+(non-stateful) and `/v1/messages` since v0.14.0. Verified 2026-12-14 against Ollama 0.40.22, buffered and
+streamed, directly and through the gateway.
+
+**Decision:** `OllamaClient.ProxyNative` serves `/v1/responses` and `/v1/messages` besides `/api/generate`,
+through the same `doNativeProxy` as every other native relay (the per-application upstream credential, never the
+client's token, no total deadline). Nothing else changes: the passthrough handler maps the model and applies its
+other body edits by their own rules (the effort rewrite and the live-timings injection do not cover the `ollama`
+kind; the provider-switch history edit treats it as a local server like llama.cpp), the upstream's status and body
+reach the client verbatim, and the usage row is read from the answer as for any other passthrough. Every other path (images, speech, transcription, the decision endpoints) stays refused without a call,
+because Ollama serves none of them. Defaults, the listing and stored rows are unchanged.
+
+**Rejected:**
+
+- **Translate Ollama's coding-agent requests instead** (passthrough on an `ollama` target read as `translate`, as
+  sglang-omni's is, and the Ollama defaults and listing switched to `translate` / `chat_completions`). It works on
+  any Ollama version, but loses what the native wire carries and the chat-completions translation does not, and
+  it needs changes in the gateway, the portal defaults and the listing where this needs one client method.
+- **Advertise no native wire for Ollama** and leave the relay refused: the stored `passthrough` rows would still
+  answer 502 to a client that picks the endpoint itself (Claude Code, Codex).
+
+**Consequence:** an Ollama application on its defaults serves Claude Code, Codex and the VS Code extension
+natively. An Ollama older than v0.14.0 answers `404` on `/v1/messages` (older than v0.13.3 also on
+`/v1/responses`), which the client receives as the upstream's answer; such an application needs `translate`
+modes. `/v1/messages/count_tokens` is answered by the gateway itself and never reaches Ollama, which does not
+serve it.
+→ [Compatibility & Inference §8](cross-cutting/compatibility-and-inference.md#8-provider-clients).

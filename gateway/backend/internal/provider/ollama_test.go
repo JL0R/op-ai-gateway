@@ -400,13 +400,56 @@ func TestOllamaClientProxyNative(t *testing.T) {
 	}
 }
 
-// TestOllamaClientProxyNativeServesOnlyGenerate pins the scope of the Ollama
-// native relay: it exists for /v1/completions' /api/generate alone. Any other
-// path -- the coding-agent passthrough's /v1/responses and /v1/messages above
-// all -- is refused without a call, with the ErrUnavailable "native
-// passthrough not supported" error the multiplexer answered before the relay
-// existed, so an Ollama application's passthrough modes behave as they did.
-func TestOllamaClientProxyNativeServesOnlyGenerate(t *testing.T) {
+// TestOllamaClientProxyNativeRelaysCodingAgentPaths pins the coding-agent
+// half of the Ollama native relay: /v1/responses and /v1/messages, which
+// Ollama serves itself (OpenAI Responses and Anthropic Messages compatible),
+// are POSTed to the same path with the client's body and Content-Type and the
+// per-app upstream credential, and the upstream's status and body come back
+// unchanged.
+func TestOllamaClientProxyNativeRelaysCodingAgentPaths(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/messages"} {
+		t.Run(path, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != path {
+					t.Errorf("upstream got %s %s, want POST %s", r.Method, r.URL.Path, path)
+				}
+				if got := r.Header.Get("Content-Type"); got != "application/json" {
+					t.Errorf("Content-Type = %q, want application/json", got)
+				}
+				if got := r.Header.Get("Authorization"); got != "Bearer upstream-secret" {
+					t.Errorf("Authorization = %q, want the per-app upstream credential", got)
+				}
+				body, _ := io.ReadAll(r.Body)
+				if string(body) != `{"model":"m"}` {
+					t.Errorf("body = %s", body)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("event: x\ndata: {}\n\n"))
+			}))
+			defer upstream.Close()
+
+			ctx := WithUpstreamAuth(context.Background(), "", "upstream-secret")
+			resp, err := NewOllamaClient(upstream.Client()).ProxyNative(ctx, routing.Target{Provider: routing.ProviderOllama, Endpoint: upstream.URL}, path, []byte(`{"model":"m"}`), "application/json")
+			if err != nil {
+				t.Fatalf("ProxyNative: %v", err)
+			}
+			defer resp.Body.Close()
+			got, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusAccepted || string(got) != "event: x\ndata: {}\n\n" {
+				t.Fatalf("response = %d %q, want the upstream's own status and body", resp.StatusCode, got)
+			}
+		})
+	}
+}
+
+// TestOllamaClientProxyNativeRefusesOtherPaths pins the scope of the Ollama
+// native relay: /api/generate (POST /v1/completions) and the two coding-agent
+// endpoints above. Any other path -- the images, speech and decision relays
+// among them, none of which Ollama serves -- is refused without a call, with
+// the ErrUnavailable "native passthrough not supported" error the multiplexer
+// answers for a client without a native relay.
+func TestOllamaClientProxyNativeRefusesOtherPaths(t *testing.T) {
 	called := false
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -415,7 +458,7 @@ func TestOllamaClientProxyNativeServesOnlyGenerate(t *testing.T) {
 	defer upstream.Close()
 
 	client := NewOllamaClient(upstream.Client())
-	for _, path := range []string{"/v1/responses", "/v1/messages", "/api/chat", "/infill", ""} {
+	for _, path := range []string{"/api/chat", "/infill", "", "/v1/images/generations", "/v1/audio/speech", "/v1/decisions", "/v1/messages/count_tokens", "/v1/responses/"} {
 		resp, err := client.ProxyNative(context.Background(), routing.Target{Provider: routing.ProviderOllama, Endpoint: upstream.URL}, path, []byte(`{}`), "application/json")
 		if resp != nil || !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("path %q: resp = %v, err = %v, want no response and ErrUnavailable", path, resp, err)

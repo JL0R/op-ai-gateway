@@ -33,7 +33,8 @@ const (
 	// the images relay's native passthrough works; ProviderOllama is the one
 	// type that must NOT be borrowed for this, since it is bound to its own
 	// client, whose native relay serves only /v1/completions' /api/generate
-	// (provider.OllamaClient.ProxyNative refuses every other path).
+	// and the coding-agent /v1/responses and /v1/messages
+	// (provider.OllamaClient.ProxyNative refuses the images path among others).
 	ProviderStableDiffusionCpp = "stable_diffusion_cpp"
 	// ProviderAudioCpp is an OpenAI-compatible audio.cpp server
 	// (audiocpp_server) started and run by the operator, not launched by an

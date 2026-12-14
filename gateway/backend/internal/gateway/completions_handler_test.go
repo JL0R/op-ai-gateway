@@ -541,22 +541,26 @@ func TestCompletionsRejectsAGet(t *testing.T) {
 	}
 }
 
-// The Ollama native relay serves /v1/completions only: an Ollama application
-// whose /v1/responses or /v1/messages mode is passthrough keeps the refusal it
-// had before the relay existed (502 provider.unavailable, no upstream call).
-func TestOllamaResponsesPassthroughStillRefused(t *testing.T) {
+// An Ollama application whose /v1/responses or /v1/messages mode is
+// passthrough is relayed natively to Ollama's own endpoint of the same path
+// (Ollama serves both): the client's body with only the model mapped, the
+// upstream's status and body back verbatim, and an ok usage row whose
+// provider_path is that path. Before the Ollama client relayed these paths,
+// the request was refused with 502 provider.unavailable while the listing
+// advertised the native wire.
+func TestOllamaCodingAgentPassthroughRelaysNatively(t *testing.T) {
 	for _, tc := range []struct {
-		path, body string
-		set        func(*routing.Application)
+		path, body, answer string
+		set                func(*routing.Application)
 	}{
-		{"/v1/responses", `{"model":"coder","input":"hi"}`, func(app *routing.Application) { app.ResponsesMode = routing.EndpointModePassthrough }},
-		{"/v1/messages", `{"model":"coder","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, func(app *routing.Application) {
+		{"/v1/responses", `{"model":"coder","input":"hi"}`, `{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`, func(app *routing.Application) { app.ResponsesMode = routing.EndpointModePassthrough }},
+		{"/v1/messages", `{"model":"coder","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hey"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`, func(app *routing.Application) {
 			app.APIFlavors = []string{routing.APIFlavorOpenAI, routing.APIFlavorAnthropic}
 			app.MessagesMode = routing.EndpointModePassthrough
 		}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			up, calls := newCompletionsUpstream(t, http.StatusOK, `{"id":"resp_1"}`)
+			up, calls := newCompletionsUpstream(t, http.StatusOK, tc.answer)
 			srv := newCompletionsTestServer(t, up.URL, completionsFixture{appType: routing.ProviderOllama, caps: fimYes()})
 			ctx := context.Background()
 			app, err := srv.Routes.ApplicationByID(ctx, "app-fim")
@@ -570,15 +574,24 @@ func TestOllamaResponsesPassthroughStillRefused(t *testing.T) {
 
 			rec := postImagesWithHeaders(t, srv, tc.path, tc.body, map[string]string{"Authorization": "Bearer dev-secret"})
 
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("status = %d, want 502; body = %s", rec.Code, rec.Body.String())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 			}
-			requireErrorCode(t, rec.Body.String(), "provider.unavailable")
-			if calls.calls() != 0 {
-				t.Fatalf("upstream calls = %d, want 0", calls.calls())
+			if rec.Body.String() != tc.answer {
+				t.Fatalf("body = %s, want the upstream's own %s", rec.Body.String(), tc.answer)
 			}
-			if got := lastUsageEvent(t, srv); got.ErrorCode != "provider.unavailable" || got.HTTPStatus != http.StatusBadGateway {
-				t.Fatalf("row = %+v, want a provider.unavailable 502 row", got)
+			if calls.calls() != 1 {
+				t.Fatalf("upstream calls = %d, want 1", calls.calls())
+			}
+			gotPath, gotBody, _ := calls.last(t)
+			if gotPath != "POST "+tc.path {
+				t.Fatalf("upstream path = %q, want POST %s", gotPath, tc.path)
+			}
+			if gotBody["model"] != "qwen-coder-upstream" {
+				t.Fatalf("upstream model = %v, want the mapped qwen-coder-upstream", gotBody["model"])
+			}
+			if got := lastUsageEvent(t, srv); got.ErrorCode != "" || got.HTTPStatus != http.StatusOK || got.ProviderPath != tc.path {
+				t.Fatalf("row = %+v, want an ok 200 row with provider_path %s", got, tc.path)
 			}
 		})
 	}
