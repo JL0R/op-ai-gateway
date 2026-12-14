@@ -389,7 +389,7 @@ func setupBYOK(ctx context.Context, env target.Env, o target.Options, l localSta
 	if err != nil {
 		return target.Result{}, err
 	}
-	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups, extra...)
+	res, err := apply(env, o, l, writeSet{prefix: prefixSetup, changed: msgChanged, state: state, edit: edit, groups: groups, extra: extra})
 	if err != nil {
 		return target.Result{}, afterCLI(err, step, msgFailed)
 	}
@@ -494,7 +494,7 @@ func update(ctx context.Context, env target.Env, token string, o target.Options)
 			return target.Result{}, err
 		}
 	}
-	res, err := apply(env, o, l, prefixUpdate, msgChanged, state, edit, groups)
+	res, err := apply(env, o, l, writeSet{prefix: prefixUpdate, changed: msgChanged, state: state, edit: edit, groups: groups})
 	if err != nil {
 		return target.Result{}, err
 	}

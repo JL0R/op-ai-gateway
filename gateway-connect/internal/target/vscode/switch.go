@@ -176,26 +176,38 @@ func jsonChange(snap fsx.Snapshot, v any) (fsx.Change, error) {
 	return fsx.Change{Expected: snap, Data: raw}, err
 }
 
+// writeSet is what apply writes besides the local files it already knows:
+// the backup prefix, the German message for a concurrent edit, the new
+// switch state, the settings edit, the chatLanguageModels.json change and
+// extra changes (the handoff file).
+type writeSet struct {
+	prefix, changed string
+	state           switchState
+	edit            *settingsEdit
+	groups          fsx.Change
+	extra           []fsx.Change
+}
+
 // apply writes the switch state, settings.json, chatLanguageModels.json
 // and the extra changes (the handoff file) in that order with one backup;
 // a concurrent edit becomes the German message changed. Every file is
 // written private except settings.json, which keeps its mode.
-func apply(env target.Env, o target.Options, l localState, prefix, changed string, state switchState, edit *settingsEdit, groups fsx.Change, extra ...fsx.Change) (target.Result, error) {
-	stateChange, err := jsonChange(l.stateSnap, state.object())
+func apply(env target.Env, o target.Options, l localState, w writeSet) (target.Result, error) {
+	stateChange, err := jsonChange(l.stateSnap, w.state.object())
 	if err != nil {
 		return target.Result{}, err
 	}
-	settingsChange, err := edit.change()
+	settingsChange, err := w.edit.change()
 	if err != nil {
 		return target.Result{}, err
 	}
-	changes := append([]fsx.Change{stateChange, settingsChange, groups}, extra...)
+	changes := append([]fsx.Change{stateChange, settingsChange, w.groups}, w.extra...)
 	applied, err := fsx.Apply(changes, fsx.ApplyOptions{
-		BackupRoot: l.p.backups, Prefix: prefix, StateName: stateName,
+		BackupRoot: l.p.backups, Prefix: w.prefix, StateName: stateName,
 		DryRun: o.DryRun, Now: env.Now,
 	})
 	if errors.Is(err, fsx.ErrConcurrentEdit) {
-		err = targetutil.Fail(changed)
+		err = targetutil.Fail(w.changed)
 	}
 	if err != nil {
 		return target.Result{}, err
@@ -253,7 +265,7 @@ func switchMode(ctx context.Context, env target.Env, on bool, token string, o ta
 	if err != nil {
 		return target.Result{}, err
 	}
-	res, err := apply(env, o, l, prefixSwitch, msgSwitchChanged, state, edit, groups)
+	res, err := apply(env, o, l, writeSet{prefix: prefixSwitch, changed: msgSwitchChanged, state: state, edit: edit, groups: groups})
 	if err != nil || o.DryRun {
 		return res, err
 	}

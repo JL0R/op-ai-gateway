@@ -228,13 +228,9 @@ func syncProviders(ctx context.Context, env target.Env, o target.Options, req sy
 	if err != nil {
 		return target.Result{}, err
 	}
-	conn := req.conn
-	if conn == nil {
-		stored, err := storedConnection(b.base)
-		if err != nil {
-			return target.Result{}, err
-		}
-		conn = &stored
+	conn, err := syncConnection(req, b)
+	if err != nil {
+		return target.Result{}, err
 	}
 	var wrapper fsx.Change
 	if req.setup != nil {
@@ -262,22 +258,41 @@ func syncProviders(ctx context.Context, env target.Env, o target.Options, req sy
 		return target.Result{}, err
 	}
 	res := target.Result{Changed: applied.Changed, BackupDir: applied.BackupDir, Warnings: warnings}
-	switch {
-	case o.DryRun:
+	if o.DryRun {
 		return res, nil
-	case len(res.Changed) > 0 && b.stored:
-		res.Message = msgStoredUpdated
-	case len(res.Changed) > 0:
-		res.Message = fmt.Sprintf(msgRestart, providerName(models[0].Wire), models[0].ID)
-	default:
-		res.Message = msgCurrent
 	}
+	res.Message = syncMessage(res, b.stored, models[0])
 	if req.setup != nil {
 		if hint := setupHint(env, o, req.setup.mode); hint != "" {
 			res.Message += "\n" + hint
 		}
 	}
 	return res, nil
+}
+
+// syncConnection returns the request's connection, or the one stored in the
+// providers.json base when the request carries none.
+func syncConnection(req syncRequest, b syncBase) (*connection, error) {
+	if req.conn != nil {
+		return req.conn, nil
+	}
+	stored, err := storedConnection(b.base)
+	if err != nil {
+		return nil, err
+	}
+	return &stored, nil
+}
+
+// syncMessage is the result message of a sync run that was not a dry run.
+func syncMessage(res target.Result, stored bool, first copilotcat.Model) string {
+	switch {
+	case len(res.Changed) > 0 && stored:
+		return msgStoredUpdated
+	case len(res.Changed) > 0:
+		return fmt.Sprintf(msgRestart, providerName(first.Wire), first.ID)
+	default:
+		return msgCurrent
+	}
 }
 
 // setupWrapper writes the wrapper in wrapper mode and removes the own

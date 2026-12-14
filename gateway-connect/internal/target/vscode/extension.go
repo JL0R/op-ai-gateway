@@ -281,7 +281,7 @@ func setupExtension(ctx context.Context, env target.Env, o target.Options, l loc
 	if err != nil {
 		return target.Result{}, err
 	}
-	res, err := apply(env, o, l, prefixSetup, msgChanged, state, edit, groups, handoff)
+	res, err := apply(env, o, l, writeSet{prefix: prefixSetup, changed: msgChanged, state: state, edit: edit, groups: groups, extra: []fsx.Change{handoff}})
 	if err != nil {
 		return target.Result{}, afterCLI(err, step, msgFailed)
 	}
@@ -305,40 +305,18 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 	state := l.saved
 	edit := l.settings.edit()
 	var handoff fsx.Change
-	step := ""
+	var step string
+	var err error
 	if on {
-		if !validToken(token) {
-			return target.Result{}, targetutil.Fail(msgBadToken)
-		}
-		vsix, sum, err := downloadExtension(ctx, state.gateway, token, o)
-		if err != nil {
-			return target.Result{}, err
-		}
-		if !o.DryRun {
-			if err := installExtension(ctx, l.p.cli, vsix); err != nil {
-				return target.Result{}, err
-			}
-			step = stepInstalled
-		}
-		state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
-		if handoff, err = handoffChange(l.handoff, state.gateway, token, sum); err != nil {
-			return target.Result{}, err
-		}
+		step, handoff, err = extensionOn(ctx, o, l, &state, edit, token)
 	} else {
-		if !o.DryRun {
-			removed, err := uninstallExtension(ctx, l.p.cli)
-			if err != nil {
-				return target.Result{}, err
-			}
-			if removed {
-				step = stepUninstalled
-			}
-		}
-		state.settings = revert(edit, state.settings)
-		handoff = removeHandoff(l.handoff)
+		step, handoff, err = extensionOff(ctx, o, l, &state, edit)
+	}
+	if err != nil {
+		return target.Result{}, err
 	}
 	state.active = on
-	res, err := apply(env, o, l, prefixSwitch, msgSwitchChanged, state, edit, keepFile(l.groups.snap), handoff)
+	res, err := apply(env, o, l, writeSet{prefix: prefixSwitch, changed: msgSwitchChanged, state: state, edit: edit, groups: keepFile(l.groups.snap), extra: []fsx.Change{handoff}})
 	if err != nil {
 		return target.Result{}, afterCLI(err, step, msgSwitchFailed)
 	}
@@ -350,6 +328,46 @@ func switchExtension(ctx context.Context, env target.Env, on bool, token string,
 		res.Message = msgExtRestart + "\nEinmalig in VS Code: " + msgSignOut
 	}
 	return res, nil
+}
+
+// extensionOn installs the extension again from the gateway, takes the
+// managed settings keys over in state and returns the handoff change. step
+// is the CLI step that ran (empty on a dry run).
+func extensionOn(ctx context.Context, o target.Options, l localState, state *switchState, edit *settingsEdit, token string) (step string, handoff fsx.Change, err error) {
+	if !validToken(token) {
+		return "", handoff, targetutil.Fail(msgBadToken)
+	}
+	vsix, sum, err := downloadExtension(ctx, state.gateway, token, o)
+	if err != nil {
+		return "", handoff, err
+	}
+	if !o.DryRun {
+		if err := installExtension(ctx, l.p.cli, vsix); err != nil {
+			return "", handoff, err
+		}
+		step = stepInstalled
+	}
+	state.settings = takeOver(edit, nil, gatewayValues(state.settings), false)
+	handoff, err = handoffChange(l.handoff, state.gateway, token, sum)
+	return step, handoff, err
+}
+
+// extensionOff uninstalls the extension, restores the managed settings keys
+// in state and returns the change that deletes an unconsumed handoff file.
+// step is the CLI step that ran (empty on a dry run or when nothing was
+// installed).
+func extensionOff(ctx context.Context, o target.Options, l localState, state *switchState, edit *settingsEdit) (step string, handoff fsx.Change, err error) {
+	if !o.DryRun {
+		removed, err := uninstallExtension(ctx, l.p.cli)
+		if err != nil {
+			return "", handoff, err
+		}
+		if removed {
+			step = stepUninstalled
+		}
+	}
+	state.settings = revert(edit, state.settings)
+	return step, removeHandoff(l.handoff), nil
 }
 
 // extensionStatus is the status in Extension mode: the gateway, the

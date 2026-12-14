@@ -253,25 +253,16 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 	}
 	var res target.Result
 	var updated *jsonobj.Object
-	wrapper := keepFile(wrapSnap)
+	var wrapper fsx.Change
 	if on {
-		if saved.gateway == nil {
-			return target.Result{}, targetutil.Fail(msgNoGateway)
-		}
-		updated = withStored(current, saved.gateway)
-		saved.gateway = nil
-		if saved.offline == offlineWrapper {
-			if wrapper, err = writeWrapper(env, wrapSnap, saved.realBinary, msgForeignWrapperOn); err != nil {
-				return target.Result{}, err
-			}
-			if !realPresent(saved.realBinary) {
-				res.Warnings = append(res.Warnings, msgRealMissing)
-			}
-		}
+		updated, wrapper, err = switchOn(env, current, &saved, wrapSnap, &res)
 	} else {
 		saved.gateway = gatewayEntries(current)
 		updated = withoutGateway(current)
 		wrapper = removeWrapper(wrapSnap)
+	}
+	if err != nil {
+		return target.Result{}, err
 	}
 	providersChange, err := jsonChange(snap, updated)
 	if err != nil {
@@ -290,6 +281,29 @@ func switchMode(env target.Env, on bool, o target.Options) (target.Result, error
 		finishSwitch(&res, env, o, on, saved.offline)
 	}
 	return res, nil
+}
+
+// switchOn moves the stored gateway back into the providers and, for the
+// wrapper offline mode, rewrites the wrapper. It clears saved.gateway and
+// adds the missing-binary warning to res.
+func switchOn(env target.Env, current *jsonobj.Object, saved *switchState, wrapSnap fsx.Snapshot, res *target.Result) (*jsonobj.Object, fsx.Change, error) {
+	wrapper := keepFile(wrapSnap)
+	if saved.gateway == nil {
+		return nil, wrapper, targetutil.Fail(msgNoGateway)
+	}
+	updated := withStored(current, saved.gateway)
+	saved.gateway = nil
+	if saved.offline != offlineWrapper {
+		return updated, wrapper, nil
+	}
+	wrapper, err := writeWrapper(env, wrapSnap, saved.realBinary, msgForeignWrapperOn)
+	if err != nil {
+		return nil, wrapper, err
+	}
+	if !realPresent(saved.realBinary) {
+		res.Warnings = append(res.Warnings, msgRealMissing)
+	}
+	return updated, wrapper, nil
 }
 
 // alreadyInMode is the result of switching to the active mode.

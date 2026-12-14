@@ -74,41 +74,18 @@ func EditElements(src []byte, replace map[int]any, remove []int, add []any) ([]b
 	if err != nil {
 		return nil, err
 	}
-	n := len(arr.Elements)
-	for i := range replace {
-		if i < 0 || i >= n || slices.Contains(remove, i) {
-			return nil, fmt.Errorf("JSONC ändern: ungültiger Index %d", i)
-		}
-	}
-	for _, i := range remove {
-		if i < 0 || i >= n {
-			return nil, fmt.Errorf("JSONC ändern: ungültiger Index %d", i)
-		}
+	if err := checkIndexes(len(arr.Elements), replace, remove); err != nil {
+		return nil, err
 	}
 	indent := elementIndent(arr)
 	if indent == "" {
 		indent = "\t"
 	}
-	for i, v := range replace {
-		val, err := marshalValue(v, indent)
-		if err != nil {
-			return nil, fmt.Errorf("JSONC ändern: Element %d: %w", i, err)
-		}
-		old := &arr.Elements[i]
-		val.BeforeExtra, val.AfterExtra = old.BeforeExtra, old.AfterExtra
-		*old = val
+	if err := replaceElements(arr, replace, indent); err != nil {
+		return nil, err
 	}
-	desc := slices.Clone(remove)
-	slices.Sort(desc)
-	desc = slices.Compact(desc)
-	slices.Reverse(desc)
-	for _, i := range desc {
-		// hujson's patch removal moves the element's leading and same-line
-		// comments out with it and keeps the neighbours' comments.
-		op := `[{"op":"remove","path":"/` + strconv.Itoa(i) + `"}]`
-		if err := root.Patch([]byte(op)); err != nil {
-			return nil, fmt.Errorf("JSONC ändern: %w", err)
-		}
+	if err := removeElements(root, remove); err != nil {
+		return nil, err
 	}
 	for _, v := range add {
 		val, err := marshalValue(v, indent)
@@ -118,6 +95,55 @@ func EditElements(src []byte, replace map[int]any, remove []int, add []any) ([]b
 		appendElement(arr, val, indent)
 	}
 	return root.Pack(), nil
+}
+
+// checkIndexes rejects an index outside the n elements and an index that is
+// both replaced and removed.
+func checkIndexes(n int, replace map[int]any, remove []int) error {
+	for i := range replace {
+		if i < 0 || i >= n || slices.Contains(remove, i) {
+			return fmt.Errorf("JSONC ändern: ungültiger Index %d", i)
+		}
+	}
+	for _, i := range remove {
+		if i < 0 || i >= n {
+			return fmt.Errorf("JSONC ändern: ungültiger Index %d", i)
+		}
+	}
+	return nil
+}
+
+// replaceElements swaps the value at each index of replace and keeps the
+// comments around it.
+func replaceElements(arr *hujson.Array, replace map[int]any, indent string) error {
+	for i, v := range replace {
+		val, err := marshalValue(v, indent)
+		if err != nil {
+			return fmt.Errorf("JSONC ändern: Element %d: %w", i, err)
+		}
+		old := &arr.Elements[i]
+		val.BeforeExtra, val.AfterExtra = old.BeforeExtra, old.AfterExtra
+		*old = val
+	}
+	return nil
+}
+
+// removeElements drops the elements at the indexes (duplicates ignored),
+// highest first so earlier indexes stay valid.
+func removeElements(root *hujson.Value, remove []int) error {
+	desc := slices.Clone(remove)
+	slices.Sort(desc)
+	desc = slices.Compact(desc)
+	slices.Reverse(desc)
+	for _, i := range desc {
+		// hujson's patch removal moves the element's leading and same-line
+		// comments out with it and keeps the neighbours' comments.
+		op := `[{"op":"remove","path":"/` + strconv.Itoa(i) + `"}]`
+		if err := root.Patch([]byte(op)); err != nil {
+			return fmt.Errorf("JSONC ändern: %w", err)
+		}
+	}
+	return nil
 }
 
 // appendElement appends val on a new line, keeping the array's trailing
