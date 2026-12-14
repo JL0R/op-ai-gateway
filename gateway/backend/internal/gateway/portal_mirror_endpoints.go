@@ -93,6 +93,9 @@ func (s *Server) handlePortalMirror(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireMirrorModule(w, r) {
+		return
+	}
 	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/mirror/"), "/"), "/")
 	switch {
 	case len(parts) == 1 && parts[0] == "types":

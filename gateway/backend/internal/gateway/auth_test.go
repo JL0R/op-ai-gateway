@@ -53,6 +53,7 @@ func newAuthTestServerWithDeps(t *testing.T, features *agentFeaturesRegistry, ad
 	if adjust != nil {
 		adjust(&deps)
 	}
+	enableStorageModulesByDefault(t, deps.SystemSettings)
 	svc := portal.NewService(deps)
 	srv := New(ServerDeps{
 		Tokens: ts, Usage: recorder, Portal: svc, Account: acct, Routes: routeStore,
@@ -60,6 +61,30 @@ func newAuthTestServerWithDeps(t *testing.T, features *agentFeaturesRegistry, ad
 		AgentFeatures: features,
 	})
 	return srv, dir
+}
+
+// enableStorageModulesByDefault switches the storage and mirror modules on in the shared
+// test portal (both are off by default and their routes answer 409 then), unless the
+// store already carries the switch: a test that adjusts the deps can set either to
+// "false" first.
+func enableStorageModulesByDefault(t *testing.T, settings portal.SystemSettingsStore) {
+	t.Helper()
+	if settings == nil {
+		return
+	}
+	ctx := context.Background()
+	values, err := settings.SystemSettings(ctx)
+	if err != nil {
+		t.Fatalf("SystemSettings: %v", err)
+	}
+	for _, key := range []string{"storage_enabled", "mirror_enabled"} {
+		if _, set := values[key]; set {
+			continue
+		}
+		if err := settings.SetSystemSetting(ctx, key, "true", time.Time{}); err != nil {
+			t.Fatalf("SetSystemSetting %s: %v", key, err)
+		}
+	}
 }
 
 func seedLoginUser(t *testing.T, dir *portal.MemoryDirectory, id, email, password, role string) {

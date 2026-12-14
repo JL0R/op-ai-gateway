@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"op-ai-gateway/internal/portal"
+	"strings"
+	"testing"
+	"time"
+)
+
+// moduleOffEnv is the roles environment with both storage switches stored off.
+type moduleOffEnv struct {
+	rolesEndpointEnv
+	settings portal.SystemSettingsStore
+}
+
+func newModuleOffEnv(t *testing.T, storage, mirror bool) moduleOffEnv {
+	t.Helper()
+	settings := portal.NewMemorySystemSettings()
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) { d.SystemSettings = settings })
+	env := moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}
+	env.set(t, storage, mirror)
+	return env
+}
+
+func (e moduleOffEnv) set(t *testing.T, storage, mirror bool) {
+	t.Helper()
+	for k, v := range map[string]bool{"storage_enabled": storage, "mirror_enabled": mirror} {
+		val := "false"
+		if v {
+			val = "true"
+		}
+		if err := e.settings.SetSystemSetting(context.Background(), k, val, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (e moduleOffEnv) code(t *testing.T, method, path string, wantStatus int) string {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, e.srv, e.owner, method, path, nil, wantStatus, &body)
+	return body.Error.Code
+}
+
+func TestStorageRoutesRefusedWhenModuleOff(t *testing.T) {
+	env := newModuleOffEnv(t, false, true)
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, "/api/portal/storage-servers"},
+		{http.MethodGet, "/api/portal/storage-servers/s1/packages"},
+		{http.MethodGet, "/api/portal/storage-servers/s1/jobs"},
+		{http.MethodPost, "/api/portal/storage-servers/s1/uploads"},
+		{http.MethodPost, "/api/portal/storage-servers/s1/hf/imports"},
+		{http.MethodPost, "/api/portal/storage-jobs/j1/cancel"},
+		{http.MethodGet, "/api/portal/servers/a1/storage-jobs"},
+		{http.MethodGet, "/api/portal/servers/a1/installed-packages"},
+		{http.MethodGet, "/api/portal/resource-groups/rg1/storage-provisions"},
+	} {
+		if got := env.code(t, c.method, c.path, http.StatusConflict); got != "storage.module_disabled" {
+			t.Errorf("%s %s code = %q, want storage.module_disabled", c.method, c.path, got)
+		}
+	}
+}
+
+func TestMirrorRoutesRefusedWhenModuleOff(t *testing.T) {
+	routes := []struct{ method, path string }{
+		{http.MethodGet, "/api/portal/mirror/sources"},
+		{http.MethodGet, "/api/portal/storage-servers/s1/mirror"},
+		{http.MethodPost, "/api/portal/storage-servers/s1/mirror/cache-deletes"},
+		{http.MethodGet, "/api/portal/storage-servers/s1/mirror/cache-listings/x"},
+		{http.MethodGet, "/api/portal/servers/a1/mirror"},
+		{http.MethodPost, "/api/portal/servers/a1/mirror/rotate-key"},
+	}
+	for _, tc := range []struct {
+		name            string
+		storage, mirror bool
+		want            string
+	}{
+		{"storage off", false, true, "storage.module_disabled"},
+		{"mirror off", true, false, "mirror.module_disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newModuleOffEnv(t, tc.storage, tc.mirror)
+			for _, c := range routes {
+				if got := env.code(t, c.method, c.path, http.StatusConflict); got != tc.want {
+					t.Errorf("%s %s code = %q, want %s", c.method, c.path, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// The mirror being off leaves the storage routes alone.
+func TestStorageRoutesWorkWhileOnlyMirrorOff(t *testing.T) {
+	env := newModuleOffEnv(t, true, false)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/storage-servers", nil, http.StatusOK, nil)
+}
+
+func TestStorageModuleGuardAfterAuth(t *testing.T) {
+	env := newModuleOffEnv(t, false, false)
+	for _, path := range []string{"/api/portal/storage-servers", "/api/portal/mirror/sources", "/api/portal/storage-servers/s1/mirror"} {
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, strings.NewReader("")))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated GET %s = %d, want 401", path, rec.Code)
+		}
+	}
+}
+
+func TestStorageModuleProbe(t *testing.T) {
+	type probe struct {
+		Storage bool `json:"storage_enabled"`
+		Mirror  bool `json:"mirror_enabled"`
+	}
+	for _, tc := range []struct {
+		name            string
+		storage, mirror bool
+		want            probe
+	}{
+		{"both on", true, true, probe{true, true}},
+		{"storage off, mirror stored on", false, true, probe{false, false}},
+		{"mirror off", true, false, probe{true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newModuleOffEnv(t, tc.storage, tc.mirror)
+			var got probe
+			// Any signed-in user may ask, the module on or off.
+			doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/storage/enabled", nil, http.StatusOK, &got)
+			if got != tc.want {
+				t.Fatalf("probe = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	env := newModuleOffEnv(t, true, true)
+	doGroupReq(t, env.srv, env.stranger, http.MethodPost, "/api/portal/storage/enabled", nil, http.StatusMethodNotAllowed, nil)
+	rec := httptest.NewRecorder()
+	env.srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/portal/storage/enabled", strings.NewReader("")))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated probe = %d, want 401", rec.Code)
+	}
+}
+
+func TestServerRolesAddStorageWhileModuleOffIs409(t *testing.T) {
+	env := newModuleOffEnv(t, false, false)
+	body := map[string]any{"roles": []string{"ai", "storage"}}
+	var out struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, "/api/portal/servers/"+env.aiServer+"/roles", body, http.StatusConflict, &out)
+	if out.Error.Code != "storage.module_disabled" {
+		t.Fatalf("code = %q", out.Error.Code)
+	}
+}

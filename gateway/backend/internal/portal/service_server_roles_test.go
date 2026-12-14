@@ -387,3 +387,25 @@ func TestResourceGroupServersRoleGate(t *testing.T) {
 		t.Fatalf("owner adds dual and storage-only servers = (%d, %v)", len(dto.Servers), err)
 	}
 }
+
+// While the storage module is off the storage role cannot be ADDED; keeping it
+// and removing it stay allowed.
+func TestSetServerRolesStorageModuleOff(t *testing.T) {
+	f := newAccessFixture(t)
+	setStorageModules(t, f.e.svc, false, false)
+	both := []string{routing.ServerRoleAI, routing.ServerRoleStorage}
+	_, err := f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.ai.ID, both)
+	wantErr(t, "add storage while off", err, ErrStorageModuleDisabled)
+	got, err := f.e.routes.AIServerByID(f.e.ctx, f.ai.ID)
+	if err != nil || !slices.Equal(got.Roles, []string{routing.ServerRoleAI}) {
+		t.Fatalf("roles after refused add = (%v, %v), want unchanged", got.Roles, err)
+	}
+	dto, err := f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.both.ID, both)
+	if err != nil || !slices.Equal(dto.Roles, both) {
+		t.Fatalf("keep storage while off = (%v, %v)", dto.Roles, err)
+	}
+	dto, err = f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.both.ID, []string{routing.ServerRoleAI})
+	if err != nil || !slices.Equal(dto.Roles, []string{routing.ServerRoleAI}) {
+		t.Fatalf("remove storage while off = (%v, %v)", dto.Roles, err)
+	}
+}

@@ -103,6 +103,9 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/storage-servers/"), "/")
 	parts := strings.Split(rest, "/")
+	if !s.requireStorageServerItemModule(w, r, parts) {
+		return
+	}
 	if parts[0] == "" {
 		http.NotFound(w, r)
 		return
@@ -132,6 +135,16 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// requireStorageServerItemModule is the module guard of the storage-server subroutes:
+// the mirror routes (.../mirror...) need the mirror switch (which checks the master
+// first), every other one the storage switch.
+func (s *Server) requireStorageServerItemModule(w http.ResponseWriter, r *http.Request, parts []string) bool {
+	if len(parts) >= 2 && parts[1] == "mirror" {
+		return s.requireMirrorModule(w, r)
+	}
+	return s.requireStorageModule(w, r)
 }
 
 // handleStorageCatalog serves GET .../packages.
@@ -292,6 +305,9 @@ func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *h
 func (s *Server) handlePortalStorageJobItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
+		return
+	}
+	if !s.requireStorageModule(w, r) {
 		return
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/portal/storage-jobs/"), "/")

@@ -70,7 +70,9 @@ func newResourceGroupProvisionsTestServer(t *testing.T) (*Server, *routing.Memor
 		t.Fatalf("CreateResourceGroup: %v", err)
 	}
 	recorder := usage.NewRecorder()
-	svc := portal.NewService(portal.ServiceDeps{Users: dir, Tokens: dir, Groups: dir, Usage: recorder, Routes: routeStore})
+	settings := portal.NewMemorySystemSettings()
+	enableStorageModulesByDefault(t, settings)
+	svc := portal.NewService(portal.ServiceDeps{Users: dir, Tokens: dir, Groups: dir, Usage: recorder, Routes: routeStore, SystemSettings: settings})
 	srv := New(ServerDeps{
 		Tokens: tokens,
 		Usage:  recorder,

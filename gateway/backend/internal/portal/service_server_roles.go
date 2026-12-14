@@ -30,6 +30,9 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err != nil {
 		return ServerDTO{}, err
 	}
+	if err := s.checkStorageRoleAddition(ctx, server, desired); err != nil {
+		return ServerDTO{}, err
+	}
 	if err := s.checkAddedRoleRights(ctx, principal, server, desired); err != nil {
 		return ServerDTO{}, err
 	}
@@ -42,6 +45,16 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	}
 	server.Roles = desired
 	return s.serverDTO(ctx, principal, server)
+}
+
+// checkStorageRoleAddition refuses ADDING the storage role to a server that does not
+// hold it while the storage module is off (ErrStorageModuleDisabled). Keeping or
+// removing the role stays allowed, so an operator can still clean up.
+func (s *Service) checkStorageRoleAddition(ctx context.Context, server routing.AIServer, desired []string) error {
+	if server.HasRole(routing.ServerRoleStorage) || !slices.Contains(desired, routing.ServerRoleStorage) {
+		return nil
+	}
+	return s.RequireStorageModule(ctx)
 }
 
 // checkAddedRoleRights requires the caller's right for every role the change
