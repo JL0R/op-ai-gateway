@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package vscode wires the GitHub Copilot Chat built into VS Code to the
+// gateway. In BYOK mode it declares the gateway's chat models as the
+// Custom Endpoint group "OP AI Gateway" in chatLanguageModels.json, points
+// the utility-model settings at a gateway model, switches between the
+// gateway and GitHub Copilot, and refreshes the model list. VS Code keeps
+// the token in its own secret storage; gateway-connect never writes it.
+package vscode
+
+import (
+	"context"
+	"fmt"
+	"op-ai-gateway-connect/internal/gwurl"
+	"op-ai-gateway-connect/internal/target"
+	"op-ai-gateway-connect/internal/targetutil"
+	"op-ai-gateway-connect/internal/vscodecfg"
+	"os"
+	"path/filepath"
+	"strconv"
+)
+
+const (
+	flagMode      = "mode"
+	flagUserDir   = "user-dir"
+	flagFlavor    = "flavor"
+	flagBackupDir = "backup-dir"
+
+	modeBYOK      = "byok"
+	modeExtension = "extension"
+
+	// ownDir, in the VS Code user directory, holds the switch state and the
+	// default backups.
+	ownDir       = "op-ai-gateway"
+	groupsName   = "chatLanguageModels.json"
+	settingsName = "settings.json"
+	stateName    = "state.json"
+
+	prefixSetup  = "vscode-setup-"
+	prefixUpdate = "vscode-update-"
+
+	msgModeMissing    = "--mode fehlt: byok (Custom Endpoint in Copilot Chat) oder extension angeben."
+	msgModeInvalid    = "--mode erwartet byok oder extension."
+	msgModeSetupOnly  = "--mode ist nur bei setup erlaubt."
+	msgExtensionLater = "Der Extension-Modus ist noch nicht verfügbar; --mode byok verwenden."
+	msgNoVSCode       = "VS Code wurde nicht gefunden (%s fehlt); VS Code einmal starten oder --user-dir bzw. --flavor angeben."
+	msgBadToken       = "Der Gateway-Token ist leer oder enthält ungültige Zeichen."
+	msgNoModels       = "Das Gateway bietet keine Chat-Modelle an; nichts geändert."
+	msgChanged        = "VS-Code-Dateien wurden parallel geändert; den Vorgang erneut starten."
+	msgFailed         = "VS-Code-Einrichtung fehlgeschlagen; Dateien und Zugriffsrechte prüfen."
+	msgCurrent        = "Die VS-Code-Modellliste ist aktuell."
+	msgUpdated        = "VS Code neu starten; die Modellliste unter OP AI Gateway ist aktualisiert."
+	msgStoredUpdated  = "Die gespeicherte Gateway-Modellliste wurde aktualisiert; sie gilt nach gateway-connect vscode on."
+	msgRestart        = "VS Code neu starten; die Gateway-Modelle stehen in der Chat-Modellauswahl unter OP AI Gateway."
+	msgSignOut        = "Über das Konten-Menü (Personensymbol unten links) von GitHub Copilot abmelden; sonst kann Copilot Chat weiter GitHub statt des Gateways nutzen."
+	msgEnterToken     = "Den Gateway-Token einmal in VS Code eingeben: Befehl „Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel. gateway-connect speichert ihn nicht."
+	msgKeyMissing     = "In VS Code ist für OP AI Gateway noch kein API-Schlüssel eingetragen: Befehl „Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel."
+)
+
+type vscode struct{}
+
+// New returns the VS Code target.
+func New() target.Target { return vscode{} }
+
+func (vscode) ID() string { return "vscode" }
+
+func (vscode) Title() string { return "VS Code (GitHub Copilot Chat)" }
+
+// Supports reports every action.
+func (vscode) Supports(target.Action) bool { return true }
+
+func (vscode) Flags() []target.FlagSpec {
+	return []target.FlagSpec{
+		{Name: flagMode, Usage: "Nur bei setup: byok (Custom Endpoint in Copilot Chat) oder extension (OP-AI-Gateway-Erweiterung)"},
+		{Name: flagUserDir, Usage: "VS-Code-Benutzerverzeichnis mit settings.json (Standard: je nach System und --flavor)"},
+		{Name: flagFlavor, Usage: "stable oder insiders (Standard: stable)"},
+		{Name: flagBackupDir, Usage: "Private Sicherungen (Standard: <user-dir>/op-ai-gateway/backups)"},
+	}
+}
+
+// NeedsCredentials: setup and update fetch the model list with the token;
+// VS Code keeps the token itself, so update asks for it again.
+func (vscode) NeedsCredentials(a target.Action, _ target.Options) bool {
+	return a == target.ActionSetup || a == target.ActionUpdate
+}
+
+// SetupChoices asks how VS Code is connected.
+func (vscode) SetupChoices(target.Env, target.Options) []target.SetupChoice {
+	return []target.SetupChoice{{
+		Flag:  flagMode,
+		Title: "VS Code anbinden über [B]YOK oder die [E]xtension?",
+		Options: []target.ChoiceOption{
+			{Value: modeBYOK, Label: "BYOK: Custom Endpoint in Copilot Chat; den Token einmal in VS Code eingeben"},
+			{Value: modeExtension, Label: "Extension: OP-AI-Gateway-Erweiterung (noch nicht verfügbar)"},
+		},
+	}}
+}
+
+// setupMode validates --mode for setup; only BYOK is available so far.
+func setupMode(o target.Options) error {
+	switch o.Extra[flagMode] {
+	case modeBYOK:
+		return nil
+	case modeExtension:
+		return targetutil.Fail(msgExtensionLater)
+	case "":
+		return targetutil.Fail(msgModeMissing)
+	}
+	return targetutil.Fail(msgModeInvalid)
+}
+
+// rejectModeFlag refuses --mode outside setup.
+func rejectModeFlag(o target.Options) error {
+	if _, given := o.Extra[flagMode]; given {
+		return targetutil.Fail(msgModeSetupOnly)
+	}
+	return nil
+}
+
+// paths are the files of one VS Code user directory; cli is the code CLI
+// ("" when none was found).
+type paths struct {
+	userDir, groups, settings, state, backups, cli string
+}
+
+// locate resolves the VS Code user directory from --user-dir and --flavor.
+func locate(env target.Env, o target.Options) (paths, error) {
+	dir := o.Extra[flagUserDir]
+	if dir != "" {
+		dir = targetutil.Absolute(env, dir)
+	}
+	inst, err := vscodecfg.Locate(env, dir, o.Extra[flagFlavor])
+	if err != nil {
+		return paths{}, targetutil.Fail(err.Error())
+	}
+	p := paths{
+		userDir:  inst.UserDir,
+		groups:   filepath.Join(inst.UserDir, groupsName),
+		settings: filepath.Join(inst.UserDir, settingsName),
+		state:    filepath.Join(inst.UserDir, ownDir, SwitchStateFile),
+		backups:  filepath.Join(inst.UserDir, ownDir, "backups"),
+		cli:      inst.CLI,
+	}
+	if b := o.Extra[flagBackupDir]; b != "" {
+		p.backups = targetutil.Absolute(env, b)
+	}
+	return p, nil
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// locateForSetup is locate for setup, which needs an existing user
+// directory.
+func locateForSetup(env target.Env, o target.Options) (paths, error) {
+	p, err := locate(env, o)
+	if err == nil && !isDir(p.userDir) {
+		err = targetutil.Fail(fmt.Sprintf(msgNoVSCode, p.userDir))
+	}
+	return p, err
+}
+
+// PreflightSetup rejects the mode, the URL or a missing VS Code before the
+// token prompt.
+func (vscode) PreflightSetup(_ context.Context, env target.Env, rawURL string, o target.Options) error {
+	if err := setupMode(o); err != nil {
+		return err
+	}
+	if _, err := gwurl.ClaudeRoot(rawURL); err != nil {
+		return err
+	}
+	_, err := locateForSetup(env, o)
+	return err
+}
+
+// PreflightToken rejects an update that cannot run (no gateway set up,
+// unreadable files) before the token prompt.
+func (vscode) PreflightToken(_ context.Context, env target.Env, _ target.Action, o target.Options) error {
+	if err := rejectModeFlag(o); err != nil {
+		return err
+	}
+	_, err := loadUpdate(env, o)
+	return targetutil.Translate(err, msgFailed, msgFailed)
+}
+
+// validToken accepts a non-empty printable-ASCII token without surrounding
+// space: it is sent as a bearer header.
+func validToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for i := range len(token) {
+		if token[i] <= ' ' || token[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// Status: Installed when the user directory exists or the code CLI is
+// found; Active when chatLanguageModels.json holds the gateway group;
+// Configured also when off stored it. Detail names the mode, the gateway
+// and the number of models. It never fails.
+func (vscode) Status(_ context.Context, env target.Env, o target.Options) target.Status {
+	p, err := locate(env, o)
+	if err != nil || !isDir(p.userDir) && (o.Extra[flagUserDir] != "" || p.cli == "") {
+		return target.Status{}
+	}
+	st := target.Status{Installed: true}
+	groups, err := readGroups(p.groups)
+	if err != nil {
+		return st
+	}
+	_, saved, stateErr := loadState(p.state)
+	group := groups.gateway()
+	st.Active = group != nil
+	if !st.Active {
+		if stateErr != nil || saved.group == nil {
+			return st
+		}
+		group = saved.group
+	}
+	st.Configured = true
+	gateway := ""
+	if root, err := groupRoot(group); err == nil {
+		gateway = gwurl.ClaudeDisplayName(root)
+	}
+	st.Detail = targetutil.JoinDetail("Modus BYOK", gateway, strconv.Itoa(modelCount(group))+" Modelle")
+	switch {
+	case st.Active && stateErr != nil:
+		st.Warnings = append(st.Warnings, msgBrokenState)
+	case st.Active && !hasAPIKey(group):
+		st.Warnings = append(st.Warnings, msgKeyMissing)
+	}
+	return st
+}

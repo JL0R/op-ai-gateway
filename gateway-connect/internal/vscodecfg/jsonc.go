@@ -42,16 +42,23 @@ func memberName(m hujson.ObjectMember) string {
 // object is laid out one member per line, else "".
 func memberIndent(obj *hujson.Object) string {
 	for _, m := range obj.Members {
-		extra := string(m.Name.BeforeExtra)
-		i := strings.LastIndexByte(extra, '\n')
-		if i < 0 {
-			continue
-		}
-		if tail := extra[i+1:]; strings.TrimLeft(tail, " \t") == "" {
+		if tail, ok := lineTail(m.Name.BeforeExtra); ok {
 			return tail
 		}
 	}
 	return ""
+}
+
+// lineTail returns the blanks after the last newline of extra; ok is false
+// when extra has no newline or something other than blanks follows it.
+func lineTail(extra hujson.Extra) (string, bool) {
+	s := string(extra)
+	i := strings.LastIndexByte(s, '\n')
+	if i < 0 {
+		return "", false
+	}
+	tail := s[i+1:]
+	return tail, strings.TrimLeft(tail, " \t") == ""
 }
 
 func marshalValue(v any, indent string) (hujson.Value, error) {

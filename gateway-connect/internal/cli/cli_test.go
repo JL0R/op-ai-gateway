@@ -570,3 +570,46 @@ func TestRunSetupWithoutTerminalNamesTheMissingChoiceFlag(t *testing.T) {
 		t.Fatalf("calls %+v preflights %v", f.Calls, f.Preflights)
 	}
 }
+
+func TestRunUpdatePromptsForTheTokenWhenTheTargetNeedsIt(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionUpdate}
+	f.TokenErrs = []error{gatewayapi.ErrUnauthorized, nil}
+	r := newRig(t, "bad\r"+secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 2 || f.Calls[1].Method != "RunWithToken" || f.Calls[1].Action != target.ActionUpdate || f.Calls[1].Conn.Token != secret {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if !strings.Contains(r.out.String(), "Gateway-Token") || !strings.Contains(r.errw.String(), "Token wurde vom Gateway abgelehnt.") {
+		t.Fatalf("out %q err %q", r.out.String(), r.errw.String())
+	}
+	if strings.Contains(r.out.String()+r.errw.String(), secret) {
+		t.Fatal("token leaked")
+	}
+}
+
+func TestRunTokenPreflightFailsBeforeThePrompt(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionUpdate}
+	f.TokenPreflightErr = userError("Zuerst setup ausführen.")
+	r := newRig(t, secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if len(f.Calls) != 0 || strings.Contains(r.out.String(), "Gateway-Token") || !strings.Contains(r.errw.String(), "Zuerst setup") {
+		t.Fatalf("calls %+v out %q err %q", f.Calls, r.out.String(), r.errw.String())
+	}
+}
+
+func TestRunUpdateWithoutTokenNeedCallsUpdate(t *testing.T) {
+	f := newFake()
+	r := newRig(t, "", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Method != "Update" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+}

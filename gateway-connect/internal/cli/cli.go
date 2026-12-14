@@ -268,14 +268,17 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 		res target.Result
 		err error
 	)
-	switch a {
-	case target.ActionSetup:
+	ta, tokenActor := t.(target.TokenActor)
+	switch {
+	case a == target.ActionSetup:
 		res, err = runSetup(ctx, d, t, g, o)
-	case target.ActionOn:
+	case tokenActor && t.NeedsCredentials(a, o):
+		res, err = runWithToken(ctx, d, ta, a, o)
+	case a == target.ActionOn:
 		res, err = t.Switch(ctx, d.Env, true, o)
-	case target.ActionOff:
+	case a == target.ActionOff:
 		res, err = t.Switch(ctx, d.Env, false, o)
-	case target.ActionUpdate:
+	case a == target.ActionUpdate:
 		res, err = t.Update(ctx, d.Env, o)
 	}
 	if err != nil {
@@ -378,6 +381,25 @@ func setupScheme(o target.Options, cfg *connectcfg.File) gatewayapi.AuthScheme {
 // setupWithTokenRetries prompts for the token and runs setup, asking again
 // on a rejected token up to maxTokenTries times.
 func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root string, scheme gatewayapi.AuthScheme, o target.Options) (target.Result, error) {
+	return withTokenRetries(ctx, d, func(token string) (target.Result, error) {
+		return t.Setup(ctx, d.Env, target.Connection{Root: root, Token: token, Scheme: scheme}, o)
+	})
+}
+
+// runWithToken runs an action other than setup that needs the token: the
+// target's preflight first, then the token prompt with retries.
+func runWithToken(ctx context.Context, d Deps, t target.TokenActor, a target.Action, o target.Options) (target.Result, error) {
+	if err := t.PreflightToken(ctx, d.Env, a, o); err != nil {
+		return target.Result{}, err
+	}
+	return withTokenRetries(ctx, d, func(token string) (target.Result, error) {
+		return t.RunWithToken(ctx, d.Env, a, token, o)
+	})
+}
+
+// withTokenRetries prompts for the token and runs run with it, asking
+// again on a rejected token up to maxTokenTries times.
+func withTokenRetries(ctx context.Context, d Deps, run func(token string) (target.Result, error)) (target.Result, error) {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return target.Result{}, err
@@ -386,7 +408,7 @@ func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root st
 		if err != nil {
 			return target.Result{}, err
 		}
-		res, err := t.Setup(ctx, d.Env, target.Connection{Root: root, Token: token, Scheme: scheme}, o)
+		res, err := run(token)
 		if !errors.Is(err, gatewayapi.ErrUnauthorized) || attempt >= maxTokenTries {
 			return res, err
 		}

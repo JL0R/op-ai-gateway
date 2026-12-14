@@ -121,3 +121,16 @@ type SetupChoice struct {
 type SetupChooser interface {
 	SetupChoices(env Env, o Options) []SetupChoice
 }
+
+// TokenActor is implemented by targets that need the gateway token for an
+// action other than setup because they never store it (VS Code BYOK leaves
+// it in VS Code's own secret storage). When NeedsCredentials(a, o) is true
+// for on, off or update, the CLI calls PreflightToken, prompts for the
+// token (asking again on a rejected one) and calls RunWithToken instead of
+// Switch or Update.
+type TokenActor interface {
+	// PreflightToken rejects the action before the token prompt; it must
+	// not contact the gateway or write anything.
+	PreflightToken(ctx context.Context, env Env, a Action, o Options) error
+	RunWithToken(ctx context.Context, env Env, a Action, token string, o Options) (Result, error)
+}
