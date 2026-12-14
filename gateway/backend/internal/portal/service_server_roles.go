@@ -30,6 +30,8 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err != nil {
 		return ServerDTO{}, err
 	}
+	// The module check deliberately runs before the rights check: module guards answer first
+	// (like the vendor module), and the module state is public through the probe.
 	if err := s.checkStorageRoleAddition(ctx, server, desired); err != nil {
 		return ServerDTO{}, err
 	}

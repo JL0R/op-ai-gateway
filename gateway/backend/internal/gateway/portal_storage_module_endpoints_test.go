@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -160,5 +161,58 @@ func TestServerRolesAddStorageWhileModuleOffIs409(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodPut, "/api/portal/servers/"+env.aiServer+"/roles", body, http.StatusConflict, &out)
 	if out.Error.Code != "storage.module_disabled" {
 		t.Fatalf("code = %q", out.Error.Code)
+	}
+}
+
+func TestCreateServerWithStorageRoleWhileModuleOff(t *testing.T) {
+	env := newModuleOffEnv(t, false, false)
+	create := func(name string, roles []string, want int) string {
+		body := map[string]any{
+			"name": name, "domain": name + ".example.test", "roles": roles,
+			"admin_group_ids": []string{env.adminGroupID},
+		}
+		var out struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/servers", body, want, &out)
+		return out.Error.Code
+	}
+	if got := create("st-off", []string{"storage"}, http.StatusConflict); got != "storage.module_disabled" {
+		t.Fatalf("code = %q, want storage.module_disabled", got)
+	}
+	create("ai-off", []string{"ai"}, http.StatusCreated)
+	env.set(t, true, false)
+	create("st-on", []string{"storage"}, http.StatusCreated)
+}
+
+// failingSettings is a settings store whose read fails once fail is set.
+type failingSettings struct {
+	portal.SystemSettingsStore
+	fail *atomic.Bool
+}
+
+func (f failingSettings) SystemSettings(ctx context.Context) (map[string]string, error) {
+	if f.fail.Load() {
+		return nil, context.DeadlineExceeded
+	}
+	return f.SystemSettingsStore.SystemSettings(ctx)
+}
+
+func TestStorageModuleProbeReadErrorFailsClosed(t *testing.T) {
+	fail := &atomic.Bool{}
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) {
+		d.SystemSettings = failingSettings{portal.NewMemorySystemSettings(), fail}
+	})
+	env := newRolesEndpointEnvOn(t, srv, dir)
+	fail.Store(true)
+	var got struct {
+		Storage bool `json:"storage_enabled"`
+		Mirror  bool `json:"mirror_enabled"`
+	}
+	doGroupReq(t, srv, env.stranger, http.MethodGet, "/api/portal/storage/enabled", nil, http.StatusOK, &got)
+	if got.Storage || got.Mirror {
+		t.Fatalf("probe on a read error = %+v, want both false", got)
 	}
 }

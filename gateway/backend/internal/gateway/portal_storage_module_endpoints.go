@@ -17,6 +17,7 @@ const (
 // it right after the scope check; agent-facing routes never do, so agents keep
 // reporting while the module is off.
 func (s *Server) requireStorageModule(w http.ResponseWriter, r *http.Request) bool {
+	// The 500 fallback is defensive: Require* only returns the two module sentinels.
 	if err := s.Portal.RequireStorageModule(r.Context()); err != nil {
 		writeMappedError(w, err, nil, http.StatusInternalServerError, "storage.module_check_failed", "storage request failed")
 		return false
@@ -27,6 +28,7 @@ func (s *Server) requireStorageModule(w http.ResponseWriter, r *http.Request) bo
 // requireMirrorModule is the mirror guard: the master switch answers first
 // (storage.module_disabled), then mirror.module_disabled.
 func (s *Server) requireMirrorModule(w http.ResponseWriter, r *http.Request) bool {
+	// The 500 fallback is defensive: Require* only returns the two module sentinels.
 	if err := s.Portal.RequireMirrorModule(r.Context()); err != nil {
 		writeMappedError(w, err, nil, http.StatusInternalServerError, "storage.module_check_failed", "storage request failed")
 		return false

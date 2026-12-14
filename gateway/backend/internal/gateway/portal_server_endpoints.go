@@ -119,27 +119,19 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if len(parts) == 2 && parts[1] == "mirror" && parts[0] != "" {
-		if s.requireMirrorModule(w, r) {
-			s.handleServerMirror(w, r, token, parts[0])
-		}
+		s.handleServerMirror(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 3 && parts[1] == "mirror" && parts[2] == "rotate-key" && parts[0] != "" {
-		if s.requireMirrorModule(w, r) {
-			s.handleServerMirrorRotateKey(w, r, token, parts[0])
-		}
+		s.handleServerMirrorRotateKey(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "storage-jobs" && parts[0] != "" {
-		if s.requireStorageModule(w, r) {
-			s.handlePortalServerStorageJobs(w, r, token, parts[0])
-		}
+		s.handlePortalServerStorageJobs(w, r, token, parts[0])
 		return
 	}
 	if len(parts) >= 2 && parts[1] == "installed-packages" && parts[0] != "" {
-		if s.requireStorageModule(w, r) {
-			s.handlePortalServerInstalledPackages(w, r, token, parts[0], parts[2:])
-		}
+		s.handlePortalServerInstalledPackages(w, r, token, parts[0], parts[2:])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "agent-token" && parts[0] != "" {

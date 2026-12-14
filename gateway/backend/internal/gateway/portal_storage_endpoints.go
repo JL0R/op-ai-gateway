@@ -253,6 +253,9 @@ func (s *Server) overlayStorageProgress(jobs []portal.StorageJobDTO) {
 // /api/portal/servers/{id}/storage-jobs?active=1&limit=N: the copy jobs onto
 // an AI server the caller can see, with live progress.
 func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireStorageModule(w, r) {
+		return
+	}
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -274,6 +277,9 @@ func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Re
 // and DELETE .../installed-packages/{installJobId} (202 with the running
 // delete_installed job). Both are behind authorizeServer.
 func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
+	if !s.requireStorageModule(w, r) {
+		return
+	}
 	switch {
 	case len(rest) == 0:
 		if !requireMethod(w, r, http.MethodGet) {

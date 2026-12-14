@@ -4543,6 +4543,9 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 			return ServerDTO{}, err
 		}
 	}
+	if err := s.checkStorageRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
+		return ServerDTO{}, err
+	}
 	if !isSystem(principal) {
 		// Each requested role needs its own right somewhere; the groups the
 		// server may be linked into are narrowed to the intersection later.
