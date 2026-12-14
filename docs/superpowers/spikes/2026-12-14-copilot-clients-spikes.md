@@ -37,3 +37,27 @@ stub on the Mac's LAN address (not loopback) answering streamed text and one `vi
 
 **Copilot app:** not installed on this machine; step skipped. → Task 15 uses the print-and-verify
 branch (no file writing).
+
+## Task 2 — VS Code 1.150 (Copilot Chat 0.78.0 built in)
+
+Method: isolated profile (`--user-data-dir`, never signed in to GitHub), throwaway extension registering
+vendor `op-ai-gateway-spike` with one model, a Custom Endpoint group pointed at the recording stub,
+`chat.agentHost.byokModels.enabled: true`, `chat.byokUtilityModelDefault: mainAgent`. The owner clicked.
+
+1. **Extension models work in the Copilot harness without GitHub sign-in.** The request carried the
+   Copilot-CLI tool set (`bash`, `view`, `edit`, session tools, 63 tools); the agent host log says
+   "Wired 1 BYOK model(s) … via loopback proxy". So the harness spike passes; no Local-only fallback.
+2. **Utility requests go to the selected model** with `chat.byokUtilityModelDefault: mainAgent` (a
+   2-turn, tool-less, `max_tokens 32` request arrived at the extension). Setting values: enum
+   `none | mainAgent | copilot` (default `copilot`). `chat.utilityModel` / `chat.utilitySmallModel`
+   store `<vendor>/<model id>` and exclude vendor `copilot`.
+3. **Signed out, `vscode.lm.selectChatModels({vendor: 'copilot'})` returns 0 models**; all models are
+   `op-ai-gateway-spike/spike-echo`, `customendpoint/spike-chat`, … → the extension's guard can use it.
+4. **Custom Endpoint (BYOK) works signed out**, but the built-in Copilot Chat extension activates only
+   when the model picker is opened (`onLanguageModelChatProvider:copilot`); its models are
+   `customendpoint/<id>`; it sends `user-agent: GitHubCopilotChat/0.78.0`.
+5. **The BYOK key cannot be written by a third party.** VS Code resolves the group's `apiKey` only when
+   it is `${input:chat.lm.secret.<random>}` pointing into VS Code's secret storage (core code: the
+   `chat.lm.secret.` prefix); a plain-text key or any other `${input:…}` resolves to nothing and the
+   request goes out with an empty `Authorization: Bearer`. `requestHeaders` cannot carry
+   `authorization`. The key enters secret storage only through VS Code's own model-management UI.
