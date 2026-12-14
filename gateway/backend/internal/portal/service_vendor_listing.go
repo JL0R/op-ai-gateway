@@ -282,13 +282,16 @@ func (s *Service) vendorModelFlavorSets(ctx context.Context, token auth.Token) (
 // names a row serves image generations / edits for on the vendor path
 // (routing.IsVendorImageModel: a GitHub Copilot row listing the endpoint), the
 // source of their Image and ImageEdit flags (overlayVendorImageFlags) and of
-// their image redirect candidacy (addVendorImageCandidates). All are nil
+// their image redirect candidacy (addVendorImageCandidates). wires is each
+// name's native wire per listed row (vendorNativeAPI), one entry per account
+// row serving it, the vendor half of ModelDTO.NativeAPI. All are nil
 // exactly when no vendor model was read.
 type vendorListing struct {
 	flavors        map[string]map[string]struct{}
 	decisionOpenAI map[string]bool
 	image          map[string]bool
 	imageEdit      map[string]bool
+	wires          map[string][]string
 }
 
 // vendorModelListing is vendorModelFlavorSets with the per-name native
@@ -303,7 +306,7 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 	if owned == nil {
 		return vendorListing{}, loaded
 	}
-	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool)}
+	listing = vendorListing{flavors: make(map[string]map[string]struct{}), decisionOpenAI: make(map[string]bool), image: make(map[string]bool), imageEdit: make(map[string]bool), wires: make(map[string][]string)}
 	for _, am := range owned {
 		for _, m := range am.Models {
 			listing.addModel(am.Account, m, token)
@@ -312,13 +315,14 @@ func (s *Service) vendorModelListing(ctx context.Context, token auth.Token) (lis
 	return listing, loaded
 }
 
-// addModel records model m of account acc for token: its served flavors and its
-// decision and image verdicts.
+// addModel records model m of account acc for token: its served flavors, its
+// decision and image verdicts and its native wire.
 func (l *vendorListing) addModel(acc routing.VendorAccount, m routing.VendorAccountModel, token auth.Token) {
 	flavors := vendorModelServedFlavors(acc, m, token)
 	if len(flavors) == 0 {
 		return // a row nothing can serve (a Copilot model with no servable endpoint) is not listed
 	}
+	l.wires[m.GatewayModel] = append(l.wires[m.GatewayModel], vendorNativeAPI(acc, m))
 	set := l.flavors[m.GatewayModel]
 	if set == nil {
 		set = make(map[string]struct{}, len(flavors))

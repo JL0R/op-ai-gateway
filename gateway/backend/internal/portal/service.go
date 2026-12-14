@@ -1830,6 +1830,14 @@ type ModelDTO struct {
 	// target's honest label. Every other row, manual override aliases included,
 	// leaves it empty: a manual alias may intentionally hide its target.
 	OriginalModelID string `json:"original_model_id,omitempty"`
+	// NativeAPI is the wire the gateway forwards this model's requests on
+	// without translation (WireMessages, WireResponses or WireChatCompletions),
+	// so a client sending on it loses nothing. It is foldNativeAPI over every
+	// backend the name can reach -- each mapping's application
+	// (applicationNativeAPI), a group's offerable members, a vendor model of the
+	// same name (vendorNativeAPI) -- and empty, and omitted, when they disagree
+	// or none is known. An alias carries its target's. It gates nothing.
+	NativeAPI string `json:"native_api,omitempty"`
 }
 
 type ServerOwnerDTO struct {
@@ -3397,11 +3405,17 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// see routing.CapabilityRow's doc-comment on why "unknown" is a row's
 			// absence rather than a third verdict.
 			visionOn := make(map[string]bool)
+			// wiresOn: gateway model name -> the native wire of every backend the
+			// name can reach (applicationNativeAPI per offering mapping here; a
+			// group's members and a same-named vendor model are added below),
+			// folded per name by foldNativeAPI into ModelDTO.NativeAPI.
+			wiresOn := make(map[string][]string)
 			// One pass over the views derives the loaded-state and the rest of
 			// the per-model data. visionOn tests its own keys for first sight:
 			// flavors already holds every name before the loop starts.
 			for _, view := range views {
 				name := view.mapping.GatewayModelName
+				wiresOn[name] = append(wiresOn[name], applicationNativeAPI(view.app))
 				if _, ok := visionOn[name]; !ok {
 					visionOn[name] = true
 				}
@@ -3542,6 +3556,17 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				groupRole := groupRoleByName(entries, roleOn)
 				// A group's reasoning is the intersection of its offerable members'.
 				groupReasoning := groupReasoningByName(entries, reasoningOn)
+				// A group's backends are its offerable members' backends, so its
+				// wires are the union of theirs: it has a native wire only when
+				// every member shares it (none for an empty member set).
+				groupWires := make(map[string][]string, len(entries))
+				for _, e := range entries {
+					var union []string
+					for _, member := range e.OrderedOfferableMembers {
+						union = append(union, wiresOn[member]...)
+					}
+					groupWires[e.Name] = union
+				}
 				// Suppress hidden/locked models from the standalone listing (the
 				// inference/chat path). The admin management path (suppress==false)
 				// retains them so they stay editable / group-addable.
@@ -3588,6 +3613,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					rerankOn[e.Name] = groupRerank[e.Name]
 					speechVoiceDesignOn[e.Name] = groupSpeechVoiceDesign[e.Name]
 					roleOn[e.Name] = groupRole[e.Name]
+					wiresOn[e.Name] = groupWires[e.Name]
 					if rs, ok := groupReasoning[e.Name]; ok {
 						reasoningOn[e.Name] = rs
 					} else {
@@ -3632,6 +3658,13 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				)
 				vendorListing, vendorLoaded = s.vendorModelListing(ctx, token)
 				vendor = vendorListing.flavors
+				// A vendor model shares its name's backends with any local model
+				// or group of that name (the resolver picks per request), so its
+				// wires join the name's here, before the aliases below inherit
+				// them: an alias onto a shared name reaches the vendor too.
+				for name, wires := range vendorListing.wires {
+					wiresOn[name] = append(wiresOn[name], wires...)
+				}
 				generated, diagnostics = claudeAliasesFromListing(token, flavors, preSuppress, vendor, overlayLoaded, vendorLoaded)
 				logClaudeAliasDiagnostics(diagnostics)
 				applyOverrideAliases(flavors, preSuppress, token.ModelOverrideRules)
@@ -3696,6 +3729,11 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 						reasoningOn[name] = v
 					} else {
 						delete(reasoningOn, name)
+					}
+					if w, ok := wiresOn[target]; ok {
+						wiresOn[name] = slices.Clone(w)
+					} else {
+						delete(wiresOn, name)
 					}
 					if _, ok := isGroup[target]; ok {
 						isGroup[name] = struct{}{}
@@ -3776,6 +3814,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.Rerank = rerankOn[id]
 				dto.SpeechVoiceDesign = speechVoiceDesignOn[id]
 				dto.Role = string(roleOrOther(roleOn[id]))
+				dto.NativeAPI = foldNativeAPI(wiresOn[id])
 				if rs, ok := reasoningOn[id]; ok {
 					dto.Reasoning = &ModelReasoningDTO{Levels: append([]string{}, rs.Levels...), Default: rs.Default}
 				}
