@@ -384,6 +384,9 @@ Das Benutzerverzeichnis ist unter macOS
 unter Windows `%APPDATA%\Code\User` (Insiders: `Code - Insiders`, mit
 `--flavor insiders`); `--user-dir` gibt es direkt an. Beide JSON-Dateien
 dürfen Kommentare enthalten; sie und alle anderen Einträge bleiben erhalten.
+`gateway-connect` richtet nur das Standardprofil von VS Code ein; benannte
+Profile (`User/profiles/<id>/…`) haben eigene Dateien und werden in dieser
+Version nicht berücksichtigt.
 
 **Einmalig in VS Code von GitHub Copilot abmelden.** VS Code hat keine
 Einstellung, die nur die Copilot-eigenen Modelle ausblendet; angemeldet

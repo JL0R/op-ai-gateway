@@ -6,7 +6,10 @@ lists for your API token appears in the Copilot Chat model picker under
 "OP AI Gateway" and works in chat and agent mode, with tool calls, streaming
 and, for vision models, image input. Each model is called on the wire the
 gateway serves it on natively (Anthropic Messages, OpenAI Responses or Chat
-Completions), so thinking and prompt caching survive long agent sessions.
+Completions). Tool calls, and the signed thinking blocks a model returns on
+the Messages wire, are passed back unchanged in the next turn; reasoning on
+the Responses and Chat Completions wires is shown but not sent back. The
+extension itself does not ask for thinking or a reasoning effort.
 
 Requires VS Code 1.104 or newer. GitHub sign-in is not needed.
 

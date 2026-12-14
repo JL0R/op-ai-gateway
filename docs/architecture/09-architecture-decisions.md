@@ -16874,8 +16874,10 @@ inside quoted arguments, so such arguments reach the CLI altered; it has not run
 host yet. A name whose backends differ, and a local model hidden from the caller that shares a
 vendor model's name, get no native wire and are sent on Chat Completions, losing thinking and
 caching but nothing else. The extension installs whatever build the gateway serves, an older one
-after a gateway rollback included. The clients' provider formats and VS Code's settings are not
-contracts, as for the other targets.
+after a gateway rollback included. The VS Code target configures the default VS Code profile only;
+named profiles (`User/profiles/<id>/…`) keep their own `settings.json` and
+`chatLanguageModels.json` and are not covered in this version. The clients' provider formats and
+VS Code's settings are not contracts, as for the other targets.
 
 → [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
 [Building Block View §5.5](05-building-block-view.md#55-level-2--gateway-connect-components),
