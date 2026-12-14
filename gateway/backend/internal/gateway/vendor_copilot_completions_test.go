@@ -294,6 +294,37 @@ func TestCompletionsCopilotFailsClosedWithoutProxyHost(t *testing.T) {
 	}
 }
 
+// TestCompletionsCopilotProxyBackoffOutlastsExchangeBackoff (M6): an exchange
+// that named no proxy host holds the next completions re-exchange back for
+// copilotProxyBackoff (5 minutes), not for chat's 30-second
+// copilotExchangeBackoff, so a typing user does not re-exchange twice a
+// minute; once the proxy window ends, the next completions dispatch
+// re-exchanges again.
+func TestCompletionsCopilotProxyBackoffOutlastsExchangeBackoff(t *testing.T) {
+	if copilotProxyBackoff <= copilotExchangeBackoff {
+		t.Fatalf("copilotProxyBackoff = %v, want longer than copilotExchangeBackoff %v", copilotProxyBackoff, copilotExchangeBackoff)
+	}
+	ex := newCopilotExchangeEndpoint(t, http.StatusOK, copilotExchangeBodyWithProxy(copilotDispatchBearer, copilotDispatchHost, "", time.Now().Add(time.Hour)))
+	e := newCopilotCompletionsE2E(t, freshCopilotTokens(), ex.endpoints())
+	clock := time.Now()
+	e.srv.now = func() time.Time { return clock }
+	complete := func(step string, wantExchanges int) {
+		t.Helper()
+		rec := e.post(t, "/v1/completions", copilotCompletionsRequest, nil)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: status = %d body = %s, want 502", step, rec.Code, rec.Body.String())
+		}
+		if got := ex.callCount(); got != wantExchanges {
+			t.Fatalf("%s: token exchanges = %d, want %d", step, got, wantExchanges)
+		}
+	}
+	complete("first dispatch", 1)
+	clock = clock.Add(copilotExchangeBackoff + time.Second)
+	complete("after chat's window, inside the proxy window", 1)
+	clock = clock.Add(copilotProxyBackoff - copilotExchangeBackoff)
+	complete("after the proxy window", 2)
+}
+
 // TestCopilotCompletionRowsNotChatEligibleE2E: a chat request naming the
 // completion model is no Copilot dispatch: nothing reaches the upstream.
 func TestCopilotCompletionRowsNotChatEligibleE2E(t *testing.T) {

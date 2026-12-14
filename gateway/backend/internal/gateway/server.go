@@ -950,9 +950,11 @@ type Server struct {
 	vendorRefreshLocks map[string]*sync.Mutex
 
 	// copilotExchangeFailed is the per-account negative cache of the last failed
-	// (non-terminal) Copilot token exchange, guarded by copilotExchangeFailedMu and
-	// lazily created. Entries are written and read only while the account's
-	// lockVendorAccount is held, so the check and the exchange are one step.
+	// (non-terminal) Copilot token exchange: each key (the account id, or
+	// copilotProxyBackoffKey) maps to the end of its backoff window. Guarded by
+	// copilotExchangeFailedMu and lazily created. Entries are written and read
+	// only while the account's lockVendorAccount is held, so the check and the
+	// exchange are one step.
 	copilotExchangeFailedMu sync.Mutex
 	copilotExchangeFailed   map[string]time.Time
 
@@ -2875,7 +2877,7 @@ func (s *Server) resolveSubscriptionBearer(ctx context.Context, accountID string
 // stored before the proxy host was kept), and when the exchange still names
 // none, ok is false -- for this caller only; the set is stored and serves chat.
 // That outcome starts the proxy backoff (copilotProxyBackoffKey), so the next
-// completions dispatch within copilotExchangeBackoff does not exchange again.
+// completions dispatch within copilotProxyBackoff does not exchange again.
 func (s *Server) resolveSubscriptionCredential(ctx context.Context, accountID string, needProxy bool) (subscriptionCredential, bool) {
 	if s.Routes == nil {
 		return subscriptionCredential{}, false
@@ -2947,7 +2949,7 @@ func (s *Server) copilotCredential(accountID string, fresh vendorauth.TokenSet, 
 // backoff then refuses log at Debug, so a typing user does not flood the log.
 func (s *Server) copilotProxyMissing(accountID string, changed bool) {
 	if changed {
-		s.noteCopilotExchangeFailure(copilotProxyBackoffKey(accountID))
+		s.noteCopilotExchangeFailure(copilotProxyBackoffKey(accountID), copilotProxyBackoff)
 		slog.Warn("copilot token exchange named no usable completions proxy host; completions unavailable, chat unaffected", "account", accountID)
 		return
 	}
@@ -2976,7 +2978,7 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string
 		// A client cancel or deadline is not GitHub's fault: the next request
 		// must exchange at once, so it never starts a backoff window.
 		if routing.IsCopilotVendor(acc.Vendor) && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-			s.noteCopilotExchangeFailure(accountID)
+			s.noteCopilotExchangeFailure(accountID, copilotExchangeBackoff)
 		}
 		slog.Warn("subscription token refresh failed; proceeding without bearer", "account", accountID, "err", err)
 	}
@@ -3026,7 +3028,8 @@ func (s *Server) refreshSubscriptionTokenSet(ctx context.Context, accountID stri
 // bearer is still fresh: a set with a valid proxy host is served as it is; one
 // without (stored before the proxy host was kept, or exchanged when GitHub named
 // none) is re-exchanged once (vendorauth.ReexchangeCopilot) unless an exchange
-// failed or named no proxy within copilotExchangeBackoff -- then it is served
+// failed within copilotExchangeBackoff or named no proxy within
+// copilotProxyBackoff -- then it is served
 // as it is, and the caller, which requires the proxy, fails closed. A failed
 // exchange returns its error like any other Copilot exchange (backoff,
 // needs_reconnect on a rejection); chat is unaffected by either outcome, since
@@ -3055,6 +3058,14 @@ func copilotProxyBackoffKey(accountID string) string {
 	return accountID + "\x00proxy"
 }
 
+// copilotProxyBackoff is how long after an exchange that named no usable proxy
+// host the account's completions dispatches skip the re-exchange. Longer than
+// copilotExchangeBackoff: such an answer is GitHub's stable verdict for the
+// account rather than a transient failure, and ghost text asks on every pause
+// in typing, so 30 s would re-exchange twice a minute for as long as the user
+// types. Chat's own exchange keeps copilotExchangeBackoff.
+const copilotProxyBackoff = 5 * time.Minute
+
 // copilotExchangeBackoff is how long after a failed (non-terminal) Copilot token
 // exchange the account's requests skip the exchange and fail closed, so a
 // persistent bad answer (a disallowed API host, a malformed body, an outage) is
@@ -3072,30 +3083,33 @@ func (s *Server) clockNow() time.Time {
 	return time.Now()
 }
 
-// copilotExchangeBackedOff reports whether accountID's last exchange failed less
-// than copilotExchangeBackoff ago. The caller holds lockVendorAccount(accountID).
-func (s *Server) copilotExchangeBackedOff(accountID string) bool {
+// copilotExchangeBackedOff reports whether key's backoff window (started by
+// noteCopilotExchangeFailure) is still open. The caller holds
+// lockVendorAccount of the key's account.
+func (s *Server) copilotExchangeBackedOff(key string) bool {
 	s.copilotExchangeFailedMu.Lock()
 	defer s.copilotExchangeFailedMu.Unlock()
-	at, ok := s.copilotExchangeFailed[accountID]
+	until, ok := s.copilotExchangeFailed[key]
 	if !ok {
 		return false
 	}
-	if s.clockNow().Sub(at) >= copilotExchangeBackoff {
-		delete(s.copilotExchangeFailed, accountID) // expired: prune on touch
+	if !s.clockNow().Before(until) {
+		delete(s.copilotExchangeFailed, key) // expired: prune on touch
 		return false
 	}
 	return true
 }
 
-// noteCopilotExchangeFailure starts accountID's backoff window.
-func (s *Server) noteCopilotExchangeFailure(accountID string) {
+// noteCopilotExchangeFailure starts key's backoff window of length window:
+// copilotExchangeBackoff for the account's exchange, copilotProxyBackoff for
+// its proxy re-exchange (copilotProxyBackoffKey).
+func (s *Server) noteCopilotExchangeFailure(key string, window time.Duration) {
 	s.copilotExchangeFailedMu.Lock()
 	defer s.copilotExchangeFailedMu.Unlock()
 	if s.copilotExchangeFailed == nil {
 		s.copilotExchangeFailed = map[string]time.Time{}
 	}
-	s.copilotExchangeFailed[accountID] = s.clockNow()
+	s.copilotExchangeFailed[key] = s.clockNow().Add(window)
 }
 
 // clearCopilotExchangeFailure ends accountID's backoff after a successful exchange.

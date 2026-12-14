@@ -1776,8 +1776,10 @@ unacceptable one leaves completions unavailable for the account (no default is a
 and changes nothing for chat. A stored set without a proxy host is re-exchanged once by
 the first completions dispatch. That re-exchange has **its own backoff key**
 (`copilotProxyBackoffKey`, the account id plus `\x00proxy`), separate from the account's
-chat exchange key: an exchange that still names no proxy host starts only the proxy key
-(30 seconds, so a typing user does not re-run it per keystroke) and never holds back the exchange a chat request
+chat exchange key: an exchange that still names no proxy host starts only the proxy key,
+with its own longer window (`copilotProxyBackoff`, 5 minutes, against chat's 30 seconds: such an
+answer is GitHub's verdict for the account, not an outage, and ghost text asks on every pause in
+typing, so a 30-second window would re-exchange twice a minute while the user types) and never holds back the exchange a chat request
 needs, while a failed chat exchange does hold the proxy re-exchange back. Without a valid proxy host the dispatch fails closed like a Copilot
 target without an API host. `/v1/models?flavors=all` lists the rows with `kind`
 `completion`, `api` `["completions"]` and `capabilities.fim: true`; the default listing

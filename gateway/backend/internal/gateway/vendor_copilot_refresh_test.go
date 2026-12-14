@@ -257,7 +257,7 @@ func TestCopilotExchangeBackoffKeepsUsableBearer(t *testing.T) {
 	ts.ExpiresAt = time.Now().Add(time.Hour)
 	s, _ := newCopilotRefreshServer(t, ts, ep)
 	s.now = time.Now
-	s.noteCopilotExchangeFailure("acc_cp")
+	s.noteCopilotExchangeFailure("acc_cp", copilotExchangeBackoff)
 	if b, _, _, ok := s.resolveSubscriptionBearer(context.Background(), "acc_cp"); !ok || b != copilotRefreshOldBearer {
 		t.Fatalf("resolve = (%q, %v), want the still-valid stored bearer", b, ok)
 	}
