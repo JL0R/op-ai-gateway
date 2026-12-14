@@ -367,34 +367,54 @@ func TranslateCopilotCompletionsAnswer(body []byte, clientModel, id string, crea
 	if err != nil {
 		return nil, inference.Usage{}, err
 	}
-	var text strings.Builder
-	seen := false
-	finish := completionsFinishStop
-	promptTokens, completionTokens := 0, 0
+	var f copilotCompletionsFold
+	f.finish = completionsFinishStop
 	for _, c := range chunks {
-		for _, ch := range c.Choices {
-			if ch.Index != 0 {
-				continue
-			}
-			if ch.Text != nil {
-				seen = true
-				text.WriteString(*ch.Text)
-			}
-			if ch.FinishReason != nil && *ch.FinishReason != "" {
-				finish = completionsFinishStop
-				if *ch.FinishReason == completionsFinishLength {
-					finish = completionsFinishLength
-				}
-			}
-		}
-		if c.Usage != nil {
-			promptTokens, completionTokens = c.Usage.PromptTokens, c.Usage.CompletionTokens
-		}
+		f.add(c)
 	}
-	if !seen {
+	if !f.seen {
 		return nil, inference.Usage{}, fmt.Errorf("%w: the Copilot answer has no completion text", errCompletionsAnswer)
 	}
-	return buildTextCompletion(clientModel, id, created, text.String(), finish, promptTokens, completionTokens)
+	return buildTextCompletion(clientModel, id, created, f.text.String(), f.finish, f.promptTokens, f.completionTokens)
+}
+
+// copilotCompletionsFold collects a Copilot completions answer, document by
+// document (TranslateCopilotCompletionsAnswer): choice 0's text pieces, whether
+// any was seen, the finish reason the last one named, and the last usage.
+type copilotCompletionsFold struct {
+	text                           strings.Builder
+	seen                           bool
+	finish                         string
+	promptTokens, completionTokens int
+}
+
+// add folds one document: its choice-0 entries and its usage, when it has one.
+func (f *copilotCompletionsFold) add(c copilotCompletionsChunk) {
+	for _, ch := range c.Choices {
+		if ch.Index == 0 {
+			f.addChoice(ch.Text, ch.FinishReason)
+		}
+	}
+	if c.Usage != nil {
+		f.promptTokens, f.completionTokens = c.Usage.PromptTokens, c.Usage.CompletionTokens
+	}
+}
+
+// addChoice folds one choice-0 entry: its text piece, and its finish reason
+// ("length" stays length, any other named reason is stop; an absent or empty
+// one keeps the earlier reason).
+func (f *copilotCompletionsFold) addChoice(text, finishReason *string) {
+	if text != nil {
+		f.seen = true
+		f.text.WriteString(*text)
+	}
+	if finishReason == nil || *finishReason == "" {
+		return
+	}
+	f.finish = completionsFinishStop
+	if *finishReason == completionsFinishLength {
+		f.finish = completionsFinishLength
+	}
 }
 
 // copilotCompletionsChunks decodes body as one JSON document when it starts

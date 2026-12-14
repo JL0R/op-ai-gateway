@@ -2905,30 +2905,7 @@ func (s *Server) resolveSubscriptionCredential(ctx context.Context, accountID st
 		return subscriptionCredential{}, false
 	}
 	if routing.IsCopilotVendor(acc.Vendor) {
-		// Senders never trust a stored API host: whatever the set holds (stored or
-		// just exchanged) is re-validated, and a foreign one serves nothing. The
-		// account stays active: it is not the credentials that are wrong.
-		host, valid := vendorauth.ValidCopilotAPIHost(fresh.APIHost)
-		if !valid {
-			slog.Warn("copilot account has an API host that is not a Copilot host; proceeding without bearer", "account", accountID)
-			return subscriptionCredential{}, false
-		}
-		// The proxy host is re-validated the same way; only a completions
-		// dispatch needs it, so only that caller fails on its absence.
-		proxy, _ := vendorauth.ValidCopilotProxyHost(fresh.ProxyHost)
-		if needProxy && proxy == "" {
-			// Logged at Warn once per exchange that named none (which starts the
-			// backoff), at Debug for the ghost-text requests the backoff then
-			// refuses, so a typing user does not flood the log.
-			if changed {
-				s.noteCopilotExchangeFailure(copilotProxyBackoffKey(accountID))
-				slog.Warn("copilot token exchange named no usable completions proxy host; completions unavailable, chat unaffected", "account", accountID)
-			} else {
-				slog.Debug("copilot account has no usable completions proxy host; proceeding without bearer", "account", accountID)
-			}
-			return subscriptionCredential{}, false
-		}
-		return subscriptionCredential{bearer: fresh.AccessToken, apiHost: host, proxyHost: proxy}, true
+		return s.copilotCredential(accountID, fresh, changed, needProxy)
 	}
 	// The account id (sent as chatgpt-account-id for an OpenAI target) comes from
 	// the token set; when a refresh response omitted it, fall back to the claim
@@ -2941,6 +2918,40 @@ func (s *Server) resolveSubscriptionCredential(ctx context.Context, accountID st
 		accID = portal.OpenAIAccountIDClaim(fresh.AccessToken)
 	}
 	return subscriptionCredential{bearer: fresh.AccessToken, accountID: accID}, true
+}
+
+// copilotCredential is resolveSubscriptionCredential's answer for a GitHub
+// Copilot account whose usable token set is fresh (changed: it was just
+// exchanged). Senders never trust a stored API host: whatever the set holds
+// (stored or just exchanged) is re-validated, and a foreign one serves nothing.
+// The account stays active: it is not the credentials that are wrong. The proxy
+// host is re-validated the same way; only a completions dispatch (needProxy)
+// needs it, so only that caller fails on its absence (copilotProxyMissing).
+func (s *Server) copilotCredential(accountID string, fresh vendorauth.TokenSet, changed, needProxy bool) (subscriptionCredential, bool) {
+	host, valid := vendorauth.ValidCopilotAPIHost(fresh.APIHost)
+	if !valid {
+		slog.Warn("copilot account has an API host that is not a Copilot host; proceeding without bearer", "account", accountID)
+		return subscriptionCredential{}, false
+	}
+	proxy, _ := vendorauth.ValidCopilotProxyHost(fresh.ProxyHost)
+	if needProxy && proxy == "" {
+		s.copilotProxyMissing(accountID, changed)
+		return subscriptionCredential{}, false
+	}
+	return subscriptionCredential{bearer: fresh.AccessToken, apiHost: host, proxyHost: proxy}, true
+}
+
+// copilotProxyMissing records a completions dispatch refused for want of a
+// valid proxy host. An exchange that just named none (changed) starts the proxy
+// backoff and logs at Warn, once per exchange; the ghost-text requests the
+// backoff then refuses log at Debug, so a typing user does not flood the log.
+func (s *Server) copilotProxyMissing(accountID string, changed bool) {
+	if changed {
+		s.noteCopilotExchangeFailure(copilotProxyBackoffKey(accountID))
+		slog.Warn("copilot token exchange named no usable completions proxy host; completions unavailable, chat unaffected", "account", accountID)
+		return
+	}
+	slog.Debug("copilot account has no usable completions proxy host; proceeding without bearer", "account", accountID)
 }
 
 // subscriptionRefreshUsable reports whether the outcome err of
