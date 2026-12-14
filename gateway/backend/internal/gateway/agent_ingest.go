@@ -1763,6 +1763,11 @@ var reservedAgentCapabilityNames = map[string]bool{
 	routing.CapabilityDecisionOpenAI:      true,
 	// realtime is manual-only: no probe source states it (see routing.CapabilityRealtime).
 	routing.CapabilityRealtime: true,
+	// fim is manual-only too (ADR-149): no probe states it. An agent-launched
+	// Ollama child's FIM support arrives as Ollama's own "insert" name from
+	// ollama_api_show, which stays open and from which routing.SatisfiesFIM
+	// derives fim.
+	routing.CapabilityFIM: true,
 	// The derived any_decision requirement is never a stored row name.
 	routing.CapabilityAnyDecision: true,
 }

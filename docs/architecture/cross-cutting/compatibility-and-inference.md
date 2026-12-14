@@ -2612,14 +2612,15 @@ answer translators `internal/compat/completions.go`.
 4. **The gate is the `fim` capability** ([Data Model](../reference/data-model.md): `routing.SatisfiesFIM`). The request shape is the
    coarse `openai` flavor with the one required capability `fim`, so the capability alone narrows the candidates, and
    it keeps every vendor account out of the resolve except the Copilot case of item 6. A mapping is a candidate on a
-   literal `fim: yes` (written by an operator or reported by a `server_agent` runtime), or on an Ollama `insert: yes`
-   row that the agent's `ollama_api_show` probe wrote, in both cases unless a manual `fim: no` opts it out. After the resolve the
+   literal `fim: yes` (written by an operator: `fim` is manual-only, and the agent ingest drops a `fim` verdict an agent
+   reports, as it does `realtime`), or on an Ollama `insert: yes` row that the agent's `ollama_api_show` probe wrote,
+   in both cases unless a manual `fim: no` opts it out. After the resolve the
    target's **effective kind** (a `server_agent` child's runtime spec type included) must be one of
    `routing.FIMKinds`, `llama_cpp`, `llama_swap` or `ollama`: any other kind is `404 routing.model_not_capable`
    (recorded against the mapping), and a name with no candidate at all is `404 routing.no_model_route`, as is a
    resolved `server_agent` child whose runtime spec narrows its flavors to images, audio or decisions only. The portal refuses a manual
    `fim: yes` on any other effective kind up front (`400 mapping.fim_unsupported_kind`), so this
-   check only catches a row that arrived by another path (an agent's own report) or a kind that changed.
+   check only catches a mapping whose effective kind changed after its row was written.
 5. **Dispatch per kind** (`completionsWireFor`, whose kind cases a test pins to `FIMKinds`):
 
    | Kind | Upstream call | Body |

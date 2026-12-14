@@ -1035,9 +1035,11 @@ plausible-looking validation rule would break the normal case:
   mapping serves FIM on a literal `fim: yes` row, or on an `insert: yes` row whose source is
   `ollama_api_show` (Ollama's own `insert` capability, which the agent's Ollama probe passes
   through verbatim; an `insert` row of any other source, a manual one included, is inert), and in
-  either case only while no `fim: no` row opts it out. A manual `fim: no` therefore overrides both
-  the derived `insert` and an agent's own `fim: yes`. `fim` is **not** on the agent ingest's
-  reserved names, so a `server_agent` runtime may report `fim: yes` itself on the open list.
+  either case only while no `fim: no` row opts it out. A manual `fim: no` therefore overrides the
+  derived `insert`. `fim` is **manual-only**, like `realtime`: it is on the agent ingest's reserved
+  names (`reservedAgentCapabilityNames`), so a `fim` verdict a `server_agent` runtime reports on the
+  open list, in either direction, is dropped and never becomes a row; the agent's route to FIM is
+  Ollama's `insert`, which stays open.
   Whichever way the row arises, the request is served only by an effective kind in
   `routing.FIMKinds` (`llama_cpp`, `llama_swap`, `ollama`, directly or as a runtime spec's type;
   any other resolves to `404 routing.model_not_capable`), and a manual `fim: yes` on any other

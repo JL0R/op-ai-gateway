@@ -2012,7 +2012,9 @@ const (
 	// whose effective kind serves FIM (KindServesFIM). It is also DERIVED
 	// (SatisfiesFIM): an agent-launched Ollama child reports insert:yes from
 	// ollama_api_show (CapabilityOllamaInsert) when the model supports FIM,
-	// which satisfies fim unless a manual fim:no row opts the mapping out.
+	// which satisfies fim unless a manual fim:no row opts the mapping out. An
+	// agent may not report fim itself: the gateway's agent ingest reserves the
+	// name, as it does realtime.
 	CapabilityFIM = "fim"
 
 	// CapabilityOllamaInsert is Ollama's own "insert" capability name (the
