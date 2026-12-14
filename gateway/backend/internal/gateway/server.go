@@ -2132,7 +2132,8 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// native_api is the wire the gateway forwards the model on untranslated.
 	// Clients send on it, so it is emitted only when it is an endpoint the
 	// gateway accepts for this name (it is in api); otherwise it is left out and
-	// clients fall back to the first api entry. Every such row carries it
+	// clients prefer chat_completions when api offers it (the gateway then
+	// translates), else they use the first api entry. Every such row carries it
 	// whatever its kind, which is why kind exists.
 	if m.NativeAPI != "" && slices.Contains(apis, m.NativeAPI) {
 		item["native_api"] = m.NativeAPI

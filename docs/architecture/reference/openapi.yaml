@@ -7850,8 +7850,9 @@ components:
                 description: >
                   The wire the gateway forwards the model on untranslated.
                   Emitted only when that wire is also in `api` (an endpoint the
-                  gateway accepts for the name); otherwise omitted and clients
-                  fall back to the first `api` entry. A row of any
+                  gateway accepts for the name); otherwise omitted, and clients
+                  prefer `chat_completions` when `api` offers it (the gateway
+                  translates), else they use the first `api` entry. A row of any
                   kind carries it (an image-only local model reports
                   chat_completions); read `kind` to tell them apart.
               api:
