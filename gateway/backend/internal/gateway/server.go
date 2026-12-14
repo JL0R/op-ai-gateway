@@ -2177,6 +2177,9 @@ func openAIModelItem(m portal.ModelDTO) map[string]any {
 	// omitted when the window is unknown).
 	caps := modelCapabilities(m)
 	caps["reasoning"] = m.Reasoning != nil && len(m.Reasoning.Levels) > 0
+	// fim is /v1/models only (modelCapabilities is shared with the LM Studio
+	// listing, which must not carry it) and always present.
+	caps["fim"] = m.FIM
 	apis := modelAPIs(m)
 	item := map[string]any{
 		"id":           m.ID,
@@ -2224,6 +2227,11 @@ func modelAPIs(m portal.ModelDTO) []string {
 	}
 	if i := slices.Index(out, m.NativeAPI); i > 0 {
 		out = slices.Insert(slices.Delete(out, i, i+1), 0, m.NativeAPI)
+	}
+	// completions is appended last, after the native-wire reorder, so the first
+	// entry stays the native wire; only fim rows carry it.
+	if m.FIM {
+		out = append(out, portal.NativeAPICompletions)
 	}
 	return out
 }

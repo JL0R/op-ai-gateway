@@ -196,6 +196,14 @@ func TestLMStudioV1ModelsFromDTOs(t *testing.T) {
 		t.Fatalf("lmStudioV1ModelsFromDTOs =\n%#v\nwant\n%#v", got, want)
 	}
 
+	// fim is /v1/models only: an LM Studio entry never carries the key, even for
+	// a fim row.
+	for _, item := range lmStudioV1ModelsFromDTOs([]portal.ModelDTO{{ID: "coder", FIM: true}}) {
+		if _, ok := item["capabilities"].(map[string]any)["fim"]; ok {
+			t.Errorf("LM Studio capabilities carry fim: %#v", item)
+		}
+	}
+
 	// No rows maps to a non-nil empty slice: the listing must answer [], never
 	// null.
 	if empty := lmStudioV1ModelsFromDTOs(nil); empty == nil || len(empty) != 0 {

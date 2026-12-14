@@ -1260,6 +1260,9 @@ const de = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unbekannt = kein Urteil hinterlegt. Das Gateway erkennt Realtime-Modelle nicht selbst. /v1/realtime leitet ein Modell nur weiter, wenn hier Ja steht, auf einem sglang_omni-Server, der mit --enable-realtime gestartet wurde und dessen Agent mindestens 0.20.0 ist.',
+  mappingFimCapable: 'Code-Vervollständigung (FIM)',
+  mappingFimCapableUnknownHint:
+    'Unbekannt = kein Urteil hinterlegt; das Modell wird für Ghost-Text (Inline-Vervollständigung in VS Code über /v1/completions) nicht angeboten. Bei einem Ollama-Modell, das der Agent startet, wird die Fähigkeit automatisch erkannt. Überall sonst setze es auf Ja, wenn das Modell Fill-in-the-Middle beherrscht; das ist nur auf llama.cpp, llama-swap und Ollama möglich.',
   // Reasoning-Stufen eines Mappings (llama.cpp, vLLM, llama-swap, Strata):
   // automatisch aus /props erkannt, für Strata eingebaut, oder vom Betreiber
   // festgelegt.
@@ -6619,6 +6622,9 @@ const en: PortalMessages = {
   mappingRealtimeCapable: 'Realtime (WebSocket)',
   mappingRealtimeCapableUnknownHint:
     'Unknown = no verdict on file. Nothing detects realtime models; /v1/realtime routes a model only when this is Yes, on an sglang_omni server started with --enable-realtime whose agent is 0.20.0 or later.',
+  mappingFimCapable: 'Code completion (FIM)',
+  mappingFimCapableUnknownHint:
+    'Unknown = no verdict on file; the model is not offered for ghost text (inline completion in VS Code via /v1/completions). It is detected automatically for an Ollama model the agent launches. Anywhere else, set it to Yes when the model supports fill-in-the-middle; this is only possible on llama.cpp, llama-swap and Ollama.',
   mappingReasoning: 'Reasoning levels',
   mappingReasoningModeAuto: 'automatic',
   mappingReasoningModeLevels: 'set levels',

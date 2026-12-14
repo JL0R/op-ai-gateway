@@ -16,6 +16,10 @@ const (
 	// WireChatCompletions is the OpenAI Chat Completions endpoint
 	// (/v1/chat/completions).
 	WireChatCompletions = "chat_completions"
+	// NativeAPICompletions is the legacy OpenAI completions endpoint
+	// (/v1/completions) the listing's api array advertises for fim rows. It is
+	// never a model's native_api: the gateway translates nothing onto it.
+	NativeAPICompletions = "completions"
 )
 
 // applicationNativeAPI is the native wire of a model a local application

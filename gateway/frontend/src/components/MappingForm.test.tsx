@@ -636,6 +636,43 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       });
     });
 
+    // fim gates /v1/completions. The Ollama probe derives it, everything else is the
+    // operator's verdict, so all three states are offered.
+    describe('fim verdict', () => {
+      const label = t.mappingFimCapable;
+
+      it('offers unknown, yes and no, with its own hint', async () => {
+        renderForm({ row: makeMapping({ capabilities: [] }) });
+        expect(screen.getByText(t.mappingFimCapableUnknownHint)).toBeInTheDocument();
+        fireEvent.mouseDown(screen.getByRole('combobox', { name: label }));
+        expect(
+          await screen.findByRole('option', { name: t.mappingCapabilityUnknown }),
+        ).toBeInTheDocument();
+        expect(screen.getByRole('option', { name: t.mappingCapabilityYes })).toBeInTheDocument();
+        expect(screen.getByRole('option', { name: t.mappingCapabilityNo })).toBeInTheDocument();
+      });
+
+      it('seeds from the row and sends nothing when untouched', async () => {
+        const { submitted } = renderForm({
+          row: makeMapping({ capabilities: [capRow('fim', 'yes')] }),
+        });
+        expect(screen.getByRole('combobox', { name: label })).toHaveTextContent(
+          t.mappingCapabilityYes,
+        );
+        await save();
+        await waitFor(() => expect(submitted).toHaveLength(1));
+        expect(submitted[0]).not.toHaveProperty('capability_verdicts');
+      });
+
+      it('saves the fim verdict when moved to yes', async () => {
+        const { submitted } = renderForm({ row: makeMapping({ capabilities: [] }) });
+        await pickOption(label, t.mappingCapabilityYes);
+        await save();
+        await waitFor(() => expect(submitted).toHaveLength(1));
+        expect(submitted[0].capability_verdicts).toEqual({ fim: 'yes' });
+      });
+    });
+
     // decision is the speech twin for System One decision models: yes is the
     // operator's override of the decision probe, and (decision, no) is reserved
     // for that probe, so no is shown only when it is already stored.

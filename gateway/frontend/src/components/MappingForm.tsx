@@ -395,6 +395,8 @@ export function MappingForm({
   );
   const [realtimeCapableSeed] = useState<CapabilityChoice>(() => capabilitySeed(row, 'realtime'));
   const [realtimeCapable, setRealtimeCapable] = useState<CapabilityChoice>(realtimeCapableSeed);
+  const [fimCapableSeed] = useState<CapabilityChoice>(() => capabilitySeed(row, 'fim'));
+  const [fimCapable, setFimCapable] = useState<CapabilityChoice>(fimCapableSeed);
   const [decisionCapableSeed] = useState<CapabilityChoice>(() => capabilitySeed(row, 'decision'));
   const [decisionCapable, setDecisionCapable] = useState<CapabilityChoice>(decisionCapableSeed);
   const decisionsRouteLabel = decisionsRouteText(row?.decisions_route, t);
@@ -558,6 +560,7 @@ export function MappingForm({
         seed: transcriptionStreamingSeed,
       },
       { capability: 'realtime', value: realtimeCapable, seed: realtimeCapableSeed },
+      { capability: 'fim', value: fimCapable, seed: fimCapableSeed },
       { capability: 'decision', value: decisionCapable, seed: decisionCapableSeed },
       {
         capability: 'decision_openai',
@@ -1022,6 +1025,21 @@ export function MappingForm({
           value={realtimeCapable}
           onChange={(e) => setRealtimeCapable(e.target.value as CapabilityChoice)}
           {...unknownHint(realtimeCapable, t.mappingRealtimeCapableUnknownHint)}
+        >
+          <option value="">{t.mappingCapabilityUnknown}</option>
+          <option value="yes">{t.mappingCapabilityYes}</option>
+          <option value="no">{t.mappingCapabilityNo}</option>
+        </SelectField>
+        {/* fim gates /v1/completions (ghost text). The Ollama /api/show probe derives it
+            for an agent-launched Ollama model; everywhere else it is operator-stated,
+            so all three states are offered. The server refuses yes on a kind that
+            cannot serve it (mapping.fim_unsupported_kind) and the form shows that error. */}
+        <SelectField
+          id="mapping-fim-capable"
+          label={t.mappingFimCapable}
+          value={fimCapable}
+          onChange={(e) => setFimCapable(e.target.value as CapabilityChoice)}
+          {...unknownHint(fimCapable, t.mappingFimCapableUnknownHint)}
         >
           <option value="">{t.mappingCapabilityUnknown}</option>
           <option value="yes">{t.mappingCapabilityYes}</option>

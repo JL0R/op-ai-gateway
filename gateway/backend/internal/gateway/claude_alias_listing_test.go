@@ -252,7 +252,7 @@ func TestOpenAIModelsAliasRowCarriesOriginalModelIDAndDisplayName(t *testing.T) 
 				t.Fatalf("display_name = %q is the alias id / an Anthropic-looking label, want the honest label", display)
 			}
 			// /v1/models also carries capabilities.reasoning.
-			requireCapabilityKeysUntouched(t, aliasID, alias, "reasoning")
+			requireCapabilityKeysUntouched(t, aliasID, alias, "reasoning", "fim")
 			if _, nested := alias["op_ai_gw"]; nested {
 				t.Fatalf("alias row must not nest its metadata under op_ai_gw: %v", alias)
 			}
