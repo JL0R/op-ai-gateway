@@ -14,7 +14,7 @@ demand). Everything below is runnable headlessly by a coding agent.
 | Tool | Version | Used for |
 |---|---|---|
 | Go | 1.26+ | `gateway/backend` (`op-ai-gateway`, declares go 1.25.0), `server-agent` (`op-ai-server-agent`, declares go 1.26) and `gateway-connect` (`op-ai-gateway-connect`, declares go 1.26) |
-| Node.js / npm | Node 26 (LTS) | `gateway/frontend` (React/TS/Vite) and `gateway/e2e` (Playwright) |
+| Node.js / npm | Node 26 (LTS) | `gateway/frontend` (React/TS/Vite), `gateway/e2e` (Playwright) and `vscode-extension` (the VS Code extension: TypeScript, esbuild, vitest, `vsce`) |
 | golangci-lint | v2 (pinned in CI, currently v2.15.0) | Go formatting (`fmt`, gofumpt-based) + linting, all three Go modules; CI pins Go 1.26 |
 | Docker | any recent | Deploy images, the Postgres test env, the local SonarQube server |
 | sonar-scanner | 8.0.1+ (optional) | The local SonarQube gate's native scanner, the default on arm64 hosts ([§7.3](#73-scanner-modes-docker-and-native)); `brew install sonar-scanner` |
@@ -229,6 +229,13 @@ reports success on a broken corpus is worse than no checker.
   `npm run build` (the type-checked build is the i18n de/en parity guard —
   `en: PortalMessages` fails to compile on a missing or excess key), and
   `npm test`.
+- **VS Code extension job** (`vscode-extension/`): `npm ci`,
+  `scripts/check-extension-version.sh` (the extension's `package.json` version
+  must equal `gateway-connect`'s `Version`, as the two ship together),
+  `npm run format:check`, `npm run lint`, `npm run build`, `npm test` and
+  `npm run package` (the VSIX). The package is not part of the Sonar scan or
+  the `make` lint and test targets
+  ([Building Block View §5.6](../05-building-block-view.md#56-level-2--vs-code-extension)).
 - **E2E runtime job**: installs the frontend and e2e dependencies and
   Chromium, warms the Go build cache for the gateway, the agent and the
   suite's stub server, and runs `npm run e2e:runtime`
@@ -400,9 +407,9 @@ reports success on a broken corpus is worse than no checker.
   such a change.
 
 > **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 24 Playwright
-> suites do not.** `.github/workflows/ci.yml` has seven jobs — `go`, `docs`,
-> `sonar-scripts`, `opencode-config-script`, `frontend`, `e2e-runtime` and
-> `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
+> suites do not.** `.github/workflows/ci.yml` has eight jobs — `go`, `docs`,
+> `sonar-scripts`, `opencode-config-script`, `frontend`, `vscode-extension`,
+> `e2e-runtime` and `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
 > agent-managed runtime, whose three-commit regression no gate once noticed —
 > issue #24); `e2e-rpc-cluster` runs `npm run e2e:rpc-cluster` alone (the only
 > proof of RPC cluster mode against real llama.cpp processes). Every **other**

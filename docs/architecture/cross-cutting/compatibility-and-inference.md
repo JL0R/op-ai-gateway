@@ -3703,7 +3703,7 @@ client lacks it answers `provider.unavailable`
 
 | Endpoint | Shape | Filtering |
 |---|---|---|
-| `GET /v1/models`, `/openai/v1/models` | OpenAI `{"object":"list","data":[{"id","object":"model","owned_by":"op-ai-gateway","capabilities":{"vision","image","image_edit","trained_for_tool_use"},"context_length"?,"original_model_id"?,"display_name"?}]}` — `context_length` is omitted when the window is unknown; `capabilities` is always present; `original_model_id` and `display_name` appear on a [generated Claude alias row](#91-generated-claude-model-aliases) only | `Portal.Models(token)`, kept to the rows whose `flavors` contain `openai` (`openAIModelDTOs`) — exactly the names `Portal.ModelsForFlavor(token, "openai")` lists |
+| `GET /v1/models`, `/openai/v1/models` | OpenAI `{"object":"list","data":[{"id","object":"model","owned_by":"op-ai-gateway","capabilities":{"vision","image","image_edit","trained_for_tool_use","reasoning"},"api","kind","native_api"?,"context_length"?,"reasoning"?,"original_model_id"?,"display_name"?}]}` — `context_length` is omitted when the window is unknown; `capabilities` is always present; `api`, `kind` and `native_api` are the [wire metadata](#97-wire-metadata-for-the-github-copilot-clients); `original_model_id` and `display_name` appear on a [generated Claude alias row](#91-generated-claude-model-aliases) only | `Portal.Models(token)`, kept to the rows whose `flavors` contain `openai` (`openAIModelDTOs`) — exactly the names `Portal.ModelsForFlavor(token, "openai")` lists. With `?flavors=all`, every row with the `openai` or the `anthropic` flavor except the generated Claude alias rows (`allChatFlavorDTOs`, §9.7) |
 | `GET /anthropic/v1/models` | Anthropic `{"data":[{"id","type":"model","display_name","created_at","original_model_id"?}]}` — `display_name` is the id, except on a generated Claude alias row, where it is the honest label and `original_model_id` is present | `Portal.Models(token)`, kept to the rows whose `flavors` contain `anthropic` (`anthropicModelDTOs`) — exactly the names `Portal.ModelsForFlavor(token, "anthropic")` lists |
 | `GET /api/v1/models`, `/openai/api/v1/models` | LM Studio v2 `{"models":[{"type":"llm","key","display_name","max_context_length","loaded_instances":[{"config":{"context_length"}}],"capabilities":{"vision","image","image_edit","trained_for_tool_use"},"original_model_id"?}]}` — `max_context_length` is always present; `original_model_id` appears on a generated Claude alias row only | the same `openAIModelDTOs` rows as `/v1/models`, so it lists exactly the same names |
 
@@ -3748,8 +3748,9 @@ generating images and editing images — plus `trained_for_tool_use`, the
 constant `true`, because the gateway tracks no per-model tool support (the one
 place it drops tools is a native `ollama` application, whose client sends no
 `tools` to `/api/chat`, tracked as issue #219). The same `capabilities` object
-is carried on `/v1/models` too, built by one shared helper so the two listings
-stay identical (issue #222); `vision` and `trained_for_tool_use` are the keys an
+is carried on `/v1/models` too, built by one shared helper (issue #222), where
+it adds `reasoning` (true when the model has reasoning levels, §9.2);
+`vision` and `trained_for_tool_use` are the keys an
 LM Studio client / opencode read, while `image` and `image_edit` are gateway
 extensions beyond those two keys
 ([ADR-045](../09-architecture-decisions.md#adr-045--a-model-listing-advertises-what-dispatch-serves-one-flavor-rule-read-from-the-spec)
@@ -5027,6 +5028,75 @@ one winning, the default family as the only one with a status line and warnings,
 effect on the popup (and the popup's return when `codex_model_switch_prompt` withholds it), and the promo message's precedence below a `limit-name` header. A client update can change any of them
 without notice; nothing in the gateway breaks, and the 429, `Retry-After`, `X-Should-Retry: false` and enforcement keep
 working. See [Risks & Technical Debt](../11-risks-and-technical-debt.md#111-operational-risks).
+
+### 9.7 Wire metadata for the GitHub Copilot clients
+
+The GitHub Copilot CLI, VS Code (Custom Endpoint or the OP AI Gateway extension)
+and the GitHub Copilot app declare each gateway model on one wire: Anthropic
+Messages, OpenAI Responses or Chat Completions
+([ADR-147](../09-architecture-decisions.md#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it)).
+A model sent on the wire the gateway forwards it on untranslated keeps
+everything (Claude thinking signatures, prompt caching, encrypted reasoning);
+on another wire the gateway translates and those are lost. `/v1/models`
+therefore names the wires on every entry, in both row sets:
+
+| Key | Values | Source (`internal/gateway/server.go`, `internal/portal/model_native_api.go`) |
+|---|---|---|
+| `api` | `messages`, `chat_completions`, `responses` | The endpoints that accept the name: `messages` for the `anthropic` flavor, `chat_completions` for the `openai` flavor, `responses` only when it is the native wire and the row has the `openai` flavor; the native wire moved first (`modelAPIs`). |
+| `native_api` | `messages`, `responses`, `chat_completions` | `ModelDTO.NativeAPI`, emitted only when it is also in `api`. |
+| `kind` | `chat`, `embedding`, `rerank`, `transcription`, `speech`, `image`, `decision` | The first specialised capability of the row, else `chat` (`modelKind`). Every row carries `api` and `native_api` whatever its kind (an image-only local model reports `chat_completions`), so clients filter on `kind`. |
+| `capabilities.reasoning` | boolean | True when the row has reasoning levels (§9.2). |
+
+**The native wire comes from the dispatch target, not from the served
+flavors.** The served flavors are `{openai, anthropic}` for almost every vendor
+row, because the gateway translates between them, and `openai` does not tell
+Responses from Chat Completions. Per backend:
+
+- a local application: `messages` when its `messages_mode` is `passthrough`
+  (the body is relayed raw), else `responses` when its `responses_mode` is, else
+  `chat_completions`, the wire every other request is translated to
+  (`applicationNativeAPI`);
+- a vendor account (`vendorNativeAPI`): Anthropic (API key or subscription)
+  `messages`, OpenAI (API key or ChatGPT subscription) `responses`, native Gemini
+  and the OpenAI-compatible presets `chat_completions` (their targets are
+  translate-only), a GitHub Copilot row the wire of its first chat endpoint
+  (`routing.CopilotChatWire`, the rule its dispatch target is built from), and
+  none for a Copilot row without a chat endpoint or an unknown vendor.
+
+`modelsResponse` collects the wires of every backend a name can reach: each
+offering mapping's application, for a group the union of its offerable
+members' local wires, a vendor model of the same name (the resolver picks per
+request), and for an alias its target's. `foldNativeAPI` sets the name's
+`native_api` only when all of them agree and none is unknown. The wires are
+collected before hidden and locked models are suppressed, so a local model
+hidden from the caller that shares a vendor model's name still counts and can
+leave the name without a native wire. The field gates nothing.
+
+**Without `native_api` a client sends on `chat_completions`** when `api`
+offers it (the gateway translates for every backend), else on the first `api`
+entry (an anthropic-only row gets `messages`); a row with no known wire goes on
+Chat Completions and the client warns once per fetch. A mixed name therefore
+loses thinking and caching, nothing else.
+
+**`?flavors=all` is the Copilot clients' row set.** The default listing keeps
+its `openai` rows, because opencode and the Codex catalog must not see
+anthropic-only names. `?flavors=all` (`allChatFlavorDTOs`) lists every row with
+the `openai` or the `anthropic` flavor and leaves out the generated Claude
+alias rows (`original_model_id`), so no model appears twice in a Copilot
+picker; any other value keeps the default. Both readers,
+`gateway-connect`'s `internal/copilotcat` and the extension's
+`gatewayClient.ts`, keep `kind: chat` rows (a row without `kind`, from an older
+gateway, counts as chat) and skip repeated ids.
+
+**Conformance.** `copilot_cli_conformance_test.go` replays the request bodies
+Copilot CLI 1.0.125 sends on its tool-result turn (recorded per wire under
+`testdata/copilot_cli/`) through the gateway's path for each wire to a
+streaming upstream on the matching native wire: the gateway answers 200 with
+an event stream, and the tool definitions and the tool result reach the
+upstream unchanged in substance. The Copilot clients' Responses requests are
+stateless: VS Code's Custom Endpoint is configured with
+`statefulResponses: false`, and the extension sends `store: false` and no
+`previous_response_id`.
 
 ## 10. Request bodies and size limits
 

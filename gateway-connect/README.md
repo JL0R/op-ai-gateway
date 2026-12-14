@@ -3,12 +3,17 @@
 > Teil von **OnPrem AI Gateway** (OP AI Gateway).
 
 `gateway-connect` verbindet die Programme auf dem eigenen Rechner mit dem
-Gateway: **Claude Desktop**, **Claude Code im Terminal** und **Codex** (App und
-CLI). Das Programm
+Gateway: **Claude Desktop**, **Claude Code im Terminal**, **Codex** (App und
+CLI), die **GitHub Copilot CLI**, **VS Code** (GitHub Copilot Chat) und die
+**GitHub Copilot App**. Das Programm
 
 - richtet die Verbindung ein (Gateway-Adresse, Token, Modellliste),
-- schaltet zwischen Gateway und normalem Account um (Claude bzw. OpenAI) und
+- schaltet zwischen Gateway und normalem Account um (Claude, OpenAI bzw.
+  GitHub Copilot) und
 - aktualisiert später die Modellliste.
+
+Die Copilot App richtet es nicht selbst ein: Es gibt die Werte aus, die dort
+von Hand einzutragen sind (siehe [GitHub Copilot App](#github-copilot-app)).
 
 Es ist ein einzelnes Programm ohne Installation und ohne Python. Die
 Gateway-Adresse muss nicht getippt werden: Sie steht in der Datei
@@ -30,6 +35,13 @@ Gateway-Adresse muss nicht getippt werden: Sie steht in der Datei
 - Für Codex: das Gateway muss die **Responses-API** und `/v1/models` anbieten
   und eine ausreichend neue Codex-Programmdatei vorhanden sein (siehe
   [Codex-Programmdatei und Version](#codex-programmdatei-und-version)).
+- Für die GitHub Copilot CLI: für den Offline-Wrapper muss `copilot` im
+  `PATH` liegen (geprüft mit Version 1.0.125).
+- Für VS Code: VS Code einmal gestartet (das Benutzerverzeichnis muss
+  existieren; geprüft mit VS Code 1.150). Für den Extension-Modus zusätzlich
+  der Befehl `code` (in VS Code über die Befehlspalette „Shell Command:
+  Install 'code' command in PATH“) und ein Gateway, das die Erweiterung
+  anbietet (siehe [VS Code](#vs-code-github-copilot-chat)).
 
 ## Herunterladen
 
@@ -126,7 +138,8 @@ Das Programm prüft den Token vor dem Schreiben am Gateway. Meldet das Gateway
 wird erneut abgefragt; es wird nichts geändert.
 
 **Vor dem Anwenden das jeweilige Programm vollständig beenden** (Claude
-Desktop, Claude Code, Codex). Danach neu starten.
+Desktop, Claude Code, Codex, Copilot CLI). Danach neu starten. VS Code darf
+laufen; danach neu starten oder das Fenster neu laden.
 
 ### Woher die Gateway-Adresse kommt
 
@@ -155,6 +168,9 @@ gateway-connect --version | --help
 | Claude Desktop | `claude-desktop` |
 | Claude Code (Terminal) | `claude-code` |
 | Codex (App und CLI) | `codex` |
+| GitHub Copilot CLI | `copilot-cli` |
+| VS Code (GitHub Copilot Chat) | `vscode` |
+| GitHub Copilot App | `copilot-app` (nur `setup`) |
 
 | Aktion | Bedeutung |
 |---|---|
@@ -182,9 +198,17 @@ Optionen je Anwendung (vollständige Liste: `gateway-connect --help`):
 | `claude-desktop` | `--config-library`, `--desktop-config` (nur `update`), `--manifest`, `--backup-dir`, `--auth-scheme` (nur `setup`) |
 | `claude-code` | `--settings`, `--backup-dir`, `--auth-scheme` (nur `setup`), `--from-desktop` (nur `setup`), `--desktop-config`, `--config-library` (beide nur mit `--from-desktop`) |
 | `codex` | `--codex-home`, `--codex`, `--provider`, `--model` (nur `setup`), `--output` (nur `update`) |
+| `copilot-cli` | `--copilot-home`, `--providers-file`, `--backup-dir`, `--offline wrapper\|warn` (nur `setup`) |
+| `vscode` | `--mode byok\|extension` (nur `setup`), `--user-dir`, `--flavor stable\|insiders`, `--backup-dir` |
+| `copilot-app` | keine |
 
 `--auth-scheme` ist `bearer` (Standard, richtig für dieses Gateway) oder
-`x-api-key` (für andere Gateways).
+`x-api-key` (für andere Gateways). Die Copilot-Programme senden den Token
+immer als `Authorization: Bearer`.
+
+Fehlt bei `setup` die Wahl `--offline` (Copilot CLI) bzw. `--mode` (VS Code),
+fragt das Programm sie vor Adresse und Token im Menü ab; ohne interaktives
+Terminal bricht es mit dem Namen der fehlenden Option ab.
 
 ## Was wird wohin geschrieben?
 
@@ -270,6 +294,121 @@ im Gateway hat ein Modell nach `gateway-connect codex update` keine. Wer für
 Qwen 3.8 weiter `xhigh` als Standard möchte, setzt am Mapping im Gateway
 „Stufen festlegen“ mit der Standard-Stufe „Sehr hoch“.
 
+### GitHub Copilot CLI
+
+| Datei | Inhalt |
+|---|---|
+| `providers.json` im Copilot-Verzeichnis (`$COPILOT_HOME`, sonst `~/.copilot`; `$COPILOT_PROVIDERS_CONFIG` bzw. `--providers-file` überschreiben den Pfad) | je Protokoll ein Provider (`op-ai-gateway-messages`, `op-ai-gateway-responses`, `op-ai-gateway-chat`) mit Adresse und Token, dazu je Chat-Modell ein Eintrag |
+| `<Copilot-Verzeichnis>/bin/copilot` (Windows: `copilot.cmd`) | nur im Modus `wrapper`: kleiner Starter, der `COPILOT_OFFLINE=true` setzt und die echte Copilot CLI startet; enthält keinen Token |
+| `gateway-switch-state.json` im Copilot-Verzeichnis | gewählter Offline-Modus, Pfad der echten CLI, nach `off` die Gateway-Einträge (mit Token) |
+
+Das Gateway sagt je Modell, über welches Protokoll es ohne Übersetzung
+läuft (Anthropic Messages, OpenAI Responses oder Chat Completions); jedes
+Modell wird über dieses Protokoll angebunden. Kennt das Gateway keines, läuft
+das Modell über Chat Completions (das Gateway übersetzt dann). Eigene
+Provider und Modelle in der `providers.json` bleiben erhalten. In der CLI
+heißen die Modelle `<Provider>/<Modell-ID>`, z. B.
+`--model op-ai-gateway-messages/claude-sonnet`; `/model` listet sie.
+
+**Nur über das Gateway.** Die Copilot CLI hat keine dauerhafte Einstellung,
+die sie von GitHub fernhält; das leistet nur die Umgebungsvariable
+`COPILOT_OFFLINE=true`. `setup` fragt deshalb (oder `--offline`):
+
+- `wrapper`: `gateway-connect` legt den Starter `<Copilot-Verzeichnis>/bin/copilot`
+  an. Er wirkt nur, wenn dieses Verzeichnis im `PATH` **vor** der echten
+  Copilot CLI liegt. Ist das noch nicht so, gibt `setup` die Zeile aus, die
+  man einmal in die Shell-Startdatei (z. B. `~/.zshrc`) einträgt bzw. unter
+  Windows einmal in PowerShell ausführt.
+- `warn`: Es wird kein Starter angelegt; `setup` gibt die Zeile
+  `export COPILOT_OFFLINE=true` (Windows: `setx COPILOT_OFFLINE true`) aus,
+  die man selbst setzt.
+
+`gateway-connect` ändert keine Shell-Startdateien. Solange das Gateway aktiv
+ist, warnt `status`, wenn der Starter fehlt oder im `PATH` hinter der echten
+CLI liegt, wenn die echte CLI verschwunden ist, wenn im Modus `warn`
+`COPILOT_OFFLINE=true` fehlt und wenn `GH_TOKEN`, `GITHUB_TOKEN` oder
+`COPILOT_GITHUB_TOKEN` gesetzt sind (damit meldet sich die CLI ohne
+Offline-Modus bei GitHub an). Wer die echte CLI über ihren vollen Pfad
+startet, umgeht den Starter.
+
+Der Windows-Starter (`copilot.cmd`) ruft die per npm installierte CLI mit
+`call` auf. Dabei ersetzt Windows `%VARIABLE%` in den Argumenten ein zweites
+Mal und verdoppelt `^` in Argumenten mit Anführungszeichen; solche Argumente
+kommen verändert bei der CLI an. Unter Windows steht außerdem der
+System-`PATH` vor dem des Benutzers: Eine systemweit installierte Copilot CLI
+bleibt dann vor dem Starter (`status` warnt).
+
+`update` lädt die Modellliste mit der gespeicherten Adresse und dem
+gespeicherten Token neu.
+
+### VS Code (GitHub Copilot Chat)
+
+VS Code wird in einer von zwei Betriebsarten angebunden; `setup` fragt (oder
+`--mode`). Ein erneutes `setup` mit der anderen Betriebsart wechselt; es ist
+immer nur eine aktiv, damit kein Modell doppelt erscheint.
+
+- **BYOK** (`--mode byok`): Copilot Chat spricht das Gateway selbst über
+  einen „Custom Endpoint“ an. `gateway-connect` trägt die Gruppe
+  **OP AI Gateway** mit allen Chat-Modellen in die `chatLanguageModels.json`
+  ein, jedes Modell mit dem Protokoll, über das das Gateway es ohne
+  Übersetzung bedient. VS Code nimmt den Schlüssel einer solchen Gruppe nur
+  aus seinem eigenen Geheimspeicher an; `gateway-connect` schreibt ihn daher
+  **nicht**. Den Token einmal in VS Code eintragen: Befehl
+  **„Chat: Sprachmodelle verwalten“ → OP AI Gateway → API-Schlüssel**.
+  `status` warnt, solange er fehlt. `update` fragt den Token jedes Mal ab, um
+  die Modellliste zu lesen, und speichert ihn nirgends.
+- **Extension** (`--mode extension`): `gateway-connect` lädt die
+  Erweiterung **OP AI Gateway** mit dem Token vom Gateway, prüft sie gegen
+  die SHA-256-Prüfsumme des Gateways und installiert sie mit
+  `code --install-extension`. Den Token übergibt es in einer einmaligen,
+  privaten Übergabedatei, die die Erweiterung beim nächsten Start in den
+  Geheimspeicher von VS Code übernimmt und löscht (`status` zeigt
+  „Token liegt bereit …“, solange das nicht geschehen ist). Danach hält die
+  Erweiterung ihre Modellliste und sich selbst aktuell (Abschalten über die
+  Einstellung `opAiGateway.autoUpdate`); `update` hat in diesem Modus nichts
+  zu tun. Bietet das Gateway keine Erweiterung an (die Agents wurden nicht
+  mit `BUILD_AGENTS` gebaut), bricht `setup` ab; dann `--mode byok`
+  verwenden. Mehr zur Erweiterung: [`vscode-extension/README.md`](../vscode-extension/README.md).
+
+| Datei | Inhalt |
+|---|---|
+| `chatLanguageModels.json` im VS-Code-Benutzerverzeichnis | nur BYOK: Gruppe „OP AI Gateway“ mit Modellen und Adressen, **ohne** Token |
+| `settings.json` im VS-Code-Benutzerverzeichnis | `chat.agentHost.byokModels.enabled`, `chat.byokUtilityModelDefault`, `chat.utilityModel`, `chat.utilitySmallModel` (Hilfsanfragen gehen an ein Gateway-Modell) |
+| `globalStorage/op-ai-gateway.op-ai-gateway/handoff.json` im Benutzerverzeichnis | nur Extension: Übergabedatei mit Adresse und Token (0600), wird nie gesichert und von der Erweiterung gelöscht |
+| `op-ai-gateway/gateway-switch-state.json` im Benutzerverzeichnis | Betriebsart, die vorherigen Werte der vier Einstellungen, eine gespeicherte Gruppe; **kein** Token |
+
+Das Benutzerverzeichnis ist unter macOS
+`~/Library/Application Support/Code/User`, unter Linux `~/.config/Code/User`,
+unter Windows `%APPDATA%\Code\User` (Insiders: `Code - Insiders`, mit
+`--flavor insiders`); `--user-dir` gibt es direkt an. Beide JSON-Dateien
+dürfen Kommentare enthalten; sie und alle anderen Einträge bleiben erhalten.
+
+**Einmalig in VS Code von GitHub Copilot abmelden.** VS Code hat keine
+Einstellung, die nur die Copilot-eigenen Modelle ausblendet; angemeldet
+bleiben sie nutzbar und laufen am Gateway vorbei. Nach `setup` bzw. `on`
+deshalb einmal über das Konten-Menü (Personensymbol unten links) von GitHub
+Copilot abmelden. Copilot Chat funktioniert mit den Gateway-Modellen ohne
+GitHub-Anmeldung. Im Extension-Modus zeigt die Erweiterung eine Warnung in
+der Statusleiste, solange Copilot-Modelle nutzbar sind; im BYOK-Modus gibt
+es diese Prüfung nicht.
+
+### GitHub Copilot App
+
+Wo die Copilot App ihre Provider-Einstellungen ablegt, ist nicht
+dokumentiert; `gateway-connect` schreibt dort deshalb nichts.
+`gateway-connect copilot-app setup` prüft den Token am Gateway und gibt je
+Protokoll aus, was in der App unter **Einstellungen → Model providers**
+einzutragen ist: Provider-Typ, Basis-URL und Modell-IDs. Den Gateway-Token
+dort als API-Schlüssel eintragen (er wird nicht angezeigt; die App legt ihn
+im Schlüsselspeicher des Systems ab). `status` kann die App nicht prüfen und
+meldet „nicht eingerichtet“ mit dem Hinweis auf die Einrichtung von Hand.
+`on`, `off` und `update` gibt es für die App nicht; nach Änderungen am
+Gateway `setup` erneut ausführen und die Werte abgleichen.
+
+Die Copilot App verlangt eine GitHub-Anmeldung, und GitHubs eigene Modelle
+bleiben dort auswählbar: Dass sie nur über das Gateway läuft, lässt sich in
+der App **nicht erzwingen**.
+
 ## Sicherungen und Wiederherstellung
 
 Vor jeder Änderung entsteht eine **private Sicherung** (Rechte nur für den
@@ -281,10 +420,13 @@ Sicherung.
 | Claude Desktop | `~/.claude/backups` (`--backup-dir`) | `desktop-gateway-setup-…`, `desktop-gateway-switch-…` |
 | Claude Code | `backups` neben der `settings.json` (`--backup-dir`) | `cli-gateway-setup-…`, `cli-gateway-switch-…` |
 | Codex | `backups` im Codex-Verzeichnis (`setup`, `on`, `off`); bei `update` `backups` neben dem Katalog | `gateway-setup-…`; `update`: `model-catalog-sync-…` |
+| Copilot CLI | `backups` neben der `providers.json` (`--backup-dir`) | `copilot-cli-setup-…`, `copilot-cli-switch-…`, `copilot-cli-update-…` |
+| VS Code | `op-ai-gateway/backups` im VS-Code-Benutzerverzeichnis (`--backup-dir`) | `vscode-setup-…`, `vscode-switch-…`, `vscode-update-…` |
 
 In jedem Sicherungsordner nennt eine Beschreibungsdatei die Originaldateien:
-`state.json` bei Claude Desktop und Claude Code, `restore-info.json` bei
-Codex. Zum
+`state.json` bei Claude Desktop, Claude Code, Copilot CLI und VS Code,
+`restore-info.json` bei Codex. Die Übergabedatei des VS-Code-Extension-Modus
+wird bewusst nicht gesichert (sie enthält den Token). Zum
 Wiederherstellen das Programm beenden und die gesicherten Dateien an ihren
 ursprünglichen Ort zurückkopieren. Schlägt eine Änderung mitten im Schreiben
 fehl, macht das Programm sie selbst rückgängig.
@@ -293,7 +435,8 @@ fehl, macht das Programm sie selbst rückgängig.
 
 `off` schaltet auf den normalen Account zurück, `on` aktiviert das
 gespeicherte Gateway wieder. Beides **fragt das Gateway nicht** und braucht
-keinen Token. Claude Desktop und Claude Code schalten unabhängig voneinander.
+keinen Token; einzige Ausnahme ist `vscode on` im Extension-Modus (siehe
+unten). Claude Desktop und Claude Code schalten unabhängig voneinander.
 
 - **Claude Desktop**: wählt das normale Claude-Konto bzw. wieder das
   Gateway-Profil aus.
@@ -303,6 +446,24 @@ keinen Token. Claude Desktop und Claude Code schalten unabhängig voneinander.
   aus der `settings.json` und stellt die früheren Werte des normalen Accounts
   her (nicht vorhandene Schlüssel werden entfernt); `on` kehrt das um.
   Alles andere in der `settings.json` bleibt unberührt.
+- **Copilot CLI**: `off` nimmt die Gateway-Provider und -Modelle aus der
+  `providers.json` (sie bleiben samt Token in der
+  `gateway-switch-state.json`) und entfernt den Starter; die CLI nutzt dann
+  wieder GitHub Copilot. `on` stellt beides wieder her. Eine
+  Mischung aus Gateway-Modellen und GitHub gibt es nicht. Wer
+  `COPILOT_OFFLINE=true` selbst gesetzt hat, muss es für GitHub Copilot
+  wieder entfernen (`off` weist darauf hin).
+- **VS Code**: `off` setzt die vier Einstellungen auf ihre früheren Werte
+  zurück, soweit sie noch den von `gateway-connect` gesetzten Wert haben, und
+  nimmt im BYOK-Modus die Gruppe aus der `chatLanguageModels.json` (der
+  Verweis auf VS Codes gespeicherten Schlüssel bleibt in der
+  `gateway-switch-state.json`, nach `on` gilt er wieder). Im Extension-Modus
+  **deinstalliert** `off` die Erweiterung (der Befehl `code` kann sie nicht
+  nur deaktivieren); `on` lädt und installiert sie deshalb neu vom Gateway
+  und fragt dafür den Token ab. Für GitHub Copilot danach in VS Code wieder
+  bei GitHub anmelden.
+- **Copilot App**: kein `on`/`off`; die Provider in der App selbst entfernen
+  oder hinzufügen.
 
 Ist ein Gateway gerade ausgeschaltet, stellt `setup` zuerst den aktuellen
 Zustand wieder her und übernimmt ihn als neuen „Normalzustand“ des
@@ -322,6 +483,17 @@ nicht in Repositories einchecken:
   dieselben privaten Rechte wie die `settings.json` und gilt für die
   Weitergabe genauso als vertraulich.
 - Codex: `config.toml` (der Token steht dort lokal) und ihre Sicherungen.
+- Copilot CLI: `providers.json` (Token im Klartext, Rechte nur für den
+  Benutzer), ihre Sicherungen und die `gateway-switch-state.json` im
+  Copilot-Verzeichnis (nach `off` steht der Token nur noch dort).
+- VS Code: Im BYOK-Modus liegt der Token nur im Geheimspeicher von VS Code;
+  `gateway-connect` schreibt ihn in keine Datei. Im Extension-Modus liegt er
+  bis zum nächsten Start von VS Code in der Übergabedatei `handoff.json`
+  (Rechte nur für den Benutzer, ohne Sicherung), danach nur im
+  Geheimspeicher. Die Befehle „OP AI Gateway: Sign in“ und „Sign out“ der
+  Erweiterung setzen bzw. entfernen ihn dort.
+- Copilot App: Der Token liegt im Schlüsselspeicher des Systems, den die App
+  verwaltet; `gateway-connect` gibt ihn nicht aus.
 - Die heruntergeladene `gateway-connect.json` enthält **keinen** Token und
   darf weitergegeben werden.
 
@@ -367,11 +539,15 @@ angeben.
 
 ## Hinweise
 
-- Das Programm schreibt keine Anmeldedaten des Claude- oder OpenAI-Accounts
-  (kein `auth.json`, kein Schlüsselbund) und legt keinen Hintergrunddienst an.
+- Das Programm schreibt keine Anmeldedaten des Claude-, OpenAI- oder
+  GitHub-Accounts (kein `auth.json`, kein Schlüsselbund), meldet bei GitHub
+  weder an noch ab und legt keinen Hintergrunddienst an.
 - Die Konfigurationsformate der Clients ändern sich mit deren Versionen. Falls
   nach einem App-Update etwas nicht mehr funktioniert, `gateway-connect update`
   bzw. `setup` erneut ausführen; bei Problemen die Version von
   `gateway-connect --version` und des Clients angeben.
 - Ein nativer Test unter Windows fand bisher nicht statt; die Windows-Pfade
-  sind per Test mit nachgebildeter Umgebung abgedeckt.
+  sind per Test mit nachgebildeter Umgebung abgedeckt. Das gilt auch für den
+  Copilot-CLI-Starter `copilot.cmd` und den Aufruf von `code.cmd`.
+- Für die Copilot-Programme empfiehlt sich je Programm ein eigener API-Token:
+  Das Gateway ordnet die Nutzung dem Token zu.

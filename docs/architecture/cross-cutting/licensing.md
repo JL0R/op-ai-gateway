@@ -10,6 +10,7 @@ OnPrem AI Gateway is free software licensed under the **GNU Affero General Publi
 | Gateway backend (Go module `op-ai-gateway`) | `gateway/backend/LICENSE` |
 | Frontend (npm package `op-ai-gateway-portal`) | `gateway/frontend/LICENSE` |
 | Server-Agent (Go module `op-ai-server-agent`) | `server-agent/LICENSE` |
+| VS Code extension (npm package `op-ai-gateway`) | `vscode-extension/LICENSE` (also packaged into the VSIX) |
 
 Every shipped module carries its own copy of the license text at its root, in addition to the repository-wide copy, so each part is independently and unambiguously AGPL-3.0-only even if extracted on its own.
 
