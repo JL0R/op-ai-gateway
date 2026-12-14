@@ -1737,7 +1737,7 @@ The code is `internal/routing/vendor_copilot.go`.
 | `/v1/images/generations`, `/v1/images/edits` | the images endpoint the row lists | **passthrough** relay (OpenAI-compatible client, no path prefix); an edit is served only by a row that lists `/v1/images/edits` |
 
 A chat row's native wire is the first of Messages, Responses and Chat Completions it
-lists (`copilotChatWire`), the one rule the resolver and the listing share. A row with
+lists (`CopilotChatWire`), the one rule the resolver and the listing share. A row with
 no servable endpoint serves nothing and is not listed. Every Copilot target carries
 `Subscription = true`, `Vendor = github_copilot`, the account id, no `APIToken`, no
 masquerade, the static Copilot headers below and **no endpoint**: the host is the

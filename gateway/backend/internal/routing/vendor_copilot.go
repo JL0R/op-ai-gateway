@@ -140,14 +140,16 @@ func copilotHasDecisionEndpoint(m VendorAccountModel) bool {
 }
 
 func copilotHasChatEndpoint(m VendorAccountModel) bool {
-	return copilotChatWire(m) != ""
+	return CopilotChatWire(m) != ""
 }
 
-// copilotChatWire is the native chat wire of a Copilot model row: Messages,
+// CopilotChatWire is the native chat wire of a Copilot model row: Messages,
 // else Responses, else Chat Completions, and "" for a row with none. It is the
 // one rule both copilotHasChatEndpoint (the listing) and copilotChatTarget (the
 // resolver) read, so the two cannot disagree on whether a row serves chat.
-func copilotChatWire(m VendorAccountModel) string {
+// Exported for the portal listing's native wire (portal.vendorNativeAPI), so
+// the wire a listed Copilot row advertises is the one it is dispatched on.
+func CopilotChatWire(m VendorAccountModel) string {
 	for _, ep := range []string{CopilotEndpointMessages, CopilotEndpointResponses, CopilotEndpointChat} {
 		if slices.Contains(m.Endpoints, ep) {
 			return ep
@@ -162,11 +164,11 @@ func copilotChatWire(m VendorAccountModel) string {
 // Chat Completions. The inbound dialect equal to the native wire is relayed by
 // passthrough, any other is translated. The target has no Endpoint: the host
 // is the account's, substituted at dispatch. ok is false for a row with no
-// chat endpoint (copilotChatWire, the rule the listing shares).
+// chat endpoint (CopilotChatWire, the rule the listing shares).
 func copilotChatTarget(acc VendorAccount, m VendorAccountModel, model, apiFlavor, fineFlavor string) (Target, bool) {
 	t := copilotCommonTarget(acc, m, model, apiFlavor)
 	t.APIFlavors = []string{APIFlavorOpenAI, APIFlavorAnthropic}
-	switch copilotChatWire(m) {
+	switch CopilotChatWire(m) {
 	case CopilotEndpointMessages:
 		t.Provider = ProviderVendorAnthropic
 		if fineFlavor == inference.APIFlavorAnthropicMessages {

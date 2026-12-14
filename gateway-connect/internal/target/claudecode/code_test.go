@@ -744,7 +744,7 @@ func TestStatusReflectsSettings(t *testing.T) {
 	r := newRig(t)
 	tg := New()
 	missing := r.opts("settings", filepath.Join(r.root, "nowhere", "settings.json"))
-	if st := tg.Status(context.Background(), r.env, missing); st != (target.Status{}) {
+	if st := tg.Status(context.Background(), r.env, missing); !reflect.DeepEqual(st, target.Status{}) {
 		t.Fatalf("missing dir: %+v", st)
 	}
 	if st := tg.Status(context.Background(), r.env, r.opts()); !st.Installed || st.Configured || st.Active {

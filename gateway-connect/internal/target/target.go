@@ -66,10 +66,13 @@ type FlagSpec struct {
 	Bool bool
 }
 
-// Status describes the current state of a target.
+// Status describes the current state of a target. Warnings name
+// conditions that undermine the active configuration; they never contain
+// a secret.
 type Status struct {
 	Installed, Configured, Active bool
 	Detail                        string
+	Warnings                      []string
 }
 
 // Result reports what an action did.
@@ -99,4 +102,37 @@ type Target interface {
 // user types a secret. It must not contact the gateway or write anything.
 type Preflighter interface {
 	PreflightSetup(ctx context.Context, env Env, rawURL string, o Options) error
+}
+
+// ChoiceOption is one answer to a SetupChoice: Value is the flag value,
+// Label the menu text.
+type ChoiceOption struct{ Value, Label string }
+
+// SetupChoice is a decision setup needs from the user; Flag names the
+// target flag that answers it on the command line.
+type SetupChoice struct {
+	Flag, Title string
+	Options     []ChoiceOption
+}
+
+// SetupChooser is implemented by targets whose setup needs choices. The
+// CLI asks every choice whose flag is absent before the URL and token
+// prompts; without an interactive terminal it fails naming the flag.
+type SetupChooser interface {
+	SetupChoices(env Env, o Options) []SetupChoice
+}
+
+// TokenActor is implemented by targets that need the gateway token for an
+// action other than setup because they never store it (VS Code BYOK leaves
+// it in VS Code's own secret storage). NeedsCredentials(a, o) says the
+// action may need the token; for on, off or update the CLI then asks
+// NeedsToken, which can read the target's stored state. When it reports
+// true the CLI prompts for the token (asking again on a rejected one) and
+// calls RunWithToken; when false it calls Switch or Update as usual.
+type TokenActor interface {
+	// NeedsToken reports whether the action needs the token now; an error
+	// rejects the action before any prompt. It must not contact the
+	// gateway or write anything.
+	NeedsToken(ctx context.Context, env Env, a Action, o Options) (bool, error)
+	RunWithToken(ctx context.Context, env Env, a Action, token string, o Options) (Result, error)
 }

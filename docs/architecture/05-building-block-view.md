@@ -16,6 +16,7 @@ flowchart TB
     end
     agent["Server-Agent<br/>op-ai-server-agent (Go)"]
     connect["gateway-connect<br/>op-ai-gateway-connect (Go)"]
+    vsext["VS Code extension<br/>op-ai-gateway (TypeScript)"]
     ai["AI server<br/>Ollama / llama.cpp / vLLM"]
 
     client --> nginx
@@ -26,6 +27,8 @@ flowchart TB
     gw <-->|"dispatch + telemetry"| agent
     agent --> ai
     connect -->|"GET /v1/models, /anthropic/v1/models"| nginx
+    connect -->|"installs (Extension mode)"| vsext
+    vsext -->|"/v1/models, inference, VSIX self-update"| nginx
     gw -->|"or direct dispatch"| ai
 ```
 
@@ -35,7 +38,8 @@ flowchart TB
 | **Portal SPA** | React 19 + TypeScript + Vite + MUI | Administration, server/model management, analytics, chat playground. Served under `/portal/`. |
 | **nginx (frontend image)** | nginx | Serves the built SPA and reverse-proxies backend paths (path-split mirrors the Vite dev proxy). |
 | **Server-Agent** | Go (`op-ai-server-agent`) | Host/GPU/power/temperature/hardware telemetry; optional mesh-TLS proxy in front of the AI server. Imports nothing from the gateway. |
-| **gateway-connect** | Go (`op-ai-gateway-connect`) | Client-side setup program run on a colleague's workstation: connects Claude Desktop, Claude Code and Codex to the gateway. Imports nothing from the gateway; downloaded from the portal ([§5.5](#55-level-2--gateway-connect-components)). |
+| **gateway-connect** | Go (`op-ai-gateway-connect`) | Client-side setup program run on a colleague's workstation: connects Claude Desktop, Claude Code, Codex, the GitHub Copilot CLI, VS Code (GitHub Copilot Chat) and the GitHub Copilot app to the gateway. Imports nothing from the gateway; downloaded from the portal ([§5.5](#55-level-2--gateway-connect-components)). |
+| **VS Code extension** | TypeScript (`vscode-extension/`, npm package `op-ai-gateway`) | Language-model chat provider "OP AI Gateway" for GitHub Copilot Chat in VS Code; installed by `gateway-connect` in Extension mode and served as a VSIX by the gateway ([§5.6](#56-level-2--vs-code-extension)). |
 | **Store** | PostgreSQL / SQLite (memory for dev) | All persistent state, behind one dialect seam. |
 
 ## 5.2 Level 2 — Gateway backend components
@@ -390,8 +394,8 @@ The package name shadows the standard library's `runtime`, so importers alias it
 ## 5.5 Level 2 — gateway-connect components
 
 `gateway-connect/` is the third Go module (`op-ai-gateway-connect`, go 1.26,
-`CGO_ENABLED=0`, dependencies `golang.org/x/term`, `x/text`, `x/net` (IDNA)
-and the indirect `x/sys`). It
+`CGO_ENABLED=0`, dependencies `golang.org/x/term`, `x/text`, `x/net` (IDNA),
+`github.com/tailscale/hujson` (JSONC, BSD-3-Clause) and the indirect `x/sys`). It
 imports nothing from the gateway or the agent and replaces the former Python
 setup scripts. One generic binary per OS/architecture is configured by a
 separate, downloaded `gateway-connect.json`
@@ -405,19 +409,58 @@ registry line in `main.go`.
 | `internal/cli` | Flag parsing, the interactive menu, `status` and the `<target> <action>` dispatch. Global flags `--url --config --timeout --dry-run`; target flags are declared per target. |
 | `internal/connectcfg` | Locates and parses `gateway-connect.json` (`--config` → next to the resolved executable → current directory) and resolves the URL (`--url` → file → prompt). The file is untrusted input. |
 | `internal/gwurl` | URL normalisation and validation: HTTPS, or HTTP on loopback only; no userinfo, query or fragment. |
-| `internal/gatewayapi` | HTTP client for `/v1/models` and `/anthropic/v1/models` (bearer or `x-api-key`, timeout, **no redirects**); maps 401/403 to the "token rejected" error. `FlavorOpenAI` serves the Codex catalog. |
+| `internal/gatewayapi` | HTTP client for `/v1/models` and `/anthropic/v1/models` (bearer or `x-api-key`, timeout, **no redirects**); maps 401/403 to the "token rejected" error. `FlavorOpenAI` serves the Codex catalog. `Get` downloads with the same token, redirect and error handling and a size limit (the VS Code extension's manifest and VSIX). |
 | `internal/prompt` | Masked token input (raw terminal; one `*` per character; aborts when raw mode is unavailable instead of echoing), menu and yes/no prompts. |
-| `internal/fsx` | Private atomic writes (0600; Windows ACL through `icacls`), snapshot comparison with a per-write concurrent-edit re-check, backup directories with a description file named by the caller (`state.json` for the Claude targets, `restore-info.json` for Codex), rollback. |
+| `internal/fsx` | Private atomic writes (0600; Windows ACL through `icacls`), snapshot comparison with a per-write concurrent-edit re-check, backup directories with a description file named by the caller (`state.json` for the Claude, Copilot CLI and VS Code targets, `restore-info.json` for Codex), rollback. A `Change` can set `Mode` (a non-secret file that must stay executable, the Copilot CLI wrapper) and `Secret` (a credential file whose previous content is not copied into the backup; a rollback restores it from memory, the VS Code handoff file). |
 | `internal/jsonobj` | Insertion-order-preserving JSON object with a Python-identical encoder, so user-edited files such as `claude_desktop_config.json` keep their key order. |
 | `internal/claudecat` | Shared Claude model-catalog logic for both Claude targets: fetching, alias detection, short names, `Loaded`/`MTP` labels, ordering. |
+| `internal/copilotcat` | Shared model list of the three GitHub Copilot targets: `GET /v1/models?flavors=all`, chat rows only (a row without `kind` counts as chat), no generated Claude alias rows, no repeated ids; per model the wire (`native_api`, else `chat_completions` when `api` offers it, else the first known `api` entry; a row without any known wire goes on Chat Completions with one warning per fetch), context window, vision and reasoning levels ([ADR-147](09-architecture-decisions.md#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it)). |
+| `internal/vscodecfg` | Finds a VS Code install (stable or Insiders; the user directory per OS, `code`/`code-insiders` on `PATH`, on Windows `code.cmd`, on macOS the app bundle as fallback) and edits its JSONC files in place (`settings.json` keys, the `chatLanguageModels.json` array) with comments and unrelated content kept. Pure path resolution and bytes-in/bytes-out; callers write through `fsx`. |
 | `internal/targetutil` | Helpers shared by the targets (user errors, path expansion, snapshots, JSON helpers, status detail). |
 | `internal/cliversion` | Finds a client CLI on the injectable `PATH` (Windows: native `.exe` only) and reads `<cli> --version` (no shell, 5 s timeout, first `x.y.z`). Informational only: the targets warn, never refuse. |
-| `internal/target` | The `Target` interface (`ID`, `Title`, `Supports`, `Flags`, `NeedsCredentials`, `Status`, `Setup`, `Switch`, `Update`; an action can be declared unsupported so the menu hides it), the optional `Preflighter` (`PreflightSetup`: checks the URL and the application before the token prompt), and a test fake. |
+| `internal/target` | The `Target` interface (`ID`, `Title`, `Supports`, `Flags`, `NeedsCredentials`, `Status`, `Setup`, `Switch`, `Update`; an action can be declared unsupported so the menu hides it), `Status.Warnings` (conditions that undermine the active configuration, printed under the status line, never a secret), and the optional interfaces: `Preflighter` (`PreflightSetup`: checks the URL and the application before the token prompt), `SetupChooser` (`SetupChoices`: decisions setup needs, asked as a menu before the URL and token prompts when their flag is absent; without a terminal the CLI fails naming the flag) and `TokenActor` (`NeedsToken`, `RunWithToken`: a target that never stores the token asks for it on `on` or `update` when it needs it now, with the same re-prompt on a rejected token as setup); and a test fake. |
 | `internal/target/claudedesktop` | Config-library profile, `_meta.json`, `deploymentMode`, alias manifest `~/.claude/desktop-gateway-models.json`. |
 | `internal/target/claudecode` | `settings.json` managed keys, `modelPicker`, embedded Anthropic reference descriptions, the on/off switch with `gateway-switch-state.json` (new behaviour, no Python reference), and the warning for a `claude` on `PATH` older than 2.1.242 (setup, update; the version also in the status detail). |
 | `internal/target/codex` | Native Codex locator (macOS: `/Applications` and `~/Applications` app bundles before `PATH`), `app-server --stdio` (`config/read`, `config/batchWrite`), `debug models`, catalog build, staged validation in a private temporary `CODEX_HOME` (a copy that could not be removed is reported, as it holds the token), `codex --version` for the status detail and for the outdated-CLI hint a CLI rejection (catalog validation, `debug models`, a `config/batchWrite` JSON-RPC or transport error; not a non-ok write status, which is a managed-settings refusal, and not a timeout) carries (run in its own temporary `CODEX_HOME` too, as even `--version` creates `tmp/arg0…` there), switch state; backups `gateway-setup-…` (setup, switch) and `model-catalog-sync-…` (update) with `restore-info.json`. |
+| `internal/target/copilotcli` | GitHub Copilot CLI: one provider per wire in use (`op-ai-gateway-messages`, `-responses`, `-chat`) and one entry per chat model in `providers.json` (`--providers-file`, `$COPILOT_PROVIDERS_CONFIG`, else `<copilot-home>/providers.json`; `--copilot-home`, `$COPILOT_HOME`, else `~/.copilot`); the offline choice (`--offline wrapper\|warn`, setup only): the `COPILOT_OFFLINE=true` wrapper `<copilot-home>/bin/copilot` (`copilot.cmd` on Windows) that starts the real CLI recorded at setup, or warnings only; `gateway-switch-state.json` in the Copilot directory (the offline mode, the real CLI, and while off the gateway entries with the token); status warnings for GitHub token variables, an unset `COPILOT_OFFLINE`, a missing or shadowed wrapper. Backups `copilot-cli-setup-…`, `-switch-…`, `-update-…` next to `providers.json`. |
+| `internal/target/vscode` | VS Code (GitHub Copilot Chat) in two modes (`--mode byok\|extension`, setup only; `--user-dir`, `--flavor stable\|insiders`). BYOK: the Custom Endpoint group "OP AI Gateway" in `chatLanguageModels.json`, never with a key; `update` and the switch run through `TokenActor`. Extension: manifest and VSIX downloaded with the token and checked against both SHA-256 values, installed and uninstalled with the `code` CLI (no shell, the token never an argument), the token handed over in a one-time `Secret` handoff file. Both: the four managed `settings.json` keys with their previous values, and `<user-dir>/op-ai-gateway/gateway-switch-state.json` (mode, managed keys, a stored group, in Extension mode gateway URL and on/off; never the token). Backups `vscode-setup-…`, `-switch-…`, `-update-…` under `<user-dir>/op-ai-gateway/backups`. |
+| `internal/target/copilotapp` | GitHub Copilot app: setup only. Checks the token by listing the chat models and prints per wire the provider type, base URL and model ids to enter in the app (`copilotcli.WireProvider` supplies the same values the CLI target writes); writes nothing, never prints the token. Status claims no state (it cannot see the app's settings): not set up, inactive, with a detail saying the app is set up by hand. |
 | `internal/version` | The `Version` constant on a single line: the builder reads it with `sed` for the manifest, and the program compiles it in (no `-ldflags -X`). |
 
-Backend side: `internal/gateway/connect_binaries.go` serves the builder output
+Backend side: `internal/gateway/connect_binaries.go` serves the builder output,
+the VS Code extension's VSIX and manifest included
 ([§7.7](07-deployment-view.md#77-gateway-connect-distribution)); the portal side
-is `ConnectAppsSection.tsx` in the API-Tokens view.
+is `ConnectAppsSection.tsx` in the API-Tokens view. Why the Copilot targets look
+the way they do (wires, modes, gateway-only, where each keeps the token) is
+[ADR-147](09-architecture-decisions.md#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it).
+
+## 5.6 Level 2 — VS Code extension
+
+`vscode-extension/` is a TypeScript npm package (`op-ai-gateway`, publisher
+`op-ai-gateway`, extension id `op-ai-gateway.op-ai-gateway`, AGPL-3.0-only,
+VS Code `^1.104.0`), bundled with esbuild into `dist/extension.js` and packaged
+with `vsce`. It contributes the language-model chat provider vendor
+`op-ai-gateway` ("OP AI Gateway"), activates on `onStartupFinished`, and is
+installed by `gateway-connect vscode` in Extension mode
+([ADR-147](09-architecture-decisions.md#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it)).
+Only `extension.ts` and `status.ts` import `vscode` at run time (`provider.ts`
+and `guard.ts` import its types only; the part classes, stores and UI are
+injected), so the mapping, the sign-in and the update logic run under vitest.
+
+| Module | Responsibility |
+|---|---|
+| `extension.ts` | Activation and wiring: registers the provider and the commands `opAiGateway.signIn`, `signOut`, `refreshModels`; consumes the handoff file, then refreshes the model list and runs the self-update; timers (model list every 15 minutes, self-update daily); the "OP AI Gateway" output channel. |
+| `auth.ts` | The token in `SecretStorage` (`opAiGateway.token`) and the gateway URL in global state; `consumeHandoff` reads `<globalStorage>/handoff.json` (`{gateway_url, token, vsix_sha256}`, the last optional) once, refusing a symbolic link and, off Windows, a file of another owner or one readable by group or others, stores both (and `vsix_sha256`, the installed build, as `opAiGateway.installedSha256` in global state; a handoff without a valid one clears it) and deletes the file (a failed delete is reported and the sign-in kept). A URL must be `https`, or `http` for a loopback host (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`), without credentials, query or fragment; a pasted `/v1`, `/v1/models` or `/anthropic/v1[/models]` suffix is removed. |
+| `gatewayClient.ts` | `GET /v1/models?flavors=all` with the same row selection and wire choice as `gateway-connect`'s `copilotcat`; every request carries the token only as `Authorization: Bearer`; error texts are clipped and the token redacted. |
+| `provider.ts` | The `LanguageModelChatProvider`: model information (tool calling, image input from `vision`, context and output limits with defaults), message mapping (text, tool calls and results, images, thinking parts where the running VS Code has them), streaming over the model's wire, cancellation through an `AbortController`, and an approximate token count (characters / 4). |
+| `wires/messages.ts`, `wires/responses.ts`, `wires/chatCompletions.ts`, `wires/common.ts` | One request builder and stream parser per wire: Anthropic Messages, OpenAI Responses (stateless: `store: false`, no `previous_response_id`, reasoning shown but never sent back) and Chat Completions. |
+| `selfUpdate.ts` | Reads `vscode-extension.json`; when its SHA-256 differs from the installed build's (`opAiGateway.installedSha256`; while that is unknown, when its version differs from the running one), downloads the VSIX, requires its SHA-256 to match the manifest and `X-Checksum-SHA256` (and the size the manifest's), writes it to a private temporary file, installs it through `workbench.extensions.installExtension` and stores its SHA-256 as the installed build. Setting `opAiGateway.autoUpdate` (default `true`). |
+| `guard.ts` | The gateway-only guard: while `vscode.lm.selectChatModels({vendor: 'copilot'})` returns a model, a status-bar warning, and once per session a notification, that requests to GitHub Copilot's own models bypass the gateway. |
+| `status.ts`, `warnings.ts` | Status-bar item (signed out, reachable with the model count, unreachable with the reason); model-list warnings reported once per change. |
+
+CI runs the package in its own job (version check against `gateway-connect`,
+format, lint, build, test, package;
+[Development & Quality §5](cross-cutting/development-and-quality.md#5-continuous-integration)).
+The VSIX is built and served as described in
+[§7.7](07-deployment-view.md#77-gateway-connect-distribution); usage is in
+[`vscode-extension/README.md`](../../vscode-extension/README.md).

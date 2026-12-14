@@ -159,7 +159,7 @@ func requireNoAliasMetadata(t *testing.T, id string, entry openAIModelEntry) {
 
 // requireCapabilityKeysUntouched pins that the alias metadata sits NEXT TO the
 // capabilities object, never inside it.
-func requireCapabilityKeysUntouched(t *testing.T, id string, entry map[string]json.RawMessage) {
+func requireCapabilityKeysUntouched(t *testing.T, id string, entry map[string]json.RawMessage, extra ...string) {
 	t.Helper()
 	raw, ok := entry["capabilities"]
 	if !ok {
@@ -169,8 +169,9 @@ func requireCapabilityKeysUntouched(t *testing.T, id string, entry map[string]js
 	if err := json.Unmarshal(raw, &caps); err != nil {
 		t.Fatalf("%q capabilities: %v", id, err)
 	}
-	if !sameStrings(keysOf(caps), []string{"image", "image_edit", "trained_for_tool_use", "vision"}) {
-		t.Fatalf("%q capabilities keys = %q, want exactly vision, image, image_edit, trained_for_tool_use", id, keysOf(caps))
+	want := append([]string{"image", "image_edit", "trained_for_tool_use", "vision"}, extra...)
+	if !sameStrings(keysOf(caps), want) {
+		t.Fatalf("%q capabilities keys = %q, want exactly %q", id, keysOf(caps), want)
 	}
 }
 
@@ -250,15 +251,16 @@ func TestOpenAIModelsAliasRowCarriesOriginalModelIDAndDisplayName(t *testing.T) 
 			if display == aliasID || strings.HasPrefix(display, "anthropic") {
 				t.Fatalf("display_name = %q is the alias id / an Anthropic-looking label, want the honest label", display)
 			}
-			requireCapabilityKeysUntouched(t, aliasID, alias)
+			// /v1/models also carries capabilities.reasoning.
+			requireCapabilityKeysUntouched(t, aliasID, alias, "reasoning")
 			if _, nested := alias["op_ai_gw"]; nested {
 				t.Fatalf("alias row must not nest its metadata under op_ai_gw: %v", alias)
 			}
 			if got := string(alias["context_length"]); got != "8192" {
 				t.Fatalf("alias context_length = %q, want the target's 8192; entry = %v", got, alias)
 			}
-			if !sameStrings(keysOf(alias), []string{"id", "object", "owned_by", "capabilities", "context_length", "original_model_id", "display_name"}) {
-				t.Fatalf("alias row keys = %q, want the standard row plus original_model_id and display_name", keysOf(alias))
+			if !sameStrings(keysOf(alias), []string{"id", "object", "owned_by", "capabilities", "context_length", "original_model_id", "display_name", "api", "kind", "native_api"}) {
+				t.Fatalf("alias row keys = %q, want the standard row (with api, kind, native_api) plus original_model_id and display_name", keysOf(alias))
 			}
 
 			for _, id := range []string{"chat-both", "openai-only"} {

@@ -11,7 +11,7 @@ Built from the `gateway/` build context (`gateway/deploy/`):
 |---|---|---|
 | **backend** (`Dockerfile.backend`) | `gcr.io/distroless/static-debian13:nonroot` | The static, CGO-free `op-ai-gateway` binary; a `/data` volume; the baked `deploy/themes/` at `/themes`; a `-healthcheck` subcommand for the container HEALTHCHECK (no shell in distroless). |
 | **frontend** (`Dockerfile.frontend`) | nginx | The built SPA served under `/portal/`, reverse-proxying backend paths (path-split mirrors the Vite dev/preview proxy: `/portal/*` → SPA, backend paths → gateway, `/` → `/portal/`). |
-| **agent-builder** (`Dockerfile.agent-builder`) | golang | One-shot cross-compiler that produces the `server-agent` and `gateway-connect` binaries offered for download ([§7.7](#77-gateway-connect-distribution)). |
+| **agent-builder** (`Dockerfile.agent-builder`) | golang, with a `node` stage | One-shot cross-compiler that produces the `server-agent` and `gateway-connect` binaries offered for download, and publishes the VS Code extension's VSIX packaged at image build time ([§7.7](#77-gateway-connect-distribution)). |
 | **netbird sidecar** (`Dockerfile.netbird`) | NetBird client | The stock client plus a small entrypoint wrapper that accepts a setup key at runtime via a shared-volume file. |
 
 ## 7.2 Docker Compose
@@ -216,6 +216,26 @@ with its own `manifest.json` (key `version`, same schema as the agent
 manifest). The agent output is unchanged. When the directory is absent the
 portal shows an empty state, but the config download still works.
 
+**The VS Code extension.** The extension `gateway-connect vscode` installs in
+Extension mode
+([ADR-147](09-architecture-decisions.md#adr-147--github-copilot-clients-connect-as-bring-your-own-key-clients-each-model-on-the-native-wire-the-model-listing-names-vs-code-through-its-custom-endpoint-or-an-own-extension-gateway-only-enforced-where-the-client-allows-it))
+is packaged at **image build time**: a `node:26` stage of
+`Dockerfile.agent-builder` runs `npm ci` and `npm run package` on
+`vscode-extension/` and keeps `op-ai-gateway.vsix` plus its `package.json`
+version, so the container start needs no network
+(`Dockerfile.agent-builder.dockerignore` keeps host-built `node_modules`, `dist`
+and VSIX files out of the context). At run time, under the same `BUILD_AGENTS`
+gate, `build-agents.sh` copies it to `<agent binary dir>/vscode/op-ai-gateway.vsix`
+in the `agent-bin` volume and writes `vscode/manifest.json`
+(`{schema, version, filename, size, sha256, built_at}`), both world-readable
+and renamed into place. A reader between the two renames can see a new VSIX
+with the old manifest; that fails closed, as every installer rejects a VSIX
+whose SHA-256 differs from the manifest. A missing VSIX is logged and skipped,
+never an error. The version is the extension's own, which CI keeps equal to the
+`gateway-connect` version (`scripts/check-extension-version.sh`), so a new VSIX
+reaches the extensions after `docker compose build agent-builder` and a run with
+`BUILD_AGENTS=true`.
+
 **Routes** (`internal/gateway/connect_binaries.go`; full table in
 [HTTP API Surface](reference/api-surface.md)):
 
@@ -224,6 +244,7 @@ portal shows an empty state, but the config download still works.
 | `GET /api/portal/connect-binaries` | session, `gateway:use` | manifest and the gateway URL |
 | `GET /api/portal/connect-binaries/{os-arch}` and `/config` | session, `gateway:use` | one binary (whitelisted `os-arch`) or `gateway-connect.json` |
 | `GET /api/connect/v1/download/{os-arch\|manifest\|config}` | `Authorization: Bearer <API token>` with `gateway:use` | the same, for `curl`/PowerShell |
+| `GET /api/connect/v1/download/vscode-extension` and `/vscode-extension.json` | `Authorization: Bearer <API token>` with `gateway:use` | the VSIX (with `X-Checksum-SHA256`, saved as `op-ai-gateway-<version>.vsix`) or its manifest, both `Cache-Control: no-store`; `404 connect.extension_unavailable` when none was built. Fetched by `gateway-connect vscode` and the extension's self-update |
 
 The token route is registered on the main mux only and is **not** behind the
 NetBird agent gate (`NetbirdAgentDownloadOnly` concerns server-agents):

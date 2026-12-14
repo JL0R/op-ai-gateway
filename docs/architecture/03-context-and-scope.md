@@ -12,6 +12,7 @@ flowchart TB
         ant["Anthropic-compatible client"]
         codex["Codex"]
         cc["Claude Code"]
+        gh["GitHub Copilot CLI / VS Code / app"]
     end
     admin["Operators & users<br/>(browser)"]
 
@@ -31,7 +32,7 @@ flowchart TB
     acme["Public ACME (edge TLS, optional)"]
     nb["NetBird control plane (optional)"]
 
-    oai & ant & codex & cc -->|"inference API<br/>(bearer token)"| gw
+    oai & ant & codex & cc & gh -->|"inference API<br/>(bearer token)"| gw
     admin -->|"HTTPS: portal<br/>(session + CSRF)"| portal --> gw
     gw -->|"dispatch inference<br/>scheme://domain:port"| s1 & s2
     s1 & s2 -->|"telemetry (agent token)<br/>HTTP/WebSocket over mesh"| gw
@@ -49,7 +50,7 @@ flowchart TB
 
 | Actor | Interface | Auth |
 |---|---|---|
-| AI clients (OpenAI/Anthropic/Codex/Claude Code) | Inference APIs: `/v1/*`, `/openai/v1/*`, `/anthropic/v1/*` (chat/completions, responses, messages, count_tokens, images/generations, images/edits, audio/speech, audio/transcriptions, audio/transcriptions/details, audio/transcriptions/live, audio/voices, models) | Bearer API token (chat/completions also accepts session+CSRF — the basis of the in-portal chat; images/generations, images/edits, audio/speech, audio/transcriptions, audio/transcriptions/details, audio/transcriptions/live and audio/voices also accept the internal trusted-loopback pair, reserved for the gateway's own background executor and the portal's live-transcription WebSocket adapter, never a browser session) |
+| AI clients (OpenAI/Anthropic/Codex/Claude Code/GitHub Copilot CLI, VS Code and app) | Inference APIs: `/v1/*`, `/openai/v1/*`, `/anthropic/v1/*` (chat/completions, responses, messages, count_tokens, images/generations, images/edits, audio/speech, audio/transcriptions, audio/transcriptions/details, audio/transcriptions/live, audio/voices, models) | Bearer API token (chat/completions also accepts session+CSRF — the basis of the in-portal chat; images/generations, images/edits, audio/speech, audio/transcriptions, audio/transcriptions/details, audio/transcriptions/live and audio/voices also accept the internal trusted-loopback pair, reserved for the gateway's own background executor and the portal's live-transcription WebSocket adapter, never a browser session; messages, count_tokens and `/anthropic/v1/models` also accept the token as `x-api-key` when the request has no `Authorization` header, as VS Code's Copilot Chat sends it for a Messages model) |
 | Operators & users | Portal SPA + portal/system APIs `/api/portal/*`, `/api/system/*`, `/api/auth/*` | Server-side session cookie + `X-OP-CSRF`; some endpoints require the `admin`/`system` scope |
 | Server-Agents | Agent APIs `/api/agent/v1/*` (telemetry, system-report, ca, certificate, proxy-routes, stream, download) | Per-server bearer **agent token** |
 | Load balancers / uptime checks | `/healthz`, and the container `-healthcheck` subcommand | none |

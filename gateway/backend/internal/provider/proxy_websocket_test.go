@@ -26,6 +26,7 @@ type wsSeen struct {
 	protoMajor    int
 	requestURI    string
 	authorization string
+	apiKeys       []string
 	origin        string
 	subprotocols  string
 	custom        string
@@ -47,6 +48,7 @@ func newWSEchoUpstream(t *testing.T, tls bool) (*httptest.Server, <-chan wsSeen)
 			protoMajor:    r.ProtoMajor,
 			requestURI:    r.RequestURI,
 			authorization: r.Header.Get("Authorization"),
+			apiKeys:       r.Header.Values("X-Api-Key"),
 			origin:        r.Header.Get("Origin"),
 			subprotocols:  r.Header.Get("Sec-WebSocket-Protocol"),
 			custom:        r.Header.Get("X-Upstream-Extra"),
@@ -163,6 +165,44 @@ func TestDialWebSocketWithoutUpstreamAuthSendsNoAuthorization(t *testing.T) {
 	}
 	if got.requestURI != "/realtime/m" {
 		t.Fatalf("request URI = %q, want /realtime/m (no stray '?')", got.requestURI)
+	}
+}
+
+// The client's x-api-key is a client credential too (the gateway token arrives in
+// it on the Anthropic routes): the dial never forwards it, and an upstream whose
+// own credential travels in x-api-key gets exactly that one value.
+func TestDialWebSocketNeverForwardsTheClientsXAPIKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want []string
+	}{
+		{"no upstream credential", context.Background(), nil},
+		{"upstream credential in x-api-key", WithUpstreamAuthHeaders(context.Background(), "x-api-key", "up-key", nil), []string{"up-key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, seen := newWSEchoUpstream(t, false)
+			client := NewOpenAICompatibleClient(nil)
+			ctx, cancel := context.WithTimeout(tc.ctx, wsDialWait)
+			defer cancel()
+			header := http.Header{}
+			header.Set("X-Api-Key", "client-gateway-token")
+
+			conn, _, err := client.DialWebSocket(ctx, routing.Target{Provider: routing.ProviderServerAgent, Endpoint: srv.URL}, "/realtime/m", "", header)
+			if err != nil {
+				t.Fatalf("DialWebSocket: %v", err)
+			}
+			defer func() { _ = conn.CloseNow() }()
+			got := recvWSSeen(t, seen)
+			if len(got.apiKeys) != len(tc.want) || (len(tc.want) == 1 && got.apiKeys[0] != tc.want[0]) {
+				t.Fatalf("upstream got %d x-api-key value(s), want %d (the upstream's own only)", len(got.apiKeys), len(tc.want))
+			}
+			for _, v := range got.apiKeys {
+				if strings.Contains(v, "client-gateway-token") {
+					t.Fatal("the client's x-api-key reached the upstream")
+				}
+			}
+		})
 	}
 }
 

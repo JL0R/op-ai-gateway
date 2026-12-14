@@ -498,3 +498,136 @@ func TestRunSetupWorksWithoutPreflighter(t *testing.T) {
 		t.Fatalf("preflights %v calls %+v", f.Preflights, f.Calls)
 	}
 }
+
+func TestRunStatusPrintsTargetWarnings(t *testing.T) {
+	a := newFake()
+	a.StatusVal = target.Status{Configured: true, Active: true, Warnings: []string{"GH_TOKEN ist gesetzt."}}
+	r := newRig(t, "", a)
+	if code := Run(context.Background(), []string{"status"}, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	want := "Claude Code — eingerichtet, aktiv\n  Warnung: GH_TOKEN ist gesetzt.\n"
+	if r.out.String() != want {
+		t.Fatalf("out %q, want %q", r.out.String(), want)
+	}
+}
+
+// choosingTarget is a fake whose setup needs one choice.
+type choosingTarget struct{ *fake.Target }
+
+func (choosingTarget) SetupChoices(target.Env, target.Options) []target.SetupChoice {
+	return []target.SetupChoice{{
+		Flag: "mode", Title: "Modus wählen?",
+		Options: []target.ChoiceOption{{Value: "alpha", Label: "Alpha"}, {Value: "beta", Label: "Beta"}},
+	}}
+}
+
+func TestRunSetupAsksAMissingChoiceFirst(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, "2\n"+secret+"\r", choosingTarget{f})
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Opts.Extra["mode"] != "beta" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if !strings.Contains(r.out.String(), "Modus wählen?\n  1 – Alpha\n  2 – Beta\n") {
+		t.Fatalf("out %q", r.out.String())
+	}
+	if len(f.Preflights) != 1 || f.Preflights[0] != "https://cfg.example" {
+		t.Fatalf("preflights %v", f.Preflights)
+	}
+}
+
+func TestRunSetupSkipsAChoiceGivenAsFlag(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, secret+"\r", choosingTarget{f})
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup", "--mode", "alpha"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Opts.Extra["mode"] != "alpha" || strings.Contains(r.out.String(), "Modus wählen?") {
+		t.Fatalf("calls %+v out %q", f.Calls, r.out.String())
+	}
+}
+
+func TestRunSetupWithoutTerminalNamesTheMissingChoiceFlag(t *testing.T) {
+	f := newFake()
+	f.FlagSpecs = []target.FlagSpec{{Name: "mode"}}
+	r := newRig(t, "", choosingTarget{f})
+	r.deps.Prompt.MakeRaw = nil
+	r.writeConfig(t, "https://cfg.example")
+	if code := Run(context.Background(), []string{"claude-code", "setup"}, r.deps); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if got := r.errw.String(); got != "--mode fehlt; ohne interaktives Terminal angeben: alpha oder beta.\n" {
+		t.Fatalf("err %q", got)
+	}
+	if len(f.Calls) != 0 || len(f.Preflights) != 0 {
+		t.Fatalf("calls %+v preflights %v", f.Calls, f.Preflights)
+	}
+}
+
+func TestRunUpdatePromptsForTheTokenWhenTheTargetNeedsIt(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionUpdate}
+	f.TokenErrs = []error{gatewayapi.ErrUnauthorized, nil}
+	r := newRig(t, "bad\r"+secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 0 {
+		t.Fatalf("code %d err %q", code, r.errw.String())
+	}
+	if len(f.Calls) != 2 || f.Calls[1].Method != "RunWithToken" || f.Calls[1].Action != target.ActionUpdate || f.Calls[1].Conn.Token != secret {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if !strings.Contains(r.out.String(), "Gateway-Token") || !strings.Contains(r.errw.String(), "Token wurde vom Gateway abgelehnt.") {
+		t.Fatalf("out %q err %q", r.out.String(), r.errw.String())
+	}
+	if strings.Contains(r.out.String()+r.errw.String(), secret) {
+		t.Fatal("token leaked")
+	}
+}
+
+func TestRunTokenPreflightFailsBeforeThePrompt(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionUpdate}
+	f.NeedsTokenErr = userError("Zuerst setup ausführen.")
+	r := newRig(t, secret+"\r", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 1 {
+		t.Fatalf("code %d", code)
+	}
+	if len(f.Calls) != 0 || strings.Contains(r.out.String(), "Gateway-Token") || !strings.Contains(r.errw.String(), "Zuerst setup") {
+		t.Fatalf("calls %+v out %q err %q", f.Calls, r.out.String(), r.errw.String())
+	}
+}
+
+func TestRunUpdateWithoutTokenNeedCallsUpdate(t *testing.T) {
+	f := newFake()
+	r := newRig(t, "", f)
+	if code := Run(context.Background(), []string{"claude-code", "update"}, r.deps); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	if len(f.Calls) != 1 || f.Calls[0].Method != "Update" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+}
+
+func TestRunSkipsTheTokenPromptWhenTheTargetNeedsNoTokenThisTime(t *testing.T) {
+	f := newFake()
+	f.TokenActions = []target.Action{target.ActionOn, target.ActionUpdate}
+	f.TokenNotNeeded = []target.Action{target.ActionOn, target.ActionUpdate}
+	r := newRig(t, "", f)
+	for _, args := range [][]string{{"claude-code", "on"}, {"claude-code", "update"}} {
+		if code := Run(context.Background(), args, r.deps); code != 0 {
+			t.Fatalf("%v: code %d err %q", args, code, r.errw.String())
+		}
+	}
+	if len(f.Calls) != 2 || f.Calls[0].Method != "Switch" || !f.Calls[0].On || f.Calls[1].Method != "Update" {
+		t.Fatalf("calls %+v", f.Calls)
+	}
+	if strings.Contains(r.out.String(), "Gateway-Token") {
+		t.Fatalf("token prompted: %q", r.out.String())
+	}
+}

@@ -236,3 +236,46 @@ func TestBoolRejectsStrings(t *testing.T) {
 		}
 	}
 }
+
+func TestGetReturnsBodyAndHeadersWithinLimit(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		switch r.URL.Path {
+		case "/denied":
+			w.WriteHeader(http.StatusForbidden)
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/moved":
+			http.Redirect(w, r, "/file", http.StatusFound)
+		default:
+			w.Header().Set("X-Checksum-SHA256", "abc")
+			_, _ = w.Write([]byte("0123456789"))
+		}
+	}))
+	defer srv.Close()
+
+	c := New(secret, Bearer, time.Second)
+	c.Flavor = FlavorOpenAI
+	c.Header = http.Header{"Accept": {"application/octet-stream"}}
+	header, body, err := c.Get(context.Background(), srv.URL+"/file", 10)
+	if err != nil || string(body) != "0123456789" || header.Get("X-Checksum-SHA256") != "abc" {
+		t.Fatalf("get = %q %v %v", body, header, err)
+	}
+	if got.Get("Authorization") != "Bearer "+secret || got.Get("Accept") != "application/octet-stream" {
+		t.Errorf("request headers = %v", got)
+	}
+	if _, _, err := c.Get(context.Background(), srv.URL+"/file", 9); err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("over limit: %v", err)
+	}
+	if _, _, err := c.Get(context.Background(), srv.URL+"/denied", 10); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("403: %v", err)
+	}
+	var status *StatusError
+	if _, _, err := c.Get(context.Background(), srv.URL+"/missing", 10); !errors.As(err, &status) || status.Code != http.StatusNotFound {
+		t.Errorf("404: %v", err)
+	}
+	if _, _, err := c.Get(context.Background(), srv.URL+"/moved", 10); err == nil || !strings.Contains(err.Error(), "Weiterleitung") {
+		t.Errorf("redirect: %v", err)
+	}
+}

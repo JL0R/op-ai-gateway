@@ -7,14 +7,17 @@ package fake
 import (
 	"context"
 	"op-ai-gateway-connect/internal/target"
+	"slices"
 )
 
 // Call records one invocation of Setup, Switch or Update.
 type Call struct {
-	Method string // "Setup", "Switch" or "Update"
+	Method string // "Setup", "Switch", "Update" or "RunWithToken"
 	Conn   target.Connection
 	On     bool
 	Opts   target.Options
+	// Action is the action of a RunWithToken call.
+	Action target.Action
 }
 
 // Target is a configurable, recording target.Target.
@@ -34,6 +37,16 @@ type Target struct {
 	UpdateErr   error
 	// PreflightErr is returned by PreflightSetup.
 	PreflightErr error
+	// TokenActions are the actions besides setup that need the token; the
+	// CLI runs them through RunWithToken.
+	TokenActions []target.Action
+	// TokenNotNeeded are TokenActions for which NeedsToken reports that
+	// the token is not needed this time.
+	TokenNotNeeded []target.Action
+	// NeedsTokenErr is returned by NeedsToken.
+	NeedsTokenErr error
+	// TokenErrs are returned by successive RunWithToken calls.
+	TokenErrs []error
 
 	Calls []Call
 	// Preflights records the raw URLs PreflightSetup was called with.
@@ -68,9 +81,26 @@ func (f *Target) Supports(a target.Action) bool {
 // Flags implements target.Target.
 func (f *Target) Flags() []target.FlagSpec { return f.FlagSpecs }
 
-// NeedsCredentials implements target.Target; only setup ever needs them.
+// NeedsCredentials implements target.Target: setup when NeedsCreds is
+// set, and the TokenActions.
 func (f *Target) NeedsCredentials(a target.Action, _ target.Options) bool {
-	return f.NeedsCreds && a == target.ActionSetup
+	return f.NeedsCreds && a == target.ActionSetup || slices.Contains(f.TokenActions, a)
+}
+
+// NeedsToken implements target.TokenActor.
+func (f *Target) NeedsToken(_ context.Context, _ target.Env, a target.Action, _ target.Options) (bool, error) {
+	return !slices.Contains(f.TokenNotNeeded, a), f.NeedsTokenErr
+}
+
+// RunWithToken implements target.TokenActor.
+func (f *Target) RunWithToken(_ context.Context, _ target.Env, a target.Action, token string, o target.Options) (target.Result, error) {
+	f.Calls = append(f.Calls, Call{Method: "RunWithToken", Conn: target.Connection{Token: token}, On: a == target.ActionOn, Opts: o, Action: a})
+	if len(f.TokenErrs) > 0 {
+		err := f.TokenErrs[0]
+		f.TokenErrs = f.TokenErrs[1:]
+		return f.ResultVal, err
+	}
+	return f.ResultVal, nil
 }
 
 // Status implements target.Target.

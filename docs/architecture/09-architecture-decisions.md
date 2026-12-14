@@ -16706,3 +16706,198 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 [Data Model §4](reference/data-model.md#4-migration-history-137-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
+
+## ADR-147 — GitHub Copilot clients connect as bring-your-own-key clients: each model on the native wire the model listing names, VS Code through its Custom Endpoint or an own extension, gateway-only enforced where the client allows it
+
+**Context:** `gateway-connect` wires Claude Desktop, Claude Code and Codex to the gateway
+([ADR-124](#adr-124--gateway-connect-generic-binary--downloaded-url-config-no-code-signing)). The
+GitHub Copilot harnesses (the Copilot CLI, Copilot Chat and agent mode in VS Code, and the GitHub
+Copilot desktop app) should run through the gateway the same way: every gateway model (local
+models, the Anthropic and OpenAI subscriptions, and since
+[ADR-145](#adr-145--github-copilot-is-a-never-shared-subscription-vendor-each-model-row-is-served-on-its-own-native-wire-the-connect-borrows-the-vs-code-copilot-client-id-and-the-cost-copilot-states-per-request-is-stored)
+the Copilot seat's own models) selectable in them, every request attributed to the API token the
+client was connected with. Gateway-only is a goal: while a client is in gateway mode a wrong pick,
+a utility request or a subagent must not reach GitHub Copilot directly. All three clients accept
+bring-your-own-key (BYOK) providers, but each in its own way: the CLI reads a providers file, VS
+Code a Custom Endpoint group whose key only VS Code itself can store, and the app a settings page.
+A client that declares a model must also know which wire to call it on, and the model listing did
+not say.
+
+**Decision:**
+
+- **The clients stay BYOK clients of the gateway's public endpoints.** Nothing impersonates
+  GitHub's Copilot API or its proxy, intercepts TLS or uses GitHub OAuth. Each client declares the
+  gateway's chat models through its own documented provider mechanism and is attributed by its
+  token alone. No client header is added; one token per client is recommended, not enforced.
+- **The token travels in the header each client chooses; the gateway takes `x-api-key` on the
+  Messages routes only.** The Copilot CLI and the VS Code extension send
+  `Authorization: Bearer` on every wire. VS Code's Copilot Chat in BYOK mode decides the header
+  itself: `Authorization: Bearer` for a Responses or Chat Completions model, `x-api-key` for a
+  Messages model, and VS Code reserves `Authorization`, so no setting can change it. The gateway
+  therefore accepts the token as `x-api-key` on the five Anthropic-protocol routes
+  (`/v1/messages`, `/v1/messages/count_tokens`, their `/anthropic/` aliases and
+  `/anthropic/v1/models`) when the request has no `Authorization` header; a present
+  `Authorization` header, valid or not, is the only credential read, and every other route stays
+  bearer-only. Both headers resolve through the one bearer lookup, and neither reaches an
+  upstream. `gateway-connect.json`'s `auth_scheme` does not apply to these clients: the CLI
+  setup warns that the CLI always sends a bearer, the VS Code setup that Copilot Chat picks the
+  header per model (BYOK) or that the extension always sends a bearer (Extension).
+- **The model listing names each model's wire.** Every `/v1/models` entry carries `api` (the
+  wires the name is accepted on: `messages` for the anthropic flavor, `chat_completions` for the
+  openai flavor, `responses` only when it is the native wire; the native wire first), `kind`
+  (`chat`, or the first specialised capability: `embedding`, `rerank`, `transcription`,
+  `speech`, `image`, `decision`), `native_api` and `capabilities.reasoning`. `native_api` is the
+  wire the gateway forwards the model on untranslated, read off the dispatch target and never off
+  the served flavors (those report `{openai, anthropic}` for almost every vendor row, since the
+  gateway translates between them, and `openai` does not tell Responses from Chat Completions): a
+  local application's passthrough `messages_mode`, else its passthrough `responses_mode`, else
+  Chat Completions; an Anthropic account Messages, an OpenAI account Responses, a native Gemini or
+  OpenAI-compatible preset account Chat Completions, a Copilot row its own first chat endpoint.
+  The name's wire is the fold over every backend it can reach (each mapping, a group's offerable
+  members' local mappings, a vendor model of the same name, an alias inheriting its target's), and
+  it is set only when they all agree. It is emitted only when it is also in `api`. A client
+  without `native_api` sends on `chat_completions` when `api` offers it, which the gateway
+  translates for every backend, else on the first `api` entry. The opt-in `?flavors=all` lists
+  every openai- or anthropic-flavor row without the generated Claude alias rows; the default
+  listing keeps its openai rows (opencode and the Codex catalog must not see anthropic-only
+  names), and all new keys are additive.
+- **One shared reading of the listing.** `gateway-connect`'s `internal/copilotcat` and the VS Code
+  extension read `?flavors=all` alike: chat rows only (a row without `kind` counts as chat for an
+  older gateway), no alias rows, no repeated ids, the wire picked as above, and a row without any
+  known wire called on Chat Completions with one warning per fetch.
+- **Copilot CLI (`gateway-connect copilot-cli`).** Setup writes up to three providers into
+  `providers.json` (`$COPILOT_PROVIDERS_CONFIG`, else `<copilot-home>/providers.json`, the home
+  being `$COPILOT_HOME` or `~/.copilot`), one per wire in use: `op-ai-gateway-messages`
+  (`type: anthropic`, the Claude root as `baseUrl`), `op-ai-gateway-responses` and
+  `op-ai-gateway-chat` (`type: openai`, `wireApi` `responses` or `completions`, `baseUrl`
+  `<root>/v1`), each with the token as `bearerToken`, and one model entry per chat model
+  (`toolCalls` and `streaming` true, `vision`, `maxContextWindowTokens`, and `reasoning_effort` as
+  the model's level list). The CLI names a model `<provider>/<id>`. The user's own providers and
+  models keep their places. `on`, `off` and `update` follow the switch-state pattern of the other
+  targets: `off` moves the gateway entries into `gateway-switch-state.json` in the Copilot
+  directory, `on` puts them back, `update` refreshes the list (while off, the stored list only).
+- **The Copilot CLI is kept off GitHub by `COPILOT_OFFLINE=true`.** Copilot CLI 1.0.125 has no
+  persistent offline setting, so setup asks (`--offline` without a terminal): `wrapper` writes
+  `<copilot-home>/bin/copilot` (`copilot.cmd` on Windows), marked as gateway-connect's, which sets
+  the variable and starts the real CLI found on `PATH` at setup; `warn` writes nothing and leaves
+  the variable to the user. gateway-connect never edits shell startup files; it prints the line
+  that puts the wrapper directory ahead on `PATH` or that sets the variable. While the gateway is
+  on, `status` warns about a missing or shadowed wrapper, a vanished real CLI, an unset variable in
+  `warn` mode, and `GH_TOKEN`, `GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN` in the environment. `off`
+  removes the wrapper; there is no mixed "gateway models plus GitHub" state.
+- **VS Code has two modes, chosen at setup (`--mode`), exactly one active.**
+  - **BYOK** writes the Custom Endpoint group "OP AI Gateway" (vendor `customendpoint`) into the
+    user profile's `chatLanguageModels.json`: per model its gateway URL and `apiType`
+    (`/v1/messages`, `/v1/responses` with `statefulResponses: false`, or `/v1/chat/completions`),
+    `toolCalling: true`, `vision`, `maxInputTokens` and `maxOutputTokens` (16384, at most the
+    context window; the listing publishes no output limit). VS Code resolves the group's key only
+    from a reference into its own secret storage that its model-management UI creates; a written
+    key is ignored. So gateway-connect never writes the key: setup tells the user to enter the
+    token once in VS Code, `status` warns while the group has no key reference, and `update` asks
+    for the token to read the model list and keeps it nowhere. The key is entered by right-clicking
+    any OP AI Gateway model in "Chat: Manage Language Models" and choosing "Update API Key" (it
+    applies to the whole group); the group's own header row, with its key entry, is shown only
+    while more than one group exists, which after signing out of GitHub Copilot is usually not
+    the case.
+  - **Extension** downloads the OP AI Gateway extension from the gateway with the token, installs
+    it with `code --install-extension` and hands it the token through a one-time handoff file
+    (below). The extension then keeps its model list and itself current, so `update` has nothing
+    to do. The `code` CLI cannot disable an extension, so `off` uninstalls it and `on` downloads
+    and installs it again, which needs the token.
+  - Both modes set four `settings.json` keys and record what they replaced:
+    `chat.agentHost.byokModels.enabled: true` (gateway models in the default Copilot harness),
+    `chat.byokUtilityModelDefault: mainAgent`, and `chat.utilityModel` and
+    `chat.utilitySmallModel` on the first gateway model whose id contains `mini`, `haiku` or
+    `flash`, else the first. `off` restores only the keys that still hold gateway-connect's value.
+    `settings.json` and `chatLanguageModels.json` are JSONC and are edited in place, comments and
+    other content kept. A setup in the other mode switches: to Extension it moves the BYOK group
+    into the switch state (with VS Code's key reference, so a later BYOK setup gets it back), to
+    BYOK it uninstalls the extension and deletes an unconsumed handoff file.
+- **No VS Code setting hides GitHub Copilot's own models**, and signed in they stay usable. Setup
+  and `on` therefore tell the user to sign out of GitHub Copilot once in VS Code (Accounts menu),
+  and the extension checks on activation and on every model change whether a `copilot`-vendor
+  model is selectable; while one is, it shows a status-bar warning and, once per session, a
+  notification. BYOK mode has no such check.
+- **The token lives in one place per client.**
+  - Copilot CLI: `providers.json` (`bearerToken`), written private (0600, a Windows ACL) like its
+    backups; after `off` it is in `gateway-switch-state.json` instead.
+  - VS Code BYOK: VS Code's secret storage only; no file gateway-connect writes holds it.
+  - VS Code Extension: the handoff file `<user-dir>/globalStorage/op-ai-gateway.op-ai-gateway/handoff.json`
+    (`{gateway_url, token, vsix_sha256}`, 0600, never copied into a backup), which the extension moves into
+    `SecretStorage` on activation and deletes. It refuses a symbolic link and, off Windows, a file
+    of another owner or one readable by group or others. The switch state holds the gateway URL,
+    never the token. "OP AI Gateway: Sign in" takes a token by hand, "Sign out" removes it.
+  - Copilot app: the app's own credential store; gateway-connect prints no token.
+- **The Copilot app is set up by hand.** Where the app keeps its provider configuration is
+  undocumented, so `gateway-connect copilot-app setup` checks the token against the gateway and
+  prints, per wire, the provider type, base URL and model ids to enter in the app's model-provider
+  settings. It writes nothing, supports no other action, and says that the app requires a GitHub
+  sign-in and keeps GitHub's models selectable: gateway-only cannot be enforced there.
+- **The VS Code extension** (`vscode-extension/`, TypeScript, vendor `op-ai-gateway`, VS Code
+  1.104 or newer) is a language-model chat provider. It sends each model's requests on its native
+  wire with streaming, tool calls and tool results, image input for vision models, and thinking
+  parts where VS Code offers them; Responses requests are stateless (`store: false`, no
+  `previous_response_id`). It refreshes the model list on start, every 15 minutes and on demand.
+- **The extension is distributed by the gateway.** The agent-builder image packages the VSIX in a
+  Node stage at image build time, so a container start stays offline; `build-agents.sh` publishes
+  it with a manifest (`{schema, version, filename, size, sha256, built_at}`) next to the binaries.
+  The version is the extension's `package.json` version, which CI keeps equal to the
+  `gateway-connect` version. The token route `/api/connect/v1/download/vscode-extension` (with
+  `X-Checksum-SHA256`) and `…/vscode-extension.json` serve them. The extension checks the manifest
+  on start and daily (`opAiGateway.autoUpdate`, default on) and follows the gateway's build, not
+  just its version: it installs the served VSIX whenever the manifest's SHA-256 differs from the
+  installed build's, which it keeps in global state (handed over as `vsix_sha256` by
+  gateway-connect, which writes the SHA-256 it verified, and stored after each self-update). A
+  rebuilt VSIX of an unchanged version is therefore installed too. While the installed build's
+  SHA-256 is unknown (a first install by hand, an older gateway-connect) it falls back to
+  comparing the versions; a VSIX installed by hand over a known build keeps that build's SHA-256,
+  so the next update follows the gateway's next build.
+- **The VSIX check guards the transport, not the source.** gateway-connect and the extension
+  install a VSIX only when its SHA-256 matches both the manifest and the download's
+  `X-Checksum-SHA256` (the extension also checks the size). That catches a corrupt or truncated
+  download and a VSIX swapped between two builds. It does not defend against a compromised
+  gateway, which serves the manifest, the header and the file alike: the gateway is the trust
+  anchor, and the VSIX is unsigned. Over plain `http://` there is no integrity at all.
+  gateway-connect and the extension (its manual sign-in and the handoff file alike) accept
+  `http://` only for a loopback gateway (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`), and
+  neither accepts credentials, a query or a fragment in the URL.
+
+**Rejected:**
+
+- **Impersonating GitHub's Copilot API** (`overrideCapiUrl`, `overrideProxyUrl`, `COPILOT_API_URL`,
+  TLS interception, the GHES copilot-proxy). Undocumented, fragile across client versions and a
+  GitHub identity the gateway does not hold.
+- **Chat Completions for every model**, letting the gateway translate. Less client code, but long
+  agent sessions lose Claude thinking signatures and prompt caching.
+- **An extension that only configures the built-in Custom Endpoint.** Little more than BYOK mode
+  automated, and VS Code does not sanction extensions editing that configuration.
+- **Writing the BYOK key.** VS Code ignores a key it did not store itself.
+- **Reading the wire from the served flavors.** They cannot tell Responses from Chat Completions
+  and name both protocols for almost every vendor row.
+- **Editing shell startup files** to set `COPILOT_OFFLINE` or the `PATH`. The tool changes only
+  client configuration files; the user adds the printed line.
+- **Writing a provider file for the Copilot app** while its location is unverified.
+- **Publishing the extension to the VS Code Marketplace.** The gateway already authenticates and
+  serves the matching build.
+
+**Consequence:** a client's gateway-only state depends on the user: the CLI's wrapper only acts
+while its directory is ahead on `PATH` (on Windows the system `PATH` precedes the user's, so a
+system-wide CLI stays ahead and `status` warns), the CLI started directly bypasses it, and VS Code
+uses GitHub until the user signs out. The Windows wrapper starts the npm-installed `copilot.cmd`
+through `call`, which expands `%VAR%` references in the arguments a second time and doubles carets
+inside quoted arguments, so such arguments reach the CLI altered; it has not run on a real Windows
+host yet. A name whose backends differ, and a local model hidden from the caller that shares a
+vendor model's name, get no native wire and are sent on Chat Completions, losing thinking and
+caching but nothing else. The extension installs whatever build the gateway serves, an older one
+after a gateway rollback included. The VS Code target configures the default VS Code profile only;
+named profiles (`User/profiles/<id>/…`) keep their own `settings.json` and
+`chatLanguageModels.json` and are not covered in this version. The clients' provider formats and
+VS Code's settings are not contracts, as for the other targets.
+
+→ [Compatibility & Inference §9.7](cross-cutting/compatibility-and-inference.md#97-wire-metadata-for-the-github-copilot-clients),
+[Building Block View §5.5](05-building-block-view.md#55-level-2--gateway-connect-components),
+[Building Block View §5.6](05-building-block-view.md#56-level-2--vs-code-extension),
+[Deployment View §7.7](07-deployment-view.md#77-gateway-connect-distribution),
+[API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
+[Risks](11-risks-and-technical-debt.md),
+[gateway-connect user guide](../../gateway-connect/README.md).

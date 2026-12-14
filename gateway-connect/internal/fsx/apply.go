@@ -15,11 +15,18 @@ import (
 )
 
 // Change is one file to write (Data) or delete (Remove). Expected is the
-// state the caller based the change on.
+// state the caller based the change on. Mode, when non-zero, replaces the
+// private 0600 of the written file (and of the file a rollback restores),
+// for a script that must stay executable; it never carries a secret.
+// Secret marks a file that holds a credential: its previous content is not
+// copied into the backup directory (a rollback still restores it from
+// memory), so the credential lives in that one file only.
 type Change struct {
 	Expected Snapshot
 	Data     []byte
 	Remove   bool
+	Mode     os.FileMode
+	Secret   bool
 }
 
 // ApplyOptions configures Apply. Backups go to
@@ -44,10 +51,14 @@ type ApplyResult struct {
 // beforeWrite is a test hook called before the i-th write.
 var beforeWrite func(i int)
 
+// stateFile is one record of the restore info. Secret marks a file whose
+// previous content was deliberately not backed up (Change.Secret), so an
+// empty Backup there is not a missing backup.
 type stateFile struct {
 	Path    string `json:"path"`
 	Backup  string `json:"backup"`
 	Existed bool   `json:"existed"`
+	Secret  bool   `json:"secret,omitempty"`
 }
 
 func (c Change) noop() bool {
@@ -182,7 +193,7 @@ func write(c Change) error {
 	if c.Remove {
 		return os.Remove(c.Expected.Path)
 	}
-	return WritePrivate(c.Expected.Path, c.Data)
+	return writeMode(c.Expected.Path, c.Data, c.Mode)
 }
 
 // rollbackOne undoes c only if the file still holds exactly what Apply wrote
@@ -202,7 +213,7 @@ func rollbackOne(c Change, writeFailed bool) error {
 		if now.Exists {
 			return errors.New("changed by another program")
 		}
-		return WritePrivate(c.Expected.Path, c.Expected.Data)
+		return writeMode(c.Expected.Path, c.Expected.Data, c.Mode)
 	}
 	if !now.Exists || !bytes.Equal(now.Data, c.Data) {
 		return errors.New("changed by another program")
@@ -210,7 +221,7 @@ func rollbackOne(c Change, writeFailed bool) error {
 	if !c.Expected.Exists {
 		return os.Remove(c.Expected.Path)
 	}
-	return WritePrivate(c.Expected.Path, c.Expected.Data)
+	return writeMode(c.Expected.Path, c.Expected.Data, c.Mode)
 }
 
 func writeBackup(todo []Change, o ApplyOptions) (string, error) {
@@ -261,14 +272,14 @@ func makeUniqueDir(base string) (string, error) {
 	}
 }
 
-// backupFiles copies the existing originals into dir under unique names
-// and returns their state records.
+// backupFiles copies the existing originals, secrets excepted, into dir
+// under unique names and returns their state records.
 func backupFiles(dir string, todo []Change, stateName string) ([]stateFile, error) {
 	files := make([]stateFile, 0, len(todo))
 	used := map[string]bool{stateName: true}
 	for i, c := range todo {
-		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists}
-		if c.Expected.Exists {
+		sf := stateFile{Path: c.Expected.Path, Existed: c.Expected.Exists, Secret: c.Secret}
+		if c.Expected.Exists && !c.Secret {
 			name := filepath.Base(c.Expected.Path)
 			if used[name] {
 				name = strconv.Itoa(i) + "-" + name

@@ -53,7 +53,14 @@ var afterRename func(path string) error
 
 // WritePrivate atomically replaces path with data, mode 0600 (owner-only ACL
 // on Windows). Missing parent directories are created private.
-func WritePrivate(path string, data []byte) (err error) {
+func WritePrivate(path string, data []byte) error {
+	return writeMode(path, data, 0)
+}
+
+// writeMode is WritePrivate with mode (non-zero) set on the file before it
+// is renamed into place. On Windows os.Chmod only toggles the read-only
+// attribute, so the file keeps its owner-only ACL.
+func writeMode(path string, data []byte, mode os.FileMode) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -71,6 +78,11 @@ func WritePrivate(path string, data []byte) (err error) {
 	}()
 	if err = SecurePath(name, false); err != nil {
 		return err
+	}
+	if mode != 0 {
+		if err = os.Chmod(name, mode); err != nil {
+			return err
+		}
 	}
 	if _, err = tmp.Write(data); err != nil {
 		return err

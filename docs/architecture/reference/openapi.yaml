@@ -184,8 +184,10 @@ paths:
       tags: [inference]
       summary: Anthropic Messages API (Claude Code)
       description: >
-        Bearer-only, scope `gateway:use` or `llm:invoke`. Native passthrough
-        when the target application supports it — the only path where
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header (an Authorization header, valid or not, is then
+        the only credential read), scope `gateway:use` or `llm:invoke`. Native
+        passthrough when the target application supports it — the only path where
         Anthropic streaming works end-to-end. Alias: /anthropic/v1/messages.
         The request's `output_config.effort` is mapped onto the levels of the
         serving mapping's reasoning configuration for a llama.cpp, vLLM,
@@ -219,7 +221,7 @@ paths:
         with a reset the caller may see, the same billing_error block with
         Retry-After and the reset in RFC 3339 in the message, otherwise the
         Error envelope without Retry-After; an unknown model stays 404.
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -229,7 +231,7 @@ paths:
     post:
       tags: [inference]
       summary: Alias of /v1/messages
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1110,7 +1112,10 @@ paths:
     post:
       tags: [inference]
       summary: Anthropic token counting (no upstream inference, no billing)
-      security: [{ bearerAuth: [] }]
+      description: >
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header; scope `gateway:use` or `llm:invoke`.
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1119,7 +1124,7 @@ paths:
     post:
       tags: [inference]
       summary: Alias of /v1/messages/count_tokens
-      security: [{ bearerAuth: [] }]
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -1388,7 +1393,18 @@ paths:
         original_model_id and the honest display_name as siblings of
         `capabilities` (see the OriginalModelId schema). A model with
         reasoning levels also carries `reasoning` (see ModelReasoning), left
-        out when it has none. Alias: /openai/v1/models.
+        out when it has none. Each entry also carries `native_api` (the wire
+        the model is forwarded on untranslated, omitted when unknown or when that wire is not in `api`), `api`
+        (the wires it can be called on, native first) and `kind`. The query
+        `flavors=all` lists every row with the openai or the anthropic flavor
+        and leaves out generated Claude alias rows; any other value keeps the
+        default row set. Alias: /openai/v1/models.
+      parameters:
+        - name: flavors
+          in: query
+          required: false
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -1400,7 +1416,13 @@ paths:
   /openai/v1/models:
     get:
       tags: [inference]
-      summary: Alias of /v1/models
+      summary: Alias of /v1/models (also takes `flavors=all`)
+      parameters:
+        - name: flavors
+          in: query
+          required: false
+          description: '`all` lists every openai- or anthropic-flavor row (no generated Claude alias rows); any other value keeps the default row set.'
+          schema: { type: string, enum: [all] }
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -1414,12 +1436,14 @@ paths:
       tags: [inference]
       summary: Anthropic-shaped model listing
       description: >
-        Bearer-only, scope `gateway:use`. Lists the models offered under the
-        `anthropic` flavor. A token with the claude_model_aliases setting also
-        sees its generated Claude alias rows (`anthropic-local-<hash>` ids),
-        whose display_name is the honest label and which alone carry
-        original_model_id (see the OriginalModelId schema).
-      security: [{ bearerAuth: [] }]
+        Bearer, or the token as `x-api-key` when the request has no
+        Authorization header; scope `gateway:use`. Lists the models offered
+        under the `anthropic` flavor. A token with the claude_model_aliases
+        setting also sees its generated Claude alias rows
+        (`anthropic-local-<hash>` ids), whose display_name is the honest label
+        and which alone carry original_model_id (see the OriginalModelId
+        schema).
+      security: [{ bearerAuth: [] }, { anthropicApiKey: [] }]
       responses:
         '200':
           description: The models offered under the `anthropic` flavor.
@@ -6761,11 +6785,16 @@ paths:
   /api/connect/v1/download/{path}:
     get:
       tags: [connect]
-      summary: Download a gateway-connect binary/manifest/config
+      summary: Download a gateway-connect binary/manifest/config or the VS Code extension
       description: >
         Token download for scripts: `path` is an os-arch target, `manifest`
-        or `config`. Needs a normal API token with `gateway:use` (service
-        tokens with only `llm:invoke` get 403). Served on the main listener
+        or `config`, or `vscode-extension` (the OP AI Gateway VSIX, with
+        `X-Checksum-SHA256` and an `op-ai-gateway-<version>.vsix` attachment
+        name) or `vscode-extension.json` (its manifest
+        `{schema, version, filename, size, sha256, built_at}`); both answer 404
+        `connect.extension_unavailable` when not built. Needs a normal API
+        token with `gateway:use` (service tokens with only `llm:invoke` get
+        403). Served on the main listener
         only and not subject to the NetBird agent-download restriction. The
         config's gateway URL follows the same rules as
         `/api/portal/connect-binaries/config`. The config and manifest
@@ -6830,6 +6859,18 @@ components:
       description: >
         User API token or service token. Scopes (enforced server-side, not
         via OAuth): gateway:use, llm:invoke, admin, system.
+    anthropicApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: >
+        The same user API token or service token, sent the way Anthropic
+        clients send a key. Accepted only on the Anthropic-protocol routes
+        (/v1/messages, /v1/messages/count_tokens, their /anthropic/ aliases
+        and /anthropic/v1/models), and only when the request carries no
+        Authorization header: a present Authorization header is the only
+        credential read. Same lookup, scopes and 401 auth.invalid_token as
+        bearerAuth.
     agentToken:
       type: http
       scheme: bearer
@@ -7573,8 +7614,8 @@ components:
       type: object
       description: >
         The capability flags both /v1/models and /api/v1/models carry per model,
-        built by one shared helper so the two listings stay identical (issue
-        #222). vision/image/image_edit are the portal's fail-closed AND-folds;
+        built by one shared helper (issue #222); /v1/models adds a `reasoning`
+        boolean to the object, /api/v1/models does not. vision/image/image_edit are the portal's fail-closed AND-folds;
         trained_for_tool_use is always true. vision and trained_for_tool_use are
         the keys the LM Studio v2 shape / opencode read; image and image_edit are
         gateway extensions beyond those two keys.
@@ -7813,12 +7854,42 @@ components:
           type: array
           items:
             type: object
-            required: [id, object, owned_by, capabilities]
+            required: [id, object, owned_by, capabilities, api, kind]
             properties:
               id: { type: string, description: The gateway model name. }
               object: { type: string, const: model }
               owned_by: { type: string, const: op-ai-gateway }
-              capabilities: { $ref: '#/components/schemas/ModelCapabilities' }
+              capabilities:
+                allOf:
+                  - { $ref: '#/components/schemas/ModelCapabilities' }
+                  - type: object
+                    required: [reasoning]
+                    properties:
+                      reasoning:
+                        type: boolean
+                        description: True when the model has reasoning levels (see the `reasoning` property).
+              native_api:
+                type: string
+                enum: [messages, responses, chat_completions]
+                description: >
+                  The wire the gateway forwards the model on untranslated.
+                  Emitted only when that wire is also in `api` (an endpoint the
+                  gateway accepts for the name); otherwise omitted, and clients
+                  prefer `chat_completions` when `api` offers it (the gateway
+                  translates), else they use the first `api` entry. A row of any
+                  kind carries it (an image-only local model reports
+                  chat_completions); read `kind` to tell them apart.
+              api:
+                type: array
+                items: { type: string, enum: [messages, chat_completions, responses] }
+                description: >
+                  The wires the row can be called on: messages (anthropic
+                  flavor), chat_completions (openai flavor), responses (openai
+                  flavor, only when it is the native wire); the native wire first.
+              kind:
+                type: string
+                enum: [chat, embedding, rerank, transcription, speech, image, decision]
+                description: What the row is for; chat when no specialised capability applies.
               context_length:
                 type: integer
                 minimum: 1

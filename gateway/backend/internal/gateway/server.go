@@ -2040,16 +2040,66 @@ func (s *Server) gatedAgentRoute(h http.HandlerFunc, gate func(context.Context) 
 }
 
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (auth.Token, bool) {
+	return s.authenticateCredential(w, r.Header.Get("Authorization"))
+}
+
+// authenticateCredential resolves credential, an Authorization header value, to
+// its token through the one token-resolution path (Tokens.LookupBearer), or
+// answers 401 auth.invalid_token.
+func (s *Server) authenticateCredential(w http.ResponseWriter, credential string) (auth.Token, bool) {
 	if s.Tokens == nil {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
 	}
-	token, ok := s.Tokens.LookupBearer(r.Header.Get("Authorization"))
+	token, ok := s.Tokens.LookupBearer(credential)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 		return auth.Token{}, false
 	}
 	return token, true
+}
+
+// anthropicCredential is the Authorization value the Anthropic-protocol routes
+// (/v1/messages, /v1/messages/count_tokens, their /anthropic/ twins and
+// /anthropic/v1/models) authenticate. VS Code's Copilot Chat BYOK sends a
+// Messages-wire model's key as x-api-key and never as Authorization, so these
+// routes, and only these, also accept the gateway token there:
+//
+//   - a request with an Authorization header (whatever its value, empty
+//     included) is authenticated by that header alone, exactly as every other
+//     route: x-api-key is then ignored, so a refused Authorization is never
+//     rescued by it. A present-but-empty Authorization counts as present and
+//     so fails closed; this differs on purpose from realtimeAuthRequest, which
+//     treats an empty Authorization (Get == "") as absent;
+//   - otherwise a non-blank x-api-key is the token secret and is presented as a
+//     bearer, so it takes the same lookup (hash, active, expiry, service) and the
+//     same scopes as one. A "Bearer " prefix inside x-api-key is not special-cased:
+//     it becomes part of the secret and misses;
+//   - otherwise the answer is "", which no store resolves.
+//
+// The inbound x-api-key is read for authentication only: no upstream request is
+// built from the inbound header set (the upstream credential is the target's own,
+// applied by provider.applyUpstreamAuth), and a capture redacts x-api-key.
+func anthropicCredential(h http.Header) string {
+	if _, present := h["Authorization"]; present {
+		return h.Get("Authorization")
+	}
+	key := strings.TrimSpace(h.Get("X-Api-Key"))
+	if key == "" {
+		return ""
+	}
+	return "Bearer " + key
+}
+
+// requireAnthropicAnyScope is requireAnyScope for the Anthropic-protocol routes:
+// the principal is resolved from anthropicCredential (bearer, or x-api-key when
+// the request has no Authorization header) and must carry at least one of scopes.
+func (s *Server) requireAnthropicAnyScope(w http.ResponseWriter, r *http.Request, scopes ...string) (auth.Token, bool) {
+	token, ok := s.authenticateCredential(w, anthropicCredential(r.Header))
+	if !ok {
+		return auth.Token{}, false
+	}
+	return requireTokenAnyScope(w, token, scopes)
 }
 
 func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, scope string) (auth.Token, bool) {
@@ -2073,6 +2123,12 @@ func (s *Server) requireAnyScope(w http.ResponseWriter, r *http.Request, scopes 
 	if !ok {
 		return auth.Token{}, false
 	}
+	return requireTokenAnyScope(w, token, scopes)
+}
+
+// requireTokenAnyScope passes an authenticated token on when it carries at least
+// one of scopes, and otherwise answers 403 auth.insufficient_scope.
+func requireTokenAnyScope(w http.ResponseWriter, token auth.Token, scopes []string) (auth.Token, bool) {
 	if !hasAnyScope(token, scopes) {
 		writeJSON(w, http.StatusForbidden, apierror.Response("auth.insufficient_scope", "insufficient token scope", ""))
 		return auth.Token{}, false
@@ -2096,41 +2152,122 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	// openAIModelDTOs documents as exactly the names ModelsForFlavor lists (a
 	// test pins it); unlike that ids-only list they carry each model's context
 	// window.
-	models := openAIModelDTOs(s.Portal.Models(r.Context(), token).Data)
+	rows := s.Portal.Models(r.Context(), token).Data
+	// ?flavors=all widens the row set to every chat-capable row (openai or
+	// anthropic flavor, generated Claude aliases left out) for the Copilot
+	// clients; any other value, or none, keeps the openai-flavor rows.
+	var models []portal.ModelDTO
+	if r.URL.Query().Get("flavors") == "all" {
+		models = allChatFlavorDTOs(rows)
+	} else {
+		models = openAIModelDTOs(rows)
+	}
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		item := map[string]any{
-			"id":       m.ID,
-			"object":   "model",
-			"owned_by": "op-ai-gateway",
-			// capabilities is the same object /api/v1/models carries, so the two
-			// listings stay in lockstep; it is always present (unlike
-			// context_length, which is omitted when the window is unknown).
-			"capabilities": modelCapabilities(m),
-		}
-		// context_length is the usable window in tokens, the standard location
-		// clients read a model's context from (no released opencode is known to
-		// read it yet, per issue #171's reading); it is left out, not zero, when no
-		// mapping of the model knows it.
-		if m.ContextSize > 0 {
-			item["context_length"] = m.ContextSize
-		}
-		addReasoningMetadata(item, m)
-		addClaudeAliasMetadata(item, m)
-		data = append(data, item)
+		data = append(data, openAIModelItem(m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
+// openAIModelItem is one /v1/models entry.
+func openAIModelItem(m portal.ModelDTO) map[string]any {
+	// capabilities is the object /api/v1/models carries plus reasoning (whether
+	// the row has reasoning levels, exactly when addReasoningMetadata adds the
+	// reasoning key); it is always present (unlike context_length, which is
+	// omitted when the window is unknown).
+	caps := modelCapabilities(m)
+	caps["reasoning"] = m.Reasoning != nil && len(m.Reasoning.Levels) > 0
+	apis := modelAPIs(m)
+	item := map[string]any{
+		"id":           m.ID,
+		"object":       "model",
+		"owned_by":     "op-ai-gateway",
+		"capabilities": caps,
+		"api":          apis,
+		"kind":         modelKind(m),
+	}
+	// native_api is the wire the gateway forwards the model on untranslated.
+	// Clients send on it, so it is emitted only when it is an endpoint the
+	// gateway accepts for this name (it is in api); otherwise it is left out and
+	// clients prefer chat_completions when api offers it (the gateway then
+	// translates), else they use the first api entry. Every such row carries it
+	// whatever its kind, which is why kind exists.
+	if m.NativeAPI != "" && slices.Contains(apis, m.NativeAPI) {
+		item["native_api"] = m.NativeAPI
+	}
+	// context_length is the usable window in tokens, the standard location
+	// clients read a model's context from (no released opencode is known to
+	// read it yet, per issue #171's reading); it is left out, not zero, when no
+	// mapping of the model knows it.
+	if m.ContextSize > 0 {
+		item["context_length"] = m.ContextSize
+	}
+	addReasoningMetadata(item, m)
+	addClaudeAliasMetadata(item, m)
+	return item
+}
+
+// modelAPIs lists the wires a row can be called on: messages (anthropic
+// flavor), chat_completions (openai flavor) and responses (openai flavor, only
+// when it is the native wire), in that order with the native wire moved
+// first. A native wire the flavors do not offer is not listed.
+func modelAPIs(m portal.ModelDTO) []string {
+	out := make([]string, 0, 3)
+	if slices.Contains(m.Flavors, routing.APIFlavorAnthropic) {
+		out = append(out, portal.WireMessages)
+	}
+	if slices.Contains(m.Flavors, routing.APIFlavorOpenAI) {
+		out = append(out, portal.WireChatCompletions)
+	}
+	if m.NativeAPI == portal.WireResponses && slices.Contains(m.Flavors, routing.APIFlavorOpenAI) {
+		out = append(out, portal.WireResponses)
+	}
+	if i := slices.Index(out, m.NativeAPI); i > 0 {
+		out = slices.Insert(slices.Delete(out, i, i+1), 0, m.NativeAPI)
+	}
+	return out
+}
+
+// modelKind names what a row is for: the first matching specialised capability,
+// else chat.
+func modelKind(m portal.ModelDTO) string {
+	switch {
+	case m.Embedding:
+		return "embedding"
+	case m.Rerank:
+		return "rerank"
+	case m.Transcription:
+		return "transcription"
+	case m.Speech:
+		return "speech"
+	case m.Image:
+		return "image"
+	case m.Decision:
+		return "decision"
+	}
+	return "chat"
+}
+
+// allChatFlavorDTOs keeps, in order, the rows with the openai or anthropic
+// flavor, dropping generated Claude alias rows (OriginalModelID set): the
+// Copilot clients list real models only.
+func allChatFlavorDTOs(models []portal.ModelDTO) []portal.ModelDTO {
+	return filterModelDTOs(models, func(m portal.ModelDTO) bool {
+		return m.OriginalModelID == "" &&
+			(slices.Contains(m.Flavors, routing.APIFlavorOpenAI) || slices.Contains(m.Flavors, routing.APIFlavorAnthropic))
+	})
+}
+
 // modelCapabilities is the capability object both /v1/models and the LM Studio
 // v2 /api/v1/models carry per model, built by one function so the two listings
-// stay identical. vision (accepts image input), image (generates images) and
-// image_edit (edits images) are the fail-closed AND-folds the portal row already
-// carries. trained_for_tool_use is a CONSTANT true: the gateway tracks no
-// per-model tool-support verdict (see #219), so every chat model it lists is
-// advertised tool-capable. vision and trained_for_tool_use are the two keys the
-// LM Studio v2 shape / opencode read (per issue #171's reading of opencode's
-// source); image and image_edit are gateway extensions beyond those two keys.
+// share it; /v1/models adds a reasoning flag on top (openAIModelItem). vision
+// (accepts image input), image (generates images) and image_edit (edits
+// images) are the fail-closed AND-folds the portal row already carries.
+// trained_for_tool_use is a CONSTANT true: the gateway tracks no per-model
+// tool-support verdict (see #219), so every chat model it lists is advertised
+// tool-capable. vision and trained_for_tool_use are the two keys the LM Studio
+// v2 shape / opencode read (per issue #171's reading of opencode's source);
+// image and image_edit are gateway extensions beyond those two keys.
 func modelCapabilities(m portal.ModelDTO) map[string]any {
 	return map[string]any{
 		"vision":               m.Vision,
@@ -2235,9 +2372,14 @@ func anthropicModelDTOs(models []portal.ModelDTO) []portal.ModelDTO {
 // modelDTOsOnFlavor keeps, in order, the rows whose flavors carry flavor. The
 // result is non-nil even when no row qualifies.
 func modelDTOsOnFlavor(models []portal.ModelDTO, flavor string) []portal.ModelDTO {
+	return filterModelDTOs(models, func(m portal.ModelDTO) bool { return slices.Contains(m.Flavors, flavor) })
+}
+
+// filterModelDTOs keeps, in order, the rows keep accepts; the result is non-nil.
+func filterModelDTOs(models []portal.ModelDTO, keep func(portal.ModelDTO) bool) []portal.ModelDTO {
 	out := make([]portal.ModelDTO, 0, len(models))
 	for _, m := range models {
-		if slices.Contains(m.Flavors, flavor) {
+		if keep(m) {
 			out = append(out, m)
 		}
 	}
@@ -2266,7 +2408,7 @@ func (s *Server) handleAnthropicModels(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	token, ok := s.requireScope(w, r, scopeGatewayUse)
+	token, ok := s.requireAnthropicAnyScope(w, r, scopeGatewayUse)
 	if !ok {
 		return
 	}
@@ -2762,10 +2904,10 @@ func (s *Server) subscriptionRefreshUsable(ctx context.Context, accountID string
 	return false
 }
 
-// errUnknownSubscriptionVendor marks a subscription account whose vendor is none of
-// OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet fails closed with it so the
-// caller logs the unknown vendor at Debug and serves no bearer, rather than the
-// generic refresh-failure Warn.
+// errUnknownSubscriptionVendor marks a subscription account whose vendor is
+// none of OpenAI, Anthropic or GitHub Copilot. refreshSubscriptionTokenSet
+// fails closed with it so the caller logs the unknown vendor at Debug and
+// serves no bearer, rather than the generic refresh-failure Warn.
 var errUnknownSubscriptionVendor = errors.New("subscription account has an unknown vendor")
 
 // refreshSubscriptionTokenSet refreshes ts against the account's OWN token endpoint,

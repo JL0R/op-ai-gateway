@@ -67,6 +67,11 @@ several architectural decisions exist specifically to satisfy them.
   transcription endpoint's own loopback-admitting handler), and none accepts the
   session cookie other than `/v1/chat/completions`; the decision endpoints
   (`/v1/systemone`, `/v1/systemone/models`, `/v1/decisions`) accept neither, bearer only.
+  The bearer token has one alternative header: the Anthropic-protocol routes
+  (`/v1/messages`, `/v1/messages/count_tokens`, their `/anthropic/` aliases and
+  `/anthropic/v1/models`) also take it as `x-api-key` when the request carries no
+  `Authorization` header (VS Code's Copilot Chat sends a Messages model's key that way);
+  no other route does.
 - **The public listener and the mesh (agent) listener are separate enforcement
   surfaces** with independent TLS and authorization.
 

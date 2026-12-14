@@ -1,0 +1,6 @@
+# Build-context excludes for Dockerfile.agent-builder (BuildKit reads this file next to
+# the Dockerfile; the context is the repository root). Keep host-built artifacts out of
+# the vsix stage: it runs its own npm ci and package.
+vscode-extension/node_modules
+vscode-extension/dist
+vscode-extension/*.vsix

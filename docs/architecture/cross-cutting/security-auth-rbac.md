@@ -11,7 +11,7 @@ different trust boundary:
 | Surface | Who uses it | Credential | Handled by |
 |---|---|---|---|
 | Portal session | The browser SPA | `op_ai_gateway_session` cookie + `X-OP-CSRF` header on unsafe methods | `internal/gateway/auth.go` (`authenticateWeb`) |
-| Bearer API token | External OpenAI/Anthropic-compatible clients, Codex, Claude Code, service integrations | `Authorization: Bearer <secret>` | `internal/auth.TokenStore`, `internal/gateway/server.go` (`authenticate`) |
+| Bearer API token | External OpenAI/Anthropic-compatible clients, Codex, Claude Code, service integrations | `Authorization: Bearer <secret>`; on the five Anthropic-protocol routes alternatively `x-api-key: <secret>` when the request has no `Authorization` header | `internal/auth.TokenStore`, `internal/gateway/server.go` (`authenticate`, `requireAnthropicAnyScope`) |
 | Internal trusted loopback | The gateway's own background chat-run executor, and the portal's live-transcription WebSocket adapter, calling the gateway itself | `X-OP-Internal-Auth` + `X-OP-Internal-User`, guarded by a per-process secret | `internal/gateway/auth.go` (`authenticateWeb`, for `/v1/chat/completions` and every Portal/Admin/System route) and `internal/gateway/auth_internal_or_bearer.go` (`authenticateInternalOrBearer`, for `/v1/images/generations`, `/v1/images/edits`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/transcriptions/details`, `/v1/audio/transcriptions/live` and `/v1/audio/voices` only) |
 | Agent token | The `op-ai-server-agent` reporting/proxy process on each AI server | `Authorization: Bearer <agent-secret>` against a separate token universe | `internal/gateway/agent_auth.go` |
 
@@ -158,7 +158,10 @@ principal, or the internal loopback all eventually resolve into. Key fields:
 **At rest, a token's secret is never stored** — only
 `SHA-256(secret)` (hex-encoded, `auth.HashSecret`) is persisted, and lookup
 (`TokenStore.LookupBearer`) re-hashes the presented `Authorization: Bearer
-<secret>` value and looks it up by hash. There is no reversible encryption
+<secret>` value and looks it up by hash. On the Anthropic-protocol routes an
+`x-api-key` presented without an `Authorization` header is handed to the same
+lookup as `Bearer <value>` (`anthropicCredential`), so there is one resolution
+path for both headers. There is no reversible encryption
 here because there is nothing to reverse: an active, non-expired match is a
 valid token, a miss is not, and the plaintext secret is shown to the operator
 exactly once, at creation time. The SQL store's `LookupBearer` also records the
@@ -481,9 +484,17 @@ flowchart TD
 
     H -- "GET /api/portal/models<br/>+ X-OP-Run-As-Token<br/>(bearer: 403 before lookup)" --> O
 
-    D -- "/v1/responses, /v1/messages,<br/>/v1/messages/count_tokens,<br/>model-listing endpoints" --> P["Bearer ONLY<br/>(authenticate / requireAnyScope)"]
+    D -- "/v1/responses,<br/>OpenAI/LM Studio/System One<br/>model-listing endpoints" --> P["Bearer ONLY<br/>(authenticate / requireAnyScope)"]
     P -- no/invalid bearer --> X2
     P -- pass --> L
+
+    D -- "/v1/messages, /v1/messages/count_tokens,<br/>/anthropic/v1/models<br/>(/anthropic/v1/... aliases)" --> AA{"Authorization header present?"}
+    AA -- "yes (any value)" --> P
+    AA -- no --> AB{"x-api-key non-blank?"}
+    AB -- yes --> AC["Same lookup as a bearer<br/>of the x-api-key value<br/>(requireAnthropicAnyScope)"]
+    AB -- no --> X2
+    AC -- miss --> X2
+    AC -- "pass (scope checked)" --> L
 
     D -- "/v1/images/generations, /v1/images/edits,<br/>/v1/audio/speech, /v1/audio/transcriptions,<br/>/v1/audio/transcriptions/live, /v1/audio/voices<br/>(/openai/v1/... aliases)" --> R{"X-OP-Internal-Auth<br/>matches secret?"}
     R -- yes --> S["Loopback principal<br/>(session-shaped, never elevated)"]
@@ -1500,7 +1511,7 @@ canonicalizes header casing:
 | `Cookie` | session secret |
 | `X-OP-CSRF` | CSRF token |
 | `X-OP-Run-As-Token` | run-as token selector |
-| `x-api-key` | native Anthropic vendor-account credential (the header it travels in on the translated upstream request) |
+| `x-api-key` | native Anthropic vendor-account credential (the header it travels in on the translated upstream request), and the gateway token itself on an inbound Anthropic-protocol request that authenticates with it |
 | `x-goog-api-key` | native Gemini vendor-account credential (the header it travels in on the translated upstream request) |
 
 Each matched header's value is replaced with the literal marker

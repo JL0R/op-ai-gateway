@@ -16,6 +16,7 @@ import (
 	"op-ai-gateway-connect/internal/prompt"
 	"op-ai-gateway-connect/internal/target"
 	"op-ai-gateway-connect/internal/version"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -187,13 +188,20 @@ func runStatus(ctx context.Context, args []string, d Deps) int {
 		return exitOK
 	}
 	for _, t := range d.Targets {
-		_, _ = fmt.Fprintln(d.Env.Out, statusLine(ctx, d, t, g.options(extra)))
+		st := t.Status(ctx, d.Env, g.options(extra))
+		_, _ = fmt.Fprintln(d.Env.Out, formatStatus(t, st))
+		for _, w := range st.Warnings {
+			_, _ = fmt.Fprintln(d.Env.Out, "  Warnung: "+w)
+		}
 	}
 	return exitOK
 }
 
 func statusLine(ctx context.Context, d Deps, t target.Target, o target.Options) string {
-	st := t.Status(ctx, d.Env, o)
+	return formatStatus(t, t.Status(ctx, d.Env, o))
+}
+
+func formatStatus(t target.Target, st target.Status) string {
 	conf, act := "nicht eingerichtet", "inaktiv"
 	if st.Configured {
 		conf = "eingerichtet"
@@ -260,14 +268,22 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 		res target.Result
 		err error
 	)
-	switch a {
-	case target.ActionSetup:
+	needToken, err := needsToken(ctx, d, t, a, o)
+	if err != nil {
+		return err
+	}
+	switch {
+	case a == target.ActionSetup:
 		res, err = runSetup(ctx, d, t, g, o)
-	case target.ActionOn:
+	case needToken:
+		res, err = withTokenRetries(ctx, d, func(token string) (target.Result, error) {
+			return t.(target.TokenActor).RunWithToken(ctx, d.Env, a, token, o)
+		})
+	case a == target.ActionOn:
 		res, err = t.Switch(ctx, d.Env, true, o)
-	case target.ActionOff:
+	case a == target.ActionOff:
 		res, err = t.Switch(ctx, d.Env, false, o)
-	case target.ActionUpdate:
+	case a == target.ActionUpdate:
 		res, err = t.Update(ctx, d.Env, o)
 	}
 	if err != nil {
@@ -278,6 +294,10 @@ func execute(ctx context.Context, d Deps, t target.Target, a target.Action, g gl
 }
 
 func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.Options) (target.Result, error) {
+	o, err := askSetupChoices(d, t, o)
+	if err != nil {
+		return target.Result{}, err
+	}
 	if !t.NeedsCredentials(target.ActionSetup, o) {
 		return t.Setup(ctx, d.Env, target.Connection{}, o)
 	}
@@ -301,6 +321,42 @@ func runSetup(ctx context.Context, d Deps, t target.Target, g globals, o target.
 		}
 	}
 	return setupWithTokenRetries(ctx, d, t, root, setupScheme(o, cfg), o)
+}
+
+// askSetupChoices asks the target's setup choices whose flag is absent and
+// returns o with the answers as flag values. Without an interactive
+// terminal it fails naming the flag and its values.
+func askSetupChoices(d Deps, t target.Target, o target.Options) (target.Options, error) {
+	c, ok := t.(target.SetupChooser)
+	if !ok {
+		return o, nil
+	}
+	extra := make(map[string]string, len(o.Extra))
+	for k, v := range o.Extra {
+		extra[k] = v
+	}
+	for _, q := range c.SetupChoices(d.Env, o) {
+		if extra[q.Flag] != "" {
+			continue
+		}
+		values := make([]string, len(q.Options))
+		opts := make([]prompt.Option, len(q.Options))
+		for i, opt := range q.Options {
+			values[i] = opt.Value
+			opts[i] = prompt.Option{Key: strconv.Itoa(i + 1), Label: opt.Label}
+		}
+		if d.Prompt.MakeRaw == nil {
+			return o, userError(fmt.Sprintf("--%s fehlt; ohne interaktives Terminal angeben: %s.", q.Flag, strings.Join(values, " oder ")))
+		}
+		key, err := d.Prompt.Choose(q.Title, opts)
+		if err != nil {
+			return o, err
+		}
+		i, _ := strconv.Atoi(key)
+		extra[q.Flag] = q.Options[i-1].Value
+	}
+	o.Extra = extra
+	return o, nil
 }
 
 // loadConfig returns the located gateway-connect.json, nil when none exists.
@@ -330,6 +386,25 @@ func setupScheme(o target.Options, cfg *connectcfg.File) gatewayapi.AuthScheme {
 // setupWithTokenRetries prompts for the token and runs setup, asking again
 // on a rejected token up to maxTokenTries times.
 func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root string, scheme gatewayapi.AuthScheme, o target.Options) (target.Result, error) {
+	return withTokenRetries(ctx, d, func(token string) (target.Result, error) {
+		return t.Setup(ctx, d.Env, target.Connection{Root: root, Token: token, Scheme: scheme}, o)
+	})
+}
+
+// needsToken reports whether an action other than setup needs the token:
+// the target may need it (NeedsCredentials) and, being a TokenActor, needs
+// it now. A TokenActor's rejection comes before any prompt.
+func needsToken(ctx context.Context, d Deps, t target.Target, a target.Action, o target.Options) (bool, error) {
+	ta, ok := t.(target.TokenActor)
+	if a == target.ActionSetup || !ok || !t.NeedsCredentials(a, o) {
+		return false, nil
+	}
+	return ta.NeedsToken(ctx, d.Env, a, o)
+}
+
+// withTokenRetries prompts for the token and runs run with it, asking
+// again on a rejected token up to maxTokenTries times.
+func withTokenRetries(ctx context.Context, d Deps, run func(token string) (target.Result, error)) (target.Result, error) {
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return target.Result{}, err
@@ -338,7 +413,7 @@ func setupWithTokenRetries(ctx context.Context, d Deps, t target.Target, root st
 		if err != nil {
 			return target.Result{}, err
 		}
-		res, err := t.Setup(ctx, d.Env, target.Connection{Root: root, Token: token, Scheme: scheme}, o)
+		res, err := run(token)
 		if !errors.Is(err, gatewayapi.ErrUnauthorized) || attempt >= maxTokenTries {
 			return res, err
 		}
