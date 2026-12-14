@@ -397,8 +397,8 @@ export function ServerList({
   loading = false,
   pollIntervalMs,
   section = 'ai',
-  storageEnabled = true,
-  mirrorEnabled = true,
+  storageEnabled,
+  mirrorEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -529,8 +529,8 @@ export function ServerList({
   // While storage is off the storage-role features (catalog, jobs, copies) and the
   // storage role itself (unless already held) are not offered; while the mirror is
   // off neither mirror action is.
-  storageEnabled?: boolean;
-  mirrorEnabled?: boolean;
+  storageEnabled: boolean;
+  mirrorEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const isStorage = section === 'storage';

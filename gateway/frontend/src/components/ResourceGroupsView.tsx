@@ -292,7 +292,7 @@ export function ResourceGroupsView({
   api,
   role,
   vendorAccountSharingEnabled,
-  storageEnabled = true,
+  storageEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -322,7 +322,7 @@ export function ResourceGroupsView({
   // The storage module switch. While it is off the storage-access section is not
   // shown and its list is not requested (the backend answers 409); the stored
   // provisions are paused, not removed.
-  storageEnabled?: boolean;
+  storageEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const { showError, showSuccess } = useToast();

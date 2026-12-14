@@ -194,7 +194,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       };
       render(
         <ToastProvider>
-          <ResourceGroupsView t={t} api={fakeApi} role="admin" vendorAccountSharingEnabled />
+          <ResourceGroupsView
+            storageEnabled
+            t={t}
+            api={fakeApi}
+            role="admin"
+            vendorAccountSharingEnabled
+          />
         </ToastProvider>,
       );
       return { createResourceGroup: create as ReturnType<typeof vi.fn> };

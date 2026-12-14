@@ -5103,7 +5103,7 @@ const de = {
   errorMirrorModuleDisabled: 'Der Paket-Mirror ist in den Systemeinstellungen ausgeschaltet.',
   errorStorageModuleInUse: 'Storage-Jobs laufen noch. Abbrechen oder abwarten, dann ausschalten.',
   errorMirrorModuleInUse:
-    'Mirror-Vorabfüllungen oder Cache-Löschungen laufen noch. Abbrechen oder abwarten, dann ausschalten.',
+    'Mirror-Vorabfüllungen oder Cache-Löschungen laufen noch. Abwarten oder die Vorabfüll-Liste des Profils leeren, dann ausschalten.',
   errorStoragePackageBusy: 'Das Paket wird gerade bearbeitet',
   errorStorageManageForbidden: 'Dir fehlt das Recht, diesen Storage-Server zu verwalten',
   errorStorageUploadNotFound: 'Der Upload existiert nicht mehr',
@@ -10276,7 +10276,7 @@ const en: PortalMessages = {
   errorMirrorModuleDisabled: 'The package mirror is switched off in the system settings.',
   errorStorageModuleInUse: 'Storage jobs are still running. Cancel them or wait, then switch off.',
   errorMirrorModuleInUse:
-    'Mirror prefill runs or cache deletes are still running. Cancel them or wait, then switch off.',
+    "Mirror prefill runs or cache deletes are still running. Wait for them or clear the profile's prefill list, then switch off.",
   errorStoragePackageBusy: 'The package is being processed',
   errorStorageManageForbidden: 'You lack the right to manage this storage server',
   errorStorageUploadNotFound: 'The upload no longer exists',

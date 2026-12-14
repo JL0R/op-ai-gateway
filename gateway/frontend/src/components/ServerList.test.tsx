@@ -457,7 +457,15 @@ function renderList(servers: PortalServer[]) {
 
   render(
     <ToastProvider>
-      <ServerList t={t} api={fakeApi} servers={servers} setServers={vi.fn()} role="user" />
+      <ServerList
+        storageEnabled
+        mirrorEnabled
+        t={t}
+        api={fakeApi}
+        servers={servers}
+        setServers={vi.fn()}
+        role="user"
+      />
     </ToastProvider>,
   );
 }
@@ -499,7 +507,15 @@ describe('ServerList Agent column', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={servers} setServers={vi.fn()} role="user" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={servers}
+          setServers={vi.fn()}
+          role="user"
+        />
       </ToastProvider>,
     );
   }
@@ -602,7 +618,15 @@ describe('ServerList path suffix', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -648,7 +672,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -690,7 +722,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -731,7 +771,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -780,7 +828,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -813,7 +869,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -871,7 +935,15 @@ describe('ServerList energy config', () => {
 
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -916,7 +988,15 @@ describe('ServerList admin-group picker (Phase B, spec 2026-08-10)', () => {
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
     return { createServer: create as ReturnType<typeof vi.fn> };
@@ -1055,7 +1135,15 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -1093,7 +1181,15 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -1139,7 +1235,15 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -1190,7 +1294,15 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[server]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
 
@@ -1233,6 +1345,8 @@ describe('ServerList performance sub-view', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={[makeServer('perf', 'healthy')]}
@@ -1291,6 +1405,8 @@ describe('ServerList benchmark', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={[makeServer('bench', 'healthy')]}
@@ -1328,6 +1444,8 @@ describe('ServerList benchmark', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={[makeServer('srv-run', 'healthy'), makeServer('srv-idle', 'healthy')]}
@@ -1432,6 +1550,8 @@ describe('ServerList NetBird', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={opts.servers ?? []}
@@ -2801,6 +2921,8 @@ describe('ServerList certificate override', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={opts.servers ?? []}
@@ -2910,6 +3032,8 @@ describe('ServerList https-switch override (P4 Task 11)', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={opts.servers ?? []}
@@ -3041,6 +3165,8 @@ describe('ServerList live poll', () => {
       render(
         <ToastProvider>
           <ServerList
+            storageEnabled
+            mirrorEnabled
             t={t}
             api={fakeApi}
             servers={[makeServer('s1', 'healthy')]}
@@ -3068,7 +3194,15 @@ describe('ServerList live poll', () => {
       const fakeApi = fullFakeApi({ servers: vi.fn(async () => ({ data: [] })) });
       const { unmount } = render(
         <ToastProvider>
-          <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="user" />
+          <ServerList
+            storageEnabled
+            mirrorEnabled
+            t={t}
+            api={fakeApi}
+            servers={[]}
+            setServers={vi.fn()}
+            role="user"
+          />
         </ToastProvider>,
       );
       unmount();
@@ -3100,7 +3234,15 @@ describe('ServerList managed_runtime_only control', () => {
   function renderForm(api: ServerListApi, servers: PortalServer[], role = 'admin') {
     render(
       <ToastProvider>
-        <ServerList t={t} api={api} servers={servers} setServers={vi.fn()} role={role} />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={api}
+          servers={servers}
+          setServers={vi.fn()}
+          role={role}
+        />
       </ToastProvider>,
     );
   }
@@ -3658,6 +3800,8 @@ describe('ServerList storage section and roles', () => {
     render(
       <ToastProvider>
         <ServerList
+          storageEnabled
+          mirrorEnabled
           t={t}
           api={fakeApi}
           servers={[]}
@@ -3741,7 +3885,15 @@ describe('ServerList storage section and roles', () => {
     };
     render(
       <ToastProvider>
-        <ServerList t={t} api={fakeApi} servers={[]} setServers={vi.fn()} role="admin" />
+        <ServerList
+          storageEnabled
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[]}
+          setServers={vi.fn()}
+          role="admin"
+        />
       </ToastProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: t.serverCreate }));
@@ -3853,6 +4005,8 @@ describe('ServerList copy jobs action', () => {
           setServers={vi.fn()}
           role="admin"
           section={section}
+          storageEnabled
+          mirrorEnabled
         />
       </ToastProvider>,
     );
@@ -3903,6 +4057,8 @@ describe('ServerList mirror action', () => {
           setServers={vi.fn()}
           role="admin"
           section={section}
+          storageEnabled
+          mirrorEnabled
         />
       </ToastProvider>,
     );
@@ -3995,7 +4151,7 @@ describe('ServerList follows the storage and mirror switches', () => {
   function renderSwitch(
     section: 'ai' | 'storage',
     servers: PortalServer[],
-    flags: { storageEnabled?: boolean; mirrorEnabled?: boolean },
+    flags: { storageEnabled: boolean; mirrorEnabled: boolean },
   ) {
     const fakeApi = {
       ...baseServerListApi(),

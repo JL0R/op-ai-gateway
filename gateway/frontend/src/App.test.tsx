@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
 import App from './App';
@@ -2854,11 +2854,17 @@ describe('App', () => {
   });
 
   describe('storage and mirror module gates', () => {
+    // Waits until the probe was fetched AND its answer applied: the trailing macrotask
+    // lets the response chain and the state update run, so an absence check after it
+    // is about the fetched value rather than the initial (hidden) state.
     async function probeSettled() {
       await screen.findByText('Dev User');
       await waitFor(() =>
         expect(fetch).toHaveBeenCalledWith('/api/portal/storage/enabled', expect.anything()),
       );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
     }
 
     it('hides the storage and mirror entries while storage is off', async () => {
@@ -2914,6 +2920,55 @@ describe('App', () => {
       expect(
         screen.queryByRole('link', { name: messages.de.storageServers }),
       ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+    });
+
+    it('reveals the storage and mirror entries live after switching both on and saving', async () => {
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        screen.queryByRole('link', { name: messages.de.storageServers }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
+
+      await gotoNav(messages.de.system);
+      fireEvent.click(await screen.findByLabelText(messages.de.systemStorageEnabledLabel));
+      // The mirror checkbox is enabled once storage is checked.
+      fireEvent.click(screen.getByLabelText(messages.de.systemMirrorEnabledLabel));
+      fireEvent.click(screen.getByRole('button', { name: messages.de.save }));
+      await screen.findByText(messages.de.systemSaved);
+
+      // onSaved re-reads the probe: both entries appear without a reload.
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+      expect(await screen.findByRole('link', { name: messages.de.mirrorNav })).toBeInTheDocument();
+    });
+
+    it('hides the storage and mirror entries live after switching storage off and saving', async () => {
+      storageProbeMock = { storage_enabled: true, mirror_enabled: true };
+      currentRole = 'system_admin';
+      systemAdminModeMock = true;
+      renderApp();
+      await probeSettled();
+      expect(
+        await screen.findByRole('link', { name: messages.de.storageServers }),
+      ).toBeInTheDocument();
+
+      await gotoNav(messages.de.system);
+      // The settings mock does not report storage_enabled, so the checkbox starts
+      // off; saving it unchanged sends storage_enabled=false and the probe follows.
+      expect(await screen.findByLabelText(messages.de.systemStorageEnabledLabel)).not.toBeChecked();
+      fireEvent.click(screen.getByRole('button', { name: messages.de.save }));
+      await screen.findByText(messages.de.systemSaved);
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('link', { name: messages.de.storageServers }),
+        ).not.toBeInTheDocument(),
+      );
       expect(screen.queryByRole('link', { name: messages.de.mirrorNav })).not.toBeInTheDocument();
     });
   });

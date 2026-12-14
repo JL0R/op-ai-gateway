@@ -182,7 +182,7 @@ export function GroupsView({
   userId,
   systemAdminMode = false,
   vendorAccountSharingEnabled,
-  storageEnabled = true,
+  storageEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -223,7 +223,7 @@ export function GroupsView({
   /** The storage module switch. While it is off the "manage storage servers"
       permission column is hidden; the stored flag is untouched (every permission
       patch carries it over unchanged). */
-  storageEnabled?: boolean;
+  storageEnabled: boolean;
 }>) {
   const { showError } = useToast();
   const {

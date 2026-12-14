@@ -379,9 +379,9 @@ export function SystemSettings({
       setPendingCertEnabled(null);
       showSuccess(t.systemSaved);
       reloadTheme();
-      // The NetBird, certificates and vendor-accounts module toggles live here;
-      // let the shell re-check them so their nav items appear/disappear live (no
-      // manual refresh needed).
+      // The NetBird, certificates, vendor-accounts and storage/mirror module
+      // toggles live here; let the shell re-check them so their nav items
+      // appear/disappear live (no manual refresh needed).
       onSaved?.();
     } catch (err) {
       showError(formatPortalError(err, t));
