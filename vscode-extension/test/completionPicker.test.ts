@@ -25,7 +25,7 @@ describe('pickerItems', () => {
   ];
 
   it('lists Off, then FIM models, then chat models, each in list order', () => {
-    expect(pickerItems(models, '').map((i) => [i.id, i.description])).toEqual([
+    expect(pickerItems(models, 'none').map((i) => [i.id, i.description])).toEqual([
       ['', ''],
       ['fim1', 'FIM'],
       ['cop', 'Copilot · FIM'],
@@ -39,6 +39,15 @@ describe('pickerItems', () => {
     const items = pickerItems(models, '');
     expect(items[0]?.label).toBe('Off');
     expect(items[1]?.label).toBe('Name fim1');
+  });
+
+  it('appends "current" to the description of the current model', () => {
+    const d = (cur: string) =>
+      Object.fromEntries(pickerItems(models, cur).map((i) => [i.id, i.description]));
+    expect(d('fim2').fim2).toBe('FIM · current');
+    expect(d('cop').cop).toBe('Copilot · FIM · current');
+    expect(d('chat1').chat1).toBe('Chat · current');
+    expect(d('')['']).toBe('current');
   });
 
   it('marks the current model, Off when none', () => {

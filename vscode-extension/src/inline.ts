@@ -34,7 +34,7 @@ export function createInlineProvider<Item>(deps: InlineDeps<Item>): {
     document: Pick<vscode.TextDocument, 'uri' | 'languageId' | 'getText' | 'offsetAt'>,
     position: vscode.Position,
     context: Pick<vscode.InlineCompletionContext, 'triggerKind'>,
-    token: Pick<vscode.CancellationToken, 'onCancellationRequested'>,
+    token: Pick<vscode.CancellationToken, 'isCancellationRequested' | 'onCancellationRequested'>,
   ): Promise<Item[] | undefined>;
 } {
   return {
@@ -42,6 +42,7 @@ export function createInlineProvider<Item>(deps: InlineDeps<Item>): {
       if (deps.modelId() === '') return undefined;
       if (SKIPPED_SCHEMES.has(document.uri.scheme)) return undefined;
       if (!isLanguageEnabled(deps.enable(), document.languageId)) return undefined;
+      if (token.isCancellationRequested) return undefined;
       const ctrl = new AbortController();
       const sub = token.onCancellationRequested(() => ctrl.abort());
       try {
@@ -57,7 +58,7 @@ export function createInlineProvider<Item>(deps: InlineDeps<Item>): {
         );
         return text ? [deps.makeItem(text, position)] : undefined;
       } finally {
-        sub?.dispose();
+        sub.dispose();
       }
     },
   };

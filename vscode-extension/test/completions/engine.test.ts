@@ -182,6 +182,33 @@ describe('CompletionEngine', () => {
     expect(t.client.request).toHaveBeenCalledTimes(2);
   });
 
+  it('fires onSuccess for a 2xx answer, even an empty one, but not for a cache hit or a failure', async () => {
+    const onSuccess = vi.fn();
+    const t = setup([fimOk('abc'), fimOk(''), fail(500, 'x')], { onSuccess });
+    await t.engine.complete(t.req('P', true), live);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    await t.engine.complete(t.req('Pa'), live); // cache hit
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(await t.engine.complete(t.req('Q', true), live)).toBeUndefined(); // empty 2xx
+    expect(onSuccess).toHaveBeenCalledTimes(2);
+    await t.engine.complete(t.req('R', true), live); // 500
+    expect(onSuccess).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispose aborts the request in flight', async () => {
+    let sig!: AbortSignal;
+    const t = setup([fimOk('x')]);
+    t.client.request.mockImplementationOnce(async (_p: string, init: RequestInit) => {
+      sig = init.signal!;
+      return new Promise<Response>(() => {});
+    });
+    const p = t.engine.complete(t.req('a', true), live);
+    await new Promise((r) => setTimeout(r, 0));
+    t.engine.dispose();
+    expect(sig.aborted).toBe(true);
+    void p;
+  });
+
   it('latches on 401 until the model or client changes', async () => {
     const t = setup([fail(401, { error: 'no' }), fimOk('abc')]);
     expect(await t.engine.complete(t.req('a', true), live)).toBeUndefined();

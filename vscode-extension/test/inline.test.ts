@@ -31,7 +31,7 @@ describe('createInlineProvider', () => {
     offsetAt: () => 2,
   });
   const setup = (over: { model?: string; enable?: unknown; result?: string } = {}) => {
-    const complete = vi.fn(async () => over.result ?? 'out');
+    const complete = vi.fn(async (_req: unknown, _signal: AbortSignal) => over.result ?? 'out');
     const provider = createInlineProvider({
       engine: { complete },
       modelId: () => over.model ?? 'm1',
@@ -40,8 +40,12 @@ describe('createInlineProvider', () => {
       makeItem: (text, position) => ({ text, position }),
       invokeKind: 0,
     });
-    const token = { onCancellationRequested: vi.fn() };
-    return { complete, provider, token };
+    const dispose = vi.fn();
+    const token = {
+      isCancellationRequested: false,
+      onCancellationRequested: vi.fn(() => ({ dispose })),
+    };
+    return { complete, provider, token, dispose };
   };
   const call = (
     s: ReturnType<typeof setup>,
@@ -89,19 +93,42 @@ describe('createInlineProvider', () => {
     expect(await call(s, doc())).toBeUndefined();
   });
 
-  it('aborts the request when the token is cancelled', async () => {
+  it('returns nothing, without listening, when already cancelled', async () => {
+    const s = setup();
+    const token = { ...s.token, isCancellationRequested: true };
+    expect(await call(s, doc(), 1, token)).toBeUndefined();
+    expect(s.complete).not.toHaveBeenCalled();
+    expect(s.token.onCancellationRequested).not.toHaveBeenCalled();
+  });
+
+  it('aborts the engine signal on cancellation mid-request and disposes the listener', async () => {
     const s = setup();
     let cancel!: () => void;
+    const dispose = vi.fn();
     const token = {
+      isCancellationRequested: false,
       onCancellationRequested: (f: () => void) => {
         cancel = f;
-        return { dispose() {} };
+        return { dispose };
       },
     };
-    await call(s, doc(), 1, token);
-    const signal = (s.complete.mock.calls[0] as unknown as [unknown, AbortSignal])[1];
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    s.complete.mockImplementationOnce(
+      (_req: unknown, sig: AbortSignal) =>
+        new Promise<string>((resolve) => {
+          signal = sig;
+          finish = () => resolve('out');
+        }),
+    );
+    const p = call(s, doc(), 1, token);
+    await Promise.resolve();
     expect(signal.aborted).toBe(false);
     cancel();
     expect(signal.aborted).toBe(true);
+    expect(dispose).not.toHaveBeenCalled();
+    finish();
+    await p;
+    expect(dispose).toHaveBeenCalledTimes(1);
   });
 });

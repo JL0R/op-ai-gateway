@@ -16,7 +16,8 @@ export function pickerItems(models: GatewayModel[], current: string): PickerItem
   const item = (id: string, label: string, description: string): PickerItem => ({
     id,
     label,
-    description,
+    description:
+      id === current ? [description, 'current'].filter(Boolean).join(' · ') : description,
     picked: id === current,
   });
   return [

@@ -35,6 +35,8 @@ export interface EngineDeps {
   onUnauthorized(): void;
   /** A failure worth showing; called at most once a minute per message. */
   onError(message: string): void;
+  /** The gateway answered 2xx to a call that was not aborted (even with an empty answer). */
+  onSuccess?(): void;
   debounceMs?: number;
   sleep?(ms: number, signal: AbortSignal): Promise<void>;
   now?(): number;
@@ -85,6 +87,11 @@ export class CompletionEngine {
   private readonly lastReported = new Map<string, number>();
 
   constructor(private readonly deps: EngineDeps) {}
+
+  /** Aborts the request in flight. */
+  dispose(): void {
+    this.current?.abort();
+  }
 
   async complete(req: EngineRequest, signal: AbortSignal): Promise<string | undefined> {
     this.current?.abort();
@@ -169,6 +176,7 @@ export class CompletionEngine {
       return undefined;
     }
     if (ctrl.signal.aborted) return undefined;
+    this.deps.onSuccess?.();
     const completion = cleanCompletion(raw, ctx);
     if (completion === undefined) return undefined;
     this.cache = { modelId: model.id, path: req.path, prefix: rawPrefix, completion };
