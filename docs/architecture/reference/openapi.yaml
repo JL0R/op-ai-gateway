@@ -3360,7 +3360,7 @@ paths:
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
-        {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid
+        {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid,
         storage.variant_requires_version or storage.invalid_platform; 409 storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
         storage.no_secure_path, storage.package_exists, storage.package_busy or
@@ -3489,7 +3489,7 @@ paths:
       tags: [portal]
       summary: Import chosen files of a ready Hugging Face listing as a model
       description: >
-        Body {request_id, category, name, paths} (at most 4 MiB; 1 to 2000
+        Body {request_id, category, name, version, variant, paths} (at most 4 MiB; 1 to 2000
         paths of the listing, each keeping its repository path as rel_path).
         Answers 201 with the hf_import job, queued until the server is below
         its import cap. 400 storage.hf_import_invalid, 409
