@@ -31,7 +31,7 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
 
 1. **Version and variant on every package.**
    - Binary: `name`, `version` (required, as today), `variant` (optional, e.g. `cuda-12.4`,
-     `vulkan`, `rocm-10.0`, `cpu`), `platform` (os-arch, e.g. `windows-x64`, `linux-x64`).
+     `vulkan`, `rocm-10.0`, `cpu`), `platform` (the existing descriptor vocabulary, see C3).
    - Model: `category`, `name`, `version` (now optional, free text; a Hugging Face import
      pre-fills the resolved commit, shortened), `variant` (optional, e.g. a quantization `Q8_0`).
    - Several versions and variants of one name coexist on the storage server **and** on an AI
@@ -69,11 +69,21 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
      and platform are pre-filled from the asset name (a llama.cpp parser for
      `llama-<build>-bin-<os>-<variant>-<arch>.<zip|tar.gz>` and `cudart-llama-bin-<os>-<variant>-<arch>.zip`;
      anything else: version = tag, the rest typed by the operator).
+   - **Dependencies from the picker:** when a ticked asset's platform and variant match a `cudart`
+     asset of the same release, or an existing shared package created from one, the picker
+     pre-ticks that dependency (editable). In `auto` the same match is applied without asking.
    - Every download is verified against GitHub's per-asset `digest` (`sha256:...`). All current
      llama.cpp assets carry one (checked on 2026-12-15).
    - Per source a **mode**: `manual`, `notify` (the portal shows "llama.cpp b13340 available"
      with a download action) or `auto` (new builds of the tracked assets are fetched as normal
      jobs).
+   - **Tracked assets** are chosen by ticking assets of one release when `notify` or `auto` is
+     turned on; each is stored as a pattern with the build/tag part replaced (for llama.cpp:
+     `llama-{build}-bin-win-cuda-12.4-x64.zip`). Only assets whose name, variant and platform
+     resolve without operator input can be tracked; others stay manual.
+   - **New** means published later than the newest release already in the catalog for that
+     track (GitHub's `published_at`, ties broken by tag order). Turning `auto` on does not
+     backfill older releases; the first check takes only the newest release.
    - Per source a **check interval** (user: "Prüfungsintervall einstellbar"), default 6 h.
 7. **Retention for `auto`.**
    - The operator sets how many versions stay, counted **per (source, name, variant, platform)**,
@@ -126,17 +136,31 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
   variant requires a version. Because a set field adds a segment below an unset one, an install
   whose final path lies inside, or would contain, another recorded package's directory is refused
   (`install.target_nested`, new code); the same rule applies to the storage server's layout
-  (SS§7). Shared packages install below `<install_dir>/.shared/` with the same segment rules.
+  (SS§7). Shared packages install below `<install_dir>/.shared/` with the same segment rules
+  (`pkgfmt.ValidSegment` refuses a leading dot, so `.shared` and `.blobs` cannot collide with a
+  package name). An AI server has one platform per install directory, so platform adds no segment
+  there.
+  **Storage-server layout for binaries** (a binary is one archive file there, SS§7): a package
+  with empty variant and platform keeps `<binaries_dir>/<name>/<version>.<zip|tar.gz>`; any other
+  binary lives at `<binaries_dir>/<name>/<version>/<platform>/<variant>.<zip|tar.gz>`, with the
+  reserved segments `_` for an empty platform or variant (`_` is not a valid variant or platform
+  value). The file `<version>.zip` and the directory `<version>/` coexist without nesting. Models
+  on the storage server use the same segments as on the AI server below `<models_dir>`.
   The model-owns-its-directory rule (SS§7) becomes "owns its final directory".
-- **C2 Keys.** Binary: `(name, version, variant, platform)`. Model: `(category, name, version,
+- **C2 Keys.** Binary: `(name, version, variant, platform)`, where `platform` is the existing
+  column of migration 130 (today filled from the descriptor only). Model: `(category, name, version,
   variant)`. Empty string means unset; existing rows migrate with `''`. The
   `storage.version_not_allowed` refusal goes away; a model variant without a version is
   `400 storage.variant_requires_version`. All segments pass `pkgfmt.ValidSegment`.
-- **C3 Platform.** A binary's `platform` is filled from its descriptor (SS§20), from the GitHub
-  asset name, or typed in the upload dialog; `''` means unknown (legacy). Copying a binary whose
-  platform is known to an AI server reporting a different os-arch is refused
-  (`copy.platform_mismatch`); unknown stays allowed as today.
-- **C4 Hardlink mode is a local opt-in.** Mode A is the agent-local setting
+- **C3 Platform.** The existing vocabulary and column: `linux-x86_64`, `linux-aarch64`,
+  `darwin-arm64`, `windows-x86_64` (`pkgfmt`), `''` unknown (legacy). A binary's platform comes
+  from its descriptor (SS§20; a descriptor wins), from the GitHub asset name (`win`→`windows`,
+  `ubuntu`/`linux`→`linux`, `macos`→`darwin`, `x64`→`x86_64`, `arm64`→`aarch64` on Linux and
+  `arm64` on macOS; anything else stays `''`), or from the upload dialog. The existing
+  `copy.platform_mismatch` check now also applies to a platform that did not come from a
+  descriptor. **WSL eligibility is unchanged:** only a package with a descriptor can go to a WSL
+  target (SS§20.1/20.4); a GitHub Linux build without a descriptor is native-only.
+- **C4 Hardlink mode is a local opt-in** and covers binaries and models. Mode A is the agent-local setting
   `install_dedup_hardlinks` (file or environment only; nothing the gateway sends can set it,
   ADR-024), default off (mode B). It never applies to: install packages whose descriptor names a
   script (their final tree is written by the script), WSL targets, and files on a volume other
@@ -146,16 +170,27 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
   recorded path of a ledger record or the store entry itself. The store is
   `<install_dir>/.blobs/sha256/<aa>/<hash>-<mode>`: the file mode (executable or not) is part of
   the entry, so an executable and a non-executable copy of the same bytes never share an inode.
-  Removing a package unlinks; it never truncates or writes. Files in the store are read-only.
-- **C5 Re-verification covers dependencies.** Before every start of an installed binary, the
+  Removing a package unlinks; it never truncates or writes. Files in the store are read-only
+  (mode bits; on Windows the read-only attribute). **Models:** the ledger does not hash models at
+  start (SS§18, too expensive at 100+ GB), in mode B as in mode A. Mode A widens the effect of a
+  write that bypasses the read-only bit (by a process running as the agent's account) from one
+  model package to every package sharing the inode; the operator accepts that by switching the
+  opt-in on. A **new** portal action "verify installed package" (an on-demand re-hash against
+  the ledger, phase 7; nothing like it exists today) covers models in both modes. This is documented as residual risk in the security chapter.
+- **C5 Re-verification covers dependencies.** Scope: whenever the started binary is a file of a
+  ledger record, however the start was permitted (the opt-in path of SS§18 or an exact
+  `runtime_allowed_binaries` entry that points into the install directory). A binary that is no
+  ledger file gets neither checks nor injection, as today. Before every such start, the
   whole package **and** each shared package it depends on are re-hashed against the ledger (as
   ADR-137 does for the package today). A missing or mismatching dependency refuses the start
   (`runtime.dependency_mismatch`, new code).
 - **C6 Library path injection** happens only for shared packages the ledger records as
   dependencies of the started package, prepends the recorded library directories (default: the
   shared package's root; a descriptor field `library_dirs` may list relative sub-directories) to
-  `PATH` (Windows) or `LD_LIBRARY_PATH` (Linux), and never adds a directory outside the install
-  directories.
+  `PATH` (Windows), `LD_LIBRARY_PATH` (Linux) or `DYLD_LIBRARY_PATH` (macOS), for scripted and
+  plain packages alike, and never adds a directory outside the install directories. WSL targets
+  get no shared packages in this feature: a copy of a package with dependencies to a WSL target is
+  refused (`copy.dependencies_unsupported`).
 - **C7 Storage-side content store.** On the storage server each storage directory gets
   `.blobs/sha256/...`; package paths of SS§7 become hard links into it (same volume, the agent
   already owns these directories through an `os.Root`). Different volumes for binaries and models
@@ -165,11 +200,20 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
   `cudart` zip of every build); extracting files that sit *inside* archives into a shared package
   repacks the originals (constraint C9). On an AI server in mode A, dedup works per extracted
   file, so identical DLLs inside different builds share an inode there automatically.
-- **C9 Extraction keeps installed copies valid.** Moving files out of a package into a shared
+- **C9 Extraction keeps installed copies valid; shared packages are immutable.** Moving files out of a package into a shared
   package changes the package's content. Installed copies on AI servers were verified against the
   old content and their ledger records are self-contained, so they keep working and verifying; the
   portal shows them as "installed from an earlier content of this package". A repacked archive
   records both its new SHA-256 and the original upstream digest.
+  - A copy of a package to an AI server that holds the same key with an **earlier content of
+    this same package** (the ledger record carries the package id, and the gateway keeps the
+    package's content history) reports "already installed (earlier content)" instead of
+    `copy.collision`; uninstalling and copying again gets the new content and its dependencies.
+  - A ready shared package never changes content. "Extract into an existing shared package" is
+    offered only when the shared package already holds every extracted file (it then only adds
+    the dependency); otherwise the extract creates a **new version** of the shared package, and
+    the operator names it. So an installed shared package and a newly copied dependant never
+    disagree.
 - **C10 Outbound policy for GitHub.** https only, TLS 1.2+, no proxy, the API host `api.github.com`
   plus the redirect hosts GitHub uses for release assets (`github.com`,
   `release-assets.githubusercontent.com`, `objects.githubusercontent.com`), at most 5 redirects,
@@ -226,7 +270,7 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
 6. **Notify, auto, retention.** Gateway scheduler per source interval, notices in the portal, auto
    downloads, retention with exclusions, in-use and dependency protection, job-history reasons.
 7. **AI-side hardlink mode** (C4): content store per install volume, linking on install, ledger
-   link-count rule, unlink-only removal, migration of already installed packages when the opt-in is
+   link-count rule, unlink-only removal, the on-demand "verify installed package" action, migration of already installed packages when the opt-in is
    switched on (optional re-link pass, off by default).
 
 Each phase lands as its own commit series with tests; docs (SS chapters, data model, API surface,
