@@ -2252,8 +2252,9 @@ Bodies:
   files:[{rel_path, size, expected_sha256}]}`.
 - **Listing** `POST`/`GET .../hf/listings`: request `{repo, revision}`; answer
   `{request_id, state, repo, revision, commit, error_code, files:[{path, size, lfs,
-  importable}], truncated}`. **Import** request `{request_id, category, name, paths}`
-  (body at most 4 MiB).
+  importable}], truncated}`. **Import** request `{request_id, category, name, version, variant, paths}`
+  (body at most 4 MiB). `version` is optional and defaults to the first 12 hex characters of the
+  resolved commit; `variant` is optional and needs a version (the default counts).
 
 [Storage Servers §7-12 and §16](../cross-cutting/storage-servers.md#7-the-storage-catalog) describe what
 each route does.
