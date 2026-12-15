@@ -79,6 +79,12 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c Sto
 	if !ok {
 		return ErrStoragePackageNotFound
 	}
+	for _, o := range m.storagePackages {
+		if o.ID != id && o.ServerID == p.ServerID && o.Kind == p.Kind && o.Category == p.Category && o.Name == p.Name &&
+			o.Version == p.Version && o.Variant == p.Variant && o.Platform == c.Platform {
+			return ErrStoragePackageExists
+		}
+	}
 	p.State, p.Error = StoragePackageReady, ""
 	p.Files = sortStorageFiles(c.Files)
 	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = c.EntriesJSON, c.SizeBytes, c.UnpackedBytes

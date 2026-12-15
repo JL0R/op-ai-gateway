@@ -59,6 +59,7 @@ type StoragePackageDTO struct {
 	Category      string                  `json:"category"`
 	Name          string                  `json:"name"`
 	Version       string                  `json:"version"`
+	Variant       string                  `json:"variant"`
 	ArchiveFormat string                  `json:"archive_format"`
 	Source        string                  `json:"source"`
 	HFRepo        string                  `json:"hf_repo"`
@@ -69,7 +70,8 @@ type StoragePackageDTO struct {
 	UnpackedBytes int64                   `json:"unpacked_bytes"`
 	Files         []StoragePackageFileDTO `json:"files"`
 	EntryCount    int                     `json:"entry_count"`
-	// Platform is the descriptor platform; empty for a legacy package.
+	// Platform is the package row's platform (the descriptor's once a binary
+	// is ready, else the requested one); empty when unknown or a model.
 	Platform      string    `json:"platform"`
 	InstallScript bool      `json:"install_script"`
 	Entrypoints   []string  `json:"entrypoints"`
@@ -146,7 +148,7 @@ func (s *Service) StorageCatalog(ctx context.Context, principal auth.Token, serv
 func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 	dto := StoragePackageDTO{
 		ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version,
-		ArchiveFormat: p.ArchiveFormat, Source: p.Source, HFRepo: p.HFRepo, HFRevision: p.HFRevision,
+		Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Source: p.Source, HFRepo: p.HFRepo, HFRevision: p.HFRevision,
 		State: p.State, Error: p.Error, SizeBytes: p.SizeBytes, UnpackedBytes: p.UnpackedBytes,
 		Files: make([]StoragePackageFileDTO, 0, len(p.Files)), CreatedAt: p.CreatedAt,
 	}
@@ -164,7 +166,7 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 		// The stored document was validated at ingest; a row that no longer
 		// parses shows as legacy.
 		if d, err := parseStorageDescriptor([]byte(p.DescriptorJSON)); err == nil {
-			dto.Platform, dto.InstallScript, dto.Network = d.Platform, d.InstallScript != "", d.Network
+			dto.InstallScript, dto.Network = d.InstallScript != "", d.Network
 			dto.Entrypoints = append(dto.Entrypoints, d.Entrypoints...)
 		}
 	}
@@ -351,7 +353,7 @@ func (s *Service) packageHasActiveJobKinds(ctx context.Context, packageID string
 func storageDeleteSnapshot(pkg routing.StoragePackage) StorageJobSnapshot {
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
-		ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(pkg.Files)),
+		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(pkg.Files)),
 		HFRepo: pkg.HFRepo, HFCommit: pkg.HFRevision, PreviousState: pkg.State,
 	}
 	for _, f := range pkg.Files {

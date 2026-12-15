@@ -165,7 +165,27 @@ func TestCreateStorageUploadValidates(t *testing.T) {
 			r := modelUpload()
 			r.Version = "v1"
 			return r
-		}, ErrStorageVersionNotAllowed},
+		}, nil},
+		{"model variant without a version", nil, func() CreateStorageUploadRequest {
+			r := modelUpload()
+			r.Variant = "Q8_0"
+			return r
+		}, ErrStorageVariantRequiresVersion},
+		{"model with an unsafe version", nil, func() CreateStorageUploadRequest {
+			r := modelUpload()
+			r.Version = "../v1"
+			return r
+		}, ErrStorageUploadInvalid},
+		{"reserved variant", nil, func() CreateStorageUploadRequest {
+			r := modelUpload()
+			r.Version, r.Variant = "v1", "_"
+			return r
+		}, ErrStorageUploadInvalid},
+		{"model with a platform", nil, func() CreateStorageUploadRequest {
+			r := modelUpload()
+			r.Platform = "linux-x86_64"
+			return r
+		}, ErrStorageUploadInvalid},
 		{"unknown category", nil, func() CreateStorageUploadRequest {
 			r := modelUpload()
 			r.Category = "video"
@@ -1002,5 +1022,155 @@ func TestRejectedUploadDeleteFailureRestoresFailed(t *testing.T) {
 	}
 	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, req); err != nil {
 		t.Fatalf("upload after the delete = %v", err)
+	}
+}
+
+func TestUploadModelWithVersionAndVariant(t *testing.T) {
+	f := newUploadFixture(t)
+	req := modelUpload()
+	req.Name, req.Version, req.Variant = "qwen", "v2", "Q8_0"
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := storagePackageDTO(pkg)
+	if got.Name != "qwen" || got.Version != "v2" || got.Variant != "Q8_0" || got.Platform != "" {
+		t.Fatalf("dto = %+v", got)
+	}
+}
+
+func TestUploadModelVariantRequiresVersion(t *testing.T) {
+	f := newUploadFixture(t)
+	req := modelUpload()
+	req.Variant = "Q8_0"
+	if _, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req); !errors.Is(err, ErrStorageVariantRequiresVersion) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestUploadBinaryVariantAndPlatform(t *testing.T) {
+	f := newUploadFixture(t)
+	req := binaryUpload()
+	req.Version, req.Variant, req.Platform = "b13335", "cuda-12.4", "windows-x86_64"
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := storagePackageDTO(pkg)
+	if got.Version != "b13335" || got.Variant != "cuda-12.4" || got.Platform != "windows-x86_64" {
+		t.Fatalf("dto = %+v", got)
+	}
+}
+
+func TestUploadBinaryInvalidPlatform(t *testing.T) {
+	f := newUploadFixture(t)
+	req := binaryUpload()
+	req.Platform = "windows-x64"
+	if _, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req); !errors.Is(err, ErrStorageInvalidPlatform) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func (f uploadFixture) binaryPkg(id, state, variant, platform string) routing.StoragePackage {
+	f.e.t.Helper()
+	p := routing.StoragePackage{
+		ID: id, ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama", Version: "b1", Variant: variant, Platform: platform,
+		ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceUpload, State: state, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		f.e.t.Fatal(err)
+	}
+	return p
+}
+
+func TestReplaceableFailedPackageMatchesFullKey(t *testing.T) {
+	f := newUploadFixture(t)
+	failed := f.binaryPkg("spk_vulkan", routing.StoragePackageFailed, "vulkan", "")
+	pkgs, err := f.e.routes.StoragePackagesByServer(f.e.ctx, f.st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := routing.StoragePackage{Kind: failed.Kind, Name: failed.Name, Version: failed.Version, Variant: "cuda-12.4"}
+	if id, err := f.e.svc.replaceableFailedPackage(f.e.ctx, pkgs, other); err != nil || id != "" {
+		t.Fatalf("other variant: id %q err %v, want neither replaced nor blocked", id, err)
+	}
+	otherPlatform := failed
+	otherPlatform.Platform = "linux-x86_64"
+	if id, err := f.e.svc.replaceableFailedPackage(f.e.ctx, pkgs, otherPlatform); err != nil || id != "" {
+		t.Fatalf("other platform: id %q err %v, want neither replaced nor blocked", id, err)
+	}
+	if id, err := f.e.svc.replaceableFailedPackage(f.e.ctx, pkgs, failed); err != nil || id != "spk_vulkan" {
+		t.Fatalf("same key: id %q err %v, want the failed package replaced", id, err)
+	}
+	ready := f.binaryPkg("spk_cuda", routing.StoragePackageReady, "cuda-12.4", "")
+	pkgs, _ = f.e.routes.StoragePackagesByServer(f.e.ctx, f.st.ID)
+	if _, err := f.e.svc.replaceableFailedPackage(f.e.ctx, pkgs, ready); !errors.Is(err, routing.ErrStoragePackageExists) {
+		t.Fatalf("ready same key: %v", err)
+	}
+}
+
+func TestReportedPlatformCollisionFailsIngestClosed(t *testing.T) {
+	f := newUploadFixture(t)
+	f.binaryPkg("spk_taken", routing.StoragePackageReady, "", "linux-x86_64")
+	req := binaryUpload()
+	req.Name, req.Version = "llama", "b1"
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := json.RawMessage(`{"platform":"linux-x86_64"}`)
+	rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+		Files: []AgentFileSpecDTO{{RelPath: "b1.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`), Descriptor: desc,
+	}}
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := f.e.routes.StorageJob(f.e.ctx, dto.JobID)
+	if job.State != routing.StorageJobFailed || job.ErrorCode != StorageErrPlatformConflict {
+		t.Fatalf("job = %+v", job)
+	}
+	pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+	if pkg.State != routing.StoragePackageDeleting || pkg.Error != StorageErrPlatformConflict || pkg.Platform != "" {
+		t.Fatalf("package = %+v, want it deleting with the conflict code", pkg)
+	}
+	// The package that was there first is untouched.
+	if taken, _ := f.e.routes.StoragePackage(f.e.ctx, "spk_taken"); taken.State != routing.StoragePackageReady {
+		t.Fatalf("existing package = %+v", taken)
+	}
+	jobs, _ := f.e.routes.ActiveStorageJobs(f.e.ctx)
+	var del bool
+	for _, j := range jobs {
+		del = del || (j.Kind == routing.StorageJobStorageDelete && j.PackageID == dto.PackageID)
+	}
+	if !del {
+		t.Fatal("no storage_delete job removes the rejected package from the server")
+	}
+}
+
+func TestReadyKeepsRequestedPlatformWithoutDescriptor(t *testing.T) {
+	f := newUploadFixture(t)
+	req := binaryUpload()
+	req.Platform = "darwin-arm64"
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+		Files: []AgentFileSpecDTO{{RelPath: "b6100.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`),
+	}}
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+		t.Fatal(err)
+	}
+	pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+	if pkg.State != routing.StoragePackageReady || pkg.Platform != "darwin-arm64" {
+		t.Fatalf("package = %+v", pkg)
 	}
 }

@@ -105,6 +105,17 @@ func ValidStorageRelPath(p string) bool {
 	return true
 }
 
+// storagePlatforms are the platforms a binary package may carry, the storage
+// agent's pkgfmt platforms.
+var storagePlatforms = []string{"linux-x86_64", "linux-aarch64", "darwin-arm64", "windows-x86_64"}
+
+// ValidStoragePlatform reports whether s is one of the four known platforms
+// (the same set as the storage agent's pkgfmt.ValidPlatform). The empty
+// string is not a platform; callers allow it where a platform is optional.
+func ValidStoragePlatform(s string) bool {
+	return slices.Contains(storagePlatforms, s)
+}
+
 // ValidStorageCategory reports whether c is one of StorageModelCategories.
 func ValidStorageCategory(c string) bool {
 	return slices.Contains(StorageModelCategories, c)

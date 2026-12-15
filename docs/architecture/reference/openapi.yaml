@@ -3355,13 +3355,13 @@ paths:
       tags: [portal]
       summary: Start a chunked upload into a storage server
       description: >
-        Body {kind (binary or model), category, name, version, archive_format
+        Body {kind (binary or model), category, name, version, variant, platform, archive_format
         (zip or tar.gz, binaries only), files: [{rel_path, size,
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
         {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid
-        or storage.version_not_allowed; 409 storage.dir_not_configured,
+        storage.variant_requires_version or storage.invalid_platform; 409 storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
         storage.no_secure_path, storage.package_exists, storage.package_busy or
         storage.secret_key_required; 502 storage.agent_unreachable.

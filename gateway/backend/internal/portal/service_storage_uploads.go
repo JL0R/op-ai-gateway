@@ -47,6 +47,10 @@ const (
 	// reported op-package.json the gateway cannot validate (the storage
 	// agent's pkgfmt code of the same name): fail closed, never legacy.
 	StorageErrDescriptorInvalid = "archive.descriptor_invalid"
+	// StorageErrPlatformConflict fails an ingest whose descriptor platform
+	// makes the package's key equal to another package's: the new package is
+	// removed from the storage server like any rejected ingest.
+	StorageErrPlatformConflict = "archive.platform_conflict"
 )
 
 // Disk-telemetry directory kinds a storage package lands in.
@@ -59,9 +63,12 @@ var (
 	// ErrStorageUploadInvalid is an upload request that fails validation; the
 	// wrapped message names the field.
 	ErrStorageUploadInvalid = errors.New("storage.upload_invalid")
-	// ErrStorageVersionNotAllowed is a model package with a version: a model
-	// is keyed by (category, name) only.
-	ErrStorageVersionNotAllowed = errors.New("storage.version_not_allowed")
+	// ErrStorageVariantRequiresVersion is a model package with a variant but no
+	// version: the variant (a quantisation) belongs to a version.
+	ErrStorageVariantRequiresVersion = errors.New("storage.variant_requires_version")
+	// ErrStorageInvalidPlatform is a binary package whose platform is none of
+	// the four known platforms.
+	ErrStorageInvalidPlatform = errors.New("storage.invalid_platform")
 	// ErrStorageDirNotConfigured is an upload of a kind the storage server has
 	// no directory for (or a storage role that is not effective).
 	ErrStorageDirNotConfigured = errors.New("storage.dir_not_configured")
@@ -88,12 +95,17 @@ func storageUploadInvalid(format string, args ...any) error {
 
 // CreateStorageUploadRequest asks for a browser upload into a storage server.
 // A binary carries exactly one file (its archive; the server names it), a
-// model one to 64 files.
+// model one to 64 files. Version is required for a binary and optional for a
+// model; Variant (a build flavour or quantisation) is optional, and a model's
+// needs a version. Platform is a binary's optional target platform; a
+// descriptor's platform overrides it when the upload finishes.
 type CreateStorageUploadRequest struct {
 	Kind          string              `json:"kind"`
 	Category      string              `json:"category"`
 	Name          string              `json:"name"`
 	Version       string              `json:"version"`
+	Variant       string              `json:"variant"`
+	Platform      string              `json:"platform"`
 	ArchiveFormat string              `json:"archive_format"`
 	Files         []UploadFileRequest `json:"files"`
 }
@@ -161,7 +173,7 @@ func storageArchiveExt(format string) string {
 // binary's single file named <version><ext> by the server. Kind, names,
 // files, sizes and hashes follow the agent's own validation exactly.
 func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUploadRequest, error) {
-	out := CreateStorageUploadRequest{Kind: req.Kind, Category: req.Category, Name: req.Name, Version: req.Version, ArchiveFormat: req.ArchiveFormat}
+	out := CreateStorageUploadRequest{Kind: req.Kind, Category: req.Category, Name: req.Name, Version: req.Version, Variant: req.Variant, Platform: req.Platform, ArchiveFormat: req.ArchiveFormat}
 	if !routing.ValidStorageSegment(req.Name) {
 		return out, storageUploadInvalid("name must be a safe segment")
 	}
@@ -197,6 +209,12 @@ func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUpl
 	if !routing.ValidStorageSegment(req.Version) {
 		return storageUploadInvalid("a binary needs a version that is a safe segment")
 	}
+	if err := validateStorageVariant(req.Variant); err != nil {
+		return err
+	}
+	if req.Platform != "" && !routing.ValidStoragePlatform(req.Platform) {
+		return ErrStorageInvalidPlatform
+	}
 	ext := storageArchiveExt(req.ArchiveFormat)
 	if ext == "" {
 		return storageUploadInvalid("archive_format must be zip or tar.gz")
@@ -215,13 +233,34 @@ func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUpl
 	return nil
 }
 
+// validateStorageVariant accepts an empty variant or a safe segment other than
+// the reserved "_" (the agent's directory name for an unset variant).
+func validateStorageVariant(v string) error {
+	if v == "" {
+		return nil
+	}
+	if v == "_" || !routing.ValidStorageSegment(v) {
+		return storageUploadInvalid("variant must be a safe segment other than _")
+	}
+	return nil
+}
+
 // normalizeModelUpload validates a model upload and sets out's files.
 func normalizeModelUpload(req CreateStorageUploadRequest, out *CreateStorageUploadRequest) error {
 	if !routing.ValidStorageCategory(req.Category) {
 		return storageUploadInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
 	}
-	if req.Version != "" {
-		return ErrStorageVersionNotAllowed
+	if req.Version != "" && !routing.ValidStorageSegment(req.Version) {
+		return storageUploadInvalid("version must be a safe segment")
+	}
+	if req.Variant != "" && req.Version == "" {
+		return ErrStorageVariantRequiresVersion
+	}
+	if err := validateStorageVariant(req.Variant); err != nil {
+		return err
+	}
+	if req.Platform != "" {
+		return storageUploadInvalid("a model has no platform")
 	}
 	if req.ArchiveFormat != "" {
 		return storageUploadInvalid("a model has no archive format")
@@ -314,13 +353,13 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	now := s.clock().UTC()
 	pkg := routing.StoragePackage{
 		ID: "spk_" + compactRandomHex(16), ServerID: srv.ID, Kind: up.Kind, Category: up.Category,
-		Name: up.Name, Version: up.Version, ArchiveFormat: up.ArchiveFormat,
+		Name: up.Name, Version: up.Version, Variant: up.Variant, Platform: up.Platform, ArchiveFormat: up.ArchiveFormat,
 		Source: routing.StorageSourceUpload, State: routing.StoragePackageIngesting,
 		CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
-		ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)),
+		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)),
 	}
 	for _, f := range up.Files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size})
@@ -384,13 +423,15 @@ func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePa
 	return nil
 }
 
-// replaceableFailedPackage checks pkgs for a package of pkg's key: none gives
+// replaceableFailedPackage checks pkgs for a package of pkg's full key (kind,
+// category, name, version, variant, platform): none gives
 // "", a failed one whose files are not on disk and that has no active job gives
 // its id (it is replaced), anything else refuses the new one.
 func (s *Service) replaceableFailedPackage(ctx context.Context, pkgs []routing.StoragePackage, pkg routing.StoragePackage) (string, error) {
 	var replaced string
 	for _, p := range pkgs {
-		if p.Kind != pkg.Kind || p.Category != pkg.Category || p.Name != pkg.Name || p.Version != pkg.Version {
+		if p.Kind != pkg.Kind || p.Category != pkg.Category || p.Name != pkg.Name || p.Version != pkg.Version ||
+			p.Variant != pkg.Variant || p.Platform != pkg.Platform {
 			continue
 		}
 		switch {
@@ -641,10 +682,20 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		}
 	}
 	var err error
+	if !rejected {
+		err = s.settleIngestPackageLocked(ctx, job, out)
+		if errors.Is(err, routing.ErrStoragePackageExists) {
+			// The reported platform made the key equal to another package's:
+			// the files are installed, so the ingest fails closed like any
+			// rejected result.
+			slog.Warn("storage ingest: the reported platform collides with another package", "job_id", job.ID)
+			rejectCode = StorageErrPlatformConflict
+			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: rejectCode, ErrorMessage: "the package's platform matches another package of the same name, version and variant"}
+			rejected, err = true, nil
+		}
+	}
 	if rejected {
 		err = s.removeRejectedIngestLocked(ctx, job, rejectCode)
-	} else {
-		err = s.settleIngestPackageLocked(ctx, job, out)
 	}
 	if err == nil {
 		err = s.finishStorageJobStore(ctx, job, out)
@@ -711,10 +762,15 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		size += f.Size
 	}
 	entries, unpacked := "", int64(0)
-	descriptorJSON, platform := "", ""
+	descriptorJSON, platform := "", pkg.Platform
 	if pkg.Kind == routing.StorageKindBinary {
 		entries, unpacked = string(out.Result.Entries), out.Result.UnpackedBytes
-		descriptorJSON, platform = checkedDescriptor(job.ID, out.Result.Descriptor)
+		var descPlatform string
+		descriptorJSON, descPlatform = checkedDescriptor(job.ID, out.Result.Descriptor)
+		if descPlatform != "" {
+			// The descriptor's platform overrides the requested one.
+			platform = descPlatform
+		}
 	}
 	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
 		Files:          files,

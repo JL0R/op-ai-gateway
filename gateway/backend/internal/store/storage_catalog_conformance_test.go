@@ -529,3 +529,48 @@ func TestStorageCatalogVariantKey(t *testing.T) {
 		}
 	})
 }
+
+func TestStorageCatalogUnsetAndSetVariantCoexist(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		for _, c := range []struct{ id, variant string }{{"pkg_plain", ""}, {"pkg_vk", "vulkan"}} {
+			p := storageTestPackage(c.id, "srv_a", now)
+			p.Variant = c.variant
+			if err := s.CreateStoragePackage(ctx, p); err != nil {
+				t.Fatalf("create %s: %v", c.id, err)
+			}
+		}
+	})
+}
+
+func TestStoragePackageReadyPlatformCollision(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		binary := func(id, platform string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Kind, p.Category, p.Name, p.Version, p.Platform = routing.StorageKindBinary, "", "llama", "b1", platform
+			return p
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_taken", "linux-x86_64")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_new", "")); err != nil {
+			t.Fatal(err)
+		}
+		err := s.SetStoragePackageReady(ctx, "pkg_new", routing.StoragePackageContent{Platform: "linux-x86_64"})
+		if !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("ready onto a taken key = %v, want ErrStoragePackageExists", err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_new")
+		if err != nil || got.State != routing.StoragePackageIngesting || got.Platform != "" {
+			t.Fatalf("package after the refused ready = %+v, %v", got, err)
+		}
+		if err := s.SetStoragePackageReady(ctx, "pkg_new", routing.StoragePackageContent{Platform: "darwin-arm64"}); err != nil {
+			t.Fatalf("ready onto a free key: %v", err)
+		}
+	})
+}

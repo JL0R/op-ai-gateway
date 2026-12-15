@@ -131,6 +131,8 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 }
 
 // SetStoragePackageReady marks the package ready and replaces its file set.
+// A platform that makes the package's key equal to another package's is
+// ErrStoragePackageExists.
 func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c routing.StoragePackageContent) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -141,6 +143,10 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c rout
 		unpacked_bytes = ?, descriptor_json = ?, platform = ?, updated_at = ? where id = ?`,
 		routing.StoragePackageReady, c.EntriesJSON, c.SizeBytes, c.UnpackedBytes, c.DescriptorJSON, c.Platform, time.Now().UTC(), id)
 	if err != nil {
+		if s.dl.isUniqueViolation(err) {
+			// The reported platform made the package's key equal to another's.
+			return routing.ErrStoragePackageExists
+		}
 		return fmt.Errorf("update storage package: %w", err)
 	}
 	if err := requireAffectedAs(res, routing.ErrStoragePackageNotFound); err != nil {

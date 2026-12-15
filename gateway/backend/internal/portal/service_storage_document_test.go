@@ -579,7 +579,7 @@ func TestCopyDTOJSONShape(t *testing.T) {
 		JobID: "j1", Package: pkg, Source: AgentSourceEndpointDTO{Host: "10.0.0.2", Port: 8700, TLS: true, ServerName: "s.example"}, Secret: "x", ExpiresAt: exp,
 	}}, Deletes: []AgentInstalledDeleteDTO{{JobID: "d1", InstallJobID: "j0"}}}}
 	raw, _ := json.Marshal(doc)
-	want := `{"etag":"e","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"x","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[{"job_id":"d1","install_job_id":"j0"}]}}`
+	want := `{"etag":"e","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","variant":"","platform":"","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"x","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[{"job_id":"d1","install_job_id":"j0"}]}}`
 	if string(raw) != want {
 		t.Errorf("copy shape:\n got %s\nwant %s", raw, want)
 	}
@@ -1218,5 +1218,30 @@ func TestValidTransferPhaseScripting(t *testing.T) {
 	}
 	if ValidTransferPhase("bogus") {
 		t.Fatal("an unknown phase is accepted")
+	}
+}
+
+func TestAgentDocumentCarriesVariantAndPlatform(t *testing.T) {
+	snap := StorageJobSnapshot{
+		ID: "spk_1", Kind: routing.StorageKindBinary, Name: "llama", Version: "b1", Variant: "cuda-12.4", Platform: "windows-x86_64",
+		ArchiveFormat: routing.StorageArchiveZip, Files: []StorageSnapshotFile{{RelPath: "b1.zip", Size: 1}},
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := packageSpecOf(routing.StorageJob{PackageID: "spk_1"}, snap)
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, doc := range map[string][]byte{"snapshot": raw, "package spec": rawSpec} {
+		if !strings.Contains(string(doc), `"variant":"cuda-12.4"`) || !strings.Contains(string(doc), `"platform":"windows-x86_64"`) {
+			t.Fatalf("%s = %s", name, doc)
+		}
+	}
+	back, ok := parseStorageSnapshot(routing.StorageJob{PackageSnapshot: string(raw)})
+	if !ok || back.Variant != "cuda-12.4" || back.Platform != "windows-x86_64" {
+		t.Fatalf("round trip = %+v", back)
 	}
 }

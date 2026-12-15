@@ -225,6 +225,8 @@ type AgentPackageSpecDTO struct {
 	Category      string             `json:"category"`
 	Name          string             `json:"name"`
 	Version       string             `json:"version"`
+	Variant       string             `json:"variant"`
+	Platform      string             `json:"platform"`
 	ArchiveFormat string             `json:"archive_format"`
 	Files         []AgentFileSpecDTO `json:"files"`
 }
@@ -344,6 +346,8 @@ type StorageJobSnapshot struct {
 	Category      string                `json:"category,omitempty"`
 	Name          string                `json:"name"`
 	Version       string                `json:"version,omitempty"`
+	Variant       string                `json:"variant,omitempty"`
+	Platform      string                `json:"platform,omitempty"`
 	ArchiveFormat string                `json:"archive_format,omitempty"`
 	Files         []StorageSnapshotFile `json:"files"`
 	HFRepo        string                `json:"hf_repo,omitempty"`
@@ -719,7 +723,8 @@ func packageSpecOf(job routing.StorageJob, snap StorageJobSnapshot) AgentPackage
 	}
 	return AgentPackageSpecDTO{
 		ID: id, Kind: snap.Kind, Category: snap.Category, Name: snap.Name,
-		Version: snap.Version, ArchiveFormat: snap.ArchiveFormat, Files: files,
+		Version: snap.Version, Variant: snap.Variant, Platform: snap.Platform,
+		ArchiveFormat: snap.ArchiveFormat, Files: files,
 	}
 }
 

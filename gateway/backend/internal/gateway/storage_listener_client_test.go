@@ -408,11 +408,11 @@ func TestUploadCreateEndpointErrors(t *testing.T) {
 	if rec.Code != http.StatusForbidden || errorCode(t, rec) != "storage.manage_forbidden" {
 		t.Fatalf("viewer create = %d %s", rec.Code, rec.Body.String())
 	}
-	withVersion := model
-	withVersion.Version = "v1"
-	rec = doGroupReqRecorder(t, env.srv, env.owner, http.MethodPost, path, withVersion)
-	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "storage.version_not_allowed" {
-		t.Fatalf("model with version = %d %s", rec.Code, rec.Body.String())
+	withVariant := model
+	withVariant.Variant = "Q8_0"
+	rec = doGroupReqRecorder(t, env.srv, env.owner, http.MethodPost, path, withVariant)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "storage.variant_requires_version" {
+		t.Fatalf("model variant without version = %d %s", rec.Code, rec.Body.String())
 	}
 	bad := model
 	bad.Files = []portal.UploadFileRequest{{RelPath: "../a", Size: 1}}

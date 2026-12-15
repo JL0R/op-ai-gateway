@@ -362,7 +362,7 @@ func TestCreateHFImportRequiresCachedListingAndKnownPaths(t *testing.T) {
 		{RelPath: "model.gguf", Size: 100, HFPath: "model.gguf"},
 	}
 	if pkg.State != routing.StoragePackageIngesting || pkg.Source != routing.StorageSourceHuggingFace || pkg.HFRepo != "org/repo" ||
-		pkg.HFRevision != hfCommit || pkg.Kind != routing.StorageKindModel || pkg.Version != "" || !reflect.DeepEqual(pkg.Files, wantPkgFiles) {
+		pkg.HFRevision != hfCommit || pkg.Kind != routing.StorageKindModel || pkg.Version != hfCommit[:12] || !reflect.DeepEqual(pkg.Files, wantPkgFiles) {
 		t.Fatalf("package = %+v", pkg)
 	}
 	sec := f.doc(t)
@@ -376,7 +376,7 @@ func TestCreateHFImportRequiresCachedListingAndKnownPaths(t *testing.T) {
 		{Path: "model.gguf", RelPath: "model.gguf", Size: 100, LFSSHA256: hexOf("a")},
 	}
 	if entry.JobID != job.ID || entry.Repo != "org/repo" || entry.Commit != hfCommit || !reflect.DeepEqual(entry.Files, wantFiles) ||
-		entry.Package.Kind != routing.StorageKindModel || entry.Package.Version != "" || entry.Package.ID != job.PackageID || len(entry.Package.Files) != 3 {
+		entry.Package.Kind != routing.StorageKindModel || entry.Package.Version != hfCommit[:12] || entry.Package.ID != job.PackageID || len(entry.Package.Files) != 3 {
 		t.Fatalf("document import = %+v", entry)
 	}
 	if !slices.Contains(f.changed, f.st.ID) {
@@ -1198,4 +1198,59 @@ func TestHFImportSpaceCountsActiveImports(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.importModel(t, rid, "two", "big.gguf")
+}
+
+func TestHFImportDefaultsVersionToShortCommit(t *testing.T) {
+	f := newUploadFixture(t)
+	rid := f.listing(t)
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	f.reportListing(t, AgentHFListResult{RequestID: rid, Commit: commit, Files: hfFiles()})
+	f.importModel(t, rid, "qwen")
+	pkgs, err := f.e.routes.StoragePackagesByServer(f.e.ctx, f.st.ID)
+	if err != nil || len(pkgs) != 1 {
+		t.Fatalf("packages = %+v, %v", pkgs, err)
+	}
+	if pkgs[0].Version != "0123456789ab" || pkgs[0].Variant != "" || pkgs[0].HFRevision != commit {
+		t.Fatalf("package = %+v", pkgs[0])
+	}
+	snap, ok := parseStorageSnapshotOfPackage(t, f, pkgs[0].ID)
+	if !ok || snap.Version != "0123456789ab" {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
+
+func TestHFImportExplicitVersionAndVariant(t *testing.T) {
+	f := newUploadFixture(t)
+	rid := f.readyListing(t)
+	if _, err := f.e.svc.CreateHFImport(f.e.ctx, f.owner, f.st.ID, CreateHFImportRequest{
+		RequestID: rid, Category: "chat", Name: "qwen", Version: "v2", Variant: "Q8_0", Paths: []string{"model.gguf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pkgs, _ := f.e.routes.StoragePackagesByServer(f.e.ctx, f.st.ID)
+	if len(pkgs) != 1 || pkgs[0].Version != "v2" || pkgs[0].Variant != "Q8_0" {
+		t.Fatalf("packages = %+v", pkgs)
+	}
+	for _, bad := range []CreateHFImportRequest{
+		{RequestID: rid, Category: "chat", Name: "x", Version: "../v", Paths: []string{"model.gguf"}},
+		{RequestID: rid, Category: "chat", Name: "x", Variant: "_", Paths: []string{"model.gguf"}},
+	} {
+		if _, err := f.e.svc.CreateHFImport(f.e.ctx, f.owner, f.st.ID, bad); !errors.Is(err, ErrStorageHFImportInvalid) {
+			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+}
+
+func parseStorageSnapshotOfPackage(t *testing.T, f uploadFixture, pkgID string) (StorageJobSnapshot, bool) {
+	t.Helper()
+	jobs, err := f.e.routes.ActiveStorageJobs(f.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		if j.PackageID == pkgID {
+			return parseStorageSnapshot(j)
+		}
+	}
+	return StorageJobSnapshot{}, false
 }

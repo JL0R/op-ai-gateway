@@ -160,11 +160,15 @@ type HFFileDTO struct {
 }
 
 // CreateHFImportRequest imports the chosen files of a ready listing as the
-// model (Category, Name); each file keeps its repository path as rel_path.
+// model (Category, Name, Version, Variant); each file keeps its repository
+// path as rel_path. An empty Version defaults to the first 12 characters of the
+// listing's commit; a Variant needs the version (the default counts).
 type CreateHFImportRequest struct {
 	RequestID string   `json:"request_id"`
 	Category  string   `json:"category"`
 	Name      string   `json:"name"`
+	Version   string   `json:"version"`
+	Variant   string   `json:"variant"`
 	Paths     []string `json:"paths"`
 }
 
@@ -581,13 +585,20 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
 }
 
-// validateHFImportNaming checks the category and name of an import request.
+// validateHFImportNaming checks the category, name, version and variant of an
+// import request.
 func validateHFImportNaming(req CreateHFImportRequest) error {
 	if !routing.ValidStorageCategory(req.Category) {
 		return storageHFImportInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
 	}
 	if !routing.ValidStorageSegment(req.Name) {
 		return storageHFImportInvalid("name must be a safe segment")
+	}
+	if req.Version != "" && !routing.ValidStorageSegment(req.Version) {
+		return storageHFImportInvalid("version must be a safe segment")
+	}
+	if err := validateStorageVariant(req.Variant); err != nil {
+		return storageHFImportInvalid("variant must be a safe segment other than _")
 	}
 	return nil
 }
@@ -597,13 +608,17 @@ func validateHFImportNaming(req CreateHFImportRequest) error {
 // outcome must report exactly it (recordIngestOutcome checks).
 func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportRequest, serverID string, listing hfListing, files []AgentHFFileSpecDTO, total int64) (routing.StoragePackage, routing.StorageJob, error) {
 	now := s.clock().UTC()
+	version := req.Version
+	if version == "" {
+		version = hfDefaultVersion(listing.commit)
+	}
 	pkg := routing.StoragePackage{
 		ID: "spk_" + compactRandomHex(16), ServerID: serverID, Kind: routing.StorageKindModel, Category: req.Category,
-		Name: req.Name, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
+		Name: req.Name, Version: version, Variant: req.Variant, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
 		State: routing.StoragePackageIngesting, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
 	snap := StorageJobSnapshot{
-		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name,
+		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant,
 		Files: make([]StorageSnapshotFile, 0, len(files)), HFRepo: listing.repo, HFCommit: listing.commit, HFFiles: files,
 	}
 	for _, f := range files {
@@ -622,6 +637,15 @@ func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportReques
 		PackageSnapshot: string(raw), BytesTotal: total, CreatedAt: now,
 	}
 	return pkg, job, nil
+}
+
+// hfDefaultVersion is the version an import without one gets: the first 12
+// characters of the resolved commit (the whole commit when it is shorter).
+func hfDefaultVersion(commit string) string {
+	if len(commit) > 12 {
+		return commit[:12]
+	}
+	return commit
 }
 
 // hfImportFiles resolves the chosen paths against the listing, ordered by

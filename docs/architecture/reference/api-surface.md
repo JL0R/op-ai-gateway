@@ -2157,9 +2157,10 @@ gets `403 storage.manage_forbidden`
 | Status | Code | When |
 |---|---|---|
 | 400 | `storage.upload_invalid` | The upload request fails validation (the message names the field) |
-| 400 | `storage.version_not_allowed` | A model package carries a version |
+| 400 | `storage.variant_requires_version` | A model package carries a variant but no version |
+| 400 | `storage.invalid_platform` | A binary's platform is none of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` |
 | 400 | `storage.hf_invalid_repo` | Repository or revision outside Hugging Face's alphabet |
-| 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, paths) |
+| 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, version, variant, paths) |
 | 400 | `storage.invalid_limit` | `limit` is not a non-negative integer |
 | 403 | `storage.manage_forbidden` | A viewer attempts a manage action |
 | 404 | `storage.package_not_found`, `storage.upload_not_found` | No such package, or an upload job that does not exist, is not an upload or belongs to another server |
@@ -2195,15 +2196,16 @@ the shape of a code (at most 64 bytes of lowercase letters, digits, `.` and `_`)
 Bodies:
 
 - **Catalog** `GET .../packages`: `{packages:[{id, kind, category, name, version,
-  archive_format, source, hf_repo, hf_revision, state, error, size_bytes, unpacked_bytes,
+  variant, archive_format, source, hf_repo, hf_revision, state, error, size_bytes, unpacked_bytes,
   files:[{rel_path, size_bytes, sha256}], entry_count, platform, install_script, entrypoints,
   network, created_at}], can_manage, status:
   {effective, declared, binaries_dir, models_dir, listening, tls, hf_token_configured,
   listen_port, max_concurrent_transfers, max_transfer_mbps}}`. `hf_token_configured` is
-  `false` for a viewer. `platform`, `install_script` (whether the archive's `op-package.json`
+  `false` for a viewer. `platform` is the package row's (the descriptor's once a binary is
+  ready, else the requested one); `install_script` (whether the archive's `op-package.json`
   names a script), `entrypoints` (always an array) and `network` come from the package's
-  descriptor; a legacy binary and every model have `platform` `""`, `install_script` and
-  `network` `false` and no entry points ([Storage Servers §7](../cross-cutting/storage-servers.md#7-the-storage-catalog)).
+  descriptor; a legacy binary and every model have `install_script` and
+  `network` `false` and no entry points, a model and a binary of unknown platform `platform` `""` ([Storage Servers §7](../cross-cutting/storage-servers.md#7-the-storage-catalog)).
 - **Job** (`DELETE` answer, `jobs`, `hf/imports`): `{id, kind, state, initiated_by,
   initiated_by_name, source_server_id, target_server_id, package_id, error_code,
   error_message, package, bytes_total, created_at, started_at, finished_at, install_target?,

@@ -19,6 +19,7 @@ func TestMigration139KeepsExistingPackages(t *testing.T) {
 				values (?, 'srv_a', ?, ?, ?, ?, 'ready', ?, ?)`, id, kind, category, name, version, now, now)
 		}
 		insertPkg("pkg_bin", "binary", "", "llama", "b1")
+		mustExec(ctx, t, s, `update storage_packages set platform = 'linux-x86_64', descriptor_json = '{"platform":"linux-x86_64"}' where id = 'pkg_bin'`)
 		insertPkg("pkg_model", "model", "chat", "qwen", "")
 		mustExec(ctx, t, s, `insert into storage_package_files (package_id, rel_path, size, sha256) values ('pkg_bin', 'bin/llama', 7, 'aa')`)
 		mustExec(ctx, t, s, `insert into storage_package_files (package_id, rel_path, size, sha256) values ('pkg_model', 'q.gguf', 9, 'bb')`)
@@ -42,6 +43,13 @@ func TestMigration139KeepsExistingPackages(t *testing.T) {
 			if files != 1 {
 				t.Errorf("%s files = %d, want 1", id, files)
 			}
+		}
+		var platform, descriptor string
+		if err := s.db.QueryRowContext(ctx, `select platform, descriptor_json from storage_packages where id = 'pkg_bin'`).Scan(&platform, &descriptor); err != nil {
+			t.Fatal(err)
+		}
+		if platform != "linux-x86_64" || descriptor != `{"platform":"linux-x86_64"}` {
+			t.Errorf("binary platform = %q descriptor = %q, want both kept", platform, descriptor)
 		}
 		var version string
 		if err := s.db.QueryRowContext(ctx, `select version from storage_packages where id = 'pkg_model'`).Scan(&version); err != nil || version != "" {

@@ -422,9 +422,17 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 
 | | Binary | Model |
 |---|---|---|
-| Key (unique per server) | `(name, version)` | `(category, name)` |
+| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` |
 | `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` |
-| `version` | required, a safe segment | **none**: a model has no version; a version is `400 storage.version_not_allowed` |
+| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit) |
+| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
+| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
+
+An empty string means unset in every key part. A package whose descriptor reports a
+platform that makes its key equal to another package's fails its ingest closed with
+`archive.platform_conflict`: the package becomes `deleting` and is removed from the
+storage server like any rejected ingest.
+
 | Files | exactly one archive, named `<version>.zip` or `<version>.tar.gz` by the server | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
 | On disk (agent) | `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` | `<models_dir>/<category>/<name>/<rel_path>` |
 
@@ -662,7 +670,7 @@ agent's listener ([ADR-134](../09-architecture-decisions.md#adr-134--upload-byte
 The gateway holds at most one chunk in flight per request and **stores nothing**.
 
 1. **Create.** `POST /api/portal/storage-servers/{id}/uploads` takes `{kind,
-   category, name, version, archive_format, files:[{rel_path, size,
+   category, name, version, variant, platform, archive_format, files:[{rel_path, size,
    expected_sha256}]}` (the request is validated like the agent validates it; a
    file is 1 byte to 1 TiB, `expected_sha256` is 64 lowercase hex digits and
    optional) and answers `201 {job_id, package_id, chunk_bytes, files}`. The gateway
@@ -760,7 +768,7 @@ files, an LFS SHA-256 or a git blob id each) and fails an unusable one as
 `hf.bad_response`. A file is `importable` only if its repository path is a valid
 package `rel_path` (`.gitattributes`, for example, is not).
 
-**Import.** `POST .../hf/imports` takes `{request_id, category, name, paths[]}`
+**Import.** `POST .../hf/imports` takes `{request_id, category, name, version, variant, paths[]}`
 (`201` with the job; the request is limited to 4 MiB, `400 storage.hf_import_invalid`
 names a violated field) and imports the chosen files of a **ready** listing as a
 model: each file keeps its repository path as `rel_path`, the package records the
@@ -2052,6 +2060,8 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `install.wsl_target_unknown`, `install.wsl_helper_unavailable` | job error (target, WSL copy) | No `install_wsl_roots` entry for the distro; the helper is not usable or gave no answer ([§20.4](#204-wsl-install-targets)) |
 | `helper.bad_path`, `helper.bad_args`, `helper.root_refused`, `helper.protocol`, `helper.root_missing`, `helper.cancelled` | job error (target, WSL) | The WSL helper refused a path outside its root, malformed arguments, uid 0, a protocol violation or a missing root, or was cancelled |
 | `archive.descriptor_invalid` | ingest and job error | `op-package.json` is malformed or does not match the archive ([§14](#14-archive-compatibility)) |
+| `archive.platform_conflict` | ingest and job error (gateway) | The descriptor's platform makes the package's key equal to another package's; the package is removed from the storage server ([§7](#7-the-storage-catalog)) |
+| `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |
