@@ -43,6 +43,9 @@ type blobStore struct {
 	// rename replaces a package file with its blob's link in Adopt
 	// (os.Root.Rename; tests inject the failure of a file in use).
 	rename func(root *os.Root, oldname, newname string) error
+	// inUse classifies a failed Adopt rename as a file in use
+	// (fsx.IsFileInUse; tests inject one for a Unix error).
+	inUse func(error) bool
 	// copyData copies a blob's bytes in copyBlob (io.Copy; tests inject a
 	// stop part-way).
 	copyData func(dst io.Writer, src io.Reader) (int64, error)
@@ -60,7 +63,7 @@ var errBlobSimulatedCrash = errors.New("storage: simulated crash before the blob
 var errInvalidBlobSum = errors.New("storage: invalid blob SHA-256")
 
 func newBlobStore(root *os.Root) *blobStore {
-	return &blobStore{root: root, link: (*os.Root).Link, countLinks: linkCountAt, rename: (*os.Root).Rename, copyData: io.Copy}
+	return &blobStore{root: root, link: (*os.Root).Link, countLinks: linkCountAt, rename: (*os.Root).Rename, inUse: fsx.IsFileInUse, copyData: io.Copy}
 }
 
 // blobRel is the root-relative path of the blob holding bytes with the given
@@ -318,8 +321,10 @@ const adoptTempSuffix = ".op-adopt"
 func adoptTempRel(finalRel string) string { return finalRel + adoptTempSuffix }
 
 // errAdoptBusy is returned by Adopt when the rename over the package file
-// failed (on Windows while the file is open for serving): the file is left
-// as it was, and a later pass tries again.
+// failed because the file is in use (fsx.IsFileInUse: on Windows, another
+// process holds it open without sharing delete access; os.Root.Rename uses
+// POSIX semantics and the agent's own handles share delete, so serving does
+// not block it). The file is left as it was, and a later pass tries again.
 var errAdoptBusy = errors.New("storage: the package file could not be replaced now")
 
 // Adopt makes a package file that predates the store (a plain file at
@@ -330,7 +335,8 @@ var errAdoptBusy = errors.New("storage: the package file could not be replaced n
 // over finalRel, so finalRel always names a complete file. A blob whose size
 // differs from the file is damaged and is replaced by the file. Where links
 // do not work the file stays as it is and Adopt returns nil; a failed rename
-// returns errAdoptBusy with the file unchanged. A file that already is the
+// leaves the file unchanged and returns errAdoptBusy when the file is in use,
+// the rename's error otherwise. A file that already is the
 // blob is left alone. A present blob of the right size is trusted: the
 // caller checks its bytes before (adoptPass.blobMatches).
 func (b *blobStore) Adopt(finalRel, sum string) error {
@@ -398,9 +404,45 @@ func (b *blobStore) adoptReplace(blob, finalRel string) error {
 		if rerr := b.root.Remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			slog.Debug("storage: removing an adopt link failed", "file", finalRel, "error", rerr)
 		}
-		return fmt.Errorf("%w: %w", errAdoptBusy, err)
+		if b.inUse(err) {
+			return fmt.Errorf("%w: %w", errAdoptBusy, err)
+		}
+		return err
 	}
 	return nil
+}
+
+// ReplaceDamagedBlob makes the package file at finalRel, whose bytes the
+// caller verified to have SHA-256 sum, the blob of sum in place of a blob of
+// the same size whose bytes do not match (damaged is that blob's FileInfo
+// from when it was hashed). Packages still linking the damaged inode keep it;
+// drift and the copy target's verification report them. When the blob is no
+// longer the damaged inode (a sweep or an install changed it meanwhile)
+// nothing happens and a later pass looks again. Where links do not work the
+// damaged blob is still removed and the file stays a plain file.
+func (b *blobStore) ReplaceDamagedBlob(finalRel, sum string, damaged os.FileInfo) error {
+	if !pkgfmt.ValidSHA256(sum) {
+		return errInvalidBlobSum
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fi, err := b.root.Lstat(finalRel)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errNotRegular
+	}
+	blob := blobRel(sum)
+	bi, err := b.root.Lstat(blob)
+	if err != nil || !os.SameFile(bi, damaged) {
+		return nil
+	}
+	slog.Warn("storage: a blob does not match its SHA-256; replacing it with a verified package file", "blob", blob)
+	if err := b.root.Remove(blob); err != nil {
+		return err
+	}
+	return b.adoptAsBlob(blob, finalRel)
 }
 
 // linkProbeName is the file linksWork links to test the volume; it lives in

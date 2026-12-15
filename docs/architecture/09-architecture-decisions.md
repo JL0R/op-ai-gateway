@@ -17282,6 +17282,6 @@ renamed over the file), refreshes the manifest's mtime of a replaced file, and i
 judgement are unchanged, while free space and disk telemetry read the volume. A blob shares its inode with every
 package that links it, so a write that bypasses the agent changes all of them; serving re-hashes on a changed mtime
 and a copy target verifies every SHA-256, so such a change fails a copy instead of spreading. Until the first adopt
-pass finished, older packages keep their own copies.
+pass has finished, older packages keep their own copies.
 → [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog),
 [Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).

@@ -728,9 +728,10 @@ func TestBlobStoreAdoptKeepsThePlainFileWithoutLinks(t *testing.T) {
 	}
 }
 
-// A rename over the package file that fails (Windows, while the file is
-// open) leaves the file as it was, removes the temporary link and is
-// reported as errAdoptBusy.
+// A rename over the package file that fails leaves the file as it was and
+// removes the temporary link. Only a file in use (another process holds it
+// open without delete sharing, Windows) is errAdoptBusy; any other failure is
+// returned as it is.
 func TestBlobStoreAdoptLeavesTheFileWhenTheRenameFails(t *testing.T) {
 	root, dir := newBlobRoot(t)
 	b := newBlobStore(root)
@@ -742,13 +743,22 @@ func TestBlobStoreAdoptLeavesTheFileWhenTheRenameFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.rename = func(*os.Root, string, string) error { return syscall.EBUSY }
+	c := filepath.Join(dir, "m", "b", "f")
+	check := func() {
+		t.Helper()
+		if sameFile(t, c, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, c), data) || exists(c+adoptTempSuffix) {
+			t.Fatal("a failed rename changed the file or left the temporary link")
+		}
+	}
+	if err := b.Adopt("m/b/f", sum); err == nil || errors.Is(err, errAdoptBusy) {
+		t.Fatalf("Adopt = %v, want a failure that is not errAdoptBusy", err)
+	}
+	check()
+	b.inUse = func(err error) bool { return errors.Is(err, syscall.EBUSY) }
 	if err := b.Adopt("m/b/f", sum); !errors.Is(err, errAdoptBusy) {
 		t.Fatalf("Adopt = %v, want errAdoptBusy", err)
 	}
-	c := filepath.Join(dir, "m", "b", "f")
-	if sameFile(t, c, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, c), data) || exists(c+adoptTempSuffix) {
-		t.Fatal("a failed rename changed the file or left the temporary link")
-	}
+	check()
 }
 
 // A blob whose size differs from the verified package file is damaged: the

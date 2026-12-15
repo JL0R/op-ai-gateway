@@ -25,3 +25,5 @@ func LinkCount(f *os.File) (uint64, error) {
 func isPlatformLinkUnsupported(error) bool { return false }
 
 func isPlatformLinkLimit(error) bool { return false }
+
+func isPlatformFileInUse(error) bool { return false }

@@ -1,5 +1,6 @@
 // Package fsx holds small filesystem helpers shared by the storage blob
-// store and AI-server dedup: hardlink counts and link-support detection.
+// store and AI-server dedup: hardlink counts, link-support detection and
+// the file-in-use check of a rename.
 package fsx
 
 import (
@@ -49,4 +50,16 @@ func IsLinkLimit(err error) bool {
 		return false
 	}
 	return errors.Is(err, syscall.EMLINK) || isPlatformLinkLimit(err)
+}
+
+// IsFileInUse reports whether err (from a rename or remove, or a wrapper
+// around one) means another process holds the file open in a way that
+// forbids the operation for now: on Windows ERROR_SHARING_VIOLATION or
+// ERROR_LOCK_VIOLATION (an opener that did not share delete access). Unix
+// never refuses a rename over an open file, so it is always false there.
+func IsFileInUse(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isPlatformFileInUse(err)
 }

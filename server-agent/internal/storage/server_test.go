@@ -571,8 +571,9 @@ func TestAdoptCatalogSkipsHashMismatch(t *testing.T) {
 	}
 }
 
-// A rename that fails (a served file on Windows) skips that file; the pass
-// goes on with the others and does not fail.
+// A rename that fails because the file is in use (another process holds it
+// open without delete sharing, Windows) skips that file; the pass goes on
+// with the others and does not fail.
 func TestAdoptCatalogSkipsAFileItCannotReplace(t *testing.T) {
 	s, mod, _ := newAdoptServer(t)
 	shared := []byte("identical weights")
@@ -580,6 +581,7 @@ func TestAdoptCatalogSkipsAFileItCannotReplace(t *testing.T) {
 	addPlainModel(t, s.mod, mod, "m2", "two", map[string][]byte{"x.gguf": shared})
 	addPlainModel(t, s.mod, mod, "m3", "three", map[string][]byte{"x.gguf": shared})
 	s.modBlobs.rename = renameExcept("chat/two/x.gguf")
+	s.modBlobs.inUse = func(err error) bool { return errors.Is(err, syscall.EBUSY) }
 	if err := s.adoptCatalog(context.Background()); err != nil {
 		t.Fatalf("a busy file failed the pass: %v", err)
 	}
@@ -696,8 +698,10 @@ func TestDeleteRemovesALeftoverAdoptTemp(t *testing.T) {
 }
 
 // A blob of the right size with other bytes is never linked over a verified
-// package file: that would replace good bytes with damaged ones.
-func TestAdoptCatalogKeepsAFileWhenItsBlobIsDamaged(t *testing.T) {
+// package file: the verified file replaces it as the blob, and a package
+// still linking the damaged inode keeps it (drift and copy verification
+// report that package).
+func TestAdoptCatalogReplacesADamagedBlob(t *testing.T) {
 	s, mod, _ := newAdoptServer(t)
 	good := []byte("recorded bytes")
 	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": good})
@@ -707,12 +711,181 @@ func TestAdoptCatalogKeepsAFileWhenItsBlobIsDamaged(t *testing.T) {
 	if err := s.mod.WriteFile(blobRel(sha(good)), []byte("RECORDED BYTES"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	other := filepath.Join(mod, "chat", "other", "x.gguf")
+	write(t, other, 0)
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(blobPath(mod, sha(good)), other); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.adoptCatalog(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	x := filepath.Join(mod, "chat", "one", "x.gguf")
-	if sameFile(t, x, blobPath(mod, sha(good))) || !bytes.Equal(readBytes(t, x), good) {
+	if !bytes.Equal(readBytes(t, x), good) {
 		t.Fatal("a verified file was replaced by a damaged blob")
 	}
+	if !sameFile(t, x, blobPath(mod, sha(good))) || !bytes.Equal(readBytes(t, blobPath(mod, sha(good))), good) {
+		t.Fatal("the damaged blob was left in the store")
+	}
+	if string(readBytes(t, other)) != "RECORDED BYTES" {
+		t.Fatal("a package linking the damaged inode lost it")
+	}
 	manifestVerifies(t, s, mod, "m1")
+}
+
+// A package deleted while its file was hashed marks nothing as verified: a
+// later identical file still checks the blob and keeps its bytes.
+func TestAdoptCatalogDeletedWhileHashingVerifiesNoBlob(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	good := []byte("recorded bytes")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": good})
+	addPlainModel(t, s.mod, mod, "m2", "two", map[string][]byte{"x.gguf": good})
+	if err := s.mod.MkdirAll(path.Dir(blobRel(sha(good))), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mod.WriteFile(blobRel(sha(good)), []byte("RECORDED BYTES"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Another path links the damaged blob, so the delete's sweep keeps it.
+	keep := filepath.Join(mod, "chat", "other", "x.gguf")
+	write(t, keep, 0)
+	if err := os.Remove(keep); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(blobPath(mod, sha(good)), keep); err != nil {
+		t.Fatal(err)
+	}
+	s.opts.hooks.afterAdoptHash = func(rel string) {
+		if rel == "chat/one/x.gguf" {
+			applyDelete(t, s, "job-del", "m1")
+		}
+	}
+	if err := s.adoptCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	two := filepath.Join(mod, "chat", "two", "x.gguf")
+	if !bytes.Equal(readBytes(t, two), good) {
+		t.Fatal("a verified file was replaced by a damaged blob")
+	}
+	manifestVerifies(t, s, mod, "m2")
+}
+
+// A package deleted between its hash and its adoption is left alone: the
+// pass does not fail and creates no blob.
+func TestAdoptCatalogLeavesAPackageDeletedAfterItsHash(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	data := []byte("only here")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": data})
+	s.opts.hooks.afterAdoptHash = func(string) { applyDelete(t, s, "job-del", "m1") }
+	if err := s.adoptCatalog(context.Background()); err != nil {
+		t.Fatalf("a deleted package failed the pass: %v", err)
+	}
+	if exists(blobPath(mod, sha(data))) || exists(filepath.Join(mod, "chat", "one")) {
+		t.Fatal("the deleted package left a blob or its directory")
+	}
+}
+
+// A file rewritten between its hash and its adoption is left alone: no
+// blob, no temporary link, the manifest untouched.
+func TestAdoptCatalogLeavesAFileChangedAfterItsHash(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	data := []byte("only here")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": data})
+	x := filepath.Join(mod, "chat", "one", "x.gguf")
+	s.opts.hooks.afterAdoptHash = func(string) {
+		if err := os.WriteFile(x, []byte("ONLY HERE"), 0o644); err != nil {
+			t.Error(err)
+		}
+		mt := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(x, mt, mt); err != nil {
+			t.Error(err)
+		}
+	}
+	before := readBytes(t, filepath.Join(mod, catalogDirName, "m1.json"))
+	if err := s.adoptCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if exists(blobPath(mod, sha(data))) || exists(x+adoptTempSuffix) || string(readBytes(t, x)) != "ONLY HERE" {
+		t.Fatal("a file changed after its hash was adopted")
+	}
+	if !bytes.Equal(before, readBytes(t, filepath.Join(mod, catalogDirName, "m1.json"))) {
+		t.Fatal("the manifest of a changed file was rewritten")
+	}
+}
+
+// A rename that fails for another reason than a file in use is a failure:
+// the pass still goes on with the other files and reports it at the end.
+func TestAdoptCatalogCountsAFailedRename(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	shared := []byte("identical weights")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": shared})
+	addPlainModel(t, s.mod, mod, "m2", "two", map[string][]byte{"x.gguf": shared})
+	addPlainModel(t, s.mod, mod, "m3", "three", map[string][]byte{"x.gguf": shared})
+	s.modBlobs.rename = renameExcept("chat/two/x.gguf")
+	err := s.adoptCatalog(context.Background())
+	if err == nil || errors.Is(err, errAdoptBusy) {
+		t.Fatalf("adoptCatalog = %v, want the counted failure", err)
+	}
+	if !sameFile(t, filepath.Join(mod, "chat", "three", "x.gguf"), blobPath(mod, sha(shared))) {
+		t.Fatal("the pass stopped at the failed file")
+	}
+	manifestVerifies(t, s, mod, "m2")
+}
+
+// The blob a leftover temporary link alone held is swept after the pass,
+// also when the volume turns out to have no links.
+func TestAdoptCatalogSweepsTheBlobOfALeftoverTemp(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	data := []byte("weights")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": data})
+	if err := s.mod.MkdirAll(path.Dir(blobRel(sha(data))), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mod.WriteFile(blobRel(sha(data)), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x := filepath.Join(mod, "chat", "one", "x.gguf")
+	if err := os.Link(blobPath(mod, sha(data)), x+adoptTempSuffix); err != nil {
+		t.Fatal(err)
+	}
+	s.modBlobs.link = linkErr(syscall.EXDEV)
+	if err := s.adoptCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if exists(x+adoptTempSuffix) || exists(blobPath(mod, sha(data))) {
+		t.Fatal("the leftover link or the blob only it held survived")
+	}
+}
+
+// The leftover cleanup keeps to the packages of its own root (a manifest
+// whose coordinates belong to the other root is skipped) and stops when ctx
+// is done.
+func TestAdoptCatalogLeftoverCleanupKeepsToItsRootAndStops(t *testing.T) {
+	s, mod, _ := newAdoptServer(t)
+	data := []byte("weights")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": data})
+	stray := catalogEntry{ID: "b1", Kind: "binary", Name: "llama", Version: "b1", ArchiveFormat: "zip", Files: []catalogFile{{RelPath: "b1.zip", Size: 1}}}
+	if err := writeCatalogEntry(s.mod, stray); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(mod, "llama", "b1.zip"+adoptTempSuffix)
+	write(t, foreign, 1)
+	own := filepath.Join(mod, "chat", "one", "x.gguf"+adoptTempSuffix)
+	write(t, own, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.adoptCatalog(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("adoptCatalog = %v, want context.Canceled", err)
+	}
+	if !exists(own) {
+		t.Fatal("a cancelled pass still cleaned up")
+	}
+	if err := s.adoptCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if exists(own) || !exists(foreign) {
+		t.Fatalf("own leftover removed %v, foreign kept %v", !exists(own), exists(foreign))
+	}
 }

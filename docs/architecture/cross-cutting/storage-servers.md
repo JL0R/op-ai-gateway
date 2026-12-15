@@ -509,29 +509,38 @@ The agent declares `storage_content_store` ([ADR-152](../09-architecture-decisio
   directory (`adoptCatalog` in `server-agent/internal/storage/adopt.go`) in the background: the
   start, the listener, uploads, imports, copies and deletes do not wait for it, and stopping the
   agent cancels it mid-file. It first removes any `<file>.op-adopt` that an interrupted pass left
-  next to a package file (a delete removes them too, so they never keep a package directory),
-  then, when a probe file in `.blobs` shows the volume supports hard links at all, takes every
+  next to a package file of that directory (a delete removes them too, so they never keep a
+  package directory); the blobs such a link alone held are swept when the directory's pass ends.
+  Then, when a probe file in `.blobs` shows the volume supports hard links at all, it takes every
   manifest file: a file that is missing, not a regular file or of another size is left alone (the
   inventory reports it, [§13](#13-drift)); a file that already is its blob with the manifest's
   mtime is done without hashing, so a second pass costs no file reads. Any other file is hashed
-  without a lock; a file whose SHA-256 differs from the manifest's is left as it is. The match is
-  then adopted **per file under the install lock** (the lock of installs, deletes and undos),
-  after re-reading the manifest and checking that the file is still the one hashed (identity, size
-  and mtime), so a package deleted or changed meanwhile is never touched and an install or delete
-  waits for one link and rename at most, never for a hash. When the blob is absent the file is
-  linked into the store as the blob (its inode and mtime stay); when the blob is another inode a
-  link to it is placed at `<file>.op-adopt` and renamed over the file, so the package path always
-  names a complete file. Before a file is replaced, a blob of the same size that this pass did not
-  create is hashed once: a blob whose bytes do not match its name is never linked over a verified
-  file (logged as a warning); a blob of another size is damaged and the verified file replaces it.
-  A replaced file carries the blob's mtime, so the manifest's mtime for it is rewritten at once;
-  serving therefore keeps trusting the recorded SHA-256 ([§13](#13-drift)). Where links fail
-  (the fallback errors above) the file stays a plain file, and every later pass hashes it again;
-  on a volume without hard links the probe skips the whole directory, so nothing is hashed there. A rename over a file that is open
-  (Windows refuses it while the file is being served) skips that file for this pass (logged at
-  debug level), as does any other per-file failure; the pass ends with one warning that counts
+  without a lock; a file whose SHA-256 differs from the manifest's is left as it is (logged as a
+  warning). The match is then adopted **per file under the install lock** (the lock of installs,
+  deletes and undos), after re-reading the manifest and checking that the file is still the one
+  hashed (identity, size and mtime), so a package deleted or changed meanwhile is never touched
+  and an install or delete waits for one link and rename at most, never for a hash. When the blob
+  is absent the file is linked into the store as the blob (its inode and mtime stay); when the
+  blob is another inode a link to it is placed at `<file>.op-adopt` and renamed over the file, so
+  the package path always names a complete file. Before a file is replaced, a blob of the same
+  size whose bytes this pass has not verified is hashed once: a blob whose bytes do not match its
+  name is never linked over a verified file but replaced by it (logged as a warning), as is a
+  blob of another size; packages still linking the damaged inode keep it, and the inventory or a
+  copy's verification reports them. A blob counts as verified for the rest of the pass only once
+  its bytes were hashed or the verified file became it. A replaced file carries the blob's mtime,
+  so the manifest's mtime for it is rewritten at once; serving therefore keeps trusting the
+  recorded SHA-256 ([§13](#13-drift)). Where links fail (the fallback errors above) the file stays
+  a plain file, and every later pass hashes it again; on a volume without hard links the probe
+  skips the whole directory, so nothing is hashed there. The rename uses POSIX semantics and the
+  agent's own handles share delete access, so a file the agent is serving is replaced like any
+  other; only a file in use by another process that opened it without delete sharing (Windows,
+  `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`) is skipped for this pass, logged at debug
+  level. Any other per-file failure is counted, and the pass ends with one warning that counts
   them. The pass is idempotent and resumable: each step leaves every package path holding its
-  bytes, and the next start continues where the last one stopped.
+  bytes, and the next start continues where the last one stopped. **The first pass after an
+  upgrade reads every byte of every package once, unthrottled**: on a storage server with large
+  models that is hours of disk reads competing with serving, uploads and imports; later passes
+  read only files that are not yet adopted.
 - **Rollback** of a failed install unlinks the package paths it linked; a blob left without
   any other link goes back to staging as the job's file unless another job's intent names it
   (an interrupted identical install recovers from it, so it stays in the store), and a regular
@@ -2093,6 +2102,10 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 
 ## 21. Operator notes
 
+- **The first start of agent 0.34.0 on a storage server reads every package once.** The adopt
+  pass of [§7](#7-the-storage-catalog) hashes every catalogued file in the background, unthrottled,
+  so on large model collections expect hours of disk reads that slow serving, uploads and imports
+  until it has finished; later starts read only files not yet adopted.
 - **Install directories belong to the agent's account.** `install_binaries_dir` and
   `install_models_dir` must be writable only by the account the agent runs as (and
   administrators): verification before every start does not defend against another local writer

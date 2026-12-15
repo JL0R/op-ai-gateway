@@ -33,3 +33,23 @@ func TestIsLinkUnsupportedWindows(t *testing.T) {
 		t.Fatal("ERROR_TOO_MANY_LINKS is not a link limit")
 	}
 }
+
+func TestIsFileInUseWindows(t *testing.T) {
+	rename := func(e error) error { return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: e} }
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"sharing violation", rename(windows.ERROR_SHARING_VIOLATION), true},
+		{"lock violation", rename(windows.ERROR_LOCK_VIOLATION), true},
+		{"access denied", rename(windows.ERROR_ACCESS_DENIED), false},
+		{"file not found", rename(windows.ERROR_FILE_NOT_FOUND), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsFileInUse(tc.err); got != tc.want {
+				t.Fatalf("IsFileInUse(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}

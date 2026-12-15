@@ -74,6 +74,9 @@ type testHooks struct {
 	noStartupAdopt bool
 	// onAdoptHash runs before the adopt pass hashes a file or a blob.
 	onAdoptHash func(rel string)
+	// afterAdoptHash runs after the adopt pass hashed a file and before it
+	// checks the blob and takes the install lock.
+	afterAdoptHash func(rel string)
 	// adoptDone runs when the start-up adopt pass ended, with its result.
 	adoptDone func(error)
 }

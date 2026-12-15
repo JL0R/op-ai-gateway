@@ -99,3 +99,14 @@ func TestIsLinkLimit(t *testing.T) {
 		})
 	}
 }
+
+// IsFileInUse is a Windows sharing or lock violation only; other errors,
+// and every Unix error, are not.
+func TestIsFileInUseIgnoresOtherErrors(t *testing.T) {
+	rename := func(e error) error { return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: e} }
+	for _, err := range []error{nil, rename(syscall.EBUSY), rename(syscall.EACCES), rename(syscall.EPERM), errors.New("boom")} {
+		if IsFileInUse(err) {
+			t.Fatalf("IsFileInUse(%v) = true", err)
+		}
+	}
+}
