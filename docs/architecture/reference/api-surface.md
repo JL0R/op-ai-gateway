@@ -2167,6 +2167,7 @@ gets `403 storage.manage_forbidden`
 | 408 | `storage.chunk_incomplete` | The chunk body stopped arriving (per-read deadline of 60 s) |
 | 409 | `storage.module_disabled` | The storage module is off (system setting `storage_enabled`), or its switch cannot be read: every route of this section, the installed-packages and storage-jobs routes, the resource-group storage provisions and the mirror routes below answer it, and so does adding the `storage` role to a server or creating one with it. The agent-facing routes do not |
 | 409 | `storage.module_in_use` | `PUT /api/system/settings` switching storage off while a storage job is queued or running |
+| 409 | `storage.agent_too_old` | An upload or Hugging Face import needs `storage_versions` (a variant, a model with an explicit version, a binary with a platform) and the storage server's agent does not declare it |
 | 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
 | job error | `archive.platform_conflict` | An upload's descriptor platform makes its key equal to another package's: the job fails and the package is removed from the storage server (not an HTTP status) |
 | job error | `install.target_nested` | An install's final path on the AI server lies inside, or would contain, another recorded package's directory: the job fails and nothing is written (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |

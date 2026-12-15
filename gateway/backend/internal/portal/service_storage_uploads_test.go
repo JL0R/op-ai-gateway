@@ -30,7 +30,7 @@ func newUploadFixture(t *testing.T) uploadFixture {
 	t.Helper()
 	f := uploadFixture{newCatalogFixture(t)}
 	f.e.svc.settingsVolatile = true
-	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
 	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true})
 	f.lan("127.0.0.1")
 	f.disk(f.e.now.Add(-time.Minute), uint64(100*gib), storageDirBinaries, storageDirModels)
@@ -1217,5 +1217,74 @@ func TestReadyKeepsRecordedRelPathWhenDescriptorOverridesPlatform(t *testing.T) 
 	}
 	if len(pkg.Files) != 1 || pkg.Files[0].RelPath != rel {
 		t.Fatalf("files = %+v, want the recorded rel_path %q", pkg.Files, rel)
+	}
+}
+
+// oldStorageAgent makes f's storage agent declare no storage_versions.
+func (f uploadFixture) oldStorageAgent() {
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}}
+}
+
+func TestStorageIngestNeedsStorageVersionsFeature(t *testing.T) {
+	f := newUploadFixture(t)
+	f.oldStorageAgent()
+	ctx, svc := f.e.ctx, f.e.svc
+
+	variant := binaryUpload()
+	variant.Variant = "vulkan"
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, variant); !errors.Is(err, ErrStorageAgentTooOld) {
+		t.Fatalf("variant binary upload = %v, want ErrStorageAgentTooOld", err)
+	}
+	platform := binaryUpload()
+	platform.Platform = "linux-x86_64"
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, platform); !errors.Is(err, ErrStorageAgentTooOld) {
+		t.Fatalf("platform binary upload = %v, want ErrStorageAgentTooOld", err)
+	}
+	versioned := modelUpload()
+	versioned.Version = "v2"
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, versioned); !errors.Is(err, ErrStorageAgentTooOld) {
+		t.Fatalf("versioned model upload = %v, want ErrStorageAgentTooOld", err)
+	}
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, modelUpload()); err != nil {
+		t.Fatalf("legacy model upload = %v", err)
+	}
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, binaryUpload()); err != nil {
+		t.Fatalf("legacy binary upload = %v", err)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
+	if _, err := svc.CreateStorageUpload(ctx, f.owner, f.st.ID, variant); err != nil {
+		t.Fatalf("variant upload on a feature agent = %v", err)
+	}
+}
+
+func TestHFImportOnAgentWithoutStorageVersions(t *testing.T) {
+	f := newUploadFixture(t)
+	f.oldStorageAgent()
+	ctx, svc := f.e.ctx, f.e.svc
+	rid := f.readyListing(t)
+
+	// No explicit version: stays unversioned (legacy) and is accepted.
+	f.importModel(t, rid, "legacy")
+	pkgs, _ := f.e.routes.StoragePackagesByServer(ctx, f.st.ID)
+	if len(pkgs) != 1 || pkgs[0].Version != "" {
+		t.Fatalf("packages = %+v", pkgs)
+	}
+	for name, req := range map[string]CreateHFImportRequest{
+		"version": {RequestID: rid, Category: "chat", Name: "v", Version: "v2", Paths: []string{"model.gguf"}},
+		"variant": {RequestID: rid, Category: "chat", Name: "q", Variant: "Q8_0", Paths: []string{"model.gguf"}},
+	} {
+		if _, err := svc.CreateHFImport(ctx, f.owner, f.st.ID, req); !errors.Is(err, ErrStorageAgentTooOld) {
+			t.Fatalf("%s = %v, want ErrStorageAgentTooOld", name, err)
+		}
+	}
+
+	// A feature agent gets the commit[:12] default.
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
+	f.importModel(t, rid, "modern")
+	pkgs, _ = f.e.routes.StoragePackagesByServer(ctx, f.st.ID)
+	for _, p := range pkgs {
+		if p.Name == "modern" && p.Version != hfCommit[:12] {
+			t.Fatalf("version = %q, want %q", p.Version, hfCommit[:12])
+		}
 	}
 }

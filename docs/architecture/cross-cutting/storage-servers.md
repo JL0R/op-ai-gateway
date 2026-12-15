@@ -428,7 +428,7 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 |---|---|---|
 | Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` |
 | `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` |
-| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit) |
+| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) |
 | `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
 | `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
 | Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
@@ -2093,6 +2093,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `archive.platform_conflict` | ingest and job error (gateway) | The descriptor's platform makes the package's key equal to another package's; the package is removed from the storage server ([§7](#7-the-storage-catalog)) |
 | `storage.target_nested` | job error (agent) | A model's directory lies inside, or would contain, another catalogued model's directory on the storage server ([§7](#7-the-storage-catalog)); nothing is written |
 | `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
+| `storage.agent_too_old` (409) | `uploads`, `hf/imports` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |

@@ -66,6 +66,10 @@ var (
 	// ErrStorageVariantRequiresVersion is a model package with a variant but no
 	// version: the variant (a quantisation) belongs to a version.
 	ErrStorageVariantRequiresVersion = errors.New("storage.variant_requires_version")
+	// ErrStorageAgentTooOld is an upload or import that needs storage_versions
+	// (needsStorageVersions) onto a storage server whose agent does not
+	// declare it: it would store the package at the legacy path.
+	ErrStorageAgentTooOld = errors.New("storage.agent_too_old")
 	// ErrStorageInvalidPlatform is a binary package whose platform is none of
 	// the four known platforms.
 	ErrStorageInvalidPlatform = errors.New("storage.invalid_platform")
@@ -334,6 +338,9 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	}
 	up, err := normalizeStorageUpload(req)
 	if err != nil {
+		return StorageUploadDTO{}, err
+	}
+	if err := s.checkStorageVersions(srv.ID, routing.StoragePackage{Kind: up.Kind, Version: up.Version, Variant: up.Variant, Platform: up.Platform}); err != nil {
 		return StorageUploadDTO{}, err
 	}
 	st := s.storageStatus(ctx, srv)
@@ -963,4 +970,21 @@ func ingestFileMismatch(f AgentFileSpecDTO, w StorageSnapshotFile) string {
 		return "the agent reported a SHA-256 other than the expected one"
 	}
 	return ""
+}
+
+// storageAgentHasVersions reports whether the agent of serverID declares
+// storage_versions (an unknown declaration counts as not declared, like the
+// copy verdict's).
+func (s *Service) storageAgentHasVersions(serverID string) bool {
+	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureStorageVersions)
+}
+
+// checkStorageVersions refuses, with ErrStorageAgentTooOld, an ingest of pkg
+// (the requested coordinates) that needs storage_versions onto a storage
+// server whose agent does not declare it.
+func (s *Service) checkStorageVersions(serverID string, pkg routing.StoragePackage) error {
+	if needsStorageVersions(pkg, nil) && !s.storageAgentHasVersions(serverID) {
+		return ErrStorageAgentTooOld
+	}
+	return nil
 }

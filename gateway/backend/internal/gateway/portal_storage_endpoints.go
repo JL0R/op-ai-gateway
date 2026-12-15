@@ -47,6 +47,7 @@ var portalStorageErrRows = []errRow{
 	{err: routing.ErrStorageJobFinished, status: http.StatusConflict, code: "storage.job_finished", msg: "the job has already finished"},
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
 	{err: portal.ErrStorageVariantRequiresVersion, status: http.StatusBadRequest, code: "storage.variant_requires_version", msg: "a model variant needs a version"},
+	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msg: "the storage server's agent is too old for a package with a version, variant or platform; update the agent"},
 	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64"},
 	{err: portal.ErrStorageDirNotConfigured, status: http.StatusConflict, code: "storage.dir_not_configured", msg: "the storage server has no active storage directory for this package kind"},
 	{err: portal.ErrStorageSpaceUnknown, status: http.StatusConflict, code: "storage.space_unknown", msg: "the free space of the storage directory is not known"},

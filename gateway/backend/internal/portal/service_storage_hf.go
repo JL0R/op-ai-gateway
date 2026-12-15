@@ -537,6 +537,9 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	if err := validateHFImportNaming(req); err != nil {
 		return StorageJobDTO{}, err
 	}
+	if err := s.checkStorageVersions(srv.ID, routing.StoragePackage{Kind: routing.StorageKindModel, Version: req.Version, Variant: req.Variant}); err != nil {
+		return StorageJobDTO{}, err
+	}
 	if st := s.storageStatus(ctx, srv); !st.Effective || !st.ModelsDir {
 		return StorageJobDTO{}, ErrStorageDirNotConfigured
 	}
@@ -609,7 +612,7 @@ func validateHFImportNaming(req CreateHFImportRequest) error {
 func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportRequest, serverID string, listing hfListing, files []AgentHFFileSpecDTO, total int64) (routing.StoragePackage, routing.StorageJob, error) {
 	now := s.clock().UTC()
 	version := req.Version
-	if version == "" {
+	if version == "" && s.storageAgentHasVersions(serverID) {
 		version = hfDefaultVersion(listing.commit)
 	}
 	pkg := routing.StoragePackage{
@@ -640,7 +643,9 @@ func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportReques
 }
 
 // hfDefaultVersion is the version an import without one gets: the first 12
-// characters of the resolved commit (the whole commit when it is shorter).
+// characters of the resolved commit (the whole commit when it is shorter), on
+// a storage agent that declares storage_versions; without it the import stays
+// unversioned.
 func hfDefaultVersion(commit string) string {
 	if len(commit) > 12 {
 		return commit[:12]
