@@ -59,7 +59,7 @@ func installedPackages(recs []Record, verifs map[string]PackageVerification) []s
 		}
 		p := sample.InstalledPackage{
 			JobID: r.JobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category,
-			Name: r.Name, Version: r.Version, Digest: r.Digest, Path: r.Path,
+			Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest, Path: r.Path,
 			Files: len(r.Files), Bytes: n, InstalledAt: r.InstalledAt, Target: target,
 		}
 		if v, ok := verifs[r.JobID]; ok && r.SnapshotDigest != "" {

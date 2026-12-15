@@ -153,7 +153,7 @@ func (in *Installer) admitWSL(st *jobState, j *copyJob, spec transfer.CopyJob, k
 	if in.opts.Ledger == nil {
 		return fail(&Error{Code: CodeLedgerUnavailable, Err: errors.New("a WSL install needs the install ledger")})
 	}
-	root, rel, err := in.finalPath(t, spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	root, rel, err := in.finalPath(t, placeOf(spec.Package))
 	if err != nil {
 		return fail(err)
 	}
@@ -170,6 +170,9 @@ func (in *Installer) admitWSL(st *jobState, j *copyJob, spec transfer.CopyJob, k
 	}
 	if r, ok := in.committedResult(spec, abs, wslTargetName(t)); ok {
 		return finish(r)
+	}
+	if in.nestedAtAdmission(spec.JobID, wslTargetName(t), abs) {
+		return fail(&Error{Code: CodeTargetNested})
 	}
 	dir := in.opts.installDirOf(spec.Package.Kind)
 	if err := in.reserveCopy(st, j, spec, dir, 0); err != nil {

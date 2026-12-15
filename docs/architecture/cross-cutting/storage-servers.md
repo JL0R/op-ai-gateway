@@ -1148,8 +1148,16 @@ running install script ([§20](#20-install-packages-descriptor-scripts-and-snaps
 `server-agent/internal/install` is the target side (a `transfer.Consumer`). Everything it
 writes is below its configured install directories, through an `os.Root`; staging is
 `<install_dir>/.staging/<job-id>/` and the final path is **computed by the agent** from its
-config and validated segments, never received: `<install_binaries_dir>/<name>/<version>/`
-for a binary, `<install_models_dir>/<category>/<name>/` for a model.
+config and validated segments, never received: `<install_binaries_dir>/<name>/<version>[/<variant>]/`
+for a binary, `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]/` for a model
+(a model variant requires a version). Each set field adds one segment, so packages of
+different versions or variants install side by side; a package without them keeps its
+legacy path. The platform adds no segment: an AI server has one platform per install
+directory. A final path that lies **inside, or would contain,** the directory of another
+recorded package (committed or pending) is refused with `install.target_nested`, at
+admission and again right before the rename (the ledger's `Begin` checks it under its
+lock). Segments are compared, not string prefixes, and a path equal to a recorded one is
+not nesting: it keeps the `install.target_exists` and re-install handling below.
 
 1. **Admission.** A new entry is validated (kind, ids, a non-empty manifest of lowercase hex
    SHA-256s, no duplicate or nested `rel_path` compared case-insensitively, a binary with
@@ -1335,7 +1343,7 @@ path while an install directory is configured; the startup error names the setti
 path.
 
 **The file.** `{"version":1,"records":[…],"pending":[…]}`. A record carries the copy job id,
-the catalog package id, kind, category, name, version, the package **digest**
+the catalog package id, kind, category, name, version, variant (omitted when empty), the package **digest**
 (`pkgfmt.PackageDigest` over the gateway manifest, [§16.1](#161-creating-copies)), the absolute
 final path, the installed files (relative path, size, SHA-256, executable flag; a binary's files
 are its archive's file entries, a model's its manifest files) and the install time. An install
@@ -1359,8 +1367,8 @@ written with mode `0600` through an atomic replace: a dot-prefixed temporary fil
 directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Windows; stale
 temporary files are removed at open. A write that fails rolls the in-memory change back, so
 memory never runs ahead of the file. Every record (written or loaded) is validated: a job id,
-an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>`
-or `<install_models_dir>/<category>/<name>`, and the same under the configured WSL root of its
+an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>[/<variant>]`
+or `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]`, and the same under the configured WSL root of its
 distro for a WSL record), at least one file,
 each relative path local, clean and unique, a lowercase hex SHA-256, a size of at least 0, the
 executable flag on binaries only; a second record with the same job id or path is a conflict.
@@ -2056,6 +2064,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
+| `install.target_nested` | job error (target) | The final path lies inside, or would contain, another recorded package's directory ([§16.4](#164-the-target-pulls-verifies-and-installs)); nothing is written |
 | `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
 | `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted or WSL copy) | A running instance uses a binary of the package (model files are not checked, [§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
 | `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |

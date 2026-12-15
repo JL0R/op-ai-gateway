@@ -30,6 +30,9 @@ const (
 	// determined (statfs failed or did not answer in time).
 	CodeSpaceUnknown = "install.space_unknown"
 	CodeRecordFailed = "install.record_failed"
+	// CodeTargetNested: the final path lies inside, or would contain, the
+	// directory of another recorded package (equal is CodeTargetExists).
+	CodeTargetNested = "install.target_nested"
 )
 
 // jobState is one copy job of the current document on this installer. Its
@@ -274,7 +277,7 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	if wt != nil {
 		return in.admitWSL(st, j, spec, key, wt)
 	}
-	dir, rel, err := in.finalPath(nil, spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	dir, rel, err := in.finalPath(nil, placeOf(spec.Package))
 	if err != nil {
 		return fail(err)
 	}
@@ -291,12 +294,16 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		// retry.
 		return fail(&Error{Code: CodeScriptInterrupted})
 	}
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if in.nestedAtAdmission(spec.JobID, "", abs) {
+		return fail(&Error{Code: CodeTargetNested})
+	}
 	exists, err := pathExists(j.root, rel)
 	if err != nil {
 		return fail(&Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")})
 	}
 	if exists {
-		if r, ok := in.committedResult(spec, filepath.Join(dir, filepath.FromSlash(rel)), ""); ok {
+		if r, ok := in.committedResult(spec, abs, ""); ok {
 			return finish(r)
 		}
 		return fail(&Error{Code: CodeTargetExists})
@@ -306,6 +313,14 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
 	return st
+}
+
+// nestedAtAdmission reports whether abs (on target "" or "wsl:<distro>") lies
+// strictly inside, or strictly around, the directory of another job's
+// recorded package, committed or pending. An equal path is not nesting: it
+// keeps the re-install and collision handling of install.target_exists.
+func (in *Installer) nestedAtAdmission(jobID, target, abs string) bool {
+	return in.opts.Ledger != nil && in.opts.Ledger.Nested(jobID, target, abs)
 }
 
 // finishAdmit makes st terminal with report r and removes its staging --
@@ -392,25 +407,47 @@ func padded(n int64) int64 {
 	return n + diskspace.SafetyMargin(n)
 }
 
+// placeSpec is the coordinates a package's final directory is computed from.
+// Platform adds no segment on an AI server (one platform per install dir).
+// Shared (shared packages install below .shared/) is not used yet.
+type placeSpec struct {
+	Kind, Category, Name, Version, Variant string
+	Shared                                 bool
+}
+
+// placeOf is the placeSpec of a document package.
+func placeOf(p transfer.PackageSpec) placeSpec {
+	return placeSpec{Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant}
+}
+
+// placeOfRecord is the placeSpec of a ledger record.
+func placeOfRecord(r Record) placeSpec {
+	return placeSpec{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant}
+}
+
 // finalPath computes a package's final directory from validated segments and
 // the local config. Natively (t nil) a binary goes to
-// <binaries dir>/<name>/<version>, a model to <models dir>/<category>/<name>;
-// in the WSL target t to <root>/binaries/<name>/<version> or
-// <root>/models/<category>/<name>. dirRoot is the absolute install dir (the
-// WSL root) and rel the slash-separated directory inside it. Either way the
-// kind needs its native install dir (it stages every job of the kind).
-func (in *Installer) finalPath(t *WSLTarget, kind, category, name, version string) (dirRoot, rel string, err error) {
+// <binaries dir>/<name>/<version>[/<variant>], a model to
+// <models dir>/<category>/<name>[/<version>[/<variant>]]; in the WSL target t
+// to <root>/binaries/... or <root>/models/... with the same tail. A model
+// variant requires a version. dirRoot is the absolute install dir (the WSL
+// root) and rel the slash-separated directory inside it. Either way the kind
+// needs its native install dir (it stages every job of the kind).
+func (in *Installer) finalPath(t *WSLTarget, p placeSpec) (dirRoot, rel string, err error) {
+	kind := p.Kind
 	switch kind {
 	case pkgfmt.KindBinary:
-		if !pkgfmt.ValidSegment(name) || !pkgfmt.ValidSegment(version) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid binary name or version")}
+		if !pkgfmt.ValidSegment(p.Name) || !pkgfmt.ValidSegment(p.Version) || (p.Variant != "" && !pkgfmt.ValidVariant(p.Variant)) {
+			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid binary name, version or variant")}
 		}
-		dirRoot, rel = in.opts.BinariesDir, path.Join(name, version)
+		dirRoot, rel = in.opts.BinariesDir, joinSegments(p.Name, p.Version, p.Variant)
 	case pkgfmt.KindModel:
-		if !pkgfmt.ValidCategory(category) || !pkgfmt.ValidSegment(name) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid model category or name")}
+		if !pkgfmt.ValidCategory(p.Category) || !pkgfmt.ValidSegment(p.Name) ||
+			(p.Version != "" && !pkgfmt.ValidSegment(p.Version)) ||
+			(p.Variant != "" && (!pkgfmt.ValidVariant(p.Variant) || p.Version == "")) {
+			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid model category, name, version or variant")}
 		}
-		dirRoot, rel = in.opts.ModelsDir, path.Join(category, name)
+		dirRoot, rel = in.opts.ModelsDir, joinSegments(p.Category, p.Name, p.Version, p.Variant)
 	default:
 		return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
 	}
@@ -425,6 +462,17 @@ func (in *Installer) finalPath(t *WSLTarget, kind, category, name, version strin
 		return t.Root, path.Join(sub, rel), nil
 	}
 	return dirRoot, rel, nil
+}
+
+// joinSegments joins the non-empty segments with "/".
+func joinSegments(segs ...string) string {
+	kept := make([]string, 0, len(segs))
+	for _, s := range segs {
+		if s != "" {
+			kept = append(kept, s)
+		}
+	}
+	return path.Join(kept...)
 }
 
 // parseEntries decodes a binary job's archive listing and returns the bytes
@@ -695,6 +743,7 @@ var codeMessages = map[string]string{
 	CodeInvalidJob:           "the copy job is invalid",
 	CodeKindNotConfigured:    "no install directory is configured for this package kind",
 	CodeTargetExists:         "the install path already exists",
+	CodeTargetNested:         "the install path lies inside or around another installed package",
 	CodeNoSpace:              "not enough free space in the install directory",
 	CodeSpaceUnknown:         "the free space of the install directory could not be determined",
 	CodeRecordFailed:         "the installation could not be recorded",

@@ -140,6 +140,7 @@ type InstalledPackage struct {
 	Category    string    `json:"category,omitempty"`
 	Name        string    `json:"name"`
 	Version     string    `json:"version,omitempty"`
+	Variant     string    `json:"variant,omitempty"`
 	Digest      string    `json:"digest"`
 	Path        string    `json:"path"`
 	Files       int       `json:"files"`

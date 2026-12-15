@@ -1699,6 +1699,8 @@ func TestLedgerWSLRecords(t *testing.T) {
 	for _, ok := range []Record{
 		wsl("binary", "/home/op/ai/binaries/vllm/v1"),
 		wsl("model", "/home/op/ai/models/chat/qwen3"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/x"),
+		wsl("model", "/home/op/ai/models/chat/qwen3/v1/q4"),
 	} {
 		if err := l.validate(ok, true); err != nil {
 			t.Errorf("%s: %v", ok.Path, err)
@@ -1706,7 +1708,9 @@ func TestLedgerWSLRecords(t *testing.T) {
 	}
 	bad := []Record{
 		wsl("binary", "/home/op/ai/binaries/vllm"),
-		wsl("binary", "/home/op/ai/binaries/vllm/v1/x"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/x/y"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/_"),
+		wsl("model", "/home/op/ai/models/chat/qwen3/v1/q4/z"),
 		wsl("binary", "/home/op/ai/models/chat/qwen3"),
 		wsl("model", "/home/op/ai/models/nocat/qwen3"),
 		wsl("binary", "/home/op/ai/binaries/vllm/../v1"),
@@ -1790,6 +1794,9 @@ func TestLedgerNativeRecordShape(t *testing.T) {
 	for _, ok := range []Record{
 		rec("binary", filepath.Join(e.bins, "vllm", "v1")),
 		rec("model", filepath.Join(e.models, "chat", "qwen3")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "cuda")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1", "q4")),
 	} {
 		if err := l.validate(ok, false); err != nil {
 			t.Errorf("%s: %v", ok.Path, err)
@@ -1797,7 +1804,9 @@ func TestLedgerNativeRecordShape(t *testing.T) {
 	}
 	for _, bad := range []Record{
 		rec("binary", filepath.Join(e.bins, "vllm")),
-		rec("binary", filepath.Join(e.bins, "vllm", "v1", "sub")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "sub", "deeper")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "_")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1", "q4", "deeper")),
 		rec("binary", filepath.Join(e.bins, ".staging", "v1")),
 		rec("model", filepath.Join(e.models, "nocat", "qwen3")),
 		rec("model", filepath.Join(e.models, "chat")),

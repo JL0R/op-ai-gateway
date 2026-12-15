@@ -80,3 +80,15 @@ func TestInventoryV2Fields(t *testing.T) {
 		}
 	})
 }
+
+func TestInventoryReportsVariant(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := versionedModelRecord(t, e, "j-var", "chat", "qwen", "v2", "q4")
+	rec.Version, rec.Variant = "v2", "q4"
+	must(t, led.Add(rec))
+	in := ledgerInstaller(t, e, led, nil)
+	if got := inventoryEntry(t, in, "j-var"); got.Variant != "q4" || got.Version != "v2" {
+		t.Fatalf("entry = %+v", got)
+	}
+}

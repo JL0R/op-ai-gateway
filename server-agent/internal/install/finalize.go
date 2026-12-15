@@ -582,7 +582,7 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, d
 	pkg := j.spec.Package
 	rec := Record{
 		JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
-		Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
+		Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant, Digest: pkgfmt.PackageDigest(digests),
 		Path: abs, Files: files, InstalledAt: in.opts.Now(),
 		Descriptor: desc, Phase: phase,
 	}
@@ -590,6 +590,9 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, d
 		rec.Target = wslTargetName(st.wsl)
 	}
 	if err := led.Begin(rec); err != nil {
+		if errors.Is(err, ErrLedgerNested) {
+			return &Error{Code: CodeTargetNested}
+		}
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
 	return nil

@@ -88,6 +88,9 @@ var (
 	ErrLedgerRecordInvalid = errors.New("the install record is not valid for this agent")
 	// ErrLedgerConflict: another job already holds the job id or the path.
 	ErrLedgerConflict = errors.New("the install record conflicts with an existing one")
+	// ErrLedgerNested: the path lies inside, or around, the directory of
+	// another job's record on the same target.
+	ErrLedgerNested = errors.New("the install record nests with an existing one")
 	// ErrLedgerNotPending: Commit/Abort for a job that has no pending record.
 	ErrLedgerNotPending = errors.New("no pending install record for this job")
 )
@@ -599,6 +602,32 @@ func (l *Ledger) conflicts(r Record, set []Record) bool {
 	return false
 }
 
+// nestedWithin reports whether path on target lies strictly inside, or
+// strictly around, the directory of a record of set on the same target that
+// belongs to another job. An equal path is not nesting (conflicts reports
+// it).
+func (l *Ledger) nestedWithin(jobID, target, path string, set []Record) bool {
+	for _, o := range set {
+		if o.JobID == jobID || o.Target != target {
+			continue
+		}
+		if pathStrictlyWithin(o.Path, path, l.fold) || pathStrictlyWithin(path, o.Path, l.fold) {
+			return true
+		}
+	}
+	return false
+}
+
+// Nested reports whether path on target ("" native, "wsl:<distro>") lies
+// strictly inside, or strictly around, the directory of a committed or
+// pending record of another job on that target (the installer's admission
+// check; Begin enforces the same rule under the ledger lock).
+func (l *Ledger) Nested(jobID, target, path string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nestedWithin(jobID, target, path, l.records) || l.nestedWithin(jobID, target, path, l.pending)
+}
+
 // placeKey identifies where a record is installed: its target and its path
 // (natively normalised with key; a WSL path is a Linux path, compared
 // exactly).
@@ -717,19 +746,29 @@ func (l *Ledger) validatePlace(r Record) error {
 }
 
 // validInstallShape reports whether segs (the path below the install dir of
-// kind) is the shape the installer computes (finalPath): <name>/<version>
-// for a binary, <category>/<name> for a model.
+// kind) is a shape the installer computes (finalPath): <name>/<version> or
+// <name>/<version>/<variant> for a binary; <category>/<name>, with an
+// optional <version> and then an optional <variant>, for a model.
 func validInstallShape(kind string, segs []string) bool {
-	if len(segs) != 2 || !pkgfmt.ValidSegment(segs[1]) {
-		return false
-	}
+	var variantAt int
 	switch kind {
 	case pkgfmt.KindBinary:
-		return pkgfmt.ValidSegment(segs[0])
+		if len(segs) < 2 || len(segs) > 3 || !pkgfmt.ValidSegment(segs[0]) || !pkgfmt.ValidSegment(segs[1]) {
+			return false
+		}
+		variantAt = 2
 	case pkgfmt.KindModel:
-		return pkgfmt.ValidCategory(segs[0])
+		if len(segs) < 2 || len(segs) > 4 || !pkgfmt.ValidCategory(segs[0]) || !pkgfmt.ValidSegment(segs[1]) {
+			return false
+		}
+		if len(segs) > 2 && !pkgfmt.ValidSegment(segs[2]) {
+			return false
+		}
+		variantAt = 3
+	default:
+		return false
 	}
-	return false
+	return len(segs) <= variantAt || pkgfmt.ValidVariant(segs[variantAt])
 }
 
 // linuxCanonicalAbs reports whether p is an absolute, already clean Linux
@@ -1166,6 +1205,9 @@ func (l *Ledger) Begin(r Record) error {
 		ps = without(ps, r.JobID)
 		if l.conflicts(r, rs) || l.conflicts(r, ps) {
 			return nil, nil, ErrLedgerConflict
+		}
+		if l.nestedWithin(r.JobID, r.Target, r.Path, rs) || l.nestedWithin(r.JobID, r.Target, r.Path, ps) {
+			return nil, nil, ErrLedgerNested
 		}
 		return rs, append(ps, r), nil
 	})

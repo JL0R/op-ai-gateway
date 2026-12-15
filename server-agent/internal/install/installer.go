@@ -53,6 +53,9 @@ type Record struct {
 	Category  string
 	Name      string
 	Version   string
+	// Variant is the package variant ("" when it has none); it adds a path
+	// segment below the version.
+	Variant string `json:",omitempty"`
 	// Digest is pkgfmt.PackageDigest over the gateway manifest's files (the
 	// archive file for a binary).
 	Digest string
@@ -192,6 +195,11 @@ type PackageLedger interface {
 	// SettleWSL records the reconcile outcome of jobID's pending WSL record:
 	// committed, or dropped unless keep.
 	SettleWSL(jobID string, outcome ReconcileOutcome, keep bool) error
+	// Nested reports whether path on target ("" native, "wsl:<distro>") lies
+	// strictly inside, or strictly around, the directory of a committed or
+	// pending record of another job on that target. Equal paths are not
+	// nested (a conflict is Begin's to report).
+	Nested(jobID, target, path string) bool
 	// Commit turns jobID's pending record into a committed one.
 	Commit(jobID string) error
 	// Abort drops jobID's pending record (absent is not an error).

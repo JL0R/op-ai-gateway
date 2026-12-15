@@ -67,6 +67,8 @@ func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
 	return nil
 }
 
+func (l *fakeLedger) Nested(string, string, string) bool { return false }
+
 func (l *fakeLedger) ReconciledAtOpen() map[string]ReconcileOutcome { return nil }
 
 func (l *fakeLedger) PendingWSL(string) []WSLPending { return nil }
