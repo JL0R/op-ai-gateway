@@ -17247,3 +17247,41 @@ otherwise `copy.agent_too_old`. A legacy package (all three empty) stays deliver
 path, which the older agent does not see in its inventory.
 → [Storage Servers §16.1](cross-cutting/storage-servers.md#161-creating-copies),
 [Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-152 — Storage servers keep a per-volume content store of hard links
+
+**Context:** A storage server keeps many packages that share byte-identical files: the same `cudart` archive in
+every CUDA build of a binary, the same tokenizer and config files in every quantization of a model, and with
+versions and variants ([ADR-151](#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest))
+the number of such packages grows. Each was stored in full.
+
+**Decision:** Each storage directory gets a content store `.blobs/sha256/<aa>/<sha256>`, one per `os.Root`, so
+binaries and models on different volumes have one each. Every package path is a hard link to the blob of the
+SHA-256 the agent computed itself over the verified bytes; a blob is written once and never opened for writing
+again. A delete unlinks the package's files and sweeps the blobs left without a link; a blob an install intent names
+is kept for its recovery. Where a link fails because the volume has no hardlinks, or the blob reached its link limit,
+the package path holds a plain file as before, and only that file loses its dedup. Packages stored before the store
+existed are adopted after every start by a background pass that hashes each catalogued file, adopts the files that
+match their manifest one at a time under the install lock (a link of the file as the blob, or a link to the blob
+renamed over the file), refreshes the manifest's mtime of a replaced file, and is idempotent and resumable. Agent
+0.34.0 declares `storage_content_store`.
+
+**Rejected:**
+
+- **Symlinks into a store:** the agent never creates symlinks, and `os.Root` follows them inside the root; a
+  package file would become a path that a copy, a delete or an inventory stat resolves elsewhere.
+- **Reflinks (copy-on-write clones):** only some filesystems have them (Btrfs, XFS, APFS, ReFS) and Go has no
+  portable call; hard links work on every filesystem the storage role supports, with the plain file as fallback.
+- **A store across volumes, or files referenced from a database:** a hard link cannot cross a volume, and a
+  reference table would make every serve, copy and delete depend on a second source of truth that can drift from
+  the disk.
+- **Migrating existing packages during start-up, before serving:** hashing a storage server of large models takes
+  hours, during which the server would serve nothing.
+
+**Consequence:** Identical files cost their space once per volume; logical sizes, the inventory and the drift
+judgement are unchanged, while free space and disk telemetry read the volume. A blob shares its inode with every
+package that links it, so a write that bypasses the agent changes all of them; serving re-hashes on a changed mtime
+and a copy target verifies every SHA-256, so such a change fails a copy instead of spreading. Until the first adopt
+pass finished, older packages keep their own copies.
+→ [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog),
+[Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).

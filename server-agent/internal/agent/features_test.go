@@ -1026,14 +1026,15 @@ func TestMirrorOCIPortsFeature(t *testing.T) {
 }
 
 // TestMirrorSyncFeature pins mirror_sync: its wire literal, its Since (the
-// phase 5 bump, 0.33.0), the second-to-last registry position and that it is declared
-// only with the serve role.
+// phase 5 bump, 0.33.0), its registry position (the last entry before the
+// 0.34.0 storage_versions) and that it is declared only with the serve role.
 func TestMirrorSyncFeature(t *testing.T) {
 	if FeatureMirrorSync != "mirror_sync" || sinceMirrorPhase5 != "0.33.0" {
 		t.Fatalf("FeatureMirrorSync/sinceMirrorPhase5 = %q/%q", FeatureMirrorSync, sinceMirrorPhase5)
 	}
 	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureMirrorSync })
-	if i != len(Features)-2 || Features[i].Since != "0.33.0" {
+	next := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureStorageVersions })
+	if i < 0 || i != next-1 || Features[i].Since != "0.33.0" {
 		t.Fatalf("registry entry = %d of %d", i, len(Features))
 	}
 	has := func(cfg config.Config) bool {
@@ -1068,5 +1069,20 @@ func TestStorageVersionsFeature(t *testing.T) {
 	}
 	if Version != "0.34.0" {
 		t.Errorf("Version = %q", Version)
+	}
+}
+
+// TestStorageContentStoreFeature pins storage_content_store: its wire
+// literal, its Since (0.34.0) and that it is declared unconditionally.
+func TestStorageContentStoreFeature(t *testing.T) {
+	if FeatureStorageContentStore != "storage_content_store" {
+		t.Fatalf("FeatureStorageContentStore = %q", FeatureStorageContentStore)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureStorageContentStore })
+	if i < 0 || Features[i].Since != "0.34.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false), FeatureStorageContentStore) {
+		t.Error("not declared without a mirror role")
 	}
 }

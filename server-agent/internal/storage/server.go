@@ -94,7 +94,7 @@ type Server struct {
 	hashMu     sync.Mutex   // hashes; lock order: mu, then hashMu
 	hashes     map[hashKey]*hashEntry
 	closing    atomic.Bool
-	wg         sync.WaitGroup // finalize, import, list, delete and discard goroutines
+	wg         sync.WaitGroup // finalize, import, list, delete, discard and adopt goroutines
 	ctx        context.Context
 	cancel     context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
 	hf         *hfClient
@@ -128,7 +128,9 @@ type Server struct {
 var _ transfer.Consumer = (*Server)(nil)
 
 // New opens the configured storage directories (creating them and their
-// .staging and .catalog), scans the manifests and starts the periodic rescan.
+// .staging and .catalog), scans the manifests, starts the periodic rescan and
+// starts adopting pre-existing package files into the content store in the
+// background (adoptCatalog).
 func New(opts Options) (*Server, error) {
 	if opts.BinariesDir == "" && opts.ModelsDir == "" {
 		return nil, errors.New("storage: no storage directory configured")
@@ -174,6 +176,7 @@ func New(opts Options) (*Server, error) {
 	}
 	s.rescan()
 	go s.rescanLoop()
+	s.startAdopt()
 	return s, nil
 }
 
@@ -668,7 +671,8 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 }
 
 // deletePackage removes exactly the manifest's files (unlinking them from
-// their blobs; the caller sweeps the blobs left without a link), then empty
+// their blobs; the caller sweeps the blobs left without a link) and the
+// temporary links an interrupted adopt pass left next to them, then empty
 // directories up to and including the package directory, then the manifest.
 // A foreign file keeps its directory (and everything above it) in place.
 func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEntry) error {
@@ -678,6 +682,13 @@ func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEn
 	}
 	for _, rel := range rels {
 		if err := blobs.Release(rel); err != nil {
+			return err
+		}
+	}
+	// A temporary link an interrupted adopt pass left would keep the
+	// package directory.
+	for _, tmp := range adoptLeftovers(rels) {
+		if err := blobs.Release(tmp); err != nil {
 			return err
 		}
 	}

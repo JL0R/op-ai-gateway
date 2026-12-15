@@ -105,7 +105,9 @@ wire and the portal hides what it cannot do. `storage_versions` (agent 0.34.0) g
 that carry a version, a variant or a platform at paths of their own
 ([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)):
 a copy of one onto an agent without it is `copy.agent_too_old`, and a legacy package stays
-deliverable to every agent exactly as before. The security model as a whole is summarized in
+deliverable to every agent exactly as before. `storage_content_store` (agent 0.34.0) states that
+the storage server keeps byte-identical files once, in a content store of hard links
+([§7](#7-the-storage-catalog), [ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)). The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
@@ -225,7 +227,10 @@ a relative path is a startup error. All four drive disk telemetry. The two
 `storage_*` directories also switch on the **storage role** of the agent
 (`storage.New` in `server-agent/internal/storage`): with either one set the agent
 opens it, keeps the packages in it and starts the listener
-([§9](#9-the-storage-listener)). The two `install_*` directories switch on the
+([§9](#9-the-storage-listener)). Inside it the agent creates `.catalog` (the manifests) and
+`.staging` (work in progress) at start, and `.blobs` (the content store) with the first file it
+links; after the start it adopts the packages already there into the content store in the
+background ([§7](#7-the-storage-catalog)). The two `install_*` directories switch on the
 **copy-target role** (`install.New` in `server-agent/internal/install`): with either
 one set the agent opens it (`<dir>/.staging` is created inside) and installs the
 packages that copy jobs pull onto it ([§16](#16-copy-jobs)), recording each in its install
@@ -463,6 +468,7 @@ package path, and nothing lists the storage directory itself (the catalog reads 
 nesting checks read the manifests, a model's ownership walk reads only its own directory).
 Every package path of the table above is a **hard link** to its blob; binaries stay one
 archive, so dedup works on whole archives (the identical `cudart` zip of every build).
+The agent declares `storage_content_store` ([ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)).
 
 - **Placing a file** (the install of [§10](#10-chunked-uploads) and [§11](#11-hugging-face-import), and
   the recovery of an interrupted one) uses the SHA-256 the agent computed itself over the
@@ -489,8 +495,8 @@ archive, so dedup works on whole archives (the identical `cudart` zip of every b
   is removed, and so is a shard directory it empties. A full sweep of the store runs at start
   (a stop between a delete and its sweep, or an orphan left by a rollback) and after a
   discarded partial install. A blob named by an `intent.json` in staging is kept, and an unreadable
-  intent skips the sweep, since an interrupted install may still need it. Place and sweep are
-  serialized per store, so a sweep never removes a blob that an install has found present and
+  intent skips the sweep, since an interrupted install may still need it. Place, adopt and sweep
+  are serialized per store, so a sweep never removes a blob that an install has found present and
   is about to link.
 - **Crash safety.** The install writes its intent, with every file's SHA-256, before the first
   file moves. A stop after a staged file became a new blob and before its link leaves the
@@ -498,6 +504,34 @@ archive, so dedup works on whole archives (the identical `cudart` zip of every b
   and the staged file gone, hashes the blob of the intended SHA-256 (size and hash must match,
   else the job fails), and links the package path from it. A stop after a link is the case of a
   destination that already holds the intended bytes (adopted).
+- **Adopting existing packages.** Packages stored before the store existed are plain files. After
+  every start the agent runs one adopt pass over the catalogued packages of each storage
+  directory (`adoptCatalog` in `server-agent/internal/storage/adopt.go`) in the background: the
+  start, the listener, uploads, imports, copies and deletes do not wait for it, and stopping the
+  agent cancels it mid-file. It first removes any `<file>.op-adopt` that an interrupted pass left
+  next to a package file (a delete removes them too, so they never keep a package directory),
+  then, when a probe file in `.blobs` shows the volume supports hard links at all, takes every
+  manifest file: a file that is missing, not a regular file or of another size is left alone (the
+  inventory reports it, [§13](#13-drift)); a file that already is its blob with the manifest's
+  mtime is done without hashing, so a second pass costs no file reads. Any other file is hashed
+  without a lock; a file whose SHA-256 differs from the manifest's is left as it is. The match is
+  then adopted **per file under the install lock** (the lock of installs, deletes and undos),
+  after re-reading the manifest and checking that the file is still the one hashed (identity, size
+  and mtime), so a package deleted or changed meanwhile is never touched and an install or delete
+  waits for one link and rename at most, never for a hash. When the blob is absent the file is
+  linked into the store as the blob (its inode and mtime stay); when the blob is another inode a
+  link to it is placed at `<file>.op-adopt` and renamed over the file, so the package path always
+  names a complete file. Before a file is replaced, a blob of the same size that this pass did not
+  create is hashed once: a blob whose bytes do not match its name is never linked over a verified
+  file (logged as a warning); a blob of another size is damaged and the verified file replaces it.
+  A replaced file carries the blob's mtime, so the manifest's mtime for it is rewritten at once;
+  serving therefore keeps trusting the recorded SHA-256 ([§13](#13-drift)). Where links fail
+  (the fallback errors above) the file stays a plain file, and every later pass hashes it again;
+  on a volume without hard links the probe skips the whole directory, so nothing is hashed there. A rename over a file that is open
+  (Windows refuses it while the file is being served) skips that file for this pass (logged at
+  debug level), as does any other per-file failure; the pass ends with one warning that counts
+  them. The pass is idempotent and resumable: each step leaves every package path holding its
+  bytes, and the next start continues where the last one stopped.
 - **Rollback** of a failed install unlinks the package paths it linked; a blob left without
   any other link goes back to staging as the job's file unless another job's intent names it
   (an interrupted identical install recovers from it, so it stays in the store), and a regular
@@ -946,6 +980,14 @@ deleted is judged against the last inventory at once (no inventory: `missing` un
 the next one). **Orphan packages**, an `ingesting` or `deleting` package with
 no queued or running job, are deletable like a `missing` one; creation writes the
 job before its package for exactly this reason.
+
+Adopting a package into the content store ([§7](#7-the-storage-catalog)) never changes a file's
+size, so it never moves a package to `missing`. A file replaced by a link to its blob carries the
+blob's mtime; the adopt pass rewrites that file's mtime in the manifest at once, so serving, which
+trusts the recorded SHA-256 only while size and mtime match ([§16.2](#162-queueing-grants-and-expiry)), does
+not hash it afresh. A stop between the rename and the manifest write leaves the old mtime, and the
+next pass hashes the file and refreshes it. The temporary `<file>.op-adopt` links are never in a
+manifest, so neither the inventory nor the catalog sees them.
 
 ## 14. Archive compatibility
 
@@ -2116,6 +2158,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash between a copy's rename and its done report | The pending ledger record is reconciled at start; the job reports `done` ([§17](#17-the-install-ledger)) |
 | Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)); a file whose staged copy already became its blob is linked from the verified blob ([§7](#7-the-storage-catalog)) |
 | Agent crash between a delete and its blob sweep | The sweep at start removes the blobs no package links any more ([§7](#7-the-storage-catalog)) |
+| Agent stop or crash during the adopt pass | Every package path still holds its bytes; the next start removes a leftover `<file>.op-adopt` link and continues the pass, hashing only the files not yet adopted ([§7](#7-the-storage-catalog)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
 | Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages |

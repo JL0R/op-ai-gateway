@@ -6,6 +6,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"op-ai-server-agent/internal/fsx"
@@ -26,9 +27,9 @@ import (
 // link limit) the package path holds a regular file as before the store
 // existed; the dedup of that file is lost, nothing else changes.
 //
-// Place, Unplace, Release, Sweep and SweepSums are serialized by mu, so a
-// sweep never removes a blob that a Place has found present and is about to
-// link.
+// Place, Unplace, Adopt, Release, Sweep and SweepSums are serialized by mu,
+// so a sweep never removes a blob that a Place has found present and is about
+// to link.
 type blobStore struct {
 	root *os.Root
 	mu   sync.Mutex
@@ -39,6 +40,9 @@ type blobStore struct {
 	// countLinks returns a regular file's link count (linkCountAt; tests
 	// inject failures).
 	countLinks func(root *os.Root, rel string) (uint64, error)
+	// rename replaces a package file with its blob's link in Adopt
+	// (os.Root.Rename; tests inject the failure of a file in use).
+	rename func(root *os.Root, oldname, newname string) error
 	// copyData copies a blob's bytes in copyBlob (io.Copy; tests inject a
 	// stop part-way).
 	copyData func(dst io.Writer, src io.Reader) (int64, error)
@@ -56,7 +60,7 @@ var errBlobSimulatedCrash = errors.New("storage: simulated crash before the blob
 var errInvalidBlobSum = errors.New("storage: invalid blob SHA-256")
 
 func newBlobStore(root *os.Root) *blobStore {
-	return &blobStore{root: root, link: (*os.Root).Link, countLinks: linkCountAt, copyData: io.Copy}
+	return &blobStore{root: root, link: (*os.Root).Link, countLinks: linkCountAt, rename: (*os.Root).Rename, copyData: io.Copy}
 }
 
 // blobRel is the root-relative path of the blob holding bytes with the given
@@ -302,6 +306,128 @@ func stagingJobOf(stagedRel string) string {
 	}
 	job, _, _ := strings.Cut(rest, "/")
 	return job
+}
+
+// adoptTempSuffix names the temporary link Adopt places next to a package
+// file before renaming it over the file. A leftover (a stop between the link
+// and the rename) is removed by the next adopt pass and by the package's
+// delete.
+const adoptTempSuffix = ".op-adopt"
+
+// adoptTempRel is where Adopt links the blob before the rename.
+func adoptTempRel(finalRel string) string { return finalRel + adoptTempSuffix }
+
+// errAdoptBusy is returned by Adopt when the rename over the package file
+// failed (on Windows while the file is open for serving): the file is left
+// as it was, and a later pass tries again.
+var errAdoptBusy = errors.New("storage: the package file could not be replaced now")
+
+// Adopt makes a package file that predates the store (a plain file at
+// finalRel, whose bytes the caller verified to have SHA-256 sum) a link to
+// the blob of sum. When the blob is absent the file itself becomes the blob
+// (a link, the file's inode is unchanged); when it is present as another
+// inode a link to the blob is placed at adoptTempRel(finalRel) and renamed
+// over finalRel, so finalRel always names a complete file. A blob whose size
+// differs from the file is damaged and is replaced by the file. Where links
+// do not work the file stays as it is and Adopt returns nil; a failed rename
+// returns errAdoptBusy with the file unchanged. A file that already is the
+// blob is left alone. A present blob of the right size is trusted: the
+// caller checks its bytes before (adoptPass.blobMatches).
+func (b *blobStore) Adopt(finalRel, sum string) error {
+	if !pkgfmt.ValidSHA256(sum) {
+		return errInvalidBlobSum
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fi, err := b.root.Lstat(finalRel)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errNotRegular
+	}
+	blob := blobRel(sum)
+	bi, err := b.root.Lstat(blob)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return b.adoptAsBlob(blob, finalRel)
+	case err != nil:
+		return err
+	case !bi.Mode().IsRegular():
+		return errNotRegular
+	case b.sameFile(finalRel, blob):
+		return nil
+	case bi.Size() != fi.Size():
+		slog.Warn("storage: a blob's size differs from a verified package file; replacing the blob", "blob", blob)
+		if err := b.root.Remove(blob); err != nil {
+			return err
+		}
+		return b.adoptAsBlob(blob, finalRel)
+	}
+	return b.adoptReplace(blob, finalRel)
+}
+
+// adoptAsBlob links the package file at finalRel into the store as the blob.
+func (b *blobStore) adoptAsBlob(blob, finalRel string) error {
+	if err := b.root.MkdirAll(path.Dir(blob), 0o700); err != nil {
+		return err
+	}
+	err := b.link(b.root, finalRel, blob)
+	if err != nil && canStoreRegular(err) {
+		logLinkFallback(finalRel, err)
+		return nil
+	}
+	return err
+}
+
+// adoptReplace replaces the package file at finalRel with a link to the
+// blob: link next to it, then rename over it.
+func (b *blobStore) adoptReplace(blob, finalRel string) error {
+	tmp := adoptTempRel(finalRel)
+	if err := b.root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := b.link(b.root, blob, tmp); err != nil {
+		if canStoreRegular(err) {
+			logLinkFallback(finalRel, err)
+			return nil
+		}
+		return err
+	}
+	if err := b.rename(b.root, tmp, finalRel); err != nil {
+		if rerr := b.root.Remove(tmp); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			slog.Debug("storage: removing an adopt link failed", "file", finalRel, "error", rerr)
+		}
+		return fmt.Errorf("%w: %w", errAdoptBusy, err)
+	}
+	return nil
+}
+
+// linkProbeName is the file linksWork links to test the volume; it lives in
+// .blobs beside the shard directory, where no sweep looks.
+const linkProbeName = ".link-probe"
+
+// linksWork reports whether the store's volume supports hard links at all,
+// by linking a fresh probe file inside .blobs. It is false only for a link
+// failure that means no hardlinks (fsx.IsLinkUnsupported); any other failure
+// leaves the answer to the per-file attempts.
+func (b *blobStore) linksWork() bool {
+	probe := blobsDirName + "/" + linkProbeName
+	link := probe + ".link"
+	_ = b.root.Remove(link)
+	_ = b.root.Remove(probe)
+	defer func() {
+		_ = b.root.Remove(link)
+		_ = b.root.Remove(probe)
+	}()
+	if err := b.root.MkdirAll(blobsDirName, 0o700); err != nil {
+		return true
+	}
+	if err := b.root.WriteFile(probe, nil, 0o600); err != nil {
+		return true
+	}
+	err := b.link(b.root, probe, link)
+	return err == nil || !fsx.IsLinkUnsupported(err)
 }
 
 // Release removes one package path (unlink only; the blob and every other

@@ -600,11 +600,25 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureStorageVersions, Since: sinceStorageVersions},
+	// storage_content_store: this storage server keeps a content store per
+	// storage directory (.blobs/sha256/<aa>/<sha256>) and every package file
+	// is a hard link to its blob, so byte-identical files of different
+	// packages exist once on disk; packages from before the store are
+	// adopted into it in the background after start. The gateway gates the
+	// operations that rely on the store (moving common files into a shared
+	// package) on this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageContentStore, Since: sinceStorageVersions},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.
 const FeatureStorageVersions = "storage_versions"
+
+// FeatureStorageContentStore names the storage_content_store feature (see
+// its registry entry): the storage server's per-directory content store.
+const FeatureStorageContentStore = "storage_content_store"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.

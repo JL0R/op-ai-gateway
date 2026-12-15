@@ -6442,7 +6442,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-one
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-two
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6452,7 +6452,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
-`mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync` and `storage_versions`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions` and
+`storage_content_store`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6512,7 +6513,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`, and
 `mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`, and
 `mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`, and
-`storage_versions` ([Storage Servers](storage-servers.md#161-creating-copies)), `Since: "0.34.0"`
+`storage_versions` ([Storage Servers](storage-servers.md#161-creating-copies)) and
+`storage_content_store` ([Storage Servers §7](storage-servers.md#7-the-storage-catalog)), both `Since: "0.34.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -7659,8 +7661,11 @@ one simply has no pair ([Storage Mirror §3.14](storage-mirror.md#314-sync-betwe
 [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)).
 
 **`0.33.0` → `0.34.0` (package versions, binary variants and platforms) is MINOR, and one bump
-for the whole branch.** `agent.Features` gained `storage_versions` (§7, declared unconditionally,
-constant `sinceStorageVersions`); the storage layout, the install layout and the installed
+for the whole branch.** `agent.Features` gained `storage_versions` and `storage_content_store`
+(§7, both declared unconditionally, constant `sinceStorageVersions`); the storage server keeps
+byte-identical files once in a per-volume content store of hard links and adopts existing
+packages into it in the background after start
+([ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)); the storage layout, the install layout and the installed
 inventory gained version, variant and platform segments, and `installed_packages[].variant` joins
 the telemetry sample. The gateway gained migration 140 (`server_installed_packages.variant`) and
 delivers a package with a variant, a versioned model or a binary whose platform is not from a

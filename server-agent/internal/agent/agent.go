@@ -624,10 +624,12 @@ import (
 //
 // 0.33.1 -> 0.34.0 is the single bump for package versions, binary variants
 // and platforms in the storage catalog. MINOR: agent.Features gains
-// storage_versions, declared unconditionally; the storage layout, the install
-// layout and the installed inventory gain version, variant and platform
-// segments, and the gateway delivers such a package only to an agent that
-// declares the feature.
+// storage_versions and storage_content_store, declared unconditionally; the
+// storage layout, the install layout and the installed inventory gain
+// version, variant and platform segments, and the gateway delivers such a
+// package only to an agent that declares storage_versions; the storage
+// server keeps byte-identical files once (a content store of hard links,
+// existing packages adopted into it after start).
 const Version = "0.34.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged

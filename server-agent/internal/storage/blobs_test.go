@@ -652,3 +652,119 @@ func TestDeleteSweepsOnlyTheDeletedPackagesBlobs(t *testing.T) {
 		t.Fatal("a delete swept a blob it did not release")
 	}
 }
+
+// putFile writes data at rel below root as a plain file (a package file from
+// before the content store existed).
+func putFile(t *testing.T, root *os.Root, rel string, data []byte) {
+	t.Helper()
+	if err := root.MkdirAll(path.Dir(rel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(rel, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Adopt links a plain package file into the store: the first file of a
+// SHA-256 becomes its blob, an identical one is replaced by a link to that
+// blob, and adopting again changes nothing.
+func TestBlobStoreAdoptLinksPlainFiles(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("bytes from before the store")
+	sum := sha(data)
+	putFile(t, root, "m/a/f", data)
+	putFile(t, root, "m/b/f", data)
+	if err := b.Adopt("m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	a, c, blob := filepath.Join(dir, "m", "a", "f"), filepath.Join(dir, "m", "b", "f"), blobPath(dir, sum)
+	if !sameFile(t, a, blob) {
+		t.Fatal("the first file did not become the blob")
+	}
+	if err := b.Adopt("m/b/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	if !sameFile(t, c, blob) || linkCountOf(t, blob) != 3 {
+		t.Fatalf("the identical file is not linked to the blob (links %d)", linkCountOf(t, blob))
+	}
+	if !bytes.Equal(readBytes(t, c), data) || exists(c+adoptTempSuffix) {
+		t.Fatal("bytes changed or the temporary link was left behind")
+	}
+	if err := b.Adopt("m/b/f", sum); err != nil || linkCountOf(t, blob) != 3 {
+		t.Fatalf("adopting again: %v, links %d", err, linkCountOf(t, blob))
+	}
+	if err := b.Adopt("m/b/f", "not-a-sum"); !errors.Is(err, errInvalidBlobSum) {
+		t.Fatalf("an invalid SHA-256: %v", err)
+	}
+}
+
+// Where links do not work Adopt keeps the plain file and leaves nothing
+// behind.
+func TestBlobStoreAdoptKeepsThePlainFileWithoutLinks(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("no links")
+	sum := sha(data)
+	putFile(t, root, "m/a/f", data)
+	putFile(t, root, "m/b/f", data)
+	if err := b.Adopt("m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	b.link = linkErr(syscall.EXDEV)
+	if err := b.Adopt("m/b/f", sum); err != nil {
+		t.Fatalf("fallback: %v", err)
+	}
+	c := filepath.Join(dir, "m", "b", "f")
+	if sameFile(t, c, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, c), data) || exists(c+adoptTempSuffix) {
+		t.Fatal("the plain file was not kept as it was")
+	}
+	putFile(t, root, "m/c/f", []byte("another file"))
+	if err := b.Adopt("m/c/f", sha([]byte("another file"))); err != nil {
+		t.Fatalf("fallback without a blob: %v", err)
+	}
+	if exists(blobPath(dir, sha([]byte("another file")))) {
+		t.Fatal("a blob appeared although links fail")
+	}
+}
+
+// A rename over the package file that fails (Windows, while the file is
+// open) leaves the file as it was, removes the temporary link and is
+// reported as errAdoptBusy.
+func TestBlobStoreAdoptLeavesTheFileWhenTheRenameFails(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("in use")
+	sum := sha(data)
+	putFile(t, root, "m/a/f", data)
+	putFile(t, root, "m/b/f", data)
+	if err := b.Adopt("m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	b.rename = func(*os.Root, string, string) error { return syscall.EBUSY }
+	if err := b.Adopt("m/b/f", sum); !errors.Is(err, errAdoptBusy) {
+		t.Fatalf("Adopt = %v, want errAdoptBusy", err)
+	}
+	c := filepath.Join(dir, "m", "b", "f")
+	if sameFile(t, c, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, c), data) || exists(c+adoptTempSuffix) {
+		t.Fatal("a failed rename changed the file or left the temporary link")
+	}
+}
+
+// A blob whose size differs from the verified package file is damaged: the
+// package file replaces it.
+func TestBlobStoreAdoptReplacesABlobOfTheWrongSize(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("the verified bytes")
+	sum := sha(data)
+	putFile(t, root, blobRel(sum), []byte("short"))
+	putFile(t, root, "m/a/f", data)
+	if err := b.Adopt("m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "m", "a", "f")
+	if !sameFile(t, f, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, f), data) {
+		t.Fatal("the damaged blob was linked instead of replaced")
+	}
+}

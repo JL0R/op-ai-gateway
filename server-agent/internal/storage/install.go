@@ -69,6 +69,13 @@ type testHooks struct {
 	hfIdle time.Duration
 	// onRehash runs before a served file is hashed afresh.
 	onRehash func(rel string)
+	// noStartupAdopt keeps New from starting the adopt pass (tests run
+	// adoptCatalog themselves).
+	noStartupAdopt bool
+	// onAdoptHash runs before the adopt pass hashes a file or a blob.
+	onAdoptHash func(rel string)
+	// adoptDone runs when the start-up adopt pass ended, with its result.
+	adoptDone func(error)
 }
 
 // jobFailure is a job-level failure: an error code and a short English
