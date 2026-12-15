@@ -1075,3 +1075,20 @@ func TestUploadVersionedModelAndBinaryVariant(t *testing.T) {
 		t.Fatal("variant binary not deletable")
 	}
 }
+
+// A binary copied from a package whose descriptor overrode the platform
+// arrives with the new platform but the legacy rel_path.
+func TestUploadBinaryWithOverriddenPlatformAcceptsRecordedPath(t *testing.T) {
+	e := newUploadEnv(t)
+	archive := zipOf(t, map[string]string{"f": "x"})
+	b := binarySession("job-o", archive)
+	b.Package.Platform = "linux-x86_64"
+	applyUploads(e.s, "e1", b)
+	if r := put(t, e.s, "job-o", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-o", transfer.PhaseDone)
+	if !exists(filepath.Join(e.bin, "llama", "b1.zip")) {
+		t.Fatal("archive not at its recorded path")
+	}
+}

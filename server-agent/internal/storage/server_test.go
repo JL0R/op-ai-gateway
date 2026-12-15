@@ -329,3 +329,31 @@ func TestCapsReflectConfig(t *testing.T) {
 		t.Fatal("empty options accepted")
 	}
 }
+
+// A copied binary whose descriptor overrode the platform records the new
+// platform in its key but keeps the path it was uploaded under.
+func TestDeleteBinaryWithOverriddenPlatformKeepsRecordedPath(t *testing.T) {
+	s, bin, _ := newTestServer(t)
+	write(t, filepath.Join(bin, "llama.cpp", "b1.zip"), 3)
+	if err := writeCatalogEntry(s.bin, catalogEntry{ID: "b1", Kind: "binary", Name: "llama.cpp", Version: "b1", Platform: "linux-x86_64", ArchiveFormat: "zip", Files: []catalogFile{{RelPath: "b1.zip"}}}); err != nil {
+		t.Fatal(err)
+	}
+	applyDelete(t, s, "job-1", "b1")
+	if exists(filepath.Join(bin, "llama.cpp", "b1.zip")) {
+		t.Fatal("package not deleted")
+	}
+}
+
+func TestDeleteBinaryRefusesOtherRelPathShapes(t *testing.T) {
+	for _, rel := range []string{"other/b1.zip", "b2.zip", "b1.tar.gz", "b1/linux-x86_64/_/x.zip", "b1/amiga/_.zip", "b1/_/_.zip"} {
+		s, bin, _ := newTestServer(t)
+		write(t, filepath.Join(bin, "llama.cpp", filepath.FromSlash(rel)), 3)
+		if err := writeCatalogEntry(s.bin, catalogEntry{ID: "b1", Kind: "binary", Name: "llama.cpp", Version: "b1", ArchiveFormat: "zip", Files: []catalogFile{{RelPath: rel}}}); err != nil {
+			t.Fatal(err)
+		}
+		applyDelete(t, s, "job-1", "b1")
+		if !exists(filepath.Join(bin, "llama.cpp", filepath.FromSlash(rel))) {
+			t.Errorf("%s: file deleted despite its shape", rel)
+		}
+	}
+}

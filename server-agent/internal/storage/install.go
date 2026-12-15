@@ -173,7 +173,7 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 }
 
 // destinationFree checks that the package's place in the layout is free: a
-// model owns its whole <category>/<name> directory (an existing empty one is
+// model owns its whole final directory (an existing empty one is
 // accepted); every destination file must be absent. Anything else, including
 // an unexpected lookup error, is refused as an occupied path.
 func (s *Server) destinationFree(j *installJob) *jobFailure {

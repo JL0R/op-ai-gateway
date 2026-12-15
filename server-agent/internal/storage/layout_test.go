@@ -30,15 +30,9 @@ func TestPackageDirLayout(t *testing.T) {
 	if err != nil || root != "binaries" || rel != "llama.cpp" {
 		t.Fatalf("binary: %q %q %v", root, rel, err)
 	}
-	f, err := archiveFileName("llama.cpp", "b6100", "", "", "zip")
-	if err != nil || rel+"/"+f != "llama.cpp/b6100.zip" {
+	f, err := archiveRel("llama.cpp", "b6100", "", "", ".zip")
+	if err != nil || f != "binaries/llama.cpp/b6100.zip" {
 		t.Fatalf("archive: %q %v", f, err)
-	}
-	if f, _ := archiveFileName("llama.cpp", "b6100", "", "", "tar.gz"); f != "b6100.tar.gz" {
-		t.Fatalf("tar.gz: %q", f)
-	}
-	if _, err := archiveFileName("llama.cpp", "b6100", "", "", "rar"); err == nil {
-		t.Fatal("unknown format accepted")
 	}
 	root, rel, err = packageDir("model", "chat", "qwen3", "", "")
 	if err != nil || root != "models" || rel != "chat/qwen3" {

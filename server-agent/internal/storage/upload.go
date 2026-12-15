@@ -323,11 +323,10 @@ func (u *uploadSession) checkUploadArchive(p transfer.PackageSpec) *jobFailure {
 		u.spec.ArchiveFormat = ""
 		return nil
 	}
-	fn, err := archiveFileName(p.Name, p.Version, p.Variant, p.Platform, p.ArchiveFormat)
-	if err != nil {
+	if pkgfmt.ArchiveExt(p.ArchiveFormat) == "" {
 		return uploadInvalid("invalid archive format")
 	}
-	if len(p.Files) != 1 || p.Files[0].RelPath != fn {
+	if len(p.Files) != 1 || !validBinaryArchiveRel(p.Version, p.ArchiveFormat, p.Files[0].RelPath) {
 		return uploadInvalid("a binary package is exactly its archive file")
 	}
 	return nil

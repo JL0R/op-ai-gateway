@@ -95,15 +95,31 @@ func orEmptySegment(s string) string {
 	return s
 }
 
-// archiveFileName is the rel_path of a binary's archive file, relative to its
-// package directory (<binaries>/<name>): archiveRel without the leading
-// binaries/<name>/.
-func archiveFileName(name, version, variant, platform, format string) (string, error) {
-	rel, err := archiveRel(name, version, variant, platform, pkgfmt.ArchiveExt(format))
-	if err != nil {
-		return "", err
+// validBinaryArchiveRel reports whether rel, a binary manifest's or upload's
+// single file path below <binaries>/<name>, has the shape of an archive of the
+// given version and format: <version><ext>, or
+// <version>/<platform|_>/<variant|_><ext> (not both "_": that is the legacy
+// form). The recorded rel_path is the truth for a package; the catalog key's
+// platform may differ from it (a descriptor overrides the platform after the
+// upload without moving the file), so the shape is checked, not the key.
+func validBinaryArchiveRel(version, format, rel string) bool {
+	ext := pkgfmt.ArchiveExt(format)
+	if ext == "" || !pkgfmt.ValidSegment(version) {
+		return false
 	}
-	return strings.TrimPrefix(rel, rootBinaries+"/"+name+"/"), nil
+	if rel == version+ext {
+		return true
+	}
+	segs := strings.Split(rel, "/")
+	if len(segs) != 3 || segs[0] != version || !strings.HasSuffix(segs[2], ext) {
+		return false
+	}
+	plat, variant := segs[1], strings.TrimSuffix(segs[2], ext)
+	if plat == pkgfmt.EmptySegment && variant == pkgfmt.EmptySegment {
+		return false
+	}
+	return (plat == pkgfmt.EmptySegment || pkgfmt.ValidPlatform(plat)) &&
+		(variant == pkgfmt.EmptySegment || pkgfmt.ValidVariant(variant))
 }
 
 // pathsNest reports whether one of two slash-separated paths lies strictly

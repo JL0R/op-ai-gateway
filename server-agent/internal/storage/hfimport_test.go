@@ -948,3 +948,23 @@ func writeOrphanIntent(t *testing.T, e *uploadEnv, data []byte) {
 		t.Fatal(err)
 	}
 }
+
+func TestHFImportRefusesNestedModel(t *testing.T) {
+	f := stubFile{path: "a.gguf", content: []byte("a"), lfs: true}
+	st := newHFStub(t, f)
+	e := newHFEnv(t, st, nil)
+	write(t, filepath.Join(e.mod, "chat", "tiny", "a.gguf"), 1)
+	if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_old", Kind: "model", Category: "chat", Name: "tiny", Files: []catalogFile{{RelPath: "a.gguf", Size: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	spec := hfImportSpec("job-n", f)
+	spec.Package.Version = "v2"
+	applyHF(e.s, "e1", []transfer.HFImport{spec})
+	j := waitPhase(t, e.s, spec.JobID, transfer.PhaseDone, transfer.PhaseFailed)
+	if j.Phase != transfer.PhaseFailed || j.ErrorCode != CodeTargetNested {
+		t.Fatalf("report: %+v", j)
+	}
+	if exists(filepath.Join(e.mod, "chat", "tiny", "v2")) {
+		t.Fatal("nested directory created")
+	}
+}

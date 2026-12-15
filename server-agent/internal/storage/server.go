@@ -655,8 +655,7 @@ func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []stri
 	}
 	if e.Kind == pkgfmt.KindBinary {
 		// A binary package is exactly one archive file.
-		fn, err := archiveFileName(e.Name, e.Version, e.Variant, e.Platform, e.ArchiveFormat)
-		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
+		if len(e.Files) != 1 || !validBinaryArchiveRel(e.Version, e.ArchiveFormat, e.Files[0].RelPath) {
 			return "", nil, errUnsafePackage
 		}
 	}
