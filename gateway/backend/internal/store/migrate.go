@@ -171,6 +171,7 @@ var migrations = []migration{
 	{version: 136, name: "github_copilot_vendor", up: migration136Up},
 	{version: 137, name: "storage_module_switch", up: migration137Up},
 	{version: 138, name: "ollama_health_path", up: migration138Up},
+	{version: 139, name: "storage_package_variant", rawUp: migration139RawUp},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5968,4 +5969,116 @@ func migration138Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`update applications set health_check_path = ? where type = ? and health_check_path = ?`),
 		"/api/version", "ollama", "/v1/health")
 	return err
+}
+
+// migration139RawUp widens the storage catalog key. A package gains a variant
+// (the build flavour of a binary such as cuda-12.4 or vulkan, the quantisation
+// of a model such as Q8_0; empty = unset) and the unique key becomes
+// (server_id, kind, category, name, version, variant, platform), so two builds
+// of one version, or one build for two platforms, no longer collide. Existing
+// rows keep variant empty and their version and platform as they are.
+//
+// It is a rawUp for the same reason as migration119RawUp: SQLite cannot drop
+// the inline unique constraint, so the table is rebuilt, which needs foreign
+// keys off outside the transaction (storage_package_files references the
+// table and would otherwise cascade-delete with the drop). Postgres drops the
+// old constraint, found by its columns, and adds the unique index.
+func migration139RawUp(ctx context.Context, s *SQLStore, version int, name string) error {
+	if s.dl.name() != "sqlite" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", version, err)
+		}
+		if err := migration139UpPostgres(ctx, tx, s.dl); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return recordRawMigration(ctx, tx, s.dl, version, name)
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migration %d: %w", version, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("disable foreign_keys for migration %d: %w", version, err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON") }()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %d: %w", version, err)
+	}
+	if err := migration139UpSQLite(ctx, tx, s.dl); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return recordRawMigration(ctx, tx, s.dl, version, name)
+}
+
+const migration139KeyIndex = `create unique index if not exists storage_packages_key
+	on storage_packages(server_id, kind, category, name, version, variant, platform)`
+
+// migration139UpSQLite rebuilds storage_packages without the inline unique
+// constraint and with the variant column, copies every row, and checks the
+// foreign keys of the rebuilt table and of its file list.
+func migration139UpSQLite(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table storage_packages_new (
+			id text primary key,
+			server_id text not null references ai_servers(id) on delete cascade,
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null,
+			archive_format text not null default '',
+			source text not null default 'upload',
+			hf_repo text not null default '',
+			hf_revision text not null default '',
+			state text not null,
+			error text not null default '',
+			entries_json text not null default '',
+			created_by text not null default '',
+			size_bytes bigint not null default 0,
+			unpacked_bytes bigint not null default 0,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			descriptor_json text not null default '',
+			platform text not null default '',
+			variant text not null default ''
+		)`,
+		`insert into storage_packages_new (id, server_id, kind, category, name, version, archive_format, source,
+			hf_repo, hf_revision, state, error, entries_json, created_by, size_bytes, unpacked_bytes,
+			created_at, updated_at, descriptor_json, platform, variant)
+			select id, server_id, kind, category, name, version, archive_format, source,
+			hf_repo, hf_revision, state, error, entries_json, created_by, size_bytes, unpacked_bytes,
+			created_at, updated_at, descriptor_json, platform, ''
+			from storage_packages`,
+		`drop table storage_packages`,
+		`alter table storage_packages_new rename to storage_packages`,
+		migration139KeyIndex,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return fmt.Errorf("rebuild storage_packages: %w", err)
+		}
+	}
+	for _, table := range []string{"storage_packages", "storage_package_files"} {
+		if err := sqliteForeignKeyCheck(ctx, tx, table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migration139UpPostgres(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", "variant text not null default ''"); err != nil {
+		return err
+	}
+	if err := pgDropConstraintOn(ctx, tx, "storage_packages", "u",
+		[]string{"server_id", "kind", "category", "name", "version"}); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, migration139KeyIndex)
 }

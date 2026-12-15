@@ -13,13 +13,13 @@ import (
 )
 
 const storagePackageColumns = `id, server_id, kind, category, name, version, archive_format, source, hf_repo, hf_revision,
-	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, created_at, updated_at`
+	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, variant, created_at, updated_at`
 
 func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePackage, error) {
 	var p routing.StoragePackage
 	if err := row.Scan(&p.ID, &p.ServerID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.ArchiveFormat, &p.Source,
 		&p.HFRepo, &p.HFRevision, &p.State, &p.Error, &p.EntriesJSON, &p.CreatedBy, &p.SizeBytes, &p.UnpackedBytes,
-		&p.DescriptorJSON, &p.Platform, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.DescriptorJSON, &p.Platform, &p.Variant, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return routing.StoragePackage{}, err
 	}
 	p.CreatedAt, p.UpdatedAt = p.CreatedAt.UTC(), p.UpdatedAt.UTC()
@@ -45,9 +45,9 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := s.execOn(ctx, tx, `insert into storage_packages (`+storagePackageColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.ServerID, p.Kind, p.Category, p.Name, p.Version, p.ArchiveFormat, p.Source, p.HFRepo, p.HFRevision,
-		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.CreatedAt, p.UpdatedAt); err != nil {
+		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.Variant, p.CreatedAt, p.UpdatedAt); err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return routing.ErrStoragePackageExists
 		}

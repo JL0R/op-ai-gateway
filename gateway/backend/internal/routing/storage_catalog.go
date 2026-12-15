@@ -120,14 +120,17 @@ var (
 )
 
 // StoragePackage is one catalog entry: a binary archive or a model on one
-// storage server. The unique key is (ServerID, Kind, Category, Name, Version);
-// Category is empty for a binary. Source is upload or huggingface.
+// storage server. The unique key is (ServerID, Kind, Category, Name, Version,
+// Variant, Platform); Category is empty for a binary. Variant is the build
+// flavour of a binary or the quantisation of a model (empty = unset). Source
+// is upload or huggingface.
 type StoragePackage struct {
 	ID, ServerID, Kind, Category, Name, Version, ArchiveFormat string
 	Source, HFRepo, HFRevision, State, Error, EntriesJSON      string
 	// DescriptorJSON is the validated op-package.json of a binary; Platform is
 	// its platform key. Both are empty for a legacy package.
 	DescriptorJSON, Platform string
+	Variant                  string
 	CreatedBy                string
 	SizeBytes, UnpackedBytes int64
 	Files                    []StoragePackageFile

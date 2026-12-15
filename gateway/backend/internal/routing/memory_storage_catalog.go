@@ -34,12 +34,13 @@ func cloneStorageJob(j StorageJob) StorageJob {
 }
 
 // CreateStoragePackage mirrors the unique key (server, kind, category, name,
-// version).
+// version, variant, platform).
 func (m *MemoryStore) CreateStoragePackage(_ context.Context, pkg StoragePackage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, p := range m.storagePackages {
-		if p.ID == pkg.ID || (p.ServerID == pkg.ServerID && p.Kind == pkg.Kind && p.Category == pkg.Category && p.Name == pkg.Name && p.Version == pkg.Version) {
+		if p.ID == pkg.ID || (p.ServerID == pkg.ServerID && p.Kind == pkg.Kind && p.Category == pkg.Category && p.Name == pkg.Name && p.Version == pkg.Version &&
+			p.Variant == pkg.Variant && p.Platform == pkg.Platform) {
 			return ErrStoragePackageExists
 		}
 	}

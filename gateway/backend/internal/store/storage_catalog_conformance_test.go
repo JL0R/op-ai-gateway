@@ -486,3 +486,46 @@ func TestConformanceStorageCatalogJobInstallTarget(t *testing.T) {
 		}
 	})
 }
+
+func TestStorageCatalogVariantKey(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		binary := func(id, variant, platform string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Kind, p.Category, p.Name, p.Version = routing.StorageKindBinary, "", "llama", "b13335"
+			p.Variant, p.Platform = variant, platform
+			return p
+		}
+		model := func(id, variant string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Name, p.Version, p.Variant = "qwen", "abc123def456", variant
+			return p
+		}
+		for _, p := range []routing.StoragePackage{
+			binary("pkg_cuda", "cuda-12.4", "linux-x86_64"),
+			binary("pkg_vulkan", "vulkan", "linux-x86_64"),
+			binary("pkg_cuda_win", "cuda-12.4", "windows-x86_64"),
+			model("pkg_q8", "Q8_0"),
+			model("pkg_bf16", "BF16"),
+		} {
+			if err := s.CreateStoragePackage(ctx, p); err != nil {
+				t.Fatalf("create %s: %v", p.ID, err)
+			}
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_cuda_dup", "cuda-12.4", "linux-x86_64")); !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("duplicate variant+platform = %v, want ErrStoragePackageExists", err)
+		}
+		if err := s.CreateStoragePackage(ctx, model("pkg_q8_dup", "Q8_0")); !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("duplicate model variant = %v, want ErrStoragePackageExists", err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_vulkan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Variant != "vulkan" {
+			t.Fatalf("variant = %q, want vulkan", got.Variant)
+		}
+	})
+}
