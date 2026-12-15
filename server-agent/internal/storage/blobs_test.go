@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package storage
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"op-ai-server-agent/internal/fsx"
+	"op-ai-server-agent/internal/transfer"
+	"os"
+	"path"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func newBlobRoot(t *testing.T) (*os.Root, string) {
+	t.Helper()
+	dir := t.TempDir()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r, dir
+}
+
+// stage writes data at rel below root and creates the parent of final, as
+// the install does before it places a file.
+func stage(t *testing.T, root *os.Root, rel, final string, data []byte) {
+	t.Helper()
+	for _, d := range []string{path.Dir(rel), path.Dir(final)} {
+		if err := root.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := root.WriteFile(rel, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func linkCountOf(t *testing.T, p string) uint64 {
+	t.Helper()
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	n, err := fsx.LinkCount(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func sameFile(t *testing.T, a, b string) bool {
+	t.Helper()
+	ai, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(ai, bi)
+}
+
+func readBytes(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func blobPath(dir, sum string) string { return filepath.Join(dir, filepath.FromSlash(blobRel(sum))) }
+
+func linkErr(e error) func(*os.Root, string, string) error {
+	return func(_ *os.Root, oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: e}
+	}
+}
+
+func TestBlobStorePlaceDeduplicates(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("identical bytes")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/files/0", "chat/a/x.gguf", data)
+	stage(t, root, ".staging/j2/files/0", "chat/b/x.gguf", data)
+	if err := b.Place(".staging/j1/files/0", "chat/a/x.gguf", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Place(".staging/j2/files/0", "chat/b/x.gguf", sum); err != nil {
+		t.Fatal(err)
+	}
+	a, c, blob := filepath.Join(dir, "chat", "a", "x.gguf"), filepath.Join(dir, "chat", "b", "x.gguf"), blobPath(dir, sum)
+	if !sameFile(t, a, c) || !sameFile(t, a, blob) {
+		t.Fatal("the two package files and the blob are not one inode")
+	}
+	if n := linkCountOf(t, a); n != 3 {
+		t.Fatalf("link count %d, want 3 (two packages and the blob)", n)
+	}
+	if !bytes.Equal(readBytes(t, c), data) {
+		t.Fatal("bytes changed")
+	}
+	for _, s := range []string{".staging/j1/files/0", ".staging/j2/files/0"} {
+		if exists(filepath.Join(dir, filepath.FromSlash(s))) {
+			t.Fatalf("%s left in staging", s)
+		}
+	}
+	if err := b.Place(".staging/j3/files/0", "chat/c/x.gguf", "not-a-sum"); err == nil {
+		t.Fatal("an invalid SHA-256 was accepted")
+	}
+}
+
+func TestBlobStoreReleaseKeepsOtherPackage(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("shared")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	for _, p := range [][2]string{{".staging/j1/0", "m/a/f"}, {".staging/j2/0", "m/b/f"}} {
+		if err := b.Place(p[0], p[1], sum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Release("m/a/f"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Release("m/a/f"); err != nil {
+		t.Fatalf("releasing an absent file: %v", err)
+	}
+	if removed, err := b.Sweep(); err != nil || removed != 0 {
+		t.Fatalf("sweep removed %d (%v) while a package links the blob", removed, err)
+	}
+	other := filepath.Join(dir, "m", "b", "f")
+	if exists(filepath.Join(dir, "m", "a", "f")) || !bytes.Equal(readBytes(t, other), data) {
+		t.Fatal("release touched the other package")
+	}
+	if n := linkCountOf(t, other); n != 2 {
+		t.Fatalf("link count %d, want 2", n)
+	}
+}
+
+func TestBlobStoreSweepRemovesOrphans(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	orphan, pending := []byte("orphan"), []byte("pending recovery")
+	stage(t, root, ".staging/j1/0", "m/a/f", orphan)
+	stage(t, root, ".staging/j2/0", "m/b/f", pending)
+	if err := b.Place(".staging/j1/0", "m/a/f", sha(orphan)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Place(".staging/j2/0", "m/b/f", sha(pending)); err != nil {
+		t.Fatal(err)
+	}
+	// j2 stands for an install interrupted between its blob and its link:
+	// its intent names the blob, which must survive until it is recovered.
+	raw, _ := json.Marshal(installIntent{PackageID: "spk_b", Files: []intentFile{{RelPath: "f", Size: int64(len(pending)), SHA256: sha(pending)}}})
+	if err := root.WriteFile(".staging/j2/"+intentFileName, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"m/a/f", "m/b/f"} {
+		if err := b.Release(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := b.Sweep()
+	if err != nil || removed != 1 {
+		t.Fatalf("sweep removed %d (%v), want 1", removed, err)
+	}
+	if exists(blobPath(dir, sha(orphan))) || exists(filepath.Dir(blobPath(dir, sha(orphan)))) {
+		t.Fatal("the orphan blob or its empty directory survived")
+	}
+	if !exists(blobPath(dir, sha(pending))) {
+		t.Fatal("a blob named by a pending install intent was swept")
+	}
+	if err := root.MkdirAll(".staging/j3", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(".staging/j3/"+intentFileName, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Remove(".staging/j2/" + intentFileName); err != nil {
+		t.Fatal(err)
+	}
+	// An unreadable intent may name any blob: nothing is swept.
+	if removed, err := b.Sweep(); err != nil || removed != 0 || !exists(blobPath(dir, sha(pending))) {
+		t.Fatalf("sweep with an unreadable intent removed %d (%v)", removed, err)
+	}
+	if err := root.RemoveAll(".staging/j3"); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := b.Sweep(); err != nil || removed != 1 {
+		t.Fatalf("sweep removed %d (%v), want 1", removed, err)
+	}
+	if removed, err := newBlobStore(mustRoot(t, t.TempDir())).Sweep(); err != nil || removed != 0 {
+		t.Fatalf("sweep without a store: %d, %v", removed, err)
+	}
+}
+
+func mustRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
+func TestBlobStoreFallsBackWithoutLinks(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("no links here")
+	sum := sha(data)
+	b.link = linkErr(syscall.EXDEV)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatalf("fallback failed: %v", err)
+	}
+	final := filepath.Join(dir, "m", "a", "f")
+	if !bytes.Equal(readBytes(t, final), data) || linkCountOf(t, final) != 1 {
+		t.Fatal("the final file is not a regular file with the staged bytes")
+	}
+	if exists(blobPath(dir, sum)) || exists(filepath.Join(dir, ".staging", "j1", "0")) {
+		t.Fatal("a blob or the staged file was left behind")
+	}
+
+	// A blob present from a volume with links: the staged file becomes the
+	// final file and the blob stays untouched.
+	b.link = (*os.Root).Link
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	b.link = linkErr(syscall.EPERM)
+	stage(t, root, ".staging/j3/0", "m/c/f", data)
+	if err := b.Place(".staging/j3/0", "m/c/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	c := filepath.Join(dir, "m", "c", "f")
+	if sameFile(t, c, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, c), data) {
+		t.Fatal("the fallback did not store a regular file")
+	}
+	if n := linkCountOf(t, blobPath(dir, sum)); n != 2 {
+		t.Fatalf("blob link count %d, want 2", n)
+	}
+}
+
+func TestBlobStoreFallsBackAtLinkLimit(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("popular bytes")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	b.link = linkErr(syscall.EMLINK)
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err != nil {
+		t.Fatalf("link limit: %v", err)
+	}
+	if f := filepath.Join(dir, "m", "b", "f"); sameFile(t, f, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, f), data) {
+		t.Fatal("at the link limit the staged file did not become a regular final file")
+	}
+	// The recovery case: the staged file is gone, only the blob has the
+	// bytes, so they are copied.
+	if err := root.MkdirAll("m/c", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Place(".staging/j3/0", "m/c/f", sum); err != nil {
+		t.Fatalf("link limit without a staged file: %v", err)
+	}
+	if f := filepath.Join(dir, "m", "c", "f"); sameFile(t, f, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, f), data) {
+		t.Fatal("the blob's bytes were not copied into a regular final file")
+	}
+	if exists(filepath.Join(dir, ".staging", "j3", "0")) {
+		t.Fatal("the copy's staging file was left behind")
+	}
+	if n := linkCountOf(t, blobPath(dir, sum)); n != 2 {
+		t.Fatalf("blob link count %d, want 2", n)
+	}
+	// Any other link error fails and keeps the staged file.
+	b.link = linkErr(syscall.EACCES)
+	stage(t, root, ".staging/j4/0", "m/d/f", data)
+	if err := b.Place(".staging/j4/0", "m/d/f", sum); err == nil {
+		t.Fatal("EACCES was treated as a fallback")
+	}
+	if !exists(filepath.Join(dir, ".staging", "j4", "0")) || exists(filepath.Join(dir, "m", "d", "f")) {
+		t.Fatal("a failed place lost the staged file or left a final file")
+	}
+	stage(t, root, ".staging/j5/0", "m/e/f", []byte("fresh"))
+	if err := b.Place(".staging/j5/0", "m/e/f", sha([]byte("fresh"))); err == nil {
+		t.Fatal("EACCES on a fresh blob was treated as a fallback")
+	}
+	if !exists(filepath.Join(dir, ".staging", "j5", "0")) || exists(blobPath(dir, sha([]byte("fresh")))) {
+		t.Fatal("a failed place of a fresh blob did not return the staged file")
+	}
+}
+
+// A sweep that runs while a Place is between finding the blob present and
+// linking it must not remove that blob (an orphan until the link lands).
+func TestBlobStoreSweepWaitsForPlace(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("orphan about to be reused")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Release("m/a/f"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var removed int
+	var sweepErr error
+	b.beforeLink = func(string) {
+		go func() {
+			removed, sweepErr = b.Sweep()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err != nil {
+		t.Fatalf("place racing a sweep: %v", err)
+	}
+	<-done
+	if sweepErr != nil || removed != 0 {
+		t.Fatalf("sweep removed %d (%v)", removed, sweepErr)
+	}
+	final := filepath.Join(dir, "m", "b", "f")
+	if !sameFile(t, final, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, final), data) {
+		t.Fatal("the final file does not link the blob")
+	}
+}
+
+// Undoing a placement never leaves an inode in staging that a package or the
+// blob shares: staging files are reopened for writing.
+func TestBlobStoreUnplaceNeverSharesAnInodeWithStaging(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("rolled back")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	for _, p := range [][2]string{{".staging/j1/0", "m/a/f"}, {".staging/j2/0", "m/b/f"}} {
+		if err := b.Place(p[0], p[1], sum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The blob is shared with package a: undoing b only unlinks.
+	if err := b.Unplace("m/b/f", ".staging/j2/0", sum); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(dir, "m", "b", "f")) || exists(filepath.Join(dir, ".staging", "j2", "0")) {
+		t.Fatal("undo of a shared placement left a file")
+	}
+	// The last link: the blob goes back to staging as the job's file.
+	if err := b.Unplace("m/a/f", ".staging/j1/0", sum); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(dir, ".staging", "j1", "0")
+	if !bytes.Equal(readBytes(t, staged), data) || linkCountOf(t, staged) != 1 || exists(blobPath(dir, sum)) {
+		t.Fatal("undo of the last placement did not return the staged file")
+	}
+	// A fallback placement is moved back as before.
+	b.link = linkErr(syscall.EXDEV)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unplace("m/a/f", ".staging/j1/0", sum); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readBytes(t, staged), data) || exists(filepath.Join(dir, "m", "a", "f")) {
+		t.Fatal("undo of a regular placement did not move it back")
+	}
+}
+
+// An install interrupted after its staged file became the blob and before
+// the package path was linked is completed by the job's recovery path (the
+// intent written before any move): the blob holds the verified bytes, so the
+// restarted job links the final file from it.
+func TestBlobStoreCrashBetweenBlobAndLink(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	data := []byte("model bytes that must survive")
+	files := map[string][]byte{"a.gguf": data}
+	sess := modelSession("job-c", files, []string{"a.gguf"}, true)
+	e1 := newUploadEnvAt(t, bin, mod, nil)
+	e1.s.modBlobs.crashBeforeLink = func(string) bool { return true }
+	applyUploads(e1.s, "e1", sess)
+	put(t, e1.s, "job-c", 0, 0, data, testSecret)
+	waitPhase(t, e1.s, "job-c", transfer.PhaseInstalling)
+	e1.s.Close()
+	final := filepath.Join(mod, "chat", "qwen", "a.gguf")
+	if exists(final) || exists(filepath.Join(mod, stagingDirName, "job-c", "files", "0")) || !exists(blobPath(mod, sha(data))) {
+		t.Fatal("the simulated crash did not leave the blob as the only copy")
+	}
+
+	e2 := newUploadEnvAt(t, bin, mod, nil)
+	applyUploads(e2.s, "e1", sess)
+	if j := waitPhase(t, e2.s, "job-c", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+		t.Fatalf("recovery: %+v", j)
+	}
+	if !bytes.Equal(readBytes(t, final), data) || !sameFile(t, final, blobPath(mod, sha(data))) {
+		t.Fatal("the recovered file does not link the blob")
+	}
+	if m, ok, _ := readCatalogEntry(e2.s.mod, "spk_job-c"); !ok || len(m.Files) != 1 {
+		t.Fatalf("manifest: %+v", m)
+	}
+}
+
+// A damaged blob is never adopted by the recovery: the job fails instead.
+func TestBlobStoreCrashRecoveryRefusesADamagedBlob(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	data := []byte("original")
+	sess := modelSession("job-d", map[string][]byte{"a": data}, []string{"a"}, true)
+	e1 := newUploadEnvAt(t, bin, mod, nil)
+	e1.s.modBlobs.crashBeforeLink = func(string) bool { return true }
+	applyUploads(e1.s, "e1", sess)
+	put(t, e1.s, "job-d", 0, 0, data, testSecret)
+	waitPhase(t, e1.s, "job-d", transfer.PhaseInstalling)
+	e1.s.Close()
+	if err := os.WriteFile(blobPath(mod, sha(data)), []byte("tampered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e2 := newUploadEnvAt(t, bin, mod, nil)
+	applyUploads(e2.s, "e1", sess)
+	if j := waitPhase(t, e2.s, "job-d", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseFailed {
+		t.Fatalf("recovery adopted a damaged blob: %+v", j)
+	}
+	if exists(filepath.Join(mod, "chat", "qwen", "a")) {
+		t.Fatal("a damaged blob was linked")
+	}
+}
+
+func TestIdenticalCudartArchivesStoredOnce(t *testing.T) {
+	e := newUploadEnv(t)
+	archive := zipOf(t, map[string]string{"cudart64_12.dll": "runtime"})
+	b1 := binarySession("job-1", archive)
+	b2 := binarySession("job-2", archive)
+	b2.Package.Version, b2.Package.Files[0].RelPath = "b2", "b2.zip"
+	b2.ExpectedSHA256 = map[string]string{"b2.zip": sha(archive)}
+	applyUploads(e.s, "e1", b1, b2)
+	for _, job := range []string{"job-1", "job-2"} {
+		if r := put(t, e.s, job, 0, 0, archive, testSecret); r.status != 200 {
+			t.Fatalf("put %s: %+v", job, r)
+		}
+		waitPhase(t, e.s, job, transfer.PhaseDone)
+	}
+	p1, p2 := filepath.Join(e.bin, "llama", "b1.zip"), filepath.Join(e.bin, "llama", "b2.zip")
+	if !sameFile(t, p1, p2) || !sameFile(t, p1, blobPath(e.bin, sha(archive))) {
+		t.Fatal("identical archives are not stored once")
+	}
+	// Each manifest's mtime still matches its file, so serving keeps
+	// trusting the recorded hash.
+	for id, p := range map[string]string{"spk_job-1": p1, "spk_job-2": p2} {
+		m, ok, _ := readCatalogEntry(e.s.bin, id)
+		fi, err := os.Stat(p)
+		if !ok || err != nil || m.Files[0].MTimeNS != fi.ModTime().UnixNano() {
+			t.Fatalf("%s: manifest mtime does not match the file", id)
+		}
+	}
+	applyDelete(t, e.s, "job-del1", "spk_job-1")
+	if exists(p1) || !bytes.Equal(readBytes(t, p2), archive) || !exists(blobPath(e.bin, sha(archive))) {
+		t.Fatal("deleting one package touched the other or its blob")
+	}
+	e.s.Apply(transfer.Document{ETag: "e3", Storage: &transfer.StorageSection{Deletes: []transfer.PackageDelete{{JobID: "job-del2", PackageID: "spk_job-2"}}}})
+	waitPhase(t, e.s, "job-del2", transfer.PhaseDone)
+	if exists(p2) || exists(blobPath(e.bin, sha(archive))) {
+		t.Fatal("the last delete did not sweep the blob")
+	}
+}
+
+func TestBlobDirIsNoPackagePath(t *testing.T) {
+	if _, _, err := packageDir("binary", "", blobsDirName, "b1", ""); !errors.Is(err, errUnsafePackage) {
+		t.Fatal(".blobs accepted as a binary name")
+	}
+}

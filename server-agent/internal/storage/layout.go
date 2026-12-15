@@ -19,6 +19,10 @@ const (
 const (
 	stagingDirName = ".staging"
 	catalogDirName = ".catalog"
+	// blobsDirName is the content store (blobStore). A package segment never
+	// starts with a dot (pkgfmt.ValidSegment), so it cannot collide with a
+	// package path.
+	blobsDirName = ".blobs"
 )
 
 // ValidID reports whether id is a gateway-minted package or job id:

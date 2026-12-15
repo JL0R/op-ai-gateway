@@ -353,7 +353,7 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 	}
 	res, f := s.writeInstalledManifest(j, dests, in)
 	if f != nil {
-		rollbackInstall(j, dests, moved)
+		s.rollbackInstall(j, dests, moved)
 		return nil, f
 	}
 	// Installed: the intent has nothing left to recover or undo.
@@ -361,8 +361,10 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 	return res, nil
 }
 
-// moveStagedIntoPlace moves every staged file to its destination, creating
-// the directories on the way, and returns the indexes it moved. On a failure
+// moveStagedIntoPlace places every staged file at its destination through
+// the root's content store (blobStore.Place: a link to the blob of the
+// file's agent-computed SHA-256, or a regular file where links do not work),
+// creating the directories on the way, and returns the indexes it moved. On a failure
 // it rolls back what it moved (see rollbackInstall) and returns ioFail; a
 // simulated crash returns errSimulatedCrash without a rollback.
 func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobFailure) ([]int, *jobFailure) {
@@ -370,12 +372,15 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 	var moved []int
 	for i, f := range j.files {
 		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
-			rollbackInstall(j, dests, moved)
+			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
-		if err := root.Rename(f.staged, dests[i]); err != nil {
+		if err := s.blobsFor(root).Place(f.staged, dests[i], f.sum); err != nil {
+			if errors.Is(err, errBlobSimulatedCrash) {
+				return nil, errSimulatedCrash
+			}
 			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
-			rollbackInstall(j, dests, moved)
+			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
 		moved = append(moved, i)
@@ -386,12 +391,17 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 	return moved, nil
 }
 
-// rollbackInstall moves the moved files back to staging, removes the
-// directories the install left empty and drops the intent.
-func rollbackInstall(j *installJob, dests []string, moved []int) {
+// rollbackInstall undoes the placement of the moved files (blobStore.Unplace:
+// back to staging where that shares no inode, else unlinked), removes the
+// directories the install left empty and drops the intent. Blobs left
+// without a link are swept later.
+func (s *Server) rollbackInstall(j *installJob, dests []string, moved []int) {
 	root := j.root
+	blobs := s.blobsFor(root)
 	for _, i := range moved {
-		_ = root.Rename(dests[i], j.files[i].staged)
+		if err := blobs.Unplace(dests[i], j.files[i].staged, j.files[i].sum); err != nil {
+			slog.Warn("storage: undoing a package file's placement failed", "job", j.jobID, "error", err)
+		}
 	}
 	removeEmptyDirs(root, j.pkgDir, dests)
 	_ = root.Remove(j.intentPath())
@@ -450,7 +460,7 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 		}
 		move[i] = m
 	}
-	if fl := moveRecovered(j, dests, move, ioFail); fl != nil {
+	if fl := s.moveRecovered(j, dests, move, in, ioFail); fl != nil {
 		return nil, fl
 	}
 	res, f := s.writeInstalledManifest(j, dests, in)
@@ -462,13 +472,18 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 
 // recoverFile checks one file of an interrupted install: a destination that
 // exists must hold the intended bytes (adopted); an absent one needs an
-// intact staged file, and reports move. Anything else fails the job.
+// intact staged file, or, when the staged file is gone, a blob holding the
+// intended bytes (the stop fell between the staged file becoming the blob
+// and the link), and reports move. Anything else fails the job.
 func recoverFile(j *installJob, f installFile, dest, want string, ioFail, mismatch *jobFailure) (move bool, _ *jobFailure) {
 	fi, err := j.root.Lstat(dest)
 	switch {
 	case err == nil:
 		return false, adoptRecoveredDest(j, fi, f.size, dest, want, ioFail, mismatch)
 	case errors.Is(err, os.ErrNotExist):
+		if _, serr := j.root.Lstat(f.staged); errors.Is(serr, os.ErrNotExist) && pkgfmt.ValidSHA256(want) {
+			f.staged = blobRel(want) // the blob is checked like the staged file
+		}
 		if fl := checkRecoveredStaging(j, f, want); fl != nil {
 			return false, fl
 		}
@@ -514,8 +529,12 @@ func checkRecoveredStaging(j *installJob, f installFile, want string) *jobFailur
 	return nil
 }
 
-// moveRecovered moves the staged files marked in move to their destinations.
-func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailure) *jobFailure {
+// moveRecovered places the staged files marked in move at their
+// destinations through the content store, with the SHA-256 the intent
+// recorded and recoverFile verified; a file whose staged copy is gone is
+// linked from its blob.
+func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *installIntent, ioFail *jobFailure) *jobFailure {
+	blobs := s.blobsFor(j.root)
 	for i, f := range j.files {
 		if !move[i] {
 			continue
@@ -523,7 +542,8 @@ func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailur
 		if err := j.root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
 			return ioFail
 		}
-		if err := j.root.Rename(f.staged, dests[i]); err != nil {
+		if err := blobs.Place(f.staged, dests[i], in.Files[i].SHA256); err != nil {
+			slog.Warn("storage: completing an interrupted install failed", "job", j.jobID, "error", err)
 			return ioFail
 		}
 	}
@@ -679,6 +699,9 @@ func (s *Server) discardStaging(root *os.Root, jobID string) {
 		s.installLocked(func() { done = s.undoIntent(root, jobID) })
 		if done {
 			removeStagingDir(root, jobID)
+			// The undone files' blobs, and a blob an interrupted Place
+			// left before its link, are no longer named by the intent.
+			s.sweepBlobs(root)
 		}
 	}()
 }

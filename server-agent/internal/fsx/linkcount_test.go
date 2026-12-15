@@ -76,3 +76,26 @@ func TestIsLinkUnsupported(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLinkLimit(t *testing.T) {
+	link := func(e error) error { return &os.LinkError{Op: "link", Old: "a", New: "b", Err: e} }
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"emlink", syscall.EMLINK, true},
+		{"emlink link error", link(syscall.EMLINK), true},
+		{"emlink double wrapped", fmt.Errorf("ingest: %w", link(syscall.EMLINK)), true},
+		{"exdev is no limit", link(syscall.EXDEV), false},
+		{"enoent", link(syscall.ENOENT), false},
+		{"plain", errors.New("boom"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsLinkLimit(tc.err); got != tc.want {
+				t.Fatalf("IsLinkLimit(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}

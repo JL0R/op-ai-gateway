@@ -31,3 +31,5 @@ func isPlatformLinkUnsupported(err error) bool {
 	}
 	return false
 }
+
+func isPlatformLinkLimit(err error) bool { return errors.Is(err, windows.ERROR_TOO_MANY_LINKS) }

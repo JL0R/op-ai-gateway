@@ -454,6 +454,59 @@ refuses a directory that holds anything but the package's own files, and refuses
 directory of another catalogued model (segment-wise: `chat/qwen` and `chat/qwen/v2`
 nest, `chat/qwen` and `chat/qwen2` do not).
 
+**Content store.** Byte-identical files are stored once per storage directory
+(`blobStore` in `server-agent/internal/storage/blobs.go`; one store per `os.Root`, so
+binaries and models on different volumes have one each). The store is
+`<dir>/.blobs/sha256/<aa>/<sha256>`, where `<aa>` is the first two hex characters of the
+file's SHA-256; a package segment never starts with a dot, so `.blobs` cannot collide with a
+package path, and nothing lists the storage directory itself (the catalog reads `.catalog`,
+nesting checks read the manifests, a model's ownership walk reads only its own directory).
+Every package path of the table above is a **hard link** to its blob; binaries stay one
+archive, so dedup works on whole archives (the identical `cudart` zip of every build).
+
+- **Placing a file** (the install of [§10](#10-chunked-uploads) and [§11](#11-hugging-face-import), and
+  the recovery of an interrupted one) uses the SHA-256 the agent computed itself over the
+  staged bytes, never one only claimed by the gateway. When the blob is absent the staged
+  file is renamed into the store and the package path linked to it; when it is present the
+  package path is linked and the staged file dropped afterwards. A blob is written once and
+  never opened for writing again; a package path is never truncated. A file of one package
+  that appears twice in it links one blob twice.
+- **Fallback.** Where a link fails because the filesystem has no hardlinks between the two
+  paths (`EXDEV`, `EPERM`, `ENOTSUP`, `EOPNOTSUPP`; on Windows `ERROR_NOT_SAME_DEVICE`,
+  `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`) or the blob reached the filesystem's link
+  limit (`EMLINK`, `ERROR_TOO_MANY_LINKS`), the package path holds a regular file as before:
+  the staged file is renamed there (a new blob is renamed on, so no blob is left), or, when
+  the staged file is already gone (the recovery below), the blob's bytes are copied through
+  the job's staging. Only that file loses its dedup; the agent logs it at debug level with the
+  reason. Any other link failure fails the install and returns the staged file.
+- **Delete** unlinks the manifest's files, then **sweeps** the store: every blob with link
+  count 1 (no package path left) is removed, and so is a shard directory it empties. The
+  sweep also runs at start (a stop between a delete and its sweep) and after a discarded
+  partial install. A blob named by an `intent.json` in staging is kept, and an unreadable
+  intent skips the sweep, since an interrupted install may still need it. Place and sweep are
+  serialized per store, so a sweep never removes a blob that an install has found present and
+  is about to link.
+- **Crash safety.** The install writes its intent, with every file's SHA-256, before the first
+  file moves. A stop after a staged file became a new blob and before its link leaves the
+  staged file gone and the blob holding the bytes; the recovery finds the destination absent
+  and the staged file gone, hashes the blob of the intended SHA-256 (size and hash must match,
+  else the job fails), and links the package path from it. A stop after a link is the case of a
+  destination that already holds the intended bytes (adopted).
+- **Rollback** of a failed install unlinks the package paths it linked; a blob left without
+  any other link goes back to staging as the job's file, and a regular file is moved back. A
+  staging file is reopened for writing when a job resumes, so staging never receives an inode
+  that a package or the store also links: a file whose blob is shared stays absent from
+  staging (its bytes are kept by the blob, the job is failed).
+- **Sizes.** A package's `size_bytes` and the inventory's file sizes stay logical (the sum of
+  its own files, counted in full for every package). Free space, disk telemetry and the space
+  reservation of [§10](#10-chunked-uploads) read the volume ([§5](#5-disk-telemetry)), which counts a shared file once;
+  nothing sums file sizes against a limit, so a hardlinked file is never counted twice against
+  one. An upload still reserves its full remaining bytes even when its file will be linked.
+- **Residual risk.** A blob shares its inode with every package that links it: a write that
+  bypasses the agent (by an account that can write the directory) changes every one of them.
+  Serving verifies against the manifest's size and mtime, and a copy target verifies every
+  file's SHA-256, so such a change fails the copy instead of spreading.
+
 **States.** `ingesting` (a job is bringing the files), `ready`, `failed` (the
 `error` column holds a code), `deleting` (a delete job is running) and `missing`
 (the files left the disk, [§13](#13-drift)). A package that is not `failed` blocks
@@ -716,11 +769,13 @@ cannot tell.
 against its `expected_sha256` fails the session at once, `upload.hash_mismatch`; a
 binary archive is inspected completely, [§14](#14-archive-compatibility)) and
 **installs**: under one server-wide install lock the agent writes `intent.json` into
-the staging directory durably, renames the files into the layout and writes the
+the staging directory durably, places the files into the layout (links into the content
+store, [§7](#7-the-storage-catalog)) and writes the
 manifest, and removes the staging. An interrupted install is **recovered** from the
 intent on the next start (destinations that match by size and SHA-256 are adopted,
 nothing is asked for again), and a job that leaves the document has its partial
-install undone through the same intent. A failure moves back what it moved.
+install undone through the same intent. A failure undoes what it placed (see the rollback
+of the content store, [§7](#7-the-storage-catalog)).
 
 **Outcome check.** A done report is checked against the job's snapshot before the
 package becomes `ready`: exactly the snapshot's files with their sizes, a
@@ -2051,7 +2106,8 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 |---|---|
 | Agent restart during an upload, import or copy | The job stays in the document; the agent resumes from the checkpointed hash state of its staged bytes ([§10](#10-chunked-uploads), [§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | Agent crash between a copy's rename and its done report | The pending ledger record is reconciled at start; the job reports `done` ([§17](#17-the-install-ledger)) |
-| Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)) |
+| Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)); a file whose staged copy already became its blob is linked from the verified blob ([§7](#7-the-storage-catalog)) |
+| Agent crash between a delete and its blob sweep | The sweep at start removes the blobs no package links any more ([§7](#7-the-storage-catalog)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
 | Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages |

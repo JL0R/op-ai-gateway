@@ -36,3 +36,14 @@ func IsLinkUnsupported(err error) bool {
 	}
 	return isPlatformLinkUnsupported(err)
 }
+
+// IsLinkLimit reports whether err from os.Link (or a wrapper around it) means
+// the source inode already has as many hardlinks as the filesystem allows
+// (EMLINK; ERROR_TOO_MANY_LINKS on Windows). Links work there in general, so
+// the caller decides whether to store an independent copy instead.
+func IsLinkLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EMLINK) || isPlatformLinkLimit(err)
+}

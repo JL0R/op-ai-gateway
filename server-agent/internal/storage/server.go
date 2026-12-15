@@ -4,7 +4,8 @@
 // Package storage is the storage-server role of the agent: it keeps binaries
 // as <binaries_dir>/<name>/<version>.<zip|tar.gz> and models as
 // <models_dir>/<category>/<name>/<rel_path>, with a local manifest per package
-// under .catalog and per-job staging under .staging. It consumes the
+// under .catalog, per-job staging under .staging and a content store under
+// .blobs that every package file is hard-linked into (blobStore). It consumes the
 // gateway's transfer document (transfer.Consumer). Every filesystem operation
 // below a storage directory goes through an os.Root opened once in New, and
 // every path is computed from validated segments, never taken from a document.
@@ -76,6 +77,10 @@ type Server struct {
 	opts Options
 	bin  *os.Root
 	mod  *os.Root
+	// binBlobs and modBlobs are the content stores of bin and mod (nil when
+	// that directory is not configured).
+	binBlobs *blobStore
+	modBlobs *blobStore
 
 	listening atomic.Bool
 	tlsMode   atomic.Bool // new connections are served TLS (a leaf is loaded)
@@ -164,6 +169,9 @@ func New(opts Options) (*Server, error) {
 		cancel()
 		return nil, err
 	}
+	for _, root := range s.roots() {
+		s.sweepBlobs(root)
+	}
 	s.rescan()
 	go s.rescanLoop()
 	return s, nil
@@ -196,6 +204,7 @@ func (s *Server) openRoots() error {
 		if s.bin, err = openStorageRoot(s.opts.BinariesDir); err != nil {
 			return err
 		}
+		s.binBlobs = newBlobStore(s.bin)
 	}
 	if s.opts.ModelsDir != "" {
 		if s.mod, err = openStorageRoot(s.opts.ModelsDir); err != nil {
@@ -204,8 +213,31 @@ func (s *Server) openRoots() error {
 			}
 			return err
 		}
+		s.modBlobs = newBlobStore(s.mod)
 	}
 	return nil
+}
+
+// blobsFor returns the content store of a configured root.
+func (s *Server) blobsFor(root *os.Root) *blobStore {
+	if root == s.mod && s.mod != nil {
+		return s.modBlobs
+	}
+	return s.binBlobs
+}
+
+// sweepBlobs removes the blobs of root that no package links any more: at
+// start (a stop between a delete and its sweep, or during a rollback), after
+// every delete and after a discarded partial install. A failure is logged;
+// the next sweep retries.
+func (s *Server) sweepBlobs(root *os.Root) {
+	removed, err := s.blobsFor(root).Sweep()
+	if err != nil {
+		slog.Warn("storage: sweeping unreferenced blobs failed", "error", err)
+	}
+	if removed > 0 {
+		slog.Debug("storage: removed unreferenced blobs", "count", removed)
+	}
 }
 
 func openStorageRoot(dir string) (*os.Root, error) {
@@ -609,25 +641,27 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 		if !ok {
 			continue
 		}
-		if err := deletePackage(root, name, e); err != nil {
+		if err := deletePackage(root, s.blobsFor(root), name, e); err != nil {
 			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", err)
 			return fail("delete failed")
 		}
+		s.sweepBlobs(root)
 		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
 	}
 	return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
 }
 
-// deletePackage removes exactly the manifest's files, then empty directories up
-// to and including the package directory, then the manifest. A foreign file
-// keeps its directory (and everything above it) in place.
-func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
+// deletePackage removes exactly the manifest's files (unlinking them from
+// their blobs; the caller sweeps the blobs left without a link), then empty
+// directories up to and including the package directory, then the manifest.
+// A foreign file keeps its directory (and everything above it) in place.
+func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEntry) error {
 	pkgDir, rels, err := deletableFiles(rootName, e)
 	if err != nil {
 		return err
 	}
 	for _, rel := range rels {
-		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := blobs.Release(rel); err != nil {
 			return err
 		}
 	}
