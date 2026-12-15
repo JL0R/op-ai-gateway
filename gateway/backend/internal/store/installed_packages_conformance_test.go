@@ -44,6 +44,7 @@ func TestConformanceInstalledPackagesReplaceAndCascade(t *testing.T) {
 			pkg("sjb_1", "binary", "", "llama", "b1"),
 			pkg("sjb_2", "binary", "", "llama", ""),
 		}
+		first[1].Variant = "cuda-12.4"
 		if err := s.ReplaceInstalledPackages(ctx, "srv_ip1", first); err != nil {
 			t.Fatalf("replace: %v", err)
 		}
@@ -62,9 +63,9 @@ func TestConformanceInstalledPackagesReplaceAndCascade(t *testing.T) {
 			t.Fatalf("order = %v, want %v (kind, category, name, version, job)", jobs, want)
 		}
 		want := pkg("sjb_1", "binary", "", "llama", "b1")
-		want.ServerID = "srv_ip1"
+		want.ServerID, want.Variant = "srv_ip1", "cuda-12.4"
 		if g := got[1]; !g.InstalledAt.Equal(now) || g.Bytes != want.Bytes || g.Files != 3 || g.Path != want.Path ||
-			g.PackageID != want.PackageID || g.Digest != want.Digest || g.ServerID != "srv_ip1" || g.Version != "b1" {
+			g.PackageID != want.PackageID || g.Digest != want.Digest || g.ServerID != "srv_ip1" || g.Version != "b1" || g.Variant != "cuda-12.4" {
 			t.Fatalf("row did not round-trip: %+v", g)
 		}
 

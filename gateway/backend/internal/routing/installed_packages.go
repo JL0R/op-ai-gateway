@@ -31,6 +31,7 @@ import (
 type InstalledPackage struct {
 	ServerID, InstallJobID, PackageID    string
 	Kind, Category, Name, Version        string
+	Variant                              string
 	Digest, Path                         string
 	Files                                int
 	Bytes                                int64

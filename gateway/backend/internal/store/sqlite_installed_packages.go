@@ -48,10 +48,10 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 			verifiedAt = &at
 		}
 		if _, err := s.execOn(ctx, tx, `insert into server_installed_packages
-			(server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at,
+			(server_id, install_job_id, package_id, kind, category, name, version, variant, digest, path, files, bytes, installed_at,
 			target, snapshot_digest, verification_state, verification_class, verified_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			serverID, p.InstallJobID, p.PackageID, p.Kind, p.Category, p.Name, p.Version, p.Digest, p.Path,
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			serverID, p.InstallJobID, p.PackageID, p.Kind, p.Category, p.Name, p.Version, p.Variant, p.Digest, p.Path,
 			p.Files, p.Bytes, p.InstalledAt.UTC(), routing.StorageJobInstallTarget(p.Target), p.SnapshotDigest,
 			p.VerificationState, p.VerificationClass, verifiedAt); err != nil {
 			return fmt.Errorf("insert installed package: %w", err)
@@ -66,7 +66,7 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 // InstalledPackages lists serverID's inventory in routing.SortInstalledPackages
 // order; it is never nil.
 func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]routing.InstalledPackage, error) {
-	rows, err := s.query(ctx, `select server_id, install_job_id, package_id, kind, category, name, version, digest, path, files, bytes, installed_at,
+	rows, err := s.query(ctx, `select server_id, install_job_id, package_id, kind, category, name, version, variant, digest, path, files, bytes, installed_at,
 		target, snapshot_digest, verification_state, verification_class, verified_at
 		from server_installed_packages where server_id = ?`, serverID)
 	if err != nil {
@@ -79,7 +79,7 @@ func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]ro
 			p          routing.InstalledPackage
 			verifiedAt sql.NullTime
 		)
-		if err := rows.Scan(&p.ServerID, &p.InstallJobID, &p.PackageID, &p.Kind, &p.Category, &p.Name, &p.Version,
+		if err := rows.Scan(&p.ServerID, &p.InstallJobID, &p.PackageID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.Variant,
 			&p.Digest, &p.Path, &p.Files, &p.Bytes, &p.InstalledAt,
 			&p.Target, &p.SnapshotDigest, &p.VerificationState, &p.VerificationClass, &verifiedAt); err != nil {
 			return nil, fmt.Errorf("scan installed package: %w", err)

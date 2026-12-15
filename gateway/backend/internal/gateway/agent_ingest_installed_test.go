@@ -230,3 +230,16 @@ func TestIngestInstalledWitnessFields(t *testing.T) {
 		}
 	}
 }
+
+// TestIngestInstalledPackagesCarriesVariant pins that the agent's variant
+// reaches the inventory row and that an unsafe one drops the entry.
+func TestIngestInstalledPackagesCarriesVariant(t *testing.T) {
+	srv := NewTestServer()
+	ok := strings.Replace(installedEntry("sjb_v", "llama"), `"version":"b1"`, `"version":"b1","variant":"cuda-12.4"`, 1)
+	bad := strings.Replace(installedEntry("sjb_x", "llama"), `"version":"b1"`, `"version":"b1","variant":"../x"`, 1)
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+ok+`,`+bad+`]`)
+	rows, err := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
+	if err != nil || len(rows) != 1 || rows[0].InstallJobID != "sjb_v" || rows[0].Variant != "cuda-12.4" {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+}

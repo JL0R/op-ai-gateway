@@ -3222,7 +3222,8 @@ paths:
         eligible) is, in this order, one of copy.target_not_configured,
         copy.kind_not_configured (a WSL target needs the native install
         directory of the kind too), copy.helper_unavailable,
-        copy.platform_mismatch, copy.scripts_unsupported (the agent does not
+        copy.platform_mismatch, copy.agent_too_old (the package needs
+        storage_versions, which the agent does not declare), copy.scripts_unsupported (the agent does not
         declare install_scripts), copy.scripts_not_allowed (the target's
         script opt-in is off), copy.already_present (the target's installed inventory holds, on that target, the same
         kind, category, name and version with the same digest),
@@ -3301,7 +3302,7 @@ paths:
       summary: Packages the AI server's agent reports as installed
       description: >
         Answers {supported, allow_installed_binaries, packages: [{install_job_id,
-        package_id, kind, category, name, version, digest, path, files, bytes,
+        package_id, kind, category, name, version, variant, digest, path, files, bytes,
         installed_at, target, snapshot_digest, install_snapshot_digest,
         state_changed, verification, delete_job}]}. target is native or
         wsl:<distro>. For a package built by an install script,

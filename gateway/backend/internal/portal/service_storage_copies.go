@@ -57,6 +57,10 @@ const (
 	CopyReasonHelperUnavailable  = "copy.helper_unavailable"
 	CopyReasonScriptsUnsupported = "copy.scripts_unsupported"
 	CopyReasonScriptsNotAllowed  = "copy.scripts_not_allowed"
+	// CopyReasonAgentTooOld: a package with a variant, a versioned model or a
+	// binary whose platform is not from a descriptor, for an agent that does
+	// not declare storage_versions (needsStorageVersions).
+	CopyReasonAgentTooOld = "copy.agent_too_old"
 	// copyResultServerNotFound is the result code of a target the caller may
 	// not copy onto (or that does not exist or has no ai role).
 	copyResultServerNotFound = "server.not_found"
@@ -241,8 +245,8 @@ func wslHelperUsable(row InstallTarget) bool {
 // role: the declared features and the stored install capabilities (zero when
 // none were reported or they cannot be read).
 type copyTargetView struct {
-	declared, scripts, wsl bool
-	caps                   InstallCaps
+	declared, scripts, wsl, versions bool
+	caps                             InstallCaps
 }
 
 // copyTargetView reads dst's features and install capabilities. A read error
@@ -253,6 +257,7 @@ func (s *Service) copyTargetView(ctx context.Context, dst routing.AIServer) copy
 		v.declared = f.Has(dst.ID, AgentFeatureStorageTarget)
 		v.scripts = f.Has(dst.ID, AgentFeatureInstallScripts)
 		v.wsl = f.Has(dst.ID, AgentFeatureInstallWSLTargets)
+		v.versions = f.Has(dst.ID, AgentFeatureStorageVersions)
 	}
 	caps, ok, err := s.routes.TransferCapabilities(ctx, dst.ID)
 	if err != nil {
@@ -510,16 +515,15 @@ func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg copyPackage,
 	if !native && !wslHelperUsable(row) {
 		return CopyReasonHelperUnavailable
 	}
+	if needsStorageVersions(pkg.StoragePackage, pkg.desc) && !view.versions {
+		return CopyReasonAgentTooOld
+	}
 	if pkg.Kind != routing.StorageKindBinary {
 		return ""
 	}
 	d := pkg.desc
 	if d == nil {
-		if !native {
-			return CopyReasonPlatformMismatch
-		}
-		dto.PlatformWarning = true
-		return ""
+		return noDescriptorPlatformVerdict(native, row, pkg, dto)
 	}
 	scripted := d.InstallScript != ""
 	if scripted && !view.scripts {
@@ -535,6 +539,39 @@ func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg copyPackage,
 		return CopyReasonScriptsNotAllowed
 	}
 	return ""
+}
+
+// noDescriptorPlatformVerdict judges a binary without a descriptor. It never
+// goes to a WSL target (only a package with a descriptor can). Natively a
+// package without a platform is offered with dto.PlatformWarning; one with a
+// platform needs the target's, except that a target reporting none gets it
+// with the warning.
+func noDescriptorPlatformVerdict(native bool, row InstallTarget, pkg copyPackage, dto *CopyTargetDTO) string {
+	if !native {
+		return CopyReasonPlatformMismatch
+	}
+	if pkg.Platform != "" && row.Platform != "" {
+		if pkg.Platform != row.Platform {
+			return CopyReasonPlatformMismatch
+		}
+		return ""
+	}
+	dto.PlatformWarning = true
+	return ""
+}
+
+// needsStorageVersions reports whether pkg lands at a path an agent without
+// storage_versions cannot represent or check: a non-empty variant, a model
+// with a non-empty version, or a binary whose platform did not come from a
+// descriptor (desc is its parsed descriptor, nil for none).
+func needsStorageVersions(pkg routing.StoragePackage, desc *storageDescriptor) bool {
+	switch {
+	case pkg.Variant != "":
+		return true
+	case pkg.Kind == routing.StorageKindModel:
+		return pkg.Version != ""
+	}
+	return pkg.Platform != "" && (desc == nil || desc.Platform == "")
 }
 
 // hasActiveCopy reports whether a queued or running copy of packageID onto
@@ -592,7 +629,10 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 		snap.Entries = json.RawMessage(pkg.EntriesJSON)
 		snap.UnpackedBytes = pkg.UnpackedBytes
 		snap.InstallScript = desc != nil && desc.InstallScript != ""
+		snap.NeedsStorageVersions = needsStorageVersions(pkg, desc)
+		return snap, nil
 	}
+	snap.NeedsStorageVersions = needsStorageVersions(pkg, nil)
 	return snap, nil
 }
 
@@ -826,6 +866,11 @@ func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d cop
 		// An agent without install_scripts would install the archive and
 		// never run its script.
 		return d, CopyReasonScriptsUnsupported, "the target agent no longer runs install scripts", false, nil
+	}
+	if snap.NeedsStorageVersions && s.featureWithdrawn(dst.ID, AgentFeatureStorageVersions) {
+		// An older agent would put the package at a path it cannot
+		// represent.
+		return d, CopyReasonAgentTooOld, "the target agent no longer stores versioned packages", false, nil
 	}
 	src, err := s.routes.AIServerByID(ctx, job.SourceServerID)
 	if errors.Is(err, store.ErrNotFound) {

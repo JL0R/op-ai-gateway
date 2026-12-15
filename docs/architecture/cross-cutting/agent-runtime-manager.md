@@ -3698,7 +3698,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-139-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-140-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6452,7 +6452,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
-`mirror_client`, `mirror_cache_list`, `mirror_oci_ports` and `mirror_sync`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync` and `storage_versions`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6511,7 +6511,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`, and
 `mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`, and
 `mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`, and
-`mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`
+`mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`, and
+`storage_versions` ([Storage Servers](storage-servers.md#161-creating-copies)), `Since: "0.34.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -7656,6 +7657,16 @@ declaring `mirror_sync` and lists only such agents as peers, so no upgrade order
 older agent is sent nothing new, and a sync source between a 0.33.0 server and an older
 one simply has no pair ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers),
 [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)).
+
+**`0.33.0` → `0.34.0` (package versions, binary variants and platforms) is MINOR, and one bump
+for the whole branch.** `agent.Features` gained `storage_versions` (§7, declared unconditionally,
+constant `sinceStorageVersions`); the storage layout, the install layout and the installed
+inventory gained version, variant and platform segments, and `installed_packages[].variant` joins
+the telemetry sample. The gateway gained migration 140 (`server_installed_packages.variant`) and
+delivers a package with a variant, a versioned model or a binary whose platform is not from a
+descriptor only to an agent declaring `storage_versions` (else `copy.agent_too_old`), so no
+upgrade order is needed and a legacy package reaches every agent unchanged
+([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

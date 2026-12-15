@@ -61,6 +61,10 @@ const sinceMirrorPhase3 = "0.32.0"
 // phase (optional sync between storage servers).
 const sinceMirrorPhase5 = "0.33.0"
 
+// sinceStorageVersions is the release that shipped versioned models, binary
+// variants and platforms in the storage layout.
+const sinceStorageVersions = "0.34.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -584,7 +588,23 @@ var Features = []Feature{
 	//
 	// Since is 0.33.0 (the storage-mirror phase 5 bump).
 	{Name: FeatureMirrorSync, Since: sinceMirrorPhase5},
+	// storage_versions: this agent stores and installs packages that carry a
+	// version, a variant or a platform at paths of their own (a storage
+	// server: binaries/<name>/<version>/<platform|_>/<variant|_><ext> and
+	// models <category>/<name>[/<version>[/<variant>]]; an AI server the
+	// matching install directories), reports the variant of an installed
+	// package in its inventory and checks a binary's platform against its
+	// host. An older agent cannot represent those paths, so the gateway
+	// delivers such a package only to an agent declaring this name and
+	// refuses the copy to any other (copy.agent_too_old).
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageVersions, Since: sinceStorageVersions},
 }
+
+// FeatureStorageVersions names the storage_versions feature (see its
+// registry entry): versioned models, binary variants and platforms.
+const FeatureStorageVersions = "storage_versions"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.

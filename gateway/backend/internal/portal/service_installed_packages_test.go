@@ -548,3 +548,37 @@ func TestDeleteInstalledWSLPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestInstalledVerdictDistinguishesVariant(t *testing.T) {
+	f := newInstalledFixture(t)
+	vulkan := routing.StoragePackage{
+		ID: "spk_vk", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama", Version: "b1", Variant: "vulkan",
+		ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		CreatedAt: f.e.now, UpdatedAt: f.e.now, Files: []routing.StoragePackageFile{fileOf("llama.zip", 10)},
+	}
+	cuda := vulkan
+	cuda.ID, cuda.Variant = "spk_cu", "cuda-12.4"
+	for _, p := range []routing.StoragePackage{vulkan, cuda} {
+		if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.setInstalled(routing.InstalledPackage{
+		ServerID: f.ai.ID, InstallJobID: "sjb_vk", PackageID: vulkan.ID, Kind: vulkan.Kind, Name: "llama", Version: "b1", Variant: "vulkan",
+		Digest: catalogPackageDigest(vulkan.Files), Path: "/bin/llama/b1/vulkan", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+	})
+	got := func(p routing.StoragePackage) (string, error) {
+		return f.e.svc.installedCopyVerdict(f.e.ctx, f.target(), routing.StorageInstallTargetNative, p)
+	}
+	if r, err := got(cuda); err != nil || r != "" {
+		t.Fatalf("other variant = %q, %v; want eligible", r, err)
+	}
+	if r, err := got(vulkan); err != nil || r != CopyReasonAlreadyPresent {
+		t.Fatalf("same variant = %q, %v", r, err)
+	}
+	changed := vulkan
+	changed.Files = []routing.StoragePackageFile{fileOf("other.zip", 11)}
+	if r, err := got(changed); err != nil || r != CopyReasonCollision {
+		t.Fatalf("same variant, other digest = %q, %v", r, err)
+	}
+}

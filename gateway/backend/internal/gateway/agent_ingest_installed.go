@@ -31,6 +31,7 @@ type agentInstalledPackage struct {
 	Category    string    `json:"category"`
 	Name        string    `json:"name"`
 	Version     string    `json:"version"`
+	Variant     string    `json:"variant"`
 	Digest      string    `json:"digest"`
 	Path        string    `json:"path"`
 	Files       int       `json:"files"`
@@ -92,7 +93,7 @@ func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now 
 		}
 		row := routing.InstalledPackage{
 			ServerID: serverID, InstallJobID: p.JobID, PackageID: p.PackageID, Kind: p.Kind, Category: p.Category,
-			Name: p.Name, Version: p.Version, Digest: p.Digest, Path: p.Path,
+			Name: p.Name, Version: p.Version, Variant: p.Variant, Digest: p.Digest, Path: p.Path,
 			Files: min(max(p.Files, 0), math.MaxInt32), Bytes: max(p.Bytes, 0), InstalledAt: at,
 			Target: routing.StorageJobInstallTarget(p.Target), SnapshotDigest: p.SnapshotDigest,
 		}
@@ -113,6 +114,9 @@ func validInstalledPackage(p agentInstalledPackage) bool {
 		return false
 	}
 	if p.Version != "" && !routing.ValidStorageSegment(p.Version) {
+		return false
+	}
+	if p.Variant != "" && !routing.ValidStorageSegment(p.Variant) {
 		return false
 	}
 	if p.Category != "" && !routing.ValidStorageCategory(p.Category) {

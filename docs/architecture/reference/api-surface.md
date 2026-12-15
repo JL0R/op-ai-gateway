@@ -2220,7 +2220,7 @@ Bodies:
 - **Copy** `POST .../copies`: request `{targets:[{server_id, target}]}` or the older
   `{target_server_ids}`; each result is `{target_server_id, target, job?, error_code?}`, the `job`
   being a queued job (above) or `error_code` one of `copy.target_not_configured`,
-  `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`,
+  `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`,
   `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`,
   `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`,
   `copy.space_insufficient`, `server.not_found`, `storage.package_not_ready` or

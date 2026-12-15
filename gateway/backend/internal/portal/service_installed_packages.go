@@ -62,7 +62,7 @@ func (s *Service) installedDeclared(serverID string) bool {
 
 // installedCopyVerdict compares the installed inventory of dst at target with
 // pkg for a target that declares runtime_installed_binaries: a row of that
-// target with the same kind, category, name and version and an equal digest is
+// target with the same kind, category, name, version and variant and an equal digest is
 // CopyReasonAlreadyPresent, with a different digest CopyReasonCollision,
 // otherwise "". A row of another target never counts: a package installed
 // natively does not block a copy into a WSL distro, nor the other way round.
@@ -82,7 +82,7 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 	reason := ""
 	for _, r := range rows {
 		if routing.StorageJobInstallTarget(r.Target) != target ||
-			r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version {
+			r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version || r.Variant != pkg.Variant {
 			continue
 		}
 		if r.Digest == digest {
@@ -113,6 +113,7 @@ type InstalledPackageDTO struct {
 	Category              string           `json:"category"`
 	Name                  string           `json:"name"`
 	Version               string           `json:"version"`
+	Variant               string           `json:"variant"`
 	Digest                string           `json:"digest"`
 	Path                  string           `json:"path"`
 	Files                 int              `json:"files"`
@@ -180,7 +181,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 	for _, r := range rows {
 		dto := InstalledPackageDTO{
 			InstallJobID: r.InstallJobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category, Name: r.Name,
-			Version: r.Version, Digest: r.Digest, Path: r.Path, Files: r.Files, Bytes: r.Bytes, InstalledAt: r.InstalledAt,
+			Version: r.Version, Variant: r.Variant, Digest: r.Digest, Path: r.Path, Files: r.Files, Bytes: r.Bytes, InstalledAt: r.InstalledAt,
 			Target: routing.StorageJobInstallTarget(r.Target), SnapshotDigest: r.SnapshotDigest,
 		}
 		if r.VerificationState != "" && r.VerifiedAt != nil {

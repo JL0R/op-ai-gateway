@@ -77,6 +77,14 @@ const AgentFeatureMirrorOCIPorts = "mirror_oci_ports"
 // declaring it is listed as a sync peer.
 const AgentFeatureMirrorSync = "mirror_sync"
 
+// AgentFeatureStorageVersions is the feature an agent declares (since agent
+// 0.34.0) when it stores and installs packages with a version, a variant or a
+// platform at paths of their own. A package with a variant, a model with a
+// version or a binary whose platform did not come from a descriptor is
+// delivered only to an agent that declares it (copy.agent_too_old otherwise);
+// a legacy package stays deliverable to every agent.
+const AgentFeatureStorageVersions = "storage_versions"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -364,6 +372,11 @@ type StorageJobSnapshot struct {
 	// install script: delivery checks that the target agent still declares
 	// install_scripts. Additive; absent on every other job.
 	InstallScript bool `json:"install_script,omitempty"`
+	// NeedsStorageVersions marks a copy of a package that needs an agent
+	// declaring storage_versions (needsStorageVersions): delivery checks that
+	// the target agent still declares it. Additive; absent on every other
+	// job.
+	NeedsStorageVersions bool `json:"needs_storage_versions,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`

@@ -1005,3 +1005,116 @@ func TestCopyDoneKeepsSnapshotDigest(t *testing.T) {
 		t.Fatalf("malformed digest = %+v", stored)
 	}
 }
+
+// versionedBinary adds a ready binary of f's storage server with the given
+// variant, descriptor and platform column.
+func (f wslFixture) versionedBinary(id, variant, descriptor, platform string) {
+	f.e.t.Helper()
+	p := routing.StoragePackage{
+		ID: id, ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "vb-" + id, Version: "1", Variant: variant,
+		ArchiveFormat: routing.StorageArchiveTarGz, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		CreatedAt: f.e.now, UpdatedAt: f.e.now, EntriesJSON: `[{"path":"bin/x","size":1}]`, SizeBytes: 10, UnpackedBytes: 1,
+		DescriptorJSON: descriptor, Platform: platform, Files: []routing.StoragePackageFile{fileOf("1.tar.gz", 10)},
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// withVersions gives f.ai the storage_versions feature on top of the WSL
+// fixture's set.
+func (f wslFixture) withVersions() {
+	f.e.svc.agentFeatures = fakeAgentFeatures{
+		f.st.ID: {AgentFeatureStorageRole},
+		f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries, AgentFeatureInstallScripts, AgentFeatureInstallWSLTargets, AgentFeatureStorageVersions},
+	}
+}
+
+func TestPlatformWithoutDescriptorStaysNativeOnly(t *testing.T) {
+	f := newWSLFixture(t)
+	f.withVersions()
+	f.versionedBinary("spk_np", "", "", "linux-x86_64")
+	rows := f.rows("spk_np")
+	// The WSL row is linux-x86_64 yet refuses it exactly as it refuses a
+	// legacy package: only a package with a descriptor can go to a WSL target.
+	if d := rows[wslTestTarget]; d.Eligible || d.Reason != CopyReasonPlatformMismatch {
+		t.Fatalf("wsl = %+v", d)
+	}
+	// A native target that reports no platform takes it with a warning.
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2})
+	if d := f.rows("spk_np")["native"]; !d.Eligible || !d.PlatformWarning {
+		t.Fatalf("native without platform = %+v", d)
+	}
+	// ... and one that reports the same platform without a warning.
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2, Platform: "linux-x86_64"})
+	if d := f.rows("spk_np")["native"]; !d.Eligible || d.PlatformWarning {
+		t.Fatalf("native same platform = %+v", d)
+	}
+}
+
+func TestCopyRefusesPlatformMismatchWithoutDescriptor(t *testing.T) {
+	f := newWSLFixture(t)
+	f.withVersions()
+	f.versionedBinary("spk_wp", "", "", "windows-x86_64")
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2, Platform: "linux-x86_64"})
+	if d := f.rows("spk_wp")["native"]; d.Eligible || d.Reason != CopyReasonPlatformMismatch || d.PlatformWarning {
+		t.Fatalf("native = %+v", d)
+	}
+}
+
+func TestCopyLegacyPackageUnchanged(t *testing.T) {
+	f := newWSLFixture(t)
+	// The fixture's agent does not declare storage_versions: a legacy package
+	// (no variant, no platform, a model without a version) stays deliverable.
+	if d := f.rows("spk_l")["native"]; !d.Eligible || !d.PlatformWarning {
+		t.Fatalf("legacy binary = %+v", d)
+	}
+	if d := f.rows("spk_c")["native"]; !d.Eligible {
+		t.Fatalf("legacy model = %+v", d)
+	}
+	if d := f.rows("spk_p")[wslTestTarget]; !d.Eligible {
+		t.Fatalf("descriptor package = %+v", d)
+	}
+}
+
+func TestVariantPackageNeedsStorageVersionsFeature(t *testing.T) {
+	f := newWSLFixture(t)
+	f.versionedBinary("spk_var", "vulkan", `{"platform":"windows-x86_64","entrypoints":["bin/x"]}`, "windows-x86_64")
+	f.versionedBinary("spk_np", "", "", "windows-x86_64")
+	versionedModel := routing.StoragePackage{
+		ID: "spk_vm", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "m", Version: "q4",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("a.gguf", 10)},
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, versionedModel); err != nil {
+		t.Fatal(err)
+	}
+	f.installCaps(f.ai.ID, InstallCaps{BinariesDir: true, ModelsDir: true, MaxConcurrentTransfers: 2, Platform: "windows-x86_64"})
+	for _, id := range []string{"spk_var", "spk_np", "spk_vm"} {
+		if d := f.rows(id)["native"]; d.Eligible || d.Reason != CopyReasonAgentTooOld {
+			t.Fatalf("%s without the feature = %+v", id, d)
+		}
+	}
+	f.withVersions()
+	for _, id := range []string{"spk_var", "spk_np", "spk_vm"} {
+		if d := f.rows(id)["native"]; !d.Eligible {
+			t.Fatalf("%s with the feature = %+v", id, d)
+		}
+	}
+
+	// A job created while the agent declared it is never handed to the agent
+	// after it stops declaring it: the sweeper fails it with the same code.
+	res, err := f.e.svc.CreateCopyJobs(f.e.ctx, f.owner, f.st.ID, "spk_var", CreateCopyJobsRequest{TargetServerIDs: []string{f.ai.ID}})
+	if err != nil || res[0].Job == nil {
+		t.Fatalf("create = %+v, %v", res, err)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}}
+	doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 0 {
+		t.Fatalf("document = %+v, %v", doc, err)
+	}
+	f.e.svc.SweepStorageJobs(f.e.ctx, f.e.now.Add(time.Second), func(string) (time.Time, bool) { return f.e.now.Add(time.Second), true })
+	if j, _ := f.e.routes.StorageJob(f.e.ctx, res[0].Job.ID); j.State != routing.StorageJobFailed || j.ErrorCode != CopyReasonAgentTooOld {
+		t.Fatalf("job = %+v", j)
+	}
+}

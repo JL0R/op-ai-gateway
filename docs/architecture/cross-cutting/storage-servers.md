@@ -101,12 +101,16 @@ portal shows the absolute installed path to paste instead ([§19](#19-installed-
 
 The whole feature ships behind named feature flags ([Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)):
 an older agent declares none of them and is delivered nothing, so it is byte-identical on the
-wire and the portal hides what it cannot do. The security model as a whole is summarized in
+wire and the portal hides what it cannot do. `storage_versions` (agent 0.34.0) gates the packages
+that carry a version, a variant or a platform at paths of their own
+([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)):
+a copy of one onto an agent without it is `copy.agent_too_old`, and a legacy package stays
+deliverable to every agent exactly as before. The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-139-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-140-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -350,7 +354,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-139-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-140-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -414,7 +418,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-139-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-140-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -992,9 +996,10 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.kind_not_configured` | It has no **native** install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model); a WSL target needs it too, because a WSL copy stages natively |
 | `copy.helper_unavailable` | A WSL target whose helper is not `ok`, unless the distro is `stopped` and its last check of the running distro was `ok` |
 | `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script) |
-| `copy.platform_mismatch` | A binary whose descriptor platform is not the target's; a legacy binary (no descriptor) into a WSL target |
+| `copy.agent_too_old` | A package that lands at a path an older agent cannot represent or check (a non-empty variant, a model with a version, or a binary whose platform did not come from a descriptor) onto an agent that does not declare `storage_versions`; checked before the platform; a legacy package (all three empty) is never refused with it |
+| `copy.platform_mismatch` | A binary whose platform (the descriptor's, else the package's own `platform` column) is not the target's; a binary without a descriptor into a WSL target |
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
-| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name and version **and** the same digest |
+| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest |
 | `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
 | `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
@@ -1002,7 +1007,11 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.space_insufficient` | The free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum): natively the newest such sample's, in WSL the root's last reported `free_bytes` |
 
 **Platform matching** applies to binaries only; a model goes to any platform. A legacy binary
-goes natively only, offered with `platform_warning`. A script-less binary with a descriptor
+goes natively only, offered with `platform_warning`. A binary without a descriptor but with a
+`platform` column also goes natively only (only a package with a descriptor can go to a WSL
+target): a target that reports another platform refuses it with `copy.platform_mismatch`, one
+that reports the same takes it without a warning, one that reports none takes it with
+`platform_warning`. A script-less binary with a descriptor
 whose platform differs from the target's is `copy.platform_mismatch`, except natively on a
 target that reports no platform (an agent before 0.29.0, or a host that is none of the four
 platforms): it is offered with `platform_warning` like a legacy package, and such an agent
@@ -1558,7 +1567,7 @@ unknown state, a class outside the allowlist, a class with `ok`, no time), a pat
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-139-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-140-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2067,8 +2076,8 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.package_not_ready` (409) | `copy-targets`, `copies`; also a per-target result | The package is not `ready` or its manifest is unreadable |
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
-| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
-| `copy.target_not_configured`, `copy.scripts_unsupported` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy) or `install_scripts` (a script package) while the copy ran ([§16.1](#161-creating-copies)) |
+| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.scripts_unsupported`, `copy.agent_too_old` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy), `install_scripts` (a script package) or `storage_versions` (a versioned, variant or platform package) while the copy ran ([§16.1](#161-creating-copies)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
@@ -2194,7 +2203,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-139-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-140-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

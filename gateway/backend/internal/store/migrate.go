@@ -172,6 +172,7 @@ var migrations = []migration{
 	{version: 137, name: "storage_module_switch", up: migration137Up},
 	{version: 138, name: "ollama_health_path", up: migration138Up},
 	{version: 139, name: "storage_package_variant", rawUp: migration139RawUp},
+	{version: 140, name: "installed_package_variant", up: migration140Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6081,4 +6082,11 @@ func migration139UpPostgres(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		return err
 	}
 	return execTx(ctx, tx, dl, migration139KeyIndex)
+}
+
+// migration140Up adds the variant a binary or model was installed as to the
+// installed-package inventory (the agent's installed_packages[].variant,
+// empty for a package without one, which every existing row is).
+func migration140Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "server_installed_packages", "variant text not null default ''")
 }
