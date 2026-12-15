@@ -112,7 +112,7 @@ the storage server keeps byte-identical files once, in a content store of hard l
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-140-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-141-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -359,7 +359,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-140-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-141-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -423,7 +423,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-140-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-141-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1681,7 +1681,7 @@ unknown state, a class outside the allowlist, a class with `ok`, no time), a pat
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-140-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-141-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2324,7 +2324,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-140-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-141-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

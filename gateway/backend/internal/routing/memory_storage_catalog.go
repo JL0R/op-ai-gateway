@@ -14,6 +14,7 @@ import (
 
 func cloneStoragePackage(p StoragePackage) StoragePackage {
 	p.Files = slices.Clone(p.Files)
+	p.Deps = slices.Clone(p.Deps)
 	return p
 }
 
@@ -45,6 +46,7 @@ func (m *MemoryStore) CreateStoragePackage(_ context.Context, pkg StoragePackage
 		}
 	}
 	pkg.Files = sortStorageFiles(pkg.Files)
+	pkg.Deps = nil // only SetStoragePackageDeps writes dependencies
 	m.storagePackages[pkg.ID] = pkg
 	return nil
 }
@@ -113,8 +115,52 @@ func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
 	if _, ok := m.storagePackages[id]; !ok {
 		return ErrStoragePackageNotFound
 	}
+	if len(m.dependantsLocked(id)) > 0 {
+		return ErrStoragePackageHasDependants
+	}
 	delete(m.storagePackages, id)
 	return nil
+}
+
+// SetStoragePackageDeps replaces the package's dependency set after checking
+// every entry, so a refused call leaves the old set.
+func (m *MemoryStore) SetStoragePackageDeps(_ context.Context, packageID string, sharedIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[packageID]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	ids := CleanStorageDepIDs(sharedIDs)
+	for _, id := range ids {
+		dep, ok := m.storagePackages[id]
+		if !ok {
+			return ErrStoragePackageNotFound
+		}
+		if err := CheckStorageDep(p, dep); err != nil {
+			return err
+		}
+	}
+	p.Deps = ids
+	m.storagePackages[packageID] = p
+	return nil
+}
+
+func (m *MemoryStore) StoragePackageDependants(_ context.Context, sharedID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.dependantsLocked(sharedID), nil
+}
+
+func (m *MemoryStore) dependantsLocked(sharedID string) []string {
+	out := make([]string, 0)
+	for id, p := range m.storagePackages {
+		if slices.Contains(p.Deps, sharedID) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (m *MemoryStore) CreateStorageJob(_ context.Context, job StorageJob) error {

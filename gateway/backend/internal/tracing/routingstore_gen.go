@@ -2152,6 +2152,18 @@ func (_d *RoutingStoreWithTracing) SetStorageJobSecret(ctx context.Context, id s
 	return _d.Store.SetStorageJobSecret(ctx, id, sealed)
 }
 
+func (_d *RoutingStoreWithTracing) SetStoragePackageDeps(ctx context.Context, packageID string, sharedIDs []string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetStoragePackageDeps")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetStoragePackageDeps(ctx, packageID, sharedIDs)
+}
+
 func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, id string, content _sourceRouting.StoragePackageContent) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetStoragePackageReady")
 	defer span.End()
@@ -2366,6 +2378,18 @@ func (_d *RoutingStoreWithTracing) StoragePackage(ctx context.Context, id string
 		}
 	}()
 	return _d.Store.StoragePackage(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) StoragePackageDependants(ctx context.Context, sharedID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.StoragePackageDependants")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.StoragePackageDependants(ctx, sharedID)
 }
 
 func (_d *RoutingStoreWithTracing) StoragePackagesByServer(ctx context.Context, serverID string) (sa1 []_sourceRouting.StoragePackage, err error) {

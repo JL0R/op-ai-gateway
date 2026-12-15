@@ -124,8 +124,18 @@ func ValidStorageCategory(c string) bool {
 var (
 	ErrStoragePackageNotFound = errors.New("routing: storage package not found")
 	ErrStoragePackageExists   = errors.New("routing: storage package already exists")
-	ErrStorageJobNotFound     = errors.New("routing: storage job not found")
-	ErrStorageJobFinished     = errors.New("routing: storage job already finished")
+	// ErrStoragePackageHasDependants is DeleteStoragePackage on a shared
+	// package that other packages still depend on.
+	ErrStoragePackageHasDependants = errors.New("routing: storage package still has dependants")
+	// ErrStoragePackageDepSelf, ErrStoragePackageDepNotShared and
+	// ErrStoragePackageDepOtherServer are SetStoragePackageDeps refusing a
+	// dependency on the package itself, on a package that is not marked shared,
+	// or on a package of another server.
+	ErrStoragePackageDepSelf        = errors.New("routing: storage package cannot depend on itself")
+	ErrStoragePackageDepNotShared   = errors.New("routing: storage package dependency is not shared")
+	ErrStoragePackageDepOtherServer = errors.New("routing: storage package dependency belongs to another server")
+	ErrStorageJobNotFound           = errors.New("routing: storage job not found")
+	ErrStorageJobFinished           = errors.New("routing: storage job already finished")
 	// ErrStorageJobNotQueued is StartStorageJob on a job that is not queued.
 	ErrStorageJobNotQueued = errors.New("routing: storage job is not queued")
 )
@@ -142,6 +152,11 @@ type StoragePackage struct {
 	// its platform key. Both are empty for a legacy package.
 	DescriptorJSON, Platform string
 	Variant                  string
+	// Shared marks an explicit shared package (a runtime library or a model's
+	// projector) other packages depend on. Deps are the ids of the shared
+	// packages this one depends on, sorted; only SetStoragePackageDeps writes them.
+	Shared                   bool
+	Deps                     []string
 	CreatedBy                string
 	SizeBytes, UnpackedBytes int64
 	Files                    []StoragePackageFile
@@ -159,6 +174,32 @@ type StoragePackageFile struct {
 // agent's own host (StorageJob.InstallTarget); a copy into one of its WSL
 // distros has "wsl:<distro>".
 const StorageInstallTargetNative = "native"
+
+// CleanStorageDepIDs sorts and deduplicates a dependency id list; empty
+// becomes nil.
+func CleanStorageDepIDs(ids []string) []string {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// CheckStorageDep validates one dependency of pkg: dep must not be pkg, must
+// belong to the same server and must be shared.
+func CheckStorageDep(pkg, dep StoragePackage) error {
+	switch {
+	case dep.ID == pkg.ID:
+		return ErrStoragePackageDepSelf
+	case dep.ServerID != pkg.ServerID:
+		return ErrStoragePackageDepOtherServer
+	case !dep.Shared:
+		return ErrStoragePackageDepNotShared
+	}
+	return nil
+}
 
 // StorageJob is a persisted storage job. PackageSnapshot is the package's JSON
 // at job creation so the history survives package deletion (PackageID has no
@@ -233,8 +274,20 @@ type StorageCatalogStore interface {
 	SetStoragePackageReady(ctx context.Context, id string, content StoragePackageContent) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error
-	// DeleteStoragePackage removes the package and its files.
+	// DeleteStoragePackage removes the package, its files and its own
+	// dependencies. A shared package that other packages still depend on is
+	// ErrStoragePackageHasDependants.
 	DeleteStoragePackage(ctx context.Context, id string) error
+	// SetStoragePackageDeps replaces the set of shared packages packageID
+	// depends on (duplicates collapse). An unknown package or dependency is
+	// ErrStoragePackageNotFound; a dependency on the package itself, on a
+	// package that is not shared and on a package of another server are
+	// ErrStoragePackageDepSelf, ErrStoragePackageDepNotShared and
+	// ErrStoragePackageDepOtherServer. A refused call changes nothing.
+	SetStoragePackageDeps(ctx context.Context, packageID string, sharedIDs []string) error
+	// StoragePackageDependants lists, sorted, the ids of the packages that
+	// depend on sharedID.
+	StoragePackageDependants(ctx context.Context, sharedID string) ([]string, error)
 
 	CreateStorageJob(ctx context.Context, job StorageJob) error
 	StorageJob(ctx context.Context, id string) (StorageJob, error)

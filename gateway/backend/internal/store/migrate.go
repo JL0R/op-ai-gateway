@@ -173,6 +173,7 @@ var migrations = []migration{
 	{version: 138, name: "ollama_health_path", up: migration138Up},
 	{version: 139, name: "storage_package_variant", rawUp: migration139RawUp},
 	{version: 140, name: "installed_package_variant", up: migration140Up},
+	{version: 141, name: "storage_shared_packages", up: migration141Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6089,4 +6090,25 @@ func migration139UpPostgres(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // empty for a package without one, which every existing row is).
 func migration140Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "server_installed_packages", "variant text not null default ''")
+}
+
+// migration141Up adds explicit shared packages to the storage catalog: the
+// shared marker on storage_packages (an integer boolean like the rest of the
+// schema; every existing package is not shared) and
+// storage_package_deps, the packages a package depends on (a CUDA build of
+// llama.cpp on a cudart package, a model quantisation on its projector). A
+// dependant's rows cascade with it; shared_package_id has NO cascade on
+// purpose, so deleting a shared package that still has dependants fails. The
+// check is deferred to the end of the statement's transaction so deleting a
+// server, which cascades to the shared package and its dependants in one
+// statement, still works on Postgres.
+func migration141Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", "shared integer not null default 0"); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `create table if not exists storage_package_deps (
+		package_id text not null references storage_packages(id) on delete cascade,
+		shared_package_id text not null references storage_packages(id) deferrable initially deferred,
+		primary key (package_id, shared_package_id)
+	)`)
 }
