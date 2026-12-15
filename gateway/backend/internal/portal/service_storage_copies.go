@@ -765,6 +765,16 @@ func (s *Service) copyFailure(res *CopyJobResultDTO, code string, err error, fai
 type copyLinks struct {
 	ids  []string
 	jobs []string
+	refs []AgentDependencyRef
+}
+
+// dependencyRef is the agent-facing reference to a shared package: its key and
+// digest.
+func dependencyRef(p routing.StoragePackage) AgentDependencyRef {
+	return AgentDependencyRef{
+		Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant,
+		Digest: catalogPackageDigest(p.Files),
+	}
 }
 
 // copyDependencies loads the shared packages pkg depends on, each of which
@@ -800,6 +810,7 @@ func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src,
 	var created []routing.StorageJob
 	for _, dep := range deps {
 		links.ids = append(links.ids, dep.ID)
+		links.refs = append(links.refs, dependencyRef(dep.StoragePackage))
 		verdict, err := s.copyVerdict(ctx, src, dst, view, target, dep, active)
 		if err != nil {
 			return links, created, "", err
@@ -919,6 +930,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 		return routing.StorageJob{}, "", err
 	}
 	snap.DependencyJobs = slices.Clone(links.jobs)
+	snap.DependencyRefs = slices.Clone(links.refs)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return routing.StorageJob{}, "", err
@@ -1062,7 +1074,7 @@ func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 	e := AgentCopyJobDTO{
 		JobID: job.ID, Package: spec, Entries: d.snap.Entries, UnpackedBytes: d.snap.UnpackedBytes,
 		Source: AgentSourceEndpointDTO{Host: d.path.Host, Port: d.path.Port, TLS: d.path.TLS, ServerName: d.path.ServerName},
-		Secret: d.secret, ExpiresAt: d.expires, Dependencies: slices.Clone(d.snap.Dependencies),
+		Secret: d.secret, ExpiresAt: d.expires, Dependencies: slices.Clone(d.snap.DependencyRefs),
 	}
 	if t := routing.StorageJobInstallTarget(job.InstallTarget); t != routing.StorageInstallTargetNative {
 		e.Target = t

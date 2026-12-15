@@ -223,9 +223,23 @@ type AgentCopyJobDTO struct {
 	// host, "wsl:<distro>" for one of its WSL install roots (only for an
 	// agent that declares AgentFeatureInstallWSLTargets).
 	Target string `json:"target,omitempty"`
-	// Dependencies are the ids of the shared packages the package depends on;
-	// the agent admits the copy only once each has an installed record.
-	Dependencies []string `json:"dependencies,omitempty"`
+	// Dependencies are the shared packages the package depends on, by key and
+	// digest (package ids are per storage server and mean nothing to the
+	// agent): it admits the copy only once a committed shared record with
+	// equal coordinates and digest exists for each.
+	Dependencies []AgentDependencyRef `json:"dependencies,omitempty"`
+}
+
+// AgentDependencyRef names a shared package an agent must have installed: the
+// package key and its digest (catalogPackageDigest, equal to the agent's
+// package digest and install record digest).
+type AgentDependencyRef struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // AgentSourceEndpointDTO is where the storage server's listener is reached.
@@ -402,6 +416,9 @@ type StorageJobSnapshot struct {
 	NeedsSharedPackages bool     `json:"needs_shared_packages,omitempty"`
 	Dependencies        []string `json:"dependencies,omitempty"`
 	DependencyJobs      []string `json:"dependency_jobs,omitempty"`
+	// DependencyRefs are the same dependencies by key and digest as the agent
+	// entry lists them.
+	DependencyRefs []AgentDependencyRef `json:"dependency_refs,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`

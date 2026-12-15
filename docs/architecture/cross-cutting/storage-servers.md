@@ -1196,12 +1196,17 @@ of it onto the same target is waited for (no second job); any other gets a copy 
 created **before** the dependant's in the same request and judged like a direct copy (a
 dependency the target cannot take refuses the dependant with that dependency's reason code, and a
 different package at the dependency's coordinates is `copy.collision`). The dependant's job keeps
-the dependency package ids and the ids of the jobs it waits for in its snapshot, and its agent
-entry lists the ids (`dependencies`); a shared package's entry carries `shared: true`. The
+the dependency package ids, the ids of the jobs it waits for and the dependency references in its
+snapshot. Its agent entry lists the dependencies as references by **key and digest**
+(`dependencies: [{kind, category, name, version, variant, digest}]`, the digest being the
+package digest the install record carries): package ids are per storage server and mean nothing
+to the agent, and "installed" is judged by key and digest here as well. A shared package's entry
+carries `shared: true`. The
 dependant is **not started** until every such job is `done`; when one ends `failed` or
 `cancelled` (or its record is gone) the dependant fails with `copy.dependency_failed`, in the
 release pass that every outcome, cancel and sweeper tick runs. The agent admits the dependant
-only once the records of its dependencies exist as well.
+only once a committed shared record with equal kind, category, name, version, variant and digest
+exists for each reference.
 
 ### 16.2 Queueing, grants and expiry
 

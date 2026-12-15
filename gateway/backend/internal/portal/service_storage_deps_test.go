@@ -277,7 +277,9 @@ func TestCopyAddsMissingDependencyJobs(t *testing.T) {
 	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 {
 		t.Fatalf("document = %+v, %v", doc.Target, err)
 	}
-	if e := doc.Target.Copies[0]; e.Package.ID != "spk_dep" || e.Package.Shared || !reflect.DeepEqual(e.Dependencies, []string{"spk_sh"}) {
+	shPkg, _ := f.e.routes.StoragePackage(ctx, "spk_sh")
+	wantRef := AgentDependencyRef{Kind: shPkg.Kind, Category: shPkg.Category, Name: shPkg.Name, Version: shPkg.Version, Variant: shPkg.Variant, Digest: catalogPackageDigest(shPkg.Files)}
+	if e := doc.Target.Copies[0]; e.Package.ID != "spk_dep" || e.Package.Shared || !reflect.DeepEqual(e.Dependencies, []AgentDependencyRef{wantRef}) {
 		t.Fatalf("dependant entry = %+v", e)
 	}
 }
@@ -322,6 +324,36 @@ func TestCopySkipsInstalledDependency(t *testing.T) {
 	}
 	if n := len(f.jobsOn(f.ai.ID)); n != 1 {
 		t.Fatalf("jobs after a refused copy = %d", n)
+	}
+}
+
+func TestCopyInstalledDependencyUnderAnotherPackageID(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.setDeps("spk_dep", "spk_sh")
+	sh, _ := f.e.routes.StoragePackage(ctx, "spk_sh")
+	row := routing.InstalledPackage{
+		InstallJobID: "sjb_old", PackageID: "spk_from_another_server", Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version,
+		Digest: catalogPackageDigest(sh.Files), Path: "/install/shared/x", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+	}
+	if err := f.e.routes.ReplaceInstalledPackages(ctx, f.ai.ID, []routing.InstalledPackage{row}); err != nil {
+		t.Fatal(err)
+	}
+	res := f.copyTo("spk_dep")
+	if len(res) != 1 || res[0].Job == nil {
+		t.Fatalf("result = %+v", res)
+	}
+	jobs := f.jobsOn(f.ai.ID)
+	if len(jobs) != 1 || jobs[0].PackageID != "spk_dep" || jobs[0].State != routing.StorageJobRunning {
+		t.Fatalf("jobs = %+v, want only the running dependant", jobs)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	want := []AgentDependencyRef{{Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version, Variant: sh.Variant, Digest: catalogPackageDigest(sh.Files)}}
+	if got := doc.Target.Copies[0].Dependencies; !reflect.DeepEqual(got, want) {
+		t.Fatalf("entry dependencies = %+v, want %+v", got, want)
 	}
 }
 
