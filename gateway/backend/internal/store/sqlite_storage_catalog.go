@@ -272,6 +272,11 @@ func (s *SQLStore) SetStoragePackageDeps(ctx context.Context, packageID string, 
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		// The foreign keys are deferred (Postgres checks them here): a package
+		// deleted since the checks above is a dependency that does not exist.
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.ErrStoragePackageNotFound
+		}
 		return fmt.Errorf("commit storage package deps: %w", err)
 	}
 	return nil

@@ -77,6 +77,12 @@ type StoragePackageDTO struct {
 	Entrypoints   []string  `json:"entrypoints"`
 	Network       bool      `json:"network"`
 	CreatedAt     time.Time `json:"created_at"`
+	// Shared marks a shared package. Dependencies are the ids of the shared
+	// packages this package depends on, Dependants the ids of the packages
+	// depending on this shared package; both sorted, never null.
+	Shared       bool     `json:"shared"`
+	Dependencies []string `json:"dependencies"`
+	Dependants   []string `json:"dependants"`
 }
 
 // StorageCatalogDTO is a storage server's catalog and its live status.
@@ -139,8 +145,19 @@ func (s *Service) StorageCatalog(ctx context.Context, principal auth.Token, serv
 	if !canManage {
 		out.Status.HFTokenConfigured = false
 	}
+	dependants := map[string][]string{}
 	for _, p := range pkgs {
-		out.Packages = append(out.Packages, storagePackageDTO(p))
+		for _, dep := range p.Deps {
+			dependants[dep] = append(dependants[dep], p.ID)
+		}
+	}
+	for _, p := range pkgs {
+		dto := storagePackageDTO(p)
+		dto.Dependants = routing.CleanStorageDepIDs(dependants[p.ID])
+		if dto.Dependants == nil {
+			dto.Dependants = []string{}
+		}
+		out.Packages = append(out.Packages, dto)
 	}
 	return out, nil
 }
@@ -151,6 +168,7 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 		Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Source: p.Source, HFRepo: p.HFRepo, HFRevision: p.HFRevision,
 		State: p.State, Error: p.Error, SizeBytes: p.SizeBytes, UnpackedBytes: p.UnpackedBytes,
 		Files: make([]StoragePackageFileDTO, 0, len(p.Files)), CreatedAt: p.CreatedAt,
+		Shared: p.Shared, Dependencies: append([]string{}, p.Deps...), Dependants: []string{},
 	}
 	for _, f := range p.Files {
 		dto.Files = append(dto.Files, StoragePackageFileDTO{RelPath: f.RelPath, SizeBytes: f.Size, SHA256: f.SHA256})
@@ -213,6 +231,17 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	prev, ok := storageDeletePreviousState(pkg)
 	if !ok {
 		return StorageJobDTO{}, touched, ErrStoragePackageBusy
+	}
+	// A shared package other packages depend on stays until they are gone
+	// (checked before anything is cancelled or changed).
+	if pkg.Shared {
+		dependants, err := s.routes.StoragePackageDependants(ctx, pkg.ID)
+		if err != nil {
+			return StorageJobDTO{}, touched, err
+		}
+		if len(dependants) > 0 {
+			return StorageJobDTO{}, touched, routing.ErrStoragePackageHasDependants
+		}
 	}
 	// Any other active job on the package (another delete, an upload) makes
 	// it busy, whatever its state: checked first, so a refused delete cancels

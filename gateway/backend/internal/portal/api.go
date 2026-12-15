@@ -49,6 +49,7 @@ type API interface {
 	StorageVisibleServerIDs(context.Context, auth.Token) (map[string]bool, error)
 	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	SetStoragePackageDependencies(context.Context, auth.Token, string, string, []string) (StoragePackageDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	CancelStorageJob(context.Context, auth.Token, string) error

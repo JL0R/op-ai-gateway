@@ -3120,7 +3120,8 @@ paths:
         (upload or huggingface), hf_repo, hf_revision, state (ingesting, ready,
         failed, deleting, missing), error, size_bytes, unpacked_bytes, files
         (rel_path, size_bytes, sha256), entry_count, platform, install_script,
-        entrypoints, network and created_at; platform (empty for a legacy
+        entrypoints, network, shared, dependencies, dependants (arrays of
+        package ids) and created_at; platform (empty for a legacy
         binary and a model), install_script (boolean), entrypoints (always an
         array) and network come from the archive's op-package.json. status is
         {effective, declared, binaries_dir, models_dir, listening, tls,
@@ -3146,10 +3147,35 @@ paths:
         removed at once; any other removable package becomes deleting behind a
         storage_delete job the agent carries out. 403 storage.manage_forbidden
         for a viewer, 404 storage.package_not_found, 409 storage.package_busy
-        while a job runs on the package.
+        while a job runs on the package, 409 storage.package_in_use for a
+        shared package other packages still depend on.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/dependencies:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the shared packages a package depends on
+      description: >
+        Body {dependencies: [package id]}, the complete set (empty clears it;
+        repeats collapse). Every entry must be a ready shared package of the
+        same storage server and kind, and of the same platform when both
+        packages state one; a shared package depends on nothing, else 400
+        storage.invalid_dependency. Answers 200 with the package (shared,
+        dependencies, dependants). 403 storage.manage_forbidden for a viewer,
+        404 storage.package_not_found (also an unknown dependency), 409
+        storage.package_busy while the package is ingesting or deleting.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
@@ -3358,7 +3384,8 @@ paths:
       summary: Start a chunked upload into a storage server
       description: >
         Body {kind (binary or model), category, name, version, variant, platform, archive_format
-        (zip or tar.gz, binaries only), files: [{rel_path, size,
+        (zip or tar.gz, binaries only), shared (optional boolean: a shared
+        package, never changed afterwards), files: [{rel_path, size,
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
@@ -3493,7 +3520,7 @@ paths:
       tags: [portal]
       summary: Import chosen files of a ready Hugging Face listing as a model
       description: >
-        Body {request_id, category, name, version, variant, paths} (at most 4 MiB; 1 to 2000
+        Body {request_id, category, name, version, variant, paths, shared (optional boolean)} (at most 4 MiB; 1 to 2000
         paths of the listing, each keeping its repository path as rel_path).
         Answers 201 with the hf_import job, queued until the server is below
         its import cap. 400 storage.hf_import_invalid, 409 storage.agent_too_old,

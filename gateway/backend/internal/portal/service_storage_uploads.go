@@ -104,14 +104,16 @@ func storageUploadInvalid(format string, args ...any) error {
 // needs a version. Platform is a binary's optional target platform; a
 // descriptor's platform overrides it when the upload finishes.
 type CreateStorageUploadRequest struct {
-	Kind          string              `json:"kind"`
-	Category      string              `json:"category"`
-	Name          string              `json:"name"`
-	Version       string              `json:"version"`
-	Variant       string              `json:"variant"`
-	Platform      string              `json:"platform"`
-	ArchiveFormat string              `json:"archive_format"`
-	Files         []UploadFileRequest `json:"files"`
+	Kind          string `json:"kind"`
+	Category      string `json:"category"`
+	Name          string `json:"name"`
+	Version       string `json:"version"`
+	Variant       string `json:"variant"`
+	Platform      string `json:"platform"`
+	ArchiveFormat string `json:"archive_format"`
+	// Shared makes the package a shared package other packages can depend on.
+	Shared bool                `json:"shared"`
+	Files  []UploadFileRequest `json:"files"`
 }
 
 // UploadFileRequest is one file of an upload. ExpectedSHA256 is optional (64
@@ -177,7 +179,7 @@ func storageArchiveExt(format string) string {
 // binary's single file named <version><ext> by the server. Kind, names,
 // files, sizes and hashes follow the agent's own validation exactly.
 func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUploadRequest, error) {
-	out := CreateStorageUploadRequest{Kind: req.Kind, Category: req.Category, Name: req.Name, Version: req.Version, Variant: req.Variant, Platform: req.Platform, ArchiveFormat: req.ArchiveFormat}
+	out := CreateStorageUploadRequest{Kind: req.Kind, Category: req.Category, Name: req.Name, Version: req.Version, Variant: req.Variant, Platform: req.Platform, ArchiveFormat: req.ArchiveFormat, Shared: req.Shared}
 	if !routing.ValidStorageSegment(req.Name) {
 		return out, storageUploadInvalid("name must be a safe segment")
 	}
@@ -380,12 +382,12 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	pkg := routing.StoragePackage{
 		ID: "spk_" + compactRandomHex(16), ServerID: srv.ID, Kind: up.Kind, Category: up.Category,
 		Name: up.Name, Version: up.Version, Variant: up.Variant, Platform: up.Platform, ArchiveFormat: up.ArchiveFormat,
-		Source: routing.StorageSourceUpload, State: routing.StoragePackageIngesting,
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageIngesting, Shared: up.Shared,
 		CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
-		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)),
+		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)), Shared: pkg.Shared,
 	}
 	for _, f := range up.Files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size})

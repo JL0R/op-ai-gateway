@@ -586,6 +586,12 @@ func cachedStorageCap(ctx context.Context, cache map[string]int, id string, read
 // copy, its target) is below its cap, and counts it as running. A job
 // cancelled or started meanwhile is skipped (not started, no error).
 func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJob, st *storageStartState) (bool, error) {
+	if j.Kind == routing.StorageJobCopy {
+		ready, err := s.copyDependenciesReady(ctx, j)
+		if err != nil || !ready {
+			return false, err
+		}
+	}
 	srcLimit, err := cachedStorageCap(ctx, st.srcCaps, j.SourceServerID, s.storageImportCap)
 	if err != nil {
 		return false, err
@@ -618,6 +624,45 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 		st.tgtRunning[j.TargetServerID]++
 	}
 	return true, nil
+}
+
+// copyDependenciesReady reports whether a queued copy may start: every copy
+// job that installs one of its dependencies (snapshot DependencyJobs) is done.
+// While one is still queued or running the copy waits (false, nil). When one
+// failed, was cancelled or is gone, the copy fails with
+// copy.dependency_failed and is not started (false, nil). Call with catalogMu
+// held.
+func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
+	snap, ok := parseStorageSnapshot(j)
+	if !ok || len(snap.DependencyJobs) == 0 {
+		return true, nil
+	}
+	waiting := false
+	for _, id := range snap.DependencyJobs {
+		dep, err := s.routes.StorageJob(ctx, id)
+		switch {
+		case errors.Is(err, routing.ErrStorageJobNotFound):
+			return false, s.failDependantCopy(ctx, j)
+		case err != nil:
+			return false, err
+		case dep.State == routing.StorageJobDone:
+		case routing.IsTerminalStorageJobState(dep.State):
+			return false, s.failDependantCopy(ctx, j)
+		default:
+			waiting = true
+		}
+	}
+	return !waiting, nil
+}
+
+// failDependantCopy finishes the queued copy j as failed with
+// copy.dependency_failed (a job finished meanwhile is left alone).
+func (s *Service) failDependantCopy(ctx context.Context, j routing.StorageJob) error {
+	err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobFailed, s.clock().UTC(), CopyReasonDependencyFailed, "a shared package this package depends on could not be installed", "")
+	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+		return err
+	}
+	return nil
 }
 
 // releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server

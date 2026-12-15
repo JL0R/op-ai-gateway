@@ -170,6 +170,8 @@ type CreateHFImportRequest struct {
 	Version   string   `json:"version"`
 	Variant   string   `json:"variant"`
 	Paths     []string `json:"paths"`
+	// Shared makes the imported model a shared package.
+	Shared bool `json:"shared"`
 }
 
 // hfListing is one cached list request and, once the agent answered, its
@@ -618,11 +620,11 @@ func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportReques
 	pkg := routing.StoragePackage{
 		ID: "spk_" + compactRandomHex(16), ServerID: serverID, Kind: routing.StorageKindModel, Category: req.Category,
 		Name: req.Name, Version: version, Variant: req.Variant, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
-		State: routing.StoragePackageIngesting, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
+		State: routing.StoragePackageIngesting, Shared: req.Shared, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant,
-		Files: make([]StorageSnapshotFile, 0, len(files)), HFRepo: listing.repo, HFCommit: listing.commit, HFFiles: files,
+		Files: make([]StorageSnapshotFile, 0, len(files)), HFRepo: listing.repo, HFCommit: listing.commit, HFFiles: files, Shared: pkg.Shared,
 	}
 	for _, f := range files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, HFPath: f.Path})

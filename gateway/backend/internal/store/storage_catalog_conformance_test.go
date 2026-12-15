@@ -742,8 +742,8 @@ func TestDeletingSharedWithDependantFails(t *testing.T) {
 		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_cudart"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.DeleteStoragePackage(ctx, "pkg_cudart"); err == nil {
-			t.Fatal("deleting a shared package with a dependant succeeded, want an error")
+		if err := s.DeleteStoragePackage(ctx, "pkg_cudart"); !errors.Is(err, routing.ErrStoragePackageHasDependants) {
+			t.Fatalf("deleting a shared package with a dependant = %v, want ErrStoragePackageHasDependants", err)
 		}
 		if _, err := s.StoragePackage(ctx, "pkg_cudart"); err != nil {
 			t.Errorf("shared package gone after the refused delete: %v", err)

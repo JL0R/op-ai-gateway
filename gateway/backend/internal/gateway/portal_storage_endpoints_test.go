@@ -525,3 +525,49 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 		t.Fatalf("dual server-scope jobs = %+v, want the incoming copy, reduced", aiScope.Data)
 	}
 }
+
+func TestStorageDependenciesEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_dep", routing.StoragePackageReady)
+	now := time.Now().UTC()
+	if err := env.srv.Routes.CreateStoragePackage(context.Background(), routing.StoragePackage{
+		ID: "spk_sh", ServerID: env.storageServer, Kind: routing.StorageKindModel, Category: "chat", Name: "mmproj", Shared: true,
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: now, UpdatedAt: now,
+		Files: []routing.StoragePackageFile{{RelPath: "p.gguf", Size: 4}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.pkg(t, "spk_plain", routing.StoragePackageReady)
+	base := "/api/portal/storage-servers/" + env.storageServer + "/packages/"
+
+	var dto portal.StoragePackageDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_sh"}}, http.StatusOK, &dto)
+	if len(dto.Dependencies) != 1 || dto.Dependencies[0] != "spk_sh" {
+		t.Fatalf("dto = %+v", dto)
+	}
+	var cat portal.StorageCatalogDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base[:len(base)-1], nil, http.StatusOK, &cat)
+	for _, p := range cat.Packages {
+		if p.ID == "spk_sh" && (!p.Shared || len(p.Dependants) != 1) {
+			t.Fatalf("shared dto = %+v", p)
+		}
+	}
+	// Refusals: not shared (400), unknown (404), viewer (403), method (405).
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_plain"}}, http.StatusBadRequest, &errBody)
+	if errBody.Error.Code != "storage.invalid_dependency" {
+		t.Fatalf("code = %q", errBody.Error.Code)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_nope"}}, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{}}, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_dep/dependencies", nil, http.StatusMethodNotAllowed, nil)
+	// Deleting the shared package while a dependant exists is a conflict.
+	doGroupReq(t, env.srv, env.owner, http.MethodDelete, base+"spk_sh", nil, http.StatusConflict, &errBody)
+	if errBody.Error.Code != "storage.package_in_use" {
+		t.Fatalf("delete code = %q", errBody.Error.Code)
+	}
+}

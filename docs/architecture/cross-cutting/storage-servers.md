@@ -595,6 +595,9 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   legacy package, which would offer a script package as a plain archive past the script and
   platform gates (a newer storage agent's descriptor this gateway does not understand, for
   example).
+- `PUT /api/portal/storage-servers/{id}/packages/{pkg}/dependencies` replaces the shared
+  packages a package depends on ([§7.1](#71-shared-packages)). Each package of the catalog also
+  carries `shared`, `dependencies` and `dependants` (always arrays).
 - `DELETE /api/portal/storage-servers/{id}/packages/{pkg}` answers the delete job.
   A `ready`, `missing` or orphaned (`ingesting` or `deleting` with no queued or
   running job behind it, [§12](#12-ingest-jobs-progress-and-history)) package becomes `deleting` behind a
@@ -602,8 +605,36 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   removes exactly the files of its manifest and then the empty directories above
   them, and the outcome removes the row. A `failed` package with nothing on disk
   is removed at once (a finished job is kept as the audit trail). A package with
-  any queued or running job other than a copy is `409 storage.package_busy`; a delete
+  any queued or running job other than a copy is `409 storage.package_busy`, a shared package with
+  dependants `409 storage.package_in_use`; a delete
   cancels the package's queued and running copies first (`copy.package_deleted`).
+
+### 7.1 Shared packages
+
+A **shared package** is an ordinary catalog entry (`kind` stays `binary` or `model`) marked
+`shared`: a runtime library every CUDA build needs, a model's projector. The marker is set only
+when the package is created (`shared: true` in an upload or a Hugging Face import request) and
+never changes afterwards. A shared package is **immutable**: its key (kind, category, name,
+version, variant, platform) is never replaced while the package exists in any state but `failed`
+(the same `409 storage.package_exists` as every key); new content is a new version.
+
+A package lists the shared packages it depends on (`dependencies`, ids, sorted); a shared
+package lists its `dependants`. `PUT /api/portal/storage-servers/{id}/packages/{pkg}/dependencies`
+with `{"dependencies":[ids]}` replaces the set (manage gate, answers the package). Every entry
+must be a **ready shared package of the same storage server and kind**, and of the same platform
+when both packages state one; a shared package depends on nothing. Anything else is `400
+storage.invalid_dependency` (the message names the reason); an unknown package or dependency is
+`404 storage.package_not_found`; a package being ingested or deleted is `409
+storage.package_busy`. A refused call changes nothing.
+
+Deleting a shared package that still has dependants is `409 storage.package_in_use`, checked
+before anything is cancelled or marked. Deleting a dependant drops its dependency rows; deleting
+a whole server removes both sides together.
+
+Copying a shared package, or a package with dependencies, needs an agent that declares
+`storage_shared_packages` (`copy.agent_too_old` otherwise, also when the agent withdraws it
+while the job waits) and a **native** target: a WSL target gets no shared packages
+(`copy.dependencies_unsupported`). The copy semantics are in [§16.1](#161-creating-copies).
 
 ## 8. The transfer document and reports
 
@@ -1110,7 +1141,8 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.kind_not_configured` | It has no **native** install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model); a WSL target needs it too, because a WSL copy stages natively |
 | `copy.helper_unavailable` | A WSL target whose helper is not `ok`, unless the distro is `stopped` and its last check of the running distro was `ok` |
 | `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script) |
-| `copy.agent_too_old` | A package that lands at a path an older agent cannot represent or check (a non-empty variant, a model with a version, or a binary whose platform did not come from a descriptor) onto an agent that does not declare `storage_versions`; checked before the platform; a legacy package (all three empty) is never refused with it |
+| `copy.agent_too_old` | A package that lands at a path an older agent cannot represent or check (a non-empty variant, a model with a version, or a binary whose platform did not come from a descriptor) onto an agent that does not declare `storage_versions`; checked before the platform; a legacy package (all three empty) is never refused with it. A shared package, or one with dependencies, onto an agent that does not declare `storage_shared_packages` is refused with the same code, checked before the versions rule |
+| `copy.dependencies_unsupported` | A shared package, or a package with dependencies, onto a WSL target ([§7.1](#71-shared-packages)); checked right after the helper check |
 | `copy.platform_mismatch` | A binary whose platform (the descriptor's, else the package's own `platform` column) is not the target's; a binary without a descriptor into a WSL target |
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
 | `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest |
@@ -1156,6 +1188,20 @@ script package) or `install_wsl_targets` (for a WSL target) fails the job perman
 `copy.scripts_unsupported` or `copy.target_not_configured`. Creating the job first runs the storage policy pass
 ([§16.6](#166-the-netbird-path)) and then releases the queued jobs of the source and every
 target.
+
+**Dependencies.** A package with dependencies is copied together with the shared packages it
+needs. For each dependency the target's installed inventory is read like the verdict above: one
+already installed there (same coordinates **and** digest) needs nothing; a queued or running copy
+of it onto the same target is waited for (no second job); any other gets a copy job of its own,
+created **before** the dependant's in the same request and judged like a direct copy (a
+dependency the target cannot take refuses the dependant with that dependency's reason code, and a
+different package at the dependency's coordinates is `copy.collision`). The dependant's job keeps
+the dependency package ids and the ids of the jobs it waits for in its snapshot, and its agent
+entry lists the ids (`dependencies`); a shared package's entry carries `shared: true`. The
+dependant is **not started** until every such job is `done`; when one ends `failed` or
+`cancelled` (or its record is gone) the dependant fails with `copy.dependency_failed`, in the
+release pass that every outcome, cancel and sweeper tick runs. The agent admits the dependant
+only once the records of its dependencies exist as well.
 
 ### 16.2 Queueing, grants and expiry
 
@@ -2197,7 +2243,11 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
 | `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
-| `copy.target_not_configured`, `copy.scripts_unsupported`, `copy.agent_too_old` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy), `install_scripts` (a script package) or `storage_versions` (a versioned, variant or platform package) while the copy ran ([§16.1](#161-creating-copies)) |
+| `copy.target_not_configured`, `copy.scripts_unsupported`, `copy.agent_too_old` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy), `install_scripts` (a script package), `storage_versions` (a versioned, variant or platform package) or `storage_shared_packages` (a shared package or a dependant) while the copy ran ([§16.1](#161-creating-copies)) |
+| `copy.dependencies_unsupported` | verdict | A shared package or a dependant onto a WSL target ([§7.1](#71-shared-packages)) |
+| `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
+| `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
+| `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, or a shared package given dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |

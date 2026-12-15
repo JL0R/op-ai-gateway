@@ -85,6 +85,13 @@ const AgentFeatureMirrorSync = "mirror_sync"
 // a legacy package stays deliverable to every agent.
 const AgentFeatureStorageVersions = "storage_versions"
 
+// AgentFeatureSharedPackages is the feature an agent declares (since agent
+// 0.34.0) when it installs shared packages below its shared directory and
+// admits a package only once the shared packages it depends on are installed.
+// A copy of a shared package or of a package with dependencies goes only to an
+// agent that declares it (copy.agent_too_old otherwise).
+const AgentFeatureSharedPackages = "storage_shared_packages"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -216,6 +223,9 @@ type AgentCopyJobDTO struct {
 	// host, "wsl:<distro>" for one of its WSL install roots (only for an
 	// agent that declares AgentFeatureInstallWSLTargets).
 	Target string `json:"target,omitempty"`
+	// Dependencies are the ids of the shared packages the package depends on;
+	// the agent admits the copy only once each has an installed record.
+	Dependencies []string `json:"dependencies,omitempty"`
 }
 
 // AgentSourceEndpointDTO is where the storage server's listener is reached.
@@ -237,6 +247,9 @@ type AgentPackageSpecDTO struct {
 	Platform      string             `json:"platform"`
 	ArchiveFormat string             `json:"archive_format"`
 	Files         []AgentFileSpecDTO `json:"files"`
+	// Shared marks a shared package: an agent installs it below its shared
+	// directory.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // AgentFileSpecDTO is one file of a package.
@@ -377,6 +390,18 @@ type StorageJobSnapshot struct {
 	// the target agent still declares it. Additive; absent on every other
 	// job.
 	NeedsStorageVersions bool `json:"needs_storage_versions,omitempty"`
+	// Shared marks the package as a shared package (also on its upload or
+	// import). NeedsSharedPackages marks a copy of a shared package or of one
+	// with dependencies (needsSharedPackages): delivery checks that the target
+	// agent still declares storage_shared_packages. Dependencies are the ids of
+	// the shared packages a copy's package depends on, DependencyJobs the copy
+	// jobs onto the same target that install the missing ones: the copy starts
+	// only once they are done and fails with copy.dependency_failed when one
+	// is not. Additive; absent on every other job.
+	Shared              bool     `json:"shared,omitempty"`
+	NeedsSharedPackages bool     `json:"needs_shared_packages,omitempty"`
+	Dependencies        []string `json:"dependencies,omitempty"`
+	DependencyJobs      []string `json:"dependency_jobs,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -737,7 +762,7 @@ func packageSpecOf(job routing.StorageJob, snap StorageJobSnapshot) AgentPackage
 	return AgentPackageSpecDTO{
 		ID: id, Kind: snap.Kind, Category: snap.Category, Name: snap.Name,
 		Version: snap.Version, Variant: snap.Variant, Platform: snap.Platform,
-		ArchiveFormat: snap.ArchiveFormat, Files: files,
+		ArchiveFormat: snap.ArchiveFormat, Files: files, Shared: snap.Shared,
 	}
 }
 
