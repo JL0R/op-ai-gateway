@@ -440,6 +440,11 @@ const (
 	defaultApplicationTimeoutMS          = 30000
 	defaultApplicationAffinityTTLSeconds = 1800
 	defaultApplicationHealthCheckPath    = "/v1/health"
+	// defaultOllamaHealthCheckPath is an Ollama application's health path
+	// default: Ollama answers /v1/health with 404 and /api/version with 200,
+	// loaded model or not (migration 138 moves stored Ollama rows still on
+	// /v1/health to it).
+	defaultOllamaHealthCheckPath = "/api/version"
 	// defaultServerAgentTimeoutMS is the TimeoutMS default for
 	// routing.ProviderServerAgent applications. For a non-streaming request
 	// Application.TimeoutMS is a TOTAL request deadline: it starts when the
@@ -763,7 +768,7 @@ func (s *Service) CreateApplication(ctx context.Context, principal auth.Token, s
 	if err := validateApplicationTuning(req.Priority, req.Weight, req.TimeoutMS, req.AffinityTTLSeconds, req.AdmissionQueueTimeoutSeconds); err != nil {
 		return ApplicationDTO{}, err
 	}
-	healthCheckPath, err := normalizeApplicationHealthCheckPath(req.HealthCheckPath)
+	healthCheckPath, err := normalizeApplicationHealthCheckPath(req.HealthCheckPath, appType)
 	if err != nil {
 		return ApplicationDTO{}, err
 	}
@@ -1038,7 +1043,11 @@ func (s *Service) UpdateApplication(ctx context.Context, principal auth.Token, a
 		return ApplicationDTO{}, ErrApplicationTuningInvalid
 	}
 	if req.HealthCheckPath != nil {
-		healthCheckPath, err = normalizeApplicationHealthCheckPath(*req.HealthCheckPath)
+		effectiveType := app.Type
+		if req.Type != nil {
+			effectiveType = appType
+		}
+		healthCheckPath, err = normalizeApplicationHealthCheckPath(*req.HealthCheckPath, effectiveType)
 		if err != nil {
 			return ApplicationDTO{}, err
 		}
@@ -1712,16 +1721,27 @@ func normalizeLoadedModelsFormat(format string) string {
 }
 
 // normalizeApplicationHealthCheckPath trims the raw path, defaults an empty
-// value to "/v1/health", and requires an absolute path (must start with "/").
-func normalizeApplicationHealthCheckPath(raw string) (string, error) {
+// value to the default of appType (defaultHealthCheckPathFor), and requires an
+// absolute path (must start with "/").
+func normalizeApplicationHealthCheckPath(raw, appType string) (string, error) {
 	path := strings.TrimSpace(raw)
 	if path == "" {
-		return defaultApplicationHealthCheckPath, nil
+		return defaultHealthCheckPathFor(appType), nil
 	}
 	if !strings.HasPrefix(path, "/") {
 		return "", ErrApplicationHealthPathInvalid
 	}
 	return path, nil
+}
+
+// defaultHealthCheckPathFor is the health path an application of appType gets
+// when none is sent: /api/version for Ollama, which answers the stock
+// /v1/health with 404, and /v1/health for every other type.
+func defaultHealthCheckPathFor(appType string) string {
+	if appType == routing.ProviderOllama {
+		return defaultOllamaHealthCheckPath
+	}
+	return defaultApplicationHealthCheckPath
 }
 
 // normalizeHealthCheckMode trims the raw mode, defaults an empty value to the

@@ -329,13 +329,28 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       const modeField = screen.getByRole('combobox', { name: t.applicationHealthMode });
       // The selected value shows as the combobox's rendered option text.
       expect(modeField).toHaveTextContent(t.applicationHealthModePath);
+      // The form opens on ollama, whose path is /api/version: Ollama answers
+      // the stock /v1/health with 404.
       const pathField = screen.getByLabelText(t.applicationHealthPath) as HTMLInputElement;
-      expect(pathField.value).toBe('/v1/health');
+      expect(pathField.value).toBe('/api/version');
 
       // In the mask, the submit button carries the same "create" label.
       fireEvent.click(screen.getByRole('button', { name: t.applicationCreate }));
       await waitFor(() => expect(created).toHaveLength(1));
       expect(created[0].health_check_mode).toBe('health_path');
+      expect(created[0].health_check_path).toBe('/api/version');
+    });
+
+    it('moves an untouched ollama health path to the stock path on a switch to vllm', async () => {
+      const { created } = renderSection();
+      openCreate();
+      await selectType('vllm');
+      expect((screen.getByLabelText(t.applicationHealthPath) as HTMLInputElement).value).toBe(
+        '/v1/health',
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: t.applicationCreate }));
+      await waitFor(() => expect(created).toHaveLength(1));
       expect(created[0].health_check_path).toBe('/v1/health');
     });
 
