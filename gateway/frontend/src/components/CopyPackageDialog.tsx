@@ -165,6 +165,8 @@ export function CopyPackageDialog({
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
       <DialogTitle>
         {t.copyDialogTitle}: {pkg.name}
+        {pkg.version ? ` ${pkg.version}` : ''}
+        {pkg.variant ? ` (${pkg.variant})` : ''}
       </DialogTitle>
       <DialogContent>
         {error && (

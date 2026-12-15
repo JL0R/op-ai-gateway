@@ -20,6 +20,7 @@ const STATUS: StorageAgentStatus = {
   listen_port: 9000,
   max_concurrent_transfers: 2,
   max_transfer_mbps: 0,
+  versions: true,
 };
 
 function json(body: unknown, status = 200) {
@@ -83,7 +84,9 @@ describe('StorageUploadDialog', () => {
     expect(startBtn()).toBeDisabled();
     pick([new File(['abc'], 'llama-b6100-bin-ubuntu-x64.zip')]);
     expect(screen.getByLabelText(t.storageUploadName)).toHaveValue('llama');
-    expect(screen.getByLabelText(/Version/)).toHaveValue('b6100-bin-ubuntu-x64');
+    expect(screen.getByLabelText(/Version/)).toHaveValue('b6100');
+    expect(screen.getByLabelText(t.storageUploadVariant)).toHaveValue('');
+    expect(screen.getByLabelText(t.storageUploadPlatform)).toHaveTextContent('linux-x86_64');
     fireEvent.change(screen.getByLabelText(t.storageUploadName), {
       target: { value: 'llama.cpp' },
     });
@@ -93,7 +96,9 @@ describe('StorageUploadDialog', () => {
       kind: 'binary',
       category: '',
       name: 'llama.cpp',
-      version: 'b6100-bin-ubuntu-x64',
+      version: 'b6100',
+      variant: '',
+      platform: 'linux-x86_64',
       archive_format: 'zip',
       files: [{ rel_path: 'llama-b6100-bin-ubuntu-x64.zip', size: 3, expected_sha256: '' }],
     });
@@ -130,6 +135,8 @@ describe('StorageUploadDialog', () => {
       category: 'chat',
       name: 'qwen',
       version: '',
+      variant: '',
+      platform: '',
       archive_format: '',
       files: [
         { rel_path: 'a.gguf', size: 5, expected_sha256: '' },
@@ -291,5 +298,79 @@ describe('StorageUploadDialog', () => {
     await waitFor(() => expect(screen.queryByText(t.storageUploadDone)).toBeNull());
     expect(screen.getByLabelText(t.storageUploadName)).toHaveValue('');
     expect(screen.getByTestId('storage-upload-file-input')).toBeInTheDocument();
+  });
+
+  it('prefills the variant of a llama.cpp build and sends it', async () => {
+    setup();
+    pick([new File(['abc'], 'llama-b13335-bin-win-cuda-12.4-x64.zip')]);
+    expect(screen.getByLabelText(/Version/)).toHaveValue('b13335');
+    expect(screen.getByLabelText(t.storageUploadVariant)).toHaveValue('cuda-12.4');
+    expect(screen.getByLabelText(t.storageUploadPlatform)).toHaveTextContent('windows-x86_64');
+  });
+
+  it('disables a model variant until a version is typed', async () => {
+    const fetcher = vi.fn(async (_u: unknown, init?: RequestInit) =>
+      !init?.method
+        ? json({
+            state: 'receiving',
+            files: [{ rel_path: 'a.gguf', received_bytes: 0, complete: false }],
+          })
+        : json({ received_bytes: 3, complete: true }),
+    ) as unknown as typeof fetch;
+    const { createStorageUpload, onDone } = setup({ ...STATUS, binaries_dir: false }, fetcher);
+    const variant = screen.getByLabelText(t.storageUploadVariant);
+    expect(variant).toBeDisabled();
+    // A model has no platform.
+    expect(screen.queryByLabelText(t.storageUploadPlatform)).toBeNull();
+    fireEvent.change(screen.getByLabelText(t.storageUploadName), { target: { value: 'qwen' } });
+    fireEvent.change(screen.getByLabelText(/Version/), { target: { value: 'r1' } });
+    expect(screen.getByLabelText(t.storageUploadVariant)).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(t.storageUploadVariant), { target: { value: 'Q8_0' } });
+    pick([new File(['abc'], 'a.gguf')]);
+    fireEvent.click(startBtn());
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(createStorageUpload).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ kind: 'model', version: 'r1', variant: 'Q8_0', platform: '' }),
+    );
+  });
+
+  it('clears the model variant when the version is emptied again', () => {
+    setup({ ...STATUS, binaries_dir: false });
+    fireEvent.change(screen.getByLabelText(/Version/), { target: { value: 'r1' } });
+    fireEvent.change(screen.getByLabelText(t.storageUploadVariant), { target: { value: 'Q8_0' } });
+    fireEvent.change(screen.getByLabelText(/Version/), { target: { value: '' } });
+    expect(screen.getByLabelText(t.storageUploadVariant)).toHaveValue('');
+    expect(screen.getByLabelText(t.storageUploadVariant)).toBeDisabled();
+  });
+
+  it('hides version, variant and platform for a model on a server without version support', () => {
+    setup({ ...STATUS, versions: false, binaries_dir: false });
+    expect(screen.queryByLabelText(/Version/)).toBeNull();
+    expect(screen.queryByLabelText(t.storageUploadVariant)).toBeNull();
+    expect(screen.queryByLabelText(t.storageUploadPlatform)).toBeNull();
+  });
+
+  it('keeps the binary version but hides variant and platform without version support', async () => {
+    const fetcher = vi.fn(async (_u: unknown, init?: RequestInit) =>
+      !init?.method
+        ? json({
+            state: 'receiving',
+            files: [{ rel_path: 'x', received_bytes: 0, complete: false }],
+          })
+        : json({ received_bytes: 3, complete: true }),
+    ) as unknown as typeof fetch;
+    const { createStorageUpload, onDone } = setup({ ...STATUS, versions: false }, fetcher);
+    pick([new File(['abc'], 'llama-b13335-bin-win-cuda-12.4-x64.zip')]);
+    expect(screen.queryByLabelText(t.storageUploadVariant)).toBeNull();
+    expect(screen.queryByLabelText(t.storageUploadPlatform)).toBeNull();
+    // The old split: nothing but the version separates two builds.
+    expect(screen.getByLabelText(/Version/)).toHaveValue('b13335-bin-win-cuda-12.4-x64');
+    fireEvent.click(startBtn());
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(createStorageUpload).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ variant: '', platform: '' }),
+    );
   });
 });

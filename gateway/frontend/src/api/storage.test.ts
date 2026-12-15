@@ -22,13 +22,22 @@ describe('storage routes', () => {
       category: 'chat',
       name: 'm',
       version: '',
+      variant: '',
+      platform: '',
       archive_format: '',
       files: [],
     });
     await api.getStorageUploadStatus('s1', 'j1');
     await api.requestHFListing('s1', { repo: 'a/b', revision: 'main' });
     await api.getHFListing('s1', 'r1');
-    await api.createHFImport('s1', { request_id: 'r1', category: 'chat', name: 'm', paths: ['a'] });
+    await api.createHFImport('s1', {
+      request_id: 'r1',
+      category: 'chat',
+      name: 'm',
+      version: '',
+      variant: '',
+      paths: ['a'],
+    });
     expect(await api.listStorageJobs('s1', { active: true, limit: 5 })).toEqual([]);
     await api.listStorageJobs('s1');
     const calls = fetcher.mock.calls.map((c) => [c[1].method ?? 'GET', c[0]]);

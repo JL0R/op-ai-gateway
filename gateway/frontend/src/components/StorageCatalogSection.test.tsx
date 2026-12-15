@@ -19,6 +19,7 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     category: 'chat',
     name: 'qwen',
     version: '',
+    variant: '',
     archive_format: '',
     source: 'upload',
     hf_repo: '',
@@ -53,6 +54,7 @@ function catalog(over: Partial<StorageCatalog> = {}): StorageCatalog {
       listen_port: 1,
       max_concurrent_transfers: 1,
       max_transfer_mbps: 0,
+      versions: true,
     },
     ...over,
   };
@@ -118,6 +120,65 @@ describe('StorageCatalogSection', () => {
     expect(screen.getByText(`Hugging Face o/bge@${'a'.repeat(12)}`)).toBeInTheDocument();
     expect(screen.getAllByText(t.storageSourceUpload).length).toBeGreaterThan(0);
     expect(screen.getAllByText('2.00 KiB').length).toBeGreaterThan(0);
+  });
+
+  it('lists two variants of one version next to each other, sorted by name, version and variant', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({
+            id: 'b3',
+            kind: 'binary',
+            category: '',
+            name: 'llama',
+            version: 'b2',
+            variant: 'vulkan',
+            platform: 'linux-x86_64',
+          }),
+          pkg({
+            id: 'b2',
+            kind: 'binary',
+            category: '',
+            name: 'llama',
+            version: 'b2',
+            variant: 'cuda-12.4',
+            platform: 'windows-x86_64',
+          }),
+          pkg({
+            id: 'b1',
+            kind: 'binary',
+            category: '',
+            name: 'llama',
+            version: 'b10',
+            variant: 'cpu',
+          }),
+          pkg({ id: 'b0', kind: 'binary', category: '', name: 'bark', version: 'v1' }),
+        ],
+      }),
+    );
+    const table = await screen.findByRole('table', { name: t.storageCatalogBinaries });
+    expect(
+      within(table).getByRole('columnheader', { name: t.storageColVariant }),
+    ).toBeInTheDocument();
+    const rows = within(table).getAllByRole('row').slice(1);
+    const text = rows.map((r) => r.textContent ?? '');
+    expect(text).toHaveLength(4);
+    expect(text[0]).toContain('bark');
+    expect(text[1]).toContain('b2');
+    expect(text[1]).toContain('cuda-12.4');
+    expect(text[2]).toContain('b2');
+    expect(text[2]).toContain('vulkan');
+    expect(text[3]).toContain('b10');
+    expect(text[3]).toContain('cpu');
+  });
+
+  it('shows the version and variant of a model', async () => {
+    renderIt(catalog({ packages: [pkg({ version: 'r1', variant: 'Q8_0' })] }));
+    const table = await screen.findByRole('table', {
+      name: `${t.storageCatalogModels}: ${t.storageCategoryChat}`,
+    });
+    expect(within(table).getByText('Q8_0')).toBeInTheDocument();
+    expect(within(table).getByText('r1')).toBeInTheDocument();
   });
 
   it('shows the platform and a Script badge for a descriptor package, and Platform unknown for a legacy one', async () => {

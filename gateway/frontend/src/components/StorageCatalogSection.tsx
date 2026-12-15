@@ -75,6 +75,17 @@ export type StorageCatalogSectionProps = Readonly<{
   pollSleep?: AbortableSleep;
 }>;
 
+// Name, then version, then variant, so the variants of one version sit next
+// to each other. Builds like b2 and b10 compare as numbers inside the strings.
+const COLLATOR = new Intl.Collator(undefined, { numeric: true });
+function comparePackages(a: StoragePackage, b: StoragePackage): number {
+  return (
+    COLLATOR.compare(a.name, b.name) ||
+    COLLATOR.compare(a.version, b.version) ||
+    COLLATOR.compare(a.variant, b.variant)
+  );
+}
+
 function sourceLabel(p: StoragePackage, t: Translation): string {
   if (p.source === 'upload') return t.storageSourceUpload;
   if (p.source === 'huggingface' || p.source === 'hf') {
@@ -178,8 +189,9 @@ export function StorageCatalogSection({
   const status = catalog?.status;
   const canManage = catalog?.can_manage ?? false;
   const packages = catalog?.packages ?? [];
-  const binaries = packages.filter((p) => p.kind === 'binary');
-  const models = packages.filter((p) => p.kind === 'model');
+  const sorted = [...packages].sort(comparePackages);
+  const binaries = sorted.filter((p) => p.kind === 'binary');
+  const models = sorted.filter((p) => p.kind === 'model');
   const categories = [
     ...STORAGE_MODEL_CATEGORIES.filter((c) => models.some((m) => m.category === c)),
     // A category a newer gateway adds still shows.
@@ -195,14 +207,16 @@ export function StorageCatalogSection({
     if (!status.models_dir) missing.push(t.storageMissingModelsDir);
   }
 
-  const row = (p: StoragePackage, withVersion: boolean) => {
+  // withBinary: the format and platform columns only binaries have.
+  const row = (p: StoragePackage, withBinary: boolean) => {
     const open = expanded.includes(p.id);
     return [
       <TableRow key={p.id}>
         <TableCell>{p.name}</TableCell>
-        {withVersion && <TableCell>{p.version}</TableCell>}
-        {withVersion && <TableCell>{p.archive_format}</TableCell>}
-        {withVersion && (
+        <TableCell>{p.version}</TableCell>
+        <TableCell>{p.variant}</TableCell>
+        {withBinary && <TableCell>{p.archive_format}</TableCell>}
+        {withBinary && (
           <TableCell>
             <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
               <span>{p.platform || t.storagePlatformUnknown}</span>
@@ -261,7 +275,7 @@ export function StorageCatalogSection({
       </TableRow>,
       open && (
         <TableRow key={`${p.id}-files`}>
-          <TableCell colSpan={withVersion ? 8 : 5}>
+          <TableCell colSpan={withBinary ? 9 : 7}>
             {p.files.map((f) => (
               <Typography key={f.rel_path} variant="caption" component="div">
                 {f.rel_path} ({formatBytes(f.size_bytes)}) <code>{f.sha256 ?? ''}</code>
@@ -273,13 +287,14 @@ export function StorageCatalogSection({
     ];
   };
 
-  const head = (withVersion: boolean) => (
+  const head = (withBinary: boolean) => (
     <TableHead>
       <TableRow>
         <TableCell>{t.storageColName}</TableCell>
-        {withVersion && <TableCell>{t.storageColVersion}</TableCell>}
-        {withVersion && <TableCell>{t.storageColFormat}</TableCell>}
-        {withVersion && <TableCell>{t.storageColPlatform}</TableCell>}
+        <TableCell>{t.storageColVersion}</TableCell>
+        <TableCell>{t.storageColVariant}</TableCell>
+        {withBinary && <TableCell>{t.storageColFormat}</TableCell>}
+        {withBinary && <TableCell>{t.storageColPlatform}</TableCell>}
         <TableCell>{t.storageColSize}</TableCell>
         <TableCell>{t.storageColSource}</TableCell>
         <TableCell>{t.storageColState}</TableCell>

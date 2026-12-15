@@ -325,6 +325,13 @@ func TestStorageStatusEffective(t *testing.T) {
 	if !st.Effective || !st.Declared || !st.TLS || !st.HFTokenConfigured || st.MaxConcurrentTransfers != 3 || st.MaxTransferMbps != 50 {
 		t.Fatalf("declared = %+v", st)
 	}
+	if st.Versions {
+		t.Fatalf("storage_versions not declared but versions = true: %+v", st)
+	}
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_s": {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
+	if st := e.svc.storageStatus(ctx, srv); !st.Versions {
+		t.Fatalf("storage_versions declared but versions = false: %+v", st)
+	}
 	// Neither directory: not effective.
 	none := `{"binaries_dir":false,"models_dir":false}`
 	_ = e.routes.UpsertTransferCapabilities(ctx, "srv_s", &none, nil, nil, nil, storageDocNow)

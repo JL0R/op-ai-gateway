@@ -5057,12 +5057,16 @@ const de = {
   storageUploadChooseFiles: 'Dateien wählen (1 bis 64)',
   storageUploadName: 'Name',
   storageUploadVersion: 'Version',
+  storageUploadVariant: 'Variante',
+  storageUploadPlatform: 'Plattform',
   storageUploadCategory: 'Kategorie',
   storageUploadSha256: 'Erwartete SHA-256 (optional)',
   storageUploadErrArchive: 'Das Archiv muss auf .zip oder .tar.gz enden.',
   storageUploadErrName:
     'Der Name darf nur A-Z, a-z, 0-9, Punkt, Unterstrich und Bindestrich enthalten (höchstens 128 Zeichen, kein führender oder abschließender Punkt).',
   storageUploadErrVersion: 'Eine Binary braucht eine Version aus denselben Zeichen wie der Name.',
+  storageUploadErrModelVersion: 'Die Version darf nur aus denselben Zeichen wie der Name bestehen.',
+  storageUploadErrVariant: 'Die Variante darf nur aus denselben Zeichen wie der Name bestehen.',
   storageUploadErrFileName: 'Dieser Dateiname ist als Pfad nicht erlaubt',
   storageUploadErrFileCount: 'Ein Modell besteht aus 1 bis 64 Dateien.',
   storageUploadErrDuplicate:
@@ -5099,7 +5103,19 @@ const de = {
   errorStorageUploadIoFailed: 'Der Storage-Server konnte die Daten nicht schreiben',
   errorStorageUploadUnauthorized: 'Der Storage-Server hat den Zugriff des Gateways abgelehnt',
   errorStorageUploadInvalid: 'Ungültige Upload-Angaben',
-  errorStorageVersionNotAllowed: 'Ein Modell hat keine Version',
+  errorStorageVariantRequiresVersion: 'Eine Variante braucht eine Version',
+  errorStorageInvalidPlatform:
+    'Die Plattform ist unbekannt (erlaubt: linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64)',
+  errorStorageTargetNested:
+    'Das Modellverzeichnis liegt in einem anderen Modell des Storage-Servers oder enthält eines',
+  errorInstallTargetNested:
+    'Das Zielverzeichnis liegt in einem anderen Paket des KI-Servers oder enthält eines',
+  errorStorageAgentTooOld:
+    'Der Agent des Storage-Servers ist zu alt für Version, Variante oder Plattform; bitte den Agent aktualisieren',
+  errorCopyAgentTooOld:
+    'Der Agent des Ziel-KI-Servers ist zu alt für Pakete mit Version, Variante oder Plattform; bitte den Agent aktualisieren',
+  errorArchivePlatformConflict:
+    'Die Plattform aus op-package.json kollidiert mit einem vorhandenen Paket',
   errorStorageDirNotConfigured: 'Dafür ist auf dem Storage-Server kein Verzeichnis konfiguriert',
   errorStorageSpaceUnknown: 'Der freie Speicherplatz des Storage-Servers ist nicht bekannt',
   errorStorageSpaceInsufficient: 'Auf dem Storage-Server ist nicht genug Platz frei',
@@ -5127,6 +5143,7 @@ const de = {
   storageCatalogEmpty: 'Keine Pakete',
   storageColName: 'Name',
   storageColVersion: 'Version',
+  storageColVariant: 'Variante',
   storageColFormat: 'Format',
   storageColPlatform: 'Plattform',
   storagePlatformUnknown: 'Plattform unbekannt',
@@ -5171,6 +5188,8 @@ const de = {
     'Die Liste ist unvollständig: das Repository enthält mehr Dateien, als angezeigt werden.',
   hfFilesHeading: 'Dateien',
   hfName: 'Paketname',
+  hfVersion: 'Version',
+  hfVariant: 'Variante',
   hfImportStart: 'Importieren',
   hfNoFileChosen: 'Wähle mindestens eine Datei.',
   hfImportDone: 'Der Import läuft. Den Fortschritt zeigt der Bereich „Jobs“.',
@@ -10240,12 +10259,16 @@ const en: PortalMessages = {
   storageUploadChooseFiles: 'Choose files (1 to 64)',
   storageUploadName: 'Name',
   storageUploadVersion: 'Version',
+  storageUploadVariant: 'Variant',
+  storageUploadPlatform: 'Platform',
   storageUploadCategory: 'Category',
   storageUploadSha256: 'Expected SHA-256 (optional)',
   storageUploadErrArchive: 'The archive must end in .zip or .tar.gz.',
   storageUploadErrName:
     'The name may only contain A-Z, a-z, 0-9, dot, underscore and hyphen (at most 128 characters, no leading or trailing dot).',
   storageUploadErrVersion: 'A binary needs a version made of the same characters as the name.',
+  storageUploadErrModelVersion: 'The version may only use the same characters as the name.',
+  storageUploadErrVariant: 'The variant may only use the same characters as the name.',
   storageUploadErrFileName: 'This file name is not allowed as a path',
   storageUploadErrFileCount: 'A model has 1 to 64 files.',
   storageUploadErrDuplicate: 'File names must not differ only in letter case.',
@@ -10279,7 +10302,19 @@ const en: PortalMessages = {
   errorStorageUploadIoFailed: 'The storage server could not write the data',
   errorStorageUploadUnauthorized: 'The storage server rejected the gateway',
   errorStorageUploadInvalid: 'Invalid upload details',
-  errorStorageVersionNotAllowed: 'A model has no version',
+  errorStorageVariantRequiresVersion: 'A variant needs a version',
+  errorStorageInvalidPlatform:
+    'The platform is unknown (allowed: linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64)',
+  errorStorageTargetNested:
+    'The model directory lies inside another model on the storage server, or contains one',
+  errorInstallTargetNested:
+    'The target directory lies inside another package on the AI server, or contains one',
+  errorStorageAgentTooOld:
+    "The storage server's agent is too old for a version, variant or platform; update the agent",
+  errorCopyAgentTooOld:
+    "The target AI server's agent is too old for packages with a version, variant or platform; update the agent",
+  errorArchivePlatformConflict:
+    'The platform from op-package.json collides with an existing package',
   errorStorageDirNotConfigured: 'The storage server has no directory configured for this',
   errorStorageSpaceUnknown: 'The free space of the storage server is not known',
   errorStorageSpaceInsufficient: 'The storage server has not enough free space',
@@ -10307,6 +10342,7 @@ const en: PortalMessages = {
   storageCatalogEmpty: 'No packages',
   storageColName: 'Name',
   storageColVersion: 'Version',
+  storageColVariant: 'Variant',
   storageColFormat: 'Format',
   storageColPlatform: 'Platform',
   storagePlatformUnknown: 'Platform unknown',
@@ -10350,6 +10386,8 @@ const en: PortalMessages = {
   hfTruncated: 'The list is incomplete: the repository holds more files than are shown.',
   hfFilesHeading: 'Files',
   hfName: 'Package name',
+  hfVersion: 'Version',
+  hfVariant: 'Variant',
   hfImportStart: 'Import',
   hfNoFileChosen: 'Choose at least one file.',
   hfImportDone: 'The import is running. The “Jobs” view shows its progress.',

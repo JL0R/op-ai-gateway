@@ -21,6 +21,7 @@ const pkg = (over: Partial<InstalledPackage> = {}): InstalledPackage => ({
   category: '',
   name: 'llama-server',
   version: 'b4000',
+  variant: '',
   digest: 'abc',
   path: '/opt/install/bin/llama-server/b4000/llama-server',
   files: 3,
@@ -68,6 +69,13 @@ describe('InstalledPackagesSection', () => {
     ).toBeTruthy();
     expect(screen.getByText('b4000')).toBeTruthy();
     expect(screen.queryByText(t.installedPackagesOptInBanner)).toBeNull();
+  });
+
+  it('shows the variant next to the version', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () => list({ packages: [pkg({ variant: 'cuda-12.4' })] })),
+    });
+    expect(await screen.findByText('b4000 (cuda-12.4)')).toBeTruthy();
   });
 
   it('copies the path to the clipboard', async () => {

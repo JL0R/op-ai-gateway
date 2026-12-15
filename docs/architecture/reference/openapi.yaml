@@ -3125,7 +3125,8 @@ paths:
         array) and network come from the archive's op-package.json. status is
         {effective, declared, binaries_dir, models_dir, listening, tls,
         hf_token_configured, listen_port, max_concurrent_transfers,
-        max_transfer_mbps}. A caller who reaches the server only through a
+        max_transfer_mbps, versions}; versions is true when the agent declares
+        storage_versions. A caller who reaches the server only through a
         storage-access provision (a viewer) reads it too, with can_manage false
         and hf_token_configured hidden; anyone else gets 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]

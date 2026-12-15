@@ -193,7 +193,8 @@ function StateChangedHint({ p, t }: Readonly<{ p: InstalledPackage; t: Translati
 function packageName(p: InstalledPackage): string {
   const category = p.category ? `${p.category}/` : '';
   const version = p.version ? ` ${p.version}` : '';
-  return `${category}${p.name}${version}`;
+  const variant = p.variant ? ` (${p.variant})` : '';
+  return `${category}${p.name}${version}${variant}`;
 }
 
 export function InstalledPackagesSection({
@@ -346,7 +347,7 @@ export function InstalledPackagesSection({
                       <TableCell>{kindLabel(t, p.kind)}</TableCell>
                       <TableCell>{p.category}</TableCell>
                       <TableCell>{p.name}</TableCell>
-                      <TableCell>{p.version}</TableCell>
+                      <TableCell>{p.variant ? `${p.version} (${p.variant})` : p.version}</TableCell>
                       <TableCell>{formatBytes(p.bytes)}</TableCell>
                       <TableCell>{formatDate(p.installed_at, '')}</TableCell>
                       <TableCell>{targetLabel(t, p.target)}</TableCell>

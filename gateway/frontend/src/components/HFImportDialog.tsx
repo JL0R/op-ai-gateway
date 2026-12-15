@@ -73,6 +73,8 @@ export function HFImportDialog({
   const [chosen, setChosen] = useState<string[]>([]);
   const [category, setCategory] = useState<StorageModelCategory>('chat');
   const [name, setName] = useState('');
+  const [version, setVersion] = useState('');
+  const [variant, setVariant] = useState('');
   const [error, setError] = useState('');
   // The poll loop's controller: aborted on unmount, on close and on a new request.
   const pollRef = useRef<AbortController | null>(null);
@@ -121,6 +123,11 @@ export function HFImportDialog({
       setListing(current);
       if (current.state === 'ready') {
         setName(nameFromRepo(current.repo || repo));
+        // The short commit is the default version, so a later import of the
+        // same repository at another commit sits next to this one. A server
+        // that cannot hold versions imports unversioned.
+        setVersion(status.versions ? current.commit.slice(0, 12) : '');
+        setVariant('');
         setPhase('ready');
       } else {
         setPhase('failed');
@@ -141,6 +148,8 @@ export function HFImportDialog({
         request_id: listing.request_id,
         category,
         name,
+        version: status.versions ? version : '',
+        variant: status.versions ? variant : '',
         // Never a path the storage layout cannot hold, whatever was ticked.
         paths: chosen.filter((p) => listing.files.some((f) => f.path === p && f.importable)),
       });
@@ -165,6 +174,9 @@ export function HFImportDialog({
     setChosen((prev) => (on ? [...prev, path] : prev.filter((p) => p !== path)));
 
   const nameOk = safeSegment(name);
+  const versions = status.versions;
+  const versionOk = version === '' || safeSegment(version);
+  const variantOk = variant === '' || safeSegment(variant);
   const busy = phase === 'listing' || phase === 'importing';
   const modelsDir = status.models_dir;
 
@@ -236,6 +248,32 @@ export function HFImportDialog({
                 error={name !== '' && !nameOk}
                 helperText={name !== '' && !nameOk ? t.storageUploadErrName : undefined}
               />
+              {versions && (
+                <>
+                  <TextField
+                    label={t.hfVersion}
+                    value={version}
+                    onChange={(e) => {
+                      setVersion(e.target.value);
+                      // A variant needs a version.
+                      if (e.target.value === '') setVariant('');
+                    }}
+                    disabled={phase !== 'ready'}
+                    size="small"
+                    error={!versionOk}
+                    helperText={versionOk ? undefined : t.storageUploadErrModelVersion}
+                  />
+                  <TextField
+                    label={t.hfVariant}
+                    value={variant}
+                    onChange={(e) => setVariant(e.target.value)}
+                    disabled={phase !== 'ready' || version === ''}
+                    size="small"
+                    error={!variantOk}
+                    helperText={variantOk ? undefined : t.storageUploadErrVariant}
+                  />
+                </>
+              )}
               <TextField
                 select
                 label={t.storageUploadCategory}
@@ -293,7 +331,9 @@ export function HFImportDialog({
         {(phase === 'ready' || phase === 'importing') && (
           <Button
             variant="contained"
-            disabled={phase === 'importing' || chosen.length === 0 || !nameOk}
+            disabled={
+              phase === 'importing' || chosen.length === 0 || !nameOk || !versionOk || !variantOk
+            }
             onClick={() => void startImport()}
           >
             {t.hfImportStart}

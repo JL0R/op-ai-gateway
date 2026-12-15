@@ -593,6 +593,28 @@ describe('errorLabelByCode (whole-map invariants)', () => {
     }
   });
 
+  it('maps the package version, variant and platform codes, in de and en, and not the dropped one', () => {
+    for (const code of [
+      'storage.variant_requires_version',
+      'storage.invalid_platform',
+      'storage.target_nested',
+      'install.target_nested',
+      'storage.agent_too_old',
+      'copy.agent_too_old',
+      'archive.platform_conflict',
+    ]) {
+      const key = errorLabelByCode[code];
+      expect(key, `${code} is not mapped`).toBeDefined();
+      if (!key) continue;
+      expect(formatChatRunErrorCode(code, messages.de)).not.toBe(code);
+      expect(formatChatRunErrorCode(code, messages.en)).not.toBe(code);
+      expect(messages.de[key]).not.toBe(messages.en[key]);
+    }
+    expect(errorLabelByCode['storage.version_not_allowed']).toBeUndefined();
+    expect(messages.en[errorLabelByCode['storage.target_nested']!]).toMatch(/storage server/i);
+    expect(messages.en[errorLabelByCode['install.target_nested']!]).toMatch(/AI server/i);
+  });
+
   it('maps the decisions passthrough refusal codes', () => {
     for (const code of [
       'application.decisions_passthrough_unsupported',

@@ -399,6 +399,7 @@ function baseServerListApi(): ServerListApi {
         listen_port: 0,
         max_concurrent_transfers: 0,
         max_transfer_mbps: 0,
+        versions: true,
       },
     })),
     deleteStoragePackage: vi.fn(),

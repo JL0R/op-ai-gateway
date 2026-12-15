@@ -1406,6 +1406,10 @@ type StorageAgentStatusDTO struct {
 	ListenPort             int  `json:"listen_port"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+	// Versions: the agent declares storage_versions, so a package with a
+	// model version, a variant or a platform can be stored on it. The portal
+	// hides those fields when it is false.
+	Versions bool `json:"versions"`
 }
 
 // storageStatus derives srv's storage status from the declared features and
@@ -1427,6 +1431,7 @@ func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (S
 		return st, nil
 	}
 	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageRole)
+	st.Versions = s.storageAgentHasVersions(srv.ID)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
 		return st, err

@@ -2204,8 +2204,9 @@ Bodies:
   files:[{rel_path, size_bytes, sha256}], entry_count, platform, install_script, entrypoints,
   network, created_at}], can_manage, status:
   {effective, declared, binaries_dir, models_dir, listening, tls, hf_token_configured,
-  listen_port, max_concurrent_transfers, max_transfer_mbps}}`. `hf_token_configured` is
-  `false` for a viewer. `platform` is the package row's (the descriptor's once a binary is
+  listen_port, max_concurrent_transfers, max_transfer_mbps, versions}}`. `hf_token_configured` is
+  `false` for a viewer; `versions` is whether the agent declares `storage_versions` (the portal hides
+  version, variant and platform fields for a server where it is `false`). `platform` is the package row's (the descriptor's once a binary is
   ready, else the requested one); `install_script` (whether the archive's `op-package.json`
   names a script), `entrypoints` (always an array) and `network` come from the package's
   descriptor; a legacy binary and every model have `install_script` and

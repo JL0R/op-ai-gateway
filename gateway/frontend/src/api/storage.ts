@@ -39,7 +39,10 @@ export interface StoragePackage {
   kind: string;
   category: string;
   name: string;
+  // A model's version is optional; a binary's is required.
   version: string;
+  // The build flavour or quantisation; empty when unset.
+  variant: string;
   archive_format: string;
   // 'upload', 'hf' or another source a newer gateway adds.
   source: string;
@@ -71,6 +74,9 @@ export interface StorageAgentStatus {
   listen_port: number;
   max_concurrent_transfers: number;
   max_transfer_mbps: number;
+  // The storage server's agent can hold a model version, a variant and a
+  // platform; false hides those fields in the dialogs.
+  versions: boolean;
 }
 
 export interface StorageCatalog {
@@ -129,8 +135,12 @@ export interface StorageUploadRequest {
   // A model's category; '' for a binary.
   category: string;
   name: string;
-  // A binary's version (required); '' for a model (models carry no version).
+  // A binary's version (required); a model's is optional.
   version: string;
+  // Optional, a safe segment; a model's variant needs a version.
+  variant: string;
+  // A binary's platform (linux-x86_64 ...); '' when unknown and for a model.
+  platform: string;
   // A binary's archive format; '' for a model.
   archive_format: StorageArchiveFormat | '';
   files: UploadFileRequest[];
@@ -189,6 +199,9 @@ export interface HFImportRequest {
   request_id: string;
   category: string;
   name: string;
+  // The model version ('' to import unversioned) and optional variant.
+  version: string;
+  variant: string;
   paths: string[];
 }
 
@@ -242,6 +255,7 @@ export interface InstalledPackage {
   category: string;
   name: string;
   version: string;
+  variant: string;
   digest: string;
   // Absolute path on the AI server (what a runtime spec's binary points at).
   path: string;
