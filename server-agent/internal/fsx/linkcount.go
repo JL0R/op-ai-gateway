@@ -1,0 +1,38 @@
+// Package fsx holds small filesystem helpers shared by the storage blob
+// store and AI-server dedup: hardlink counts and link-support detection.
+package fsx
+
+import (
+	"errors"
+	"syscall"
+)
+
+// IsLinkUnsupported reports whether err from os.Link (or a wrapper around it,
+// including *os.LinkError) means hardlinks cannot be used between these two
+// paths, so the caller should fall back to copying. It matches by errors.Is.
+//
+// Treated as unsupported:
+//   - EXDEV / ERROR_NOT_SAME_DEVICE: source and target are on different
+//     filesystems or volumes.
+//   - EPERM: Linux and macOS return it from link(2) on filesystems that
+//     have no hardlinks (FAT, exFAT, some FUSE and network mounts) and
+//     under protected_hardlinks.
+//   - ENOTSUP / EOPNOTSUPP / ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION:
+//     the filesystem does not implement links (for example FAT or exFAT on
+//     Windows).
+//
+// Not treated as unsupported: EMLINK (the filesystem supports links but this
+// inode hit its link limit; a copy is a policy choice, not a capability
+// fallback, so the caller decides), and ordinary errors such as ENOENT,
+// EEXIST or permission failures, which the caller must handle itself.
+func IsLinkUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, target := range []error{syscall.EXDEV, syscall.EPERM, syscall.ENOTSUP, syscall.EOPNOTSUPP} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return isPlatformLinkUnsupported(err)
+}

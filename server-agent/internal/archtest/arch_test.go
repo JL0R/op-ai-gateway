@@ -111,6 +111,7 @@ var allowedDeps = map[string][]string{
 		"internal/wslentry",
 	},
 	"internal/diskspace": {},
+	"internal/fsx":       {},
 	"internal/gwapi":     {},
 	"internal/helper":    {"internal/collector", "internal/sample"},
 	"internal/hostpower": {"internal/collector"},

@@ -1,0 +1,33 @@
+//go:build windows
+
+package fsx
+
+import (
+	"errors"
+	"os"
+
+	"golang.org/x/sys/windows"
+)
+
+// LinkCount returns the number of hardlinks to the open file (1 when it has
+// no extra links), read via GetFileInformationByHandle.
+func LinkCount(f *os.File) (uint64, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
+		return 0, err
+	}
+	return uint64(info.NumberOfLinks), nil
+}
+
+func isPlatformLinkUnsupported(err error) bool {
+	for _, target := range []error{
+		windows.ERROR_NOT_SAME_DEVICE,
+		windows.ERROR_NOT_SUPPORTED,
+		windows.ERROR_INVALID_FUNCTION,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
