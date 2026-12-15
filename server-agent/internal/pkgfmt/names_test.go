@@ -139,3 +139,33 @@ func TestHasExeSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestValidVariant(t *testing.T) {
+	for in, want := range map[string]bool{
+		"cuda-12.4": true,
+		"vulkan":    true,
+		"Q8_0":      true,
+		"rocm-10.0": true,
+		"_":         false,
+		"":          false,
+		".x":        false,
+		"a/b":       false,
+	} {
+		if got := ValidVariant(in); got != want {
+			t.Errorf("ValidVariant(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestValidPlatform(t *testing.T) {
+	for _, in := range []string{PlatformLinuxX8664, PlatformLinuxAarch64, PlatformDarwinArm64, PlatformWindowsX8664} {
+		if !ValidPlatform(in) {
+			t.Errorf("ValidPlatform(%q) = false, want true", in)
+		}
+	}
+	for _, in := range []string{"windows-x64", "linux-x64", "_", ""} {
+		if ValidPlatform(in) {
+			t.Errorf("ValidPlatform(%q) = true, want false", in)
+		}
+	}
+}
