@@ -427,10 +427,12 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 | `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit) |
 | `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
 | `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
-| Files | exactly one archive, named `<version>.zip` or `<version>.tar.gz` by the server | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
+| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
 | On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` |
 
-An empty string means unset in every key part. A package whose descriptor reports a
+An empty string means unset in every key part. The recorded file `rel_path` is the truth
+after an upload: a descriptor that overrides the platform changes only the catalog key,
+never the archive's path on disk. A package whose descriptor reports a
 platform that makes its key equal to another package's fails its ingest closed with
 `archive.platform_conflict`: the package becomes `deleting` and is removed from the
 storage server like any rejected ingest.

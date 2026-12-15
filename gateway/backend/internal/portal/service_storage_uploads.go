@@ -223,14 +223,33 @@ func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUpl
 		return storageUploadInvalid("a binary is exactly one archive file")
 	}
 	f := req.Files[0]
-	f.RelPath = req.Version + ext
+	f.RelPath = storageBinaryArchiveRel(req.Version, req.Variant, req.Platform, ext)
 	if !routing.ValidStorageRelPath(f.RelPath) {
-		// A 128-byte version leaves no room for the suffix in one segment;
-		// the agent checks the archive file name as a rel path too.
-		return storageUploadInvalid("the version is too long for the archive file name")
+		// A 128-byte version or variant leaves no room for the suffix in one
+		// segment; the agent checks the archive path as a rel path too.
+		return storageUploadInvalid("the version or variant is too long for the archive file name")
 	}
 	out.Files = []UploadFileRequest{f}
 	return nil
+}
+
+// storageBinaryArchiveRel is a binary archive's rel_path below the package's
+// directory on the storage server, mirroring the agent's archiveFileName: the
+// legacy <version><ext> when variant and platform are both empty, otherwise
+// <version>/<platform|_>/<variant|_><ext> (the reserved "_" stands for an
+// empty platform or variant).
+func storageBinaryArchiveRel(version, variant, platform, ext string) string {
+	if variant == "" && platform == "" {
+		return version + ext
+	}
+	return version + "/" + orStorageEmptySegment(platform) + "/" + orStorageEmptySegment(variant) + ext
+}
+
+func orStorageEmptySegment(s string) string {
+	if s == "" {
+		return "_"
+	}
+	return s
 }
 
 // validateStorageVariant accepts an empty variant or a safe segment other than

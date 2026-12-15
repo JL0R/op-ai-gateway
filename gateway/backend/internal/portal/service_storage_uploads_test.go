@@ -1164,7 +1164,7 @@ func TestReadyKeepsRequestedPlatformWithoutDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
-		Files: []AgentFileSpecDTO{{RelPath: "b6100.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`),
+		Files: []AgentFileSpecDTO{{RelPath: "b6100/darwin-arm64/_.zip", Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`),
 	}}
 	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
 		t.Fatal(err)
@@ -1172,5 +1172,50 @@ func TestReadyKeepsRequestedPlatformWithoutDescriptor(t *testing.T) {
 	pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
 	if pkg.State != routing.StoragePackageReady || pkg.Platform != "darwin-arm64" {
 		t.Fatalf("package = %+v", pkg)
+	}
+}
+
+func TestNormalizeBinaryUploadArchiveRelPath(t *testing.T) {
+	cases := []struct{ variant, platform, format, want string }{
+		{"", "", routing.StorageArchiveZip, "b1.zip"},
+		{"vulkan", "", routing.StorageArchiveTarGz, "b1/_/vulkan.tar.gz"},
+		{"cuda-12.4", "windows-x86_64", routing.StorageArchiveZip, "b1/windows-x86_64/cuda-12.4.zip"},
+		{"", "linux-x86_64", routing.StorageArchiveZip, "b1/linux-x86_64/_.zip"},
+	}
+	for _, c := range cases {
+		req := binaryUpload()
+		req.Version, req.Variant, req.Platform, req.ArchiveFormat = "b1", c.variant, c.platform, c.format
+		var out CreateStorageUploadRequest
+		if err := normalizeBinaryUpload(req, &out); err != nil {
+			t.Fatalf("%+v: %v", c, err)
+		}
+		if len(out.Files) != 1 || out.Files[0].RelPath != c.want {
+			t.Errorf("%+v: files %+v, want rel_path %q", c, out.Files, c.want)
+		}
+	}
+}
+
+func TestReadyKeepsRecordedRelPathWhenDescriptorOverridesPlatform(t *testing.T) {
+	f := newUploadFixture(t)
+	req := binaryUpload()
+	req.Version, req.Variant, req.Platform = "b1", "cuda-12.4", "windows-x86_64"
+	dto, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := "b1/windows-x86_64/cuda-12.4.zip"
+	rep := AgentTransferJobReport{JobID: dto.JobID, Phase: transferPhaseDone, Result: &AgentTransferJobResult{
+		Files: []AgentFileSpecDTO{{RelPath: rel, Size: 1000, SHA256: hexOf("b")}}, Entries: json.RawMessage(`[]`),
+		Descriptor: json.RawMessage(`{"platform":"linux-x86_64"}`),
+	}}
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+		t.Fatal(err)
+	}
+	pkg, _ := f.e.routes.StoragePackage(f.e.ctx, dto.PackageID)
+	if pkg.State != routing.StoragePackageReady || pkg.Platform != "linux-x86_64" {
+		t.Fatalf("package = %+v", pkg)
+	}
+	if len(pkg.Files) != 1 || pkg.Files[0].RelPath != rel {
+		t.Fatalf("files = %+v, want the recorded rel_path %q", pkg.Files, rel)
 	}
 }
