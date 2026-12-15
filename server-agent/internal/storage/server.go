@@ -646,7 +646,7 @@ func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
 // with a safe layout (a binary package: exactly its one archive file) and
 // returns its package directory and file paths; errUnsafePackage otherwise.
 func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []string, _ error) {
-	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || name != rootName {
+	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant); err != nil || name != rootName {
 		return "", nil, errUnsafePackage
 	}
 	pkgDir, rels, ok := e.fileRels()
@@ -655,7 +655,7 @@ func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []stri
 	}
 	if e.Kind == pkgfmt.KindBinary {
 		// A binary package is exactly one archive file.
-		fn, err := archiveFileName(e.Version, e.ArchiveFormat)
+		fn, err := archiveFileName(e.Name, e.Version, e.Variant, e.Platform, e.ArchiveFormat)
 		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
 			return "", nil, errUnsafePackage
 		}
@@ -734,7 +734,7 @@ func (s *Server) rescan() {
 	inv := []sample.StoragePackageInventory{}
 	for name, root := range s.roots() {
 		for _, e := range listCatalog(root) {
-			if pn, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || pn != name {
+			if pn, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant); err != nil || pn != name {
 				continue
 			}
 			inv = append(inv, inventoryOf(root, e))

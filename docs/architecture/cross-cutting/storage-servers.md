@@ -428,7 +428,7 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 | `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
 | `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
 | Files | exactly one archive, named `<version>.zip` or `<version>.tar.gz` by the server | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
-| On disk (agent) | `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` | `<models_dir>/<category>/<name>/<rel_path>` |
+| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` |
 
 An empty string means unset in every key part. A package whose descriptor reports a
 platform that makes its key equal to another package's fails its ingest closed with
@@ -442,8 +442,11 @@ directory. Every filesystem operation below a storage directory goes through an
 taken from a document. The agent never creates symlinks; a symlink planted inside
 the directory by someone who can write there is accepted residual risk (it can
 redirect a delete or a stat inside the same root, never outside it). A model owns
-its whole `<category>/<name>` directory: an install refuses a directory that holds
-anything but the package's own files.
+its whole final directory (`<category>/<name>[/<version>[/<variant>]]`): an install
+refuses a directory that holds anything but the package's own files, and refuses with
+`storage.target_nested` a model directory that lies inside, or would contain, the
+directory of another catalogued model (segment-wise: `chat/qwen` and `chat/qwen/v2`
+nest, `chat/qwen` and `chat/qwen2` do not).
 
 **States.** `ingesting` (a job is bringing the files), `ready`, `failed` (the
 `error` column holds a code), `deleting` (a delete job is running) and `missing`
@@ -2060,6 +2063,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `helper.bad_path`, `helper.bad_args`, `helper.root_refused`, `helper.protocol`, `helper.root_missing`, `helper.cancelled` | job error (target, WSL) | The WSL helper refused a path outside its root, malformed arguments, uid 0, a protocol violation or a missing root, or was cancelled |
 | `archive.descriptor_invalid` | ingest and job error | `op-package.json` is malformed or does not match the archive ([§14](#14-archive-compatibility)) |
 | `archive.platform_conflict` | ingest and job error (gateway) | The descriptor's platform makes the package's key equal to another package's; the package is removed from the storage server ([§7](#7-the-storage-catalog)) |
+| `storage.target_nested` | job error (agent) | A model's directory lies inside, or would contain, another catalogued model's directory on the storage server ([§7](#7-the-storage-catalog)); nothing is written |
 | `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |

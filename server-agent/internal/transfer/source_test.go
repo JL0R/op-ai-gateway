@@ -144,7 +144,7 @@ func TestTransferSourceUnknownFieldsTolerated(t *testing.T) {
 
 func isWindows() bool { return os.PathSeparator == '\\' }
 
-const copyDoc = `{"etag":"c1","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"TOPSECRET-VALUE","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[]}}`
+const copyDoc = `{"etag":"c1","target":{"copies":[{"job_id":"j1","package":{"id":"p1","kind":"binary","category":"","name":"llama","version":"1","variant":"","platform":"","archive_format":"tar.gz","files":[{"rel_path":"a.tgz","size":3,"sha256":"ab"}]},"source":{"host":"10.0.0.2","port":8700,"tls":true,"server_name":"s.example"},"secret":"TOPSECRET-VALUE","expires_at":"2026-12-08T10:00:00Z"}],"deletes":[]}}`
 
 // TestDocumentInstalledDeleteJSONShape pins the target section's delete
 // entries (gateway contract) and that a target section without them

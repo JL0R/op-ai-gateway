@@ -28,6 +28,8 @@ type catalogEntry struct {
 	Category      string          `json:"category,omitempty"`
 	Name          string          `json:"name"`
 	Version       string          `json:"version"`
+	Variant       string          `json:"variant,omitempty"`
+	Platform      string          `json:"platform,omitempty"`
 	ArchiveFormat string          `json:"archive_format,omitempty"`
 	Files         []catalogFile   `json:"files"`
 	Entries       json.RawMessage `json:"entries,omitempty"`
@@ -197,7 +199,7 @@ func noteBadManifests(rootKey string, bad map[string]error) {
 // fileRels returns the root-relative path of every manifest file, or false
 // when the package coordinates or any rel_path fail validation.
 func (e catalogEntry) fileRels() (dir string, rels []string, ok bool) {
-	_, dir, err := packageDir(e.Kind, e.Category, e.Name, e.Version)
+	_, dir, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant)
 	if err != nil {
 		return "", nil, false
 	}

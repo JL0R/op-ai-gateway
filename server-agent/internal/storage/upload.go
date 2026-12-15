@@ -55,6 +55,10 @@ const (
 	errDirNotConfigured     = "storage.dir_not_configured"
 )
 
+// CodeTargetNested is the job error code of an ingest whose model directory
+// lies inside, or would contain, another package's directory.
+const CodeTargetNested = "storage.target_nested"
+
 // Upload session states. The status endpoint reports installing as
 // finalizing (its contract has receiving|finalizing|done|failed).
 const (
@@ -268,13 +272,12 @@ func (s *Server) validateUploadTarget(u *uploadSession, spec transfer.UploadSess
 	if !validID(p.ID) {
 		return uploadInvalid("invalid package id")
 	}
-	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
+	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version, p.Variant)
 	if err != nil {
 		return uploadInvalid("invalid package coordinates")
 	}
-	if p.Kind == pkgfmt.KindModel && p.Version != "" {
-		// A model's layout has no version; its key is (category, name).
-		return uploadInvalid("a model package has no version")
+	if p.Kind == pkgfmt.KindModel && p.Platform != "" {
+		return uploadInvalid("a model package has no platform")
 	}
 	root, dir := s.rootFor(rootName)
 	if root == nil {
@@ -320,7 +323,7 @@ func (u *uploadSession) checkUploadArchive(p transfer.PackageSpec) *jobFailure {
 		u.spec.ArchiveFormat = ""
 		return nil
 	}
-	fn, err := archiveFileName(p.Version, p.ArchiveFormat)
+	fn, err := archiveFileName(p.Name, p.Version, p.Variant, p.Platform, p.ArchiveFormat)
 	if err != nil {
 		return uploadInvalid("invalid archive format")
 	}

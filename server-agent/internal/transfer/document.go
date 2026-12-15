@@ -281,6 +281,8 @@ type PackageSpec struct {
 	Category      string     `json:"category"`
 	Name          string     `json:"name"`
 	Version       string     `json:"version"`
+	Variant       string     `json:"variant"`
+	Platform      string     `json:"platform"`
 	ArchiveFormat string     `json:"archive_format"`
 	Files         []FileSpec `json:"files"`
 }

@@ -2169,6 +2169,7 @@ gets `403 storage.manage_forbidden`
 | 409 | `storage.module_in_use` | `PUT /api/system/settings` switching storage off while a storage job is queued or running |
 | 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
 | job error | `archive.platform_conflict` | An upload's descriptor platform makes its key equal to another package's: the job fails and the package is removed from the storage server (not an HTTP status) |
+| job error | `storage.target_nested` | An upload's or import's model directory lies inside, or would contain, another catalogued model's directory on the storage server: the job fails and nothing is written (not an HTTP status) |
 | 409 | `storage.package_busy` | The package is being changed (a queued or running job, or `deleting`) |
 | 409 | `storage.job_finished` | The job is already finished |
 | 409 | `storage.dir_not_configured` | The storage role is not effective, or has no directory for the kind |

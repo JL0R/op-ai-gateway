@@ -39,6 +39,8 @@ type installIntent struct {
 	Category      string             `json:"category,omitempty"`
 	Name          string             `json:"name"`
 	Version       string             `json:"version"`
+	Variant       string             `json:"variant,omitempty"`
+	Platform      string             `json:"platform,omitempty"`
 	Files         []intentFile       `json:"files"`
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
@@ -175,6 +177,9 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 // accepted); every destination file must be absent. Anything else, including
 // an unexpected lookup error, is refused as an occupied path.
 func (s *Server) destinationFree(j *installJob) *jobFailure {
+	if j.spec.Kind == pkgfmt.KindModel && s.modelDirNests(j) {
+		return &jobFailure{CodeTargetNested, "the package's directory lies inside or contains another package's directory"}
+	}
 	exists := &jobFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
 	if j.spec.Kind == pkgfmt.KindModel {
 		fi, err := j.root.Lstat(j.pkgDir)
@@ -193,6 +198,24 @@ func (s *Server) destinationFree(j *installJob) *jobFailure {
 		}
 	}
 	return nil
+}
+
+// modelDirNests reports whether the job's model directory lies strictly inside
+// or contains the directory of another catalogued model (compared by whole
+// segments). An equal directory is a key collision, which destinationFree
+// reports as an occupied path, and a binary's per-name directory is shared by
+// design, so neither counts.
+func (s *Server) modelDirNests(j *installJob) bool {
+	for _, e := range listCatalog(j.root) {
+		if e.Kind != pkgfmt.KindModel || e.ID == j.spec.ID {
+			continue
+		}
+		_, dir, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant)
+		if err == nil && pathsNest(dir, j.pkgDir) {
+			return true
+		}
+	}
+	return false
 }
 
 func dirEmpty(root *os.Root, dir string) bool {
@@ -279,7 +302,7 @@ func (w *ownedWalk) owned(p string, e fs.DirEntry, depth int) bool {
 
 // newIntent describes the job's install for its staging directory.
 func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
-	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version}
+	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version, Variant: j.spec.Variant, Platform: j.spec.Platform}
 	for _, f := range j.files {
 		in.Files = append(in.Files, intentFile{RelPath: f.rel, Size: f.size, SHA256: f.sum})
 	}
@@ -388,7 +411,7 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 	var in installIntent
 	p := j.spec
 	if json.Unmarshal(raw, &in) != nil || in.PackageID != p.ID || in.Kind != p.Kind || in.Category != p.Category ||
-		in.Name != p.Name || in.Version != p.Version || len(in.Files) != len(j.files) {
+		in.Name != p.Name || in.Version != p.Version || in.Variant != p.Variant || in.Platform != p.Platform || len(in.Files) != len(j.files) {
 		return nil, bad
 	}
 	for i, f := range j.files {
@@ -514,7 +537,7 @@ func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailur
 func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *installIntent) (*transfer.JobResult, *jobFailure) {
 	ioFail := j.ioFail("the package manifest could not be written")
 	p := j.spec
-	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
+	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
 	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
 	for i, f := range in.Files {
 		fi, err := j.root.Lstat(dests[i])
@@ -750,7 +773,7 @@ func (s *Server) readUndoIntent(root *os.Root, jobID string) (undoPlan, bool) {
 	if json.Unmarshal(raw, &in) != nil || !validID(in.PackageID) {
 		return undoPlan{}, false
 	}
-	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version)
+	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version, in.Variant)
 	if err != nil || s.rootByName(rootName) != root {
 		return undoPlan{}, false
 	}

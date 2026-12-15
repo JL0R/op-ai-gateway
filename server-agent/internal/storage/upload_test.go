@@ -539,13 +539,14 @@ func TestUploadInvalidSessionSpecs(t *testing.T) {
 			u.Package.Files = []transfer.FileSpec{{RelPath: "lib", Size: 1}, {RelPath: "LIB/x", Size: 1}}
 			u.ExpectedSHA256 = nil
 		},
-		"bad secret hash":    func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
-		"bad expected hash":  func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
-		"stray expected":     func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
-		"zero size":          func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
-		"bad package id":     func(u *transfer.UploadSession) { u.Package.ID = "../p" },
-		"unknown category":   func(u *transfer.UploadSession) { u.Package.Category = "music" },
-		"model with version": func(u *transfer.UploadSession) { u.Package.Version = "v1" },
+		"bad secret hash":         func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
+		"bad expected hash":       func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
+		"stray expected":          func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
+		"zero size":               func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
+		"bad package id":          func(u *transfer.UploadSession) { u.Package.ID = "../p" },
+		"unknown category":        func(u *transfer.UploadSession) { u.Package.Category = "music" },
+		"variant without version": func(u *transfer.UploadSession) { u.Package.Variant = "Q8_0" },
+		"model with platform":     func(u *transfer.UploadSession) { u.Package.Platform = "linux-x86_64" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1008,5 +1009,69 @@ func TestUploadReportsDescriptorAndReReportCarriesIt(t *testing.T) {
 	u := e.s.newUploadSession(binarySession("job-d", archive))
 	if u.state != uploadDone || !reflect.DeepEqual(u.result.Descriptor, want) {
 		t.Fatalf("re-report: state %v result %+v", u.state, u.result)
+	}
+}
+
+func TestUploadRefusesNestedModel(t *testing.T) {
+	e := newUploadEnv(t)
+	// An existing legacy model chat/qwen (no version) with its manifest.
+	write(t, filepath.Join(e.mod, "chat", "qwen", "a.gguf"), 1)
+	if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_old", Kind: "model", Category: "chat", Name: "qwen", Files: []catalogFile{{RelPath: "a.gguf", Size: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	sess := modelSession("job-n", map[string][]byte{"a": []byte("x")}, []string{"a"}, false)
+	sess.Package.Version = "v2"
+	applyUploads(e.s, "e1", sess)
+	if j, _ := jobReport(e.s, "job-n"); j.Phase != transfer.PhaseFailed || j.ErrorCode != CodeTargetNested {
+		t.Fatalf("report: %+v", j)
+	}
+	if exists(filepath.Join(e.mod, "chat", "qwen", "v2")) {
+		t.Fatal("nested directory created")
+	}
+
+	// A sibling whose name only shares a string prefix does not nest.
+	sib := modelSession("job-s", map[string][]byte{"a": []byte("x")}, []string{"a"}, false)
+	sib.Package.Name = "qwen2"
+	applyUploads(e.s, "e2", sib)
+	if j, _ := jobReport(e.s, "job-s"); j.Phase == transfer.PhaseFailed {
+		t.Fatalf("sibling refused: %+v", j)
+	}
+}
+
+func TestUploadVersionedModelAndBinaryVariant(t *testing.T) {
+	e := newUploadEnv(t)
+	files := map[string][]byte{"a.gguf": []byte("xyz")}
+	m := modelSession("job-m", files, []string{"a.gguf"}, true)
+	m.Package.Version, m.Package.Variant = "v2", "Q8_0"
+	applyUploads(e.s, "e1", m)
+	if r := put(t, e.s, "job-m", 0, 0, files["a.gguf"], testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-m", transfer.PhaseDone)
+	if !exists(filepath.Join(e.mod, "chat", "qwen", "v2", "Q8_0", "a.gguf")) {
+		t.Fatal("versioned model not at its layout path")
+	}
+
+	archive := zipOf(t, map[string]string{"f": "x"})
+	b := binarySession("job-b", archive)
+	b.Package.Variant, b.Package.Platform = "cuda-12.4", "windows-x86_64"
+	rel := "b1/windows-x86_64/cuda-12.4.zip"
+	b.Package.Files[0].RelPath = rel
+	b.ExpectedSHA256 = map[string]string{rel: sha(archive)}
+	applyUploads(e.s, "e2", b)
+	if r := put(t, e.s, "job-b", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-b", transfer.PhaseDone)
+	if !exists(filepath.Join(e.bin, "llama", "b1", "windows-x86_64", "cuda-12.4.zip")) {
+		t.Fatal("variant binary not at its layout path")
+	}
+	m2, ok, _ := readCatalogEntry(e.s.bin, "spk_job-b")
+	if !ok || m2.Variant != "cuda-12.4" || m2.Platform != "windows-x86_64" {
+		t.Fatalf("manifest: %+v", m2)
+	}
+	applyDelete(t, e.s, "job-del", "spk_job-b")
+	if exists(filepath.Join(e.bin, "llama", "b1", "windows-x86_64", "cuda-12.4.zip")) {
+		t.Fatal("variant binary not deletable")
 	}
 }

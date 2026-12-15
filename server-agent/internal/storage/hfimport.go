@@ -166,11 +166,10 @@ func (s *Server) validateHFTarget(j *hfImportJob) *jobFailure {
 	if p.Kind != pkgfmt.KindModel {
 		return hfInvalid("a hugging face import is a model package")
 	}
-	if p.Version != "" {
-		// A model's layout has no version; its key is (category, name).
-		return hfInvalid("a model package has no version")
+	if p.Platform != "" {
+		return hfInvalid("a model package has no platform")
 	}
-	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version)
+	rootName, pkgDir, err := packageDir(p.Kind, p.Category, p.Name, p.Version, p.Variant)
 	if err != nil {
 		return hfInvalid("invalid package coordinates")
 	}
