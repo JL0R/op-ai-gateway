@@ -470,19 +470,25 @@ archive, so dedup works on whole archives (the identical `cudart` zip of every b
   file is renamed into the store and the package path linked to it; when it is present the
   package path is linked and the staged file dropped afterwards. A blob is written once and
   never opened for writing again; a package path is never truncated. A file of one package
-  that appears twice in it links one blob twice.
+  that appears twice in it links one blob twice. A present blob whose size differs from the
+  verified staged file is damaged: it is replaced by the staged file (logged as a warning) and
+  the package path links the replacement; packages still linking the old inode keep it, and
+  the inventory reports their size mismatch ([§13](#13-drift)).
 - **Fallback.** Where a link fails because the filesystem has no hardlinks between the two
   paths (`EXDEV`, `EPERM`, `ENOTSUP`, `EOPNOTSUPP`; on Windows `ERROR_NOT_SAME_DEVICE`,
-  `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`) or the blob reached the filesystem's link
+  `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`, `ERROR_ACCESS_DENIED`) or the blob reached the filesystem's link
   limit (`EMLINK`, `ERROR_TOO_MANY_LINKS`), the package path holds a regular file as before:
   the staged file is renamed there (a new blob is renamed on, so no blob is left), or, when
-  the staged file is already gone (the recovery below), the blob's bytes are copied through
-  the job's staging. Only that file loses its dedup; the agent logs it at debug level with the
+  the staged file is already gone (the recovery below), the blob's bytes are copied into a
+  temporary file next to the staged path and renamed into place (a stop part-way leaves only
+  that temporary file, which the next copy replaces; the recovery still verifies the intact
+  blob). Only that file loses its dedup; the agent logs it at debug level with the
   reason. Any other link failure fails the install and returns the staged file.
-- **Delete** unlinks the manifest's files, then **sweeps** the store: every blob with link
-  count 1 (no package path left) is removed, and so is a shard directory it empties. The
-  sweep also runs at start (a stop between a delete and its sweep) and after a discarded
-  partial install. A blob named by an `intent.json` in staging is kept, and an unreadable
+- **Delete** unlinks the manifest's files, then **sweeps** their blobs (by the manifest's
+  SHA-256, so a delete costs its own files): a blob with link count 1 (no package path left)
+  is removed, and so is a shard directory it empties. A full sweep of the store runs at start
+  (a stop between a delete and its sweep, or an orphan left by a rollback) and after a
+  discarded partial install. A blob named by an `intent.json` in staging is kept, and an unreadable
   intent skips the sweep, since an interrupted install may still need it. Place and sweep are
   serialized per store, so a sweep never removes a blob that an install has found present and
   is about to link.
@@ -493,7 +499,9 @@ archive, so dedup works on whole archives (the identical `cudart` zip of every b
   else the job fails), and links the package path from it. A stop after a link is the case of a
   destination that already holds the intended bytes (adopted).
 - **Rollback** of a failed install unlinks the package paths it linked; a blob left without
-  any other link goes back to staging as the job's file, and a regular file is moved back. A
+  any other link goes back to staging as the job's file unless another job's intent names it
+  (an interrupted identical install recovers from it, so it stays in the store), and a regular
+  file is moved back (one whose link count cannot be read is kept in place). A
   staging file is reopened for writing when a job resumes, so staging never receives an inode
   that a package or the store also links: a file whose blob is shared stays absent from
   staging (its bytes are kept by the blob, the job is failed).

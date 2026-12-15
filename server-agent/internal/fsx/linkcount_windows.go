@@ -24,6 +24,7 @@ func isPlatformLinkUnsupported(err error) bool {
 		windows.ERROR_NOT_SAME_DEVICE,
 		windows.ERROR_NOT_SUPPORTED,
 		windows.ERROR_INVALID_FUNCTION,
+		windows.ERROR_ACCESS_DENIED,
 	} {
 		if errors.Is(err, target) {
 			return true

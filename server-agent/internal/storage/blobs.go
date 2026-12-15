@@ -12,6 +12,7 @@ import (
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path"
+	"strings"
 	"sync"
 )
 
@@ -25,8 +26,9 @@ import (
 // link limit) the package path holds a regular file as before the store
 // existed; the dedup of that file is lost, nothing else changes.
 //
-// Place, Unplace, Release and Sweep are serialized by mu, so a sweep never
-// removes a blob that a Place has found present and is about to link.
+// Place, Unplace, Release, Sweep and SweepSums are serialized by mu, so a
+// sweep never removes a blob that a Place has found present and is about to
+// link.
 type blobStore struct {
 	root *os.Root
 	mu   sync.Mutex
@@ -34,6 +36,12 @@ type blobStore struct {
 	// link makes newname a hard link to oldname (os.Root.Link; tests inject
 	// failures).
 	link func(root *os.Root, oldname, newname string) error
+	// countLinks returns a regular file's link count (linkCountAt; tests
+	// inject failures).
+	countLinks func(root *os.Root, rel string) (uint64, error)
+	// copyData copies a blob's bytes in copyBlob (io.Copy; tests inject a
+	// stop part-way).
+	copyData func(dst io.Writer, src io.Reader) (int64, error)
 	// beforeLink runs inside Place right before the link (tests only).
 	beforeLink func(finalRel string)
 	// crashBeforeLink, when it returns true, makes Place stop after a new
@@ -48,14 +56,17 @@ var errBlobSimulatedCrash = errors.New("storage: simulated crash before the blob
 var errInvalidBlobSum = errors.New("storage: invalid blob SHA-256")
 
 func newBlobStore(root *os.Root) *blobStore {
-	return &blobStore{root: root, link: (*os.Root).Link}
+	return &blobStore{root: root, link: (*os.Root).Link, countLinks: linkCountAt, copyData: io.Copy}
 }
 
 // blobRel is the root-relative path of the blob holding bytes with the given
 // SHA-256 (lowercase hex, already validated).
 func blobRel(sum string) string {
-	return blobsDirName + "/sha256/" + sum[:2] + "/" + sum
+	return blobShardsDir + "/" + sum[:2] + "/" + sum
 }
+
+// blobShardsDir holds the store's shard directories (<aa>).
+const blobShardsDir = blobsDirName + "/sha256"
 
 // Place puts the staged file at finalRel as a link to the blob of sum, which
 // must be the SHA-256 the agent itself computed for the staged bytes. When
@@ -81,12 +92,27 @@ func (b *blobStore) Place(stagedRel, finalRel, sum string) error {
 	fi, err := b.root.Lstat(blob)
 	switch {
 	case err == nil && fi.Mode().IsRegular():
-		return b.linkExisting(blob, stagedRel, finalRel)
+		if !b.wrongSize(fi, stagedRel) {
+			return b.linkExisting(blob, stagedRel, finalRel)
+		}
+		// Damaged: the verified staged file replaces it. Packages that
+		// still link the old inode keep it; the inventory reports their
+		// size mismatch.
+		slog.Warn("storage: a blob's size differs from the verified file; replacing the blob", "blob", blob)
+		if err := b.root.Remove(blob); err != nil {
+			return err
+		}
 	case err == nil:
 		return errNotRegular
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
+	return b.placeNew(blob, stagedRel, finalRel)
+}
+
+// placeNew renames the staged file into the store as the blob and links
+// finalRel to it.
+func (b *blobStore) placeNew(blob, stagedRel, finalRel string) error {
 	if err := b.root.MkdirAll(path.Dir(blob), 0o700); err != nil {
 		return err
 	}
@@ -97,6 +123,15 @@ func (b *blobStore) Place(stagedRel, finalRel, sum string) error {
 		return errBlobSimulatedCrash
 	}
 	return b.linkNew(blob, stagedRel, finalRel)
+}
+
+// wrongSize reports whether the staged file is present and its size differs
+// from the blob's (blob is the blob's Lstat): bytes of one SHA-256 have one
+// size, so the blob is damaged. An absent staged file (the recovery, which
+// hashed the blob) compares nothing.
+func (b *blobStore) wrongSize(blob os.FileInfo, stagedRel string) bool {
+	si, err := b.root.Lstat(stagedRel)
+	return err == nil && si.Size() != blob.Size()
 }
 
 // linkNew links finalRel to a blob that was the staged file a moment ago.
@@ -166,14 +201,18 @@ func logLinkFallback(finalRel string, err error) {
 	slog.Debug("storage: hardlinking a package file to its blob failed; storing a regular file", "file", finalRel, "reason", err)
 }
 
-// copyBlob writes the blob's bytes into a fresh file at stagedRel (inside the
-// job's staging, so an interrupted copy never leaves a partial file in the
-// layout) and renames it to finalRel.
+// copyBlob writes the blob's bytes into a fresh file next to stagedRel
+// (copyTempRel, inside the job's staging) and renames it to finalRel. A stop
+// part-way leaves a partial file only at that temporary path: never in the
+// layout, and never at the staged path, so the recovery still finds the
+// staged file absent and verifies the intact blob; the next copy replaces the
+// leftover.
 func (b *blobStore) copyBlob(blob, stagedRel, finalRel string) (err error) {
-	if err := b.root.Remove(stagedRel); err != nil && !errors.Is(err, os.ErrNotExist) {
+	tmp := copyTempRel(stagedRel)
+	if err := b.root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := b.root.MkdirAll(path.Dir(stagedRel), 0o700); err != nil {
+	if err := b.root.MkdirAll(path.Dir(tmp), 0o700); err != nil {
 		return err
 	}
 	src, err := b.root.Open(blob)
@@ -181,16 +220,16 @@ func (b *blobStore) copyBlob(blob, stagedRel, finalRel string) (err error) {
 		return err
 	}
 	defer src.Close()
-	dst, err := b.root.OpenFile(stagedRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	dst, err := b.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
-			_ = b.root.Remove(stagedRel)
+			_ = b.root.Remove(tmp)
 		}
 	}()
-	_, err = io.Copy(dst, src)
+	_, err = b.copyData(dst, src)
 	if err == nil {
 		err = dst.Sync()
 	}
@@ -200,15 +239,19 @@ func (b *blobStore) copyBlob(blob, stagedRel, finalRel string) (err error) {
 	if err != nil {
 		return err
 	}
-	return b.root.Rename(stagedRel, finalRel)
+	return b.root.Rename(tmp, finalRel)
 }
 
 // Unplace undoes a Place for a rolled-back install. A package path linked to
-// the blob is unlinked; when that leaves the blob without any other link, the
-// blob goes back to stagedRel as the job's file. A regular package path is
-// moved back to stagedRel. Staging files are reopened for writing (a resumed
-// upload truncates to its checkpoint), so staging never receives an inode
-// that anything else links: the job's file then stays absent instead.
+// the blob is unlinked; when that leaves the blob without any other link and
+// no other job's staging intent names it, the blob goes back to stagedRel as
+// the job's file (an intent of another job means an interrupted install
+// recovers from that blob, so it stays in the store). A regular package path
+// is moved back to stagedRel; one whose link count cannot be read is kept and
+// the error returned (it may be the job's only copy). Staging files are
+// reopened for writing (a resumed upload truncates to its checkpoint), so
+// staging never receives an inode that anything else links: the job's file
+// then stays absent instead.
 func (b *blobStore) Unplace(finalRel, stagedRel, sum string) error {
 	if !pkgfmt.ValidSHA256(sum) {
 		return errInvalidBlobSum
@@ -220,15 +263,45 @@ func (b *blobStore) Unplace(finalRel, stagedRel, sum string) error {
 		if err := b.root.Remove(finalRel); err != nil {
 			return err
 		}
-		if n, err := linkCountAt(b.root, blob); err == nil && n == 1 && b.absent(stagedRel) {
+		if b.mayReclaim(blob, stagedRel) {
 			return b.root.Rename(blob, stagedRel)
 		}
 		return nil
 	}
-	if n, err := linkCountAt(b.root, finalRel); err != nil || n != 1 {
+	n, err := b.countLinks(b.root, finalRel)
+	switch {
+	case err != nil:
+		return err
+	case n > 1:
 		return b.root.Remove(finalRel)
 	}
 	return b.root.Rename(finalRel, stagedRel)
+}
+
+// mayReclaim reports whether a rollback may take the blob back into its
+// job's staging at stagedRel: nothing else links it, the staged path is free
+// and no other job's intent names it.
+func (b *blobStore) mayReclaim(blob, stagedRel string) bool {
+	if n, err := b.countLinks(b.root, blob); err != nil || n != 1 || !b.absent(stagedRel) {
+		return false
+	}
+	others, ok := pendingBlobSums(b.root, stagingJobOf(stagedRel))
+	if !ok {
+		return false
+	}
+	_, named := others[path.Base(blob)]
+	return !named
+}
+
+// stagingJobOf returns the job directory name of a staging path
+// (.staging/<job>/...), or "" for any other path.
+func stagingJobOf(stagedRel string) string {
+	rest, ok := strings.CutPrefix(stagedRel, stagingDirName+"/")
+	if !ok {
+		return ""
+	}
+	job, _, _ := strings.Cut(rest, "/")
+	return job
 }
 
 // Release removes one package path (unlink only; the blob and every other
@@ -249,25 +322,59 @@ func (b *blobStore) Release(finalRel string) error {
 func (b *blobStore) Sweep() (removed int, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	keep, ok := pendingBlobSums(b.root)
+	keep, ok := b.sweepKeep()
 	if !ok {
-		slog.Debug("storage: an install intent is unreadable; skipping the blob sweep")
 		return 0, nil
 	}
-	top := blobsDirName + "/sha256"
-	shards, err := readDirNames(b.root, top)
+	shards, err := readDirNames(b.root, blobShardsDir)
 	if err != nil {
 		return 0, err
 	}
 	for _, shard := range shards {
-		n, serr := b.sweepShard(top+"/"+shard, shard, keep)
+		n, serr := b.sweepShard(blobShardsDir+"/"+shard, shard, keep)
 		removed += n
 		if serr != nil && err == nil {
 			err = serr
 		}
-		_ = b.root.Remove(top + "/" + shard) // only when empty
+		_ = b.root.Remove(blobShardsDir + "/" + shard) // only when empty
 	}
 	return removed, err
+}
+
+// SweepSums is Sweep for the blobs of the given SHA-256 only (the files a
+// delete released), so a delete costs its own files, not the whole store.
+// Other orphans wait for the sweep at start.
+func (b *blobStore) SweepSums(sums []string) (removed int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	keep, ok := b.sweepKeep()
+	if !ok {
+		return 0, nil
+	}
+	for _, sum := range sums {
+		if !pkgfmt.ValidSHA256(sum) {
+			continue
+		}
+		gone, rerr := b.sweepBlob(blobRel(sum), sum, keep)
+		if gone {
+			removed++
+			_ = b.root.Remove(path.Dir(blobRel(sum))) // only when empty
+		}
+		if rerr != nil && err == nil {
+			err = rerr
+		}
+	}
+	return removed, err
+}
+
+// sweepKeep returns the blobs the staging intents name; ok is false (logged)
+// when an intent is unreadable and nothing may be swept.
+func (b *blobStore) sweepKeep() (map[string]struct{}, bool) {
+	keep, ok := pendingBlobSums(b.root, "")
+	if !ok {
+		slog.Debug("storage: an install intent is unreadable; skipping the blob sweep")
+	}
+	return keep, ok
 }
 
 // sweepShard removes the unlinked blobs of one shard directory.
@@ -277,34 +384,51 @@ func (b *blobStore) sweepShard(dir, shard string, keep map[string]struct{}) (rem
 		return 0, err
 	}
 	for _, n := range names {
-		if _, pending := keep[n]; pending || !pkgfmt.ValidSHA256(n) || n[:2] != shard {
+		if !pkgfmt.ValidSHA256(n) || n[:2] != shard {
 			continue
 		}
-		count, cerr := linkCountAt(b.root, dir+"/"+n)
-		if cerr != nil || count != 1 {
-			continue
+		gone, rerr := b.sweepBlob(dir+"/"+n, n, keep)
+		if gone {
+			removed++
 		}
-		if rerr := b.root.Remove(dir + "/" + n); rerr != nil {
-			if err == nil {
-				err = rerr
-			}
-			continue
+		if rerr != nil && err == nil {
+			err = rerr
 		}
-		removed++
 	}
 	return removed, err
 }
 
+// sweepBlob removes the blob at rel when no package path links it (link
+// count 1) and no intent in keep names its SHA-256. An absent or unreadable
+// blob is left alone.
+func (b *blobStore) sweepBlob(rel, sum string, keep map[string]struct{}) (bool, error) {
+	if _, pending := keep[sum]; pending {
+		return false, nil
+	}
+	count, err := b.countLinks(b.root, rel)
+	if err != nil || count != 1 {
+		return false, nil
+	}
+	if err := b.root.Remove(rel); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // pendingBlobSums returns the SHA-256 of every file named by an install
-// intent in the root's staging. ok is false when an intent exists but cannot
-// be read.
-func pendingBlobSums(root *os.Root) (map[string]struct{}, bool) {
+// intent in the root's staging, except the intent of the job directory
+// exceptJob ("" = none). ok is false when an intent exists but cannot be
+// read.
+func pendingBlobSums(root *os.Root, exceptJob string) (map[string]struct{}, bool) {
 	jobs, err := readDirNames(root, stagingDirName)
 	if err != nil {
 		return nil, false
 	}
 	keep := map[string]struct{}{}
 	for _, job := range jobs {
+		if job == exceptJob {
+			continue
+		}
 		raw, err := root.ReadFile(stagingDirName + "/" + job + "/" + intentFileName)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -365,3 +489,7 @@ func (b *blobStore) absent(rel string) bool {
 	_, err := b.root.Lstat(rel)
 	return errors.Is(err, os.ErrNotExist)
 }
+
+// copyTempRel is where copyBlob writes, next to the staged path: a stop
+// part-way leaves a partial file there, never at the staged path itself.
+func copyTempRel(stagedRel string) string { return stagedRel + ".blobcopy" }

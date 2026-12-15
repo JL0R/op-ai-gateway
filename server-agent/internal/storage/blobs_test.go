@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"op-ai-server-agent/internal/fsx"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -488,5 +489,166 @@ func TestIdenticalCudartArchivesStoredOnce(t *testing.T) {
 func TestBlobDirIsNoPackagePath(t *testing.T) {
 	if _, _, err := packageDir("binary", "", blobsDirName, "b1", ""); !errors.Is(err, errUnsafePackage) {
 		t.Fatal(".blobs accepted as a binary name")
+	}
+}
+
+// A rollback never takes a blob that another job's pending intent names: an
+// identical job that fails and rolls back before the interrupted job's
+// recovery leaves the blob in the store, and the recovery still links it.
+func TestBlobStoreUnplaceKeepsABlobAnotherIntentNeeds(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("needed by an interrupted install")
+	sum := sha(data)
+	stage(t, root, ".staging/jx/files/0", "m/x/f", data)
+	raw, _ := json.Marshal(installIntent{PackageID: "spk_x", Files: []intentFile{{RelPath: "f", Size: int64(len(data)), SHA256: sum}}})
+	if err := root.WriteFile(".staging/jx/"+intentFileName, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.crashBeforeLink = func(string) bool { return true }
+	if err := b.Place(".staging/jx/files/0", "m/x/f", sum); !errors.Is(err, errBlobSimulatedCrash) {
+		t.Fatalf("crash: %v", err)
+	}
+	b.crashBeforeLink = nil
+	// Job y, with the same bytes, places and rolls back before x recovers.
+	stage(t, root, ".staging/jy/files/0", "m/y/f", data)
+	if err := root.WriteFile(".staging/jy/"+intentFileName, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Place(".staging/jy/files/0", "m/y/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unplace("m/y/f", ".staging/jy/files/0", sum); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(blobPath(dir, sum)) || exists(filepath.Join(dir, ".staging", "jy", "files", "0")) {
+		t.Fatal("the rollback took a blob another job's intent names")
+	}
+	// x's recovery: staged file gone, the blob holds the bytes.
+	if err := b.Place(".staging/jx/files/0", "m/x/f", sum); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if f := filepath.Join(dir, "m", "x", "f"); !bytes.Equal(readBytes(t, f), data) || !sameFile(t, f, blobPath(dir, sum)) {
+		t.Fatal("the interrupted install did not recover from the blob")
+	}
+}
+
+// A regular final file whose link count cannot be read is kept: it may be
+// the job's only copy.
+func TestBlobStoreUnplaceKeepsAFileWithAnUnreadableLinkCount(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("only copy")
+	sum := sha(data)
+	b.link = linkErr(syscall.EXDEV)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	b.countLinks = func(*os.Root, string) (uint64, error) { return 0, syscall.EIO }
+	if err := b.Unplace("m/a/f", ".staging/j1/0", sum); err == nil {
+		t.Fatal("an unreadable link count was not reported")
+	}
+	if !bytes.Equal(readBytes(t, filepath.Join(dir, "m", "a", "f")), data) {
+		t.Fatal("the only copy was removed")
+	}
+}
+
+// A stop part-way through copying a blob never leaves a partial file at the
+// staged path (which the recovery would hash and refuse) or in the layout; a
+// leftover from such a stop does not block the next copy.
+func TestBlobStoreCopyNeverLeavesAPartialStagedFile(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("bytes copied out of the blob")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MkdirAll("m/b", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b.link = linkErr(syscall.EMLINK)
+	staged := filepath.Join(dir, ".staging", "j2", "0")
+	var partialAtStaged bool
+	b.copyData = func(dst io.Writer, src io.Reader) (int64, error) {
+		n, _ := io.CopyN(dst, src, 5)
+		partialAtStaged = exists(staged)
+		return n, errBlobSimulatedCrash
+	}
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err == nil {
+		t.Fatal("the interrupted copy reported success")
+	}
+	if partialAtStaged || exists(staged) || exists(filepath.Join(dir, "m", "b", "f")) {
+		t.Fatal("a partial copy was visible at the staged path or in the layout")
+	}
+	// A leftover from a stop that skipped every cleanup.
+	if err := root.MkdirAll(".staging/j2", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(copyTempRel(".staging/j2/0"), []byte("part"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.copyData = io.Copy
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err != nil {
+		t.Fatalf("copy after a leftover: %v", err)
+	}
+	if f := filepath.Join(dir, "m", "b", "f"); !bytes.Equal(readBytes(t, f), data) || sameFile(t, f, blobPath(dir, sum)) {
+		t.Fatal("the copy did not produce a regular file with the blob's bytes")
+	}
+	if exists(filepath.Join(dir, filepath.FromSlash(copyTempRel(".staging/j2/0")))) {
+		t.Fatal("the copy's temporary file was left behind")
+	}
+}
+
+// A present blob whose size differs from the verified staged file is damaged:
+// the staged file replaces it and the package links the replacement.
+func TestBlobStoreReplacesABlobOfTheWrongSize(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	data := []byte("the verified bytes")
+	sum := sha(data)
+	if err := root.MkdirAll(path.Dir(blobRel(sum)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(blobRel(sum), []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "m", "a", "f")
+	if !bytes.Equal(readBytes(t, f), data) || !sameFile(t, f, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, blobPath(dir, sum)), data) {
+		t.Fatal("a blob of the wrong size was linked instead of replaced")
+	}
+}
+
+// A delete sweeps only the blobs of the files it released; other orphans
+// wait for the sweep at start.
+func TestDeleteSweepsOnlyTheDeletedPackagesBlobs(t *testing.T) {
+	e := newUploadEnv(t)
+	other := []byte("an unrelated orphan")
+	b := e.s.binBlobs
+	stage(t, e.s.bin, ".staging/jo/0", "o/f", other)
+	if err := b.Place(".staging/jo/0", "o/f", sha(other)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Release("o/f"); err != nil {
+		t.Fatal(err)
+	}
+	archive := zipOf(t, map[string]string{"f": "x"})
+	applyUploads(e.s, "e1", binarySession("job-1", archive))
+	if r := put(t, e.s, "job-1", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+	applyDelete(t, e.s, "job-del", "spk_job-1")
+	if exists(blobPath(e.bin, sha(archive))) {
+		t.Fatal("the deleted package's blob survived its delete")
+	}
+	if !exists(blobPath(e.bin, sha(other))) {
+		t.Fatal("a delete swept a blob it did not release")
 	}
 }

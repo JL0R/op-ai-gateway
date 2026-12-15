@@ -20,6 +20,9 @@ import (
 //   - ENOTSUP / EOPNOTSUPP / ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION:
 //     the filesystem does not implement links (for example FAT or exFAT on
 //     Windows).
+//   - ERROR_ACCESS_DENIED (Windows): the Windows counterpart of EPERM; some
+//     filesystems and network shares refuse CreateHardLink with it. The
+//     fallback is a copy, so an actual permission problem surfaces there.
 //
 // Not treated as unsupported: EMLINK (the filesystem supports links but this
 // inode hit its link limit; a copy is a policy choice, not a capability

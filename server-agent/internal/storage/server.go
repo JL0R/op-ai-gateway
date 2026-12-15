@@ -227,9 +227,9 @@ func (s *Server) blobsFor(root *os.Root) *blobStore {
 }
 
 // sweepBlobs removes the blobs of root that no package links any more: at
-// start (a stop between a delete and its sweep, or during a rollback), after
-// every delete and after a discarded partial install. A failure is logged;
-// the next sweep retries.
+// start (a stop between a delete and its sweep, or during a rollback) and
+// after a discarded partial install. A failure is logged; the next sweep
+// retries.
 func (s *Server) sweepBlobs(root *os.Root) {
 	removed, err := s.blobsFor(root).Sweep()
 	if err != nil {
@@ -237,6 +237,22 @@ func (s *Server) sweepBlobs(root *os.Root) {
 	}
 	if removed > 0 {
 		slog.Debug("storage: removed unreferenced blobs", "count", removed)
+	}
+}
+
+// sweepReleasedBlobs sweeps the blobs of a deleted package's files (the
+// manifest's SHA-256), so a delete costs its own files, not the whole store.
+func (s *Server) sweepReleasedBlobs(root *os.Root, e catalogEntry) {
+	sums := make([]string, 0, len(e.Files))
+	for _, f := range e.Files {
+		sums = append(sums, f.SHA256)
+	}
+	removed, err := s.blobsFor(root).SweepSums(sums)
+	if err != nil {
+		slog.Warn("storage: sweeping a deleted package's blobs failed", "package", e.ID, "error", err)
+	}
+	if removed > 0 {
+		slog.Debug("storage: removed unreferenced blobs", "package", e.ID, "count", removed)
 	}
 }
 
@@ -645,7 +661,7 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", err)
 			return fail("delete failed")
 		}
-		s.sweepBlobs(root)
+		s.sweepReleasedBlobs(root, e)
 		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
 	}
 	return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
