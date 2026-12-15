@@ -322,8 +322,8 @@ func TestDeleteInstalledRefusesInUse(t *testing.T) {
 	if exists(rec.Path) {
 		t.Fatal("the package directory survived a delete")
 	}
-	if !exists(filepath.Join(e.bins, "llama")) {
-		t.Fatal("a directory above the package path was removed")
+	if exists(filepath.Join(e.bins, "llama")) || !exists(e.bins) {
+		t.Fatal("the empty parent must go, the install dir must stay")
 	}
 	if _, ok := led.Committed("job-1"); ok {
 		t.Fatal("record kept after a delete")

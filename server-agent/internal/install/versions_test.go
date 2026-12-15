@@ -169,3 +169,88 @@ func TestLedgerBeginRefusesNestedRecord(t *testing.T) {
 		t.Fatalf("sibling Begin = %v", err)
 	}
 }
+
+func deleteInstalled(t *testing.T, in *Installer, id, installJob string) {
+	t.Helper()
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: id, InstallJobID: installJob}))
+	waitPhase(t, in, id, transfer.PhaseDone)
+}
+
+// TestDeletePrunesEmptyParents: deleting a versioned or variant package also
+// removes the parent directories it made, up to the first non-empty one and
+// never the category.
+func TestDeletePrunesEmptyParents(t *testing.T) {
+	src, srv := newFakeSource(t)
+	data := []byte("weights")
+	src.set("job-legacy", data)
+
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	v2 := versionedModelRecord(t, e, "j-v2", "chat", "qwen", "v2", "Q8_0")
+	v2.Version, v2.Variant = "v2", "Q8_0"
+	must(t, led.Add(v2))
+	in := ledgerInstaller(t, e, led, nil)
+
+	deleteInstalled(t, in, "del-1", "j-v2")
+	if exists(filepath.Join(e.models, "chat", "qwen")) {
+		t.Fatal("empty parents of the deleted variant package were left")
+	}
+	if !exists(filepath.Join(e.models, "chat")) {
+		t.Fatal("the category directory was removed")
+	}
+	in.Apply(docOf(modelCopy(t, srv, "job-legacy", "qwen", tfile{"m.gguf", data})))
+	waitPhase(t, in, "job-legacy", transfer.PhaseDone)
+
+	t.Run("a sibling keeps the shared parent", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		a := versionedModelRecord(t, e, "j-a", "chat", "qwen", "v2", "Q8_0")
+		a.Version, a.Variant = "v2", "Q8_0"
+		b := versionedModelRecord(t, e, "j-b", "chat", "qwen", "v3")
+		b.Version = "v3"
+		must(t, led.Add(a))
+		must(t, led.Add(b))
+		in := ledgerInstaller(t, e, led, nil)
+		deleteInstalled(t, in, "del-2", "j-a")
+		if exists(filepath.Join(e.models, "chat", "qwen", "v2")) {
+			t.Fatal("v2 was left")
+		}
+		if !exists(filepath.Join(e.models, "chat", "qwen", "v3", "m.gguf")) {
+			t.Fatal("the sibling was touched")
+		}
+	})
+	t.Run("binary parents go, the install dir stays", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		rec := writePackage(t, e.bins, "j-bin", time.Unix(1000, 0).UTC())
+		pkg := filepath.Join(e.bins, "llama", "b1", "vulkan")
+		must(t, os.MkdirAll(filepath.Dir(pkg), 0o755))
+		must(t, os.Rename(rec.Path, pkg))
+		rec.Path, rec.Version, rec.Variant = pkg, "b1", "vulkan"
+		must(t, led.Add(rec))
+		in := ledgerInstaller(t, e, led, nil)
+		deleteInstalled(t, in, "del-3", "j-bin")
+		if exists(filepath.Join(e.bins, "llama")) || !exists(e.bins) {
+			t.Fatal("binary parents not pruned exactly up to the install dir")
+		}
+	})
+}
+
+// TestHelperRemovePrunesParentsBelowWSLRoot: the helper's remove (the same
+// functions) keeps "binaries" and "models/<category>" and prunes below them.
+func TestHelperRemovePrunesParentsBelowWSLRoot(t *testing.T) {
+	dir := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(dir, "models", "chat", "qwen", "v2", "Q8_0"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(dir, "binaries", "llama", "b1", "vulkan"), 0o755))
+	root, err := os.OpenRoot(dir)
+	must(t, err)
+	defer func() { _ = root.Close() }()
+	must(t, RemoveArchivePackage(root, "models/chat/qwen/v2/Q8_0", nil))
+	must(t, RemoveArchivePackage(root, "binaries/llama/b1/vulkan", nil))
+	if exists(filepath.Join(dir, "models", "chat", "qwen")) || exists(filepath.Join(dir, "binaries", "llama")) {
+		t.Fatal("empty parents left")
+	}
+	if !exists(filepath.Join(dir, "models", "chat")) || !exists(filepath.Join(dir, "binaries")) {
+		t.Fatal("a layout directory was removed")
+	}
+}

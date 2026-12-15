@@ -1354,7 +1354,7 @@ the distro spelled as configured and the path a Linux path there; absent nativel
 script runs or ran there) and `SnapshotDigest` (a scripted install's digest over its sealed
 tree). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
 and `"version":2` otherwise, so an agent downgraded below 0.29.0 keeps reading a ledger that holds
-no install package; it reads both. A binary's
+no install package; it reads both. A `Variant` adds no ledger version either: a ledger that holds a variant record cannot be read by an agent older than the one that introduced variants (the strict parse rejects the unknown field), so a downgrade after variant installs needs those packages deleted first. A binary's
 file is executable when its listing entry is ([§14](#14-archive-compatibility)) and, **on a
 Windows host**, also when its name ends in `.exe` (ASCII case-insensitive,
 `pkgfmt.HasExeSuffix`, the same rule `Permit` applies there, [§18](#18-installed-binaries-the-local-opt-in)):
@@ -1592,6 +1592,14 @@ target; the empty source is ignored), and a cancel is admitted for whoever passe
 
 **What the agent removes.** The delete runs outside the copy concurrency cap and reports `queued`
 until its outcome:
+
+After the package directory itself the agent also removes the now-empty parents a version or
+variant segment made (`<name>/<version>`, `<category>/<name>/<version>`, ...), nearest first,
+stopping at the first non-empty directory and never removing the install directory, the
+`binaries` or `models` directory of a WSL root, or a model category. The same applies when
+an install is rolled back, natively and through the WSL helper. A left-over empty
+`<category>/<name>/<version>` would otherwise make a later legacy install of the same name fail
+with `install.target_exists`.
 
 1. No ledger at all: `install.ledger_unavailable`. No committed record for the install job id:
    `done` (idempotent, also after a restart with the entry still in the document).

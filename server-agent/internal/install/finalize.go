@@ -435,7 +435,7 @@ func (in *Installer) moveLocked(ctx context.Context, st *jobState, tree string, 
 		return nil, "", &Error{Code: CodeTargetExists}
 	}
 	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
-	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel)}
+	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel), keep: nativeKeep(st.kind)}
 	if err := in.beginRecord(st, abs, files, desc, phase); err != nil {
 		return nil, "", err
 	}
@@ -608,6 +608,7 @@ type finalMove struct {
 	finalRel      string
 	parent        string
 	parentExisted bool
+	keep          int // leading segments of parent that are layout, never pruned
 }
 
 // abort drops the pending ledger record.
@@ -622,6 +623,7 @@ func (m *finalMove) abort() {
 func (m *finalMove) dropParent() {
 	if !m.parentExisted {
 		_ = m.root.Remove(m.parent) // only if still empty
+		pruneParents(m.root, m.parent, m.keep)
 	}
 }
 

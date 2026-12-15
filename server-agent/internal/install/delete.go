@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
@@ -357,9 +358,9 @@ func (in *Installer) removePackage(rec Record) error {
 		return err
 	}
 	if rec.SnapshotDigest != "" {
-		return removeSnapshotIn(in.roots[rec.Kind], rel, snap, in.beforePackageOpen)
+		return removeSnapshotIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind), snap, in.beforePackageOpen)
 	}
-	return removeArchiveIn(in.roots[rec.Kind], rel, rec.Files, in.beforePackageOpen)
+	return removeArchiveIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind), rec.Files, in.beforePackageOpen)
 }
 
 // RemoveArchivePackage removes the package at rel (slash-separated) inside
@@ -372,14 +373,44 @@ func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
 	if !localSlashRel(rel) {
 		return errBadPackagePath
 	}
-	return removeArchiveIn(root, rel, files, nil)
+	return removeArchiveIn(root, rel, wslKeep(rel), files, nil)
+}
+
+// nativeKeep is the number of leading segments of a native package path that
+// belong to the install layout and are never pruned: the model category.
+func nativeKeep(kind string) int {
+	if kind == pkgfmt.KindModel {
+		return 1
+	}
+	return 0
+}
+
+// wslKeep is nativeKeep for a path below a WSL root: "binaries" or
+// "models/<category>".
+func wslKeep(rel string) int {
+	if strings.HasPrefix(rel, "models/") {
+		return 2
+	}
+	return 1
+}
+
+// pruneParents removes the now-empty parent directories of rel (a package
+// directory already removed), nearest first, and stops at the first one that
+// is not empty or whose removal fails. The first keep segments are layout,
+// never removed, and neither is the root itself.
+func pruneParents(root *os.Root, rel string, keep int) {
+	for p := path.Dir(rel); p != "." && strings.Count(p, "/") >= keep; p = path.Dir(p) {
+		if root.Remove(p) != nil {
+			return
+		}
+	}
 }
 
 // removeArchiveIn is removePackage for a record without a snapshot: the
 // package directory rel inside root (openPackageIn), its listed files, then
 // its empty directories. hook runs right before the package is opened (a
 // test seam).
-func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func()) error {
+func removeArchiveIn(root *os.Root, rel string, keep int, files []RecordFile, hook func()) error {
 	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
@@ -394,6 +425,7 @@ func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func())
 	pruneEmptyDirs(pkg, ".", 0)
 	_ = pkg.Close()
 	_ = root.Remove(rel) // the package directory itself, only when empty
+	pruneParents(root, rel, keep)
 	if failed {
 		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
 	}
@@ -460,7 +492,7 @@ func openPackageIn(root *os.Root, rel string, hook func()) (*os.Root, error) {
 // Anything left at the package path is foreign: install.package_changed
 // (copy.io_failed when a recorded entry could not be removed), and the
 // record stays, so the same delete runs again once the operator removed it.
-func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func()) error {
+func removeSnapshotIn(root *os.Root, rel string, keep int, snap []SnapshotEntry, hook func()) error {
 	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
@@ -479,6 +511,7 @@ func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func
 	pruneEmptyDirs(pkg, ".", 0)
 	_ = pkg.Close()
 	_ = root.Remove(rel) // the package directory itself, only when empty
+	pruneParents(root, rel, keep)
 	switch _, err := root.Lstat(rel); {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
@@ -498,7 +531,7 @@ func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) e
 	if !localSlashRel(rel) {
 		return errBadPackagePath
 	}
-	return removeSnapshotIn(root, rel, entries, nil)
+	return removeSnapshotIn(root, rel, wslKeep(rel), entries, nil)
 }
 
 // unsealRoot gives every real directory of the tree inside pkg owner rwx

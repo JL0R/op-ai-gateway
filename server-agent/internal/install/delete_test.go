@@ -93,8 +93,8 @@ func TestDeleteSnapshotPackage(t *testing.T) {
 	if exists(s.final) {
 		t.Fatal("the package directory survived the delete")
 	}
-	if !exists(filepath.Join(s.e.bins, "llama.cpp")) {
-		t.Fatal("a directory above the package path was removed")
+	if exists(filepath.Join(s.e.bins, "llama.cpp")) || !exists(s.e.bins) {
+		t.Fatal("the empty parent must go, the install dir must stay")
 	}
 	if b, err := os.ReadFile(victim); err != nil || string(b) != "victim" {
 		t.Fatalf("a delete followed a link out of the package: %q %v", b, err)
