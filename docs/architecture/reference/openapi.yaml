@@ -3595,6 +3595,136 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
         '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/sources:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: List a storage server's GitHub release sources
+      description: >
+        Answers {data: [{id, repo, mode, check_interval_seconds, keep_versions,
+        tracked, state, error, available_tag, last_checked_at, created_at}]}.
+        403 storage.manage_forbidden for a viewer.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [portal]
+      summary: Create a GitHub release source
+      description: >
+        Body {repo, mode, check_interval_seconds, keep_versions, tracked}
+        (owner/name; mode manual, notify or auto; 900 to 604800 s; 1 to 50
+        versions kept; at most 64 tracked assets; zero values and an empty mode
+        take the defaults). Answers 201 with the source. 400
+        storage.github_source_invalid, 409 storage.github_source_exists or
+        storage.agent_too_old (the agent does not declare storage_github).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/sources/{sid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: sid, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Change a GitHub release source
+      description: >
+        Body {mode, check_interval_seconds, keep_versions, tracked}; the
+        repository never changes. Answers the source. 400
+        storage.github_source_invalid, 404 storage.github_source_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [portal]
+      summary: Delete a GitHub release source
+      description: >
+        Removes the source; the packages imported from it stay. 404
+        storage.github_source_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: No content (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/storage-servers/{id}/github/listings:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Ask a storage server to list a GitHub repository's releases
+      description: >
+        Body {repo} (owner/name). Answers 201 with the pending listing
+        {request_id, state, repo, error_code, rate_limit_reset, truncated,
+        releases}. The request is cached in gateway memory for 10 minutes. 400
+        storage.github_source_invalid, 409 storage.agent_too_old or
+        storage.dir_not_configured, 429 storage.github_listing_limit.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '429': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/listings/{rid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: rid, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Poll a GitHub listing
+      description: >
+        Cache-Control no-store. state is pending, ready or failed; a ready
+        listing carries releases [{tag, published_at, prerelease,
+        assets_truncated, assets [{id, name, size, sha256, importable, guess,
+        suggested_dependencies}]}], a failed one an error_code (github.*). 410
+        storage.github_listing_expired once the listing is unknown or past its
+        cache time.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/imports:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Import chosen assets of a GitHub release as binary packages
+      description: >
+        Body {request_id, tag, assets [{asset_id, name, version, variant,
+        platform, shared, depends_on_asset_ids, depends_on_shared_ids}]} (1 to
+        100 importable .zip or .tar.gz assets of one release of a ready
+        listing). Answers 201 with {data: [github_import jobs]}, shared assets
+        first; a package that depends on an asset of the request starts once
+        that asset is imported. 400 storage.github_import_invalid,
+        storage.invalid_dependency or storage.invalid_platform, 409
+        storage.agent_too_old, storage.github_listing_not_ready,
+        storage.dir_not_configured, storage.space_unknown,
+        storage.space_insufficient, storage.package_exists or
+        storage.package_busy, 410 storage.github_listing_expired.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '410': { $ref: '#/components/responses/StorageError' }
   /api/portal/mirror/types:
     get:
       tags: [portal]

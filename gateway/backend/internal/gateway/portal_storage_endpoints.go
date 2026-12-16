@@ -31,6 +31,7 @@ const (
 	codeStorageLengthRequired   = "storage.length_required"
 	codeStorageChunkIncomplete  = "storage.chunk_incomplete"
 	codeStorageHFFailed         = "storage.hf_failed"
+	codeStorageGitHubFailed     = "storage.github_failed"
 	// codeUploadInvalidRequest is the listener-style code of a malformed chunk
 	// request (bad index, offset or query).
 	codeUploadInvalidRequest = "upload.invalid_request"
@@ -65,6 +66,13 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageHFListingNotReady, status: http.StatusConflict, code: "storage.hf_listing_not_ready", msg: "the listing is still pending or has failed"},
 	{err: portal.ErrStorageHFListingLimit, status: http.StatusTooManyRequests, code: "storage.hf_listing_limit", msg: "too many listings are pending; try again shortly"},
 	{err: portal.ErrStorageHFImportInvalid, status: http.StatusBadRequest, code: "storage.hf_import_invalid", msgFn: storageHFImportInvalidMsg},
+	{err: portal.ErrStorageGitHubSourceInvalid, status: http.StatusBadRequest, code: "storage.github_source_invalid", msgFn: storageGitHubSourceInvalidMsg},
+	{err: portal.ErrStorageGitHubSourceNotFound, status: http.StatusNotFound, code: "storage.github_source_not_found", msg: "GitHub source not found"},
+	{err: portal.ErrStorageGitHubSourceExists, status: http.StatusConflict, code: "storage.github_source_exists", msg: "the storage server already has a source for this repository"},
+	{err: portal.ErrStorageGitHubListingExpired, status: http.StatusGone, code: "storage.github_listing_expired", msg: "the listing is unknown or has expired; list the releases again"},
+	{err: portal.ErrStorageGitHubListingNotReady, status: http.StatusConflict, code: "storage.github_listing_not_ready", msg: "the listing is still pending or has failed"},
+	{err: portal.ErrStorageGitHubListingLimit, status: http.StatusTooManyRequests, code: "storage.github_listing_limit", msg: "too many listings are pending; try again shortly"},
+	{err: portal.ErrStorageGitHubImportInvalid, status: http.StatusBadRequest, code: "storage.github_import_invalid", msgFn: storageGitHubImportInvalidMsg},
 	{err: portal.ErrStoragePackageNotReady, status: http.StatusConflict, code: "storage.package_not_ready", msg: "the package is not ready to be copied"},
 	{err: portal.ErrStorageCopyInvalid, status: http.StatusBadRequest, code: "storage.copy_invalid", msgFn: storageCopyInvalidMsg},
 	{err: portal.ErrInstalledPackagesUnsupported, status: http.StatusConflict, code: "storage.installed_packages_unsupported", msg: "the agent of this server does not report installed packages"},
@@ -109,6 +117,18 @@ func storageHFImportInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageHFImportInvalid.Error()+": ")
 }
 
+// storageGitHubSourceInvalidMsg is the validation detail wrapped in an
+// ErrStorageGitHubSourceInvalid.
+func storageGitHubSourceInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageGitHubSourceInvalid.Error()+": ")
+}
+
+// storageGitHubImportInvalidMsg is the validation detail wrapped in an
+// ErrStorageGitHubImportInvalid.
+func storageGitHubImportInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageGitHubImportInvalid.Error()+": ")
+}
+
 // storageCopyInvalidMsg is the validation detail wrapped in an
 // ErrStorageCopyInvalid.
 func storageCopyInvalidMsg(err error) string {
@@ -127,7 +147,10 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
 // copy routes GET .../packages/{pkg}/copy-targets and POST
 // .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies, and POST
-// .../compare, and POST .../extract.
+// .../compare, and POST .../extract, and the GitHub routes GET|POST
+// .../github/sources, PUT|DELETE .../github/sources/{sid}, POST
+// .../github/listings, GET .../github/listings/{rid} and POST
+// .../github/imports.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -164,6 +187,8 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
 	case len(parts) >= 3 && parts[1] == "hf":
 		s.handlePortalStorageHF(w, r, token, serverID, parts[2:])
+	case len(parts) >= 3 && parts[1] == "github":
+		s.handlePortalStorageGitHub(w, r, token, serverID, parts[2:])
 	default:
 		http.NotFound(w, r)
 	}

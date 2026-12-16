@@ -604,6 +604,30 @@ func (_d *APIWithTracing) CreateGatewaySetupKey(ctx context.Context, t1 auth.Tok
 	return _d.API.CreateGatewaySetupKey(ctx, t1)
 }
 
+func (_d *APIWithTracing) CreateGitHubImport(ctx context.Context, t1 auth.Token, s1 string, g1 GitHubImportRequest) (sa1 []StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateGitHubImport")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateGitHubImport(ctx, t1, s1, g1)
+}
+
+func (_d *APIWithTracing) CreateGitHubSource(ctx context.Context, t1 auth.Token, s1 string, g1 GitHubSourceRequest) (g2 GitHubSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateGitHubSource(ctx, t1, s1, g1)
+}
+
 func (_d *APIWithTracing) CreateGroup(ctx context.Context, t1 auth.Token, c2 CreateGroupInput) (u1 UserGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateGroup")
 	defer span.End()
@@ -846,6 +870,18 @@ func (_d *APIWithTracing) DeleteChat(ctx context.Context, t1 auth.Token, s1 stri
 		}
 	}()
 	return _d.API.DeleteChat(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DeleteGitHubSource(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteGitHubSource(ctx, t1, s1, s2)
 }
 
 func (_d *APIWithTracing) DeleteGroup(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -1378,6 +1414,30 @@ func (_d *APIWithTracing) GetVendorAccountGroup(ctx context.Context, t1 auth.Tok
 		}
 	}()
 	return _d.API.GetVendorAccountGroup(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) GitHubListing(ctx context.Context, t1 auth.Token, s1 string, s2 string) (g1 GitHubListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GitHubListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GitHubListing(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) GitHubSources(ctx context.Context, t1 auth.Token, s1 string) (ga1 []GitHubSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GitHubSources")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GitHubSources(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) GroupMemberCandidates(ctx context.Context, t1 auth.Token, s1 string) (ua1 []UserRefDTO, err error) {
@@ -2430,6 +2490,18 @@ func (_d *APIWithTracing) RenewCertificateNow(ctx context.Context, t1 auth.Token
 	return _d.API.RenewCertificateNow(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) RequestGitHubListing(ctx context.Context, t1 auth.Token, s1 string, g1 GitHubListingRequest) (g2 GitHubListingDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequestGitHubListing")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequestGitHubListing(ctx, t1, s1, g1)
+}
+
 func (_d *APIWithTracing) RequestHFListing(ctx context.Context, t1 auth.Token, s1 string, h1 HFListingRequest) (h2 HFListingDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequestHFListing")
 	defer span.End()
@@ -3458,6 +3530,18 @@ func (_d *APIWithTracing) UpdateApplication(ctx context.Context, t1 auth.Token, 
 		}
 	}()
 	return _d.API.UpdateApplication(ctx, t1, s1, u1)
+}
+
+func (_d *APIWithTracing) UpdateGitHubSource(ctx context.Context, t1 auth.Token, s1 string, s2 string, g1 GitHubSourceRequest) (g2 GitHubSourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateGitHubSource(ctx, t1, s1, s2, g1)
 }
 
 func (_d *APIWithTracing) UpdateMapping(ctx context.Context, t1 auth.Token, s1 string, u1 UpdateMappingRequest) (m1 ModelMappingDTO, err error) {

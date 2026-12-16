@@ -388,6 +388,18 @@ func (_d *RoutingStoreWithTracing) CreateApplication(ctx context.Context, app _s
 	return _d.Store.CreateApplication(ctx, app)
 }
 
+func (_d *RoutingStoreWithTracing) CreateGitHubSource(ctx context.Context, src _sourceRouting.GitHubSource) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateGitHubSource(ctx, src)
+}
+
 func (_d *RoutingStoreWithTracing) CreateMapping(ctx context.Context, mapping _sourceRouting.ModelMapping) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateMapping")
 	defer span.End()
@@ -590,6 +602,18 @@ func (_d *RoutingStoreWithTracing) DeleteCertificate(ctx context.Context, domain
 		}
 	}()
 	return _d.Store.DeleteCertificate(ctx, domain)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteGitHubSource(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteGitHubSource(ctx, id)
 }
 
 func (_d *RoutingStoreWithTracing) DeleteManualServerBinary(ctx context.Context, serverID string, path string) (err error) {
@@ -878,6 +902,18 @@ func (_d *RoutingStoreWithTracing) GetCoResidencyMode(ctx context.Context, appID
 		}
 	}()
 	return _d.Store.GetCoResidencyMode(ctx, appID)
+}
+
+func (_d *RoutingStoreWithTracing) GitHubSources(ctx context.Context, serverID string) (ga1 []_sourceRouting.GitHubSource, err error) {
+	ctx, span := Start(ctx, "routing.Store.GitHubSources")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.GitHubSources(ctx, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) GroupMembersByGroup(ctx context.Context, groupID string) (ga1 []_sourceRouting.GroupMember, err error) {
@@ -2498,6 +2534,18 @@ func (_d *RoutingStoreWithTracing) UpdateClusterMemberUsage(ctx context.Context,
 		}
 	}()
 	return _d.Store.UpdateClusterMemberUsage(ctx, m, gpus)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateGitHubSource(ctx context.Context, src _sourceRouting.GitHubSource) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateGitHubSource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateGitHubSource(ctx, src)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateMapping(ctx context.Context, mapping _sourceRouting.ModelMapping) (err error) {

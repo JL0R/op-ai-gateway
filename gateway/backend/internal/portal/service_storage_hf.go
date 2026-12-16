@@ -565,7 +565,7 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	// not all pass against the same free bytes and fail late on the agent
 	// (hf.no_space). A running import's downloaded part is counted twice,
 	// which errs on the safe side.
-	pending, err := s.activeImportBytes(ctx, srv.ID)
+	pending, err := s.activeImportBytes(ctx, srv.ID, routing.StorageJobHFImport)
 	if err != nil {
 		return StorageJobDTO{}, err
 	}
@@ -687,15 +687,16 @@ func hfImportFiles(listing hfListing, paths []string) ([]AgentHFFileSpecDTO, err
 }
 
 // activeImportBytes sums the BytesTotal of serverID's queued and running
-// Hugging Face imports.
-func (s *Service) activeImportBytes(ctx context.Context, serverID string) (int64, error) {
+// imports of kind (Hugging Face imports fill the models directory, GitHub
+// imports the binaries directory).
+func (s *Service) activeImportBytes(ctx context.Context, serverID, kind string) (int64, error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return 0, err
 	}
 	var n int64
 	for _, j := range jobs {
-		if j.SourceServerID == serverID && j.Kind == routing.StorageJobHFImport {
+		if j.SourceServerID == serverID && j.Kind == kind {
 			n += j.BytesTotal
 		}
 	}

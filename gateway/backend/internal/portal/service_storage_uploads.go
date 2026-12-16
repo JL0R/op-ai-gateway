@@ -782,7 +782,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 				code = StorageErrJobCancelled
 			}
 		}
-		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, code)
+		return s.failIngestPackage(ctx, pkg, code)
 	}
 	hfPaths := map[string]string{}
 	if snap, ok := parseStorageSnapshot(job); ok {
@@ -815,6 +815,19 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		SizeBytes:      size,
 		UnpackedBytes:  unpacked,
 	})
+}
+
+// failIngestPackage fails an ingesting package with code and drops the
+// dependencies a GitHub import recorded when it started, so a failed row
+// does not keep a shared package from being deleted.
+func (s *Service) failIngestPackage(ctx context.Context, pkg routing.StoragePackage, code string) error {
+	if err := s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, code); err != nil {
+		return err
+	}
+	if len(pkg.Deps) == 0 {
+		return nil
+	}
+	return s.routes.SetStoragePackageDeps(ctx, pkg.ID, nil)
 }
 
 // ingestDescriptorInvalid reports whether a done binary upload or import

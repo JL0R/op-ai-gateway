@@ -67,22 +67,29 @@ type StoragePackageFileDTO struct {
 
 // StoragePackageDTO is one catalog entry as the portal shows it.
 type StoragePackageDTO struct {
-	ID            string                  `json:"id"`
-	Kind          string                  `json:"kind"`
-	Category      string                  `json:"category"`
-	Name          string                  `json:"name"`
-	Version       string                  `json:"version"`
-	Variant       string                  `json:"variant"`
-	ArchiveFormat string                  `json:"archive_format"`
-	Source        string                  `json:"source"`
-	HFRepo        string                  `json:"hf_repo"`
-	HFRevision    string                  `json:"hf_revision"`
-	State         string                  `json:"state"`
-	Error         string                  `json:"error"`
-	SizeBytes     int64                   `json:"size_bytes"`
-	UnpackedBytes int64                   `json:"unpacked_bytes"`
-	Files         []StoragePackageFileDTO `json:"files"`
-	EntryCount    int                     `json:"entry_count"`
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`
+	Category      string `json:"category"`
+	Name          string `json:"name"`
+	Version       string `json:"version"`
+	Variant       string `json:"variant"`
+	ArchiveFormat string `json:"archive_format"`
+	Source        string `json:"source"`
+	HFRepo        string `json:"hf_repo"`
+	HFRevision    string `json:"hf_revision"`
+	// GHRepo, GHTag and GHPublishedAt name the GitHub release a github
+	// package came from (empty and null otherwise); ExcludeFromCleanup keeps
+	// it out of a source's automatic retention.
+	GHRepo             string                  `json:"gh_repo"`
+	GHTag              string                  `json:"gh_tag"`
+	GHPublishedAt      *time.Time              `json:"gh_published_at"`
+	ExcludeFromCleanup bool                    `json:"exclude_from_cleanup"`
+	State              string                  `json:"state"`
+	Error              string                  `json:"error"`
+	SizeBytes          int64                   `json:"size_bytes"`
+	UnpackedBytes      int64                   `json:"unpacked_bytes"`
+	Files              []StoragePackageFileDTO `json:"files"`
+	EntryCount         int                     `json:"entry_count"`
 	// Platform is the package row's platform (the descriptor's once a binary
 	// is ready, else the requested one); empty when unknown or a model.
 	Platform      string    `json:"platform"`
@@ -187,6 +194,7 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 	dto := StoragePackageDTO{
 		ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version,
 		Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Source: p.Source, HFRepo: p.HFRepo, HFRevision: p.HFRevision,
+		GHRepo: p.GHRepo, GHTag: p.GHTag, GHPublishedAt: p.GHPublishedAt, ExcludeFromCleanup: p.ExcludeFromCleanup,
 		State: p.State, Error: p.Error, SizeBytes: p.SizeBytes, UnpackedBytes: p.UnpackedBytes,
 		Files: make([]StoragePackageFileDTO, 0, len(p.Files)), CreatedAt: p.CreatedAt,
 		Shared: p.Shared, Dependencies: append([]string{}, p.Deps...), Dependants: []string{}, SharedSuggestions: []StorageSharedSuggestionDTO{},

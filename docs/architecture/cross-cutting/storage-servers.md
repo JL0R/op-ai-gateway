@@ -115,7 +115,7 @@ packages and their dependants on a copy target ([§7.1](#71-shared-packages),
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-143-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-144-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -363,7 +363,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-143-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-144-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -427,7 +427,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-143-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-144-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1126,16 +1126,94 @@ hash state, retries with backoff, `github.size_mismatch` for a body longer or sh
 an `archive.*` code on refusal), so the done result carries `entries` with per-entry SHA-256 and the
 descriptor, and it is installed through the same intent, content store and manifest as every other
 ingest. A rate-limited download with a reset time waits until then (at most 65 minutes per wait and
-24 hours in total, then it fails as `github.rate_limited`) without counting as a failed attempt; it
-gives its import slot back while it waits, so other imports run, and reports `queued` with the reason
-`github.rate_limited` in `error_code` (the reset time in `error_message`), which the gateway shows as
-the progress reason like `install.dependency_pending` and which is never a failure. Any other transient
+24 hours in total per worker run, then it fails as `github.rate_limited`; a restart of the agent or of
+the download starts the budget anew) without counting as a failed attempt; it gives its import slot
+back while it waits, so other imports run, and reports `queued` with the reason `github.rate_limited`
+in `error_code` (the reset time in `error_message`) until it holds a slot again. The gateway shows it
+as the progress reason like `install.dependency_pending`, with the reset time as the bounded field
+`progress.reset_at` (parsed from the message, which never reaches the portal); it is never a failure. Any other transient
 failure, a 429 without a reset time included, counts like a Hugging Face one. The `tag` of an import is
 informational: the asset is fetched by its id and verified by its digest, not checked against the tag.
 
+**The gateway: sources.** `GET|POST /api/portal/storage-servers/{id}/github/sources` and
+`PUT|DELETE .../github/sources/{sid}` (manage gate, like the Hugging Face endpoints) keep the
+repositories a server follows in `storage_github_sources` (one row per server and repository, removed
+with the server; [data model](../reference/data-model.md)). A source is `{repo, mode,
+check_interval_seconds, keep_versions, tracked[]}`: `repo` is `owner/name` in GitHub's alphabet and
+never changes after create; `mode` is `manual` (the default), `notify` or `auto`; the interval is 900
+to 604800 seconds (default 21600); `keep_versions` 1 to 50 (default 3); `tracked` at most 64 entries
+`{pattern, name, variant, platform, shared}`, each pattern a distinct asset name and the coordinates
+valid package coordinates. Anything else is `400 storage.github_source_invalid` naming the field; a
+second source for the same repository is `409 storage.github_source_exists`, an unknown one `404
+storage.github_source_not_found`, more than 64 sources per server `400 storage.github_source_invalid`.
+Creating a source needs an agent that declares `storage_github` (`409 storage.agent_too_old`
+otherwise); listing, changing and deleting one do not. A source also carries `state`, `error` (a
+code), `available_tag` and `last_checked_at`, which the scheduled check sets; this section only stores
+them.
+
+**The gateway: listings.** `POST .../github/listings {repo}` (manage gate, `storage_github` required,
+the role effective with a binaries directory) answers `201` with `{request_id, state, repo, error_code, rate_limit_reset,
+truncated, releases[]}`; the id is `ghl_` plus 32 hex digits. The request is cached **in the gateway's
+memory** for 10 minutes and put into the document of the server (only an agent that declares
+`storage_github` gets `github_lists`); the browser polls `GET .../github/listings/{rid}` (`no-store`).
+The first result the agent reports for a request answers it, removes it from the document and pushes
+the document; at most 8 listings per server are pending, 64 are cached overall and 4 answered ones per
+server are kept (its oldest answered listing makes room), with `410 storage.github_listing_expired`,
+`409 storage.github_listing_not_ready` and `429 storage.github_listing_limit` like a Hugging Face
+listing. The GitHub results of a report count against the same limit of 64 list results per report as
+the Hugging Face ones. The gateway validates a result (at most 100 releases with distinct valid tags,
+at most 100 assets each with a distinct positive id, a valid name, a size within the upload bound and a
+`sha256` of 64 lowercase hex digits or none) and fails an unusable one as `github.bad_response`. Each asset of a ready listing is
+shown with `importable` (a GitHub SHA-256, a size and a `.zip` or `.tar.gz` name; nothing else can be
+imported), a `guess` of its package coordinates and its `suggested_dependencies`.
+
+**The asset guess.** `ParseReleaseAsset(repo, tag, asset)` pre-fills the picker and decides nothing.
+For a repository named `llama.cpp` it reads `llama-<build>-bin-<os>-<variant…>-<arch>` as the package
+`llama`, version `<build>`, the variant verbatim (empty when the name has none), and
+`cudart-llama-bin-<os>-cuda-<X.Y>-<arch>` as the shared package `cudart-llama`, version `<X.Y>`,
+variant `cuda-<X.Y>`. The platform maps `win` to `windows`, `ubuntu` and `linux` to `linux`, `macos`
+to `darwin`, `x64` to `x86_64` and `arm64` to `aarch64` on Linux and `arm64` on macOS, as far as the
+result is one of the platforms of [§7](#7-the-storage-catalog); any other combination (Windows arm64,
+macOS x64) leaves the platform empty and the guess `complete: false`. Any other asset of the repository
+is guessed as `llama` at the tag, and an asset of another repository as the repository name at the tag,
+each only where the result is a valid segment. A suggested dependency is a shared asset of the same
+release with the same variant and platform (`asset_id`), or, when the catalog already holds that
+package or another ready shared package of the repository with the same variant and platform, that
+package (`shared_id`).
+
+**The gateway: imports.** `POST .../github/imports {request_id, tag, assets[]}` (manage gate,
+`storage_github` required, `storage_versions` for a variant or platform, a binaries directory; `201`
+with the jobs) imports 1 to 100 importable assets of one release of a ready listing, each
+`{asset_id, name, version, variant, platform, shared, depends_on_asset_ids, depends_on_shared_ids}`, as
+binary packages: source `github`, the repository, tag and publication time of the release on the
+package (`gh_repo`, `gh_tag`, `gh_published_at`), one archive file at the binary path with GitHub's
+SHA-256 as its expected hash, and a queued `github_import` job each, shared assets first. Two choices
+of the same package key, an asset chosen twice, or a dependency that is not another shared asset of the
+request with a compatible platform is `400 storage.github_import_invalid` or `400
+storage.invalid_dependency`; an existing shared dependency is checked like
+[§7.1](#71-shared-packages), at most 32 per package and none for a shared one. The volume must hold the
+assets plus this server's queued and running GitHub imports plus the margin, and every package key
+follows the upload rules; a refused request creates nothing. The done report is checked against the
+snapshot like a Hugging Face import's (the expected hash is GitHub's digest, a mismatch
+`github.result_mismatch`).
+
+**Dependency order.** A package that depends on an asset of the same request starts only once that
+asset's job is done: the job snapshot records the dependency packages and their jobs, so the order
+survives a gateway restart. While a dependency job is queued or running the import stays queued; when
+one fails, is cancelled or is gone, the import and its package fail with `storage.invalid_dependency`.
+When the import starts, its dependencies are checked again and recorded on the package; a failed import
+clears them, so a failed package holds no dependency.
+
+**Slots.** GitHub imports share the server's import cap with Hugging Face imports
+(`storage_max_concurrent_transfers`); a running import whose newest report is `queued` with
+`github.rate_limited` gave its slot back on the agent and does not count, so the next queued import is
+released at once. This view is in memory only and is relearned from the next report after a gateway
+restart. A GitHub import whose agent stops declaring `storage_github` fails with
+`storage.agent_too_old` instead of being sent.
+
 ## 12. Ingest jobs, progress and history
 
-A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `storage_delete`,
+A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `github_import` ([§11.1](#111-github-releases)), `storage_delete`,
 `copy`, `delete_installed` ([§19](#19-installed-packages-and-their-deletion)) or `storage_extract`
 ([§7.2](#72-compare-and-extract); its `package_id` is the shared package, its snapshot also lists
 the packages and files), `state` is `queued`, `running`, `done`, `failed` or
@@ -1159,7 +1237,8 @@ manager a hidden source's id, files, hashes and Hugging Face origin.
 **Progress** is volatile: the gateway keeps the newest report of each running job
 in a registry in memory (`phase`, `bytes_done`, `bytes_total`, `rate_bps`,
 `eta_seconds` derived from the rate and null while the rate is zero,
-`current_file`, `updated_at`, each bounded) and overlays it on the list. Only the
+`current_file`, `updated_at`, each bounded, and while a GitHub import waits for a rate-limit reset
+`reset_at`) and overlays it on the list. Only the
 outcome is persisted. An entry is dropped when its job reaches a terminal report or
 is cancelled, and pruned an hour after its last report.
 
@@ -1187,7 +1266,7 @@ lands while a done outcome is being recorded takes the same path. A late extract
 of removed: it is applied when it matches the job ([§7.2](#72-compare-and-extract)).
 
 **The sweeper** runs every 30 s and fails a **running** job whose newest sign of
-life is old: an agent-driven job (`hf_import`, `storage_delete`, `copy`, `delete_installed`, `storage_extract`) 10 minutes after
+life is old: an agent-driven job (`hf_import`, `github_import`, `storage_delete`, `copy`, `delete_installed`, `storage_extract`) 10 minutes after
 its start or last report (`job.agent_silent`), an `upload` 24 hours after its start
 or its last relayed chunk (`upload.expired`; uploads are not judged by reports). The
 silence is measured from **at least the gateway process start**, so a gateway
@@ -2052,7 +2131,7 @@ distro), and a snapshot package carries the witness of [§20](#20-install-packag
 tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
 `shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
 `dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
-when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-143-migrations)).
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-144-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
@@ -2067,7 +2146,7 @@ safe name, a 64-hex digest, a variant that is empty or a safe segment other than
 without a category and with a version, a model with a valid category and a version under a
 variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-143-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-144-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2646,6 +2725,12 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
 | `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | listing result and job error (storage agent, GitHub) | An invalid repository or import field; a request or redirect outside the allowed GitHub hosts, never sent; no such repository, release or asset; an invalid token or no access; GitHub's rate limit (a listing carries `rate_limit_reset`; a download waits instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects ([§11.1](#111-github-releases)) |
 | `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | job error (storage agent, GitHub import) | The asset has no SHA-256 digest on GitHub (refused before any request); the bytes do not hash to the digest; the body is longer or shorter than the asset's size; the volume is full; staging could not be written ([§11.1](#111-github-releases)) |
+| `storage.github_source_invalid` (400), `storage.github_source_not_found` (404), `storage.github_source_exists` (409) | `github/sources`, `github/listings` | A source or listing request fails validation (the message names the field: a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry, more than 64 sources); an unknown source of the server; a second source for the repository ([§11.1](#111-github-releases)) |
+| `storage.github_listing_expired` (410), `storage.github_listing_not_ready` (409), `storage.github_listing_limit` (429) | `github/listings`, `github/imports` | The listing is unknown or expired; it is pending or failed at import time; too many pending or cached listings ([§11.1](#111-github-releases)) |
+| `storage.github_import_invalid` (400) | `github/imports` | The import fails validation (the message names the field): a tag that is not a release of the listing, no or too many assets, an asset chosen twice, one that is not importable, bad coordinates, two assets of one package key or a bad dependency on an asset of the request ([§11.1](#111-github-releases)) |
+| `storage.agent_too_old` (409) | `github/sources` (create), `github/listings`, `github/imports` | The storage agent does not declare `storage_github` (the message says so); as a job error (gateway, `github_import`) the agent withdrew it before the import was sent ([§11.1](#111-github-releases)) |
+| `storage.invalid_dependency` | job error (gateway, `github_import`) | A shared package the import depends on could not be imported, or no longer is a valid dependency when the import starts ([§11.1](#111-github-releases)) |
+| `github.result_mismatch` | job error (gateway, `github_import`) | The done report does not match the asset the job asked for ([§11.1](#111-github-releases)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |
@@ -2756,7 +2841,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-143-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-144-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

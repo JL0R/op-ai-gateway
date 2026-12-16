@@ -102,8 +102,10 @@ type MemoryStore struct {
 	// storageContents mirrors storage_package_contents (migration 143):
 	// package id -> the content digests it had.
 	storageContents map[string]map[string]struct{}
-	storageJobs     map[string]StorageJob
-	transferCaps    map[string]TransferCapabilities
+	// githubSources mirrors storage_github_sources (migration 144), by id.
+	githubSources map[string]GitHubSource
+	storageJobs   map[string]StorageJob
+	transferCaps  map[string]TransferCapabilities
 	// installedPackages mirrors server_installed_packages (migrations 129, 132):
 	// serverID -> install job id -> row.
 	installedPackages map[string]map[string]InstalledPackage
@@ -273,6 +275,7 @@ func NewMemoryStore() *MemoryStore {
 		resourceGroupStorageProvisions: map[string]map[ResourceGroupProvision]struct{}{},
 		storagePackages:                map[string]StoragePackage{},
 		storageContents:                map[string]map[string]struct{}{},
+		githubSources:                  map[string]GitHubSource{},
 		storageJobs:                    map[string]StorageJob{},
 		transferCaps:                   map[string]TransferCapabilities{},
 		installedPackages:              map[string]map[string]InstalledPackage{},

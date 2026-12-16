@@ -26,6 +26,9 @@ const (
 	// StorageSourceExtract is a shared package an extract job created from
 	// files common to other packages.
 	StorageSourceExtract = "extract"
+	// StorageSourceGitHub is a binary package downloaded from a GitHub
+	// release asset (GHRepo, GHTag and GHPublishedAt name the release).
+	StorageSourceGitHub = "github"
 
 	StoragePackageIngesting = "ingesting"
 	StoragePackageReady     = "ready"
@@ -45,6 +48,9 @@ const (
 	StorageJobCopy            = "copy"
 	StorageJobInstalledDelete = "delete_installed"
 	StorageJobExtract         = "storage_extract"
+	// StorageJobGitHubImport downloads one GitHub release asset into a
+	// binary package (its PackageID).
+	StorageJobGitHubImport = "github_import"
 
 	StorageJobQueued    = "queued"
 	StorageJobRunning   = "running"
@@ -152,7 +158,7 @@ var (
 // storage server. The unique key is (ServerID, Kind, Category, Name, Version,
 // Variant, Platform); Category is empty for a binary. Variant is the build
 // flavour of a binary or the quantisation of a model (empty = unset). Source
-// is upload or huggingface.
+// is upload, huggingface, extract or github.
 type StoragePackage struct {
 	ID, ServerID, Kind, Category, Name, Version, ArchiveFormat string
 	Source, HFRepo, HFRevision, State, Error, EntriesJSON      string
@@ -163,8 +169,15 @@ type StoragePackage struct {
 	// Shared marks an explicit shared package (a runtime library or a model's
 	// projector) other packages depend on. Deps are the ids of the shared
 	// packages this one depends on, sorted; only SetStoragePackageDeps writes them.
-	Shared                   bool
-	Deps                     []string
+	Shared bool
+	Deps   []string
+	// GHRepo, GHTag and GHPublishedAt name the GitHub release a github
+	// package came from (empty and nil for every other source).
+	GHRepo, GHTag string
+	GHPublishedAt *time.Time
+	// ExcludeFromCleanup keeps the package out of the automatic retention
+	// of GitHub sources.
+	ExcludeFromCleanup       bool
 	CreatedBy                string
 	SizeBytes, UnpackedBytes int64
 	Files                    []StoragePackageFile
@@ -295,6 +308,8 @@ type TransferCapabilities struct {
 // StorageCatalogStore persists the storage catalog, storage jobs and the
 // transfer capabilities of servers.
 type StorageCatalogStore interface {
+	GitHubSourceStore
+
 	// CreateStoragePackage inserts a package (and any Files it carries). A
 	// duplicate unique key is ErrStoragePackageExists.
 	CreateStoragePackage(ctx context.Context, pkg StoragePackage) error

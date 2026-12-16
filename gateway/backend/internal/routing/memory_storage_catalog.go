@@ -15,6 +15,10 @@ import (
 func cloneStoragePackage(p StoragePackage) StoragePackage {
 	p.Files = slices.Clone(p.Files)
 	p.Deps = slices.Clone(p.Deps)
+	if p.GHPublishedAt != nil {
+		t := p.GHPublishedAt.UTC()
+		p.GHPublishedAt = &t
+	}
 	return p
 }
 
@@ -47,7 +51,7 @@ func (m *MemoryStore) CreateStoragePackage(_ context.Context, pkg StoragePackage
 	}
 	pkg.Files = sortStorageFiles(pkg.Files)
 	pkg.Deps = nil // only SetStoragePackageDeps writes dependencies
-	m.storagePackages[pkg.ID] = pkg
+	m.storagePackages[pkg.ID] = cloneStoragePackage(pkg)
 	return nil
 }
 
@@ -418,6 +422,11 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 		}
 	}
 	delete(m.transferCaps, serverID)
+	for id, src := range m.githubSources {
+		if src.ServerID == serverID {
+			delete(m.githubSources, id)
+		}
+	}
 }
 
 // ReplaceInstalledPackages mirrors the SQL transaction: the server's rows

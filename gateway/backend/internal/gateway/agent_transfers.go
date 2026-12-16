@@ -36,8 +36,10 @@ const storageMirrorFeature = "storage_mirror"
 // Bounds of one transfer report: far above anything real, they only keep a
 // misbehaving agent from driving unbounded store reads.
 const (
-	maxTransferReportJobs    = 1024
-	maxTransferReportHFLists = 64
+	maxTransferReportJobs = 1024
+	// maxTransferReportLists bounds the list results of a report, Hugging
+	// Face and GitHub ones together.
+	maxTransferReportLists = 64
 	// The mirror part: prefill runs, fills and cache deletes. The artifact
 	// paths are bounded by the frame alone: the portal fails a run over its
 	// path cap (mirror.prefill_too_large), which it could not do if an
@@ -158,7 +160,7 @@ func (s *Server) ingestTransferReport(ctx context.Context, serverID string, raw 
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return errors.Join(errAgentTransferReportInvalid, err)
 	}
-	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists) > maxTransferReportHFLists {
+	if len(rep.Jobs) > maxTransferReportJobs || len(rep.HFLists)+len(rep.GitHubLists) > maxTransferReportLists {
 		return errors.Join(errAgentTransferReportInvalid, errors.New("report too large"))
 	}
 	if !mirrorReportWithinBounds(rep.Mirror) {

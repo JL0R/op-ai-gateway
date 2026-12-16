@@ -291,7 +291,7 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 	switch job.Kind {
 	case routing.StorageJobStorageDelete:
 		return s.settleDeletePackage(ctx, job, false)
-	case routing.StorageJobUpload, routing.StorageJobHFImport:
+	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobGitHubImport:
 		pkg, err := s.routes.StoragePackage(ctx, job.PackageID)
 		if errors.Is(err, routing.ErrStoragePackageNotFound) {
 			return nil
@@ -302,9 +302,21 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 		if pkg.State != routing.StoragePackageIngesting {
 			return nil
 		}
-		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, StorageErrJobCancelled)
+		return s.failIngestPackage(ctx, pkg, StorageErrJobCancelled)
 	}
 	return nil
+}
+
+// isIngestJobKind reports whether kind is a job that brings a package into
+// the catalog: an upload or an import from Hugging Face or GitHub.
+func isIngestJobKind(kind string) bool {
+	return kind == routing.StorageJobUpload || kind == routing.StorageJobHFImport || kind == routing.StorageJobGitHubImport
+}
+
+// isImportJobKind reports whether kind is an agent-driven import (Hugging
+// Face or GitHub): it queues behind its storage server's import cap.
+func isImportJobKind(kind string) bool {
+	return kind == routing.StorageJobHFImport || kind == routing.StorageJobGitHubImport
 }
 
 // lateIngestDone reports whether jr is a done report for an upload or import
@@ -319,7 +331,7 @@ func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJob
 // finished itself while its agent may still have been working: cancelled, or
 // failed by the sweeper (job.agent_silent, upload.expired).
 func lateIngestState(job routing.StorageJob) bool {
-	if job.Kind != routing.StorageJobUpload && job.Kind != routing.StorageJobHFImport {
+	if !isIngestJobKind(job.Kind) {
 		return false
 	}
 	switch job.State {
@@ -518,7 +530,7 @@ func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID str
 	}
 	st := &storageStartState{srcCaps: map[string]int{}, tgtCaps: map[string]int{}}
 	var queued []routing.StorageJob
-	st.srcRunning, st.tgtRunning, queued = tallyActiveStorageJobs(jobs, serverID)
+	st.srcRunning, st.tgtRunning, queued = tallyActiveStorageJobs(jobs, serverID, s.githubRateLimited)
 	var touched []string
 	for _, j := range queued { // ActiveStorageJobs is oldest first
 		started, err := s.startQueuedStorageJob(ctx, j, st)
@@ -548,15 +560,20 @@ type storageStartState struct {
 
 // tallyActiveStorageJobs counts the running imports and copies by source and
 // the running copies by target, and lists the queued imports and copies that
-// involve serverID (as its source, or for a copy its target).
-func tallyActiveStorageJobs(jobs []routing.StorageJob, serverID string) (srcRunning, tgtRunning map[string]int, queued []routing.StorageJob) {
+// involve serverID (as its source, or for a copy its target). A running job
+// waiting reports is not counted: a GitHub import waiting for a rate-limit
+// reset has given its import slot back on the agent.
+func tallyActiveStorageJobs(jobs []routing.StorageJob, serverID string, waiting func(jobID string) bool) (srcRunning, tgtRunning map[string]int, queued []routing.StorageJob) {
 	srcRunning, tgtRunning = map[string]int{}, map[string]int{}
 	for _, j := range jobs {
-		if j.Kind != routing.StorageJobHFImport && j.Kind != routing.StorageJobCopy {
+		if !isImportJobKind(j.Kind) && j.Kind != routing.StorageJobCopy {
 			continue
 		}
 		switch j.State {
 		case routing.StorageJobRunning:
+			if waiting(j.ID) {
+				continue
+			}
 			srcRunning[j.SourceServerID]++
 			if j.Kind == routing.StorageJobCopy {
 				tgtRunning[j.TargetServerID]++
@@ -593,11 +610,8 @@ func cachedStorageCap(ctx context.Context, cache map[string]int, id string, read
 // copy, its target) is below its cap, and counts it as running. A job
 // cancelled or started meanwhile is skipped (not started, no error).
 func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJob, st *storageStartState) (bool, error) {
-	if j.Kind == routing.StorageJobCopy {
-		ready, err := s.copyDependenciesReady(ctx, j)
-		if err != nil || !ready {
-			return false, err
-		}
+	if ready, err := s.queuedJobDependenciesReady(ctx, j); err != nil || !ready {
+		return false, err
 	}
 	srcLimit, err := cachedStorageCap(ctx, st.srcCaps, j.SourceServerID, s.storageImportCap)
 	if err != nil {
@@ -629,6 +643,20 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 	st.srcRunning[j.SourceServerID]++
 	if j.Kind == routing.StorageJobCopy {
 		st.tgtRunning[j.TargetServerID]++
+	}
+	return true, nil
+}
+
+// queuedJobDependenciesReady reports whether a queued job's dependencies
+// let it start: a copy's (copyDependenciesReady) and a GitHub import's
+// (githubImportDependenciesReady); every other kind has none. Call with
+// catalogMu held.
+func (s *Service) queuedJobDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
+	switch j.Kind {
+	case routing.StorageJobCopy:
+		return s.copyDependenciesReady(ctx, j)
+	case routing.StorageJobGitHubImport:
+		return s.githubImportDependenciesReady(ctx, j)
 	}
 	return true, nil
 }

@@ -177,6 +177,7 @@ var migrations = []migration{
 	{version: 141, name: "storage_shared_packages", up: migration141Up},
 	{version: 142, name: "installed_package_shared", up: migration142Up},
 	{version: 143, name: "storage_package_contents", up: migration143Up},
+	{version: 144, name: "storage_github", up: migration144Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6215,4 +6216,47 @@ func migration143ReadyFiles(ctx context.Context, tx *sql.Tx, dl dialect) (map[st
 		}
 	}
 	return out, frows.Err()
+}
+
+// migration144Up adds GitHub release sources. storage_github_sources holds
+// the repositories a storage server takes release assets from (cascading
+// with the server, one row per server and repository): the mode (manual,
+// notify or auto), the check interval (default 6 h), how many versions auto
+// keeps (default 3), the tracked assets as a JSON array, and the scheduler's
+// state, error code, last check and newest available tag. storage_packages
+// gains the release a github package came from (gh_repo, gh_tag,
+// gh_published_at, empty and null for every existing package) and
+// exclude_from_cleanup (an integer boolean like the rest of the schema; no
+// existing package is excluded). The source value github needs no schema
+// change (storage_packages.source is free text).
+func migration144Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := execTx(ctx, tx, dl, `create table if not exists storage_github_sources (
+		id text primary key,
+		server_id text not null references ai_servers(id) on delete cascade,
+		repo text not null,
+		mode text not null,
+		check_interval_seconds integer not null default 21600,
+		keep_versions integer not null default 3,
+		tracked_json text not null default '[]',
+		state text not null default '',
+		error text not null default '',
+		last_checked_at `+ts+`,
+		available_tag text not null default '',
+		created_at `+ts+` not null,
+		unique (server_id, repo)
+	)`); err != nil {
+		return err
+	}
+	for _, col := range []string{
+		"gh_repo text not null default ''",
+		"gh_tag text not null default ''",
+		"gh_published_at " + ts,
+		"exclude_from_cleanup integer not null default 0",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

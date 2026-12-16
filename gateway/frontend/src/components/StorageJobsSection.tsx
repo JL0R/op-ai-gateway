@@ -32,6 +32,7 @@ const PAGE = 50;
 const KIND_LABEL: Record<string, MessageKey> = {
   upload: 'storageJobKindUpload',
   hf_import: 'storageJobKindHFImport',
+  github_import: 'storageJobKindGitHubImport',
   storage_delete: 'storageJobKindStorageDelete',
   copy: 'storageJobKindCopy',
   storage_extract: 'storageJobKindExtract',

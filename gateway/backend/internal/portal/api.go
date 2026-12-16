@@ -63,6 +63,13 @@ type API interface {
 	RequestHFListing(context.Context, auth.Token, string, HFListingRequest) (HFListingDTO, error)
 	HFListing(context.Context, auth.Token, string, string) (HFListingDTO, error)
 	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
+	GitHubSources(context.Context, auth.Token, string) ([]GitHubSourceDTO, error)
+	CreateGitHubSource(context.Context, auth.Token, string, GitHubSourceRequest) (GitHubSourceDTO, error)
+	UpdateGitHubSource(context.Context, auth.Token, string, string, GitHubSourceRequest) (GitHubSourceDTO, error)
+	DeleteGitHubSource(context.Context, auth.Token, string, string) error
+	RequestGitHubListing(context.Context, auth.Token, string, GitHubListingRequest) (GitHubListingDTO, error)
+	GitHubListing(context.Context, auth.Token, string, string) (GitHubListingDTO, error)
+	CreateGitHubImport(context.Context, auth.Token, string, GitHubImportRequest) ([]StorageJobDTO, error)
 	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
 	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
 	MirrorTypes(context.Context, auth.Token) ([]MirrorTypeDTO, error)

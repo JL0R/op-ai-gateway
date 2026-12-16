@@ -407,6 +407,11 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/storage-servers/{id}/hf/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a Hugging Face repository; `201`, the listing |
 | `/api/portal/storage-servers/{id}/hf/listings/{rid}` | GET | `gateway:use` + storage right | Poll a listing (`no-store`); `410 storage.hf_listing_expired` once gone |
 | `/api/portal/storage-servers/{id}/hf/imports` | POST | `gateway:use` + storage right | Import chosen files of a ready listing as a model; `201`, the job |
+| `/api/portal/storage-servers/{id}/github/sources` | GET, POST | `gateway:use` + storage right | List the server's GitHub release sources (`{"data":[…]}`) or create one (`201`, the source) |
+| `/api/portal/storage-servers/{id}/github/sources/{sid}` | PUT, DELETE | `gateway:use` + storage right | Change a source's mode, interval, versions kept and tracked assets (`200`), or delete it (`204`) |
+| `/api/portal/storage-servers/{id}/github/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a GitHub repository's releases; `201`, the listing |
+| `/api/portal/storage-servers/{id}/github/listings/{rid}` | GET | `gateway:use` + storage right | Poll a GitHub listing (`no-store`); `410 storage.github_listing_expired` once gone |
+| `/api/portal/storage-servers/{id}/github/imports` | POST | `gateway:use` + storage right | Import chosen assets of one release of a ready listing as binary packages; `201`, `{"data":[jobs]}` |
 | `/api/portal/mirror/types` | GET | `gateway:use` + mirror read gate (system scope or a manager of a storage server) | The source types the storage servers report (the highest `adapter_version` per type): `{"data":[{type, adapter_version, tool, config_fields, target_fields, presets, primary?, unverified?, own_port?}]}` (today `pypi`, `huggingface`, `files`, `apt`, `oci`, `npm`, `maven`, `conda`); `primary` marks a type whose profile sources need exactly one primary, `unverified` a type that may store files without a published hash (only `files`), `own_port` a type whose profile sources get a gateway-assigned `port_offset` and a forwarder port of their own on the AI servers (only `oci`); a pypi descriptor of adapter version 1 reads as `primary` ([Storage Mirror §3.2](../cross-cutting/storage-mirror.md#32-source-types-and-the-pypi-adapter)) **Gating:** the mirror routes (`/api/portal/mirror/...`, `.../storage-servers/{id}/mirror...`, `.../servers/{id}/mirror...`) answer `409 storage.module_disabled` while storage is off and `409 mirror.module_disabled` while the mirror is off. |
 | `/api/portal/mirror/sources` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the sources `{"data":[…]}` with the servers serving each (only the servers the caller may view, [Storage Mirror §12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)); create one (`201`, the source DTO), validated against the reported type descriptor (an `apt` `base_url` must not hold a comma, since the setup command joins `NAME=URL` pairs with commas); a redirect host is a bare host name or `*.<domain>` with a domain of at least two labels. The body's `sync` flag turns on sync between the storage servers serving the source ([Storage Mirror §3.14](../cross-cutting/storage-mirror.md#314-sync-between-storage-servers)) |
 | `/api/portal/mirror/sources/{id}` | PUT, DELETE | `gateway:use`, system scope in the service | Replace a source (`200`; the profiles holding it are checked again: `400 mirror.profile_conflict` naming the profile when one would break a profile rule, or when the type changes between one with `own_port` and one without; the profiles' port offsets are written after the source, so a failure there is a partial write whose documents are still published); delete it (`204`; `409 mirror.source_in_use` while a profile or storage server uses it). The body's `sync` flag turns sync between the storage servers serving the source on or off ([Storage Mirror §3.14](../cross-cutting/storage-mirror.md#314-sync-between-storage-servers)); a change republishes every mirror server's document |
@@ -2155,7 +2160,7 @@ one, is `404 server.not_found`; a viewer of a server (read gate only) who calls 
 gets `403 storage.manage_forbidden`
 ([Storage Servers §2](../cross-cutting/storage-servers.md#2-rights)). An error not named below is
 `500` with the route's default code (`storage.catalog_failed`, `storage.job_failed`,
-`storage.upload_failed`, `storage.hf_failed` or, for the copy routes, `storage.copy_failed`).
+`storage.upload_failed`, `storage.hf_failed`, `storage.github_failed` or, for the copy routes, `storage.copy_failed`).
 
 | Status | Code | When |
 |---|---|---|
@@ -2165,12 +2170,20 @@ gets `403 storage.manage_forbidden`
 | 400 | `storage.hf_invalid_repo` | Repository or revision outside Hugging Face's alphabet |
 | 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, version, variant, paths) |
 | 400 | `storage.invalid_limit` | `limit` is not a non-negative integer |
+| 400 | `storage.github_source_invalid` | A GitHub source or listing request fails validation (the message names the field): a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry, more than 64 sources per server |
+| 400 | `storage.github_import_invalid` | A GitHub import fails validation (the message names the field: tag, assets, coordinates, a duplicate package key, a dependency on an asset of the request) |
+| 404 | `storage.github_source_not_found` | No such GitHub source of the server |
+| 409 | `storage.github_source_exists` | The server already has a source for the repository |
+| 409 | `storage.github_listing_not_ready` | The GitHub listing is still pending or has failed |
+| 410 | `storage.github_listing_expired` | The GitHub listing is unknown, another server's or past its 10-minute cache |
+| 429 | `storage.github_listing_limit` | Too many pending or cached GitHub listings |
+| job error | `github.result_mismatch`, `storage.invalid_dependency`, `storage.agent_too_old` | A GitHub import's done report does not match the asset; a shared package it depends on could not be imported or is no valid dependency when it starts; the agent withdrew `storage_github` (gateway; not HTTP statuses; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
 | 403 | `storage.manage_forbidden` | A viewer attempts a manage action |
 | 404 | `storage.package_not_found`, `storage.upload_not_found` | No such package, or an upload job that does not exist, is not an upload or belongs to another server |
 | 408 | `storage.chunk_incomplete` | The chunk body stopped arriving (per-read deadline of 60 s) |
 | 409 | `storage.module_disabled` | The storage module is off (system setting `storage_enabled`), or its switch cannot be read: every route of this section, the installed-packages and storage-jobs routes, the resource-group storage provisions and the mirror routes below answer it, and so does adding the `storage` role to a server or creating one with it. The agent-facing routes do not |
 | 409 | `storage.module_in_use` | `PUT /api/system/settings` switching storage off while a storage job is queued or running |
-| 409 | `storage.agent_too_old` | An upload or Hugging Face import needs `storage_versions` (a variant, a model with an explicit version, a binary with a platform) and the storage server's agent does not declare it; an extract needs `storage_content_store` (and, for a versioned new shared package, `storage_versions`) |
+| 409 | `storage.agent_too_old` | A GitHub source create, listing or import needs `storage_github`; an upload, Hugging Face or GitHub import needs `storage_versions` (a variant, a model with an explicit version, a binary with a platform) and the storage server's agent does not declare it; an extract needs `storage_content_store` (and, for a versioned new shared package, `storage_versions`) |
 | 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
 | job error | `archive.platform_conflict` | An upload's descriptor platform makes its key equal to another package's: the job fails and the package is removed from the storage server (not an HTTP status) |
 | job error | `install.dependency_missing`, `install.dependencies_unsupported` | A copy's shared dependency was deleted while it ran; a shared package or a dependant onto a WSL target, which the gateway already refuses. `install.dependency_pending` is no error: it is the `error_code` of a `queued` copy report while a dependency is not installed yet (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |
@@ -2212,13 +2225,14 @@ the shape of a code (at most 64 bytes of lowercase letters, digits, `.` and `_`)
 Bodies:
 
 - **Catalog** `GET .../packages`: `{packages:[{id, kind, category, name, version,
-  variant, archive_format, source, hf_repo, hf_revision, state, error, size_bytes, unpacked_bytes,
+  variant, archive_format, source, hf_repo, hf_revision, gh_repo, gh_tag, gh_published_at,
+  exclude_from_cleanup, state, error, size_bytes, unpacked_bytes,
   files:[{rel_path, size_bytes, sha256}], entry_count, platform, install_script, entrypoints,
   network, created_at}], can_manage, status:
   {effective, declared, binaries_dir, models_dir, listening, tls, hf_token_configured,
-  listen_port, max_concurrent_transfers, max_transfer_mbps, versions, shared_packages}}`. `hf_token_configured` is
+  listen_port, max_concurrent_transfers, max_transfer_mbps, versions, shared_packages, github}}`. `hf_token_configured` is
   `false` for a viewer; `versions` is whether the agent declares `storage_versions` (the portal hides
-  version, variant and platform fields for a server where it is `false`); `shared_packages` is whether it declares `storage_shared_packages` (the portal hides the shared option and the dependency editor when it is `false`). `platform` is the package row's (the descriptor's once a binary is
+  version, variant and platform fields for a server where it is `false`); `shared_packages` is whether it declares `storage_shared_packages` (the portal hides the shared option and the dependency editor when it is `false`). `github` is whether it declares `storage_github` (GitHub sources, listings and imports; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)). `platform` is the package row's (the descriptor's once a binary is
   ready, else the requested one); `install_script` (whether the archive's `op-package.json`
   names a script), `entrypoints` (always an array) and `network` come from the package's
   descriptor; a legacy binary and every model have `install_script` and
@@ -2230,7 +2244,8 @@ Bodies:
   `script_log` the bounded output tail of a scripted copy's finished run, shown only to a caller
   who manages the target server (`authorizeServer`), never live,
   `progress` being `{phase, bytes_done, bytes_total, rate_bps, eta_seconds, current_file?,
-  updated_at}` and `package` the snapshot of the package at job creation.
+  updated_at, reset_at?}` (`reset_at` while a GitHub import waits for a rate-limit reset) and
+  `package` the snapshot of the package at job creation.
 - **Copy** `POST .../copies`: request `{targets:[{server_id, target}]}` or the older
   `{target_server_ids}`; each result is `{target_server_id, target, job?, error_code?}`, the `job`
   being a queued job (above) or `error_code` one of `copy.target_not_configured`,
@@ -2276,6 +2291,17 @@ Bodies:
   importable}], truncated}`. **Import** request `{request_id, category, name, version, variant, paths, shared?}` (`shared` makes the model a shared package, [Storage Servers §7.1](../cross-cutting/storage-servers.md#71-shared-packages))
   (body at most 4 MiB). `version` is optional and defaults to the first 12 hex characters of the
   resolved commit; `variant` is optional and needs a version (the default counts).
+- **GitHub source** `GET`/`POST .../github/sources`, `PUT .../github/sources/{sid}`: request
+  `{repo, mode, check_interval_seconds, keep_versions, tracked:[{pattern, name, variant, platform,
+  shared}]}` (`repo` on create only; zero values and an empty mode take the defaults 21600, 3,
+  `manual`); answer `{id, repo, mode, check_interval_seconds, keep_versions, tracked, state, error,
+  available_tag, last_checked_at, created_at}`.
+- **GitHub listing** `POST`/`GET .../github/listings`: request `{repo}`; answer `{request_id, state,
+  repo, error_code, rate_limit_reset, truncated, releases:[{tag, published_at, prerelease,
+  assets_truncated, assets:[{id, name, size, sha256, importable, guess:{name, version, variant,
+  platform, shared, complete}, suggested_dependencies:[{asset_id?, shared_id?}]}]}]}`. **Import**
+  request `{request_id, tag, assets:[{asset_id, name, version, variant, platform, shared,
+  depends_on_asset_ids, depends_on_shared_ids}]}`.
 
 [Storage Servers §7-12 and §16](../cross-cutting/storage-servers.md#7-the-storage-catalog) describe what
 each route does.
