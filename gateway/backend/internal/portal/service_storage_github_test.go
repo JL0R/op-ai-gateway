@@ -477,6 +477,32 @@ func TestGitHubImportExistingSharedDependency(t *testing.T) {
 	}
 }
 
+// TestGitHubImportRefusedWhenPathTakenAcrossSharedness: the import is the
+// second caller of the archive-path check (binaryPathTaken). A shared asset
+// whose archive path a plain package of another key records (its descriptor
+// set a platform) is refused before anything is sent, like an upload.
+func TestGitHubImportRefusedWhenPathTakenAcrossSharedness(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	rid := f.readyGitHubListing(t)
+	plain := routing.StoragePackage{
+		ID: "spk_ui", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama-ui", Version: "b13335",
+		Platform: "linux-x86_64", ArchiveFormat: routing.StorageArchiveTarGz, Source: routing.StorageSourceUpload,
+		State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{{RelPath: storageBinaryArchiveRel("b13335", "", "", ".tar.gz"), Size: 10}},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, plain); err != nil {
+		t.Fatal(err)
+	}
+	shared := GitHubAssetChoice{AssetID: 4, Name: "llama-ui", Version: "b13335", Shared: true}
+	if _, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{shared}}); !errors.Is(err, routing.ErrStoragePackageExists) {
+		t.Fatalf("shared import over a plain package's path = %v, want %v", err, routing.ErrStoragePackageExists)
+	}
+	if list, _ := f.e.routes.StoragePackagesByServer(ctx, f.st.ID); len(list) != 1 {
+		t.Fatalf("a refused import created packages: %+v", list)
+	}
+}
+
 func TestGitHubImportValidation(t *testing.T) {
 	f := newGitHubFixture(t)
 	svc, ctx := f.e.svc, f.e.ctx

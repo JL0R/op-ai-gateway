@@ -407,11 +407,13 @@ func (s *Service) loadExtractTarget(ctx context.Context, serverID, id string, in
 // inventoryShort reports whether the newest inventory p's server reported in
 // this process lists p but lacks a catalogued file of it or reports one at
 // another size. It is false when no inventory was reported yet, and when the
-// inventory does not list p at all: a ready package that inventory left out
-// turned ready (or an extract settled it) after it was stored, since a
-// verdict drawn from it would have turned the package missing, so the
-// inventory has not judged it yet (the agent still hashes an existing
-// target's files before it changes anything).
+// inventory does not list p at all: normally p then turned ready after the
+// inventory was stored, which has not judged it yet, but its files may also
+// be gone while the inventory's verdict pass failed on a store error or
+// skipped p for an active extract. The guard in every such case is the
+// agent: it refuses an existing shared package it does not hold
+// (extract.files_missing) and hashes the target's files before it changes
+// anything.
 func (s *Service) inventoryShort(p routing.StoragePackage) bool {
 	s.storage.mu.Lock()
 	inv, known := s.storage.lastInventory[p.ServerID]

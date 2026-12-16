@@ -461,12 +461,13 @@ func (s *Service) insertStorageIngestLocked(ctx context.Context, pkg routing.Sto
 // binaryPathTaken refuses a binary whose archive path a catalogued binary of
 // another key records: a descriptor platform changes a package's key but not
 // its path, so the key check alone would let the upload run and fail only on
-// the agent (storage.package_path_exists). Same name (sharedness does not
-// matter: the storage server's layout ignores it, so a shared and a plain
-// binary share one path), a recorded file at one of pkg's paths: deleting
-// gives ErrStoragePackageBusy, a failed package whose files are not on disk
-// does not count, anything else is routing.ErrStoragePackageExists. A model's file paths are relative
-// to its version's directory and never collide this way.
+// the agent (storage.package_path_exists). Same name, whatever the
+// sharedness (the storage server's layout ignores it, so a plain binary
+// whose recorded path equals a shared one's collides with it), a recorded
+// file at one of pkg's paths: deleting gives ErrStoragePackageBusy, a failed
+// package whose files are not on disk does not count, anything else is
+// routing.ErrStoragePackageExists. A model's file paths are relative to its
+// version's directory and never collide this way.
 func binaryPathTaken(pkgs []routing.StoragePackage, pkg routing.StoragePackage) error {
 	if pkg.Kind != routing.StorageKindBinary {
 		return nil

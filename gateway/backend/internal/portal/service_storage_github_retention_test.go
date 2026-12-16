@@ -830,6 +830,15 @@ func (f uploadFixture) pendingCopies(serverID string) int {
 	return len(f.e.svc.storage.installedMarks[serverID].copies)
 }
 
+// copyNote is the installed-mark note of copy job jobID onto serverID, read
+// under the storage lock.
+func (f uploadFixture) copyNote(serverID, jobID string) (installedCopy, bool) {
+	f.e.svc.storage.mu.Lock()
+	defer f.e.svc.storage.mu.Unlock()
+	c, ok := f.e.svc.storage.installedMarks[serverID].copies[jobID]
+	return c, ok
+}
+
 // TestInstalledCopiesPrunedWithoutRetention pins that done copies do not
 // pile up when no retention run settles them: a noted inventory drops those
 // it settles by time, and a copy older than twice the inventory age limit
@@ -1093,7 +1102,7 @@ func TestRetentionGivenUpCopyLateFailureDropsNote(t *testing.T) {
 			if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: "sjb_copy", Phase: phase, ErrorCode: "copy.io_failed"}}}); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := f.e.svc.storage.installedMarks[f.ai.ID].copies["sjb_copy"]; ok {
+			if _, ok := f.copyNote(f.ai.ID, "sjb_copy"); ok {
 				t.Fatalf("a late %s kept the unsure note", phase)
 			}
 			// An inventory stored at the give-up time could not settle the
@@ -1108,7 +1117,7 @@ func TestRetentionGivenUpCopyLateFailureDropsNote(t *testing.T) {
 		job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobCancelled, TargetServerID: f.ai.ID, PackageID: "c1"}
 		f.e.svc.noteInstalledCopy(job, false)
 		f.e.svc.noteLateCopyReport(job, transferPhaseFailed)
-		if c, ok := f.e.svc.storage.installedMarks[f.ai.ID].copies["sjb_copy"]; !ok || c.unsure {
+		if c, ok := f.copyNote(f.ai.ID, "sjb_copy"); !ok || c.unsure {
 			t.Fatalf("note after a late failure = %+v (kept %v), want the done note", c, ok)
 		}
 	})
@@ -1121,7 +1130,7 @@ func TestCancelAfterDoneKeepsDoneNote(t *testing.T) {
 	job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, TargetServerID: f.ai.ID, PackageID: "c1"}
 	f.e.svc.noteInstalledCopy(job, false)
 	f.e.svc.noteCopyGivenUp(job)
-	if c := f.e.svc.storage.installedMarks[f.ai.ID].copies["sjb_copy"]; c.unsure {
+	if c, _ := f.copyNote(f.ai.ID, "sjb_copy"); c.unsure {
 		t.Fatalf("note after a cancel racing done = %+v, want the done note", c)
 	}
 }
