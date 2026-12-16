@@ -32,6 +32,7 @@ import { Panel } from './shared/Panel';
 import { StatusChip } from './shared/StatusChip';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { CopyPackageDialog } from './CopyPackageDialog';
+import { GitHubSourcesSection } from './GitHubSourcesSection';
 import { HFImportDialog, type HFImportDialogProps } from './HFImportDialog';
 import { StorageUploadDialog, type StorageUploadDialogProps } from './StorageUploadDialog';
 import { StorageCompareDialog } from './StorageCompareDialog';
@@ -72,6 +73,12 @@ export type StorageCatalogSectionProps = Readonly<{
     | 'setStoragePackageDependencies'
     | 'compareStoragePackages'
     | 'extractToSharedPackage'
+    | 'listGitHubSources'
+    | 'createGitHubSource'
+    | 'deleteGitHubSource'
+    | 'requestGitHubListing'
+    | 'getGitHubListing'
+    | 'createGitHubImport'
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
@@ -98,6 +105,7 @@ function sourceLabel(p: StoragePackage, t: Translation): string {
   if (p.source === 'huggingface' || p.source === 'hf') {
     return `${t.storageSourceHF} ${p.hf_repo}@${p.hf_revision.slice(0, 12)}`;
   }
+  if (p.source === 'github') return `${t.storageSourceGitHub} ${p.gh_repo}@${p.gh_tag}`;
   return p.source;
 }
 
@@ -803,6 +811,16 @@ export function StorageCatalogSection({
           );
         })}
       </Panel>
+      {canManage && status?.github && (
+        <GitHubSourcesSection
+          t={t}
+          api={api}
+          serverId={server.id}
+          status={status}
+          packages={packages}
+          onImported={() => void load()}
+        />
+      )}
       <CatalogDialogs
         server={server}
         api={api}

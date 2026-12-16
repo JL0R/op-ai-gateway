@@ -418,4 +418,69 @@ describe('StorageJobsSection', () => {
     expect(row).toHaveTextContent(t.storageJobPhaseQueued);
     expect(row).toHaveTextContent(t.errorInstallDependencyPending);
   });
+
+  it('shows a GitHub import waiting for the rate limit with its reset time', async () => {
+    const reset = '2026-12-16T12:30:00Z';
+    const waiting = job({
+      kind: 'github_import',
+      state: 'running',
+      package: { name: 'llama', version: 'b4500' },
+      progress: {
+        ...progress,
+        phase: 'queued',
+        bytes_done: 0,
+        reason: 'github.rate_limited',
+        reset_at: reset,
+      },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [waiting] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(`${t.storageJobKindGitHubImport}: llama b4500`);
+    expect(row).toHaveTextContent(t.storageJobWaitingGitHubRateLimit);
+    expect(row).toHaveTextContent(t.githubRateLimitResetAt(new Date(reset).toLocaleString()));
+    // It reads as a rate-limit wait, not as a job that has not started.
+    expect(row).not.toHaveTextContent(`${t.storageJobPhaseQueued} ·`);
+  });
+
+  it('shows a rate-limit wait without a reset time when GitHub named none', async () => {
+    const waiting = job({
+      kind: 'github_import',
+      state: 'running',
+      progress: { ...progress, phase: 'queued', reason: 'github.rate_limited' },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [waiting] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobWaitingGitHubRateLimit);
+    expect(row).not.toHaveTextContent(t.githubRateLimitResetAt(''));
+  });
 });

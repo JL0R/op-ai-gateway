@@ -98,6 +98,50 @@ describe('storage routes', () => {
     });
   });
 
+  it('uses the documented GitHub paths and unwraps the lists', async () => {
+    const fetcher = vi
+      .fn()
+      .mockImplementation(async (_url: string, init: { method?: string }) =>
+        init.method === 'DELETE'
+          ? new Response(null, { status: 204 })
+          : json({ data: [{ id: 'x' }] }),
+      );
+    const api = createPortalApi(fetcher);
+    expect(await api.listGitHubSources('s/1')).toEqual([{ id: 'x' }]);
+    await api.createGitHubSource('s1', { repo: 'ggml-org/llama.cpp' });
+    await api.deleteGitHubSource('s1', 'gsr 1');
+    await api.requestGitHubListing('s1', { repo: 'ggml-org/llama.cpp' });
+    await api.getGitHubListing('s1', 'ghl_1');
+    const body = {
+      request_id: 'ghl_1',
+      tag: 'b4500',
+      assets: [
+        {
+          asset_id: 1,
+          name: 'llama',
+          version: 'b4500',
+          variant: '',
+          platform: 'linux-x86_64',
+          shared: false,
+          depends_on_asset_ids: [],
+          depends_on_shared_ids: [],
+        },
+      ],
+    };
+    expect(await api.createGitHubImport('s1', body)).toEqual([{ id: 'x' }]);
+    const calls = fetcher.mock.calls.map((c) => [c[1].method ?? 'GET', c[0]]);
+    expect(calls).toEqual([
+      ['GET', '/api/portal/storage-servers/s%2F1/github/sources'],
+      ['POST', '/api/portal/storage-servers/s1/github/sources'],
+      ['DELETE', '/api/portal/storage-servers/s1/github/sources/gsr%201'],
+      ['POST', '/api/portal/storage-servers/s1/github/listings'],
+      ['GET', '/api/portal/storage-servers/s1/github/listings/ghl_1'],
+      ['POST', '/api/portal/storage-servers/s1/github/imports'],
+    ]);
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ repo: 'ggml-org/llama.cpp' });
+    expect(JSON.parse(fetcher.mock.calls[5][1].body)).toEqual(body);
+  });
+
   it('cancels a job with POST and reads the 204', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     await createPortalApi(fetcher).cancelStorageJob('j/1');

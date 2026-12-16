@@ -1216,6 +1216,22 @@ released at once. This view is in memory only and is relearned from the next rep
 restart. A GitHub import whose agent stops declaring `storage_github` fails with
 `storage.agent_too_old` instead of being sent.
 
+**The portal.** The catalog view of a storage server shows a **GitHub sources** section to a caller
+with the manage right when the agent declares `storage_github` (the status' `github`). It adds a
+repository (only the repository: a source added there is `manual` with the defaults) and removes one
+after a confirmation (its packages stay). **Download** opens the asset picker: it requests a listing
+and polls it once a second for at most a minute; a failed listing shows its code and, for
+`github.rate_limited`, the reset time. The operator picks a release and ticks assets: an asset that
+cannot be imported is shown disabled; a ticked asset's guessed name, version, variant, platform and
+shared flag become editable. An incomplete guess needs a name and a variant typed before the request
+can be sent; a complete guess without a variant (a CPU build such as `ubuntu-x64`) needs none. The
+variant and platform show only when the agent declares `storage_versions`, the shared flag and the
+suggested dependencies only with `storage_shared_packages`. The suggestions are ticked in advance;
+ticking a suggested asset of the release ticks that asset for import too, and a dependency on an
+asset that is not imported as a shared package is dropped from the request. The jobs view labels a
+`github_import` whose progress is `queued` with the reason `github.rate_limited` as waiting for the
+GitHub rate limit, with `reset_at` in local time when present.
+
 ## 12. Ingest jobs, progress and history
 
 A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `github_import` ([§11.1](#111-github-releases)), `storage_delete`,

@@ -16,7 +16,7 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import type { StorageJob } from '../api';
+import type { StorageJob, StorageJobProgress } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
@@ -141,6 +141,34 @@ function ScriptLog({ job, t }: Readonly<{ job: StorageJob; t: Translation }>) {
 function label(map: Record<string, MessageKey>, key: string, t: Translation): string {
   const k = map[key];
   return k ? t[k] : key;
+}
+
+// The reason a GitHub import waits for GitHub's rate-limit reset.
+const REASON_GITHUB_RATE_LIMITED = 'github.rate_limited';
+
+// The phase as shown: a GitHub import waiting for a rate-limit reset reads as
+// that wait, not as a job that has not started.
+function phaseText(pr: StorageJobProgress, t: Translation): string {
+  if (pr.reason === REASON_GITHUB_RATE_LIMITED) return t.storageJobWaitingGitHubRateLimit;
+  return label(PHASE_LABEL, pr.phase, t);
+}
+
+// Why a queued job waits: the reason's label, or for a rate-limit wait (whose
+// phase already says so) the reset time when GitHub named one.
+function WaitReason({ pr, t }: Readonly<{ pr: StorageJobProgress; t: Translation }>) {
+  let text = '';
+  if (pr.reason === REASON_GITHUB_RATE_LIMITED) {
+    const at = formatDate(pr.reset_at, '');
+    if (at) text = t.githubRateLimitResetAt(at);
+  } else if (pr.reason) {
+    text = formatChatRunErrorCode(pr.reason, t);
+  }
+  if (!text) return null;
+  return (
+    <Typography variant="caption" component="div" color="text.secondary">
+      {text}
+    </Typography>
+  );
 }
 
 function formatEta(seconds: number): string {
@@ -373,7 +401,7 @@ export function StorageJobsSection({
                   />
                   {pr && (
                     <Typography variant="caption" component="div">
-                      {label(PHASE_LABEL, pr.phase, t)} · {formatBytes(pr.bytes_done)} /{' '}
+                      {phaseText(pr, t)} · {formatBytes(pr.bytes_done)} /{' '}
                       {formatBytes(pr.bytes_total)}
                       {pr.rate_bps > 0 ? ` · ${formatBytes(pr.rate_bps)}/s` : ''}
                       {pr.eta_seconds != null
@@ -382,11 +410,7 @@ export function StorageJobsSection({
                       {pr.current_file ? ` · ${pr.current_file}` : ''}
                     </Typography>
                   )}
-                  {pr?.reason && (
-                    <Typography variant="caption" component="div" color="text.secondary">
-                      {formatChatRunErrorCode(pr.reason, t)}
-                    </Typography>
-                  )}
+                  {pr && <WaitReason pr={pr} t={t} />}
                   {canManage && <ScriptLog job={j} t={t} />}
                 </Box>
               );

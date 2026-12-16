@@ -22,6 +22,7 @@ const STATUS: StorageAgentStatus = {
   max_transfer_mbps: 0,
   versions: true,
   shared_packages: true,
+  github: false,
 };
 
 function json(body: unknown, status = 200) {

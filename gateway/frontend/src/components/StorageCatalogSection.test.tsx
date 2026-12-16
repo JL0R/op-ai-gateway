@@ -29,6 +29,9 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     source: 'upload',
     hf_repo: '',
     hf_revision: '',
+    gh_repo: '',
+    gh_tag: '',
+    gh_published_at: null,
     state: 'ready',
     error: '',
     size_bytes: 2048,
@@ -65,6 +68,7 @@ function catalog(over: Partial<StorageCatalog> = {}): StorageCatalog {
       max_transfer_mbps: 0,
       versions: true,
       shared_packages: true,
+      github: false,
     },
     ...over,
   };
@@ -282,6 +286,50 @@ describe('StorageCatalogSection', () => {
       screen.queryByRole('button', { name: `${t.storageDeletePackage} qwen` }),
     ).not.toBeInTheDocument();
     expect(screen.queryByText(t.storageHFTokenYes)).not.toBeInTheDocument();
+  });
+
+  it('shows the GitHub sources to a manager on an agent that fetches GitHub releases', async () => {
+    const listGitHubSources = vi.fn(async () => []);
+    const cat = catalog();
+    renderIt({ ...cat, status: { ...cat.status, github: true } }, { listGitHubSources });
+    expect(await screen.findByRole('heading', { name: t.githubSourcesTitle })).toBeInTheDocument();
+    expect(listGitHubSources).toHaveBeenCalledWith('srv_1');
+  });
+
+  it('hides the GitHub sources without the agent feature or the manage right', async () => {
+    const listGitHubSources = vi.fn(async () => []);
+    const cat = catalog({ packages: [pkg({})] });
+    renderIt({ ...cat, status: { ...cat.status, github: false } }, { listGitHubSources });
+    await screen.findByText('qwen');
+    expect(screen.queryByRole('heading', { name: t.githubSourcesTitle })).toBeNull();
+    cleanup();
+    renderIt(
+      { ...cat, can_manage: false, status: { ...cat.status, github: true } },
+      { listGitHubSources },
+    );
+    await screen.findByText('qwen');
+    expect(screen.queryByRole('heading', { name: t.githubSourcesTitle })).toBeNull();
+    expect(listGitHubSources).not.toHaveBeenCalled();
+  });
+
+  it('names the repository and tag of a package imported from GitHub', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({
+            kind: 'binary',
+            category: '',
+            name: 'llama',
+            version: 'b4500',
+            archive_format: 'zip',
+            source: 'github',
+            gh_repo: 'ggml-org/llama.cpp',
+            gh_tag: 'b4500',
+          }),
+        ],
+      }),
+    );
+    expect(await screen.findByText('GitHub ggml-org/llama.cpp@b4500')).toBeInTheDocument();
   });
 
   it('offers the manage actions and the HF token chip to a manager', async () => {

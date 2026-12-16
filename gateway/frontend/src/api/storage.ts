@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-// The storage-server catalog, upload, Hugging Face import and job routes.
-// Mirrors the Go DTOs in portal/service_storage_catalog.go, _jobs.go,
-// _uploads.go, _hf.go and _document.go (StorageAgentStatusDTO).
+// The storage-server catalog, upload, Hugging Face and GitHub import and job
+// routes. Mirrors the Go DTOs in portal/service_storage_catalog.go, _jobs.go,
+// _uploads.go, _hf.go, _github.go and _document.go (StorageAgentStatusDTO).
 
 import {
   type Fetcher,
@@ -44,10 +44,14 @@ export interface StoragePackage {
   // The build flavour or quantisation; empty when unset.
   variant: string;
   archive_format: string;
-  // 'upload', 'hf' or another source a newer gateway adds.
+  // 'upload', 'hf', 'github' or another source a newer gateway adds.
   source: string;
   hf_repo: string;
   hf_revision: string;
+  // A GitHub import's repository, release tag and its publication time.
+  gh_repo: string;
+  gh_tag: string;
+  gh_published_at: string | null;
   // ingesting, ready, failed, deleting ... typed wide on purpose.
   state: string;
   error: string;
@@ -94,6 +98,9 @@ export interface StorageAgentStatus {
   // The agent can hold shared packages and dependencies; false hides the
   // shared option and the dependency editor.
   shared_packages: boolean;
+  // The agent can list and download GitHub releases; false hides the GitHub
+  // sources and their download dialog.
+  github: boolean;
 }
 
 // One content (by SHA-256) every compared package holds; paths maps each
@@ -139,8 +146,12 @@ export interface StorageJobProgress {
   rate_bps: number;
   eta_seconds: number | null;
   current_file?: string;
-  // Why a queued job waits (install.dependency_pending); absent otherwise.
+  // Why a queued job waits (install.dependency_pending, github.rate_limited);
+  // absent otherwise.
   reason?: string;
+  // When a GitHub import waiting for the rate limit continues (GitHub's
+  // reset); absent otherwise.
+  reset_at?: string;
   updated_at: string;
 }
 
@@ -256,6 +267,110 @@ export interface HFImportRequest {
   paths: string[];
   // Makes the imported model a shared package.
   shared?: boolean;
+}
+
+// One tracked asset of a GitHub source (routing.GitHubTrack).
+export interface GitHubTrack {
+  pattern: string;
+  name: string;
+  variant: string;
+  platform: string;
+  shared: boolean;
+}
+
+// A GitHub release source of a storage server (GitHubSourceDTO). Error is a
+// code; last_checked_at is null before the first check.
+export interface GitHubSource {
+  id: string;
+  repo: string;
+  // manual, notify or auto.
+  mode: string;
+  check_interval_seconds: number;
+  keep_versions: number;
+  tracked: GitHubTrack[];
+  state: string;
+  error: string;
+  available_tag: string;
+  last_checked_at: string | null;
+  created_at: string;
+}
+
+// Creates a source: the repository only, the gateway sets the defaults.
+export interface GitHubSourceRequest {
+  repo: string;
+}
+
+// What a release asset's name says about its package (portal.AssetGuess): an
+// empty field is one the operator fills in; complete when all four resolved.
+export interface GitHubAssetGuess {
+  name: string;
+  version: string;
+  variant: string;
+  platform: string;
+  shared: boolean;
+  complete: boolean;
+}
+
+// A suggested dependency: an asset of the same release or an existing
+// shared package (exactly one is set).
+export interface GitHubDependency {
+  asset_id?: number;
+  shared_id?: string;
+}
+
+export interface GitHubAsset {
+  id: number;
+  name: string;
+  size: number;
+  sha256: string;
+  // False for an asset without a digest or that is no .zip or .tar.gz.
+  importable: boolean;
+  guess: GitHubAssetGuess;
+  suggested_dependencies: GitHubDependency[];
+}
+
+export interface GitHubRelease {
+  tag: string;
+  published_at: string;
+  prerelease: boolean;
+  assets_truncated: boolean;
+  assets: GitHubAsset[];
+}
+
+export interface GitHubListing {
+  request_id: string;
+  // pending, ready or failed.
+  state: string;
+  repo: string;
+  error_code: string;
+  // A github.rate_limited listing's reset time, when GitHub said.
+  rate_limit_reset: string | null;
+  truncated: boolean;
+  releases: GitHubRelease[];
+}
+
+export interface GitHubListingRequest {
+  repo: string;
+}
+
+// One asset of an import with its package coordinates. A package depends on
+// the existing shared packages depends_on_shared_ids and on the packages the
+// shared assets depends_on_asset_ids of the same request become.
+export interface GitHubAssetChoice {
+  asset_id: number;
+  name: string;
+  version: string;
+  variant: string;
+  platform: string;
+  shared: boolean;
+  depends_on_asset_ids: number[];
+  depends_on_shared_ids: string[];
+}
+
+export interface GitHubImportRequest {
+  request_id: string;
+  tag: string;
+  assets: GitHubAssetChoice[];
 }
 
 // The install target of an AI server's native install directories.
@@ -417,6 +532,43 @@ export function storageApi(fetcher: Fetcher) {
       request<HFListing>(fetcher, `${base(serverId)}/hf/listings/${encodeURIComponent(requestId)}`),
     createHFImport: (serverId: string, body: HFImportRequest) =>
       request<StorageJob>(fetcher, `${base(serverId)}/hf/imports`, { method: 'POST', body }),
+    listGitHubSources: async (serverId: string): Promise<GitHubSource[]> => {
+      const res = await request<{ data: GitHubSource[] }>(
+        fetcher,
+        `${base(serverId)}/github/sources`,
+      );
+      return res.data;
+    },
+    createGitHubSource: (serverId: string, body: GitHubSourceRequest) =>
+      request<GitHubSource>(fetcher, `${base(serverId)}/github/sources`, { method: 'POST', body }),
+    deleteGitHubSource: (serverId: string, sourceId: string) =>
+      requestNoContent(
+        fetcher,
+        `${base(serverId)}/github/sources/${encodeURIComponent(sourceId)}`,
+        { method: 'DELETE' },
+      ),
+    requestGitHubListing: (serverId: string, body: GitHubListingRequest) =>
+      request<GitHubListing>(fetcher, `${base(serverId)}/github/listings`, {
+        method: 'POST',
+        body,
+      }),
+    getGitHubListing: (serverId: string, requestId: string) =>
+      request<GitHubListing>(
+        fetcher,
+        `${base(serverId)}/github/listings/${encodeURIComponent(requestId)}`,
+      ),
+    // One job per chosen asset.
+    createGitHubImport: async (
+      serverId: string,
+      body: GitHubImportRequest,
+    ): Promise<StorageJob[]> => {
+      const res = await request<{ data: StorageJob[] }>(
+        fetcher,
+        `${base(serverId)}/github/imports`,
+        { method: 'POST', body },
+      );
+      return res.data;
+    },
     listStorageJobs: async (
       serverId: string,
       opts: { active?: boolean; limit?: number } = {},
