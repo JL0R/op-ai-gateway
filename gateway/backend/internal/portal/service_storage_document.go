@@ -1516,4 +1516,8 @@ type StorageJobProgressDTO struct {
 	ETASeconds  *int64    `json:"eta_seconds"`
 	CurrentFile string    `json:"current_file,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// Reason is why a queued job waits (install.dependency_pending: a copy
+	// queued for a shared package it depends on); empty otherwise. It is not
+	// an error: the job's error_code stays empty until it fails.
+	Reason string `json:"reason,omitempty"`
 }

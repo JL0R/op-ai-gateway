@@ -374,4 +374,30 @@ describe('StorageJobsSection', () => {
     expect(screen.queryByRole('button', { name: t.storageJobShowScriptLog })).toBeNull();
     expect(screen.queryByText('secret output')).toBeNull();
   });
+
+  it('shows the dependency wait reason of a queued active job', async () => {
+    const queued = job({
+      state: 'running',
+      progress: { ...progress, phase: 'queued', reason: 'install.dependency_pending' },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [queued] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobPhaseQueued);
+    expect(row).toHaveTextContent(t.errorInstallDependencyPending);
+  });
 });

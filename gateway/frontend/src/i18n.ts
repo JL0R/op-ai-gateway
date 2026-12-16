@@ -5395,8 +5395,10 @@ const de = {
   storageDepsNoCandidates: 'Es gibt kein passendes gemeinsames Paket',
   storageDepsSave: 'Speichern',
   storageDepsCancel: 'Abbrechen',
+  storageDepsUnavailable: 'nicht verfügbar',
   copyDialogDependencies: 'Diese gemeinsamen Pakete werden mit installiert:',
-  copyDialogKeep: 'Bereits als Abhängigkeit installiert; die Kopie behält es dauerhaft',
+  copyDialogKeep:
+    'Als Abhängigkeit bereits installiert oder in Arbeit; die Kopie behält es dauerhaft',
   installedPackagesShared: 'Gemeinsam',
   installedPackagesAsDependency: 'Als Abhängigkeit',
   installedPackagesAsDependencyHint:
@@ -10622,8 +10624,10 @@ const en: PortalMessages = {
   storageDepsNoCandidates: 'There is no matching shared package',
   storageDepsSave: 'Save',
   storageDepsCancel: 'Cancel',
+  storageDepsUnavailable: 'unavailable',
   copyDialogDependencies: 'These shared packages are installed too:',
-  copyDialogKeep: 'Already installed as a dependency; the copy keeps it installed',
+  copyDialogKeep:
+    'Already installed as a dependency, or being installed as one; the copy keeps it installed',
   installedPackagesShared: 'Shared',
   installedPackagesAsDependency: 'As dependency',
   installedPackagesAsDependencyHint:

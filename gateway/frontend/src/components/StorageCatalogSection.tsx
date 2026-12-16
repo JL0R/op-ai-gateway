@@ -479,6 +479,7 @@ export function StorageCatalogSection({
           serverId={server.id}
           pkg={editingDeps}
           candidates={dependencyCandidates(editingDeps, packages)}
+          knownNames={Object.fromEntries(packages.map((x) => [x.id, sharedPackageLabel(x)]))}
           open
           onClose={() => setEditingDeps(null)}
           onSaved={() => void load()}

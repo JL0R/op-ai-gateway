@@ -15,6 +15,7 @@ import (
 const (
 	maxProgressCurrentFileBytes = 512
 	maxProgressPhaseBytes       = 32
+	maxProgressReasonBytes      = 64
 )
 
 // storageProgressRegistry keeps the newest progress report of each running
@@ -45,6 +46,11 @@ func (r *storageProgressRegistry) Set(_ string, rep portal.AgentTransferJobRepor
 		RateBPS:     rate,
 		CurrentFile: clampUTF8(rep.CurrentFile, maxProgressCurrentFileBytes),
 		UpdatedAt:   now,
+	}
+	if rep.Phase == "queued" {
+		// The reason a queued copy waits travels in the report's error code
+		// (never a failure: the phase is not terminal).
+		dto.Reason = clampUTF8(rep.ErrorCode, maxProgressReasonBytes)
 	}
 	if rate > 0 && total > 0 {
 		var eta int64

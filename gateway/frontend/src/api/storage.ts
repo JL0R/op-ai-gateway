@@ -101,6 +101,8 @@ export interface StorageJobProgress {
   rate_bps: number;
   eta_seconds: number | null;
   current_file?: string;
+  // Why a queued job waits (install.dependency_pending); absent otherwise.
+  reason?: string;
   updated_at: string;
 }
 

@@ -380,6 +380,11 @@ export function StorageJobsSection({
                       {pr.current_file ? ` · ${pr.current_file}` : ''}
                     </Typography>
                   )}
+                  {pr?.reason && (
+                    <Typography variant="caption" component="div" color="text.secondary">
+                      {formatChatRunErrorCode(pr.reason, t)}
+                    </Typography>
+                  )}
                   {canManage && <ScriptLog job={j} t={t} />}
                 </Box>
               );

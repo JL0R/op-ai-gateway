@@ -473,4 +473,29 @@ describe('StorageCatalogSection', () => {
     const deps = await screen.findByTestId('copy-dependencies');
     expect(within(deps).getByText('mmproj')).toBeInTheDocument();
   });
+
+  it('shows a stored dependency that is no longer offered as unavailable and drops it on save', async () => {
+    const setStoragePackageDependencies = vi.fn(async () => ({}));
+    renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'sh1', name: 'mmproj', shared: true }),
+          pkg({ id: 'sh2', name: 'vocab', shared: true, state: 'missing' }),
+          pkg({ id: 'p1', name: 'qwen', dependencies: ['sh1', 'sh2'] }),
+        ],
+      }),
+      { setStoragePackageDependencies },
+    );
+    fireEvent.click(await screen.findByRole('button', { name: `${t.storageDepsAction} qwen` }));
+    const dlg = await screen.findByRole('dialog');
+    const gone = within(dlg).getByRole('checkbox', {
+      name: `vocab (${t.storageDepsUnavailable})`,
+    });
+    expect(gone).toBeChecked();
+    fireEvent.click(gone);
+    fireEvent.click(within(dlg).getByRole('button', { name: t.storageDepsSave }));
+    await waitFor(() =>
+      expect(setStoragePackageDependencies).toHaveBeenCalledWith('srv_1', 'p1', ['sh1']),
+    );
+  });
 });

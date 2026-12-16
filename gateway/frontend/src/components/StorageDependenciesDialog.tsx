@@ -24,6 +24,9 @@ export type StorageDependenciesDialogProps = Readonly<{
   pkg: StoragePackage;
   // The ready shared packages it may depend on (same kind, compatible platform).
   candidates: StoragePackage[];
+  // Names of every package of the server by id, for stored dependencies that
+  // are no longer candidates.
+  knownNames?: Record<string, string>;
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
@@ -42,6 +45,7 @@ export function StorageDependenciesDialog({
   serverId,
   pkg,
   candidates,
+  knownNames = {},
   open,
   onClose,
   onSaved,
@@ -59,6 +63,10 @@ export function StorageDependenciesDialog({
     setError('');
     setSaving(false);
   }, [open, pkg.dependencies]);
+
+  // Stored dependencies that are no longer offered (not ready any more, or
+  // gone): shown as unavailable so the operator can remove them.
+  const unavailable = pkg.dependencies.filter((id) => !candidates.some((c) => c.id === id));
 
   const toggle = (id: string) =>
     setChosen((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -88,6 +96,19 @@ export function StorageDependenciesDialog({
           {candidates.length === 0 && (
             <Typography variant="body2">{t.storageDepsNoCandidates}</Typography>
           )}
+          {unavailable.map((id) => (
+            <FormControlLabel
+              key={id}
+              control={
+                <Checkbox
+                  checked={chosen.includes(id)}
+                  disabled={saving}
+                  onChange={() => toggle(id)}
+                />
+              }
+              label={`${knownNames[id] ?? id} (${t.storageDepsUnavailable})`}
+            />
+          ))}
           {candidates.map((c) => (
             <FormControlLabel
               key={c.id}
