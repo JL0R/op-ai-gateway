@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -568,7 +569,8 @@ func TestInstalledVerdictDistinguishesVariant(t *testing.T) {
 		Digest: catalogPackageDigest(vulkan.Files), Path: "/bin/llama/b1/vulkan", Files: 1, Bytes: 10, InstalledAt: f.e.now,
 	})
 	got := func(p routing.StoragePackage) (string, error) {
-		return f.e.svc.installedCopyVerdict(f.e.ctx, f.target(), routing.StorageInstallTargetNative, p)
+		reason, _, err := f.e.svc.installedCopyVerdict(f.e.ctx, f.target(), routing.StorageInstallTargetNative, p)
+		return reason, err
 	}
 	if r, err := got(cuda); err != nil || r != "" {
 		t.Fatalf("other variant = %q, %v; want eligible", r, err)
@@ -580,5 +582,31 @@ func TestInstalledVerdictDistinguishesVariant(t *testing.T) {
 	changed.Files = []routing.StoragePackageFile{fileOf("other.zip", 11)}
 	if r, err := got(changed); err != nil || r != CopyReasonCollision {
 		t.Fatalf("same variant, other digest = %q, %v", r, err)
+	}
+}
+
+// TestInstalledPackagesShowSharedFields: the installed inventory exposes
+// shared, as_dependency and the dependencies by key and digest (an empty
+// array for a package without any).
+func TestInstalledPackagesShowSharedFields(t *testing.T) {
+	f := newInstalledFixture(t)
+	sh := f.installed("sjb_sh", "cudart", strings.Repeat("a", 64))
+	sh.Shared, sh.AsDependency = true, true
+	dep := f.installed("sjb_dep", "llama", strings.Repeat("b", 64))
+	dep.Dependencies = []routing.InstalledDependency{{Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version, Digest: sh.Digest}}
+	f.setInstalled(sh, dep)
+	dto, err := f.e.svc.InstalledPackages(f.e.ctx, f.aiCM, f.ai.ID)
+	if err != nil || len(dto.Packages) != 2 {
+		t.Fatalf("dto = %+v, %v", dto, err)
+	}
+	by := map[string]InstalledPackageDTO{}
+	for _, p := range dto.Packages {
+		by[p.InstallJobID] = p
+	}
+	if p := by["sjb_sh"]; !p.Shared || !p.AsDependency || p.Dependencies == nil || len(p.Dependencies) != 0 {
+		t.Fatalf("shared = %+v", p)
+	}
+	if p := by["sjb_dep"]; p.Shared || p.AsDependency || !reflect.DeepEqual(p.Dependencies, dep.Dependencies) {
+		t.Fatalf("dependant = %+v", p)
 	}
 }

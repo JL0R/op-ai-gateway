@@ -3240,12 +3240,15 @@ paths:
       description: >
         Answers {"data": [{server_id, name, target, target_label, platform,
         platform_warning, eligible, reason, fits, free_bytes, required_bytes,
-        distro_stopped}]}: one row per copy target (native, plus wsl:<distro>
+        distro_stopped, keep}]}: one row per copy target (native, plus wsl:<distro>
         per WSL install root of an agent declaring install_wsl_targets) of
         every AI server the caller manages except the source. platform_warning
         marks a binary offered without a platform match (a legacy package, or
         a target that reports no platform); distro_stopped marks a WSL target
-        whose distro is stopped, which the copy starts. reason (when not
+        whose distro is stopped, which the copy starts; keep marks an eligible
+        target that holds the package only as a shared dependency (or has a
+        dependency job of it running), where the copy keeps it as an
+        installed package without a pull. reason (when not
         eligible) is, in this order, one of copy.target_not_configured,
         copy.kind_not_configured (a WSL target needs the native install
         directory of the kind too), copy.helper_unavailable,
@@ -3253,7 +3256,8 @@ paths:
         storage_versions, which the agent does not declare), copy.scripts_unsupported (the agent does not
         declare install_scripts), copy.scripts_not_allowed (the target's
         script opt-in is off), copy.already_present (the target's installed inventory holds, on that target, the same
-        kind, category, name and version with the same digest),
+        kind, category, name and version with the same digest, unless held only
+        as a shared dependency, then eligible with keep),
         copy.collision (same coordinates, different digest), copy.already_running,
         copy.no_network_path, copy.space_unknown or copy.space_insufficient;
         the two inventory verdicts apply only to a target whose agent declares
@@ -3331,7 +3335,11 @@ paths:
         Answers {supported, allow_installed_binaries, packages: [{install_job_id,
         package_id, kind, category, name, version, variant, digest, path, files, bytes,
         installed_at, target, snapshot_digest, install_snapshot_digest,
-        state_changed, verification, delete_job}]}. target is native or
+        state_changed, verification, delete_job, shared, as_dependency,
+        dependencies}]}. shared marks a package installed below .shared,
+        as_dependency one held only as a dependency, dependencies (always an
+        array) the {kind, category, name, version, variant, digest} references
+        of a dependant. target is native or
         wsl:<distro>. For a package built by an install script,
         snapshot_digest is the digest the agent recomputed from the tree,
         install_snapshot_digest the one its install job recorded, verification

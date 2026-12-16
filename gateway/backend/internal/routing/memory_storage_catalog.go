@@ -406,6 +406,7 @@ func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID strin
 			at := p.VerifiedAt.UTC()
 			p.VerifiedAt = &at
 		}
+		p.Dependencies = cloneDependencies(p.Dependencies)
 		next[p.InstallJobID] = p
 	}
 	m.installedPackages[serverID] = next
@@ -422,8 +423,18 @@ func (m *MemoryStore) InstalledPackages(_ context.Context, serverID string) ([]I
 			at := *p.VerifiedAt // the caller must not alias the stored time
 			p.VerifiedAt = &at
 		}
+		p.Dependencies = cloneDependencies(p.Dependencies)
 		out = append(out, p)
 	}
 	SortInstalledPackages(out)
 	return out, nil
+}
+
+// cloneDependencies copies a dependency list (nil for none), so neither the
+// caller nor a reader aliases the stored one.
+func cloneDependencies(d []InstalledDependency) []InstalledDependency {
+	if len(d) == 0 {
+		return nil
+	}
+	return slices.Clone(d)
 }

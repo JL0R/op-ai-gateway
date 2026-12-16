@@ -171,7 +171,10 @@ func loopbackHost(host string) bool {
 // the target's package platform, and PlatformWarning marks a legacy binary
 // (no platform) offered natively. DistroStopped marks a WSL target whose
 // distro is stopped while its helper was ok when it last ran: a copy there
-// starts the distro.
+// starts the distro. Keep marks an eligible copy of a shared package the
+// target holds, or is installing, only as a dependency (same key and
+// digest): the copy transfers nothing new and keeps the package installed
+// after its last dependant is gone (copyVerdict).
 type CopyTargetDTO struct {
 	ServerID        string `json:"server_id"`
 	Name            string `json:"name"`
@@ -185,6 +188,7 @@ type CopyTargetDTO struct {
 	FreeBytes       int64  `json:"free_bytes,omitempty"`
 	RequiredBytes   int64  `json:"required_bytes,omitempty"`
 	DistroStopped   bool   `json:"distro_stopped,omitempty"`
+	Keep            bool   `json:"keep,omitempty"`
 }
 
 // CopyTargetRef names one copy target: an AI server and native (also when
@@ -449,18 +453,26 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 	// Authorization came first (the caller), then the configuration above; the
 	// installed inventory is judged before a running copy, the network path and
 	// the space, since none of those can make a present package copyable.
-	if reason, err := s.installedCopyVerdict(ctx, dst, target, pkg.StoragePackage); err != nil {
+	reason, keep, err := s.installedCopyVerdict(ctx, dst, target, pkg.StoragePackage)
+	if err != nil {
 		return CopyTargetDTO{}, err
 	} else if reason != "" {
 		return refuse(reason)
 	}
-	if hasActiveCopy(active, pkg.ID, dst.ID, target) {
+	blocking, depJobs := activeCopies(active, pkg.ID, dst.ID, target)
+	if blocking {
 		return refuse(CopyReasonAlreadyRunning)
 	}
+	keep = keep || len(depJobs) > 0
 	if _, err := s.copyNetworkPath(ctx, src, dst); errors.Is(err, errCopyNoNetworkPath) {
 		return refuse(CopyReasonNoNetworkPath)
 	} else if err != nil {
 		return CopyTargetDTO{}, err
+	}
+	if keep {
+		// Nothing new lands on the target: no space is needed.
+		dto.Eligible, dto.Keep = true, true
+		return dto, nil
 	}
 	dto.RequiredBytes = copyRequiredBytes(pkg.StoragePackage)
 	return s.copyTargetSpaceVerdict(ctx, dto, dst.ID, target, row, dirKind)
@@ -595,12 +607,26 @@ func needsSharedPackages(pkg routing.StoragePackage) bool {
 	return pkg.Shared || len(pkg.Deps) > 0
 }
 
-// hasActiveCopy reports whether a queued or running copy of packageID onto
-// target of targetID exists: a copy natively and one into a WSL distro of the
+// activeCopies sorts the queued and running copies of packageID onto target
+// of targetID: blocking is whether one of them is an explicit copy (or one
+// whose snapshot does not read: fail closed), depJobs the ids of the others,
+// copies the gateway created only for a dependant (as_dependency). An
+// explicit copy while only dependency copies run is a keep copy ordered after
+// them (copyVerdict). A copy natively and one into a WSL distro of the
 // same server are independent.
-func hasActiveCopy(active []routing.StorageJob, packageID, targetID, target string) bool {
-	_, ok := activeCopyJob(active, packageID, targetID, target)
-	return ok
+func activeCopies(active []routing.StorageJob, packageID, targetID, target string) (blocking bool, depJobs []string) {
+	for _, j := range active {
+		if j.Kind != routing.StorageJobCopy || j.PackageID != packageID || j.TargetServerID != targetID ||
+			routing.StorageJobInstallTarget(j.InstallTarget) != target {
+			continue
+		}
+		if snap, ok := parseStorageSnapshot(j); ok && snap.AsDependency {
+			depJobs = append(depJobs, j.ID)
+			continue
+		}
+		blocking = true
+	}
+	return blocking, depJobs
 }
 
 // normalizeCopyTargets validates and deduplicates the requested targets,
@@ -820,7 +846,9 @@ func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src,
 		switch {
 		case verdict.Reason == CopyReasonAlreadyPresent:
 			continue
-		case verdict.Reason == CopyReasonAlreadyRunning:
+		case verdict.Reason == CopyReasonAlreadyRunning || verdict.Keep:
+			// Installed only as a dependency (nothing to wait for), or being
+			// copied: wait for that copy.
 			if j, ok := activeCopyJob(active, dep.ID, dst.ID, target); ok {
 				links.jobs = append(links.jobs, j.ID)
 			}
@@ -945,14 +973,17 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
-	if hasActiveCopy(active, cur.ID, dst.ID, target) {
+	blocking, depJobs := activeCopies(active, cur.ID, dst.ID, target)
+	if blocking || (links.asDependency && len(depJobs) > 0) {
 		return routing.StorageJob{}, CopyReasonAlreadyRunning, nil
 	}
 	snap, err := copySnapshot(cur)
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
-	snap.DependencyJobs = slices.Clone(links.jobs)
+	// An explicit copy of a package whose dependency copy onto the same
+	// target is still active waits for it (it then only keeps the package).
+	snap.DependencyJobs = append(slices.Clone(links.jobs), depJobs...)
 	snap.DependencyRefs = slices.Clone(links.refs)
 	snap.AsDependency = links.asDependency
 	raw, err := json.Marshal(snap)

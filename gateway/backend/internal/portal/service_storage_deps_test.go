@@ -660,3 +660,140 @@ func TestCopyRefusedWhenDependencyNotReady(t *testing.T) {
 		t.Fatalf("jobs = %d", n)
 	}
 }
+
+// verdictOf is the copy-targets row of the native AI target for pkgID.
+func (f depsFixture) verdictOf(pkgID string) CopyTargetDTO {
+	f.e.t.Helper()
+	rows, err := f.e.svc.CopyTargets(f.e.ctx, f.owner, f.st.ID, pkgID)
+	if err != nil {
+		f.e.t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ServerID == f.ai.ID && r.Target == routing.StorageInstallTargetNative {
+			return r
+		}
+	}
+	f.e.t.Fatal("native AI target missing")
+	return CopyTargetDTO{}
+}
+
+// installShared records spk_sh as installed on the AI target, shared and,
+// when asDependency, installed only for a dependant.
+func (f depsFixture) installShared(asDependency bool) {
+	f.e.t.Helper()
+	sh, _ := f.e.routes.StoragePackage(f.e.ctx, "spk_sh")
+	row := routing.InstalledPackage{
+		InstallJobID: "sjb_auto", PackageID: sh.ID, Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version,
+		Digest: catalogPackageDigest(sh.Files), Path: "/models/.shared/chat/n-spk_sh/1", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+		Shared: true, AsDependency: asDependency,
+	}
+	if err := f.e.routes.ReplaceInstalledPackages(f.e.ctx, f.ai.ID, []routing.InstalledPackage{row}); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// TestCopyKeepsSharedInstalledAsDependency: an explicit copy of a shared
+// package the target holds only as a dependency (same key and digest,
+// as_dependency) is eligible with keep instead of copy.already_present; its
+// job is a normal copy without as_dependency (the agent then keeps the
+// installed package). A dependant still counts it as installed, and a shared
+// package installed on its own stays already present.
+func TestCopyKeepsSharedInstalledAsDependency(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.installShared(true)
+	if v := f.verdictOf("spk_sh"); !v.Eligible || !v.Keep || v.Reason != "" {
+		t.Fatalf("verdict = %+v, want eligible with keep", v)
+	}
+	res := f.copyTo("spk_sh")
+	if len(res) != 1 || res[0].Job == nil || res[0].ErrorCode != "" {
+		t.Fatalf("keep copy = %+v", res)
+	}
+	jobs := f.jobsOn(f.ai.ID)
+	if len(jobs) != 1 || f.snapshot(jobs[0]).AsDependency || len(f.snapshot(jobs[0]).DependencyJobs) != 0 {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].Package.ID != "spk_sh" ||
+		doc.Target.Copies[0].AsDependency || !doc.Target.Copies[0].Package.Shared {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	if v := f.verdictOf("spk_sh"); v.Eligible || v.Reason != CopyReasonAlreadyRunning {
+		t.Fatalf("verdict while the keep copy runs = %+v", v)
+	}
+
+	t.Run("a dependant counts it as installed", func(t *testing.T) {
+		f := newDepsFixture(t)
+		f.setDeps("spk_dep", "spk_sh")
+		f.installShared(true)
+		if res := f.copyTo("spk_dep"); len(res) != 1 || res[0].Job == nil {
+			t.Fatalf("dependant copy = %+v", res)
+		}
+		jobs := f.jobsOn(f.ai.ID)
+		if len(jobs) != 1 || jobs[0].PackageID != "spk_dep" || len(f.snapshot(jobs[0]).DependencyJobs) != 0 {
+			t.Fatalf("jobs = %+v, want only the dependant", jobs)
+		}
+	})
+	t.Run("installed on its own stays already present", func(t *testing.T) {
+		f := newDepsFixture(t)
+		f.installShared(false)
+		if v := f.verdictOf("spk_sh"); v.Eligible || v.Keep || v.Reason != CopyReasonAlreadyPresent {
+			t.Fatalf("verdict = %+v", v)
+		}
+	})
+}
+
+// TestExplicitCopyWhileDependencyJobRuns: an explicit copy of a shared package
+// whose dependency job onto the same target is queued or running is accepted
+// (keep) and ordered after that job instead of copy.already_running; its
+// entry carries no as_dependency. A second explicit copy is already running.
+func TestExplicitCopyWhileDependencyJobRuns(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.setDeps("spk_dep", "spk_sh")
+	if res := f.copyTo("spk_dep"); len(res) != 1 || res[0].Job == nil {
+		t.Fatalf("dependant copy = %+v", res)
+	}
+	jobs := f.jobsOn(f.ai.ID)
+	if len(jobs) != 2 || !f.snapshot(jobs[0]).AsDependency {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+	depJob := jobs[0]
+	if v := f.verdictOf("spk_sh"); !v.Eligible || !v.Keep {
+		t.Fatalf("verdict while the dependency job runs = %+v, want eligible with keep", v)
+	}
+	res := f.copyTo("spk_sh")
+	if len(res) != 1 || res[0].Job == nil || res[0].ErrorCode != "" {
+		t.Fatalf("explicit copy = %+v", res)
+	}
+	explicit, err := f.e.routes.StorageJob(ctx, res[0].Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := f.snapshot(explicit)
+	if snap.AsDependency || !reflect.DeepEqual(snap.DependencyJobs, []string{depJob.ID}) || explicit.State != routing.StorageJobQueued {
+		t.Fatalf("explicit job = %s %+v", explicit.State, snap)
+	}
+	if again := f.copyTo("spk_sh"); len(again) != 1 || again[0].Job != nil || again[0].ErrorCode != CopyReasonAlreadyRunning {
+		t.Fatalf("second explicit copy = %+v", again)
+	}
+
+	if err := f.e.routes.FinishStorageJob(ctx, depJob.ID, routing.StorageJobDone, f.e.now, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.releaseQueuedStorageJobs(ctx, f.ai.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := f.e.routes.StorageJob(ctx, explicit.ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("explicit job after the dependency job = %s", j.State)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil {
+		t.Fatalf("document = %+v, %v", doc, err)
+	}
+	for _, e := range doc.Target.Copies {
+		if e.JobID == explicit.ID && e.AsDependency {
+			t.Fatalf("explicit entry = %+v", e)
+		}
+	}
+}

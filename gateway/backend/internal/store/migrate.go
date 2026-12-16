@@ -174,6 +174,7 @@ var migrations = []migration{
 	{version: 139, name: "storage_package_variant", rawUp: migration139RawUp},
 	{version: 140, name: "installed_package_variant", up: migration140Up},
 	{version: 141, name: "storage_shared_packages", up: migration141Up},
+	{version: 142, name: "installed_package_shared", up: migration142Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6111,4 +6112,22 @@ func migration141Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		shared_package_id text not null references storage_packages(id) deferrable initially deferred,
 		primary key (package_id, shared_package_id)
 	)`)
+}
+
+// migration142Up adds the shared-package fields of the installed-package
+// inventory (the agent's installed_packages[].shared, .as_dependency and
+// .dependencies): two integer booleans like the rest of the schema and the
+// dependencies as the JSON array of their key-and-digest references, ”
+// for none. Every existing row is a plain package.
+func migration142Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"shared integer not null default 0",
+		"as_dependency integer not null default 0",
+		"dependencies text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "server_installed_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

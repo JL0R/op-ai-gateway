@@ -114,7 +114,7 @@ packages and their dependants on a copy target ([§7.1](#71-shared-packages),
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-141-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-142-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -361,7 +361,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-141-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-142-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -425,7 +425,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-141-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-142-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -1106,7 +1106,7 @@ from the storage listener to the target and never through the gateway.
 
 - `GET /api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` answers
   `{"data":[{server_id, name, target, target_label, platform, platform_warning, eligible,
-  reason?, fits?, free_bytes?, required_bytes?, distro_stopped?}]}`: one row per **copy
+  reason?, fits?, free_bytes?, required_bytes?, distro_stopped?, keep?}]}`: one row per **copy
   target** of every AI server the caller manages (`authorizeServer`) except the source, with the
   verdict below. A server always has the row `native` (its own host); an agent that declares
   `install_wsl_targets` adds one row `wsl:<distro>` per WSL install root it reports
@@ -1150,9 +1150,9 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.dependencies_unsupported` | A shared package, or a package with dependencies, onto a WSL target ([§7.1](#71-shared-packages)); checked right after the helper check |
 | `copy.platform_mismatch` | A binary whose platform (the descriptor's, else the package's own `platform` column) is not the target's; a binary without a descriptor into a WSL target |
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
-| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest |
+| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest, unless that package is shared and held only as a dependency (`keep`, below) |
 | `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
-| `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time) |
+| `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time); a running copy that is a dependency job (`as_dependency`) does not refuse an explicit copy, which waits for it (`keep`, below) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
 | `copy.space_unknown` | A native target: no disk sample of the last 10 minutes names the install directory's kind |
 | `copy.space_insufficient` | The free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum): natively the newest such sample's, in WSL the root's last reported `free_bytes` |
@@ -1180,6 +1180,23 @@ SHA-256 over `rel_path NUL sha256 LF` for every file of the package, sorted by `
 (ties by hash); for a binary the files are its one archive, for a model its files. Neither
 refusal creates a job. An equal digest anywhere among the rows at those coordinates wins over a
 collision.
+
+**Keep as an installed package.** A shared package the agent holds only as a dependency
+(`shared` and `as_dependency` in its inventory row) disappears with its last dependant
+([§19](#19-installed-packages-and-their-deletion)). An explicit copy of that same package (equal
+coordinates **and** digest) onto that target is therefore not `copy.already_present`: the row is
+`eligible` with `keep: true`, without a space verdict (nothing is pulled), and the copy creates a
+job whose entry carries no `as_dependency`. The agent finds the identical package already
+installed, clears its `as_dependency` mark and reports the job `done` without a pull, so the
+package stays when its dependants go. A non-dependency row with an equal digest still answers
+`copy.already_present`, and wins over a dependency row. The same holds while a dependency job of
+the package onto that target is still queued or running: the explicit copy is `eligible` with
+`keep: true`, its job waits for that dependency job like a dependant (it lists the job among the
+jobs it waits for, fails with `copy.dependency_failed` if that job fails) and then clears the mark
+the same way. A second explicit copy is `copy.already_running`, and a dependency job is never
+created next to an active copy of the same package onto the same target. A `keep` row never hides
+a `copy.collision` at other coordinates or a refusal checked before it (target, kind, helper,
+scripts, agent version, platform, network path).
 
 **The job** is a queued `storage_jobs` row of kind `copy` with `source_server_id`,
 `target_server_id`, `install_target` (`native` or `wsl:<distro>`), the initiating user, `bytes_total` = the package's archive or file
@@ -1765,12 +1782,13 @@ the portal shows ([§19](#19-installed-packages-and-their-deletion)).
 list is sent on the first sample after start, after every ledger change (compared by hash), and
 again on every reconnect and on the system-report cadence. An entry is `{job_id, package_id,
 kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target,
-snapshot_digest?, verification?, shared?, dependencies?}`, `files` being the count and `bytes` the sum of the sizes;
+snapshot_digest?, verification?, shared?, as_dependency?, dependencies?}`, `files` being the count and `bytes` the sum of the sizes;
 `target` is `native` or `wsl:<distro>` (a WSL package's `path` is a Linux path inside the
 distro), and a snapshot package carries the witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots): the digest recomputed from its
 tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
-`shared: true` and a dependant its `dependencies` as `[{kind, category, name, version, variant,
-digest}]` (agent 0.34.0, both omitted when unset; the gateway's ingest ignores them for now).
+`shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
+`dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-142-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
@@ -1778,9 +1796,12 @@ invalid category or kind, a digest or a non-empty `snapshot_digest` that is not 
 digits, a target that is neither `native` nor `wsl:<distro>`, a malformed `verification` (an
 unknown state, a class outside the allowlist, a class with `ok`, no time), a path that is not
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
-than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
+than 4096 bytes, a repeated job id, `shared` or `as_dependency` outside a native target,
+`as_dependency` without `shared`, more than 32 dependencies, or a dependency that is not a valid
+reference: kind `binary` or `model`, a safe name, safe version and variant segments, a valid
+category if any, a 64-hex digest; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-141-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-142-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -1793,8 +1814,10 @@ finished delete does not edit the rows; the next sample drops the package.
   yet counts as not supporting), `allow_installed_binaries` the effective opt-in from the
   `install` block ([§4](#4-agent-directories)). Each package is `{install_job_id, package_id,
   kind, category, name, version, digest, path, files, bytes, installed_at, delete_job?, target,
-  snapshot_digest, install_snapshot_digest, state_changed, verification?}` (the last four are the
-  display-only witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots));
+  snapshot_digest, install_snapshot_digest, state_changed, verification?, shared, as_dependency,
+  dependencies}` (`snapshot_digest` to `verification` are the display-only witness of
+  [§20](#20-install-packages-descriptor-scripts-and-snapshots); `shared`, `as_dependency` and
+  `dependencies`, always an array, are the stored inventory fields above);
   `delete_job` is the running delete of the package, or else the newest delete of it that failed
   or was cancelled, until a delete succeeds.
 - `DELETE /api/portal/servers/{id}/installed-packages/{installJobId}` answers `202` with the
@@ -2444,7 +2467,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-141-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-142-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

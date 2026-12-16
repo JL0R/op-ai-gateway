@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"op-ai-gateway/internal/routing"
 	"time"
@@ -47,13 +48,17 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 			at := p.VerifiedAt.UTC()
 			verifiedAt = &at
 		}
+		deps, err := encodeInstalledDependencies(p.Dependencies)
+		if err != nil {
+			return err
+		}
 		if _, err := s.execOn(ctx, tx, `insert into server_installed_packages
 			(server_id, install_job_id, package_id, kind, category, name, version, variant, digest, path, files, bytes, installed_at,
-			target, snapshot_digest, verification_state, verification_class, verified_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			target, snapshot_digest, verification_state, verification_class, verified_at, shared, as_dependency, dependencies)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			serverID, p.InstallJobID, p.PackageID, p.Kind, p.Category, p.Name, p.Version, p.Variant, p.Digest, p.Path,
 			p.Files, p.Bytes, p.InstalledAt.UTC(), routing.StorageJobInstallTarget(p.Target), p.SnapshotDigest,
-			p.VerificationState, p.VerificationClass, verifiedAt); err != nil {
+			p.VerificationState, p.VerificationClass, verifiedAt, boolInt(p.Shared), boolInt(p.AsDependency), deps); err != nil {
 			return fmt.Errorf("insert installed package: %w", err)
 		}
 	}
@@ -67,7 +72,7 @@ func (s *SQLStore) ReplaceInstalledPackages(ctx context.Context, serverID string
 // order; it is never nil.
 func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]routing.InstalledPackage, error) {
 	rows, err := s.query(ctx, `select server_id, install_job_id, package_id, kind, category, name, version, variant, digest, path, files, bytes, installed_at,
-		target, snapshot_digest, verification_state, verification_class, verified_at
+		target, snapshot_digest, verification_state, verification_class, verified_at, shared, as_dependency, dependencies
 		from server_installed_packages where server_id = ?`, serverID)
 	if err != nil {
 		return nil, fmt.Errorf("list installed packages: %w", err)
@@ -76,14 +81,19 @@ func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]ro
 	out := []routing.InstalledPackage{}
 	for rows.Next() {
 		var (
-			p          routing.InstalledPackage
-			verifiedAt sql.NullTime
+			p                    routing.InstalledPackage
+			verifiedAt           sql.NullTime
+			shared, asDependency int
+			deps                 string
 		)
 		if err := rows.Scan(&p.ServerID, &p.InstallJobID, &p.PackageID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.Variant,
 			&p.Digest, &p.Path, &p.Files, &p.Bytes, &p.InstalledAt,
-			&p.Target, &p.SnapshotDigest, &p.VerificationState, &p.VerificationClass, &verifiedAt); err != nil {
+			&p.Target, &p.SnapshotDigest, &p.VerificationState, &p.VerificationClass, &verifiedAt,
+			&shared, &asDependency, &deps); err != nil {
 			return nil, fmt.Errorf("scan installed package: %w", err)
 		}
+		p.Shared, p.AsDependency = shared != 0, asDependency != 0
+		p.Dependencies = decodeInstalledDependencies(deps)
 		p.InstalledAt = p.InstalledAt.UTC()
 		p.Target = routing.StorageJobInstallTarget(p.Target)
 		if verifiedAt.Valid {
@@ -97,4 +107,31 @@ func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]ro
 	}
 	routing.SortInstalledPackages(out)
 	return out, nil
+}
+
+// encodeInstalledDependencies is the dependencies column: the JSON array of
+// the references, ” for none.
+func encodeInstalledDependencies(deps []routing.InstalledDependency) (string, error) {
+	if len(deps) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(deps)
+	if err != nil {
+		return "", fmt.Errorf("encode installed dependencies: %w", err)
+	}
+	return string(raw), nil
+}
+
+// decodeInstalledDependencies reads the dependencies column back: nil for ”
+// and for a value that does not parse (the field is display and verdict
+// input only; the agent's ledger stays authoritative).
+func decodeInstalledDependencies(col string) []routing.InstalledDependency {
+	if col == "" {
+		return nil
+	}
+	var deps []routing.InstalledDependency
+	if json.Unmarshal([]byte(col), &deps) != nil || len(deps) == 0 {
+		return nil
+	}
+	return deps
 }

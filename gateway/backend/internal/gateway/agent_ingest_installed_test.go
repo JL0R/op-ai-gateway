@@ -243,3 +243,48 @@ func TestIngestInstalledPackagesCarriesVariant(t *testing.T) {
 		t.Fatalf("rows = %+v, %v", rows, err)
 	}
 }
+
+// TestIngestInstalledPackagesCarriesSharedFields: shared, as_dependency and
+// the dependencies by key and digest reach the store; an entry with a
+// malformed dependency reference (not a safe segment, a digest that is not
+// hex, an unknown kind) or more than 32 references is dropped, as is a
+// shared entry outside the native target.
+func TestIngestInstalledPackagesCarriesSharedFields(t *testing.T) {
+	srv := NewTestServer()
+	digest := strings.Repeat("ab", 32)
+	ref := func(name, d string) string {
+		return `{"kind":"binary","category":"","name":"` + name + `","version":"b1","variant":"cuda-12.4","digest":"` + d + `"}`
+	}
+	with := func(job, extra string) string {
+		e := installedEntry(job, "llama")
+		return strings.TrimSuffix(e, "}") + "," + extra + "}"
+	}
+	sh := with("sjb_sh", `"shared":true,"as_dependency":true`)
+	dep := with("sjb_dep", `"dependencies":[`+ref("cudart", digest)+`]`)
+	badSeg := with("sjb_b1", `"dependencies":[`+ref("../x", digest)+`]`)
+	badHex := with("sjb_b2", `"dependencies":[`+ref("cudart", "XYZ")+`]`)
+	badKind := with("sjb_b3", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"binary"`, `"tool"`, 1)+`]`)
+	many := make([]string, 33)
+	for i := range many {
+		many[i] = ref("c"+strings.Repeat("x", i), digest)
+	}
+	tooMany := with("sjb_b4", `"dependencies":[`+strings.Join(many, ",")+`]`)
+	wslShared := strings.Replace(with("sjb_b5", `"shared":true`), `"path":"/opt/bin/llama"`, `"path":"/opt/bin/llama","target":"wsl:Ubuntu"`, 1)
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join([]string{sh, dep, badSeg, badHex, badKind, tooMany, wslShared}, ",")+`]`)
+	rows, err := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	by := map[string]int{}
+	for i, r := range rows {
+		by[r.InstallJobID] = i
+	}
+	if r := rows[by["sjb_sh"]]; !r.Shared || !r.AsDependency || r.Dependencies != nil {
+		t.Fatalf("shared row = %+v", r)
+	}
+	r := rows[by["sjb_dep"]]
+	if r.Shared || r.AsDependency || len(r.Dependencies) != 1 || r.Dependencies[0].Name != "cudart" ||
+		r.Dependencies[0].Variant != "cuda-12.4" || r.Dependencies[0].Digest != digest {
+		t.Fatalf("dependant row = %+v", r)
+	}
+}

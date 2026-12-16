@@ -64,33 +64,42 @@ func (s *Service) installedDeclared(serverID string) bool {
 // pkg for a target that declares runtime_installed_binaries: a row of that
 // target with the same kind, category, name, version and variant and an equal digest is
 // CopyReasonAlreadyPresent, with a different digest CopyReasonCollision,
-// otherwise "". A row of another target never counts: a package installed
+// otherwise "". An equal row that is a shared package the agent installed
+// only as a dependency is no refusal but keep (true): an explicit copy of it
+// is eligible and keeps it installed (copyVerdict); a row installed on
+// its own wins over it. A row of another target never counts: a package installed
 // natively does not block a copy into a WSL distro, nor the other way round.
 // The verdict reads only the coordinates, the package digest and the target,
 // never the re-verification witness (snapshot digest, verification). A target
 // that does not declare the feature is never judged here (its agent refuses
 // with install.target_exists).
-func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, target string, pkg routing.StoragePackage) (string, error) {
+func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, target string, pkg routing.StoragePackage) (reason string, keep bool, err error) {
 	if !s.installedDeclared(dst.ID) {
-		return "", nil
+		return "", false, nil
 	}
 	rows, err := s.routes.InstalledPackages(ctx, dst.ID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	digest := catalogPackageDigest(pkg.Files)
-	reason := ""
 	for _, r := range rows {
 		if routing.StorageJobInstallTarget(r.Target) != target ||
 			r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version || r.Variant != pkg.Variant {
 			continue
 		}
-		if r.Digest == digest {
-			return CopyReasonAlreadyPresent, nil
+		switch {
+		case r.Digest != digest:
+			reason = CopyReasonCollision
+		case r.Shared && r.AsDependency:
+			keep = true
+		default:
+			return CopyReasonAlreadyPresent, false, nil
 		}
-		reason = CopyReasonCollision
 	}
-	return reason, nil
+	if keep {
+		return "", true, nil
+	}
+	return reason, false, nil
 }
 
 // InstalledPackageDTO is one package installed on an AI server, as its agent
@@ -125,6 +134,13 @@ type InstalledPackageDTO struct {
 	InstallSnapshotDigest string           `json:"install_snapshot_digest"`
 	StateChanged          bool             `json:"state_changed"`
 	Verification          *VerificationDTO `json:"verification,omitempty"`
+	// Shared marks a shared package, AsDependency one the agent installed
+	// only for a dependant (removed with its last dependant; an explicit
+	// copy keeps it); Dependencies are the shared packages the package
+	// depends on, by key and digest (always an array).
+	Shared       bool                          `json:"shared"`
+	AsDependency bool                          `json:"as_dependency"`
+	Dependencies []routing.InstalledDependency `json:"dependencies"`
 }
 
 // VerificationDTO is the agent's last verification result of an installed
@@ -183,6 +199,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 			InstallJobID: r.InstallJobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category, Name: r.Name,
 			Version: r.Version, Variant: r.Variant, Digest: r.Digest, Path: r.Path, Files: r.Files, Bytes: r.Bytes, InstalledAt: r.InstalledAt,
 			Target: routing.StorageJobInstallTarget(r.Target), SnapshotDigest: r.SnapshotDigest,
+			Shared: r.Shared, AsDependency: r.AsDependency, Dependencies: append([]routing.InstalledDependency{}, r.Dependencies...),
 		}
 		if r.VerificationState != "" && r.VerifiedAt != nil {
 			dto.Verification = &VerificationDTO{State: r.VerificationState, Class: r.VerificationClass, At: *r.VerifiedAt}

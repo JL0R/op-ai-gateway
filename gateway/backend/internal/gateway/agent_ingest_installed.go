@@ -47,7 +47,18 @@ type agentInstalledPackage struct {
 	// Verification is a snapshot package's last verification result; nil
 	// without one.
 	Verification *agentInstalledVerification `json:"verification"`
+	// Shared marks a shared package, AsDependency one installed only for a
+	// dependant; Dependencies are the shared packages the package depends
+	// on, by key and digest. Absent from agents that do not declare
+	// storage_shared_packages.
+	Shared       bool                          `json:"shared"`
+	AsDependency bool                          `json:"as_dependency"`
+	Dependencies []routing.InstalledDependency `json:"dependencies"`
 }
+
+// maxInstalledDependencies bounds the dependencies of one reported package
+// (the catalog's cap).
+const maxInstalledDependencies = 32
 
 // agentInstalledVerification mirrors the agent's sample.Verification: State
 // ok or failed, the allowlisted failure Class (only with failed) and At, since
@@ -67,7 +78,8 @@ type agentInstalledVerification struct {
 // wsl:<distro>, its verification is malformed (an unknown state, a class
 // outside the allowlist, a class with ok, or no time), its path is not
 // absolute for its target (POSIX, drive letter or UNC natively, POSIX only in
-// a WSL distro) or too long, or its job id repeats an earlier one (the stores
+// a WSL distro) or too long, its shared-package fields are malformed
+// (validInstalledSharedFields), or its job id repeats an earlier one (the stores
 // themselves keep the last row of a repeated id; ingest never relies on
 // that). Dropped entries are not logged, as before. A missing target becomes
 // native, a negative count or size 0, a file count above int32 (the column is
@@ -96,6 +108,7 @@ func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now 
 			Name: p.Name, Version: p.Version, Variant: p.Variant, Digest: p.Digest, Path: p.Path,
 			Files: min(max(p.Files, 0), math.MaxInt32), Bytes: max(p.Bytes, 0), InstalledAt: at,
 			Target: routing.StorageJobInstallTarget(p.Target), SnapshotDigest: p.SnapshotDigest,
+			Shared: p.Shared, AsDependency: p.AsDependency, Dependencies: p.Dependencies,
 		}
 		if v := p.Verification; v != nil {
 			verifiedAt := v.At.UTC()
@@ -132,10 +145,47 @@ func validInstalledPackage(p agentInstalledPackage) bool {
 		return false
 	}
 	target := routing.StorageJobInstallTarget(p.Target)
-	if !portal.ValidCopyTarget(target) {
+	if !portal.ValidCopyTarget(target) || !validInstalledSharedFields(p, target) {
 		return false
 	}
 	return absoluteReportedPath(p.Path, target)
+}
+
+// validInstalledSharedFields reports whether p's shared-package fields are
+// well-formed: none of them outside the native target (the agent installs
+// shared packages and dependants natively only), as_dependency only on a
+// shared package, and at most maxInstalledDependencies references, each with
+// a known kind, safe name, version and variant segments, a valid category
+// when set and a 64-hex-digit digest.
+func validInstalledSharedFields(p agentInstalledPackage, target string) bool {
+	if !p.Shared && !p.AsDependency && len(p.Dependencies) == 0 {
+		return true
+	}
+	if target != routing.StorageInstallTargetNative || (p.AsDependency && !p.Shared) || len(p.Dependencies) > maxInstalledDependencies {
+		return false
+	}
+	for _, d := range p.Dependencies {
+		if !validInstalledDependency(d) {
+			return false
+		}
+	}
+	return true
+}
+
+// validInstalledDependency reports whether d is a well-formed reference.
+func validInstalledDependency(d routing.InstalledDependency) bool {
+	if d.Kind != routing.StorageKindBinary && d.Kind != routing.StorageKindModel {
+		return false
+	}
+	if !routing.ValidStorageSegment(d.Name) || !installedHexDigest(d.Digest) {
+		return false
+	}
+	for _, seg := range []string{d.Version, d.Variant} {
+		if seg != "" && !routing.ValidStorageSegment(seg) {
+			return false
+		}
+	}
+	return d.Category == "" || routing.ValidStorageCategory(d.Category)
 }
 
 // installedHexDigest reports whether d is 64 lowercase hex characters.

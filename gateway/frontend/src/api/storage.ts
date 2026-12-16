@@ -229,6 +229,9 @@ export interface CopyTarget {
   fits?: boolean;
   free_bytes?: number;
   required_bytes?: number;
+  // Eligible because the target holds the package only as a shared
+  // dependency (or a dependency job of it runs): the copy keeps it installed.
+  keep?: boolean;
 }
 
 // One requested copy target (CopyTargetRef).
@@ -273,6 +276,21 @@ export interface InstalledPackage {
   install_snapshot_digest: string;
   state_changed: boolean;
   verification?: InstalledVerification;
+  // Installed below .shared; held only as a dependency (removed with its last
+  // dependant); the key-and-digest references a dependant needs.
+  shared?: boolean;
+  as_dependency?: boolean;
+  dependencies?: InstalledDependency[];
+}
+
+// A dependency reference of an installed package (routing.InstalledDependency).
+export interface InstalledDependency {
+  kind: string;
+  category: string;
+  name: string;
+  version: string;
+  variant: string;
+  digest: string;
 }
 
 // The agent's last verification result of an installed snapshot package.
