@@ -615,7 +615,13 @@ import (
 // sources gain sync and sync_peers, the report's mirror part gains sync, and
 // the storage listener gains GET and HEAD /v1/mirror-sync/{source}/index and
 // /blob for storage peer keys. No setting is added.
-const Version = "0.33.0"
+//
+// 0.33.0 -> 0.33.1 is the single bump for the Windows RAM measurer reading the
+// working set instead of the private working set (ADR-151). PATCH: a bugfix
+// that changes the ram_measured_mb a Windows agent reports -- resident pages of
+// a mapped model file (mmap'd weights, CPU tensors a lazy load faults in on
+// demand) are now counted. No agent.Features entry is added.
+const Version = "0.33.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

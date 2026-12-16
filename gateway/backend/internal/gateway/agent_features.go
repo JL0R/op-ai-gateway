@@ -190,7 +190,7 @@ const RuntimeModelParamsFeature = "runtime_model_params"
 
 // RuntimeRAMMeasurementFeature is the agent-declared capability naming that the
 // agent measures each managed child's resident host RAM (RSS off Windows, the
-// private working set on it) and reports it as the runtime sample's spec-level
+// working set on it) and reports it as the runtime sample's spec-level
 // ram_measured_mb, beside the per-GPU gpus[].vram_measured_mb. It is on the
 // agent's list only, not on gatewayAgentFeatures: it states a fact about the
 // agent alone, and the gateway reads it off the agent's declared set

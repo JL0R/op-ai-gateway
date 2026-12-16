@@ -28,8 +28,8 @@ import (
 // page cache the kernel could reclaim under pressure, so RSS can overstate what
 // a process strictly NEEDS; for admission that errs on the safe side (a model
 // is charged for what it occupies), which is the direction the VRAM budget
-// errs in as well. The Windows file measures private working set instead, for
-// the reason given there.
+// errs in as well. The Windows file measures the working set, Windows' name
+// for the same resident quantity (ram_measurer_windows.go).
 //
 // Contract, matching the VRAM measurer (measurer_other.go) except that RAM has
 // no per-GPU axis, so the answer is one number per pid:

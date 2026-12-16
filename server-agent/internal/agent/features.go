@@ -286,7 +286,7 @@ var Features = []Feature{
 	// bump (see agent.go's Version block).
 	{Name: "runtime_model_params", Since: "0.13.0"},
 	// runtime_ram_measurement: this agent measures each managed child's
-	// resident host RAM -- RSS off Windows, the private working set on it --
+	// resident host RAM -- RSS off Windows, the working set on it --
 	// and reports it as the runtime sample's spec-level ram_measured_mb
 	// (sample.RuntimeSample.RAMMeasuredMB), beside the per-GPU
 	// gpus[].vram_measured_mb.
