@@ -3629,3 +3629,15 @@ func TestDependencyResolveBurstWaitsForItsOwn(t *testing.T) {
 		t.Fatal("the burst start was not resolved")
 	}
 }
+
+// TestInstalledRefusalNamesExtraLink: the ledger's "extra link" class (a hard
+// link to an installed file the agent did not make) reaches the refusal text;
+// a class outside the allowlist still does not.
+func TestInstalledRefusalNamesExtraLink(t *testing.T) {
+	if got := InstalledVerifyRefusal(installedClass("extra link")).Error(); !strings.HasSuffix(got, ": extra link") {
+		t.Fatalf("refusal = %q, want the class extra link", got)
+	}
+	if got := InstalledVerifyRefusal(installedClass("/some/path")).Error(); !strings.HasSuffix(got, ": verification error") {
+		t.Fatalf("refusal = %q, want verification error", got)
+	}
+}

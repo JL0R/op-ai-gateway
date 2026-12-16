@@ -7,6 +7,7 @@ import (
 	"op-ai-server-agent/internal/fsx"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // linkKey names one store entry from the ledger's side: the install dir whose
@@ -18,6 +19,13 @@ type linkKey struct {
 	dir  string
 	sum  string
 	exec bool
+}
+
+// linkPath is one recorded Linked path: the file's absolute path and the
+// install dir it must lie below through real directories to count.
+type linkPath struct {
+	abs string
+	dir string
 }
 
 // linkKeyOf is the store entry key of the native record r's file f.
@@ -33,17 +41,18 @@ func (l *Ledger) storeEntryPath(kind string, f RecordFile) string {
 
 // buildLinks indexes the recorded Linked paths of the native records of sets
 // by store entry. A WSL record is never linked (validateFiles).
-func (l *Ledger) buildLinks(sets ...[]Record) map[linkKey][]string {
-	out := map[linkKey][]string{}
+func (l *Ledger) buildLinks(sets ...[]Record) map[linkKey][]linkPath {
+	out := map[linkKey][]linkPath{}
 	for _, set := range sets {
 		for _, r := range set {
-			if r.Target != "" || l.nativeDir(r.Kind) == "" {
+			dir := l.nativeDir(r.Kind)
+			if r.Target != "" || dir == "" {
 				continue
 			}
 			for _, f := range r.Files {
 				if f.Linked {
 					k := l.linkKeyOf(r, f)
-					out[k] = append(out[k], filepath.Join(r.Path, filepath.FromSlash(f.RelPath)))
+					out[k] = append(out[k], linkPath{abs: filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), dir: dir})
 				}
 			}
 		}
@@ -57,21 +66,20 @@ func (l *Ledger) buildLinks(sets ...[]Record) map[linkKey][]string {
 // Linked, it is the inode of its store entry, and its link count is exactly
 // 1 (the entry; plus 1 while the store's temporary adopt link is the inode,
 // storeTempLink) plus the number of recorded Linked paths of the same entry
-// (committed and pending records below the same install dir, this one
-// included) that are this inode now. Any other link, a hard link the ledger
-// does not record, makes the package fail as an unexpected file.
+// (committed, pending and dormant records below the same install dir, this
+// one included, each reached through real directories) that are this inode
+// now. Any other link is a hard link the agent did not make:
+// ErrInstalledExtraLink.
 //
 // Counting the recorded paths that link the inode now, rather than every
 // recorded path, keeps a sibling install or delete in flight (its record
 // already or still lists a path that is not linked at that moment) from
-// refusing this package, and changes nothing about foreign links: every link
-// counted is a distinct recorded path.
+// refusing this package. The link count is read again after counting; when
+// it moved meanwhile (a sibling linked or unlinked), the count is taken once
+// more, and a count that keeps moving fails the check as a changed file, so
+// a sibling's link change cannot make one foreign link pass.
 func (l *Ledger) checkLinks(r Record, abs string, f RecordFile) error {
-	fi, err := os.Lstat(abs)
-	if err != nil || !fi.Mode().IsRegular() {
-		return ErrInstalledFileChanged
-	}
-	n, err := linkCountOfPath(abs, fi)
+	fi, n, err := linkState(abs)
 	if err != nil {
 		return ErrInstalledFileChanged
 	}
@@ -79,15 +87,47 @@ func (l *Ledger) checkLinks(r Record, abs string, f RecordFile) error {
 		return nil
 	}
 	if !f.Linked || r.Target != "" {
-		return ErrInstalledUnexpectedFile
+		return ErrInstalledExtraLink
 	}
-	if ei, err := os.Lstat(l.storeEntryPath(r.Kind, f)); err != nil || !os.SameFile(ei, fi) {
-		return ErrInstalledUnexpectedFile
+	for range 2 {
+		if ei, err := os.Lstat(l.storeEntryPath(r.Kind, f)); err != nil || !os.SameFile(ei, fi) {
+			return ErrInstalledExtraLink
+		}
+		want := 1 + l.storeTempLink(r.Kind, fi) + l.linkedNow(l.linkKeyOf(r, f), fi)
+		again, n2, err := linkState(abs)
+		if err != nil || !os.SameFile(again, fi) {
+			return ErrInstalledFileChanged
+		}
+		if n2 == n {
+			return linkVerdict(n, want)
+		}
+		n = n2
+		if n <= 1 {
+			return nil
+		}
 	}
-	if n != 1+l.storeTempLink(r.Kind, fi)+l.linkedNow(l.linkKeyOf(r, f), fi) {
-		return ErrInstalledUnexpectedFile
+	return ErrInstalledFileChanged
+}
+
+// linkVerdict compares a stable link count with the links accounted for.
+func linkVerdict(n, want uint64) error {
+	if n != want {
+		return ErrInstalledExtraLink
 	}
 	return nil
+}
+
+// linkState returns the Lstat of the regular file abs and its link count.
+func linkState(abs string) (os.FileInfo, uint64, error) {
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, 0, ErrInstalledFileChanged
+	}
+	n, err := linkCountOfPath(abs, fi)
+	return fi, n, err
 }
 
 // storeTempLink is 1 when the store's temporary adopt link (adoptTemp) of
@@ -104,18 +144,37 @@ func (l *Ledger) storeTempLink(kind string, fi os.FileInfo) uint64 {
 }
 
 // linkedNow counts the recorded Linked paths of entry k that are the file fi
-// now. The paths are read under the lock and stat'ed outside it.
+// now and lie below their install dir through real directories only: a
+// symlinked parent would let a recorded path name another package's
+// directory entry and be counted for it twice. The paths are read under the
+// lock and stat'ed outside it.
 func (l *Ledger) linkedNow(k linkKey, fi os.FileInfo) uint64 {
 	l.mu.Lock()
-	paths := append([]string(nil), l.links[k]...)
+	paths := append([]linkPath(nil), l.links[k]...)
 	l.mu.Unlock()
 	var n uint64
 	for _, p := range paths {
-		if pi, err := os.Lstat(p); err == nil && pi.Mode().IsRegular() && os.SameFile(pi, fi) {
+		pi, err := os.Lstat(p.abs)
+		if err != nil || !pi.Mode().IsRegular() || !os.SameFile(pi, fi) {
+			continue
+		}
+		if l.realParents(p) {
 			n++
 		}
 	}
 	return n
+}
+
+// realParents reports whether every directory from p's install dir down to
+// p's parent is a real directory (checkPackageDirsIn).
+func (l *Ledger) realParents(p linkPath) bool {
+	dir := filepath.Clean(p.dir)
+	if !pathStrictlyWithin(p.abs, dir, l.fold) {
+		return false
+	}
+	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+	rel := strings.TrimLeft(p.abs[len(dir):], string(filepath.Separator))
+	return checkPackageDirsIn(dir, filepath.Dir(rel)) == nil
 }
 
 // linkCountOfPath returns the link count of the regular file abs that Lstat

@@ -2160,17 +2160,21 @@ ledger holding one (delete linked packages before a downgrade).
 The order, under the install lock: `Begin` records every file `Linked`; the tree is renamed onto
 its final path; each file there is adopted: an absent entry is created by linking the verified
 file into the store (the file never leaves its path) and made read-only; a present entry, whose
-bytes were hashed against its name before the install lock (once per entry state), is linked to
+bytes were hashed against its name for this install before the install lock (never trusted from
+an earlier install), is linked to
 `.blobs/.tmp/link` and renamed over the file, so the package path always names a complete file
 (a present entry of other bytes is replaced by the verified file). A file that is not its entry's
 inode afterwards has its flag cleared (`SetLinked`), then `Commit`. A crash in between leaves the
 pending record and a complete tree: the reconcile at open first sets each `Linked` flag from the
 disk (a file is `Linked` exactly when it is its store entry's inode) and then verifies and commits
-as for any pending record; the installer's start removes a leftover `.blobs/.tmp` and sweeps
+as for any pending record; one that does not verify but whose tree links store entries is kept
+dormant rather than dropped (the disk is still not touched), so its paths keep counting for its
+siblings and its entries are not swept until an operator removes the tree; the installer's start removes a leftover `.blobs/.tmp` and sweeps
 unlinked entries. A package file never exists only in the store. A rollback before `Commit`
 first unshares the package's files (an entry only this package links is removed and the file gets
-its private mode back; a file sharing its entry is removed and fetched or extracted again), so
-staging never holds an inode another package links. Linking changes a file's inode change time,
+its private mode back; a file sharing its entry is removed), so staging never holds an inode another package links;
+such a rollback fails the job, whose staging is then removed whole, and a later copy pulls and
+extracts afresh. Linking changes a file's inode change time,
 so a sibling's cached hash ([§18](#18-installed-binaries-the-local-opt-in)) goes cold once. The
 installed inventory still counts each package's files in full.
 
@@ -2223,13 +2227,18 @@ an exact allowlist entry is then permitted when **all** of this holds:
    recorded size whose SHA-256 equals the record's, and has **one link**, unless it is recorded
    `Linked` ([§17](#17-the-install-ledger)): then it must be the inode of its store entry and its
    link count exactly 1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode
-   below the same install directory, in committed and pending records, that are this inode now
-   (plus the store's temporary adopt link in the instant it exists). Store entries are per install
-   root, so records below another install directory, and WSL records, never count. Any other link
-   is a hard link the ledger does not know and refuses as `unexpected file`, with the hard-link
+   below the same install directory, in committed, pending and dormant records, that are this inode
+   now and are reached through real directories only (a symlinked parent never lets one recorded
+   path count for another package's), plus the store's temporary adopt link in the instant it
+   exists. Store entries are per install root, so records below another install directory, and WSL
+   records, never count. Any other link is a hard link the agent did not make and refuses as
+   `extra link`, with the hard-link
    opt-in on or off ([ADR-157](../09-architecture-decisions.md#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)). Counting the recorded paths that link the inode
-   now keeps a sibling's install or delete in flight from refusing this package; every link counted
-   is a distinct recorded path, so a foreign link is never hidden. The same rule applies to shared
+   now keeps a sibling's install or delete in flight from refusing this package. The link count is
+   read again after counting; when a sibling's link change moved it meanwhile the count is taken
+   once more, and a count that keeps moving refuses as `file changed` (the next start checks
+   again). So a foreign link cannot hide behind a sibling's link change within one check, only
+   behind link changes that exactly balance between its two reads. The same rule applies to shared
    packages a start re-verifies and to the reconcile at open. A **snapshot package** is checked against its
    snapshot instead ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): every recorded entry must be there with its type and permission
    bits, a file with its size and SHA-256 and a symlink with its link target, and nothing else may
@@ -2238,7 +2247,9 @@ an exact allowlist entry is then permitted when **all** of this holds:
 A failure is `not_permitted` with `runtime: installed binary failed verification
 (runtime_allow_installed_binaries): <class>`, the class being `file missing`, `file changed`,
 `unexpected file`, `link changed` (a snapshot's symlink is gone, no longer a link or points
-elsewhere), or `verification error` for anything else; the message never carries a path.
+elsewhere), `extra link` (a listed file has a hard link the agent did not make; the link may lie
+anywhere on the volume, so nothing unexpected shows in the package, [§21](#21-operator-notes)),
+or `verification error` for anything else; the message never carries a path.
 A binary that is not recorded at all gets the ordinary `is not in the allowed-binaries list`
 refusal.
 
@@ -2866,6 +2877,19 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   pass of [§7](#7-the-storage-catalog) hashes every catalogued file in the background, unthrottled,
   so on large model collections expect hours of disk reads that slow serving, uploads and imports
   until it has finished; later starts read only files not yet adopted.
+- **Hard links made outside the agent refuse the package** (from the agent version that brought
+  hardlinked installs, with `install_dedup_hardlinks` on or off). A listed file of an installed
+  package that has a hard link the agent did not make, from `cp -al` into the same volume,
+  `hardlink`, `jdupes -L`, `rdfind -makehardlinks`, `fsutil hardlink` or a backup tool that
+  dedups by links, fails its start check as `extra link`; the extra link can lie anywhere on the
+  volume, so nothing unexpected shows inside the package. Remove the extra link or replace it
+  with a copy; to have identical installed files stored once, turn the opt-in on instead
+  ([§17](#17-the-install-ledger)).
+- **Windows: a shared file in use blocks deleting either package** (hardlinked installs). A link of
+  an executable or DLL another package's running instance has mapped cannot be removed, so the
+  delete of a package sharing that file fails `copy.io_failed` and keeps its record until the
+  instance stops; and the in-use check matches files by identity, so a package whose executable
+  is the same inode as a running one is reported `install.package_in_use`.
 - **Install directories belong to the agent's account.** `install_binaries_dir` and
   `install_models_dir` must be writable only by the account the agent runs as (and
   administrators): verification before every start does not defend against another local writer

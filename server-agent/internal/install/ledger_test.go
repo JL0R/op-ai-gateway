@@ -925,8 +925,8 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 	}
 	// The hard-link aliases are links the ledger does not record, so the
 	// genuine path is refused while they exist (ADR-157's link rule).
-	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
-		t.Fatalf("genuine path with foreign hard links: %v %v, want true, %v", inst, err, ErrInstalledUnexpectedFile)
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledExtraLink) {
+		t.Fatalf("genuine path with foreign hard links: %v %v, want true, %v", inst, err, ErrInstalledExtraLink)
 	}
 	for _, d := range []string{sibling, foldedRoot} {
 		if err := os.RemoveAll(d); err != nil {

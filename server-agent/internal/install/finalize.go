@@ -65,10 +65,6 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 	if desc != nil && desc.InstallScript != "" {
 		abs, digest, err = in.installScripted(ctx, st, tree, files, *desc)
 	} else {
-		if in.dedupApplies(st) {
-			// Hash present store entries now, outside installMu.
-			in.blobs[st.kind].Prepare(files)
-		}
 		abs, err = in.install(ctx, st, tree, files, desc)
 	}
 	if err != nil {
@@ -411,12 +407,15 @@ func SealAndSnapshot(abs string, entrypoints []string, cache *StatCache) ([]Snap
 // before its replacement is in place): the next OpenLedger sets each Linked
 // flag from the disk and commits it.
 func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile, desc *pkgfmt.Descriptor) (string, error) {
-	in.installMu.Lock()
-	defer in.installMu.Unlock()
 	dedup := in.dedupApplies(st)
+	var trust entryTrust
 	if dedup {
+		// Hash the present store entries for this job now, outside installMu.
+		trust = in.blobs[st.kind].Prepare(files)
 		files = withLinked(files)
 	}
+	in.installMu.Lock()
+	defer in.installMu.Unlock()
 	m, abs, err := in.moveLocked(ctx, st, tree, files, desc, "")
 	if err != nil {
 		return "", err
@@ -428,7 +427,7 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		return "", err
 	}
 	if dedup {
-		if err := in.dedupLocked(st, m, files); err != nil {
+		if err := in.dedupLocked(st, m, files, trust); err != nil {
 			return "", err
 		}
 	}

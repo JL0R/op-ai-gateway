@@ -474,7 +474,7 @@ const installedVerifyFreshness = 30 * time.Second
 // the recorded directories, or the record is being deleted). installed=true
 // with a non-nil err: it is, but the package failed verification; err may
 // carry the failure class through a ReasonClass() string method ("file
-// missing", "file changed", "unexpected file", "link changed").
+// missing", "file changed", "unexpected file", "link changed", "extra link").
 // installed=true with err == nil: exec'ing the path verbatim runs the
 // verified binary from its verified package directory.
 //
@@ -583,7 +583,7 @@ func InstalledVerifyRefusal(err error) error { return installedVerifyFailure(err
 // installedReasonClasses are the failure classes a refusal may name. A class
 // outside this set (or none) is reported as "verification error": the refusal
 // text never carries a verifier's own wording, which could hold a path.
-var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
+var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true, "extra link": true}
 
 func installedReason(err error) string {
 	var rc interface{ ReasonClass() string }

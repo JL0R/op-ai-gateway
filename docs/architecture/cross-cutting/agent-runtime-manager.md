@@ -368,7 +368,7 @@ allowlists
    than 30 s ago (`installedVerifyFreshness`) is `ErrVerificationCold` (`ErrEntrypointChanged`
    for the first), which is **not a refusal** (below); a failure is `runtime: installed binary
    failed verification (runtime_allow_installed_binaries): <class>` with the class `file
-   missing`, `file changed`, `unexpected file`, `link changed`, or `verification error` for any
+   missing`, `file changed`, `unexpected file`, `link changed`, `extra link`, or `verification error` for any
    error without a known class (the verifier's own wording never passes through, so no path can
    leak); a fresh, unchanged result permits.
 5. The RPC member rule ([§3.6](#36-rpc-cluster-members-and-heads)) and the work-directory rules,

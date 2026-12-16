@@ -15673,8 +15673,8 @@ shared package with `runtime.dependency_mismatch`.
 **Amended by [ADR-157](#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)
 (hardlinked installs).** "The same file as recorded" stays, but a recorded file may now have more than one hard link
 if and only if it is recorded `Linked`, is the inode of its store entry, and every other link is a recorded `Linked`
-path of the same bytes and mode (or the store's own temporary link); any other extra link fails the package as
-`unexpected file`, with the opt-in for hard links on or off.
+path of the same bytes and mode (or the store's own temporary link); any other extra link fails the package with
+the new class `extra link`, with the opt-in for hard links on or off.
 
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
@@ -17547,17 +17547,21 @@ whose bytes several packages rely on.
   stays a plain file recorded without `Linked`, and the install succeeds.
 - **The file becomes the entry; a present entry is checked first.** An absent entry is created by linking the
   verified file into the store (the file never leaves its path), then made read-only. A present entry is hashed
-  against its name (before the install lock, once per entry state), linked to a temporary name inside the store and
+  against its name for this install (before the install lock, never trusted from an earlier install), linked to a
+  temporary name inside the store and
   renamed over the file, so the package path always names a complete file. A present entry of other bytes is
   replaced by the verified file.
 - **The ledger's link rule.** A recorded file (`RecordFile.Linked`) of one link passes as before. A file of more than
   one link passes only when it is recorded `Linked`, it is the inode of its store entry, and its link count is exactly
   1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode below the same install directory, in
-  committed and pending records, that are this inode now (plus the store's temporary adopt link in the instant it
-  exists). Anything else, a hard link the ledger does not record, fails the package as `unexpected file`. This holds
-  for plain packages, shared packages and dependencies alike, and with the opt-in off too. Counting the recorded
-  paths that link the inode now keeps an install or delete of a sibling in flight from refusing a package; every
-  link counted is a distinct recorded path, so a foreign link is never hidden.
+  committed, pending and dormant records, that are this inode now and are reached through real directories (plus the
+  store's temporary adopt link in the instant it exists). Anything else, a hard link the agent did not make, fails
+  the package with its own class, `extra link`. This holds for plain packages, shared packages and dependencies
+  alike, and with the opt-in off too. Counting the recorded paths that link the inode now keeps an install or delete
+  of a sibling in flight from refusing a package; the count is read again after counting and taken once more when a
+  sibling moved it, so a foreign link cannot hide behind a sibling's link change within one check (only behind
+  changes that exactly balance between the two reads). A pending record whose tree links entries but does not verify
+  at open is kept dormant, so its links keep counting.
 - **Crash safety.** Begin records every file `Linked`; a file that stayed plain has its flag cleared before Commit.
   A crash in between leaves the pending record and a complete tree; the next open sets each flag from the disk (a
   file is `Linked` exactly when it is its entry's inode), verifies and commits as before. A leftover temporary link
@@ -17587,7 +17591,11 @@ package against the ledger is planned to cover models in both modes. Linking
 changes a file's inode change time, so a sibling's cached hash goes cold once and is re-hashed. The installed
 inventory still counts each package's bytes in full. A ledger holding a `Linked` file cannot be read by an agent
 older than the one that introduced it (the strict parse rejects the field), so delete linked packages before a
-downgrade. Amends [ADR-137](#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
+downgrade. **On upgrade**, the link rule applies to packages installed before it, opt-in or not: a listed file with a
+hard link made outside the agent (`cp -al`, `hardlink`, `jdupes -L`, `rdfind`, `fsutil hardlink`) refuses its package
+as `extra link` until the extra link is removed or replaced by a copy (Storage Servers §21). On Windows a file shared
+with a running instance of another package cannot be unlinked, so deleting a package that shares it waits for that
+instance (`copy.io_failed`, record kept). Amends [ADR-137](#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
 and [ADR-139](#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper);
 builds on ADR-153.
 → [Storage Servers §17](cross-cutting/storage-servers.md#17-the-install-ledger) and

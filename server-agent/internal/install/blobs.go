@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -28,7 +29,10 @@ const (
 	// never an unlisted file of a package tree; the installer removes it at
 	// start (removeTemps).
 	tempDirName = ".tmp"
-	// adoptTemp is that temporary link (one at a time: Adopt is serialized).
+	// adoptTemp is that temporary link. One name suffices: the installer
+	// calls Adopt under installMu only, which also serializes the two
+	// installBlobs of an install dir both kinds share (b.mu is per instance
+	// and would not).
 	adoptTemp = blobsDir + "/" + tempDirName + "/link"
 )
 
@@ -84,8 +88,8 @@ func privateMode(exec bool) os.FileMode {
 // builds, the same GGUF under two names) exist once on disk. The entry is the
 // package's own verified file linked into the store, never a file the store
 // brings: a package path only ever becomes an entry whose bytes the agent
-// hashed (the file it verified itself, or a present entry hashed against its
-// name before the first link, Prepare and entryMatches).
+// hashed for this very install (the file it verified itself, or a present
+// entry hashed against its name by the job's Prepare, or by Adopt itself).
 //
 // Where links do not work (the store and the file on different volumes, a
 // filesystem without hard links, an inode at its link limit) or the rename
@@ -99,18 +103,15 @@ type installBlobs struct {
 	root *os.Root
 	mu   sync.Mutex
 
-	// trusted holds, by entry path, what the entry looked like when its bytes
-	// were last hashed against its name (or when it was made from a verified
-	// file): a present entry is linked into a package only while it still
-	// is that file (identity, size, mtime).
-	trusted map[string]os.FileInfo
-
 	// link makes newname a hard link to oldname (os.Root.Link; tests inject
 	// failures).
 	link func(root *os.Root, oldname, newname string) error
 	// rename replaces a package file with its entry's temporary link
 	// (os.Root.Rename; tests inject the failure of a file in use).
 	rename func(root *os.Root, oldname, newname string) error
+	// chmod sets a store entry's mode (os.Root.Chmod; tests inject a
+	// failure).
+	chmod func(root *os.Root, name string, mode os.FileMode) error
 	// inUse classifies a failed rename as a file in use (fsx.IsFileInUse;
 	// tests inject one for a Unix error).
 	inUse func(error) bool
@@ -123,24 +124,39 @@ type installBlobs struct {
 
 func newInstallBlobs(root *os.Root) *installBlobs {
 	return &installBlobs{
-		root: root, trusted: map[string]os.FileInfo{},
-		link: (*os.Root).Link, rename: (*os.Root).Rename, inUse: fsx.IsFileInUse,
+		root: root,
+		link: (*os.Root).Link, rename: (*os.Root).Rename, chmod: (*os.Root).Chmod, inUse: fsx.IsFileInUse,
 	}
 }
 
+// entryTrust holds, for one install job, the present store entries whose
+// bytes were hashed against their names for that job (Prepare) or made from
+// its own verified files (adoptAsEntry), with what each looked like then. It
+// lives as long as the job's adopt step: the identity, size and mtime recheck
+// (trustedNow) covers only the moment between the job's hash and its link,
+// never an earlier job's, so an entry that rotted since is hashed again.
+type entryTrust map[string]os.FileInfo
+
 // Adopt makes the installed file at rel, whose bytes the installer verified
 // to have SHA-256 sum, a hard link to its store entry and reports whether it
-// is one now. When the entry is absent the file itself becomes the entry: a
-// link from the store to it (the file's inode is unchanged, rel never stops
-// naming the complete file), then the entry is made read-only. When the entry
-// is present and its bytes match its name, it is linked to a temporary name
-// in the store and renamed over rel, so rel always names a complete file. A
-// present entry of another size or other bytes is damaged and replaced by the
-// file. Where links do not work, or the rename is refused because the file is
-// in use, rel stays as it is and linked is false with a nil error. On any
-// error rel still names a complete file; the caller reads the outcome from
-// the disk (isEntry).
+// is one now (AdoptWith without a job's trust: a present entry is hashed
+// here).
 func (b *installBlobs) Adopt(rel, sum string, executable bool) (linked bool, err error) {
+	return b.AdoptWith(rel, sum, executable, nil)
+}
+
+// AdoptWith is Adopt with the job's entryTrust (nil: none). When the entry is
+// absent the file itself becomes the entry: a link from the store to it (the
+// file's inode is unchanged, rel never stops naming the complete file), then
+// the entry is made read-only. When the entry is present and its bytes match
+// its name (trusted for this job and unchanged since, or hashed now), it is
+// linked to a temporary name in the store and renamed over rel, so rel always
+// names a complete file. A present entry of another size or other bytes is
+// damaged and replaced by the file. Where links do not work, or the rename is
+// refused because the file is in use, rel stays as it is and linked is false
+// with a nil error. On any error rel still names a complete file; the caller
+// reads the outcome from the disk (isEntry).
+func (b *installBlobs) AdoptWith(rel, sum string, executable bool, trust entryTrust) (linked bool, err error) {
 	if !pkgfmt.ValidSHA256(sum) {
 		return false, errInvalidEntrySum
 	}
@@ -157,47 +173,56 @@ func (b *installBlobs) Adopt(rel, sum string, executable bool) (linked bool, err
 	ei, err := b.root.Lstat(entry)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return b.adoptAsEntry(entry, rel, executable)
+		return b.adoptAsEntry(entry, rel, executable, trust)
 	case err != nil:
 		return false, err
 	case !ei.Mode().IsRegular():
-		slog.Warn("install: a store entry is not a regular file; the installed file stays a plain file", "entry", entry)
+		slog.Warn("install: a store entry is not a regular file; the installed file stays a plain file", "entry", path.Base(entry))
 		return false, nil
 	case b.sameFile(rel, entry):
 		b.ensureReadOnly(entry, executable)
 		return true, nil
-	case ei.Size() != fi.Size() || !b.entryMatches(entry, sum):
-		slog.Warn("install: a store entry does not match its SHA-256; replacing it with a verified installed file", "entry", entry)
-		delete(b.trusted, entry)
+	case ei.Size() != fi.Size() || !b.entryMatches(entry, sum, trust):
+		slog.Warn("install: a store entry does not match its SHA-256; replacing it with a verified installed file", "entry", path.Base(entry))
 		if err := b.root.Remove(entry); err != nil {
 			return false, err
 		}
-		return b.adoptAsEntry(entry, rel, executable)
+		return b.adoptAsEntry(entry, rel, executable, trust)
 	}
 	return b.linkOver(entry, rel)
 }
 
 // adoptAsEntry links the verified file at rel into the store as the entry and
 // makes it read-only. A failed chmod removes the entry again (the file stays
-// a plain file of its own mode).
-func (b *installBlobs) adoptAsEntry(entry, rel string, exec bool) (bool, error) {
+// a plain file of its own mode); when that removal fails too, the chmod is
+// tried once more, and the file is reported linked (it is) with the error, a
+// writable entry the next sweep makes read-only.
+func (b *installBlobs) adoptAsEntry(entry, rel string, exec bool, trust entryTrust) (bool, error) {
 	if err := b.root.MkdirAll(path.Dir(entry), 0o700); err != nil {
 		return false, err
 	}
 	if err := b.link(b.root, rel, entry); err != nil {
-		return false, plainFallback(rel, err)
+		return false, plainFallback(entry, err)
 	}
 	if b.crashAfterStore != nil && b.crashAfterStore(rel) {
 		return true, errDedupSimulatedCrash
 	}
-	if err := b.root.Chmod(entry, entryMode(exec)); err != nil {
-		slog.Debug("install: making a store entry read-only failed; the installed file stays a plain file", "file", rel, "error", err)
-		if rerr := b.root.Remove(entry); rerr != nil {
-			return true, rerr
+	if err := b.chmod(b.root, entry, entryMode(exec)); err != nil {
+		slog.Debug("install: making a store entry read-only failed; the installed file stays a plain file", "entry", path.Base(entry), "error", pathFreeErr(err))
+		rerr := b.root.Remove(entry)
+		if rerr == nil {
+			return false, nil
 		}
-		return false, nil
+		if cerr := b.chmod(b.root, entry, entryMode(exec)); cerr != nil {
+			return true, errors.Join(err, rerr, cerr)
+		}
 	}
-	b.trust(entry)
+	if trust != nil {
+		if f, fi, err := openRegularIn(b.root, entry); err == nil {
+			_ = f.Close()
+			trust[entry] = fi
+		}
+	}
 	return true, nil
 }
 
@@ -212,93 +237,90 @@ func (b *installBlobs) linkOver(entry, rel string) (bool, error) {
 		return false, err
 	}
 	if err := b.link(b.root, entry, adoptTemp); err != nil {
-		return false, plainFallback(rel, err)
+		return false, plainFallback(entry, err)
 	}
 	if b.crashAfterStore != nil && b.crashAfterStore(rel) {
 		return false, errDedupSimulatedCrash
 	}
 	if err := b.rename(b.root, adoptTemp, rel); err != nil {
 		if rerr := b.root.Remove(adoptTemp); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			slog.Debug("install: removing a temporary store link failed", "error", rerr)
+			slog.Debug("install: removing a temporary store link failed", "error", pathFreeErr(rerr))
 		}
 		if b.inUse(err) {
-			slog.Debug("install: an installed file is in use; it stays a plain file", "file", rel, "reason", err)
+			slog.Debug("install: an installed file is in use; it stays a plain file", "entry", path.Base(entry), "reason", pathFreeErr(err))
 			return false, nil
 		}
-		return false, plainFallback(rel, err)
+		return false, plainFallback(entry, err)
 	}
 	return true, nil
 }
 
 // plainFallback returns nil (logged) for a link or rename failure where the
 // file may stay a plain file (links unsupported between the paths, or the
-// entry at its link limit), err otherwise.
-func plainFallback(rel string, err error) error {
+// entry at its link limit), err otherwise. It logs the entry's name (the
+// SHA-256 and mode), never a path: log lines may leave the host.
+func plainFallback(entry string, err error) error {
 	if fsx.IsLinkUnsupported(err) || fsx.IsLinkLimit(err) {
-		slog.Debug("install: hard-linking an installed file to its store entry failed; it stays a plain file", "file", rel, "reason", err)
+		slog.Debug("install: hard-linking an installed file to its store entry failed; it stays a plain file", "entry", path.Base(entry), "reason", pathFreeErr(err))
 		return nil
 	}
 	return err
 }
 
 // Prepare hashes every present store entry of files (the files of a package
-// about to be adopted) whose bytes this store has not checked as the entry
-// is now, so Adopt, which runs under the installer's lock, never hashes a
-// large entry itself. Called without installMu. Errors leave an entry
-// untrusted (Adopt then hashes it).
-func (b *installBlobs) Prepare(files []RecordFile) {
+// about to be adopted) against its name, for this job only, so AdoptWith,
+// which runs under the installer's lock, never hashes a large entry itself.
+// Called without installMu. Every call hashes afresh: what an earlier job
+// hashed is never trusted. An entry that fails, or does not match, is left
+// out (AdoptWith then hashes it and replaces it if damaged).
+func (b *installBlobs) Prepare(files []RecordFile) entryTrust {
+	trust := entryTrust{}
 	for _, f := range files {
 		if !pkgfmt.ValidSHA256(f.SHA256) {
 			continue
 		}
 		entry := entryRel(f.SHA256, f.Executable)
-		b.mu.Lock()
-		_, known := b.trustedNow(entry)
-		b.mu.Unlock()
-		if known {
+		if _, done := trust[entry]; done {
 			continue
 		}
 		fi, sum, err := b.hashEntry(entry)
-		if err != nil || sum != f.SHA256 {
-			continue
+		if err == nil && sum == f.SHA256 {
+			trust[entry] = fi
 		}
-		b.mu.Lock()
-		b.trusted[entry] = fi
-		b.mu.Unlock()
 	}
+	return trust
 }
 
-// entryMatches reports whether the present entry holds bytes of its name: a
-// trusted entry that is still the file it was, or one hashed now. Caller
+// entryMatches reports whether the present entry holds bytes of its name: one
+// the job trusts that is still the file it hashed, or one hashed now. Caller
 // holds mu.
-func (b *installBlobs) entryMatches(entry, sum string) bool {
-	if _, ok := b.trustedNow(entry); ok {
+func (b *installBlobs) entryMatches(entry, sum string, trust entryTrust) bool {
+	if trustedNow(b.root, trust, entry) {
 		return true
 	}
 	fi, got, err := b.hashEntry(entry)
 	if err != nil || got != sum {
 		return false
 	}
-	b.trusted[entry] = fi
+	if trust != nil {
+		trust[entry] = fi
+	}
 	return true
 }
 
-// trustedNow returns the trusted state of entry when the entry still is that
-// file (identity, size, mtime). Caller holds mu.
-func (b *installBlobs) trustedNow(entry string) (os.FileInfo, bool) {
-	was, ok := b.trusted[entry]
+// trustedNow reports whether the job trusts entry and the entry still is the
+// file it hashed (identity, size, mtime).
+func trustedNow(root *os.Root, trust entryTrust, entry string) bool {
+	was, ok := trust[entry]
 	if !ok {
-		return nil, false
+		return false
 	}
-	f, now, err := openRegularIn(b.root, entry)
+	f, now, err := openRegularIn(root, entry)
 	if err != nil {
-		return nil, false
+		return false
 	}
 	_ = f.Close()
-	if !os.SameFile(was, now) || was.Size() != now.Size() || !was.ModTime().Equal(now.ModTime()) {
-		return nil, false
-	}
-	return now, true
+	return os.SameFile(was, now) && was.Size() == now.Size() && was.ModTime().Equal(now.ModTime())
 }
 
 // hashEntry hashes the regular file entry and returns what it hashed.
@@ -312,17 +334,6 @@ func (b *installBlobs) hashEntry(entry string) (os.FileInfo, string, error) {
 	return fi, sum, err
 }
 
-// trust records entry as holding verified bytes as it is now. Caller holds
-// mu.
-func (b *installBlobs) trust(entry string) {
-	f, fi, err := openRegularIn(b.root, entry)
-	if err != nil {
-		return
-	}
-	_ = f.Close()
-	b.trusted[entry] = fi
-}
-
 // ensureReadOnly makes entry read-only when it is not (a stop between linking
 // a new entry and its chmod, or a Windows delete that cleared the shared
 // read-only attribute to remove another link). Caller holds mu.
@@ -331,8 +342,8 @@ func (b *installBlobs) ensureReadOnly(entry string, exec bool) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o222 == 0 {
 		return
 	}
-	if err := b.root.Chmod(entry, entryMode(exec)); err != nil {
-		slog.Debug("install: making a store entry read-only failed", "entry", entry, "error", err)
+	if err := b.chmod(b.root, entry, entryMode(exec)); err != nil {
+		slog.Debug("install: making a store entry read-only failed", "entry", path.Base(entry), "error", pathFreeErr(err))
 	}
 }
 
@@ -351,8 +362,10 @@ func (b *installBlobs) isEntry(rel, sum string, exec bool) bool {
 // must never receive an inode the store or another package links (a resumed
 // model pull reopens staged files for writing). A file that is no entry is
 // left alone. An entry only this file links is removed, and the file gets its
-// private mode back; a file sharing its entry with other packages is removed
-// (the job extracts or pulls it again).
+// private mode back; a file sharing its entry with other packages is removed.
+// A rollback after the adopt step only follows a failed SetLinked or Commit,
+// which fails the job, and a failed job's staging is removed whole (work,
+// removeStaging): a later copy pulls and extracts afresh.
 func (b *installBlobs) Unshare(rel, sum string, exec bool) error {
 	if !pkgfmt.ValidSHA256(sum) {
 		return errInvalidEntrySum
@@ -370,7 +383,6 @@ func (b *installBlobs) Unshare(rel, sum string, exec bool) error {
 	if n != 2 {
 		return b.root.Remove(rel)
 	}
-	delete(b.trusted, entry)
 	if err := b.root.Remove(entry); err != nil {
 		return err
 	}
@@ -420,7 +432,6 @@ func (b *installBlobs) sweepShard(shard string) (removed int, err error) {
 			b.ensureReadOnly(entry, exec)
 			continue
 		}
-		delete(b.trusted, entry)
 		if rerr := b.root.Remove(entry); rerr != nil {
 			if err == nil {
 				err = rerr
@@ -448,7 +459,7 @@ func (b *installBlobs) removeTemps() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.root.RemoveAll(blobsDir + "/" + tempDirName); err != nil {
-		slog.Debug("install: removing leftover temporary store links failed", "error", err)
+		slog.Debug("install: removing leftover temporary store links failed", "error", pathFreeErr(err))
 	}
 }
 
@@ -504,6 +515,20 @@ func linkCountIn(root *os.Root, rel string) (uint64, error) {
 	return fsx.LinkCount(f)
 }
 
+// pathFreeErr is err for a log line without the path a *fs.PathError or
+// *os.LinkError carries (log lines may leave the host): the system error
+// number's text where there is one, a fixed word otherwise.
+func pathFreeErr(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	if errors.Is(err, errDedupSimulatedCrash) || errors.Is(err, errNotRegularFile) || errors.Is(err, errInvalidEntrySum) {
+		return err.Error()
+	}
+	return "unclassified error"
+}
+
 // readDirNamesIn lists dir below root; an absent dir lists nothing.
 func readDirNamesIn(root *os.Root, dir string) ([]string, error) {
 	d, err := root.Open(dir)
@@ -537,23 +562,24 @@ func withLinked(files []RecordFile) []RecordFile {
 }
 
 // dedupLocked adopts every file of the job at its final path into the store
-// (between the rename and Commit, under installMu) and clears the Linked flag
+// (between the rename and Commit, under installMu; trust is the job's
+// Prepare) and clears the Linked flag
 // of each file the disk shows is no entry (SetLinked). A failed SetLinked
 // unshares and rolls the install back (install.record_failed). The simulated
 // crash of a test returns at once, leaving everything as a dying process
 // would.
-func (in *Installer) dedupLocked(st *jobState, m *finalMove, files []RecordFile) error {
+func (in *Installer) dedupLocked(st *jobState, m *finalMove, files []RecordFile, trust entryTrust) error {
 	b := in.blobs[st.kind]
 	linked := make([]string, 0, len(files))
 	for _, f := range files {
 		rel := path.Join(st.finalRel, f.RelPath)
-		_, err := b.Adopt(rel, f.SHA256, f.Executable)
+		_, err := b.AdoptWith(rel, f.SHA256, f.Executable, trust)
 		if errors.Is(err, errDedupSimulatedCrash) {
 			return err
 		}
 		if err != nil {
 			// The job id, never a path: log lines may leave the host.
-			slog.Debug("install: adopting an installed file into the store failed; it stays a plain file", "job", st.id, "error", err)
+			slog.Debug("install: adopting an installed file into the store failed; it stays a plain file", "job", st.id, "error", pathFreeErr(err))
 		}
 		if b.isEntry(rel, f.SHA256, f.Executable) {
 			linked = append(linked, f.RelPath)
@@ -585,7 +611,7 @@ func (in *Installer) unshare(st *jobState, files []RecordFile) {
 			continue
 		}
 		if err := b.Unshare(path.Join(st.finalRel, f.RelPath), f.SHA256, f.Executable); err != nil {
-			slog.Debug("install: unsharing an installed file before a rollback failed", "job", st.id, "error", err)
+			slog.Debug("install: unsharing an installed file before a rollback failed", "job", st.id, "error", pathFreeErr(err))
 		}
 	}
 }
@@ -616,7 +642,7 @@ func (in *Installer) sweepAfterDelete(rec Record) {
 func sweepLogged(b *installBlobs) {
 	n, err := b.Sweep()
 	if err != nil {
-		slog.Debug("install: sweeping the install store failed", "error", err)
+		slog.Debug("install: sweeping the install store failed", "error", pathFreeErr(err))
 	}
 	if n > 0 {
 		slog.Debug("install: removed store entries no package links", "count", n)

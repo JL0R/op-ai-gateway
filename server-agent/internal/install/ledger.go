@@ -39,6 +39,12 @@ var (
 	// does not list (an extra file, a symlink, a special file), or a directory
 	// component down to the package is not a real directory.
 	ErrInstalledUnexpectedFile error = &verifyError{"an installed package holds an unexpected file", "unexpected file"}
+	// ErrInstalledExtraLink: a listed file has a hard link the agent did not
+	// make (ADR-157's link rule; checkLinks): created outside the agent, for
+	// example by cp -al, hardlink, jdupes -L, rdfind or fsutil hardlink.
+	// The extra link may lie anywhere on the volume, so nothing unexpected
+	// shows inside the package.
+	ErrInstalledExtraLink error = &verifyError{"an installed package file has a hard link the agent did not make", "extra link"}
 )
 
 // verifyError is a verification failure: a fixed message and its class.
@@ -214,11 +220,11 @@ type Ledger struct {
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
 	snapPrep map[string]*preparedSnapshot
-	// links holds the recorded Linked paths (absolute) of the committed and
-	// pending native records by store entry (install dir, SHA-256, mode):
+	// links holds the recorded Linked paths of the committed, pending and
+	// dormant native records by store entry (install dir, SHA-256, mode):
 	// the paths a store entry's links may be besides the entry itself
 	// (checkLinks). Rebuilt with every change (rebuildLocked).
-	links   map[linkKey][]string
+	links   map[linkKey][]linkPath
 	changed chan struct{}
 	subs    []chan struct{} // Subscribe's channels, signalled with changed
 }
@@ -243,7 +249,9 @@ const (
 	// was committed.
 	ReconcileCommitted ReconcileOutcome = "committed"
 	// ReconcileDropped: the record was dropped; the disk was left untouched
-	// (nothing at the final path, or a tree that did not verify).
+	// (nothing at the final path, or a tree that did not verify). A record
+	// whose tree links store entries (ADR-157) is kept dormant instead, so
+	// its paths keep counting for the link rule of its siblings.
 	ReconcileDropped ReconcileOutcome = "dropped"
 	// ReconcileInterrupted: a scripted install crashed while at its final
 	// path (phase scripting). Its tree was removed (or, if that failed, the
@@ -300,7 +308,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		wslStats:   map[string][]StatKey{},
 		wslFailed:  map[string]time.Time{},
 		snapPrep:   map[string]*preparedSnapshot{},
-		links:      map[linkKey][]string{},
+		links:      map[linkKey][]linkPath{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -390,7 +398,7 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 		pend[i] = l.settleLinked(p)
 	}
 	// The link rule of verifyTree counts the settled pending records' paths.
-	l.links = l.buildLinks(l.records, pend)
+	l.links = l.buildLinks(l.records, pend, l.dormant, l.dormantP)
 	l.pending = nil
 	for i, p := range pend {
 		if p.Target != "" {
@@ -414,6 +422,14 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 		}
 		if l.verifyTree(p, seed) != nil {
 			l.reconciled[p.JobID] = ReconcileDropped
+			if hasLinked(p.Files) {
+				// Its tree stays on the disk and still links store entries:
+				// kept dormant, its paths keep counting for its siblings'
+				// link rule (buildLinks), and the entries are not swept.
+				l.dormantP = append(l.dormantP, p)
+				l.logf("install ledger: a pending install that could not be verified links store entries; kept dormant (job %s)", p.JobID)
+				continue
+			}
 			l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
 			continue
 		}
@@ -939,7 +955,7 @@ func sortRecords(rs []Record) {
 // the fresh results to the indexed entry points and the helper caches to
 // the committed WSL records. Caller holds mu (or is the constructor).
 func (l *Ledger) rebuildLocked() {
-	l.links = l.buildLinks(l.records, l.pending)
+	l.links = l.buildLinks(l.records, l.pending, l.dormant, l.dormantP)
 	l.index = make(map[string]lookupEntry)
 	l.wslIndex = make(map[string]lookupEntry)
 	live := make(map[string]struct{})
@@ -2376,9 +2392,11 @@ const TargetNative = "native"
 const verificationClassOther = "verification error"
 
 // verificationClasses are the failure classes a verification result may
-// name: the same allowlist as the runtime's refusal message
-// (installedReasonClasses), so neither ever carries a verifier's own wording,
-// which could hold a path.
+// name: the runtime's refusal allowlist (installedReasonClasses), so neither
+// ever carries a verifier's own wording, which could hold a path, less
+// "extra link": stored results are those of snapshot records, which are never
+// linked and never take the link rule, and the gateway's allowlist of
+// reported classes does not carry it.
 var verificationClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
 
 // verificationClass maps a verification failure to its allowlisted class,

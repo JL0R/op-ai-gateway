@@ -379,8 +379,9 @@ func TestLedgerRefusesForeignHardlink(t *testing.T) {
 		if err := os.Link(filepath.Join(rec.Path, "lib.so"), filepath.Join(e.state, "foreign.so")); err != nil {
 			t.Skipf("hardlinks unsupported here: %v", err)
 		}
-		if _, err := l.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledUnexpectedFile) {
-			t.Fatalf("verify with a foreign link = %v, want %v", err, ErrInstalledUnexpectedFile)
+		_, err := l.VerifyInstalledBinary(exe)
+		if !errors.Is(err, ErrInstalledExtraLink) || verifyClass(err) != "extra link" {
+			t.Fatalf("verify with a foreign link = %v, want %v (class extra link)", err, ErrInstalledExtraLink)
 		}
 	})
 	t.Run("linked install", func(t *testing.T) {
@@ -395,10 +396,330 @@ func TestLedgerRefusesForeignHardlink(t *testing.T) {
 		if err := os.Link(filepath.Join(pkg, "ggml-cuda.dll"), filepath.Join(e.state, "foreign.dll")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := led.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledUnexpectedFile) {
-			t.Fatalf("verify with a foreign link = %v, want %v", err, ErrInstalledUnexpectedFile)
+		if _, err := led.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledExtraLink) {
+			t.Fatalf("verify with a foreign link = %v, want %v", err, ErrInstalledExtraLink)
 		}
 	})
+	t.Run("foreign link inside the store", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		in := dedupInstaller(t, e, led, true)
+		installAll(t, in, versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))))
+		exe := filepath.Join(e.bins, "llama.cpp", "b1", "llama-server.exe")
+		other := strings.Repeat("f", 64)
+		planted := filepath.Join(e.bins, blobsDir, "sha256", "ff", other+"-r")
+		if err := os.MkdirAll(filepath.Dir(planted), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(storeEntry(e.bins, sha(cudaDLL), false), planted); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := led.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledExtraLink) {
+			t.Fatalf("verify with a second store name = %v, want %v", err, ErrInstalledExtraLink)
+		}
+	})
+	t.Run("symlinked sibling directory", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		in := dedupInstaller(t, e, led, true)
+		installAll(t, in,
+			versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))),
+			versionedCopy(t, src, srv, "job-b", "b2", dedupArchive(t, []byte("server-b"))),
+		)
+		a, b := filepath.Join(e.bins, "llama.cpp", "b1"), filepath.Join(e.bins, "llama.cpp", "b2")
+		// B's directory becomes a symlink to A's: B's recorded DLL path now
+		// names A's directory entry, and must not count for it a second
+		// time, which would hide one foreign link.
+		if err := os.RemoveAll(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(a, b); err != nil {
+			t.Skipf("symlinks unsupported here: %v", err)
+		}
+		if err := os.Link(filepath.Join(a, "ggml-cuda.dll"), filepath.Join(e.state, "foreign.dll")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := led.VerifyInstalledBinary(filepath.Join(a, "llama-server.exe")); !errors.Is(err, ErrInstalledExtraLink) {
+			t.Fatalf("verify with a foreign link behind a symlinked sibling = %v, want %v", err, ErrInstalledExtraLink)
+		}
+	})
+}
+
+// verifyClass is the failure class a verification error carries.
+func verifyClass(err error) string {
+	var rc interface{ ReasonClass() string }
+	if errors.As(err, &rc) {
+		return rc.ReasonClass()
+	}
+	return ""
+}
+
+// TestLinkRuleCountsLinksInFlight: the store's temporary adopt link, and a
+// pending sibling record whose Linked path is not linked yet, both leave a
+// package verifying: the rule counts what links the inode now.
+func TestLinkRuleCountsLinksInFlight(t *testing.T) {
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := dedupInstaller(t, e, led, true)
+	installAll(t, in, versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))))
+	exe := filepath.Join(e.bins, "llama.cpp", "b1", "llama-server.exe")
+	temp := filepath.Join(e.bins, filepath.FromSlash(adoptTemp))
+	if err := os.MkdirAll(filepath.Dir(temp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(storeEntry(e.bins, sha(cudaDLL), false), temp); err != nil {
+		t.Fatal(err)
+	}
+	mustVerify(t, led, exe)
+	if err := os.Remove(temp); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg := filepath.Join(e.bins, "llama.cpp", "b2")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "ggml-cuda.dll"), cudaDLL, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{
+		JobID: "job-c", PackageID: "p-c", Kind: pkgfmt.KindBinary, Name: "llama.cpp", Version: "b2", Digest: "d",
+		Path: pkg, InstalledAt: time.Now(),
+		Files: []RecordFile{{RelPath: "ggml-cuda.dll", Size: int64(len(cudaDLL)), SHA256: sha(cudaDLL), Linked: true}},
+	}
+	if err := led.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	mustVerify(t, led, exe)
+}
+
+// TestDedupRehashesEntryForEachJob: what one job hashed or created is never
+// trusted by the next: an entry whose bytes rotted in place (same size, mtime
+// set back) is detected by the next install and replaced by its verified
+// file, which keeps its own bytes.
+func TestDedupRehashesEntryForEachJob(t *testing.T) {
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := dedupInstaller(t, e, led, true)
+	installAll(t, in, versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))))
+	entry := storeEntry(e.bins, sha(cudaDLL), false)
+	fi, err := os.Stat(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotted := append([]byte(nil), cudaDLL...)
+	rotted[0] ^= 0xff
+	if err := os.Chmod(entry, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, rotted, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(entry, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	installAll(t, in, versionedCopy(t, src, srv, "job-b", "b2", dedupArchive(t, []byte("server-b"))))
+	dll := filepath.Join(e.bins, "llama.cpp", "b2", "ggml-cuda.dll")
+	got, err := os.ReadFile(dll)
+	if err != nil || sha(got) != sha(cudaDLL) {
+		t.Fatalf("the new install took the rotted entry's bytes (%v)", err)
+	}
+	if !sameFileAt(t, dll, entry) {
+		t.Fatal("the rotted entry was not replaced by the verified file")
+	}
+	mustVerify(t, led, filepath.Join(e.bins, "llama.cpp", "b2", "llama-server.exe"))
+}
+
+// TestDroppedLinkedPendingStaysCounted: a pending install whose tree links
+// store entries but does not verify at the next open is kept dormant instead
+// of dropped, so the links its tree still holds keep counting and a sibling
+// sharing an entry keeps verifying.
+func TestDroppedLinkedPendingStaysCounted(t *testing.T) {
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := dedupInstaller(t, e, led, true)
+	jobA := versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a")))
+	installAll(t, in, jobA)
+	archiveB := blobTarGz(t,
+		blobEnt{name: "llama-server.exe", mode: 0o755, body: []byte("server-b")},
+		blobEnt{name: "ggml-cuda.dll", mode: 0o644, body: cudaDLL},
+		blobEnt{name: "zz.txt", mode: 0o644, body: []byte("last file")},
+	)
+	in.blobs[pkgfmt.KindBinary].crashAfterStore = func(rel string) bool { return path.Base(rel) == "zz.txt" }
+	in.Apply(docOf(jobA, versionedCopy(t, src, srv, "job-b", "b2", archiveB)))
+	waitPhase(t, in, "job-b", transfer.PhaseFailed)
+	in.Close()
+	b := filepath.Join(e.bins, "llama.cpp", "b2")
+	if !sameFileAt(t, filepath.Join(b, "ggml-cuda.dll"), storeEntry(e.bins, sha(cudaDLL), false)) {
+		t.Fatal("test setup: B's DLL is not linked")
+	}
+	if err := os.Remove(filepath.Join(b, "llama-server.exe")); err != nil { // B no longer verifies
+		t.Fatal(err)
+	}
+	led2 := e.open(t)
+	if led2.ReconciledAtOpen()["job-b"] != ReconcileDropped {
+		t.Fatalf("reconcile = %q, want dropped", led2.ReconciledAtOpen()["job-b"])
+	}
+	dedupInstaller(t, e, led2, true)
+	mustVerify(t, led2, filepath.Join(e.bins, "llama.cpp", "b1", "llama-server.exe"))
+	if !exists(storeEntry(e.bins, sha(cudaDLL), false)) {
+		t.Fatal("the entry B's tree links was swept")
+	}
+}
+
+// TestUnshare: undoing an adopt makes the file private again: an entry only
+// this file links is removed and the file gets its private mode back; a file
+// that shares its entry is removed.
+func TestUnshare(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	data := []byte("bytes to share")
+	sum := sha(data)
+	for _, rel := range []string{"a/f", "b/f"} {
+		if err := root.MkdirAll(path.Dir(rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.WriteFile(rel, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := newInstallBlobs(root)
+	if linked, err := b.Adopt("a/f", sum, false); !linked || err != nil {
+		t.Fatalf("Adopt a = %v, %v", linked, err)
+	}
+	if err := b.Unshare("a/f", sum, false); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(dir, filepath.FromSlash(entryRel(sum, false)))) {
+		t.Fatal("an entry only the unshared file linked is still there")
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "a", "f")); err != nil || fi.Mode().Perm()&0o200 == 0 || linkCount(t, filepath.Join(dir, "a", "f")) != 1 {
+		t.Fatalf("the unshared file is not private and writable again: %v (%v)", fi, err)
+	}
+
+	for _, rel := range []string{"a/f", "b/f"} {
+		if linked, err := b.Adopt(rel, sum, false); !linked || err != nil {
+			t.Fatalf("Adopt %s = %v, %v", rel, linked, err)
+		}
+	}
+	if err := b.Unshare("b/f", sum, false); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(dir, "b", "f")) {
+		t.Fatal("a file sharing its entry must be removed")
+	}
+	if n := linkCount(t, filepath.Join(dir, "a", "f")); n != 2 {
+		t.Fatalf("the other file has %d links, want the entry and itself", n)
+	}
+}
+
+// TestLedgerSetLinked: SetLinked sets exactly the listed files Linked on a
+// pending record, refuses a job without one, and refuses a WSL record.
+func TestLedgerSetLinked(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writePackage(t, e.bins, "j1", time.Now())
+	rec.Files = withLinked(rec.Files)
+	if err := l.Begin(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetLinked("j1", []string{"lib.so"}); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	got := map[string]bool{}
+	for _, f := range l.pending[0].Files {
+		got[f.RelPath] = f.Linked
+	}
+	l.mu.Unlock()
+	if got["lib.so"] != true || got["bin/server"] != false {
+		t.Fatalf("Linked flags = %v, want only lib.so", got)
+	}
+	if err := l.SetLinked("nope", nil); !errors.Is(err, ErrLedgerNotPending) {
+		t.Fatalf("SetLinked without a pending record = %v", err)
+	}
+	if err := l.Commit("j1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetLinked("j1", nil); !errors.Is(err, ErrLedgerNotPending) {
+		t.Fatalf("SetLinked on a committed record = %v", err)
+	}
+	wsl := rec
+	wsl.JobID, wsl.Target = "j2", "wsl:Ubuntu"
+	if err := l.validateFiles(wsl); !errors.Is(err, ErrLedgerRecordInvalid) {
+		t.Fatalf("a Linked WSL record validated: %v", err)
+	}
+}
+
+// TestDedupCommitFailureUnshares: a Commit that fails after the adopt step
+// unshares before the rollback: the entry only the failed package linked is
+// gone, the shared entry is back to its other package's links, that package
+// still verifies, the failed job's staging is removed whole, and a later copy
+// of the package installs (pulled and extracted afresh) and links again.
+func TestDedupCommitFailureUnshares(t *testing.T) {
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := newFakeLedger()
+	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: led, DedupHardlinks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.Close)
+	installAll(t, in, versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))))
+	dllEntry := storeEntry(e.bins, sha(cudaDLL), false)
+	exeB := storeEntry(e.bins, sha([]byte("server-b")), true)
+
+	led.mu.Lock()
+	led.commitErr = errors.New("ledger down")
+	led.mu.Unlock()
+	archiveB := dedupArchive(t, []byte("server-b"))
+	in.Apply(docOf(versionedCopy(t, src, srv, "job-b", "b2", archiveB)))
+	if r := waitPhase(t, in, "job-b", transfer.PhaseFailed); r.ErrorCode != CodeRecordFailed {
+		t.Fatalf("report = %+v", r)
+	}
+	if exists(filepath.Join(e.bins, "llama.cpp", "b2")) || exists(filepath.Join(e.bins, stagingDir, "job-b")) {
+		t.Fatal("the failed install left its final path or its staging")
+	}
+	if exists(exeB) || linkCount(t, dllEntry) != 2 {
+		t.Fatalf("unshare: B's own entry exists=%v, shared entry links=%d (want 2)", exists(exeB), linkCount(t, dllEntry))
+	}
+
+	led.mu.Lock()
+	led.commitErr = nil
+	led.mu.Unlock()
+	installAll(t, in, versionedCopy(t, src, srv, "job-b2", "b2", archiveB))
+	if !sameFileAt(t, filepath.Join(e.bins, "llama.cpp", "b2", "ggml-cuda.dll"), dllEntry) {
+		t.Fatal("the retried copy was not linked")
+	}
+}
+
+// TestDedupChmodFailureKeepsPlainFile: when a new entry cannot be made
+// read-only it is removed again and the file stays a plain file, recorded
+// without Linked.
+func TestDedupChmodFailureKeepsPlainFile(t *testing.T) {
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := dedupInstaller(t, e, led, true)
+	in.blobs[pkgfmt.KindBinary].chmod = func(*os.Root, string, os.FileMode) error { return errors.New("chmod refused") }
+	installAll(t, in, versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a"))))
+	pkg := filepath.Join(e.bins, "llama.cpp", "b1")
+	if recordedFile(t, led, "job-a", "ggml-cuda.dll").Linked || linkCount(t, filepath.Join(pkg, "ggml-cuda.dll")) != 1 {
+		t.Fatal("a file whose entry could not be made read-only must stay plain")
+	}
+	if exists(storeEntry(e.bins, sha(cudaDLL), false)) {
+		t.Fatal("the writable entry was kept")
+	}
+	mustVerify(t, led, filepath.Join(pkg, "llama-server.exe"))
 }
 
 // TestDeleteUnlinksAndSweeps: deleting a package unlinks its paths and keeps
@@ -464,4 +785,18 @@ func TestDedupOffBehavesAsBefore(t *testing.T) {
 		}
 	}
 	mustVerify(t, led, filepath.Join(e.bins, "llama.cpp", "b1", "llama-server.exe"))
+}
+
+// TestPathFreeErr: the store's log lines carry an error's errno text, never
+// the path a *fs.PathError or *os.LinkError holds.
+func TestPathFreeErr(t *testing.T) {
+	for _, err := range []error{
+		&os.PathError{Op: "chmod", Path: "llama.cpp/b1/ggml-cuda.dll", Err: syscall.EACCES},
+		&os.LinkError{Op: "link", Old: "llama.cpp/b1/x", New: ".blobs/sha256/ab/y", Err: syscall.EXDEV},
+		errors.New("open /secret/path: denied"),
+	} {
+		if got := pathFreeErr(err); strings.Contains(got, "/") || strings.Contains(got, "llama") {
+			t.Errorf("pathFreeErr(%v) = %q carries a path", err, got)
+		}
+	}
 }
