@@ -1567,7 +1567,9 @@ type specState struct {
 	// depsGen is the lowest resolve generation (owner.depsGen) whose answer
 	// this waiting instance may take: one that began no earlier than its
 	// wait did, so a file changed before the wait began is always re-read
-	// (heldForDependencies).
+	// (heldForDependencies). It is set when the wait begins, kept while the
+	// wait goes on (re-asks included) and 0 once it ends: answered, refused,
+	// or nothing wants the instance up any more (noteWaitEnded).
 	depsGen uint64
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
@@ -2790,6 +2792,12 @@ func (o *owner) handleEnsure(c cmdEnsure) {
 			o.m.postCmd(cmdWaiterTimeout{specID: specID, reply: reply})
 		})
 	}
+	if !o.wantsUp(st) {
+		// Nothing wanted st up until this request, so no dependency wait of
+		// it is still going on: a flag a withdrawn protected floor left
+		// behind must not carry its old tag into this new wait.
+		endDependencyWait(st)
+	}
 	st.pending = append(st.pending, w)
 	o.admitAndStart(specID)
 }
@@ -3609,6 +3617,9 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// nor a grace waiter, and a stale true must never be able to select it for a
 	// sample or grace wake.
 	wasWaitingOnWSLVM := st.waitingOnWSLVM
+	// A dependency wait that is still going on keeps its generation tag
+	// across this re-ask (heldForDependencies).
+	wasWaitingOnDeps := st.waitingOnDeps
 	st.waitingOnRAM = false
 	st.waitingOnWSLVM = false
 	st.waitingOnWSLStart = false
@@ -3667,7 +3678,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// A native start of a file of an installed package waits for the
 	// off-owner re-verification of that package and its shared packages,
 	// whatever permitted the binary (heldForDependencies).
-	if o.heldForDependencies(st, specID) {
+	if o.heldForDependencies(st, specID, wasWaitingOnDeps) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that

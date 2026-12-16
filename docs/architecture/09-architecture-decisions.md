@@ -17335,9 +17335,12 @@ finds instead.
   directories are logged, never the variable's value.
 - **Off the event loop, once per start.** The resolve may hash whole packages, so it runs on a goroutine, at most one
   in flight per binary; the instance waits before admission, queued and nothing evicted. Each resolve has a generation,
-  and a start takes only the answer of a resolve that began no earlier than its wait: the instances that began waiting
-  before it share it, a burst instance included, and a start that begins while one is running waits for the next
-  generation, requested as soon as the running one answers, so a stale OK or failure never decides it. A result is handed only to the admission its own wake
+  and an instance takes only the answer of a resolve that began no earlier than its wait: the instances already waiting
+  when it begins share it, a burst instance included, and an instance that begins waiting while one is running waits
+  for the next generation, requested as soon as the running one answers, so a stale OK or failure never decides it. The
+  wait lasts from the first hold until the instance takes an answer, is refused or nothing wants it up any more; a
+  re-ask during it (a new request for the instance, which joins the wait, a release, exit or Apply elsewhere) keeps its
+  generation, so routine traffic cannot starve the start. A result is handed only to the admission its own wake
   triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
   ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
   re-hash that a changed file would need. A failure refuses every waiting instance.

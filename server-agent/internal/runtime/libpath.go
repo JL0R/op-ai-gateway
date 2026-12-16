@@ -237,14 +237,22 @@ type dependencyResult struct {
 // before the wait began and may have read them before a change. The
 // instance is tagged with the next generation (st.depsGen) and the answer
 // of the running resolve starts a fresh one for it (answerDependencyWaiters).
-// Every hold tags afresh, also the re-ask of an instance already waiting:
-// at worst one more resolve, never an answer older than the hold.
+// The tag is set when the wait begins and kept while it goes on: wasWaiting
+// (st.waitingOnDeps before admitAndStart cleared it) marks a re-ask of an
+// instance still waiting -- a new request for it, a release or exit
+// elsewhere, an Apply -- which keeps its earlier tag, so routine re-asks
+// cannot push its answer back for ever. A request that joins an instance
+// already waiting joins that wait. The wait ends, and the tag with it, when
+// the answer is taken or refuses the instance, or when nothing wants the
+// instance up any more (noteWaitEnded); the next wait is tagged afresh.
 // A burst instance waits for its own resolve too: there is no result it
 // could be refused in favour of.
-func (o *owner) heldForDependencies(st *specState, specID string) bool {
+func (o *owner) heldForDependencies(st *specState, specID string, wasWaiting bool) bool {
 	st.libDirs = nil
 	ready := st.depsReady
 	st.depsReady = nil
+	tag := st.depsGen
+	st.depsGen = 0
 	if !o.policy.resolvesDependencies(st.spec) {
 		return false
 	}
@@ -255,7 +263,13 @@ func (o *owner) heldForDependencies(st *specState, specID string) bool {
 	if !o.policy.Dependencies.InstalledFile(st.spec.Binary) {
 		return false
 	}
-	st.depsGen = o.requestDependencies(st.spec.Binary)
+	// Called either way: a continuing wait whose resolve answered without
+	// it (it was a later generation) needs the next one to be running.
+	gen := o.requestDependencies(st.spec.Binary)
+	if !wasWaiting || tag == 0 {
+		tag = gen
+	}
+	st.depsGen = tag
 	st.waitingOnDeps = true
 	st.decidedTurn = 0
 	slog.Debug("runtime: instance waits for the verification of its installed package and shared libraries", "spec", specID)
@@ -351,8 +365,16 @@ func (o *owner) answerDependencyWaiters(waits func(*specState) bool, c cmdDepend
 		st.depsReady = nil // only the wake it was handed to may use it
 	}
 	for _, st := range over {
-		st.waitingOnDeps = false
+		endDependencyWait(st)
 	}
+}
+
+// endDependencyWait ends st's dependency wait: no longer selected by a
+// resolve's answer, and its generation tag dropped so a later wait cannot
+// inherit it.
+func endDependencyWait(st *specState) {
+	st.waitingOnDeps = false
+	st.depsGen = 0
 }
 
 // refuseDependencyWaiters is handleDependenciesResolved's failure path:
@@ -366,7 +388,7 @@ func (o *owner) refuseDependencyWaiters(waits func(*specState) bool, err error) 
 		if !waits(st) {
 			continue
 		}
-		st.waitingOnDeps = false
+		endDependencyWait(st)
 		if o.wantsUp(st) {
 			o.setNotPermittedCode(st, msg, code)
 		}

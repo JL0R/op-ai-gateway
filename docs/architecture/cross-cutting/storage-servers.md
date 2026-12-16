@@ -1786,12 +1786,16 @@ injected environment; the agent logs the injected directories, never the variabl
 dependency that is missing, being deleted or fails verification refuses the start `not_permitted`
 with code `runtime.dependency_mismatch` and `runtime: a shared package the binary depends on failed
 verification (runtime.dependency_mismatch): <class>` (the classes above, never a path). The resolve
-runs off the event loop like the installed-binary check, the instance waiting before admission. A
-start takes only the answer of a resolve that began no earlier than its own wait: instances of one
-binary that began waiting before a resolve began share it, a burst instance included, while a
-start that begins while a resolve of its binary is already running waits for the next one, which
-begins as soon as the running one answers (a resolve generation per binary). A stale answer, OK or
-failure, therefore never decides a start that began after the files were read. No result outlives the start it was resolved for: every start of a ledger file re-runs
+runs off the event loop like the installed-binary check, the instance waiting before admission. An
+instance takes only the answer of a resolve that began no earlier than its wait (a generation per
+resolve): the instances already waiting when a resolve begins share it, a burst instance included,
+while an instance that begins waiting while a resolve of its binary is already running waits for
+the next one, which begins as soon as the running one answers. A wait begins when the instance is
+first held for the resolve and lasts until the instance takes an answer, is refused, or nothing
+wants it up any more (its last request withdrawn, timed out or failed); re-asks during the wait (a
+new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keep its
+place. A stale answer, OK or failure, therefore never decides a wait that began after the files
+were read, and routine traffic cannot push a waiting start back. No result outlives the start it was resolved for: every start of a ledger file re-runs
 it, and what repeated starts save is exactly what the installed-binary check saves, the hash
 cache keyed by file identity, size, mtime and ctime, so a file whose identity changed is hashed
 again. Cost per start: on a warm cache a `stat` per file and a directory read per directory of the

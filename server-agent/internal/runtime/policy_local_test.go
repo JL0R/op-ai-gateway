@@ -3119,6 +3119,103 @@ func TestDependencyResolveGenerationSharesItsAnswer(t *testing.T) {
 	}
 }
 
+// TestDependencyResolveReaskKeepsItsWait: an instance waiting on resolve R
+// is re-asked while R runs -- by a new request for it and by the release of
+// a request on another spec -- and still takes R's answer: a continuing
+// wait keeps its generation, so routine re-asks cannot push its start back
+// and no extra resolve runs.
+func TestDependencyResolveReaskKeepsItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	// Co-resident, so spec-a's admission does not evict spec-b: the only
+	// thing between spec-a and its start is the resolve.
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b"), Coresident: [][2]string{{"spec-a", "spec-b"}}})
+	if err := ensure(t, m, "model-b"); err != nil { // spec-b runs, for the release below
+		t.Fatalf("EnsureRunning(model-b): %v", err)
+	}
+	block := make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = block })
+	errs := make(chan error, 2)
+	go func() { errs <- ensure(t, m, "model-a") }()
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 2 })
+	r.set(func(r *fakeResolver) { r.block = nil })
+
+	held := r.lookupCount()
+	go func() { errs <- ensure(t, m, "model-a") }() // a new request re-asks the waiting instance
+	waitUntil(t, 5*time.Second, "the new request to re-ask it", func() bool { return r.lookupCount() > held })
+
+	held = r.lookupCount()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, release, err := m.EnsureRunning(ctx, "model-b")
+	if err != nil {
+		t.Fatalf("EnsureRunning(model-b) again: %v", err)
+	}
+	release() // a release on another spec re-asks the waiting instance
+	waitUntil(t, 5*time.Second, "the release to re-ask it", func() bool { return r.lookupCount() > held })
+
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("EnsureRunning(model-a) = %v, want the answer of R", err)
+		}
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (spec-b's and R; the re-asks start none)", n)
+	}
+}
+
+// TestDependencyResolveWithdrawnWaitEndsItsTag: an instance whose only
+// request is withdrawn while its resolve R runs ends its wait; a new
+// request for it, after a change and while R still runs, begins a new wait
+// and does not take R's answer -- a fresh resolve sees the change.
+func TestDependencyResolveWithdrawnWaitEndsItsTag(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a")})
+	block := make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = block })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, done, err := m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		first <- err
+	}()
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 1 })
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("withdrawn request = %v, want context.Canceled", err)
+	}
+	_ = m.Status() // the withdrawal reached the owner
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	held := r.lookupCount()
+	again := make(chan error, 1)
+	go func() { again <- ensure(t, m, "model-a") }()
+	waitUntil(t, 5*time.Second, "the new request to wait", func() bool { return r.lookupCount() > held })
+	close(block)
+	if err := <-again; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("new request = %v, want ErrNotPermitted from a fresh resolve, not R's OK", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
 // TestResolvesDependencies: only a native spec under a configured resolver
 // resolves dependencies; a WSL spec never does (WSL targets get no shared
 // packages).

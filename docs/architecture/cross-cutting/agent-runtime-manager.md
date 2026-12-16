@@ -433,9 +433,12 @@ is held the same way as the installed-binary check (`waitingOnDeps`) until an of
 package it depends on. The result is handed only to the admission its wake triggers
 (`depsReady`): every start resolves again, through the identity-keyed hash cache. An instance takes
 only the answer of a resolve that began no earlier than its wait (`depsGen`, a generation per
-binary): those already waiting when a resolve begins share it, a burst instance included, and one
+resolve): those already waiting when a resolve begins share it, a burst instance included, and one
 that begins waiting while a resolve runs is answered by the next, which the running one's answer
-requests at once. `startProcess`
+requests at once. `admitAndStart` captures `waitingOnDeps` before it clears the wait flags, so a
+re-ask of an instance still waiting (a new request, a release, exit or Apply) keeps its tag; the
+wait and its tag end when the answer is taken or refuses it, when `noteWaitEnded` finds nothing
+wanting the instance up, or when a request arrives for an instance nothing wanted up before it. `startProcess`
 then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
 anything reads the expansion. A failure of the own package refuses the waiting instances
 `not_permitted` with the opt-in refusal (no code), a failure of a dependency with
