@@ -444,7 +444,8 @@ new request for the instance, which joins its wait, or a release, exit or Apply 
 generation. An answer spent on an admission that then evicts is not carried over the eviction: when
 the victim exits, the beneficiary is asked first, waits for a fresh resolve and holds first refusal
 on the freed capacity for that one wait: no other start, the victim's included, is admitted while it
-lasts. The claim is the wait's: it ends with it, however the wait ends, is never carried into a
+lasts (another claimant, such as a second beneficiary of the same victim, is exempt: claimants compete
+for the slot as before). The claim is the wait's: it ends with it, however the wait ends, is never carried into a
 later wait of the beneficiary, and ends at the latest 30 s after the exit if the resolve has not
 answered by then; the starts held for it are then asked again. In the code: `admitAndStart` captures
 `waitingOnDeps` and the claim (`firstClaimUntil`) before it clears the wait flags, and

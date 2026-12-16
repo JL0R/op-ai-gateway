@@ -17326,10 +17326,10 @@ finds instead.
   `install_binaries_dir` is recognised; an allowlist entry spelled differently (an unclean path, a symlink, a
   Windows 8.3 short name) behaves as before this decision, unverified and without injection.
 - **The dependant's own package first.** The resolve re-verifies the started binary's whole package exactly as
-  ADR-137 does, on every ledger-file start whatever permitted it; a failure refuses the start with ADR-137's refusal
-  (`runtime: installed binary failed verification (runtime_allow_installed_binaries): <class>`, no code), which names
-  the opt-in setting even when the opt-in is off. A record without dependencies then starts with its environment
-  unchanged.
+  ADR-137 does, on every ledger-file start whatever permitted it; a failure refuses the start with
+  `runtime: installed package failed verification at start: <class>` (no code). Unlike ADR-137's refusal it names no
+  setting: the resolve runs whether the opt-in or an exact allowlist entry permitted the start. A record without
+  dependencies then starts with its environment unchanged.
 - **Re-verified like the binary.** For each dependency, the committed native shared record that satisfies it is
   checked exactly as ADR-137 checks a started package: every directory down to it real, no unlisted entry, every
   file of the recorded size and SHA-256 (a snapshot package against its snapshot), through the same hash cache keyed
@@ -17561,8 +17561,10 @@ whose bytes several packages rely on.
   of a sibling in flight from refusing a package; the count is read again after counting and taken once more when a
   sibling moved it, so a foreign link cannot hide behind a sibling's link change within one check (only behind
   changes that exactly balance between the two reads). A pending record whose tree links entries but does not verify
-  at open is kept dormant, so its links keep counting; each recorded path counts once, and a dormant record at a place
-  a live record holds (the same version installed again) not at all. Such a record never starts and is no dependant.
+  at open is kept dormant, so its links keep counting; each recorded path counts once, and a record at a place that a
+  record of another job already holds, earlier in the order committed, pending, dormant, dormant pending (a dormant
+  record where the same version was installed again, above all), not at all. Such a record never starts and is no
+  dependant.
 - **Crash safety.** Begin records every file `Linked`; a file that stayed plain has its flag cleared before Commit.
   A crash in between leaves the pending record and a complete tree; the next open sets each flag from the disk (a
   file is `Linked` exactly when it is its entry's inode), verifies and commits as before. A leftover temporary link

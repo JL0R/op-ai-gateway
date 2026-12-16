@@ -468,6 +468,13 @@ refuses a directory that holds anything but the package's own files, and refuses
 directory of another catalogued model (segment-wise: `chat/qwen` and `chat/qwen/v2`
 nest, `chat/qwen` and `chat/qwen2` do not).
 
+**Downgrading a storage agent below 0.34.0** is not supported while it holds versioned models or
+binaries with a variant or platform: an older agent computes a model's directory without its
+version and variant, so every versioned model reads as missing and its delete removes only the
+manifest (the files stay orphaned), a binary stored at `<version>/<platform|_>/<variant|_>` fails
+its delete, and nothing sweeps `.blobs`. Delete those packages first, or keep 0.34.0 or later; blobs an older agent leaves behind are swept at the
+next start of a 0.34.0 or later agent.
+
 **Content store.** Byte-identical files are stored once per storage directory
 (`blobStore` in `server-agent/internal/storage/blobs.go`; one store per `os.Root`, so
 binaries and models on different volumes have one each). The store is
@@ -485,10 +492,20 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   file is renamed into the store and the package path linked to it; when it is present the
   package path is linked and the staged file dropped afterwards. A blob is written once and
   never opened for writing again; a package path is never truncated. A file of one package
-  that appears twice in it links one blob twice. A present blob whose size differs from the
-  verified staged file is damaged: it is replaced by the staged file (logged as a warning) and
-  the package path links the replacement; packages still linking the old inode keep it, and
-  the inventory reports their size mismatch ([§13](#13-drift)).
+  that appears twice in it links one blob twice. A present blob of the staged file's size is
+  hashed before it is linked (outside the store's lock, so other installs and deletes do not
+  wait for the read; the blob must still be the same file afterwards): a dedup hit costs one
+  read of the file. A present blob whose size or bytes differ from the verified staged file is
+  damaged: it is replaced by the staged file (logged as a warning) and the package path links
+  the replacement, so a package path always holds the bytes its manifest records; packages
+  still linking the old inode keep it, and the inventory reports a size mismatch
+  ([§13](#13-drift)), a copy target's digest check any other damage.
+- **Link counts must be trustworthy.** The store reads a link count of 1 as "no package path
+  links this blob" (a rollback reclaims such a blob into staging, the sweep removes it). Before
+  its first link the store links a probe file in `.blobs` and requires it to count two links;
+  on a volume that accepts the link but reports one link for every file (some FUSE and network
+  mounts) it makes no links at all, logs one warning, and keeps every package path a plain file,
+  as on a volume without hard links. The verdict is kept for the store's lifetime.
 - **Fallback.** Where a link fails because the filesystem has no hardlinks between the two
   paths (`EXDEV`, `EPERM`, `ENOTSUP`, `EOPNOTSUPP`; on Windows `ERROR_NOT_SAME_DEVICE`,
   `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`, `ERROR_ACCESS_DENIED`) or the blob reached the filesystem's link
@@ -539,8 +556,8 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   its bytes were hashed or the verified file became it. A replaced file carries the blob's mtime,
   so the manifest's mtime for it is rewritten at once; serving therefore keeps trusting the
   recorded SHA-256 ([§13](#13-drift)). Where links fail (the fallback errors above) the file stays
-  a plain file, and every later pass hashes it again; on a volume without hard links the probe
-  skips the whole directory, so nothing is hashed there. The rename uses POSIX semantics and the
+  a plain file, and every later pass hashes it again; on a volume without hard links, or one
+  whose link counts are wrong, the probe skips the whole directory, so nothing is hashed there. The rename uses POSIX semantics and the
   agent's own handles share delete access, so a file the agent is serving is replaced like any
   other; only a file in use by another process that opened it without delete sharing (Windows,
   `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`) is skipped for this pass, logged at debug
@@ -704,7 +721,12 @@ more hard link to the existing content-store blob, so nothing is copied, and the
 paths leave the packages; a **binary** is repacked: each package's archive is rewritten without
 the extracted entries (zip entries copied without recompression), and the shared archive is built
 from the first package's archive holding only those entries (and the descriptor above), with
-free space reserved first (`extract.no_space`). The agent writes an intent file before it changes
+free space reserved first (`extract.no_space`). Into an **existing** shared package the agent
+first hashes what the packages will rely on once their copies are released: the shared model
+package's own file of every extracted content, or the shared binary package's archive against its
+manifest; a file that is missing or does not match (a separate copy damaged at the same size, say)
+fails the extract with `extract.failed` before anything changes, so the packages keep the only
+good copy. The agent writes an intent file before it changes
 the layout, swaps every archive and manifest under its install lock, keeps the replaced archives
 until every manifest is written, and releases the old model paths only after that. A failure
 undoes every step (`extract.failed`, the packages unchanged); an undo that fails is tried once
@@ -741,6 +763,9 @@ report whose ingest began after the failure and that does not report the job run
 reports an extract it still runs as `installing`, also after its job left the document): such a
 report carries any outcome the agent kept, which is settled first. The gateway keeps this in
 memory; after a restart every such extract holds its packages until the server's first report.
+An agent sends no transfer report before it has applied a document (a cached one included), so a
+report from an agent that just restarted already lists an extract its document restarted as
+`installing`, and cannot lift the hold on an extract the agent is about to run again.
 An agent with nothing to report still sends an empty report once a minute
 ([§8](#8-the-transfer-document-and-reports)), so the wait ends. A late result that does not match
 the job, whose shared package was deleted meanwhile, or one of whose packages is neither ready
@@ -1934,7 +1959,17 @@ admitted at once (validation, final path, space) but **not started** while any r
 a committed shared record with equal kind, category, name, version, variant and digest that is
 not being deleted: it reports `queued` with `error_code` `install.dependency_pending` (a reason,
 never a failure; the gateway treats any non-terminal phase as progress) and starts as soon as the
-dependency commits. The scheduler and the report never ask the ledger under the installer's
+dependency commits. It waits only while that can happen: a reference that no committed record
+satisfies (one being deleted counts, its delete may still be refused) and that no shared copy of
+the current document installs fails the copy at once, at admission or at a later readiness
+refresh, with `install.dependency_missing` and nothing pulled. The gateway releases a dependant
+only once its dependency jobs are done and creates none for a package it believes installed, so
+such a reference means the package was removed after the gateway last saw it (an auto-removal
+with its last dependant inside the inventory window); the operator's retry then gets a dependency
+job. The dependencies of a document's new copies are also protected from the moment the
+document is applied, before any delete of the same document runs, until their admission counts
+them as live dependants: a delete of the last installed dependant in the same document never
+auto-removes a package a new copy needs. The scheduler and the report never ask the ledger under the installer's
 state lock (the ledger may be writing its file): the job's readiness is cached, computed at
 admission and refreshed outside that lock on every ledger change (committed set or deleting
 mark) and after every document. Under the install lock, right before its `Begin`, the dependencies are
@@ -2177,11 +2212,13 @@ disk (a file is `Linked` exactly when it is its store entry's inode) and then ve
 as for any pending record; one that does not verify but whose tree links store entries is kept
 dormant rather than dropped (the disk is still not touched), so its paths keep counting for its
 siblings and its entries are not swept until an operator removes the tree. Such a record has no
-tree of its own and never starts, so it is no dependant of a shared package (a later start of it
+verified tree of its own and never starts, so it is no dependant of a shared package (a later start of it
 would fail the dependency check); the same holds for a pending record loaded at a place a
 committed record holds, which goes dormant unchanged (its flags are never set from the files
 there, which are the committed record's). When the same version is installed again at its place,
-the one directory entry there counts once, for the live record; the installer's start removes a leftover `.blobs/.tmp` and sweeps
+the one directory entry there counts once, for the live record: a record at a place that a record
+of another job already holds, earlier in the order committed, pending, dormant, dormant pending,
+does not count at all, and each recorded path counts once; the installer's start removes a leftover `.blobs/.tmp` and sweeps
 unlinked entries. A package file never exists only in the store. A rollback before `Commit`
 first unshares the package's files (an entry only this package links is removed and the file gets
 its private mode back; a file sharing its entry is removed), so staging never holds an inode another package links;
@@ -2313,9 +2350,8 @@ deleted, a WSL spec, which never gets shared packages) pays only that lookup and
 environment unchanged. For a ledger file the runtime then asks `Ledger.LibraryDirs`, which first
 re-verifies the binary's **own whole package** exactly like a started package above, whatever
 permitted the start (the opt-in or an exact allowlist entry); a failure refuses the start with
-the opt-in path's refusal (`runtime: installed binary failed verification
-(runtime_allow_installed_binaries): <class>`, no code; it names the opt-in setting even when the
-opt-in is off and an exact allowlist entry permitted the start). Only the canonical spelling of a
+`runtime: installed package failed verification at start: <class>` (no code; it names no setting,
+since the resolve runs whatever permitted the start). Only the canonical spelling of a
 path below `install_binaries_dir` is recognised as a ledger file: an allowlist entry that reaches
 an installed file through an unclean path (`/./`), a symlink or a Windows 8.3 short name is not
 one, and starts as before this rule, unverified and without injection. A record without dependencies
@@ -2349,7 +2385,9 @@ every event it handles. While a wait lasts, a re-ask (a new request for the inst
 its wait, or a release, exit or Apply elsewhere) keeps its generation. An answer spent on an
 admission that then evicts is not carried over the eviction: when the victim exits, the beneficiary
 is asked first, waits for a fresh resolve and holds first refusal on the freed capacity for that one
-wait: no other start, the victim's included, is admitted while it lasts. The claim is the wait's: it
+wait: no other start, the victim's included, is admitted while it lasts (another claimant, such as
+a second beneficiary of the same victim, is exempt: claimants compete for the slot as before). The
+claim is the wait's: it
 ends with it, however the wait ends, is never carried into a later wait of the beneficiary, and ends
 at the latest 30 s after the exit if the resolve has not answered by then; the starts held for it
 are then asked again. A stale answer, OK or failure, therefore never decides a wait that began after
@@ -2479,9 +2517,11 @@ target; the empty source is ignored), and a cancel is admitted for whoever passe
 
 **What the agent removes.** The delete runs outside the copy concurrency cap and reports `queued`
 until its outcome. A delete adopted while a verify of the same package still reads it (the
-gateway cancelled that verify) starts only once the verify stopped, which a cancelled verify
-does after the file it is hashing: the agent never removes files a verify holds open (on
-Windows such a removal fails partway).
+gateway cancelled that verify, in the same document or an earlier one) starts only once the
+verify stopped: a cancelled verify leaves the report at once but is kept as stopping until its
+worker ended, and its hash checks the cancel before every read of at most 1 MiB, so it stops
+within one read rather than after the whole file. The agent never removes files a verify holds
+open (on Windows such a removal fails partway), and a shutdown waits for no more than that read.
 
 After the package directory itself the agent also removes the now-empty parents a version or
 variant segment made (`<name>/<version>`, `<category>/<name>/<version>`, ...), nearest first,
@@ -2503,10 +2543,12 @@ with `install.target_exists`.
    match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
    `install.package_in_use`; nothing is touched. A **shared** package that another committed,
    pending or dormant record depends on (by key and digest; a dormant pending record without a
-   tree of its own does not count, [§17](#17-the-install-ledger)), or that a **live** dependant copy
-   needs (admitted, queued or running, not yet recorded: the installer keeps their references in
-   a registry under a leaf lock from admission until the job ends or leaves the document), is
-   refused the same way before the runtime is asked: a dependant's `Begin` happens under the same
+   verified tree of its own does not count, [§17](#17-the-install-ledger)), that a **live**
+   dependant copy needs (admitted, queued or running, not yet recorded: the installer keeps their
+   references in a registry under a leaf lock from admission until the job ends or leaves the
+   document), or that a new copy of the document being applied needs (registered before that
+   document's deletes start, until its admission), is refused the same way before the runtime is
+   asked: a dependant's `Begin` happens under the same
    install lock, after its dependencies were checked again, so no dependant can appear between
    this check and the removal.
 3. Otherwise the agent recomputes the package path from the record's validated segments and
@@ -2603,7 +2645,8 @@ waits for a slot and reports `queued` meanwhile (it stays cancellable: an entry 
 document stops waiting at once). A verify adopted while a delete of the same package runs waits
 for that delete to end, then finds the package removed (`install.package_not_installed`) or,
 after a refused delete, checks it. A reading verify reports `verifying` with the bytes checked
-so far until its outcome:
+so far until its outcome, counted per read of at most 1 MiB (a single large model file moves the
+progress as it is hashed); a cancel takes effect within one such read:
 
 1. No ledger: `install.ledger_unavailable`. No committed record for the install job id, or one a
    delete has marked or removed by the end of the check: `install.package_not_installed`.
@@ -3128,7 +3171,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
 | `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted, WSL or shared copy and a dependant) | A running instance uses a binary of the package (model files are not checked), or another installed package depends on the shared package ([§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
 | `install.dependency_pending` | `error_code` of a `queued` copy report (target), never a failure | A shared package the copy depends on is not installed yet; the copy starts once it is ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
-| `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on was deleted while it ran; checked under the install lock right before the record is begun, nothing is installed ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on is not installed and no copy of the document installs it (checked at admission and while the copy waits, nothing pulled), or it was deleted while the copy ran (checked under the install lock right before the record is begun, nothing installed) ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `install.dependencies_unsupported` | job error (target, WSL copy) | A shared package or a dependant into a WSL target, which the gateway already refuses with `copy.dependencies_unsupported` ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `runtime.dependency_mismatch` | runtime status `last_error.code` (agent), `not_permitted` | A shared package the started binary's package depends on is not installed, is being deleted, or failed its re-verification at start; the message names the failure class, never a path ([§18](#18-installed-binaries-the-local-opt-in)) |
 | `install.verify_mismatch` | job error (target, `installed_verify`) | A recorded file of the installed package is missing or differs from its ledger record, the package holds an unlisted file, or a file has a hard link the agent did not make; the message is the recorded path concerned relative to the package root, empty for an unlisted file, a package directory that is not real and a package in a WSL distro ([§19.1](#191-verifying-an-installed-package-on-demand)) |
