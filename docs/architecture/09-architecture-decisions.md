@@ -17176,12 +17176,12 @@ Seen live on a Windows host: llama.cpp with `--load-mode mmap --lazy-mode on -ot
 per-layer embedding tensors in the mapped file and faults them in on demand; host RAM in use grew while the spec's
 "Measured RAM" stayed where it was. The Strata hardware check of
 [ADR-111](#adr-111--strata-one-type-string-for-an-application-and-a-runtime-spec-a-main-last-gpu-placeholder-and-an-opt-in-windows-job-object-process-tree)
-had recorded the same gap (7.7 GB measured while host RAM in use fell by about 11.5 GB at stop) as a known under-count.
+had recorded a gap of the same kind (7.7 GB measured while host RAM in use fell by about 11.5 GB at stop) as a known under-count; how much of it was mapped pages was not established.
 Off Windows the measurer reads RSS, which counts resident file-backed pages, so only Windows was affected.
 
 **Decision:** the Windows measurer reads `WorkingSetSize` from `GetProcessMemoryInfo` with the plain
-`PROCESS_MEMORY_COUNTERS` layout: the pages the process has resident, private and shareable, the quantity Task
-Manager's "Memory (working set)" column shows and the Windows counterpart of RSS. A `process_tree: job` spec is still
+`PROCESS_MEMORY_COUNTERS` layout: the pages the process has resident, private and shareable, the quantity the
+"Working set (memory)" column on Task Manager's Details tab shows and the Windows counterpart of RSS. A `process_tree: job` spec is still
 charged the sum over its job's processes. Nothing else changes: the contract (an unreadable pid is absent, a `0` reading
 dropped), the wire field, the gateway write-back and the admission rules are as before. Agent `0.33.1` (PATCH, no
 feature flag: the field and its meaning, the process's resident RAM, are unchanged).
@@ -17202,8 +17202,15 @@ feature flag: the field and its meaning, the process's resident RAM, are unchang
   them, and once per process of a job tree), typically some hundreds of MB per process. That is the safe direction, the same
   one RSS errs in with reclaimable page cache. The pool of ADR-085 (c) stays consistent: a managed process's shared pages are
   added back and charged by the same figure, so they cancel in steady state.
+- **An eviction can be credited with more than it frees.** A page shared between managed processes (two instances of
+  one replicable spec mapping the same GGUF, or a DLL) is in each one's working set, so evicting one holder is credited
+  with the page while it stays resident for the other. RSS has the same property off Windows; the pages concerned are
+  file-backed and so reclaimable without pagefile writes, and the next host sample corrects the pool.
 - **No Windows version floor any more**: the plain layout exists on every Windows build, where the private working set
   needed Windows 10 1809 or later.
+- **A regression test pins it** (`TestRAMMeasurerCountsResidentMappedFilePages`): it maps a 128 MB file, touches every
+  page and requires the measured RAM to grow by at least 96 MB. It runs untagged, so CI exercises it on Linux against
+  RSS, and a Windows host runs it against the working set (it fails against the private working set).
 - **Still unverified on Windows hardware**: CI never compiles the Windows file; it is cross-compiled and vetted for amd64
   and arm64, and the figure has not yet been compared against Task Manager.
 → [Agent-Managed Model Runtime §3.9](cross-cutting/agent-runtime-manager.md#39-the-windows-process-tree-process_tree),

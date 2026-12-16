@@ -19,9 +19,10 @@ import (
 // ram_measurer_other.go.
 //
 // THE METRIC IS THE WORKING SET, the pages the process currently has resident
-// in physical memory -- what Task Manager's "Memory (working set)" column and
-// gopsutil's Windows RSS show, and the same quantity the other platforms'
-// RSS measures. It counts the process's private pages AND the shareable ones,
+// in physical memory -- what the "Working set (memory)" column on Task
+// Manager's Details tab and gopsutil's Windows RSS show, and the same quantity
+// the other platforms' RSS measures. It counts the process's private pages AND
+// the shareable ones,
 // and the shareable ones are the point: Windows classes every page of a
 // mapped file view as shareable, even when this process is the only one that
 // maps the file. llama.cpp and its relatives map the weights (mmap is the
@@ -31,9 +32,10 @@ import (
 //
 // The private working set, which this measurer read before, leaves all of
 // those out: a model whose CPU tensors were faulted in on demand showed the
-// same small figure while its real residency grew by gigabytes, and a Strata
-// job read 7.7 GB while host RAM in use fell by about 11.5 GB at its stop. An
-// under-count is the dangerous direction for host-RAM PLACEMENT (admission
+// same small figure while its real residency grew by gigabytes (a Strata job
+// read 7.7 GB while host RAM in use fell by about 11.5 GB at its stop, a gap
+// that mapped pages are at least part of). An under-count is the dangerous
+// direction for host-RAM PLACEMENT (admission
 // charges a process less than it occupies), so the working set is used and
 // its own caveat accepted: shareable DLL pages (the CUDA/ggml libraries) are
 // counted once per process that maps them, which overstates by roughly the
