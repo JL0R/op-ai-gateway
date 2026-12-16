@@ -493,9 +493,14 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   package path is linked and the staged file dropped afterwards. A blob is written once and
   never opened for writing again; a package path is never truncated. A file of one package
   that appears twice in it links one blob twice. A present blob of the staged file's size is
-  hashed before it is linked (outside the store's lock, so other installs and deletes do not
-  wait for the read; the blob must still be the same file afterwards): a dedup hit costs one
-  read of the file. A present blob whose size or bytes differ from the verified staged file is
+  hashed before it is linked: an install hashes it before it takes the server's install lock
+  (an extract while it prepares, before its commit), so other installs, deletes, extract commits
+  and the adopt pass do not wait for the read, and under the lock only checks that the blob is
+  still the same file (identity, size and modification time); a blob that appeared or changed in
+  between is hashed there. A dedup hit costs one read of the file. A shutdown during that hash
+  leaves the job to resume after the restart (before the lock nothing moved; under it the intent
+  completes the install), never fails it. The recovery of an interrupted install checks its
+  files under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
   damaged: it is replaced by the staged file (logged as a warning) and the package path links
   the replacement, so a package path always holds the bytes its manifest records; packages
   still linking the old inode keep it, and the inventory reports a size mismatch
@@ -504,8 +509,10 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   links this blob" (a rollback reclaims such a blob into staging, the sweep removes it). Before
   its first link the store links a probe file in `.blobs` and requires it to count two links;
   on a volume that accepts the link but reports one link for every file (some FUSE and network
-  mounts) it makes no links at all, logs one warning, and keeps every package path a plain file,
-  as on a volume without hard links. The verdict is kept for the store's lifetime.
+  mounts), or whose probe link count cannot be read, it makes no links at all, logs one warning,
+  and keeps every package path a plain file, as on a volume without hard links. The first probe
+  that decides (no hard links, counts not trusted, counts trusted) is kept for the store's
+  lifetime; only a probe that could not be made at all is repeated at the next placement.
 - **Fallback.** Where a link fails because the filesystem has no hardlinks between the two
   paths (`EXDEV`, `EPERM`, `ENOTSUP`, `EOPNOTSUPP`; on Windows `ERROR_NOT_SAME_DEVICE`,
   `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`, `ERROR_ACCESS_DENIED`) or the blob reached the filesystem's link
@@ -1761,7 +1768,8 @@ already installed there (same coordinates **and** digest) needs nothing, except 
 as a dependency while a delete of one of its dependants (an installed package listing it by key and
 digest) is active on the target: the agent may remove it with that delete, so it counts as absent
 and gets a dependency job (which the agent reports `done` at once while the package is still
-installed); a queued or running copy
+installed; while the document carries that job the agent keeps the package, whichever runs first,
+[§19](#19-installed-packages-and-their-deletion)); a queued or running copy
 of it onto the same target is waited for (no second job); any other gets a copy job of its own,
 created **before** the dependant's in the same request and judged like a direct copy (a
 dependency the target cannot take refuses the dependant with that dependency's reason code, and a
@@ -2004,7 +2012,11 @@ with its last dependant inside the inventory window); the operator's retry then 
 job. The dependencies of a document's new copies are also protected from the moment the
 document is applied, before any delete of the same document runs, until their admission counts
 them as live dependants: a delete of the last installed dependant in the same document never
-auto-removes a package a new copy needs. The scheduler and the report never ask the ledger under the installer's
+auto-removes a package a new copy needs. Likewise a package the current document carries a shared
+copy of (the gateway's dependency job for a package it counts as absent while such a delete is
+active, [§16.1](#161-creating-copies)) is never auto-removed while the document carries it, whichever
+of the delete and the copy's admission runs first, so that copy is answered `done` with the
+installed package. The scheduler and the report never ask the ledger under the installer's
 state lock (the ledger may be writing its file): the job's readiness is cached, computed at
 admission and refreshed outside that lock on every ledger change (committed set or deleting
 mark) and after every document. Under the install lock, right before its `Begin`, the dependencies are
