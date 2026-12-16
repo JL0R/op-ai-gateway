@@ -769,3 +769,78 @@ func TestGitHubRateLimitWaitIsCapped(t *testing.T) {
 		t.Fatalf("report %+v after %d waits", j, waits)
 	}
 }
+
+// TestGitHubRateLimitReasonKeptUntilSlotRetaken: once its rate-limit wait
+// is over, a download that waits for an import slot (another import holds
+// it) still reports queued with github.rate_limited; the reason is cleared
+// only when it holds a slot again.
+func TestGitHubRateLimitReasonKeptUntilSlotRetaken(t *testing.T) {
+	limited := zipOf(t, map[string]string{"a": "1"})
+	other := zipOf(t, map[string]string{"b": "2"})
+	st := newGHStub(t)
+	var mu sync.Mutex
+	calls := 0
+	st.on(ghAPIHost, "/repos/"+ghTestRepo+"/releases/assets/42", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		first := calls == 1
+		mu.Unlock()
+		if first {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r, "https://"+ghAssetHost+"/assets/42?sig=signed", http.StatusFound)
+	})
+	st.on(ghAssetHost, "/assets/42", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(limited))
+	})
+	bStarted, hold := make(chan struct{}), make(chan struct{})
+	var once, release sync.Once
+	unhold := func() { release.Do(func() { close(hold) }) }
+	st.on(ghAPIHost, "/repos/"+ghTestRepo+"/releases/assets/43", func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(bStarted) })
+		<-hold
+		http.Redirect(w, r, "https://"+ghAssetHost+"/assets/43?sig=signed", http.StatusFound)
+	})
+	st.on(ghAssetHost, "/assets/43", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(other))
+	})
+	e := newGHEnv(t, st, func(o *Options) {
+		o.MaxConcurrent = 1
+		o.hooks.retryWait = func(d time.Duration) time.Duration {
+			if d > time.Minute {
+				return 300 * time.Millisecond // the rate-limit wait
+			}
+			return time.Millisecond
+		}
+	})
+	t.Cleanup(unhold) // a failure must not leave the stub's handler blocked
+	a := ghImportSpec("job-gh-a", 42, limited)
+	applyGH(e.s, "e1", []transfer.GitHubImport{a})
+	deadline := time.Now().Add(10 * time.Second)
+	for j, _ := jobReport(e.s, "job-gh-a"); j.ErrorCode != errGitHubRateLimited; j, _ = jobReport(e.s, "job-gh-a") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no rate-limit wait: %+v", j)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	b := ghImportSpec("job-gh-b", 43, other)
+	b.PackageID, b.Version = "spk_b", "b2"
+	applyGH(e.s, "e2", []transfer.GitHubImport{a, b})
+	select {
+	case <-bStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the other import never started")
+	}
+	// The wait is over, but the slot is held by the other import.
+	time.Sleep(600 * time.Millisecond)
+	if j, _ := jobReport(e.s, "job-gh-a"); j.Phase != transfer.PhaseQueued || j.ErrorCode != errGitHubRateLimited {
+		t.Fatalf("report while waiting for a slot after the reset: %+v", j)
+	}
+	unhold()
+	if j := waitPhase(t, e.s, "job-gh-a", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone || j.ErrorCode != "" {
+		t.Fatalf("download after the slot came back: %+v", j)
+	}
+}

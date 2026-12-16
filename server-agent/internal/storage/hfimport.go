@@ -690,7 +690,10 @@ func retryableImportFailure(j *importJob, rf *resumable.File, err error) (*fetch
 
 // waitHFRetry waits d before a retry; false when the job ended first. A
 // free wait (a rate limit until its reset) gives the import slot back, takes
-// one again afterwards and reports the job queued with the reason meanwhile.
+// one again afterwards and reports the job queued with the reason meanwhile:
+// the reason stays until a slot is held again (also while the job waits for
+// one after the reset), so the gateway never counts the job against the
+// server's import cap while it holds no slot.
 func (s *Server) waitHFRetry(j *importJob, d time.Duration, he *fetchError) bool {
 	if h := s.opts.hooks.retryWait; h != nil {
 		d = h(d)
@@ -708,8 +711,10 @@ func (s *Server) waitHFRetry(j *importJob, d time.Duration, he *fetchError) bool
 		return false
 	}
 	if he.free {
+		if !j.slot.acquire(j.ctx) {
+			return false
+		}
 		j.setWaiting(nil)
-		return j.slot.acquire(j.ctx)
 	}
 	return true
 }
