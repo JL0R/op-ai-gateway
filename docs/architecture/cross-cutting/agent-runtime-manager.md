@@ -7928,7 +7928,7 @@ on-disk last-known-good cache read before any gateway contact. It differs in wha
 carries (uploads, Hugging Face requests and imports, deletes, copy grants and a copy target's
 pulls), in having no file mode,
 and in an upward `transfer_report` the agent posts every second while it has state to
-report ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
+report, and empty once a minute otherwise after it applied a document ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
 
 **On-disk cache of the transfer document.** The same sealing pattern covers the one secret
 the transfer-document cache holds, a copy target's `target.copies[].secret`: with an

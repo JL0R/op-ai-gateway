@@ -111,12 +111,10 @@ type Server struct {
 	deleteDoc map[string]struct{}           // delete job ids of the last document
 	lists     map[string]*hfList            // Hugging Face list requests of the document
 	grants    map[string]*copyGrant         // copy grants of the document
-	// extracts holds the outcomes of extract jobs still in the document,
-	// extracting the extracts running in the background and extractDoc the
-	// extract job ids of the last document.
+	// extracts holds the extract outcomes the gateway has not acknowledged
+	// yet, extracting the extracts running in the background.
 	extracts   map[string]transfer.JobReport
 	extracting map[string]struct{}
-	extractDoc map[string]struct{}
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -155,7 +153,6 @@ func New(opts Options) (*Server, error) {
 		grants:     map[string]*copyGrant{},
 		extracts:   map[string]transfer.JobReport{},
 		extracting: map[string]struct{}{},
-		extractDoc: map[string]struct{}{},
 		hashes:     map[hashKey]*hashEntry{},
 		limiter:    newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
 		space:      opts.Reservations,

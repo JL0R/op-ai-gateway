@@ -675,10 +675,15 @@ package's paths (a model) or one archive of the first package's format (a binary
 is checked like an upload's (`409 storage.package_exists`, a `storage_versions` agent for a
 versioned key). A **binary** shared package without a named platform inherits the one every
 package states, and its archive carries a descriptor (`op-package.json`) with that platform and,
-as `library_dirs`, the directories of the extracted files below the archive root, so a dependant
-finds them on its library path ([§18](#18-installed-binaries-the-local-opt-in)); extracted files
-in more than 16 directories, or below the root with no platform to write a descriptor for, are
-refused. Anything else, an unknown package or target included (a package of another server is
+as `library_dirs`, the directories below the archive root of every entry of the first package
+that holds an extracted content (a content at two paths, or empty files sharing one digest,
+count every path), so a dependant finds them on its library path
+([§18](#18-installed-binaries-the-local-opt-in)); the job carries them to the agent, which
+derives its own by the same rule and fails the extract before changing anything when they
+differ. Extracted files in more than 16 directories, in a directory whose name `library_dirs`
+cannot hold, or below the root with no platform to write a descriptor for, are refused. An
+existing **binary** target must hold every extracted file at its root or in one of its own
+descriptor's `library_dirs`, else a dependant could not load it. Anything else, an unknown package or target included (a package of another server is
 answered like an unknown one), is `400 storage.extract_invalid` (the message names the reason);
 an agent without `storage_content_store` is `409 storage.agent_too_old`. A package an active job
 works on is `409 storage.package_busy`, and while the extract runs its packages and its target
@@ -697,9 +702,11 @@ free space reserved first (`extract.no_space`). The agent writes an intent file 
 the layout, swaps every archive and manifest under its install lock, keeps the replaced archives
 until every manifest is written, and releases the old model paths only after that. A failure
 undoes every step (`extract.failed`, the packages unchanged); an undo that fails is tried once
-more at once, and when that fails too the message says so and the agent undoes it at its next
-start. A crash is rolled forward at the next start when every manifest is already new, and
-rolled back otherwise. A package that holds none of the files while the shared package exists is
+more at once, and when that fails too the message says so and the agent completes or undoes it at
+its next start. A crash is rolled forward at the next start when every manifest is already new
+(the completed extract's done outcome is then kept and reported like a timely one), and rolled
+back otherwise. A completed extract keeps its done outcome before it removes its intent, so a
+restart at any step reports it. A package that holds none of the files while the shared package exists is
 a finished extract, so a re-delivered entry reports done again; a package holding some of them
 is refused (`extract.files_missing`). The done result carries `packages[]`, `{id, files[],
 entries?, unpacked_bytes?, descriptor?}` for the new shared package and every package. The
@@ -719,10 +726,19 @@ acknowledges every outcome it has settled. When it failed the job itself while t
 have completed it (the sweeper's `job.agent_silent`, or a withdrawn `storage_content_store`), a
 late done result that matches the job is applied exactly as a timely one would have been: the
 packages get their new files and the dependency (also when an inventory marked them missing
-meanwhile) and the new shared package becomes ready; the job keeps its failed state. Until then
-that shared package counts as possibly on disk: an upload of its key does not replace it, and
-its delete goes through the agent. A late result that does not match the job (or whose shared
-package was deleted meanwhile) is logged and left alone.
+meanwhile) and the new shared package becomes ready; the job keeps its failed state. This holds
+too for a done outcome whose report read the job running just before the sweeper failed it.
+Until then that shared package counts as possibly on disk: an upload of its key does not replace
+it, and its delete goes through the agent. A delete of that shared package or of one of the
+packages is refused (`409 storage.package_busy`) until the storage server has sent a transfer
+report whose ingest began after the failure and that does not report the job running (the agent
+reports an extract it still runs as `installing`, also after its job left the document): such a
+report carries any outcome the agent kept, which is settled first. The gateway keeps this in
+memory; after a restart every such extract holds its packages until the server's first report.
+An agent with nothing to report still sends an empty report once a minute
+([§8](#8-the-transfer-document-and-reports)), so the wait ends. A late result that does not match
+the job, whose shared package was deleted meanwhile, or one of whose packages is neither ready
+nor missing (being deleted, say) is logged and left alone.
 
 **Suggestions.** Every package in the catalog answer carries `shared_suggestions: [{shared_id,
 files}]`: the ready shared packages of the same server and kind (and, when both state one, the
@@ -798,7 +814,7 @@ when not empty):
 | `hf_imports` | `{job_id, package, repo, commit, files[]}`: one import; each file `{path, rel_path, size, lfs_sha256?, blob_id?}` |
 | `deletes` | `{job_id, package_id}`: a package to remove |
 | `grants` | `{job_id, package_id, files[], requester_addrs[], secret_sha256, expires_at}`: a running copy the storage listener serves ([§16](#16-copy-jobs)); `files` is the gateway manifest (`rel_path`, `size`, `sha256`) and only the secret's hash travels |
-| `extracts` | `{job_id, shared, existing?, packages[], files[]}`: an extract into the shared package `shared` (a package spec with its planned files; `existing: true` when it is already ready), `packages` the package ids and `files` the extracted SHA-256 ([§7.2](#72-compare-and-extract)) |
+| `extracts` | `{job_id, shared, existing?, packages[], files[], library_dirs?}`: an extract into the shared package `shared` (a package spec with its planned files; `existing: true` when it is already ready), `packages` the package ids, `files` the extracted SHA-256 and `library_dirs` the planned library directories of a new binary shared package's descriptor ([§7.2](#72-compare-and-extract)) |
 | `extract_acks` | job ids, sorted: finished extracts whose outcome the gateway has settled; the agent stops reporting them ([§7.2](#72-compare-and-extract)) |
 
 `target` is present only for an agent that declared `storage_target` and holds
@@ -848,7 +864,10 @@ storage agent carry only a hash and are cached as they are.
 
 **The report** goes upward as the WebSocket frame `transfer_report` or, for a POST
 transport, `POST /api/agent/v1/transfer-report`, the same payload: `{jobs[],
-hf_lists?[]}`. The agent posts it every second while it has anything to say. Each
+hf_lists?[]}`. The agent posts it every second while it has anything to say, and, once it has
+applied a document, an empty report (`{"jobs":[]}`) when it has said nothing for a minute, so
+the gateway learns that it holds no outcome of a job the gateway finished
+([§7.2](#72-compare-and-extract)). Each
 `jobs[]` entry is `{job_id, phase, bytes_done, bytes_total, rate_bps,
 current_file?, error_code?, error_message?, result?, script_log?}`; the phases are `queued`,
 `transferring`, `verifying`, `extracting`, `installing`, `scripting` (an install script runs at
@@ -2564,7 +2583,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
 | `storage.agent_too_old` (409) | `uploads`, `hf/imports`, `extract` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)). On `extract` also a storage agent without `storage_content_store` (the message says so) ([§7.2](#72-compare-and-extract)) |
 | `storage.agent_too_old` | job error (gateway, `storage_extract`) | The storage agent withdrew `storage_content_store` while the extract ran ([§7.2](#72-compare-and-extract)) |
-| `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and runs at the agent's next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
+| `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and the agent completes or undoes the extract at its next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |

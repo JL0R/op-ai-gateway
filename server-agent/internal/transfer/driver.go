@@ -9,8 +9,16 @@ import (
 	"log/slog"
 	"op-ai-server-agent/internal/gwapi"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
+
+// reportHeartbeat is how long a driver that applied a document goes without
+// a report before it sends an empty one: the gateway then learns that the
+// agent holds no outcome of a job the gateway already finished (a delete
+// waiting on a late extract result goes ahead).
+var reportHeartbeat = time.Minute
 
 // Driver is the agent's one transfer-document object: Sync loads the desired
 // document (a pushed one, else over HTTP) and applies it to every consumer;
@@ -21,14 +29,18 @@ type Driver struct {
 	consumers []Consumer
 
 	syncMu  sync.Mutex
-	applied bool // the held document has reached the consumers at least once
+	applied atomic.Bool // the held document has reached the consumers at least once (read by Report without syncMu)
+
+	now        func() time.Time
+	reportMu   sync.Mutex
+	reportedAt time.Time // when Report last returned a report
 }
 
 // NewDriver builds a Driver. gate says whether the gateway declares
 // GatewayFeature; while it does not, Sync fetches and applies nothing. A nil
 // gate never opens.
 func NewDriver(src *GatewaySource, gate func(context.Context) bool, consumers ...Consumer) *Driver {
-	return &Driver{src: src, gate: gate, consumers: consumers}
+	return &Driver{src: src, gate: gate, consumers: consumers, now: time.Now}
 }
 
 // Sync reconciles once. pushed, when non-empty, is a WS-delivered document
@@ -70,13 +82,13 @@ func (d *Driver) Sync(ctx context.Context, pushed json.RawMessage) {
 		// first Apply as authoritative could discard in-progress work.
 		return
 	}
-	if !changed && d.applied {
+	if !changed && d.applied.Load() {
 		return
 	}
 	for _, c := range d.consumers {
 		c.Apply(doc)
 	}
-	d.applied = true
+	d.applied.Store(true)
 }
 
 // Applied reports whether any document has been applied to the consumers.
@@ -86,16 +98,37 @@ func (d *Driver) Applied() bool {
 	}
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
-	return d.applied
+	return d.applied.Load()
 }
 
 // Report merges every consumer's report and marshals it; false when it is
-// empty. The consumers' mirror lists are concatenated into one mirror part,
-// present only when one of them holds an entry.
+// empty, unless a document was applied and no report went out for
+// reportHeartbeat (then the empty report is returned). The consumers'
+// mirror lists are concatenated into one mirror part, present only when one
+// of them holds an entry.
 func (d *Driver) Report() (json.RawMessage, bool) {
 	if d == nil {
 		return nil, false
 	}
+	raw, ok := d.merged()
+	d.reportMu.Lock()
+	defer d.reportMu.Unlock()
+	now := d.now()
+	if !ok && (!d.applied.Load() || now.Sub(d.reportedAt) < reportHeartbeat) {
+		return nil, false
+	}
+	if !ok {
+		var err error
+		if raw, err = marshalReport(Report{Jobs: []JobReport{}}); err != nil {
+			return nil, false
+		}
+	}
+	d.reportedAt = now
+	return raw, true
+}
+
+// merged is the consumers' merged report, false when it is empty.
+func (d *Driver) merged() (json.RawMessage, bool) {
 	merged := Report{Jobs: []JobReport{}}
 	var mirror MirrorReport
 	for _, c := range d.consumers {

@@ -3147,8 +3147,10 @@ paths:
         removed at once; any other removable package becomes deleting behind a
         storage_delete job the agent carries out. 403 storage.manage_forbidden
         for a viewer, 404 storage.package_not_found, 409 storage.package_busy
-        while a job runs on the package, 409 storage.package_in_use for a
-        shared package other packages still depend on.
+        while a job runs on the package (or a late result of an extract the
+        gateway failed may still change it, until the storage server reports
+        after the failure), 409 storage.package_in_use for a shared package
+        other packages still depend on.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

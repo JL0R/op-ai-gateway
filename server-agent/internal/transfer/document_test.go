@@ -429,6 +429,10 @@ func TestExtractWire(t *testing.T) {
 	if want := `{"id":"spk_s","files":[],"descriptor":{"platform":"linux-x86_64"}}`; string(raw) != want {
 		t.Fatalf("shared result = %s, want %s", raw, want)
 	}
+	planned, err := parseDocument([]byte(`{"etag":"p","storage":{"extracts":[{"job_id":"sjb_y","shared":{"id":"spk_t","kind":"binary"},"packages":["spk_a"],"files":["aa"],"library_dirs":["build/bin","lib"]}]}}`))
+	if err != nil || planned.Storage == nil || len(planned.Storage.Extracts) != 1 || strings.Join(planned.Storage.Extracts[0].LibraryDirs, ",") != "build/bin,lib" {
+		t.Fatalf("planned library dirs = %+v, %v", planned.Storage, err)
+	}
 	acked, err := parseDocument([]byte(`{"etag":"a","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],"extract_acks":["sjb_x"]}}`))
 	if err != nil || acked.Storage == nil || len(acked.Storage.ExtractAcks) != 1 || acked.Storage.ExtractAcks[0] != "sjb_x" {
 		t.Fatalf("acks = %+v, %v", acked.Storage, err)

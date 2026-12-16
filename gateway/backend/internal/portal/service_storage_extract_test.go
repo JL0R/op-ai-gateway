@@ -72,6 +72,12 @@ func (f extractFixture) job(id string) routing.StorageJob {
 // extracted files (models).
 func (f extractFixture) agentDone(jobID string) {
 	f.e.t.Helper()
+	f.report(jobID, AgentTransferJobReport{JobID: jobID, Phase: transferPhaseDone, Result: f.doneResult(jobID)})
+}
+
+// doneResult is the result agentDone reports.
+func (f extractFixture) doneResult(jobID string) *AgentTransferJobResult {
+	f.e.t.Helper()
 	job := f.job(jobID)
 	snap := f.snapshot(job)
 	res := &AgentTransferJobResult{}
@@ -87,7 +93,7 @@ func (f extractFixture) agentDone(jobID string) {
 		}
 		res.Packages = append(res.Packages, r)
 	}
-	f.report(jobID, AgentTransferJobReport{JobID: jobID, Phase: transferPhaseDone, Result: res})
+	return res
 }
 
 func (f extractFixture) report(jobID string, jr AgentTransferJobReport) {
@@ -605,7 +611,8 @@ func TestExtractAcknowledgesEveryOutcome(t *testing.T) {
 
 // TestExtractSweptSharedKeepsItsName: a new shared package failed by the
 // sweeper may be on disk (the agent may have completed the extract), so an
-// upload of its key does not replace it and a delete goes through the agent.
+// upload of its key does not replace it and a delete goes through the agent
+// (once the agent has reported since, TestExtractDeleteWaitsForTheLateResult).
 func TestExtractSweptSharedKeepsItsName(t *testing.T) {
 	f := newExtractFixture(t)
 	f.twoQwens()
@@ -622,6 +629,7 @@ func TestExtractSweptSharedKeepsItsName(t *testing.T) {
 	if _, err := f.e.svc.replaceableFailedPackage(f.e.ctx, pkgs, same); !errors.Is(err, routing.ErrStoragePackageExists) {
 		t.Fatalf("an upload of the swept shared package's key: %v, want package_exists", err)
 	}
+	f.emptyReport()
 	del, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, dto.PackageID)
 	if err != nil {
 		t.Fatal(err)
@@ -666,5 +674,198 @@ func TestExtractAnswersAForeignPackageAsUnknown(t *testing.T) {
 	_, unknown := f.extract(ExtractRequest{PackageIDs: []string{"spk_bf", "spk_none"}, Files: []string{hashOf("9")}, New: newProj()})
 	if foreign == nil || unknown == nil || foreign.Error() != unknown.Error() {
 		t.Fatalf("foreign %v, unknown %v: want the same answer", foreign, unknown)
+	}
+}
+
+// emptyReport ingests a transfer report without any entry: the agent holds
+// no outcome.
+func (f extractFixture) emptyReport() {
+	f.e.t.Helper()
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{}); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// emptySHA256 is the SHA-256 of an empty file.
+const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// TestExtractPlansLibraryDirsFromEveryEntry: an extracted content the first
+// package holds at two paths, and two empty files sharing one digest, put
+// every directory holding one of them into the plan the agent gets, the
+// same directories its descriptor lists; that result is accepted.
+func TestExtractPlansLibraryDirsFromEveryEntry(t *testing.T) {
+	f := newExtractFixture(t)
+	common := `{"path":"build/bin/libcudart.so","size":9,"sha256":"` + hashOf("7") + `"},{"path":"lib/libcudart.so","size":9,"sha256":"` + hashOf("7") + `"},` +
+		`{"path":"a/empty","size":0,"sha256":"` + emptySHA256 + `"},{"path":"b/empty","size":0,"sha256":"` + emptySHA256 + `"}`
+	f.libBinaries(func(p *routing.StoragePackage) {
+		p.EntriesJSON = `[{"path":"build/bin/llama-server","size":5,"sha256":"` + hashOf(p.ID[len(p.ID)-1:]) + `"},` + common + `]`
+	})
+	req := cudartRequest()
+	req.Files = []string{hashOf("7"), emptySHA256}
+	dto, err := f.extract(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a", "b", "build/bin", "lib"}
+	doc, err := f.e.svc.AgentTransferDocument(f.e.ctx, f.st.ID)
+	if err != nil || len(doc.Storage.Extracts) != 1 || !slices.Equal(doc.Storage.Extracts[0].LibraryDirs, want) {
+		t.Fatalf("document extracts = %+v, %v, want library_dirs %v", doc.Storage.Extracts, err, want)
+	}
+	res := &AgentTransferJobResult{Packages: []AgentPackageResultDTO{{
+		ID: dto.PackageID, Files: []AgentFileSpecDTO{{RelPath: "12/linux-x86_64/_.zip", Size: 50, SHA256: hashOf("c")}},
+		Entries:       []byte(`[` + common + `,{"path":"op-package.json","size":60,"sha256":"` + hashOf("d") + `"}]`),
+		UnpackedBytes: 78, Descriptor: []byte(`{"platform":"linux-x86_64","library_dirs":["a","b","build/bin","lib"]}`),
+	}}}
+	for _, id := range []string{"spk_b1", "spk_b2"} {
+		res.Packages = append(res.Packages, AgentPackageResultDTO{
+			ID: id, Files: []AgentFileSpecDTO{{RelPath: id + ".zip", Size: 60, SHA256: hashOf("e")}},
+			Entries: []byte(`[{"path":"build/bin/llama-server","size":5,"sha256":"` + hashOf(id[len(id)-1:]) + `"}]`), UnpackedBytes: 5,
+		})
+	}
+	f.report(dto.ID, AgentTransferJobReport{JobID: dto.ID, Phase: transferPhaseDone, Result: res})
+	if j := f.job(dto.ID); j.State != routing.StorageJobDone {
+		t.Fatalf("job = %+v, want the result accepted", j)
+	}
+}
+
+// TestExtractRefusesALibraryDirectoryADescriptorCannotList: a directory of
+// the extracted files that library_dirs cannot name (the agent would fail on
+// it) is refused before any job exists.
+func TestExtractRefusesALibraryDirectoryADescriptorCannotList(t *testing.T) {
+	f := newExtractFixture(t)
+	f.libBinaries(func(p *routing.StoragePackage) {
+		p.EntriesJSON = `[{"path":"build/bin/llama-server","size":5,"sha256":"` + hashOf(p.ID[len(p.ID)-1:]) + `"},{"path":"lib+cuda/libcudart.so","size":9,"sha256":"` + hashOf("7") + `"}]`
+	})
+	if _, err := f.extract(cudartRequest()); !errors.Is(err, ErrStorageExtractInvalid) || !strings.Contains(err.Error(), "library director") {
+		t.Fatalf("err = %v, want a refusal naming the library directory", err)
+	}
+	if jobs := f.jobsOn(f.st.ID); len(jobs) != 0 {
+		t.Fatalf("a refused extract created jobs: %+v", jobs)
+	}
+}
+
+// TestExtractDeleteWaitsForTheLateResult: after the sweeper failed an
+// extract, its new shared package and its packages cannot be deleted until
+// the storage server has reported after the failure without the job still
+// running (a done outcome it kept would have been settled first), also
+// after a gateway restart forgot every report.
+func TestExtractDeleteWaitsForTheLateResult(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	dto, err := f.extract(ExtractRequest{PackageIDs: []string{"spk_bf", "spk_q8"}, Files: []string{hashOf("9")}, New: newProj()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.emptyReport() // before the failure: says nothing about it
+	f.sweep()
+	refused := func(when string) {
+		t.Helper()
+		for _, id := range []string{dto.PackageID, "spk_bf", "spk_q8"} {
+			if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, id); !errors.Is(err, ErrStoragePackageBusy) {
+				t.Fatalf("%s: delete %s = %v, want busy", when, id, err)
+			}
+		}
+	}
+	refused("before any report")
+	f.report(dto.ID, AgentTransferJobReport{JobID: dto.ID, Phase: "installing"})
+	refused("while the agent still runs it")
+	f.e.svc.storage.mu.Lock()
+	f.e.svc.storage.lateExtracts, f.e.svc.storage.transferReports = nil, nil
+	f.e.svc.storage.mu.Unlock()
+	refused("after a restart")
+	f.emptyReport()
+	del, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, dto.PackageID)
+	if err != nil || del.State != routing.StorageJobRunning {
+		t.Fatalf("delete of the shared package after the report = %+v, %v", del, err)
+	}
+	if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, "spk_bf"); err != nil {
+		t.Fatalf("delete of a package after the report: %v", err)
+	}
+}
+
+// TestExtractDoneRacingTheSweeperRepairs: the report read the job running,
+// the sweeper failed it before the outcome took the catalog lock; the done
+// result still settles the catalog.
+func TestExtractDoneRacingTheSweeperRepairs(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	dto, err := f.extract(ExtractRequest{PackageIDs: []string{"spk_bf", "spk_q8"}, Files: []string{hashOf("9")}, New: newProj()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := f.job(dto.ID)
+	res := f.doneResult(dto.ID)
+	f.sweep()
+	if err := f.e.svc.recordExtractOutcome(f.e.ctx, running, storageOutcome{State: routing.StorageJobDone, Result: res}); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.pkg(dto.PackageID); p.State != routing.StoragePackageReady {
+		t.Fatalf("shared = %+v, want the late result applied", p)
+	}
+	if p := f.pkg("spk_q8"); len(p.Files) != 1 || !slices.Equal(p.Deps, []string{dto.PackageID}) {
+		t.Fatalf("spk_q8 = %+v", p)
+	}
+}
+
+// TestExtractLateDoneLeavesADeletingPackage: a late result is not applied
+// when one of the extract's packages is no longer ready or missing (here
+// deleting): nothing changes, and the outcome is still acknowledged.
+func TestExtractLateDoneLeavesADeletingPackage(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	dto, err := f.extract(ExtractRequest{PackageIDs: []string{"spk_bf", "spk_q8"}, Files: []string{hashOf("9")}, New: newProj()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sweep()
+	if err := f.e.routes.SetStoragePackageState(f.e.ctx, "spk_bf", routing.StoragePackageDeleting, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.agentDone(dto.ID)
+	if p := f.pkg("spk_bf"); p.State != routing.StoragePackageDeleting || len(p.Files) != 2 {
+		t.Fatalf("spk_bf = %+v, want it left deleting", p)
+	}
+	if p := f.pkg("spk_q8"); len(p.Files) != 2 || len(p.Deps) != 0 {
+		t.Fatalf("spk_q8 changed: %+v", p)
+	}
+	if p := f.pkg(dto.PackageID); p.State != routing.StoragePackageFailed {
+		t.Fatalf("shared = %+v", p)
+	}
+	if got := f.acks(); !slices.Equal(got, []string{dto.ID}) {
+		t.Fatalf("acks = %v", got)
+	}
+}
+
+// TestExtractIntoExistingBinaryNeedsItsLibraryPath: an existing binary
+// shared package must hold the extracted files at its root or in one of its
+// descriptor's library directories, else dependants could not load them.
+func TestExtractIntoExistingBinaryNeedsItsLibraryPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, desc string
+		ok         bool
+	}{
+		{"no descriptor", "", false},
+		{"other library dir", `{"platform":"linux-x86_64","library_dirs":["lib"]}`, false},
+		{"its library dir", `{"platform":"linux-x86_64","library_dirs":["build/bin"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExtractFixture(t)
+			f.libBinaries(nil)
+			f.mk("spk_rt", func(p *routing.StoragePackage) {
+				p.Kind, p.Category, p.ArchiveFormat, p.Platform, p.Name, p.Version = routing.StorageKindBinary, "", routing.StorageArchiveZip, "linux-x86_64", "cudart", "12"
+				p.Shared, p.DescriptorJSON = true, tc.desc
+				p.EntriesJSON = `[{"path":"build/bin/libcudart.so","size":9,"sha256":"` + hashOf("7") + `"}]`
+				p.Files = []routing.StoragePackageFile{{RelPath: "12/linux-x86_64/_.zip", Size: 50, SHA256: hashOf("c")}}
+			})
+			req := cudartRequest()
+			req.New, req.ExistingSharedID = nil, "spk_rt"
+			_, err := f.extract(req)
+			if tc.ok != (err == nil) {
+				t.Fatalf("err = %v, want ok %v", err, tc.ok)
+			}
+			if !tc.ok && (!errors.Is(err, ErrStorageExtractInvalid) || !strings.Contains(err.Error(), "library")) {
+				t.Fatalf("err = %v, want a refusal naming the library path", err)
+			}
+		})
 	}
 }

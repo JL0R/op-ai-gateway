@@ -393,7 +393,29 @@ func (s *Service) loadExtractTarget(ctx context.Context, serverID, id string, in
 			return routing.StoragePackage{}, storageExtractInvalid("an existing shared package must already hold every extracted file")
 		}
 	}
+	if dir := uncoveredLibraryDir(t, in.files); dir != "" {
+		return routing.StoragePackage{}, storageExtractInvalid("the existing shared package holds an extracted file in %s, which is neither its root nor one of its library directories", dir)
+	}
 	return t, nil
+}
+
+// uncoveredLibraryDir is a directory where a binary shared package holds
+// one of files that a dependant's library path does not reach (neither the
+// root nor one of its descriptor's library_dirs), or "".
+func uncoveredLibraryDir(t routing.StoragePackage, files []string) string {
+	if t.Kind != routing.StorageKindBinary {
+		return ""
+	}
+	var libs []string
+	if d, err := parseStorageDescriptor([]byte(t.DescriptorJSON)); t.DescriptorJSON != "" && err == nil {
+		libs = d.LibraryDirs
+	}
+	for _, c := range storageContents(t) {
+		if dir := path.Dir(c.path); dir != "." && slices.Contains(files, c.sha256) && !slices.Contains(libs, dir) {
+			return dir
+		}
+	}
+	return ""
 }
 
 // newExtractShared validates the new shared package's coordinates and
@@ -452,18 +474,21 @@ func commonPlatform(pkgs []routing.StoragePackage) string {
 }
 
 // sharedLibraryDirs are the library_dirs of a new binary shared package's
-// descriptor: the distinct directories of the extracted files below the
-// archive root (the root is always on a dependant's library path), sorted.
-// More than a descriptor may list, or any without a platform to write a
-// descriptor for, is refused. A model gets none.
+// descriptor, by the agent's rule (pkgfmt.LibraryDirs over the entries it
+// keeps): the distinct directories below the archive root (the root is
+// always on a dependant's library path) of every entry of the first package
+// whose content is extracted, a content held at two paths counting both,
+// sorted. The agent gets them with the job and refuses the extract before
+// changing anything when its own differ. More than a descriptor may list, a
+// directory name library_dirs cannot hold, or any without a platform to
+// write a descriptor for, is refused. A model gets none.
 func sharedLibraryDirs(pkg routing.StoragePackage, in extractInput) ([]string, error) {
 	if pkg.Kind != routing.StorageKindBinary {
 		return nil, nil
 	}
-	first := in.pkgs[0].ID
 	set := map[string]bool{}
-	for _, f := range in.files {
-		if d := path.Dir(in.common[f].Paths[first]); d != "." {
+	for _, c := range storageContents(in.pkgs[0]) {
+		if d := path.Dir(c.path); d != "." && slices.Contains(in.files, c.sha256) {
 			set[d] = true
 		}
 	}
@@ -471,6 +496,8 @@ func sharedLibraryDirs(pkg routing.StoragePackage, in extractInput) ([]string, e
 	switch {
 	case len(dirs) > maxDescriptorLibraryDirs:
 		return nil, storageExtractInvalid("the extracted files lie in more than %d directories, more than a descriptor may list as library directories", maxDescriptorLibraryDirs)
+	case !validLibraryDirs(dirs):
+		return nil, storageExtractInvalid("a directory of the extracted files is no valid library directory name for a descriptor")
 	case len(dirs) > 0 && pkg.Platform == "":
 		return nil, storageExtractInvalid("the extracted files lie below the archive root: name a platform for the shared package, so its descriptor can list their directories")
 	}
@@ -580,6 +607,7 @@ func (s *Service) addExtractSectionJob(ctx context.Context, sec *AgentStorageSec
 	sec.Extracts = append(sec.Extracts, AgentExtractDTO{
 		JobID: job.ID, Shared: shared, Existing: snap.ExtractExisting,
 		Packages: slices.Clone(snap.ExtractPackages), Files: slices.Clone(snap.ExtractFiles),
+		LibraryDirs: slices.Clone(snap.ExtractLibraryDirs),
 	})
 	return nil
 }
@@ -596,6 +624,12 @@ func (s *Service) recordExtractOutcome(ctx context.Context, job routing.StorageJ
 	if err == nil {
 		err = s.finishStorageJobStore(ctx, job, out)
 	}
+	if failed := job; err == nil {
+		failed.State, failed.ErrorCode = out.State, out.ErrorCode
+		if lateExtractRepairable(failed) {
+			s.noteLateExtract(job.SourceServerID, job.ID)
+		}
+	}
 	s.storage.catalogMu.Unlock()
 	if err != nil {
 		return err
@@ -604,6 +638,10 @@ func (s *Service) recordExtractOutcome(ctx context.Context, job routing.StorageJ
 	return nil
 }
 
+// settleExtractLocked settles a running extract's outcome. A job finished
+// meanwhile (the sweeper may have failed it after the report read it
+// running) takes a done outcome the late way (repairLateExtractLocked), as a
+// report arriving after the failure would.
 func (s *Service) settleExtractLocked(ctx context.Context, job routing.StorageJob, out *storageOutcome) error {
 	cur, err := s.routes.StorageJob(ctx, job.ID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -613,6 +651,9 @@ func (s *Service) settleExtractLocked(ctx context.Context, job routing.StorageJo
 		return err
 	}
 	if routing.IsTerminalStorageJobState(cur.State) {
+		if out.State == routing.StorageJobDone {
+			return s.repairLateExtractLocked(ctx, job.ID, out.Result)
+		}
 		return nil
 	}
 	snap, ok := parseStorageSnapshot(job)
@@ -972,9 +1013,10 @@ func lateExtractRepairable(job routing.StorageJob) bool {
 
 // repairLateExtractLocked applies a late done result (settleLateExtract)
 // when the catalog still matches the job: the new shared package failed or
-// already repaired, an existing one still a ready shared package, and the
-// result consistent with the packages (extractResultMismatch). Anything
-// else is logged and left alone. Call with catalogMu held.
+// already repaired, an existing one still a ready shared package, every
+// package ready or missing (none being deleted), and the result consistent
+// with the packages (extractResultMismatch). Anything else is logged and
+// left alone. Call with catalogMu held.
 func (s *Service) repairLateExtractLocked(ctx context.Context, jobID string, res *AgentTransferJobResult) error {
 	cur, err := s.routes.StorageJob(ctx, jobID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -987,12 +1029,21 @@ func (s *Service) repairLateExtractLocked(ctx context.Context, jobID string, res
 	if !ok {
 		return nil
 	}
-	if ok, err := s.lateExtractTargetFits(ctx, snap); err != nil || !ok {
+	fits, err := s.lateExtractTargetFits(ctx, snap)
+	if err != nil {
 		return err
+	}
+	if !fits {
+		slog.Warn("storage extract: the shared package of a late result can no longer take it; left alone", "job_id", jobID)
+		return nil
 	}
 	pkgs, err := s.extractPackagesByID(ctx, snap.ExtractPackages)
 	if err != nil {
 		return err
+	}
+	if id := unsettledExtractPackage(pkgs); id != "" {
+		slog.Warn("storage extract: a package of a late result is neither ready nor missing; left alone", "job_id", jobID, "package_id", id)
+		return nil
 	}
 	if msg := extractResultMismatch(snap, pkgs, res); msg != "" {
 		slog.Warn("storage extract: a late result does not match the job; left alone", "job_id", jobID, "reason", msg)
@@ -1003,6 +1054,17 @@ func (s *Service) repairLateExtractLocked(ctx context.Context, jobID string, res
 	}
 	slog.Info("storage extract: settled the late result of a failed extract", "job_id", jobID)
 	return nil
+}
+
+// unsettledExtractPackage is the id of a package a late result may not
+// change (one that is neither ready nor missing, e.g. being deleted), or "".
+func unsettledExtractPackage(pkgs map[string]routing.StoragePackage) string {
+	for _, id := range slices.Sorted(maps.Keys(pkgs)) {
+		if st := pkgs[id].State; st != routing.StoragePackageReady && st != routing.StoragePackageMissing {
+			return id
+		}
+	}
+	return ""
 }
 
 // lateExtractTargetFits reports whether a late extract's shared package can
@@ -1020,6 +1082,105 @@ func (s *Service) lateExtractTargetFits(ctx context.Context, snap StorageJobSnap
 		return sh.State == routing.StoragePackageReady && sh.Shared, nil
 	}
 	return sh.State == routing.StoragePackageReady || (sh.State == routing.StoragePackageFailed && storagePackageFilesOnDisk(sh)), nil
+}
+
+// noteLateExtract records that the gateway failed an extract itself
+// (lateExtractRepairable) while its agent may still report a done outcome:
+// until the server reports after it, a delete of the extract's packages is
+// refused (lateExtractHolds).
+func (s *Service) noteLateExtract(serverID, jobID string) {
+	at := s.clock().UTC()
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if s.storage.lateExtracts == nil {
+		s.storage.lateExtracts = map[string]map[string]time.Time{}
+	}
+	if s.storage.lateExtracts[serverID] == nil {
+		s.storage.lateExtracts[serverID] = map[string]time.Time{}
+	}
+	s.storage.lateExtracts[serverID][jobID] = at
+}
+
+// markTransferReport records a transfer report of serverID ingested without
+// error whose ingest began at at, with the jobs it reported in a phase that
+// is not terminal. A late extract noted before at and not among them is
+// settled (its outcome, had the agent kept one, was in the report and
+// settled first) and forgotten. A report that began before the newest
+// recorded one changes nothing.
+func (s *Service) markTransferReport(serverID string, at time.Time, running map[string]struct{}) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if cur, ok := s.storage.transferReports[serverID]; ok && !at.After(cur.at) {
+		return
+	}
+	if s.storage.transferReports == nil {
+		s.storage.transferReports = map[string]transferReportMark{}
+	}
+	s.storage.transferReports[serverID] = transferReportMark{at: at, running: running}
+	for id, noted := range s.storage.lateExtracts[serverID] {
+		if _, still := running[id]; !still && noted.Before(at) {
+			delete(s.storage.lateExtracts[serverID], id)
+		}
+	}
+	if len(s.storage.lateExtracts[serverID]) == 0 {
+		delete(s.storage.lateExtracts, serverID)
+	}
+}
+
+// lateExtractHolds reports whether a late extract result may still change
+// pkg: an extract the gateway failed itself (lateExtractRepairable) that
+// works on pkg (as its shared package or one of its packages) and that no
+// report of the server has settled yet (unsettledLateExtracts). Deleting
+// pkg then could destroy the only copy of the extracted files, or leave the
+// result nothing to apply to.
+func (s *Service) lateExtractHolds(ctx context.Context, pkg routing.StoragePackage) (bool, error) {
+	ids, known := s.unsettledLateExtracts(pkg.ServerID)
+	var jobs []routing.StorageJob
+	if !known {
+		all, err := s.routes.StorageJobsBySource(ctx, pkg.ServerID, false, 0)
+		if err != nil {
+			return false, err
+		}
+		jobs = all
+	}
+	for _, id := range ids {
+		j, err := s.routes.StorageJob(ctx, id)
+		if errors.Is(err, routing.ErrStorageJobNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		jobs = append(jobs, j)
+	}
+	for _, j := range jobs {
+		if lateExtractRepairable(j) && slices.Contains(storageJobPackageIDs(j), pkg.ID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// unsettledLateExtracts lists the late extracts of serverID no report has
+// settled: noted at or after the newest report's ingest began, or reported
+// running by it (any job it reported in a phase that is not terminal).
+// known is false when no report arrived since this process started: every
+// late extract of the server then counts, the memory of earlier ones being
+// gone.
+func (s *Service) unsettledLateExtracts(serverID string) ([]string, bool) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	mark, known := s.storage.transferReports[serverID]
+	set := map[string]struct{}{}
+	for id, noted := range s.storage.lateExtracts[serverID] {
+		if !known || !noted.Before(mark.at) {
+			set[id] = struct{}{}
+		}
+	}
+	for id := range mark.running {
+		set[id] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(set)), known
 }
 
 // ackExtract adds a settled extract to its server's acknowledgements and

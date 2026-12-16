@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -96,6 +97,43 @@ func TestTransferDriverMergesReports(t *testing.T) {
 	empty := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), nil, &fakeConsumer{})
 	if _, ok := empty.Report(); ok {
 		t.Fatal("empty report must be false")
+	}
+}
+
+// TestTransferDriverSendsAnEmptyReportAsAHeartbeat: a driver that applied a
+// document and has nothing to report still reports, empty, once every
+// reportHeartbeat after its last report, so the gateway learns that the
+// agent holds no outcome of a job it already finished; before any document
+// it stays silent.
+func TestTransferDriverSendsAnEmptyReportAsAHeartbeat(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := &fakeConsumer{}
+	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true }, c)
+	d.now = func() time.Time { return now }
+	if _, ok := d.Report(); ok {
+		t.Fatal("a driver that applied no document reports")
+	}
+	d.Sync(context.Background(), json.RawMessage(docV1))
+	raw, ok := d.Report()
+	var got Report
+	if !ok || json.Unmarshal(raw, &got) != nil || len(got.Jobs) != 0 || got.Jobs == nil {
+		t.Fatalf("heartbeat = %s %v, want an empty report", raw, ok)
+	}
+	if _, ok := d.Report(); ok {
+		t.Fatal("a second empty report within the heartbeat")
+	}
+	now = now.Add(reportHeartbeat)
+	if _, ok := d.Report(); !ok {
+		t.Fatal("no empty report once the heartbeat elapsed")
+	}
+	c.report = Report{Jobs: []JobReport{{JobID: "a", Phase: PhaseDone}}}
+	if _, ok := d.Report(); !ok {
+		t.Fatal("a report with a job is not sent")
+	}
+	c.report = Report{}
+	now = now.Add(reportHeartbeat - time.Second)
+	if _, ok := d.Report(); ok {
+		t.Fatal("the heartbeat does not count from the last report")
 	}
 }
 

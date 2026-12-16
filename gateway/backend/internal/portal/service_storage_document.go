@@ -204,11 +204,12 @@ type AgentStorageSectionDTO struct {
 // file; otherwise Shared is created (a model's files name each content's
 // rel_path, size and SHA-256; a binary's single file its archive's rel_path).
 type AgentExtractDTO struct {
-	JobID    string              `json:"job_id"`
-	Shared   AgentPackageSpecDTO `json:"shared"`
-	Existing bool                `json:"existing,omitempty"`
-	Packages []string            `json:"packages"`
-	Files    []string            `json:"files"`
+	JobID       string              `json:"job_id"`
+	Shared      AgentPackageSpecDTO `json:"shared"`
+	Existing    bool                `json:"existing,omitempty"`
+	Packages    []string            `json:"packages"`
+	Files       []string            `json:"files"`
+	LibraryDirs []string            `json:"library_dirs,omitempty"`
 }
 
 // AgentCopyGrantDTO lets one copy job read a package's files from a storage
@@ -548,6 +549,22 @@ type storageRuntime struct {
 	// Memory only: after a restart the agent's repeated report is
 	// acknowledged again. Guarded by mu.
 	extractAcks map[string]map[string]struct{}
+	// lateExtracts are, per server, the extracts this process failed itself
+	// (lateExtractRepairable) by job id, with the time they were noted, and
+	// transferReports the newest transfer report of each server ingested
+	// without error: a delete of a late extract's packages waits until a
+	// report settles it (lateExtractHolds). Memory only: after a restart
+	// every late extract counts until the server's first report. Guarded by
+	// mu.
+	lateExtracts    map[string]map[string]time.Time
+	transferReports map[string]transferReportMark
+}
+
+// transferReportMark is a transfer report ingested without error: when its
+// ingest began and the jobs it reported in a phase that is not terminal.
+type transferReportMark struct {
+	at      time.Time
+	running map[string]struct{}
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -974,11 +991,16 @@ func clampText(s string, n int) string {
 // error other than "job not found" is returned so the agent, which keeps
 // reporting a terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
+	began := s.clock().UTC()
 	var firstErr error
 	var accepted []AgentTransferJobReport
 	reported := make(map[string]struct{}, len(rep.Jobs))
+	running := map[string]struct{}{}
 	for _, jr := range rep.Jobs {
 		reported[jr.JobID] = struct{}{}
+		if _, terminal := reportedJobState(jr.Phase); !terminal {
+			running[jr.JobID] = struct{}{}
+		}
 		ok, err := s.ingestReportedJob(ctx, serverID, jr)
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -993,6 +1015,9 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 	// runs, fills and cache deletes of the server's document.
 	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if firstErr == nil {
+		s.markTransferReport(serverID, began, running)
 	}
 	return accepted, firstErr
 }

@@ -542,6 +542,9 @@ func (p *extractPlan) repackOriginal(i int) *jobFailure {
 // directories leading to them, plus (when the shared package names a
 // platform) a descriptor whose library_dirs are the directories holding the
 // extracted files (pkgfmt.SharedDescriptor), so a dependant finds them.
+// Those directories must be the ones the gateway planned
+// (Extract.LibraryDirs): it accepts no other descriptor, so a difference
+// fails the extract here, before anything changed.
 func (p *extractPlan) buildSharedArchive() *jobFailure {
 	first := p.originals[0].Old
 	if first.ArchiveFormat != p.shared.ArchiveFormat {
@@ -559,12 +562,12 @@ func (p *extractPlan) buildSharedArchive() *jobFailure {
 			keep[d] = true
 		}
 	}
-	var desc []byte
-	if p.x.Shared.Platform != "" {
-		var err error
-		if desc, err = pkgfmt.SharedDescriptor(p.x.Shared.Platform, files); err != nil {
-			return extractFail("the extracted files lie in more directories than a descriptor may list")
-		}
+	if !slices.Equal(pkgfmt.LibraryDirs(files), p.x.LibraryDirs) {
+		return extractFail("the directories holding the extracted files differ from the planned library directories")
+	}
+	desc, f := sharedDescriptor(p.x.Shared.Platform, files)
+	if f != nil {
+		return f
 	}
 	drop := map[string]bool{}
 	for _, e := range entries {
@@ -584,6 +587,24 @@ func (p *extractPlan) buildSharedArchive() *jobFailure {
 	p.shared.Files = []catalogFile{file}
 	p.shared.Entries, p.shared.UnpackedBytes, p.shared.Descriptor = mustJSON(listing.Entries), listing.UnpackedBytes, listing.Descriptor
 	return nil
+}
+
+// sharedDescriptor is the descriptor of a new binary shared package (none
+// without a platform); a failure names the rule the descriptor breaks.
+func sharedDescriptor(platform string, files []string) ([]byte, *jobFailure) {
+	if platform == "" {
+		return nil, nil
+	}
+	desc, err := pkgfmt.SharedDescriptor(platform, files)
+	if err == nil {
+		return desc, nil
+	}
+	detail := "it is invalid"
+	var ae *pkgfmt.ArchiveError
+	if errors.As(err, &ae) && ae.Detail != "" {
+		detail = ae.Detail
+	}
+	return nil, extractFail("no descriptor can list the directories of the extracted files: " + detail)
 }
 
 func mustJSON(v any) json.RawMessage {
@@ -655,7 +676,7 @@ func (s *Server) commitExtract(p *extractPlan) *jobFailure {
 		}
 		slog.Warn("storage: an extract failed; undoing it", "job", p.x.JobID, "error", err)
 		if !s.undoExtract(p.root, p.staging, in) {
-			return extractFail("the extract could not be completed and its undo failed; the storage agent undoes it at its next start")
+			return extractFail("the extract could not be completed and its undo failed; the storage agent completes or undoes it at its next start")
 		}
 		return extractFail("the extract could not be completed; the packages are unchanged")
 	}
@@ -834,33 +855,86 @@ func oldArchiveRel(staging string, old catalogEntry) string {
 	return staging + "/old-" + old.ID + pkgfmt.ArchiveExt(old.ArchiveFormat)
 }
 
-// finishExtract completes a committed extract: the model files the
-// originals lost are released, the staging (with the old archives) goes,
-// and the blobs nothing links any more are swept.
-func (s *Server) finishExtract(root *os.Root, staging string, in extractIntent) {
+// finishExtract completes a committed extract and returns its report: the
+// done outcome is kept in the staging first (while the intent is still
+// there, so a restart at any later step completes the extract again or
+// reports the kept outcome), then the model files the originals lost are
+// released, the rest of the staging goes (the intent last) and the blobs
+// nothing links any more are swept.
+func (s *Server) finishExtract(root *os.Root, staging string, in extractIntent) transfer.JobReport {
+	rep := extractReport(root, in.JobID, intentPackageIDs(in))
+	if rep.Phase == transfer.PhaseDone {
+		if err := writeExtractOutcome(root, staging, rep); err != nil {
+			slog.Warn("storage: an extract's outcome could not be kept on disk", "job", in.JobID, "error", err)
+		}
+	}
 	blobs := s.blobsFor(root)
 	var sums []string
 	for _, o := range in.Originals {
-		_, rels, _ := o.Old.fileRels()
-		_, dir, _ := packageDir(o.Old.Kind, o.Old.Category, o.Old.Name, o.Old.Version, o.Old.Variant)
-		for _, rel := range o.Released {
-			if !slices.Contains(rels, rel) {
-				continue // only ever a file the old manifest listed
-			}
-			if err := blobs.Release(rel); err != nil {
-				slog.Warn("storage: releasing an extracted file failed", "package", o.Old.ID, "error", err)
-			}
-		}
-		if len(o.Released) > 0 {
-			removeEmptyDirs(root, dir, o.Released)
-		}
+		releaseExtracted(root, blobs, o)
 		for _, f := range o.Old.Files {
 			sums = append(sums, f.SHA256)
 		}
 	}
-	removeExtractStaging(root, staging)
+	clearExtractStaging(root, staging)
 	if _, err := blobs.SweepSums(sums); err != nil {
 		slog.Debug("storage: sweeping after an extract failed", "error", err)
+	}
+	return rep
+}
+
+// releaseExtracted releases the model files an original lost (only ever a
+// file its old manifest listed) and removes the directories they leave
+// empty.
+func releaseExtracted(root *os.Root, blobs *blobStore, o extractOriginal) {
+	if len(o.Released) == 0 {
+		return
+	}
+	_, rels, _ := o.Old.fileRels()
+	_, dir, _ := packageDir(o.Old.Kind, o.Old.Category, o.Old.Name, o.Old.Version, o.Old.Variant)
+	for _, rel := range o.Released {
+		if !slices.Contains(rels, rel) {
+			continue
+		}
+		if err := blobs.Release(rel); err != nil {
+			slog.Warn("storage: releasing an extracted file failed", "package", o.Old.ID, "error", err)
+		}
+	}
+	removeEmptyDirs(root, dir, o.Released)
+}
+
+// intentPackageIDs are the packages an interrupted extract reports: its
+// created shared package first, then every original.
+func intentPackageIDs(in extractIntent) []string {
+	var ids []string
+	if in.Shared != nil {
+		ids = append(ids, in.Shared.ID)
+	}
+	for _, o := range in.Originals {
+		ids = append(ids, o.Old.ID)
+	}
+	return ids
+}
+
+// clearExtractStaging removes a completed extract's staging but its kept
+// outcome: the old archives first, the intent last. A staging without an
+// outcome goes entirely.
+func clearExtractStaging(root *os.Root, staging string) {
+	names, err := readDirNames(root, staging)
+	if err != nil || !slices.Contains(names, extractOutcomeName) {
+		removeExtractStaging(root, staging)
+		return
+	}
+	for _, n := range names {
+		if n == extractOutcomeName || n == extractIntentName {
+			continue
+		}
+		if err := root.RemoveAll(staging + "/" + n); err != nil {
+			slog.Warn("storage: removing an extract's staging failed", "error", err)
+		}
+	}
+	if err := root.Remove(staging + "/" + extractIntentName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("storage: removing an extract's intent failed", "error", err)
 	}
 }
 
@@ -982,9 +1056,9 @@ func removeExtractStaging(root *os.Root, staging string) {
 // (no intent: nothing in the layout changed), which is removed, or an
 // extract interrupted during its commit.
 // One whose originals all carry their new manifests (and whose created
-// shared package has its manifest) is completed; any other is undone. A job
-// still in the document then runs again and finds the extract done or not
-// started.
+// shared package has its manifest) is completed, and its done outcome is
+// kept and reported like any other; any other is undone. A job still in the
+// document then runs again and finds the extract done or not started.
 func (s *Server) recoverExtracts() {
 	for _, root := range s.roots() {
 		names, err := readDirNames(root, stagingDirName)
@@ -1015,7 +1089,9 @@ func (s *Server) recoverExtract(root *os.Root, staging string) {
 		return
 	}
 	if extractCommitted(root, in) {
-		s.finishExtract(root, staging, in)
+		if rep := s.finishExtract(root, staging, in); rep.Phase == transfer.PhaseDone {
+			s.extracts[rep.JobID] = rep // reported until acknowledged
+		}
 		return
 	}
 	s.rollbackExtract(root, staging, in)
@@ -1041,19 +1117,25 @@ func extractCommitted(root *os.Root, in extractIntent) bool {
 // extractDoneReport is the done report with every package of the extract as
 // its manifest is now.
 func extractDoneReport(p *extractPlan) transfer.JobReport {
-	res := &transfer.JobResult{}
 	ids := p.x.Packages
 	if !p.x.Existing {
 		ids = append([]string{p.x.Shared.ID}, ids...)
 	}
+	return extractReport(p.root, p.x.JobID, ids)
+}
+
+// extractReport is job's done report with the packages ids as their
+// manifests are now (failed when one is unreadable).
+func extractReport(root *os.Root, job string, ids []string) transfer.JobReport {
+	res := &transfer.JobResult{}
 	for _, id := range ids {
-		e, ok, err := readCatalogEntry(p.root, id)
+		e, ok, err := readCatalogEntry(root, id)
 		if err != nil || !ok {
-			return transfer.JobReport{JobID: p.x.JobID, Phase: transfer.PhaseFailed, ErrorCode: errExtractFailed, ErrorMessage: "a package manifest is unreadable after the extract"}
+			return transfer.JobReport{JobID: job, Phase: transfer.PhaseFailed, ErrorCode: errExtractFailed, ErrorMessage: "a package manifest is unreadable after the extract"}
 		}
 		res.Packages = append(res.Packages, packageResult(e))
 	}
-	return transfer.JobReport{JobID: p.x.JobID, Phase: transfer.PhaseDone, Result: res}
+	return transfer.JobReport{JobID: job, Phase: transfer.PhaseDone, Result: res}
 }
 
 func packageResult(e catalogEntry) transfer.PackageResult {
@@ -1091,7 +1173,6 @@ func (s *Server) applyExtractsLocked(extracts []transfer.Extract, acks []string)
 			forget = append(forget, id)
 		}
 	}
-	s.extractDoc = inDoc
 	for _, x := range extracts {
 		_, done := s.extracts[x.JobID]
 		_, running := s.extracting[x.JobID]
@@ -1130,6 +1211,14 @@ func (s *Server) keepExtractOutcome(x transfer.Extract, rep transfer.JobReport) 
 		return
 	}
 	staging := stagingDirName + "/" + extractStagingPrefix + x.JobID
+	if err := writeExtractOutcome(root, staging, rep); err != nil {
+		slog.Warn("storage: an extract's outcome could not be kept on disk", "job", x.JobID, "error", err)
+	}
+}
+
+// writeExtractOutcome writes a done report as the kept outcome of the
+// extract staging.
+func writeExtractOutcome(root *os.Root, staging string, rep transfer.JobReport) error {
 	raw, err := json.Marshal(rep)
 	if err == nil {
 		err = root.MkdirAll(staging, 0o700)
@@ -1137,9 +1226,7 @@ func (s *Server) keepExtractOutcome(x transfer.Extract, rep transfer.JobReport) 
 	if err == nil {
 		err = writeFileAtomic(root, staging, extractOutcomeName, raw)
 	}
-	if err != nil {
-		slog.Warn("storage: an extract's outcome could not be kept on disk", "job", x.JobID, "error", err)
-	}
+	return err
 }
 
 // readExtractOutcome reads a kept outcome from an extract staging.
@@ -1173,16 +1260,16 @@ func (s *Server) spawnExtractLocked(x transfer.Extract) {
 }
 
 // extractReportsLocked reports every held extract outcome (also of a job
-// that left the document, until it is acknowledged) and installing for a
-// document extract that runs. Called with s.mu held.
+// that left the document, until it is acknowledged) and installing for an
+// extract that runs, also one whose job left the document: the gateway then
+// knows its outcome may still come. Called with s.mu held.
 func (s *Server) extractReportsLocked() []transfer.JobReport {
-	out := make([]transfer.JobReport, 0, len(s.extracts))
+	out := make([]transfer.JobReport, 0, len(s.extracts)+len(s.extracting))
 	for _, rep := range s.extracts {
 		out = append(out, rep)
 	}
-	for id := range s.extractDoc {
-		_, held := s.extracts[id]
-		if _, running := s.extracting[id]; running && !held {
+	for id := range s.extracting {
+		if _, held := s.extracts[id]; !held {
 			out = append(out, transfer.JobReport{JobID: id, Phase: transfer.PhaseInstalling})
 		}
 	}

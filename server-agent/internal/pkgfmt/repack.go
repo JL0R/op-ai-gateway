@@ -63,19 +63,26 @@ func RepackWithDescriptor(src, dst *os.File, format string, drop map[string]bool
 	return InspectFile(dst, format, DefaultLimits)
 }
 
-// SharedDescriptor is the descriptor of a shared package built from the
-// files at the given archive paths: the platform, and as library_dirs the
-// distinct directories holding them, sorted (the package root is always on a
-// dependant's library path, so it is not listed). More directories than
-// library_dirs may hold is an error, as is a missing platform.
-func SharedDescriptor(platform string, files []string) ([]byte, error) {
+// LibraryDirs are the library directories of a shared package built from
+// the files at the given archive paths: the distinct directories holding
+// them, sorted (the package root is always on a dependant's library path, so
+// it is not listed).
+func LibraryDirs(files []string) []string {
 	dirs := map[string]bool{}
 	for _, f := range files {
 		if d := path.Dir(f); d != "." {
 			dirs[d] = true
 		}
 	}
-	d := Descriptor{Platform: platform, LibraryDirs: slices.Sorted(maps.Keys(dirs))}
+	return slices.Sorted(maps.Keys(dirs))
+}
+
+// SharedDescriptor is the descriptor of a shared package built from the
+// files at the given archive paths: the platform, and LibraryDirs as its
+// library_dirs. A list the descriptor rules refuse (too many directories,
+// a name library_dirs cannot hold) is an error, as is a missing platform.
+func SharedDescriptor(platform string, files []string) ([]byte, error) {
+	d := Descriptor{Platform: platform, LibraryDirs: LibraryDirs(files)}
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return nil, err

@@ -253,28 +253,11 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	if !ok {
 		return StorageJobDTO{}, touched, ErrStoragePackageBusy
 	}
-	// A shared package other packages depend on stays until they are gone
-	// (checked before anything is cancelled or changed).
-	if pkg.Shared {
-		dependants, err := s.routes.StoragePackageDependants(ctx, pkg.ID)
-		if err != nil {
-			return StorageJobDTO{}, touched, err
-		}
-		if len(dependants) > 0 {
-			return StorageJobDTO{}, touched, routing.ErrStoragePackageHasDependants
-		}
-	}
-	// Any other active job on the package (another delete, an upload) makes
-	// it busy, whatever its state: checked first, so a refused delete cancels
-	// nothing. Queued and running copies of the package are then cancelled
-	// (spec §5.10).
-	busy, err := s.packageHasActiveJobExcludingCopies(ctx, pkg.ID)
-	if err != nil {
+	if err := s.checkStoragePackageDeletable(ctx, pkg); err != nil {
 		return StorageJobDTO{}, touched, err
 	}
-	if busy {
-		return StorageJobDTO{}, touched, ErrStoragePackageBusy
-	}
+	// Queued and running copies of the package are then cancelled (spec
+	// §5.10).
 	if touched, err = s.cancelPackageCopiesLocked(ctx, pkg.ID); err != nil {
 		return StorageJobDTO{}, touched, err
 	}
@@ -308,6 +291,34 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 		touched = append(touched, srv.ID)
 	}
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], touched, nil
+}
+
+// checkStoragePackageDeletable refuses a delete before anything is
+// cancelled or changed: a shared package other packages depend on stays
+// until they are gone; any other active job on the package (another delete,
+// an upload) makes it busy, whatever its state; so does a late extract
+// result that may still change it (lateExtractHolds).
+func (s *Service) checkStoragePackageDeletable(ctx context.Context, pkg routing.StoragePackage) error {
+	if pkg.Shared {
+		dependants, err := s.routes.StoragePackageDependants(ctx, pkg.ID)
+		if err != nil {
+			return err
+		}
+		if len(dependants) > 0 {
+			return routing.ErrStoragePackageHasDependants
+		}
+	}
+	busy, err := s.packageHasActiveJobExcludingCopies(ctx, pkg.ID)
+	if err == nil && !busy {
+		busy, err = s.lateExtractHolds(ctx, pkg)
+	}
+	if err != nil {
+		return err
+	}
+	if busy {
+		return ErrStoragePackageBusy
+	}
+	return nil
 }
 
 // deleteFilelessPackage removes a failed package with nothing on disk: a
@@ -547,11 +558,14 @@ func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, i
 	}
 	s.storage.lastInventory[serverID] = reported
 	s.storage.mu.Unlock()
-	pkgs, err := s.routes.StoragePackagesByServer(ctx, serverID)
+	// The active jobs first: an extract that finishes between the two reads
+	// has already settled the package rows read after it, so no verdict is
+	// drawn from a row older than the job list.
+	active, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return err
 	}
-	active, err := s.routes.ActiveStorageJobs(ctx)
+	pkgs, err := s.routes.StoragePackagesByServer(ctx, serverID)
 	if err != nil {
 		return err
 	}

@@ -85,14 +85,19 @@ type StorageSection struct {
 // holds every file (the originals only lose them); otherwise Shared is
 // created: a model's Files name each content's rel_path, size and SHA-256 in
 // it, a binary's single file names its archive's rel_path (its entries are
-// those of the first package's archive). The job's result lists every
-// package it changed or created (JobResult.Packages).
+// those of the first package's archive). LibraryDirs are the library
+// directories the gateway planned for a new binary shared package's
+// descriptor: every directory below the root that holds an extracted entry
+// of the first package (sorted, none for a model); the agent refuses the
+// extract before changing anything when its own differ. The job's result
+// lists every package it changed or created (JobResult.Packages).
 type Extract struct {
-	JobID    string      `json:"job_id"`
-	Shared   PackageSpec `json:"shared"`
-	Existing bool        `json:"existing,omitempty"`
-	Packages []string    `json:"packages"`
-	Files    []string    `json:"files"`
+	JobID       string      `json:"job_id"`
+	Shared      PackageSpec `json:"shared"`
+	Existing    bool        `json:"existing,omitempty"`
+	Packages    []string    `json:"packages"`
+	Files       []string    `json:"files"`
+	LibraryDirs []string    `json:"library_dirs,omitempty"`
 }
 
 // MirrorServeSection is a storage server's mirror: whether it may reach the

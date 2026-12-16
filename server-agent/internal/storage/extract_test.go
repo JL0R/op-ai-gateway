@@ -6,10 +6,12 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -231,8 +233,9 @@ func binaryExtract(job string) transfer.Extract {
 			ID: "spk_cudart", Kind: "binary", Name: "cudart", Version: "12", Platform: pkgfmt.PlatformLinuxX8664, ArchiveFormat: "zip",
 			Files: []transfer.FileSpec{{RelPath: "12/linux-x86_64/_.zip"}}, Shared: true,
 		},
-		Packages: []string{"spk_b1", "spk_b2"},
-		Files:    []string{sha([]byte("cuda runtime 12"))},
+		Packages:    []string{"spk_b1", "spk_b2"},
+		Files:       []string{sha([]byte("cuda runtime 12"))},
+		LibraryDirs: []string{"build/bin"},
 	}
 }
 
@@ -393,6 +396,14 @@ func TestExtractCrashAfterEveryManifestCompletes(t *testing.T) {
 			t.Fatalf("%s still holds the extracted file after the recovery", p)
 		}
 	}
+	// The completed extract is reported before any document arrives (the
+	// job may have left it): the restart kept its outcome.
+	if r, ok := reportOf(e.s, "sjb_xc"); !ok || r.Phase != transfer.PhaseDone || r.Result == nil || len(r.Result.Packages) != 3 {
+		t.Fatalf("after the recovery: %+v %v, want the done outcome", r, ok)
+	}
+	if !exists(filepath.Join(e.mod, stagingDirName, extractStagingPrefix+"sjb_xc", extractOutcomeName)) {
+		t.Fatal("the recovered extract's outcome is not kept on disk")
+	}
 	if !bytes.Equal(readBytes(t, filepath.Join(e.mod, "chat", "qwen-proj", "1", "mmproj.gguf")), projBytes) {
 		t.Fatal("the shared file is not intact")
 	}
@@ -491,7 +502,7 @@ func TestExtractUndoFailureNamesTheRecovery(t *testing.T) {
 				t.Fatalf("report: %+v", rep)
 			}
 			pending := tc.failures > 1
-			if mentions := bytes.Contains([]byte(rep.ErrorMessage), []byte("next start")); mentions != pending {
+			if mentions := bytes.Contains([]byte(rep.ErrorMessage), []byte("completes or undoes it at its next start")); mentions != pending {
 				t.Fatalf("message %q: pending undo %v", rep.ErrorMessage, pending)
 			}
 			if !pending && !bytes.Contains([]byte(rep.ErrorMessage), []byte("unchanged")) {
@@ -507,5 +518,108 @@ func TestExtractUndoFailureNamesTheRecovery(t *testing.T) {
 			}
 			e.stagingClean(e.mod)
 		})
+	}
+}
+
+// libExtractEnv installs two binaries (spk_b1, spk_b2) whose archives hold a
+// build of their own and the given common entries (path to content).
+func libExtractEnv(t *testing.T, common map[string]string) *extractEnv {
+	t.Helper()
+	e := newExtractEnv(t, nil)
+	for _, v := range []string{"b1", "b2"} {
+		entries := map[string]string{"build/bin/llama-server": "build " + v}
+		maps.Copy(entries, common)
+		e.uploadBinary(v, v, zipOf(t, entries))
+	}
+	return e
+}
+
+// TestExtractLibraryDirsCoverEveryEntryOfAContent: a content held at two
+// paths, and two empty files sharing one digest, put every directory that
+// holds one of them into the shared descriptor, as the gateway plans it.
+func TestExtractLibraryDirsCoverEveryEntryOfAContent(t *testing.T) {
+	e := libExtractEnv(t, map[string]string{
+		"build/bin/libcudart.so": "cuda runtime 12", "lib/libcudart.so": "cuda runtime 12", "a/empty": "", "b/empty": "",
+	})
+	x := binaryExtract("sjb_xd")
+	x.Files = []string{sha([]byte("cuda runtime 12")), sha(nil)}
+	x.LibraryDirs = []string{"a", "b", "build/bin", "lib"}
+	if rep := e.extract(x); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("report: %+v", rep)
+	}
+	l, err := pkgfmt.Inspect(filepath.Join(e.bin, "cudart", "12", "linux-x86_64", "_.zip"), pkgfmt.FormatZip, pkgfmt.DefaultLimits)
+	if err != nil || l.Descriptor == nil || !slices.Equal(l.Descriptor.LibraryDirs, x.LibraryDirs) {
+		t.Fatalf("shared descriptor = %+v, %v, want library_dirs %v", l.Descriptor, err, x.LibraryDirs)
+	}
+}
+
+// TestExtractRefusesLibraryDirsOtherThanPlanned: when the directories of the
+// extracted files differ from the gateway's planned library directories, the
+// extract fails before its commit and changes nothing (the gateway could
+// not accept the descriptor it would write).
+func TestExtractRefusesLibraryDirsOtherThanPlanned(t *testing.T) {
+	for name, dirs := range map[string][]string{"other": {"lib"}, "none": nil, "more": {"build/bin", "lib"}} {
+		t.Run(name, func(t *testing.T) {
+			e, _ := binaryExtractEnv(t, nil)
+			before := map[string]catalogEntry{}
+			for _, id := range []string{"spk_b1", "spk_b2"} {
+				before[id] = e.verifies(e.s.bin, e.bin, id)
+			}
+			x := binaryExtract("sjb_xp")
+			x.LibraryDirs = dirs
+			rep := e.extract(x)
+			if rep.Phase != transfer.PhaseFailed || rep.ErrorCode != errExtractFailed || !bytes.Contains([]byte(rep.ErrorMessage), []byte("planned")) {
+				t.Fatalf("report: %+v", rep)
+			}
+			for id, b := range before {
+				if m := e.verifies(e.s.bin, e.bin, id); !sameManifest(m, b) {
+					t.Fatalf("%s changed", id)
+				}
+			}
+			if _, ok, _ := readCatalogEntry(e.s.bin, "spk_cudart"); ok {
+				t.Fatal("the shared package was created")
+			}
+			e.noExtractStaging(e.bin)
+		})
+	}
+}
+
+// TestExtractNamesWhyNoDescriptorFits: a directory name a descriptor cannot
+// list fails the extract with that reason, not as too many directories.
+func TestExtractNamesWhyNoDescriptorFits(t *testing.T) {
+	e := libExtractEnv(t, map[string]string{"lib+cuda/libcudart.so": "cuda runtime 12"})
+	x := binaryExtract("sjb_xn")
+	x.LibraryDirs = []string{"lib+cuda"}
+	rep := e.extract(x)
+	if rep.Phase != transfer.PhaseFailed || !bytes.Contains([]byte(rep.ErrorMessage), []byte("not a valid relative path")) ||
+		bytes.Contains([]byte(rep.ErrorMessage), []byte("more directories")) {
+		t.Fatalf("report: %+v, want the real reason", rep)
+	}
+}
+
+// TestExtractRunningOutsideTheDocumentIsReported: an extract still running
+// after its job left the document is reported as installing, so the
+// gateway knows a result may still come; its outcome follows.
+func TestExtractRunningOutsideTheDocumentIsReported(t *testing.T) {
+	release := make(chan struct{})
+	reached := make(chan struct{}, 1)
+	e, _ := binaryExtractEnv(t, func(step string) error {
+		if step == "shared" {
+			reached <- struct{}{}
+			<-release
+		}
+		return nil
+	})
+	x := binaryExtract("sjb_xr")
+	e.s.Apply(transfer.Document{ETag: "x", Storage: &transfer.StorageSection{Extracts: []transfer.Extract{x}}})
+	<-reached
+	e.s.Apply(transfer.Document{ETag: "empty", Storage: &transfer.StorageSection{}})
+	r, ok := reportOf(e.s, x.JobID)
+	close(release)
+	if !ok || r.Phase != transfer.PhaseInstalling {
+		t.Fatalf("running outside the document: %+v %v, want installing", r, ok)
+	}
+	if rep := waitPhase(t, e.s, x.JobID, transfer.PhaseDone, transfer.PhaseFailed); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("report: %+v", rep)
 	}
 }
