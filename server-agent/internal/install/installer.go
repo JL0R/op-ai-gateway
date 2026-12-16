@@ -123,6 +123,12 @@ type RecordFile struct {
 	Size       int64
 	SHA256     string
 	Executable bool
+	// Linked marks a file installed as a hard link to its store entry
+	// (install_dedup_hardlinks, blobs.go): only such a file may have more
+	// than one link, and only the entry and other recorded Linked paths of
+	// the same bytes and mode (Ledger.checkLinks). Native records without a
+	// snapshot only.
+	Linked bool `json:",omitempty"`
 }
 
 // Options configures an Installer. Empty BinariesDir or ModelsDir disables
@@ -205,9 +211,10 @@ type Options struct {
 	// AllowScripts (off on Windows) does not apply to them.
 	WSLAllowScripts bool
 	// DedupHardlinks is the effective install_dedup_hardlinks opt-in: on,
-	// identical installed files are stored once as hard links into an
-	// agent-owned content store. Nothing reads it yet; the hard-link install
-	// behaviour (Task 26) acts on it.
+	// the installed files of a native package without an install script
+	// become hard links into the content store of their install root
+	// (<dir>/.blobs, blobs.go), so identical files of different packages
+	// are stored once. WSL targets and scripted packages are never linked.
 	DedupHardlinks bool
 	RetryBudget    time.Duration
 	Now            func() time.Time
@@ -219,6 +226,10 @@ type Options struct {
 type PackageLedger interface {
 	// Begin persists r as pending before the rename onto the final path.
 	Begin(r Record) error
+	// SetLinked sets the Linked flag of jobID's pending record to exactly
+	// the files in linked (by rel path): an adopted install clears the flag
+	// of each file that stayed a plain file before its Commit.
+	SetLinked(jobID string, linked []string) error
 	// SetSnapshot records the snapshot of jobID's pending (scripting) record
 	// before its Commit.
 	SetSnapshot(jobID string, entries []SnapshotEntry) error
@@ -285,6 +296,12 @@ var _ PackageLedger = (*Ledger)(nil)
 type Installer struct {
 	opts  Options
 	roots map[string]*os.Root // package kind -> install dir
+	// blobs is the content store of each install root (blobs.go), by
+	// package kind; used for adopting only under Options.DedupHardlinks,
+	// for sweeping after deletes always. Adopt, Unshare and Sweep run
+	// under installMu (or in New, before any job), so an install root
+	// shared by both kinds is never worked on twice at once.
+	blobs map[string]*installBlobs
 
 	// sleep waits for d or the context; tests replace it.
 	sleep func(c ctxDone, d time.Duration) error
@@ -394,7 +411,7 @@ func New(opts Options) (*Installer, error) {
 		opts.IsRoot = defaultIsRoot
 	}
 	in := &Installer{
-		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
+		opts: opts, roots: map[string]*os.Root{}, blobs: map[string]*installBlobs{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
 		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
@@ -428,6 +445,7 @@ func New(opts Options) (*Installer, error) {
 			return nil, fmt.Errorf("install: open %s dir: %w", kind, err)
 		}
 		in.roots[kind] = r
+		in.blobs[kind] = newInstallBlobs(r)
 		if writableByOthers(dir) {
 			// The setting, never the path: log lines may leave the host.
 			warnf("install: the install directory is writable by other accounts; "+
@@ -435,6 +453,7 @@ func New(opts Options) (*Installer, error) {
 				"setting", installDirSetting[kind])
 		}
 	}
+	in.startBlobs()
 	// The ledger checks its WSL records through the targets this installer
 	// owns (a start's verify, the re-verification while a distro runs).
 	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {

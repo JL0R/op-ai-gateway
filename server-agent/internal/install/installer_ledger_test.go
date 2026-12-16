@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,21 @@ func (l *fakeLedger) Commit(id string) error {
 	}
 	delete(l.pend, id)
 	l.recs[id] = r
+	return nil
+}
+
+func (l *fakeLedger) SetLinked(id string, linked []string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.pend[id]
+	if !ok {
+		return ErrLedgerNotPending
+	}
+	r.Files = append([]RecordFile(nil), r.Files...)
+	for i := range r.Files {
+		r.Files[i].Linked = slices.Contains(linked, r.Files[i].RelPath)
+	}
+	l.pend[id] = r
 	return nil
 }
 

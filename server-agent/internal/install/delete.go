@@ -213,6 +213,7 @@ func (in *Installer) deleteLocked(rec Record) error {
 		led.ClearDeleting(rec.JobID)
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}
 	}
+	in.sweepAfterDelete(rec)
 	return nil
 }
 

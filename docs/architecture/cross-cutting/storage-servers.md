@@ -2139,6 +2139,41 @@ exist drops it. While a pending `scripting` record overlaps another record it st
 that one is aborted or removed. WSL pending records are not settled at open: they wait for the
 first call into their distro that may start it ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
 
+**Hardlinked installs** ([ADR-157](../09-architecture-decisions.md#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)). With the agent-local opt-in
+`install_dedup_hardlinks` (file or environment only, default off; the agent declares the feature
+`install_dedup_hardlinks`) the files of a **native package without an install script**, models
+included, become hard links into a content store of their install root,
+`<install dir>/.blobs/sha256/<aa>/<sha256>-x` (executable) or `-r` (not), so byte-identical files
+of any packages there (the same `ggml-cuda.dll` in two llama.cpp builds, a shared package and a
+dependant, the same GGUF under two names) are one inode. The binaries and the models directory
+have a store each (one when both settings name the same directory); a link never crosses
+volumes. Store entries are read-only (`0555`/`0444`; on Windows the read-only attribute), which
+the package paths share. Never linked: a package whose descriptor names an install script, any
+WSL target, and a file whose link fails because links are unsupported between the two paths (for
+example a different volume mounted inside the install directory), whose entry is at its link
+limit, or (Windows) whose rename is refused because another process holds the file; such a file
+stays a plain file and only its dedup is lost. A record marks each linked file `"Linked": true`
+(omitted otherwise), allowed only on a native record without a snapshot or pending phase; the
+field adds no ledger version, so an agent older than the one that introduced it cannot read a
+ledger holding one (delete linked packages before a downgrade).
+
+The order, under the install lock: `Begin` records every file `Linked`; the tree is renamed onto
+its final path; each file there is adopted: an absent entry is created by linking the verified
+file into the store (the file never leaves its path) and made read-only; a present entry, whose
+bytes were hashed against its name before the install lock (once per entry state), is linked to
+`.blobs/.tmp/link` and renamed over the file, so the package path always names a complete file
+(a present entry of other bytes is replaced by the verified file). A file that is not its entry's
+inode afterwards has its flag cleared (`SetLinked`), then `Commit`. A crash in between leaves the
+pending record and a complete tree: the reconcile at open first sets each `Linked` flag from the
+disk (a file is `Linked` exactly when it is its store entry's inode) and then verifies and commits
+as for any pending record; the installer's start removes a leftover `.blobs/.tmp` and sweeps
+unlinked entries. A package file never exists only in the store. A rollback before `Commit`
+first unshares the package's files (an entry only this package links is removed and the file gets
+its private mode back; a file sharing its entry is removed and fetched or extracted again), so
+staging never holds an inode another package links. Linking changes a file's inode change time,
+so a sibling's cached hash ([§18](#18-installed-binaries-the-local-opt-in)) goes cold once. The
+installed inventory still counts each package's files in full.
+
 **Consumers.** The committed set, and every deleting mark set or cleared
 ([§19](#19-installed-packages-and-their-deletion)), signals changes per subscriber (one
 latest-wins channel each):
@@ -2185,7 +2220,17 @@ an exact allowlist entry is then permitted when **all** of this holds:
    directory is allowed, since a directory carries no code; a file inside it is still
    unlisted). On-disk names are compared **byte-exactly** with the recorded ones. Every listed
    file, the binary and each shared library or DLL beside it, must be a regular file of the
-   recorded size whose SHA-256 equals the record's. A **snapshot package** is checked against its
+   recorded size whose SHA-256 equals the record's, and has **one link**, unless it is recorded
+   `Linked` ([§17](#17-the-install-ledger)): then it must be the inode of its store entry and its
+   link count exactly 1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode
+   below the same install directory, in committed and pending records, that are this inode now
+   (plus the store's temporary adopt link in the instant it exists). Store entries are per install
+   root, so records below another install directory, and WSL records, never count. Any other link
+   is a hard link the ledger does not know and refuses as `unexpected file`, with the hard-link
+   opt-in on or off ([ADR-157](../09-architecture-decisions.md#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)). Counting the recorded paths that link the inode
+   now keeps a sibling's install or delete in flight from refusing this package; every link counted
+   is a distinct recorded path, so a foreign link is never hidden. The same rule applies to shared
+   packages a start re-verifies and to the reconcile at open. A **snapshot package** is checked against its
    snapshot instead ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): every recorded entry must be there with its type and permission
    bits, a file with its size and SHA-256 and a symlink with its link target, and nothing else may
    be (an unlisted directory included).
@@ -2440,7 +2485,12 @@ with `install.target_exists`.
    every directory holding them survive. A read, `Lstat` or remove error fails the job
    `copy.io_failed`, clears the mark and **keeps the record**, so the delete can run again.
 4. The ledger record is removed **last** (which clears the mark); a failure there is
-   `install.record_failed` with the files gone, and a re-run is idempotent. Then `done`.
+   `install.record_failed` with the files gone, and a re-run is idempotent. A removed file that
+   was a hard link to a store entry ([§17](#17-the-install-ledger)) is only unlinked, never
+   truncated or written; when the record had such a file, the install root's store is then
+   swept: an entry of link count 1 (no package path links it any more) is removed, every kept
+   one made read-only again (a Windows delete can clear the read-only attribute the links
+   share). Then `done`.
 5. Still under the install lock, every shared package the deleted package depended on that was
    installed **only as a dependency** (`AsDependency`) and now has no dependant left (no
    committed, pending or dormant record and no live dependant copy, as in step 2), is deleted the

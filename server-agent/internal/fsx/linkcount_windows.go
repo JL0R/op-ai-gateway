@@ -41,3 +41,8 @@ func isPlatformLinkLimit(err error) bool { return errors.Is(err, windows.ERROR_T
 func isPlatformFileInUse(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
+
+// LinkCountOf returns the link count an Lstat or Stat result carries; on
+// Windows it carries none (ok is false), so the caller opens the file and
+// asks LinkCount.
+func LinkCountOf(os.FileInfo) (n uint64, ok bool) { return 0, false }

@@ -923,8 +923,18 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 			t.Errorf("%s: installed=%v err=%v, want false,nil", name, inst, err)
 		}
 	}
+	// The hard-link aliases are links the ledger does not record, so the
+	// genuine path is refused while they exist (ADR-157's link rule).
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledUnexpectedFile) {
+		t.Fatalf("genuine path with foreign hard links: %v %v, want true, %v", inst, err, ErrInstalledUnexpectedFile)
+	}
+	for _, d := range []string{sibling, foldedRoot} {
+		if err := os.RemoveAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The symlink planted inside the install dir is outside the package tree,
-	// so the genuine path still verifies.
+	// so the genuine path verifies again.
 	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
 		t.Fatalf("genuine path: %v %v", inst, err)
 	}

@@ -214,8 +214,13 @@ type Ledger struct {
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
 	snapPrep map[string]*preparedSnapshot
-	changed  chan struct{}
-	subs     []chan struct{} // Subscribe's channels, signalled with changed
+	// links holds the recorded Linked paths (absolute) of the committed and
+	// pending native records by store entry (install dir, SHA-256, mode):
+	// the paths a store entry's links may be besides the entry itself
+	// (checkLinks). Rebuilt with every change (rebuildLocked).
+	links   map[linkKey][]string
+	changed chan struct{}
+	subs    []chan struct{} // Subscribe's channels, signalled with changed
 }
 
 // LedgerDirs are the install directories records are validated against.
@@ -295,6 +300,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		wslStats:   map[string][]StatKey{},
 		wslFailed:  map[string]time.Time{},
 		snapPrep:   map[string]*preparedSnapshot{},
+		links:      map[linkKey][]string{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -379,7 +385,12 @@ func (l *Ledger) loadSnapshots() {
 // pending. It reports whether a record was committed and whether anything
 // changed.
 func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, changed bool) {
-	pend := l.pending
+	pend := make([]Record, len(l.pending))
+	for i, p := range l.pending {
+		pend[i] = l.settleLinked(p)
+	}
+	// The link rule of verifyTree counts the settled pending records' paths.
+	l.links = l.buildLinks(l.records, pend)
 	l.pending = nil
 	for i, p := range pend {
 		if p.Target != "" {
@@ -469,6 +480,26 @@ func (l *Ledger) removeInterrupted(p Record, others []Record) (outcome Reconcile
 	}
 	l.logf("install ledger: removed the tree of an interrupted scripted install (job %s)", p.JobID)
 	return ReconcileInterrupted, false
+}
+
+// settleLinked returns the native pending record p with each Linked flag set
+// from the disk (a crash during an adopted install, ADR-157): a file is
+// Linked exactly when it is the inode of its store entry. Files never planned
+// as Linked stay plain; a WSL record has none.
+func (l *Ledger) settleLinked(p Record) Record {
+	if p.Target != "" || !hasLinked(p.Files) {
+		return p
+	}
+	p = cloneRecord(p)
+	for i, f := range p.Files {
+		if !f.Linked {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(p.Path, filepath.FromSlash(f.RelPath)))
+		ei, eerr := os.Lstat(l.storeEntryPath(p.Kind, f))
+		p.Files[i].Linked = err == nil && eerr == nil && fi.Mode().IsRegular() && os.SameFile(fi, ei)
+	}
+	return p
 }
 
 // nestsWithAny reports whether p's path equals, lies below or lies above the
@@ -838,9 +869,14 @@ func validateV2Fields(r Record, pending bool) error {
 	return nil
 }
 
-// validateFiles checks the shape of the record's files.
+// validateFiles checks the shape of the record's files, and that only a
+// native record without a snapshot or a pending phase marks a file Linked
+// (WSL targets and scripted packages are never linked).
 func (l *Ledger) validateFiles(r Record) error {
 	if !validRecordFiles(r.Kind, r.Files, l.fold) {
+		return ErrLedgerRecordInvalid
+	}
+	if hasLinked(r.Files) && (r.Target != "" || r.SnapshotDigest != "" || r.Phase != "") {
 		return ErrLedgerRecordInvalid
 	}
 	return nil
@@ -903,6 +939,7 @@ func sortRecords(rs []Record) {
 // the fresh results to the indexed entry points and the helper caches to
 // the committed WSL records. Caller holds mu (or is the constructor).
 func (l *Ledger) rebuildLocked() {
+	l.links = l.buildLinks(l.records, l.pending)
 	l.index = make(map[string]lookupEntry)
 	l.wslIndex = make(map[string]lookupEntry)
 	live := make(map[string]struct{})
@@ -1364,6 +1401,32 @@ func (l *Ledger) Commit(jobID string) error {
 			return nil, nil, ErrLedgerConflict
 		}
 		return append(rs, r), ps, nil
+	})
+}
+
+// SetLinked sets the Linked flag of the job's pending record to exactly the
+// files whose rel paths linked lists (an adopted install clears the flag of
+// each file that stayed a plain file, before its Commit). Only a pending
+// record is changed (ErrLedgerNotPending otherwise).
+func (l *Ledger) SetLinked(jobID string, linked []string) error {
+	set := make(map[string]struct{}, len(linked))
+	for _, rel := range linked {
+		set[rel] = struct{}{}
+	}
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+		i := slices.IndexFunc(ps, func(p Record) bool { return p.JobID == jobID })
+		if i < 0 {
+			return nil, nil, ErrLedgerNotPending
+		}
+		r := cloneRecord(ps[i])
+		for j := range r.Files {
+			_, r.Files[j].Linked = set[r.Files[j].RelPath]
+		}
+		if err := l.validate(r, true); err != nil {
+			return nil, nil, err
+		}
+		ps[i] = r
+		return rs, ps, nil
 	})
 }
 
@@ -2141,7 +2204,11 @@ func (l *Ledger) verifyPackage(rec Record, hash bool) error {
 		mode = checkCached
 	}
 	for _, f := range rec.Files {
-		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, mode, nil); err != nil {
+		abs := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
+		if err := l.checkFile(abs, f, mode, nil); err != nil {
+			return err
+		}
+		if err := l.checkLinks(rec, abs, f); err != nil {
 			return err
 		}
 	}
@@ -2511,7 +2578,11 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 		into = seed
 	}
 	for _, f := range r.Files {
-		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, checkUncached, into); err != nil {
+		abs := filepath.Join(r.Path, filepath.FromSlash(f.RelPath))
+		if err := l.checkFile(abs, f, checkUncached, into); err != nil {
+			return err
+		}
+		if err := l.checkLinks(r, abs, f); err != nil {
 			return err
 		}
 	}

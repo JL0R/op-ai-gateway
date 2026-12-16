@@ -519,7 +519,9 @@ func main() {
 			// opt-in alone decides for the WSL targets.
 			WSLAllowScripts: cfg.InstallAllowScripts,
 			// Installs with hard links are the operator's local opt-in
-			// (install_dedup_hardlinks); the installer acts on it.
+			// (install_dedup_hardlinks): the installer links the files of
+			// native packages without an install script into a content
+			// store per install dir, so identical files are stored once.
 			DedupHardlinks: cfg.InstallDedupHardlinks,
 		})
 		if err != nil {

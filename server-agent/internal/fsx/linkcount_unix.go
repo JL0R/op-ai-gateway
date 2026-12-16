@@ -30,3 +30,14 @@ func isPlatformLinkUnsupported(error) bool { return false }
 func isPlatformLinkLimit(error) bool { return false }
 
 func isPlatformFileInUse(error) bool { return false }
+
+// LinkCountOf returns the link count an Lstat or Stat result carries (ok is
+// false when it carries none), so a caller that already stat'ed a path needs
+// no open.
+func LinkCountOf(fi os.FileInfo) (n uint64, ok bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Nlink), true //nolint:unconvert // Nlink is uint16 or uint32 depending on the platform
+}

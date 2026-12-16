@@ -517,7 +517,8 @@ type wslArchiveFile struct {
 func wslArchiveFiles(files []RecordFile) []wslArchiveFile {
 	out := make([]wslArchiveFile, len(files))
 	for i, f := range files {
-		out[i] = wslArchiveFile(f)
+		// Linked never reaches the helper: a WSL target is never linked.
+		out[i] = wslArchiveFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable}
 	}
 	return out
 }

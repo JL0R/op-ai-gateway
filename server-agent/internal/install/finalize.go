@@ -65,6 +65,10 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 	if desc != nil && desc.InstallScript != "" {
 		abs, digest, err = in.installScripted(ctx, st, tree, files, *desc)
 	} else {
+		if in.dedupApplies(st) {
+			// Hash present store entries now, outside installMu.
+			in.blobs[st.kind].Prepare(files)
+		}
 		abs, err = in.install(ctx, st, tree, files, desc)
 	}
 	if err != nil {
@@ -398,9 +402,21 @@ func SealAndSnapshot(abs string, entrypoints []string, cache *StatCache) ([]Snap
 // install.target_exists. The ledger is called under installMu only (never
 // under mu); Begin and Commit validate and write the ledger file but hash
 // nothing. A scripted package goes through installScripted instead.
+//
+// With install_dedup_hardlinks (dedupApplies) every file is recorded Linked
+// at Begin, and between the rename and Commit each file at its final path is
+// adopted into the store (dedupLocked); a file that stayed plain has its
+// flag cleared (SetLinked) before Commit. A crash in between leaves the
+// pending record and a complete tree (Adopt never removes a package file
+// before its replacement is in place): the next OpenLedger sets each Linked
+// flag from the disk and commits it.
 func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile, desc *pkgfmt.Descriptor) (string, error) {
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
+	dedup := in.dedupApplies(st)
+	if dedup {
+		files = withLinked(files)
+	}
 	m, abs, err := in.moveLocked(ctx, st, tree, files, desc, "")
 	if err != nil {
 		return "", err
@@ -411,7 +427,13 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		m.rollback()
 		return "", err
 	}
+	if dedup {
+		if err := in.dedupLocked(st, m, files); err != nil {
+			return "", err
+		}
+	}
 	if err := m.commit(); err != nil {
+		in.unshare(st, files)
 		m.rollback()
 		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}

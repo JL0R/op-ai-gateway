@@ -15670,6 +15670,12 @@ the same checks and hash cache, with no result reused across starts, and its dir
 search path. A changed own package refuses the start with this decision's refusal (no code), a missing or changed
 shared package with `runtime.dependency_mismatch`.
 
+**Amended by [ADR-157](#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)
+(hardlinked installs).** "The same file as recorded" stays, but a recorded file may now have more than one hard link
+if and only if it is recorded `Linked`, is the inode of its store entry, and every other link is a recorded `Linked`
+path of the same bytes and mode (or the store's own temporary link); any other extra link fails the package as
+`unexpected file`, with the opt-in for hard links on or off.
+
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
@@ -15835,6 +15841,11 @@ the protocol check and the reported helper status are the hook. Amends ADR-137 (
 hash on the event loop is gone); builds on ADR-024, ADR-101 and
 [ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 to ADR-137.
+
+**Amended by [ADR-157](#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)
+(hardlinked installs).** A package whose descriptor names an install script, and every package in a WSL target, is
+never linked into the install-side content store: their trees stay exactly what the script left, sealed and
+snapshotted, and a snapshot or WSL record never marks a file `Linked`.
 
 → [Storage Servers §20](cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in)
@@ -17506,3 +17517,79 @@ visible to that host's administrators, like the Hugging Face token. The agent de
 the gateway sends GitHub entries only to an agent that declares it.
 → [Storage Servers §11.1](cross-cutting/storage-servers.md#111-github-releases),
 [ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands).
+
+## ADR-157 — AI servers may hardlink identical installed files under a local opt-in
+
+**Context:** The storage server stores byte-identical files once
+([ADR-153](#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)), but binaries travel as whole
+archives, so on an AI server every llama.cpp build extracts its own copy of the same `ggml-cuda.dll` and CUDA
+runtime, and the same GGUF installed under two names takes its size twice. Shared packages
+([ADR-154](#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary))
+save that space only where someone extracted one. The user wanted dedup on AI servers too, selectable per server:
+mode A (hard links) or mode B (off; libraries still stored once as shared packages, found through `PATH` or
+`LD_LIBRARY_PATH`). Hard links change a security rule: a file reachable under more than one path, and one inode
+whose bytes several packages rely on.
+
+**Decision:**
+
+- **A local opt-in, nothing else.** `install_dedup_hardlinks` (file or environment only, default off) is mode A.
+  Nothing the gateway sends can turn it on ([ADR-024](#adr-024--managed-runtime-the-gateway-specifies-the-launch-the-ai-server-permits-it));
+  the agent only declares the feature so the portal can show it.
+- **A content store per install root.** `<install dir>/.blobs/sha256/<aa>/<sha256>-x|-r`, one per install directory
+  (binaries and models each have one, an install directory shared by both kinds one), so a link never crosses a
+  volume the agent chose. The mode is part of the entry: an executable and a plain copy of the same bytes never share
+  an inode. Entries are read-only (mode `0555`/`0444`; on Windows the read-only attribute).
+- **What is linked.** Every file of a native package without an install script, models included, after the
+  package's own verification: between the rename onto the final path and Commit, under the install lock. Never a
+  WSL target, never a package whose descriptor names an install script (its tree is the script's, sealed and
+  snapshotted), never across volumes: where a link fails because links are unsupported between the two paths, an
+  entry is at its link limit, or a rename over the file is refused because the file is in use (Windows), the file
+  stays a plain file recorded without `Linked`, and the install succeeds.
+- **The file becomes the entry; a present entry is checked first.** An absent entry is created by linking the
+  verified file into the store (the file never leaves its path), then made read-only. A present entry is hashed
+  against its name (before the install lock, once per entry state), linked to a temporary name inside the store and
+  renamed over the file, so the package path always names a complete file. A present entry of other bytes is
+  replaced by the verified file.
+- **The ledger's link rule.** A recorded file (`RecordFile.Linked`) of one link passes as before. A file of more than
+  one link passes only when it is recorded `Linked`, it is the inode of its store entry, and its link count is exactly
+  1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode below the same install directory, in
+  committed and pending records, that are this inode now (plus the store's temporary adopt link in the instant it
+  exists). Anything else, a hard link the ledger does not record, fails the package as `unexpected file`. This holds
+  for plain packages, shared packages and dependencies alike, and with the opt-in off too. Counting the recorded
+  paths that link the inode now keeps an install or delete of a sibling in flight from refusing a package; every
+  link counted is a distinct recorded path, so a foreign link is never hidden.
+- **Crash safety.** Begin records every file `Linked`; a file that stayed plain has its flag cleared before Commit.
+  A crash in between leaves the pending record and a complete tree; the next open sets each flag from the disk (a
+  file is `Linked` exactly when it is its entry's inode), verifies and commits as before. A leftover temporary link
+  is removed at the installer's start. A package file never exists only in the store.
+- **Delete unlinks, the sweep reclaims.** A delete removes the package's paths only, never truncating or writing;
+  then the store's entries with link count 1 (no package uses them) are removed, and the kept ones made read-only
+  again. A rollback before Commit unshares first, so staging never holds an inode another package links.
+
+**Rejected:**
+
+- *Mode A on every server:* it changes a security rule on hosts whose operator never asked for it.
+- *Only mode B:* it gives up "automatic on AI servers too".
+- *Copy-on-write clones (reflinks):* filesystem-specific (Btrfs, XFS, APFS, ReFS), absent on NTFS and ext4.
+- *A store across volumes, or symlinks:* a hard link cannot cross a volume, and a symlink is exactly the alias the
+  ledger refuses.
+- *Linking scripted packages:* their trees are written by a script and sealed; a link would let the script reach
+  another package's inode.
+- *Counting every recorded path regardless of the disk:* a sibling install or delete in flight would refuse an
+  unrelated package for that moment without adding protection against a foreign link.
+
+**Consequence:** A write that bypasses the read-only bit (a process of the agent's account, or an administrator)
+changes every package sharing the inode instead of one. Binaries are re-hashed before every start, so a changed
+entry refuses the start of every package sharing it; models are not hashed at start (as in mode B), so the effect of
+such a write on model files widens from one package to every package sharing the inode: the operator accepts that by
+switching the opt-in on. Nothing re-hashes a model file after its install today; an on-demand re-hash of an installed
+package against the ledger is planned to cover models in both modes. Linking
+changes a file's inode change time, so a sibling's cached hash goes cold once and is re-hashed. The installed
+inventory still counts each package's bytes in full. A ledger holding a `Linked` file cannot be read by an agent
+older than the one that introduced it (the strict parse rejects the field), so delete linked packages before a
+downgrade. Amends [ADR-137](#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
+and [ADR-139](#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper);
+builds on ADR-153.
+→ [Storage Servers §17](cross-cutting/storage-servers.md#17-the-install-ledger) and
+[§18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
+[Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).

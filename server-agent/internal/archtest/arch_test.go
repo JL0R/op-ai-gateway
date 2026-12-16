@@ -121,6 +121,7 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/install": {
 		"internal/diskspace",
+		"internal/fsx",
 		"internal/mirror/clientcfg",
 		"internal/pkgfmt",
 		"internal/resumable",
