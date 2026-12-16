@@ -68,6 +68,10 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// ErrorCode returns Code. The runtime, which cannot import this package,
+// reads a ledger refusal's code through it (runtime.dependency_mismatch).
+func (e *Error) ErrorCode() string { return e.Code }
+
 // ctxDone is the context subset sleep needs.
 type ctxDone = context.Context
 

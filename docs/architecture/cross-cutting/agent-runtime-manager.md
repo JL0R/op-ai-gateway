@@ -426,13 +426,17 @@ can time the request out; the next one finds the cache warm.
 
 **Shared libraries (`LocalPolicy.Dependencies`).** Independent of the opt-in, main wires the
 ledger as the policy's `DependencyResolver` whenever it opened. After `Permit` lets a native start
-through, `heldForDependencies` (`libpath.go`) holds it the same way (`waitingOnDeps`) until an
-off-owner `LibraryDirs` for its binary, at most one per binary, has re-verified every shared
-package the binary's package depends on; a result is used for 30 s after it ended. `startProcess`
+through, `heldForDependencies` (`libpath.go`) asks the in-memory `InstalledFile` on the loop; a
+binary that is no file of an installed package starts at once with its environment. A ledger file
+is held the same way as the installed-binary check (`waitingOnDeps`) until an off-owner
+`LibraryDirs` for its binary, at most one in flight per binary and shared by the instances waiting
+on it (a burst instance included), has re-verified the binary's own package and every shared
+package it depends on. The result is handed only to the admission its wake triggers
+(`depsReady`): every start resolves again, through the identity-keyed hash cache. `startProcess`
 then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
-anything reads the expansion; a failure refuses the waiting instances `not_permitted` with
-`runtime.dependency_mismatch`. A binary that is no file of an installed package with dependencies
-is resolved to nothing and keeps its environment; a WSL spec is never resolved
+anything reads the expansion. A failure of the own package refuses the waiting instances
+`not_permitted` with the opt-in refusal (no code), a failure of a dependency with
+`runtime.dependency_mismatch`; a WSL spec is never resolved
 ([Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in),
 [ADR-153](../09-architecture-decisions.md#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
 

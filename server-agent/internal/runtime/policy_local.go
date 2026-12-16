@@ -425,11 +425,12 @@ type LocalPolicy struct {
 	// verification on a cache miss) and asks Permit again
 	// (requestInstalledVerify).
 	InstalledBinaries InstalledBinaryVerifier
-	// Dependencies, when non-nil, resolves the shared library directories of
-	// every native start's binary (DependencyResolver): the install ledger,
-	// wired in main whenever it opened, independent of
-	// runtime_allow_installed_binaries -- an exact allowlist entry that points
-	// into an installed package gets its shared libraries too. nil (the
+	// Dependencies, when non-nil, re-verifies every native start of a file of
+	// an installed package and resolves its shared library directories
+	// (DependencyResolver): the install ledger, wired in main whenever it
+	// opened, independent of runtime_allow_installed_binaries -- an exact
+	// allowlist entry that points into an installed package is verified and
+	// gets its shared libraries too. nil (the
 	// default, and never a typed-nil interface) starts every binary with its
 	// environment as before. Same operator-only provenance as the allowlists.
 	Dependencies DependencyResolver
@@ -514,22 +515,29 @@ type InstalledBinaryVerifier interface {
 	CheckInstalledWSLWarm(distro, path string) (installed bool, verifiedAt time.Time, err error)
 }
 
-// DependencyResolver answers, for the binary a native start is about to
-// exec, the shared library directories to put on its library search path
-// (PATH on Windows, LD_LIBRARY_PATH on Linux, DYLD_LIBRARY_PATH on macOS;
-// injectLibraryDirs). It is implemented by *install.Ledger (wired in main;
-// this package does not import install).
+// DependencyResolver is consulted for the binary of every native start
+// (heldForDependencies). It is implemented by *install.Ledger (wired in
+// main; this package does not import install) and must be safe for
+// concurrent use.
 //
-// LibraryDirs returns nil, nil when binary is no file of an installed
-// package with dependencies: the start keeps its environment. Otherwise it
-// re-verifies every shared package the binary's package depends on against
-// the ledger and returns their directories (absolute, clean, below the
-// install directories' .shared tree), or an error when one is missing or
-// changed; the error may carry a failure class through a ReasonClass()
-// string method and never holds a path the runtime would show. A resolve
-// may hash whole packages, so the manager calls it off its event loop only
-// (requestDependencies), and it must be safe for concurrent use.
+// InstalledFile is the cheap check made on the manager's event loop: whether
+// binary is a file of an installed package at all, from memory only (no file
+// I/O). A binary that is not starts with its environment untouched and is
+// never resolved.
+//
+// LibraryDirs, made off the event loop for every start of such a file (it
+// may hash whole packages), re-verifies the binary's own package and every
+// shared package that package depends on, and returns the shared packages'
+// library directories (absolute, clean, below the install directories'
+// .shared tree) to put on the library search path (PATH on Windows,
+// LD_LIBRARY_PATH on Linux, DYLD_LIBRARY_PATH on macOS; injectLibraryDirs);
+// nil, nil when there is nothing to inject. An error of a shared package has
+// an ErrorCode() string method answering runtime.dependency_mismatch; any
+// other error is the binary's own package failing. Either may carry a failure
+// class through a ReasonClass() string method and never holds a path the
+// runtime would show.
 type DependencyResolver interface {
+	InstalledFile(binary string) bool
 	LibraryDirs(binary string) ([]string, error)
 }
 

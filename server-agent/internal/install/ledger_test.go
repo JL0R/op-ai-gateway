@@ -2997,3 +2997,74 @@ func TestPrewarmHashesSharedPackages(t *testing.T) {
 		t.Fatalf("after Prewarm: err %v, %d files hashed; want the cache warm", err, hashed)
 	}
 }
+
+// TestLedgerLibraryDirsVerifiesOwnPackage (ruling R18): the started
+// binary's own package is re-verified on every resolve, also when it has no
+// dependencies and however the start was permitted; its failure is the
+// plain verification failure the opt-in path reports (a class, no
+// dependency code), a dependency's stays runtime.dependency_mismatch.
+func TestLedgerLibraryDirsVerifiesOwnPackage(t *testing.T) {
+	t.Run("dependant", func(t *testing.T) {
+		_, f := newCUDAFixture(t)
+		if _, err := f.led.LibraryDirs(f.exe); err != nil {
+			t.Fatalf("before the change: %v", err)
+		}
+		rewriteByte(t, f.exe)
+		_, err := f.led.LibraryDirs(f.exe)
+		wantOwnPackageFailure(t, err)
+	})
+	t.Run("no dependencies", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		plain := libPackage(t, e, "j-plain", map[string]string{"bin/sd-server": "sd", "lib.so": "lib"}, []string{"bin/sd-server"}, "sd", "v1")
+		must(t, f.led.Add(plain))
+		exe := filepath.Join(plain.Path, "bin", "sd-server")
+		if dirs, err := f.led.LibraryDirs(exe); dirs != nil || err != nil {
+			t.Fatalf("unchanged: %v, %v; want nil, nil", dirs, err)
+		}
+		rewriteByte(t, filepath.Join(plain.Path, "lib.so"))
+		_, err := f.led.LibraryDirs(exe)
+		wantOwnPackageFailure(t, err)
+	})
+}
+
+// rewriteByte flips the first byte of p in place (same size).
+func rewriteByte(t *testing.T, p string) {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	must(t, err)
+	b[0] ^= 0x01
+	fi, err := os.Stat(p)
+	must(t, err)
+	must(t, os.WriteFile(p, b, fi.Mode().Perm()))
+}
+
+// wantOwnPackageFailure fails unless err is the "file changed" verification
+// failure without a dependency code.
+func wantOwnPackageFailure(t *testing.T, err error) {
+	t.Helper()
+	var ie *Error
+	if errors.As(err, &ie) {
+		t.Fatalf("err = %v: the own package's failure carries code %s", err, ie.Code)
+	}
+	if !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("err = %v, want ErrInstalledFileChanged", err)
+	}
+}
+
+// TestLedgerInstalledFile: the cheap, I/O-free "is this a ledger file"
+// check agrees with LibraryDirs' scope.
+func TestLedgerInstalledFile(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	if !f.led.InstalledFile(f.exe) || !f.led.InstalledFile(filepath.Join(f.cudart.Path, "cudart64_12.dll")) {
+		t.Fatal("a file of a committed record is not a ledger file")
+	}
+	for _, p := range []string{filepath.Join(e.state, "x"), f.dep.Path, "", "relative", "/srv/ai/binaries/vllm/v1/bin/vllm"} {
+		if f.led.InstalledFile(p) {
+			t.Errorf("%q counted as a ledger file", p)
+		}
+	}
+	f.led.MarkDeleting(f.dep.JobID)
+	if f.led.InstalledFile(f.exe) {
+		t.Fatal("a file of a record being deleted counted as a ledger file")
+	}
+}

@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,7 +12,6 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
-	"time"
 )
 
 // Shared libraries of a started binary (storage-servers section 18): a
@@ -136,14 +136,43 @@ func (ex expandedSpec) withLibraryDirs(goos string, dirs []string) expandedSpec 
 // checkLibraryDirs is the runtime's own check of a resolver's answer, on top
 // of the ledger's (which keeps every directory below its install
 // directories' .shared tree): each dir is absolute, already clean and free
-// of this host's list separator, which would split it into two entries.
+// of this host's list separator, which would split it into two entries. A
+// failure is a dependency mismatch of class "unexpected file".
 func checkLibraryDirs(dirs []string) error {
 	for _, d := range dirs {
 		if d == "" || !filepath.IsAbs(d) || filepath.Clean(d) != d || strings.ContainsRune(d, os.PathListSeparator) {
-			return installedClass("unexpected file")
+			return dependencyClass("unexpected file")
 		}
 	}
 	return nil
+}
+
+// dependencyClass is a dependency mismatch the runtime finds itself: a bare
+// failure class carrying codeDependencyMismatch.
+type dependencyClass string
+
+func (c dependencyClass) Error() string       { return string(c) }
+func (c dependencyClass) ReasonClass() string { return string(c) }
+func (dependencyClass) ErrorCode() string     { return codeDependencyMismatch }
+
+// isDependencyMismatch reports whether a resolver failure is about a shared
+// package (an error whose ErrorCode() is codeDependencyMismatch, as the
+// install ledger's is) rather than the started binary's own package.
+func isDependencyMismatch(err error) bool {
+	var c interface{ ErrorCode() string }
+	return errors.As(err, &c) && c.ErrorCode() == codeDependencyMismatch
+}
+
+// dependencyRefusal is the not_permitted verdict of a failed resolve, never
+// naming a path or the resolver's own wording: a shared package's failure is
+// codeDependencyMismatch with the class (dependencyMismatchRefusalOf); the
+// started binary's own package failing is exactly the opt-in path's refusal
+// (installedVerifyFailure), without a code.
+func dependencyRefusal(err error) (msg, code string) {
+	if isDependencyMismatch(err) {
+		return dependencyMismatchRefusalOf(err), codeDependencyMismatch
+	}
+	return installedVerifyFailure(err).Error(), ""
 }
 
 // dependencyMismatchRefusalOf is the not_permitted message of a start whose
@@ -153,84 +182,76 @@ func dependencyMismatchRefusalOf(err error) string {
 	return fmt.Sprintf("runtime: a shared package the binary depends on failed verification (%s): %s", codeDependencyMismatch, installedReason(err))
 }
 
-// resolvesDependencies reports whether a start of spec resolves its
-// binary's shared libraries first: only a native spec, only under a
-// configured resolver. A WSL spec never does (WSL targets get no shared
-// packages).
+// resolvesDependencies reports whether a start of spec asks the resolver at
+// all: only a native spec, only under a configured resolver. A WSL spec never
+// does (WSL targets get no shared packages).
 func (p LocalPolicy) resolvesDependencies(spec Spec) bool {
 	return p.Dependencies != nil && !spec.IsWSL()
 }
 
-// clockNow is p's clock (p.now, time.Now when unset), the one fresh() reads.
-func (p LocalPolicy) clockNow() time.Time {
-	if p.now != nil {
-		return p.now()
-	}
-	return time.Now()
-}
-
-// cmdDependenciesResolved carries one off-owner dependency resolve
-// (requestDependencies) back to the owner: the binary it was for, the
-// library dirs (nil: none), the failure, and when the resolve ended.
+// cmdDependenciesResolved carries one off-owner resolve (requestDependencies)
+// back to the owner: the binary it was for, the library dirs (nil: none) and
+// the failure.
 type cmdDependenciesResolved struct {
 	key  string
 	dirs []string
 	err  error
-	end  time.Time
 }
 
 func (cmdDependenciesResolved) isCommand() {}
 
-// dependencyResult is a successful resolve kept on the owner
-// (owner.depsResolved): the dirs and when the resolve ended.
+// dependencyResult is a successful resolve handed to the instances that
+// waited for it (specState.depsReady), for the one admission its answer
+// wakes.
 type dependencyResult struct {
 	dirs []string
-	end  time.Time
 }
 
 // heldForDependencies is admitAndStart's step, after Permit let the start
-// through, for an instance whose binary's shared libraries must be resolved
-// (LocalPolicy.resolvesDependencies), and reports whether it held st back.
-// It sets st.libDirs to the dirs startProcess injects (nil for none).
+// through, and reports whether it held st back. It sets st.libDirs to the
+// dirs startProcess injects (nil for none).
 //
-// The resolve re-verifies every shared package the binary depends on and
-// may hash all of them on a cold cache, so it runs off the owner
-// (requestDependencies), exactly like an installed binary's verification
-// (heldForInstalledVerify): the instance waits for its answer here, before
-// admission -- queued, state untouched, nothing evicted -- and the answer
-// re-asks it (handleDependenciesResolved). A successful result lets starts
-// of that binary go for installedVerifyFreshness after it ended, the same
-// window as the binary's own verification. A BURST instance does not wait: it
-// is refused at once with ErrInstanceNoCapacity and the resolve is started
-// all the same.
+// Every start of a ledger file is verified on its own (spec C5, ruling R18):
+// the resolver's cheap, in-memory InstalledFile decides on the owner whether
+// the binary is a file of an installed package at all -- a binary that is
+// not starts at once, unresolved, its environment untouched. A ledger file
+// waits for a resolve (requestDependencies), which re-verifies the binary's
+// whole package and every shared package it depends on through the ledger's
+// hash cache (keyed by file identity, size, mtime and ctime) and may hash
+// them on a cold cache, so it runs off the owner like an installed binary's
+// verification: the instance waits before admission, queued, state
+// untouched, nothing evicted, and the answer re-asks it with the result
+// (st.depsReady), which this very admission consumes. No result outlives the
+// wake it was handed to, so no start reuses another start's verification. A
+// burst instance waits for its own resolve too: there is no result it could
+// be refused in favour of.
 func (o *owner) heldForDependencies(st *specState, specID string) bool {
 	st.libDirs = nil
+	ready := st.depsReady
+	st.depsReady = nil
 	if !o.policy.resolvesDependencies(st.spec) {
 		return false
 	}
-	key := st.spec.Binary
-	if res, ok := o.depsResolved[key]; ok && o.policy.fresh(res.end, installedVerifyFreshness) {
-		st.libDirs = res.dirs
+	if ready != nil {
+		st.libDirs = ready.dirs
 		return false
 	}
-	o.requestDependencies(key)
-	if st.burst() {
-		slog.Debug("runtime: burst instance refused: its shared libraries need verification", "spec", specID)
-		o.failPending(st, ErrInstanceNoCapacity)
-		return true
+	if !o.policy.Dependencies.InstalledFile(st.spec.Binary) {
+		return false
 	}
+	o.requestDependencies(st.spec.Binary)
 	st.waitingOnDeps = true
 	st.decidedTurn = 0
-	slog.Debug("runtime: instance waits for the verification of its shared libraries", "spec", specID)
+	slog.Debug("runtime: instance waits for the verification of its installed package and shared libraries", "spec", specID)
 	return true
 }
 
 // requestDependencies starts the resolve of binary key off the owner, unless
-// one is already running for it: however many instances wait for one
-// binary, it is resolved once. Like requestInstalledVerify's check the
-// goroutine is not tracked in the manager's WaitGroup (a cold resolve reads
-// whole packages and cannot be cancelled; Close must not wait for it); it
-// touches only the resolver, which is safe for concurrent use, and postCmd.
+// one is already running for it: instances that wait for one binary at the
+// same time share it. Like requestInstalledVerify's check the goroutine is
+// not tracked in the manager's WaitGroup (a cold resolve reads whole
+// packages and cannot be cancelled; Close must not wait for it); it touches
+// only the resolver, which is safe for concurrent use, and postCmd.
 func (o *owner) requestDependencies(key string) {
 	r := o.policy.Dependencies
 	if o.closing || r == nil || o.depsInFlight[key] {
@@ -240,7 +261,7 @@ func (o *owner) requestDependencies(key string) {
 		o.depsInFlight = make(map[string]bool)
 	}
 	o.depsInFlight[key] = true
-	m, p := o.m, o.policy
+	m := o.m
 	go func() {
 		if m.closing.Load() {
 			return // nothing will start any more
@@ -252,16 +273,16 @@ func (o *owner) requestDependencies(key string) {
 		if err != nil {
 			dirs = nil
 		}
-		m.postCmd(cmdDependenciesResolved{key: key, dirs: dirs, err: err, end: p.clockNow()})
+		m.postCmd(cmdDependenciesResolved{key: key, dirs: dirs, err: err})
 	}()
 }
 
 // handleDependenciesResolved takes a resolve's answer on the owner. A
-// failure refuses every instance waiting for that binary, not_permitted
-// with codeDependencyMismatch and the failure class (never a path), and
-// forgets any earlier result. Success keeps the result (pruning those that
-// aged out) and re-asks the waiters through the ordinary admission wake,
-// whose Permit runs again in the turn that starts the process.
+// failure refuses every instance waiting for that binary not_permitted
+// (dependencyRefusal). Success hands the result to each waiter and re-asks
+// them through the ordinary admission wake, whose Permit runs again in the
+// turn that starts the process; a result not consumed by that wake is
+// dropped.
 func (o *owner) handleDependenciesResolved(c cmdDependenciesResolved) {
 	delete(o.depsInFlight, c.key)
 	if o.closing {
@@ -271,20 +292,25 @@ func (o *owner) handleDependenciesResolved(c cmdDependenciesResolved) {
 		return st.waitingOnDeps && st.proc == nil && o.policy.resolvesDependencies(st.spec) && st.spec.Binary == c.key
 	}
 	if c.err != nil {
-		delete(o.depsResolved, c.key)
 		o.refuseDependencyWaiters(waits, c.err)
 		return
 	}
-	o.keepDependencyResult(c)
 	// A waiter no longer wanted is not re-asked: its wait is over. Collected
 	// before the wake, which may hold a re-asked one back again.
 	var over []*specState
 	for _, st := range o.specs {
-		if waits(st) && !wantsWake(st) {
+		if !waits(st) {
+			continue
+		}
+		st.depsReady = &dependencyResult{dirs: c.dirs}
+		if !wantsWake(st) {
 			over = append(over, st)
 		}
 	}
 	o.wakeAdmission(func(st *specState) bool { return waits(st) && wantsWake(st) })
+	for _, st := range o.specs {
+		st.depsReady = nil // only the wake it was handed to may use it
+	}
 	for _, st := range over {
 		st.waitingOnDeps = false
 	}
@@ -292,35 +318,20 @@ func (o *owner) handleDependenciesResolved(c cmdDependenciesResolved) {
 
 // refuseDependencyWaiters is handleDependenciesResolved's failure path:
 // every instance waits selects stops waiting, and each one still wanted up
-// is refused not_permitted with codeDependencyMismatch.
+// is refused with dependencyRefusal's verdict.
 func (o *owner) refuseDependencyWaiters(waits func(*specState) bool, err error) {
-	msg := dependencyMismatchRefusalOf(err)
-	slog.Warn("runtime: a shared package a binary depends on failed verification; refusing its start",
-		"code", codeDependencyMismatch, "class", installedReason(err))
+	msg, code := dependencyRefusal(err)
+	slog.Warn("runtime: an installed package or a shared package it depends on failed verification; refusing its start",
+		"code", code, "class", installedReason(err))
 	for _, st := range o.specs {
 		if !waits(st) {
 			continue
 		}
 		st.waitingOnDeps = false
 		if o.wantsUp(st) {
-			o.setNotPermittedCode(st, msg, codeDependencyMismatch)
+			o.setNotPermittedCode(st, msg, code)
 		}
 	}
-}
-
-// keepDependencyResult stores a successful resolve, dropping the results
-// that aged out of installedVerifyFreshness (bounded to the binaries started
-// within the window).
-func (o *owner) keepDependencyResult(c cmdDependenciesResolved) {
-	if o.depsResolved == nil {
-		o.depsResolved = make(map[string]dependencyResult)
-	}
-	for k, res := range o.depsResolved {
-		if !o.policy.fresh(res.end, installedVerifyFreshness) {
-			delete(o.depsResolved, k)
-		}
-	}
-	o.depsResolved[c.key] = dependencyResult{dirs: c.dirs, end: c.end}
 }
 
 // injectStartLibraryDirs applies st.libDirs (heldForDependencies) to the

@@ -1756,12 +1756,18 @@ time out; the next one finds the cache warm.
 The scope is **any start of a ledger file**, however the binary was permitted: the local policy
 gets the ledger as its dependency resolver whenever the ledger opened, with or without the opt-in,
 so an exact `runtime_allowed_binaries` entry that points into an installed package is covered as
-well. Before every native start the runtime asks `Ledger.LibraryDirs` for the binary. A binary
-that lies inside the directory of a committed native binary record with dependencies
-([§7.1](#71-shared-packages)) is resolved; any other (not inside a record, a record without
-dependencies, a record being deleted, a WSL spec, which never gets shared packages) starts with its
-environment unchanged. For each dependency the committed native shared record that satisfies it
-(same key and digest, not being deleted) is verified exactly like a started package above (real
+well. Before every native start the runtime asks the ledger, in memory and without touching the
+disk, whether the binary lies inside the directory of a committed native binary record that is
+not being deleted (`Ledger.InstalledFile`); any other binary (not inside a record, a record being
+deleted, a WSL spec, which never gets shared packages) pays only that lookup and starts with its
+environment unchanged. For a ledger file the runtime then asks `Ledger.LibraryDirs`, which first
+re-verifies the binary's **own whole package** exactly like a started package above, whatever
+permitted the start (the opt-in or an exact allowlist entry); a failure refuses the start with
+the opt-in path's refusal (`runtime: installed binary failed verification
+(runtime_allow_installed_binaries): <class>`, no code). A record without dependencies
+([§7.1](#71-shared-packages)) then starts with its environment unchanged. For each dependency the
+committed native shared record that satisfies it (same key and digest, not being deleted) is
+verified exactly like a started package above (real
 directories, no unlisted entry, every file's size and SHA-256 through the same hash cache, a
 snapshot package against its snapshot), and its directories are collected: the shared package's
 root, then each of its descriptor's `library_dirs` ([§20.1](#201-what-the-descriptor-limits)),
@@ -1776,13 +1782,16 @@ injected environment; the agent logs the injected directories, never the variabl
 dependency that is missing, being deleted or fails verification refuses the start `not_permitted`
 with code `runtime.dependency_mismatch` and `runtime: a shared package the binary depends on failed
 verification (runtime.dependency_mismatch): <class>` (the classes above, never a path). The resolve
-runs off the event loop like the installed-binary check (one goroutine per binary, the instance
-waiting before admission, a burst instance refused with no capacity), and a successful resolve lets
-starts of that binary go for 30 s after it ended. Cost: on a warm cache a `stat` per file and a
-directory read per directory of each shared package, on a cold one their bytes; the prewarm keeps
-shared packages hot, also those whose descriptor declares no entry points. A dependant's own package
-is verified as above only on the opt-in path; under an exact allowlist entry that entry is the
-operator's trust, as before. Windows searches `PATH` after the application and system directories,
+runs off the event loop like the installed-binary check, the instance waiting before admission;
+instances of one binary that wait at the same time share the resolve in flight, a burst instance
+included. No result outlives the start it was resolved for: every start of a ledger file re-runs
+it, and what repeated starts save is exactly what the installed-binary check saves, the hash
+cache keyed by file identity, size, mtime and ctime, so a file whose identity changed is hashed
+again. Cost per start: on a warm cache a `stat` per file and a directory read per directory of the
+dependant's package and of each shared package, on a cold one their bytes; the prewarm keeps
+shared packages hot, also those whose descriptor declares no entry points. On the opt-in path the
+dependant's own package is thus verified twice, once by the permit check and once here, the second
+on a warm cache. Windows searches `PATH` after the application and system directories,
 so a same-named DLL there still loads first; macOS drops `DYLD_LIBRARY_PATH` when the entry point is
 a script run through a protected system interpreter.
 

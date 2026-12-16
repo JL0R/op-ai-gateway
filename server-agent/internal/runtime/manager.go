@@ -1547,10 +1547,10 @@ type specState struct {
 	verifiedOK    bool
 	verifyRetried bool
 
-	// waitingOnDeps is true while this native instance is held back because
-	// its binary's shared libraries have no fresh resolve (heldForDependencies):
-	// the resolve, which re-verifies every shared package the binary depends
-	// on, runs off the owner (requestDependencies), and its answer re-asks
+	// waitingOnDeps is true while this native instance, a file of an
+	// installed package, waits for its start's resolve (heldForDependencies):
+	// the resolve, which re-verifies the package and every shared package it
+	// depends on, runs off the owner (requestDependencies), and its answer re-asks
 	// exactly these instances or, if it failed, refuses them
 	// (handleDependenciesResolved). admitAndStart rewrites it on every
 	// verdict, like waitingOnVerify.
@@ -1559,6 +1559,11 @@ type specState struct {
 	// admission injects (heldForDependencies sets them on every pass, nil for
 	// none; startProcess reads them in the same turn).
 	libDirs []string
+	// depsReady is the resolve handed to this instance by the wake of its
+	// answer (handleDependenciesResolved), consumed by that admission's
+	// heldForDependencies and dropped after the wake: no start reuses
+	// another start's verification.
+	depsReady *dependencyResult
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
@@ -1902,11 +1907,9 @@ type owner struct {
 	// each once (requestInstalledVerify).
 	installedVerifyInFlight map[string]bool
 	// depsInFlight names the binaries whose off-owner dependency resolve is
-	// running (requestDependencies), so a burst of starts resolves each once;
-	// depsResolved keeps each binary's last successful resolve, used while
-	// it is at most installedVerifyFreshness old (heldForDependencies).
+	// running (requestDependencies), so instances waiting for one binary at
+	// the same time share it.
 	depsInFlight map[string]bool
-	depsResolved map[string]dependencyResult
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -3653,9 +3656,9 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 		o.setNotPermitted(st, err.Error())
 		return
 	}
-	// A native start of a binary whose package depends on shared packages
-	// waits for their off-owner re-verification, whatever permitted the
-	// binary (heldForDependencies).
+	// A native start of a file of an installed package waits for the
+	// off-owner re-verification of that package and its shared packages,
+	// whatever permitted the binary (heldForDependencies).
 	if o.heldForDependencies(st, specID) {
 		return
 	}

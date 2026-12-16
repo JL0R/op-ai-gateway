@@ -2797,15 +2797,30 @@ func TestSpecEnvOverridesMirrorEnv(t *testing.T) {
 	}
 }
 
-// fakeResolver is a DependencyResolver: it answers dirs and err for every
-// binary, counts its calls, and waits for block (when set) before
-// answering.
+// fakeResolver is a DependencyResolver: every binary is a ledger file
+// unless notLedger is set (counted in lookups); LibraryDirs answers dirs and
+// err, counts its calls, and waits for block (when set) before answering.
 type fakeResolver struct {
-	mu    sync.Mutex
-	dirs  []string
-	err   error
-	calls int
-	block chan struct{}
+	mu        sync.Mutex
+	notLedger bool
+	lookups   int
+	dirs      []string
+	err       error
+	calls     int
+	block     chan struct{}
+}
+
+func (r *fakeResolver) InstalledFile(string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lookups++
+	return !r.notLedger
+}
+
+func (r *fakeResolver) set(f func(r *fakeResolver)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f(r)
 }
 
 func (r *fakeResolver) LibraryDirs(string) ([]string, error) {
@@ -2895,7 +2910,7 @@ func TestStartRefusedOnDependencyMismatch(t *testing.T) {
 		r    *fakeResolver
 		want string
 	}{
-		"changed dependency": {&fakeResolver{err: classErr{"changed: /srv/ai/binaries/.shared/cudart/12.4/cudart.so", "file changed"}}, dependencyMismatchRefusal},
+		"changed dependency": {&fakeResolver{err: dependencyCoded{classErr{"changed: /srv/ai/binaries/.shared/cudart/12.4/cudart.so", "file changed"}}}, dependencyMismatchRefusal},
 		"relative dir":       {&fakeResolver{dirs: []string{"lib"}}, "runtime: a shared package the binary depends on failed verification (runtime.dependency_mismatch): unexpected file"},
 	}
 	for name, c := range cases {
@@ -2919,9 +2934,10 @@ func TestStartRefusedOnDependencyMismatch(t *testing.T) {
 	}
 }
 
-// TestDependencyResolveOffLoop: the resolver (which may hash a whole shared
-// package) runs off the event loop -- Status answers while it blocks -- and
-// instances waiting on one binary share a single resolve.
+// TestDependencyResolveOffLoop: the resolver (which may hash whole
+// packages) runs off the event loop -- Status answers while it blocks -- and
+// instances waiting on one binary at the same time share the resolve in
+// flight (a later admission resolves again: every start verifies).
 func TestDependencyResolveOffLoop(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
@@ -2943,14 +2959,14 @@ func TestDependencyResolveOffLoop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Status blocked while a dependency resolve ran")
 	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves while one is in flight = %d, want 1 (shared by both waiting instances)", n)
+	}
 	close(block)
 	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatalf("EnsureRunning: %v", err)
 		}
-	}
-	if n := r.callCount(); n != 1 {
-		t.Fatalf("resolves = %d, want 1 (shared by both instances)", n)
 	}
 }
 
@@ -2975,10 +2991,10 @@ func TestResolvesDependencies(t *testing.T) {
 	}
 }
 
-// TestDependencyResolveFreshness: a successful resolve lets starts of the
-// binary go for installedVerifyFreshness (the window of the binary's own
-// verification); the first start after it resolves again.
-func TestDependencyResolveFreshness(t *testing.T) {
+// TestDependencyResolveEveryStart (ruling R18): every start of a ledger
+// file gets a resolve of its own -- no time window -- so a dependency that
+// changes between two starts refuses the second one at once.
+func TestDependencyResolveEveryStart(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
 	clock := newFakeClock()
@@ -2992,20 +3008,95 @@ func TestDependencyResolveFreshness(t *testing.T) {
 	if err := ensure(t, m, "model-a"); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
-	clock.Advance(installedVerifyFreshness - time.Second)
 	restart(t, m, spec)
 	if err := ensure(t, m, "model-a"); err != nil {
-		t.Fatalf("fresh start: %v", err)
-	}
-	if n := r.callCount(); n != 1 {
-		t.Fatalf("resolves after a start within the window = %d, want 1", n)
-	}
-	clock.Advance(2 * time.Second)
-	restart(t, m, spec)
-	if err := ensure(t, m, "model-a"); err != nil {
-		t.Fatalf("stale start: %v", err)
+		t.Fatalf("second start: %v", err)
 	}
 	if n := r.callCount(); n != 2 {
-		t.Fatalf("resolves after the window = %d, want 2", n)
+		t.Fatalf("resolves for two starts = %d, want 2", n)
+	}
+	r.set(func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("start right after the change = %v, want ErrNotPermitted", err)
+	}
+	if st := statusFor(m, "spec-a"); st == nil || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("status = %+v, want code %s", st, codeDependencyMismatch)
+	}
+}
+
+// dependencyCoded marks an error with the install ledger's dependency code
+// (install.Error.ErrorCode), as the ledger does for a shared package.
+type dependencyCoded struct{ error }
+
+func (dependencyCoded) ErrorCode() string { return codeDependencyMismatch }
+func (e dependencyCoded) Unwrap() error   { return e.error }
+
+// TestStartRefusedOnOwnPackageChange (ruling R18): an exact allowlist entry
+// into an installed package, the opt-in off, whose own package changed is
+// refused with the very refusal the opt-in path uses (no code), not as a
+// dependency mismatch.
+func TestStartRefusedOnOwnPackageChange(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{err: classErr{"changed: /srv/ai/binaries/llama/b1/llama-server", "file changed"}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+	}
+	st := statusFor(m, "spec-a")
+	if st == nil || st.LastError == nil || st.LastError.Message != fileChangedRefusal || st.LastError.Code != "" {
+		t.Fatalf("status = %+v, want %q without a code", st, fileChangedRefusal)
+	}
+}
+
+// TestNonLedgerBinarySkipsResolve: a binary the resolver's cheap lookup
+// does not know starts at once, never resolved, its environment untouched.
+func TestNonLedgerBinarySkipsResolve(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{notLedger: true, dirs: []string{"/never"}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	logs := t.TempDir()
+	m.Apply(Config{Specs: []Spec{libEnvSpec("spec-a", "model-a", filepath.Join(logs, "a"))}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if got := readEnvLog(t, filepath.Join(logs, "a")); got != "unset" {
+		t.Fatalf("child env = %q, want unset", got)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.calls != 0 || r.lookups == 0 {
+		t.Fatalf("lookups %d, resolves %d; want the lookup only", r.lookups, r.calls)
+	}
+}
+
+// TestDependencyResolveBurstWaitsForItsOwn: a burst instance of a ledger
+// file waits for its own start's resolve (there is no result to reuse) and
+// then starts.
+func TestDependencyResolveBurstWaitsForItsOwn(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	spec := baseSpec("S", "m")
+	spec.Replicable = true
+	spec.RAMMB = 64
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "m#1"); err != nil {
+		t.Fatalf("EnsureRunning(m#1) = %v, want a start", err)
+	}
+	if r.callCount() == 0 {
+		t.Fatal("the burst start was not resolved")
 	}
 }

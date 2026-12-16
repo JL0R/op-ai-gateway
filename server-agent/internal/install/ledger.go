@@ -1634,41 +1634,50 @@ func (l *Ledger) ClearAsDependency(jobID string) error {
 }
 
 // LibraryDirs is the runtime's dependency resolver (runtime.DependencyResolver,
-// wired in main whenever the ledger opened): the library directories of the
-// shared packages the started binary's package depends on, each re-verified
-// for this start.
+// wired in main whenever the ledger opened), asked before every start of a
+// ledger file (InstalledFile): it re-verifies the started binary's whole
+// package and every shared package that package depends on, and returns the
+// shared packages' library directories (spec C5/C6, ADR-153).
 //
 // binary is a file of a ledger record when it is an absolute, clean path
-// strictly inside the directory of a committed native binary record (records
-// never nest, so at most one matches) -- any file of the package, not only
-// an entry point, so an exact runtime_allowed_binaries entry that points
-// into the package is covered as well as the installed-binary opt-in.
-// Anything else is nil, nil and the start keeps its environment: a path
-// outside every record, a record without dependencies, a record a delete has
-// marked (MarkDeleting), a WSL record's Linux path (WSL targets get no
-// shared packages).
+// strictly inside the directory of a committed native binary record that is
+// not marked deleting (records never nest, so at most one matches) -- any
+// file of the package, not only an entry point, so an exact
+// runtime_allowed_binaries entry that points into the package is covered as
+// well as the installed-binary opt-in. Anything else is nil, nil and the
+// start keeps its environment: a path outside every record, a record a
+// delete has marked (MarkDeleting), a WSL record's Linux path (WSL targets
+// get no shared packages).
 //
-// For each dependency, in order, the committed native shared binary record
-// that satisfies it and is not marked deleting is verified exactly like a
-// started package (verifyPackage with hashing: the directories down to it
-// real, no unlisted entry, every file of the recorded size and SHA-256 --
-// through the hash cache keyed by file identity, size, mtime and, on Linux
-// and macOS, ctime -- or a snapshot record against its snapshot), and its
-// directories are collected: its root, then each of its descriptor's
-// library_dirs, which must be a real directory (no symlinked component)
-// below the root. Every directory is absolute, clean and strictly below
-// <binaries dir>/.shared. A dependency that is not installed, not verified
-// or not shaped so is an *Error with CodeDependencyMismatch wrapping the
-// failure class (ErrInstalledFileMissing, ErrInstalledFileChanged,
-// ErrInstalledUnexpectedFile), never a path.
+// The record's own package is verified first, exactly like
+// VerifyInstalledBinary verifies a started package (verifyPackage with
+// hashing: the directories down to it real, no unlisted entry, every file of
+// the recorded size and SHA-256 through the hash cache keyed by file
+// identity, size, mtime and, on Linux and macOS, ctime, or a snapshot record
+// against its snapshot). Its failure is returned as that very typed failure
+// (ErrInstalledFileMissing, ErrInstalledFileChanged,
+// ErrInstalledUnexpectedFile), which the runtime reports as the opt-in path
+// does. A record without dependencies then answers nil, nil.
 //
-// On a cold cache it hashes every file of each shared package, so the
-// runtime calls it off its event loop; on a warm one it costs stat calls and
+// Then, for each dependency in order, the committed native shared binary
+// record that satisfies it and is not marked deleting is verified the same
+// way and its directories are collected: its root, then each of its
+// descriptor's library_dirs, which must be a real directory (no symlinked
+// component) below the root. Every directory is absolute, clean and strictly
+// below <binaries dir>/.shared. A dependency that is not installed, not
+// verified or not shaped so is an *Error with CodeDependencyMismatch wrapping
+// the failure class, never a path.
+//
+// On a cold cache it hashes every file of these packages, so the runtime
+// calls it off its event loop; on a warm one it costs stat calls and
 // directory reads.
 func (l *Ledger) LibraryDirs(binary string) ([]string, error) {
-	deps, ok := l.dependenciesOf(binary)
+	rec, deps, ok := l.dependenciesOf(binary)
 	if !ok {
 		return nil, nil
+	}
+	if err := l.verifyPackage(rec, true); err != nil {
+		return nil, ownPackageFailure(err)
 	}
 	var dirs []string
 	for _, d := range deps {
@@ -1687,6 +1696,16 @@ func (l *Ledger) LibraryDirs(binary string) ([]string, error) {
 	return dirs, nil
 }
 
+// InstalledFile reports whether binary is a file of a ledger record in
+// LibraryDirs' sense (inside a committed native binary record not marked
+// deleting). It reads the ledger in memory only, no file I/O, so the runtime
+// asks it on its event loop for every native start and resolves only a
+// ledger file off the loop.
+func (l *Ledger) InstalledFile(binary string) bool {
+	_, ok := l.fileRecord(binary)
+	return ok
+}
+
 // resolvedDependency is one dependency of a started package: the shared
 // record that satisfies it, if one is installed (found).
 type resolvedDependency struct {
@@ -1694,30 +1713,54 @@ type resolvedDependency struct {
 	found bool
 }
 
-// dependenciesOf finds the committed native binary record binary lies
-// strictly inside (LibraryDirs) and resolves its dependencies to committed
-// shared records; ok is false when there is no such record, it has no
-// dependencies or a delete has marked it.
-func (l *Ledger) dependenciesOf(binary string) (deps []resolvedDependency, ok bool) {
+// fileRecord returns a copy of the committed native binary record binary
+// lies strictly inside, unless a delete has marked it.
+func (l *Ledger) fileRecord(binary string) (Record, bool) {
 	if !canonicalAbs(binary) || !pathStrictlyWithin(binary, l.binDir, l.fold) {
-		return nil, false
+		return Record{}, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, r := range l.records {
+	i, ok := l.fileRecordLocked(binary)
+	if !ok {
+		return Record{}, false
+	}
+	return cloneRecord(l.records[i]), true
+}
+
+// fileRecordLocked is fileRecord's lookup, the index into records. Caller
+// holds mu.
+func (l *Ledger) fileRecordLocked(binary string) (int, bool) {
+	for i, r := range l.records {
 		if r.Target != "" || r.Kind != pkgfmt.KindBinary || !pathStrictlyWithin(binary, r.Path, l.fold) {
 			continue
 		}
-		if _, marked := l.deleting[r.JobID]; marked || len(r.Dependencies) == 0 {
-			return nil, false
+		if _, marked := l.deleting[r.JobID]; marked {
+			return 0, false
 		}
-		deps = make([]resolvedDependency, len(r.Dependencies))
-		for i, ref := range r.Dependencies {
-			deps[i] = l.sharedForLocked(ref)
-		}
-		return deps, true
+		return i, true
 	}
-	return nil, false
+	return 0, false
+}
+
+// dependenciesOf finds binary's record (fileRecord) and resolves its
+// dependencies to committed shared records, in one hold of the lock.
+func (l *Ledger) dependenciesOf(binary string) (rec Record, deps []resolvedDependency, ok bool) {
+	if !canonicalAbs(binary) || !pathStrictlyWithin(binary, l.binDir, l.fold) {
+		return Record{}, nil, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i, ok := l.fileRecordLocked(binary)
+	if !ok {
+		return Record{}, nil, false
+	}
+	rec = cloneRecord(l.records[i])
+	deps = make([]resolvedDependency, len(rec.Dependencies))
+	for j, ref := range rec.Dependencies {
+		deps[j] = l.sharedForLocked(ref)
+	}
+	return rec, deps, true
 }
 
 // sharedForLocked returns the committed native shared binary record that
@@ -1756,6 +1799,17 @@ func (l *Ledger) sharedLibraryDirs(sh Record) ([]string, error) {
 		dirs = append(dirs, filepath.Join(sh.Path, rel))
 	}
 	return dirs, nil
+}
+
+// ownPackageFailure is LibraryDirs' refusal for the started package itself:
+// err's typed verification failure, ErrInstalledFileChanged for anything
+// else, so no wording that could hold a path reaches the runtime.
+func ownPackageFailure(err error) error {
+	var ve *verifyError
+	if !errors.As(err, &ve) {
+		return ErrInstalledFileChanged
+	}
+	return ve
 }
 
 // dependencyMismatch is LibraryDirs' refusal: CodeDependencyMismatch

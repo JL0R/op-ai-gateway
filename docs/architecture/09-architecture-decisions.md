@@ -15663,10 +15663,12 @@ now means "on an off-loop result no older than 30 s plus the entry-point check i
 own turn"; the rest of the decision stands.
 
 **Amended by [ADR-153](#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)
-(shared packages).** "The whole package" now includes every shared package the started binary's package depends on:
-before any start of a ledger file, however the binary was permitted, each is re-verified with the same checks and
-hash cache and its directories are put on the library search path; a missing or changed one refuses the start with
-`runtime.dependency_mismatch`.
+(shared packages).** Before any start of a ledger file, however the binary was permitted (the opt-in or an exact
+`runtime_allowed_binaries` entry that points into the install directory), the whole package is re-verified, and "the
+whole package" now includes every shared package the started binary's package depends on: each is re-verified with
+the same checks and hash cache, with no result reused across starts, and its directories are put on the library
+search path. A changed own package refuses the start with this decision's refusal (no code), a missing or changed
+shared package with `runtime.dependency_mismatch`.
 
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
@@ -17305,11 +17307,15 @@ finds instead.
 
 - **Scope: any start of a ledger file.** Before every native start the runtime asks the install ledger
   (`runtime.DependencyResolver`, wired whenever the ledger opened, independent of
-  `runtime_allow_installed_binaries`) for the binary's library directories. A binary that lies inside the directory of
-  a committed native binary record with dependencies gets them; any other binary (not installed, no dependencies, a
-  record being deleted) gets nothing and starts with its environment as before. An exact `runtime_allowed_binaries`
-  entry that points into an installed package is covered like the opt-in path. WSL specs are never resolved: WSL
-  targets get no shared packages.
+  `runtime_allow_installed_binaries`) whether the binary lies inside the directory of a committed native binary
+  record not being deleted, an in-memory lookup with no disk access; any other binary pays only that lookup and starts
+  with its environment as before. For a ledger file the runtime asks for its library directories. An exact
+  `runtime_allowed_binaries` entry that points into an installed package is covered like the opt-in path. WSL specs
+  are never resolved: WSL targets get no shared packages.
+- **The dependant's own package first.** The resolve re-verifies the started binary's whole package exactly as
+  ADR-137 does, on every ledger-file start whatever permitted it; a failure refuses the start with ADR-137's refusal
+  (`runtime: installed binary failed verification (runtime_allow_installed_binaries): <class>`, no code). A record
+  without dependencies then starts with its environment unchanged.
 - **Re-verified like the binary.** For each dependency, the committed native shared record that satisfies it is
   checked exactly as ADR-137 checks a started package: every directory down to it real, no unlisted entry, every
   file of the recorded size and SHA-256 (a snapshot package against its snapshot), through the same hash cache keyed
@@ -17324,10 +17330,12 @@ finds instead.
   kept), `LD_LIBRARY_PATH` (Linux) or `DYLD_LIBRARY_PATH` (macOS), the existing value kept after them, a directory
   already present not added twice. The start's reported command and log masking see the injected environment; the
   directories are logged, never the variable's value.
-- **Off the event loop.** The resolve may hash whole shared packages, so it runs on a goroutine, one per binary
-  however many instances wait; the instance waits before admission, queued and nothing evicted, and a burst instance
-  is refused with no capacity while it runs. A successful resolve lets starts of that binary go for 30 s after it
-  ended, the window of the binary's own verification (ADR-139); a failure refuses every waiting instance.
+- **Off the event loop, once per start.** The resolve may hash whole packages, so it runs on a goroutine, at most one
+  in flight per binary and shared by every instance waiting on it at that moment, a burst instance included; the
+  instance waits before admission, queued and nothing evicted. A result is handed only to the admission its own wake
+  triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
+  ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
+  re-hash that a changed file would need. A failure refuses every waiting instance.
 
 **Rejected:**
 
@@ -17338,16 +17346,20 @@ finds instead.
 - **Resolving on the event loop:** a cold-cache start of a dependant hashes hundreds of megabytes of CUDA libraries;
   every other client of the runtime would wait (the stall ADR-139 removed).
 - **Only under the installed-binary opt-in:** an operator who allowlists an installed binary by hand would get a
-  dependant that cannot find its libraries, or finds other ones on the host.
+  dependant that cannot find its libraries, or finds other ones on the host, and its own package would start
+  unverified.
+- **Reusing a successful resolve for a time window:** a file changed within the window would start without the
+  re-hash its new identity calls for, a weaker check than the hash cache's identity rule.
 
 **Consequence:** A dependant finds its verified shared libraries without an allowlist edit or a system-wide `PATH`
-change, and a changed or removed shared package refuses its next start instead of loading other DLLs. The cost is one
-extra off-loop step per start: stat calls and directory reads over each shared package on a warm cache, its bytes on
-a cold one (the prewarm keeps it warm). `PATH` comes after the application and system directories in the Windows
-DLL search order, so a same-named DLL in either still wins; macOS strips `DYLD_LIBRARY_PATH` when the entry point is
-a script run through a system interpreter. A change within the 30 s window is caught by the next start's resolve and
-the verify-to-exec window of ADR-137 applies to shared packages alike. A dependant's own package is verified by
-ADR-137 only on the opt-in path; under an exact allowlist entry the entry is the operator's trust, as before.
+change, and a changed or removed shared package, or a changed own package under an exact allowlist entry, refuses
+its next start instead of loading other code. The cost is one extra off-loop step per ledger-file start: stat calls
+and directory reads over the dependant's package and each shared package on a warm cache, their bytes on a cold one
+(the prewarm keeps them warm); on the opt-in path the own package is checked twice, the second time on a warm cache.
+A non-ledger binary pays one in-memory lookup. `PATH` comes after the application and system directories in the
+Windows DLL search order, so a same-named DLL in either still wins; macOS strips `DYLD_LIBRARY_PATH` when the entry
+point is a script run through a system interpreter. The verify-to-exec window of ADR-137 applies to shared packages
+alike.
 → [Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
 [Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).

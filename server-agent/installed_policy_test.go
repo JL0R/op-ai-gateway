@@ -361,3 +361,37 @@ func TestDependencyResolverWiring(t *testing.T) {
 		t.Fatalf("no ledger: a typed-nil resolver (%T)", r)
 	}
 }
+
+// TestDependencyResolverRefusesChangedOwnPackage (ruling R18): with the
+// opt-in off, an exact allowlist entry into the install dir whose own
+// package changed by one byte is refused by the resolver every start makes
+// -- as the opt-in refusal (no dependency code), class "file changed".
+func TestDependencyResolverRefusesChangedOwnPackage(t *testing.T) {
+	e := newInstalledEnv(t)
+	policy := runtimectl.LocalPolicy{AllowedBinaries: []string{e.exe}, Dependencies: dependencyResolver(e.ledger)}
+	if policy.InstalledBinaries != nil {
+		t.Fatal("fixture: the opt-in is on")
+	}
+	if _, err := policy.Dependencies.LibraryDirs(e.exe); err != nil {
+		t.Fatalf("unchanged: %v", err)
+	}
+	b, err := os.ReadFile(e.lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0x01
+	if err := os.WriteFile(e.lib, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = policy.Dependencies.LibraryDirs(e.exe)
+	if !errors.Is(err, install.ErrInstalledFileChanged) {
+		t.Fatalf("after one changed byte: %v, want file changed", err)
+	}
+	var ie *install.Error
+	if errors.As(err, &ie) {
+		t.Fatalf("the own package's failure carries code %s", ie.Code)
+	}
+	if got, want := runtimectl.InstalledVerifyRefusal(err).Error(), installedRefusal+"file changed"; got != want {
+		t.Fatalf("refusal = %q, want %q", got, want)
+	}
+}
