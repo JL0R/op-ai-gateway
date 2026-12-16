@@ -91,11 +91,14 @@ type extractPlan struct {
 	sources      []string
 	staged       []string
 	sharedStaged string
-	// stagedVerified and sharedVerified are the present blobs the staged
-	// archives deduplicate against, hashed before the commit takes the
-	// install lock (blobStore.VerifyBlob; nil: none).
-	stagedVerified []os.FileInfo
-	sharedVerified os.FileInfo
+	// stagedVerified and sharedVerified are what the hashes of the present
+	// blobs the staged archives deduplicate against found, before the commit
+	// takes the install lock (blobStore.VerifyBlob; zero: nothing was read).
+	stagedVerified []blobCheck
+	sharedVerified blobCheck
+	// placed remembers the blobs the commit linked (placedBlobs), so a
+	// second archive of the same bytes is not hashed under the lock.
+	placed placedBlobs
 	// done: the extract completed before (a re-delivered document).
 	done bool
 }
@@ -107,28 +110,41 @@ type extractPlan struct {
 // commit changed nothing; one during the commit is undone (rollbackExtract).
 // The staging goes with the job, whatever its outcome, unless an undo
 // failed (recoverExtracts retries it at the next start).
-func (s *Server) runExtract(x transfer.Extract) transfer.JobReport {
+//
+// A shutdown is no failure: an extract it stopped while it prepared (any
+// preparation failure once the server is closing) or during its commit
+// returns reported false and reports nothing, like an install. A
+// preparation changed nothing; a stopped commit keeps its intent and
+// staging, as a crash there would, and the next start completes or undoes
+// it (recoverExtracts) before the job, still in the document, runs again.
+func (s *Server) runExtract(x transfer.Extract) (rep transfer.JobReport, reported bool) {
 	p, f := s.planExtract(x)
 	if f == nil && p.done {
-		return extractDoneReport(p)
+		return extractDoneReport(p), true
 	}
 	if f == nil {
 		f = s.prepareExtract(p)
 		defer s.space.Release(x.JobID)
+		if f != nil && s.ctx.Err() != nil {
+			f = errAborted
+		}
 	}
 	if f == nil {
 		s.installLocked(func() { f = s.commitExtract(p) })
 	}
 	if f == errSimulatedCrash {
-		return transfer.JobReport{JobID: x.JobID, Phase: transfer.PhaseFailed, ErrorCode: f.code}
+		return transfer.JobReport{JobID: x.JobID, Phase: transfer.PhaseFailed, ErrorCode: f.code}, true
 	}
 	if p != nil && f != nil && !p.intentWritten() {
 		removeExtractStaging(p.root, p.staging)
 	}
-	if f != nil {
-		return transfer.JobReport{JobID: x.JobID, Phase: transfer.PhaseFailed, ErrorCode: f.code, ErrorMessage: f.msg}
+	if f == errAborted {
+		return transfer.JobReport{}, false
 	}
-	return extractDoneReport(p)
+	if f != nil {
+		return transfer.JobReport{JobID: x.JobID, Phase: transfer.PhaseFailed, ErrorCode: f.code, ErrorMessage: f.msg}, true
+	}
+	return extractDoneReport(p), true
 }
 
 // intentWritten reports whether the plan's intent is still in staging (an
@@ -506,11 +522,14 @@ func (s *Server) verifyExistingShared(p *extractPlan) *jobFailure {
 }
 
 // hashMatches hashes the root-relative file rel afresh: it must hold sum,
-// else the extract fails with msg (stopped when the server closes).
+// else the extract fails with msg (errAborted when the server closes).
 func (s *Server) hashMatches(p *extractPlan, rel, sum, msg string) *jobFailure {
+	if h := s.opts.hooks.beforeExtractHash; h != nil {
+		h(rel)
+	}
 	got, err := hashFile(s.ctx, p.root, rel, sha256.New())
 	if s.ctx.Err() != nil {
-		return &jobFailure{errAborted.code, msgExtractStopped}
+		return errAborted
 	}
 	if err != nil || got != sum {
 		return extractFail(msg)
@@ -534,7 +553,7 @@ func (s *Server) prepareBinaryExtract(p *extractPlan) *jobFailure {
 			return f
 		}
 		if s.ctx.Err() != nil {
-			return &jobFailure{errAborted.code, msgExtractStopped}
+			return errAborted
 		}
 	}
 	if !p.x.Existing {
@@ -549,12 +568,11 @@ func (s *Server) prepareBinaryExtract(p *extractPlan) *jobFailure {
 // SHA-256 (blobStore.VerifyBlob) for the commit, which places them under the
 // install lock (see finalizePackage).
 func (s *Server) verifyExtractBlobs(p *extractPlan) *jobFailure {
-	stopped := &jobFailure{errAborted.code, msgExtractStopped}
-	p.stagedVerified = make([]os.FileInfo, len(p.staged))
+	p.stagedVerified = make([]blobCheck, len(p.staged))
 	for i, staged := range p.staged {
 		v, err := p.blobs.VerifyBlob(staged, p.originals[i].New.Files[0].SHA256)
 		if err != nil {
-			return stopped
+			return errAborted
 		}
 		p.stagedVerified[i] = v
 	}
@@ -563,7 +581,7 @@ func (s *Server) verifyExtractBlobs(p *extractPlan) *jobFailure {
 	}
 	v, err := p.blobs.VerifyBlob(p.sharedStaged, p.shared.Files[0].SHA256)
 	if err != nil {
-		return stopped
+		return errAborted
 	}
 	p.sharedVerified = v
 	return nil
@@ -718,7 +736,9 @@ func (p *extractPlan) repack(e catalogEntry, staged string, drop map[string]bool
 // writes its manifest, swaps every original's archive or rewrites its
 // manifest, then releases the model files the originals lost and removes
 // the staging. A failure before the last manifest is undone
-// (rollbackExtract). Runs under installLocked.
+// (rollbackExtract), unless the server is closing: then it returns
+// errAborted and leaves the intent and staging to recoverExtracts, as a
+// crash there would. Runs under installLocked.
 func (s *Server) commitExtract(p *extractPlan) *jobFailure {
 	if f := p.unchanged(); f != nil {
 		return f
@@ -740,6 +760,9 @@ func (s *Server) commitExtract(p *extractPlan) *jobFailure {
 	if err := s.applyExtract(p); err != nil {
 		if errors.Is(err, errExtractSimulatedCrash) {
 			return errSimulatedCrash
+		}
+		if s.ctx.Err() != nil {
+			return errAborted
 		}
 		slog.Warn("storage: an extract failed; undoing it", "job", p.x.JobID, "error", err)
 		if !s.undoExtract(p.root, p.staging, in) {
@@ -785,6 +808,7 @@ func sameManifest(a, b catalogEntry) bool {
 
 // applyExtract places the new shared package and changes every original.
 func (s *Server) applyExtract(p *extractPlan) error {
+	p.placed = placedBlobs{}
 	fault := s.opts.hooks.extractFault
 	if fault == nil {
 		fault = func(string) error { return nil }
@@ -838,7 +862,11 @@ func (p *extractPlan) placeShared() error {
 // all are the bytes copied through staging.
 func (p *extractPlan) placeSharedFile(i int, final, sum string) error {
 	if p.shared.Kind == pkgfmt.KindBinary {
-		return p.blobs.PlaceVerified(p.sharedStaged, final, sum, p.sharedVerified)
+		if err := p.blobs.PlaceVerified(p.sharedStaged, final, sum, p.placed.check(sum, p.sharedVerified)); err != nil {
+			return err
+		}
+		p.placed.note(p.blobs, final, sum)
+		return nil
 	}
 	staged := fmt.Sprintf("%s/shared-%d", p.staging, i)
 	if !p.blobPresent(sum) {
@@ -898,9 +926,11 @@ func (p *extractPlan) commitOriginal(i int) error {
 	if err := p.blobs.Release(tmp); err != nil {
 		return err
 	}
-	if err := p.blobs.PlaceVerified(p.staged[i], tmp, o.New.Files[0].SHA256, p.stagedVerified[i]); err != nil {
+	sum := o.New.Files[0].SHA256
+	if err := p.blobs.PlaceVerified(p.staged[i], tmp, sum, p.placed.check(sum, p.stagedVerified[i])); err != nil {
 		return err
 	}
+	p.placed.note(p.blobs, tmp, sum)
 	if err := p.root.Rename(final, oldArchiveRel(p.staging, o.Old)); err != nil {
 		return err
 	}
@@ -1314,7 +1344,12 @@ func (s *Server) spawnExtractLocked(x transfer.Extract) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		rep := s.runExtract(x)
+		rep, reported := s.runExtract(x)
+		if !reported {
+			// Stopped by a shutdown: it stays reported installing until
+			// the agent exits, and runs again after the next start.
+			return
+		}
 		if rep.Phase == transfer.PhaseDone {
 			s.keepExtractOutcome(x, rep)
 		}
@@ -1342,7 +1377,3 @@ func (s *Server) extractReportsLocked() []transfer.JobReport {
 	}
 	return out
 }
-
-// msgExtractStopped is the failure message of an extract stopped by a server
-// close or an abort.
-const msgExtractStopped = "the extract was stopped"

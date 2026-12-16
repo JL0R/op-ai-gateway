@@ -1289,6 +1289,32 @@ func TestHFImportOnAgentWithoutStorageVersions(t *testing.T) {
 	}
 }
 
+// TestUploadRefusedWhenPathTakenAcrossSharedness: the storage server lays a
+// binary out by name, version, variant and platform only, so a shared and a
+// plain binary of another key share one archive path. An upload of either
+// over the other's recorded path is refused at once as well.
+func TestUploadRefusedWhenPathTakenAcrossSharedness(t *testing.T) {
+	for _, existingShared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "existing plain", true: "existing shared"}[existingShared], func(t *testing.T) {
+			f := newUploadFixture(t)
+			p := routing.StoragePackage{
+				ID: "spk_r5", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama.cpp", Version: "b6100",
+				Platform: "linux-x86_64", ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceUpload,
+				State: routing.StoragePackageReady, Shared: existingShared, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+				Files: []routing.StoragePackageFile{{RelPath: "b6100.zip", Size: 1000}},
+			}
+			if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			req := binaryUpload()
+			req.Shared = !existingShared
+			if _, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, req); !errors.Is(err, routing.ErrStoragePackageExists) {
+				t.Fatalf("upload (shared %v) over the path of a package (shared %v) = %v, want %v", req.Shared, existingShared, err, routing.ErrStoragePackageExists)
+			}
+		})
+	}
+}
+
 // TestUploadRefusedWhenPathTaken: a package whose descriptor platform
 // changed its key but not its recorded path keeps that path, so an upload
 // of another key that computes the same path is refused at once

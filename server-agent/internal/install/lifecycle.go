@@ -313,8 +313,7 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 // (failed), with its staging removed.
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
-	finish := func(r transfer.JobReport) *jobState { return in.finishAdmit(st, r) }
-	fail := func(err error) *jobState { return finish(failedReport(st.id, err)) }
+	fail := func(err error) *jobState { return in.finishAdmit(st, failedReport(st.id, err)) }
 	j, err := in.newCopyJob(spec)
 	if err != nil {
 		return fail(err)
@@ -332,6 +331,14 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	if wt != nil {
 		return in.admitWSL(st, j, spec, key, wt)
 	}
+	return in.admitNative(st, j, spec)
+}
+
+// admitNative is admit's part for a native job, once its spec checked out:
+// its dependencies, its final path (absent, or this job's or a shared
+// package's own install) and its space.
+func (in *Installer) admitNative(st *jobState, j *copyJob, spec transfer.CopyJob) *jobState {
+	fail := func(err error) *jobState { return in.finishAdmit(st, failedReport(st.id, err)) }
 	st.deps = dependencyRefs(spec.Dependencies)
 	if in.missingDependency(st.deps) {
 		return fail(&Error{Code: CodeDependencyMissing})
@@ -358,7 +365,7 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		return fail(&Error{Code: CodeTargetNested})
 	}
 	if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
-		return finish(r)
+		return in.finishAdmit(st, r)
 	}
 	if err := in.reserveCopy(st, j, spec, dir, st.unpacked); err != nil {
 		return fail(err)

@@ -942,3 +942,35 @@ func TestExtractIntoExistingRefusedWhenInventoryShort(t *testing.T) {
 		t.Fatalf("extract into a complete shared package = %v", err)
 	}
 }
+
+// TestExtractIntoExistingAcceptedWhenNotInInventoryYet: a shared package
+// that turned ready after the storage server's last inventory (through its
+// transfer report) is not in that inventory at all. The inventory has not
+// judged it yet, so it is accepted as an extract target as if no inventory
+// had been reported (the agent hashes the target's files before it changes
+// anything).
+func TestExtractIntoExistingAcceptedWhenNotInInventoryYet(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	f.mkModel("spk_px", map[string]string{"mmproj.gguf": "9"})
+	p := f.pkg("spk_px")
+	p.Shared = true
+	if err := f.e.routes.DeleteStoragePackage(f.e.ctx, "spk_px"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	bf := f.pkg("spk_bf")
+	files := map[string]int64{}
+	for _, fl := range bf.Files {
+		files[fl.RelPath] = fl.Size
+	}
+	f.e.svc.storage.mu.Lock()
+	f.e.svc.storage.lastInventory = map[string]map[string]map[string]int64{f.st.ID: {"spk_bf": files}}
+	f.e.svc.storage.mu.Unlock()
+	req := ExtractRequest{PackageIDs: []string{"spk_bf"}, Files: []string{hashOf("9")}, ExistingSharedID: "spk_px"}
+	if _, err := f.extract(req); err != nil {
+		t.Fatalf("extract into a shared package the inventory does not list yet = %v", err)
+	}
+}

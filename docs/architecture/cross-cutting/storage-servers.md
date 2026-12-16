@@ -493,14 +493,22 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   package path is linked and the staged file dropped afterwards. A blob is written once and
   never opened for writing again; a package path is never truncated. A file of one package
   that appears twice in it links one blob twice. A present blob of the staged file's size is
-  hashed before it is linked: an install hashes it before it takes the server's install lock
-  (an extract while it prepares, before its commit), so other installs, deletes, extract commits
-  and the adopt pass do not wait for the read, and under the lock only checks that the blob is
-  still the same file (identity, size and modification time); a blob that appeared or changed in
-  between is hashed there. A dedup hit costs one read of the file. A shutdown during that hash
-  leaves the job to resume after the restart (before the lock nothing moved; under it the intent
-  completes the install), never fails it. The recovery of an interrupted install checks its
-  files under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
+  hashed before it is linked: an install, and the recovery of an interrupted one, hash it before
+  they take the server's install lock (an extract while it prepares, before its commit), so other
+  installs, deletes, extract commits and the adopt pass do not wait for the read. A new install
+  first runs its refusal checks (the package id, its place in the layout) without the lock too,
+  so a place another job took since the setup costs no read. Under the lock the agent only checks
+  that the blob is still the file that read saw (identity, size and modification time), whether
+  the read found its bytes intact or damaged. A blob that read could not read (an I/O error) is no
+  damaged blob: it is read again under the lock, and when that fails too the install fails as an
+  I/O error and the blob stays as it is; a file whose bytes an earlier file of the same
+  locked step linked already (a package that lists one file twice, two byte-identical repacked
+  archives of an extract) links that blob without a read. Only a blob that appeared or changed in
+  between is hashed under the lock. A dedup hit costs one read of the file. A shutdown during
+  that hash leaves the job to resume after the restart (before the lock nothing moved; under it
+  the intent completes the install), never fails it; an extract stopped by a shutdown reports no
+  failure either ([§7.2](#72-compare-and-extract)). The recovery of an interrupted install checks
+  its staged files and existing destinations under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
   damaged: it is replaced by the staged file (logged as a warning) and the package path links
   the replacement, so a package path always holds the bytes its manifest records; packages
   still linking the old inode keep it, and the inventory reports a size mismatch
@@ -604,7 +612,9 @@ anything, so a gateway-side descriptor rejection whose clean-up delete failed is
 a file-less package.) A key whose package is
 `deleting` is `409 storage.package_busy`. A binary of another key that records the same
 archive path (a descriptor platform changes a package's key but not its path) refuses an
-upload or import too, before anything is sent: `409 storage.package_exists`, or
+upload or import too, whether it is shared or not (the storage server's layout ignores the
+shared flag, so a plain binary whose recorded path equals a new shared one's collides with it,
+and the other way round), before anything is sent: `409 storage.package_exists`, or
 `409 storage.package_busy` while it is being deleted; a `failed` one whose files are not on
 disk does not count.
 
@@ -708,7 +718,13 @@ shared package every package may depend on ([§7.1](#71-shared-packages)) that *
 every file**: a ready shared package never changes content, so a content it lacks needs a new
 shared package. It is also refused while the storage server's newest inventory in this gateway
 process lacks one of its catalogued files or reports one at another size (before its row turns
-`missing`): the packages' own copies would be released onto files that may not be there. A new one is created `ingesting` (source `extract`, shared) under the operator's
+`missing`): the packages' own copies would be released onto files that may not be there. A
+target that inventory does not list at all is accepted, as before the first inventory: normally
+it is a shared package that turned ready through its transfer report after the inventory was
+stored, which the inventory has not judged yet. It can also be one whose files are gone while
+the inventory's verdict pass failed on a store error or skipped it for an active extract; the
+guard for every accepted target is the agent, which refuses an existing shared package it does
+not hold (`extract.files_missing`) and hashes the target's files before it changes anything. A new one is created `ingesting` (source `extract`, shared) under the operator's
 name, version, variant and platform (for a model, also a category; a model names no platform;
 the platform must suit every binary package), its files are the extracted contents at the first
 package's paths (a model) or one archive of the first package's format (a binary), and its key
@@ -750,7 +766,10 @@ undoes every step (`extract.failed`, the packages unchanged); an undo that fails
 more at once, and when that fails too the message says so and the agent completes or undoes it at
 its next start. A crash is rolled forward at the next start when every manifest is already new
 (the completed extract's done outcome is then kept and reported like a timely one), and rolled
-back otherwise. A completed extract keeps its done outcome before it removes its intent, so a
+back otherwise. A shutdown fails no extract: one stopped while it prepares reports nothing
+(nothing changed; its staging goes), one stopped during its commit keeps its intent as a crash
+would and is rolled forward or back at the next start; until the agent exits it stays reported
+installing, and the entry, still in the document, then runs again. A completed extract keeps its done outcome before it removes its intent, so a
 restart at any step reports it. A package that holds none of the files while the shared package exists is
 a finished extract, so a re-delivered entry reports done again; a package holding some of them
 is refused (`extract.files_missing`). The done result carries `packages[]`, `{id, files[],
@@ -1405,10 +1424,11 @@ keep it); a shared package needs more (below).
   without it ends the protection). Each later report in which the target still shows the copy
   running moves that point on (the 5 seconds then count from the newest such report), and a copy
   an inventory had already settled is noted again. If the agent finishes it, its late `done` turns
-  it into a done copy; a cancel that races the `done` report never turns a done copy back into an
-  unsure one. Residual: an agent that keeps running a given-up copy without reporting it (a long
-  silence) is protected only until the first inventory stored more than 5 seconds after its last
-  report. While any
+  it into a done copy; a late `failed` or `cancelled` (the agent undid it) drops its unsure note
+  at once instead of waiting for an inventory, and never touches a done note; a cancel that races
+  the `done` report never turns a done copy back into an unsure one. Residual: an agent that
+  keeps running a given-up copy without reporting it (a long silence) is protected only until the
+  first inventory stored more than 5 seconds after its last report. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
   declaration is not known yet), unsupported or stale, the server counts as having every package
   installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
@@ -2716,7 +2736,10 @@ progress as it is hashed); a cancel takes effect within one such read:
    walk just refreshed: an archive package may hold no file its record does not list, no
    symlink and no special file, and every listed file must pass the link rule of
    [§17](#17-the-install-ledger) (a hard link the agent did not make is class `extra link`); a
-   snapshot package's tree must be exactly its snapshot, unlisted entries included. A clean
+   snapshot package's tree must be exactly its snapshot, unlisted entries included. A snapshot
+   file that changed after the walk read it (a new hard link bumps its change time, say) is
+   hashed again there, in the same reads of at most 1 MiB, so a cancel stops that hash as well
+   (those bytes do not count toward the progress). A clean
    verify therefore means what a start would accept, plus every model hashed.
 4. The first recorded entry that is missing or differs, or the file that fails the link rule,
    fails the job `install.verify_mismatch` with that path, slash-separated and **relative to the
@@ -3184,6 +3207,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash between a delete and its blob sweep | The sweep at start removes the blobs no package links any more ([§7](#7-the-storage-catalog)) |
 | Agent stop or crash during the adopt pass | Every package path still holds its bytes; the next start removes a leftover `<file>.op-adopt` link and continues the pass, hashing only the files not yet adopted ([§7](#7-the-storage-catalog)) |
 | Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
+| Agent stopped cleanly during an extract | No failure is reported; the extract stays reported installing until the agent exits. Stopped while it prepares: nothing changed and its staging is removed; stopped during its commit: its intent stays and is recovered at start like a crash's. The entry, still in the document, then runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
 | Gateway restart and GitHub retention | The retention marks and the inventory times are memory only: every `auto` source is retained at the first pass, and nothing is deleted until every copy target has reported its installed packages to this process; meanwhile the source shows `retention_blocked` ([§11.1](#111-github-releases)) |

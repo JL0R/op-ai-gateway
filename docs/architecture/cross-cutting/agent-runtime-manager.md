@@ -7728,6 +7728,15 @@ descriptor only to an agent declaring `storage_versions` (else `copy.agent_too_o
 upgrade order is needed and a legacy package reaches every agent unchanged
 ([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)).
 
+**`0.34.0` → `0.34.1` (issues #496 and #497) is PATCH.** No `agent.Features` entry changed and no
+wire shape changed; the bugfixes are observable. A shutdown no longer fails the recovery of an
+interrupted install (`upload.io_failed`) or an extract (`storage.aborted`, `extract.failed`):
+the job reports nothing and runs again after the restart. A storage server no longer hashes a
+deduplicated blob under its install lock, except one that appeared or changed in between. A
+cancelled on-demand verify of a snapshot package stops within one read in its tree check too
+([Storage Servers §7](storage-servers.md#7-the-storage-catalog),
+[§19.1](storage-servers.md#191-verifying-an-installed-package-on-demand)).
+
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
 `MessagesMode` (§11.5; [Compatibility & Inference

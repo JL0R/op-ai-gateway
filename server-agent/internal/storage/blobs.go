@@ -104,21 +104,25 @@ const blobShardsDir = blobsDirName + "/sha256"
 // intent names, so that blob survives until the recovery ran or the staging
 // was discarded.
 func (b *blobStore) Place(stagedRel, finalRel, sum string) error {
-	return b.PlaceVerified(stagedRel, finalRel, sum, nil)
+	return b.PlaceVerified(stagedRel, finalRel, sum, blobCheck{})
 }
 
 // PlaceVerified is Place with the blob's hash done beforehand: verified is
 // what VerifyBlob returned for this staged file and sum, called before the
 // caller took the server's install lock, so a large blob's read holds no
-// other install or delete. Place only re-checks that the blob is still that
-// file (sameBlobState); a blob that appeared or changed since is hashed here
-// (VerifyBlob again).
-func (b *blobStore) PlaceVerified(stagedRel, finalRel, sum string, verified os.FileInfo) error {
+// other install or delete (or what placedBlobs remembers of a blob the
+// caller's locked step linked itself). Place only re-checks that the blob is
+// still that file (sameBlobState), whether it held sum or was found damaged;
+// a blob that appeared or changed since, or that the earlier read could not
+// read, is hashed here (hashBlob). A blob that cannot be read here either
+// fails the placement with errBlobUnreadable and is left as it is: a read
+// error is no evidence of damage.
+func (b *blobStore) PlaceVerified(stagedRel, finalRel, sum string, verified blobCheck) error {
 	if !pkgfmt.ValidSHA256(sum) {
 		return errInvalidBlobSum
 	}
 	if !b.stillVerified(sum, verified) {
-		v, err := b.VerifyBlob(stagedRel, sum)
+		v, err := b.hashBlob(stagedRel, sum)
 		if err != nil {
 			return err
 		}
@@ -151,50 +155,110 @@ func (b *blobStore) PlaceVerified(stagedRel, finalRel, sum string, verified os.F
 	return b.placeNew(blob, stagedRel, finalRel)
 }
 
+// blobCheck is what a hash of the present blob of a sum found: the blob it
+// read (fi; nil when nothing is known: no staged file, no blob, a blob that
+// is no regular file of the staged file's size, one that could not be read
+// to its end or that changed while it was read) and whether its bytes hold
+// sum. A blob read with holds false is damaged: its bytes differ.
+type blobCheck struct {
+	fi    os.FileInfo
+	holds bool
+}
+
 // stillVerified reports whether the blob of sum is still the file verified
-// describes (nil: nothing was verified).
-func (b *blobStore) stillVerified(sum string, verified os.FileInfo) bool {
-	if verified == nil {
+// read (nothing read: false).
+func (b *blobStore) stillVerified(sum string, verified blobCheck) bool {
+	if verified.fi == nil {
 		return false
 	}
 	fi, err := b.root.Lstat(blobRel(sum))
-	return err == nil && sameBlobState(verified, fi)
+	return err == nil && sameBlobState(verified.fi, fi)
 }
+
+// errBlobUnreadable: a present blob could not be read to its end (an error
+// other than the server closing), so whether it holds its SHA-256 is
+// unknown.
+var errBlobUnreadable = errors.New("storage: a blob could not be read")
 
 // VerifyBlob hashes the blob of sum when the staged file is present and the
 // blob is a regular file of its size (a dedup hit), without any lock (a large
-// blob takes long to read), and returns the blob's FileInfo when its bytes
-// hold sum and it is still the same file afterwards; nil otherwise. The
-// error is set only when the server is closing (the caller leaves the job to
-// resume). Callers that hold the install lock while placing call it before
-// taking the lock and hand the result to PlaceVerified.
-func (b *blobStore) VerifyBlob(stagedRel, sum string) (os.FileInfo, error) {
+// blob takes long to read), and returns what it found: the blob holds sum
+// when its bytes hash to sum and it is still the same file afterwards; a
+// blob whose bytes differ is returned as damaged, so PlaceVerified replaces
+// it without reading it again. A blob it could not read is returned as
+// unknown (zero), so PlaceVerified reads it again. The error is set only when
+// the server is closing (the caller leaves the job to resume). Callers that
+// hold the install lock while placing call it before taking the lock and
+// hand the result to PlaceVerified.
+func (b *blobStore) VerifyBlob(stagedRel, sum string) (blobCheck, error) {
+	c, err := b.hashBlob(stagedRel, sum)
+	if errors.Is(err, errBlobUnreadable) {
+		return blobCheck{}, nil
+	}
+	return c, err
+}
+
+// hashBlob is VerifyBlob that returns errBlobUnreadable for a blob it could
+// not read.
+func (b *blobStore) hashBlob(stagedRel, sum string) (blobCheck, error) {
 	if !pkgfmt.ValidSHA256(sum) {
-		return nil, nil
+		return blobCheck{}, nil
 	}
 	si, err := b.root.Lstat(stagedRel)
 	if err != nil {
-		return nil, nil
+		return blobCheck{}, nil
 	}
 	blob := blobRel(sum)
 	fi, err := b.root.Lstat(blob)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() != si.Size() {
-		return nil, nil
+		return blobCheck{}, nil
 	}
 	if b.beforeHash != nil {
 		b.beforeHash()
 	}
 	got, err := hashFile(b.ctx, b.root, blob, sha256.New())
 	if cerr := b.ctx.Err(); cerr != nil {
-		return nil, cerr
+		return blobCheck{}, cerr
 	}
-	if err != nil || got != sum {
-		return nil, nil
+	if after, aerr := b.root.Lstat(blob); aerr != nil || !sameBlobState(fi, after) {
+		return blobCheck{}, nil // changed while it was read: nothing is known
 	}
-	if after, err := b.root.Lstat(blob); err != nil || !sameBlobState(fi, after) {
-		return nil, nil
+	if err != nil {
+		return blobCheck{}, errBlobUnreadable
 	}
-	return fi, nil
+	return blobCheck{fi: fi, holds: got == sum}, nil
+}
+
+// placedBlobs remembers, for one step under the install lock, the blob each
+// file the step placed links, by SHA-256: a later file of the same bytes in
+// that step (a package listing the same file twice, two byte-identical
+// repacked archives) links it without hashing it there. Nothing else places
+// a file while the step holds the lock, and the blob is the step's own
+// verified file or one it checked before.
+type placedBlobs map[string]blobCheck
+
+// check is what PlaceVerified gets for a file of sum: the blob this step
+// linked for sum, else verified (the file's own pre-lock VerifyBlob).
+func (p placedBlobs) check(sum string, verified blobCheck) blobCheck {
+	if c, ok := p[sum]; ok {
+		return c
+	}
+	return verified
+}
+
+// note records the blob of sum once finalRel links it (a package path that
+// became a plain file links none).
+func (p placedBlobs) note(b *blobStore, finalRel, sum string) {
+	if !pkgfmt.ValidSHA256(sum) {
+		return
+	}
+	fi, err := b.root.Lstat(blobRel(sum))
+	if err != nil || !fi.Mode().IsRegular() {
+		return
+	}
+	if df, err := b.root.Lstat(finalRel); err == nil && os.SameFile(fi, df) {
+		p[sum] = blobCheck{fi: fi, holds: true}
+	}
 }
 
 // sameBlobState reports whether two observations of a blob are the same
@@ -209,11 +273,11 @@ func sameBlobState(a, c os.FileInfo) bool {
 // Place, which hashed the blob first), or when VerifyBlob hashed this very
 // blob to the staged file's SHA-256 (verified). A blob of another size, or
 // one that did not hash to sum or changed since, is damaged.
-func (b *blobStore) blobHolds(blob os.FileInfo, stagedRel string, verified os.FileInfo) bool {
+func (b *blobStore) blobHolds(blob os.FileInfo, stagedRel string, verified blobCheck) bool {
 	if b.absent(stagedRel) {
 		return true
 	}
-	return verified != nil && sameBlobState(verified, blob)
+	return verified.holds && sameBlobState(verified.fi, blob)
 }
 
 // placePlain is Place on a volume whose link counts cannot be trusted: the

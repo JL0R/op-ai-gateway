@@ -50,8 +50,11 @@ func (f *readFailingSettings) SystemSettings(ctx context.Context) (map[string]st
 }
 
 // failStorageModuleFlags makes svc's settings reads fail (flip the returned store's
-// failing off to recover); writes and stored values stay as they were.
+// failing off to recover); writes and stored values stay as they were. It first
+// waits for the NetBird policy passes a fixture started on their own goroutines
+// (a mirror or settings write), which read svc.settings.
 func failStorageModuleFlags(svc *Service) *readFailingSettings {
+	svc.waitPolicySideEffects()
 	flaky := &readFailingSettings{SystemSettingsStore: svc.settings, err: errors.New("settings store down"), failing: true}
 	svc.settings = flaky
 	svc.invalidateStorageModuleFlags()

@@ -163,7 +163,8 @@ func (s *Service) NoteInstalledPackagesReported(serverID string, at time.Time) {
 // inventory settles it, since the agent may still finish it; a failed or
 // cancelled copy the agent reported installed nothing (the agent undid it)
 // and is not noted, and one the agent finishes anyway after the gateway gave
-// up reports done late (ingestFinishedJobReport). Any outcome but a failed
+// up reports done late, or failed or cancelled late, which drops its unsure
+// note (ingestFinishedJobReport). Any outcome but a failed
 // or cancelled package delete makes the retention of the job's storage
 // server due (a failed delete is retried at the next interval, not at once).
 func (s *Service) noteRetentionOutcome(job routing.StorageJob, out storageOutcome) {
@@ -254,6 +255,23 @@ func (s *Service) noteGivenUpCopyRunning(job routing.StorageJob) {
 		doneAt: now, packageID: job.PackageID, target: routing.StorageJobInstallTarget(job.InstallTarget), unsure: true,
 	}
 	s.storage.installedMarks[job.TargetServerID] = m
+}
+
+// dropGivenUpCopyNote drops the unsure note of a copy the gateway gave up on
+// once its target reports it failed or cancelled: the agent undid the copy
+// and installed nothing, so its package need not stay installed until an
+// inventory settles the note. A done note stays (the agent finished the copy
+// after all). installedEpoch is not moved: a run that read the marks before
+// still keeps the package, which only deletes less.
+func (s *Service) dropGivenUpCopyNote(job routing.StorageJob) {
+	if job.TargetServerID == "" || job.ID == "" {
+		return
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if c, ok := s.storage.installedMarks[job.TargetServerID].copies[job.ID]; ok && c.unsure {
+		delete(s.storage.installedMarks[job.TargetServerID].copies, job.ID)
+	}
 }
 
 // markNow is the time retention's installed marks are taken at: the

@@ -90,8 +90,9 @@ func TestCacheListingRoundTrip(t *testing.T) {
 func TestCacheListingViewerAllowed(t *testing.T) {
 	m := newCacheListFixture(t)
 	e := m.e
-	e.svc.settings = NewMemorySystemSettings()
-	enableStorageModules(t, e.svc)
+	// The fixture wired the settings with both storage modules on before it
+	// created the mirror source; replacing them now would race the NetBird
+	// policy reconcile that the source started on its own goroutine.
 	e.createUser("usr_viewer", "user")
 	e.mustAddMembers(m.system, m.sg.ID, "usr_viewer")
 	rg := e.mustCreateResourceGroup(routing.ResourceGroup{

@@ -758,3 +758,114 @@ func TestExtractDedupHashRunsOutsideTheInstallLock(t *testing.T) {
 		t.Fatal("the repacked archive does not link the stored blob")
 	}
 }
+
+// Two originals whose repacked archives are byte-identical: the second links
+// the blob the first one created in the same commit without hashing it
+// under the install lock.
+func TestExtractSameBytesTwiceHashesNoBlobUnderTheLock(t *testing.T) {
+	e := newExtractEnv(t, nil)
+	a := zipOf(t, map[string]string{"build/bin/llama-server": "build a", "build/bin/libcudart.so": "cuda runtime 12"})
+	e.uploadBinary("b1", "b1", a)
+	e.uploadBinary("b2", "b2", a)
+	p := probeBlobHashes(e.s, e.s.binBlobs)
+	if rep := e.extract(binaryExtract("sjb_x1")); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("extract: %+v", rep)
+	}
+	if p.underLock() != 0 {
+		t.Fatalf("hashes %d, %d under the install lock; want none under the lock", p.hashes.Load(), p.underLock())
+	}
+	if !e.s.binBlobs.linksWork() {
+		return
+	}
+	if !os.SameFile(mustStat(t, filepath.Join(e.bin, "llama", "b1.zip")), mustStat(t, filepath.Join(e.bin, "llama", "b2.zip"))) {
+		t.Fatal("the two repacked archives do not link one blob")
+	}
+}
+
+// dedupExtractEnv is binaryExtractEnv plus spk_b3, whose archive holds the
+// bytes b1's archive gets from the extract, so the extract's commit links
+// an existing blob (a dedup hit).
+func dedupExtractEnv(t *testing.T) *extractEnv {
+	t.Helper()
+	first, _ := binaryExtractEnv(t, nil)
+	if rep := first.extract(binaryExtract("sjb_x0")); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("first extract: %+v", rep)
+	}
+	repacked := readBytes(t, filepath.Join(first.bin, "llama", "b1.zip"))
+	e, _ := binaryExtractEnv(t, nil)
+	e.uploadBinary("b3", "b3", repacked)
+	return e
+}
+
+// An extract stopped by a shutdown, while it prepares or during its commit,
+// reports no failure: a stopped preparation removes its staging at once, a
+// stopped commit keeps its intent for the restart, which completes or undoes
+// it, and the extract runs again.
+func TestExtractStoppedByShutdownRunsAgain(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		commit bool
+		setup  func(t *testing.T) (*extractEnv, transfer.Extract)
+	}{
+		{"binary, while it prepares", false, func(t *testing.T) (*extractEnv, transfer.Extract) {
+			e := dedupExtractEnv(t)
+			e.s.binBlobs.beforeHash = e.s.cancel
+			return e, binaryExtract("sjb_x1")
+		}},
+		{"binary, during the commit", true, func(t *testing.T) (*extractEnv, transfer.Extract) {
+			e := dedupExtractEnv(t)
+			repacked := readBytes(t, filepath.Join(e.bin, "llama", "b3.zip"))
+			blob := filepath.Join(e.bin, filepath.FromSlash(blobRel(sha(repacked))))
+			calls := 0
+			e.s.binBlobs.beforeHash = func() {
+				calls++
+				if calls == 1 {
+					// Same bytes, another file: the commit hashes it again.
+					_ = os.Remove(blob)
+					_ = os.WriteFile(blob, repacked, 0o444)
+					return
+				}
+				e.s.cancel()
+			}
+			return e, binaryExtract("sjb_x1")
+		}},
+		{"model, while it prepares", false, func(t *testing.T) (*extractEnv, transfer.Extract) {
+			e := modelExtractEnv(t, nil)
+			e.s.opts.hooks.beforeExtractHash = func(string) { e.s.cancel() }
+			return e, modelExtract("sjb_x1")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, x := c.setup(t)
+			e.s.Apply(transfer.Document{ETag: "x-" + x.JobID, Storage: &transfer.StorageSection{Extracts: []transfer.Extract{x}}})
+			waitFor(t, func() bool { return e.s.ctx.Err() != nil })
+			e.s.Close()
+			if j, _ := jobReport(e.s, x.JobID); j.Phase == transfer.PhaseFailed {
+				t.Fatalf("the shutdown failed the extract: %+v", j)
+			}
+			dir := e.bin
+			if x.Shared.Kind == pkgfmt.KindModel {
+				dir = e.mod
+			}
+			staging := filepath.Join(dir, stagingDirName, extractStagingPrefix+x.JobID)
+			if hasIntent := exists(filepath.Join(staging, extractIntentName)); hasIntent != c.commit {
+				t.Fatalf("intent after the stop = %v, want %v", hasIntent, c.commit)
+			}
+			if !c.commit && exists(staging) {
+				t.Fatal("a stopped preparation left its staging")
+			}
+			e.reopen(nil)
+			if rep := e.extract(x); rep.Phase != transfer.PhaseDone {
+				t.Fatalf("after the restart: %+v", rep)
+			}
+			root := e.s.bin
+			if x.Shared.Kind == pkgfmt.KindModel {
+				root = e.s.mod
+			}
+			for _, id := range append([]string{x.Shared.ID}, x.Packages...) {
+				e.verifies(root, dir, id)
+			}
+			e.stagingClean(dir)
+		})
+	}
+}

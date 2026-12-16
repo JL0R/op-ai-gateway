@@ -830,6 +830,15 @@ func (f uploadFixture) pendingCopies(serverID string) int {
 	return len(f.e.svc.storage.installedMarks[serverID].copies)
 }
 
+// copyNote is the installed-mark note of copy job jobID onto serverID, read
+// under the storage lock.
+func (f uploadFixture) copyNote(serverID, jobID string) (installedCopy, bool) {
+	f.e.svc.storage.mu.Lock()
+	defer f.e.svc.storage.mu.Unlock()
+	c, ok := f.e.svc.storage.installedMarks[serverID].copies[jobID]
+	return c, ok
+}
+
 // TestInstalledCopiesPrunedWithoutRetention pins that done copies do not
 // pile up when no retention run settles them: a noted inventory drops those
 // it settles by time, and a copy older than twice the inventory age limit
@@ -1074,6 +1083,46 @@ func TestRetentionGivenUpCopyStillReportedKeepsPackage(t *testing.T) {
 	f.wantStates(t, routing.StoragePackageDeleting, "c1")
 }
 
+// TestRetentionGivenUpCopyLateFailureDropsNote: a copy the gateway gave up
+// on whose target reports it failed or cancelled afterwards installed
+// nothing (the agent undid it), so its unsure note goes at once and the
+// package is no longer kept as installed, without waiting for an inventory
+// stored after the grace. A done note is never touched by such a report.
+func TestRetentionGivenUpCopyLateFailureDropsNote(t *testing.T) {
+	for _, phase := range []string{transferPhaseFailed, transferPhaseCancelled} {
+		t.Run(phase, func(t *testing.T) {
+			f, src := newRetentionFixture(t, 1)
+			f.cuda(t, "c1", 1)
+			f.cuda(t, "c2", 2)
+			f.cuda(t, "c3", 3)
+			f.runningCopy(t, "sjb_copy", "c1")
+			if err := f.e.svc.CancelStorageJob(f.e.ctx, f.owner, "sjb_copy"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: "sjb_copy", Phase: phase, ErrorCode: "copy.io_failed"}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := f.copyNote(f.ai.ID, "sjb_copy"); ok {
+				t.Fatalf("a late %s kept the unsure note", phase)
+			}
+			// An inventory stored at the give-up time could not settle the
+			// note by itself (installedCopyReportGrace).
+			f.installedJobs(t, f.ai.ID, f.e.now)
+			f.retain(t, src.ID)
+			f.wantStates(t, routing.StoragePackageDeleting, "c1", "c2")
+		})
+	}
+	t.Run("done note", func(t *testing.T) {
+		f, _ := newRetentionFixture(t, 1)
+		job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobCancelled, TargetServerID: f.ai.ID, PackageID: "c1"}
+		f.e.svc.noteInstalledCopy(job, false)
+		f.e.svc.noteLateCopyReport(job, transferPhaseFailed)
+		if c, ok := f.copyNote(f.ai.ID, "sjb_copy"); !ok || c.unsure {
+			t.Fatalf("note after a late failure = %+v (kept %v), want the done note", c, ok)
+		}
+	})
+}
+
 // TestCancelAfterDoneKeepsDoneNote: an operator's cancel that races the
 // target's done report never turns the done note into an unsure one.
 func TestCancelAfterDoneKeepsDoneNote(t *testing.T) {
@@ -1081,7 +1130,7 @@ func TestCancelAfterDoneKeepsDoneNote(t *testing.T) {
 	job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, TargetServerID: f.ai.ID, PackageID: "c1"}
 	f.e.svc.noteInstalledCopy(job, false)
 	f.e.svc.noteCopyGivenUp(job)
-	if c := f.e.svc.storage.installedMarks[f.ai.ID].copies["sjb_copy"]; c.unsure {
+	if c, _ := f.copyNote(f.ai.ID, "sjb_copy"); c.unsure {
 		t.Fatalf("note after a cancel racing done = %+v, want the done note", c)
 	}
 }

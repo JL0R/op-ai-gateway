@@ -132,8 +132,9 @@ func (l *Ledger) verifyContentSnapshot(ctx context.Context, rec Record, progress
 	rel, err := l.firstSnapshotMismatch(ctx, rec, progress)
 	if err == nil && ctx.Err() == nil {
 		// Only the unlisted entries are new here: every listed one was
-		// just hashed, so the cache covers it.
-		err = l.verifySnapshotRecord(ctx, rec, true)
+		// just hashed, so the cache covers it, unless it changed since
+		// (treeCheckHash).
+		err = l.verifySnapshotRecordWith(ctx, rec, l.treeCheckHash(ctx))
 	}
 	if cerr := ctx.Err(); cerr != nil {
 		return ContentVerdict{}, cerr
@@ -142,6 +143,23 @@ func (l *Ledger) verifyContentSnapshot(ctx context.Context, rec Record, progress
 		return ContentVerdict{}, ctx.Err()
 	}
 	return contentVerdict(rel, err), nil
+}
+
+// treeCheckHash is the hash function of an on-demand verify's tree check
+// (verifyContentSnapshot's second pass), which hashes only a file that
+// changed after the content walk read it (a new hard link bumps its change
+// time, say): verifyHashPath, so a cancel stops within one read there too,
+// without progress (the content walk counted the package's bytes once).
+func (l *Ledger) treeCheckHash(ctx context.Context) func(string) (string, int64, error) {
+	hashPath := verifyHashPath(ctx, func(int64) {
+		// The content walk counted the package's bytes already.
+	})
+	return func(p string) (string, int64, error) {
+		if h := l.beforeTreeHash; h != nil {
+			h(p)
+		}
+		return hashPath(p)
+	}
 }
 
 // archiveTreeMismatch is the start check's tree part for a native archive
@@ -285,7 +303,7 @@ func verifySnapshotNode(p string, e SnapshotEntry, cache fileHashCache, hashPath
 	if e.Type == EntryFile && fi.Mode().IsRegular() {
 		return verifyFileEntryWith(p, e, fi, cache, hashPath)
 	}
-	return verifyEntry(p, e, fi, cache, false)
+	return verifyEntry(p, e, fi, cache, nil)
 }
 
 // verifyReader is the reader an on-demand verify hashes a file through: it

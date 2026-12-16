@@ -394,6 +394,48 @@ func cancelOnFirstProgress() (context.Context, func(int64), *int64) {
 	}, &n
 }
 
+// TestVerifyContentStopsInsideAFileOfTheTreeCheck: the second pass of a
+// snapshot package's verify (the tree check) hashes a file that changed
+// after the content walk read it; a cancel during that hash stops it within
+// one read, so the file is not read to its end.
+func TestVerifyContentStopsInsideAFileOfTheTreeCheck(t *testing.T) {
+	e := newLedgerEnv(t)
+	l := e.open(t)
+	rec := writeScriptedPackage(t, e.bins, "j1")
+	big := filepath.Join(rec.Path, "a-big.bin")
+	must(t, os.WriteFile(big, bigFile, 0o644))
+	installScripted(t, l, rec)
+	ctx, cancel := context.WithCancel(context.Background())
+	var read int64
+	touched := false
+	progress := func(n int64) {
+		read += n
+		if !touched && read >= int64(len(bigFile)) {
+			// The content walk read the whole file; a new mtime makes the
+			// tree check miss the hash it cached.
+			touched = true
+			at := time.Now().Add(time.Hour)
+			must(t, os.Chtimes(big, at, at))
+		}
+	}
+	var hashed []string
+	l.beforeTreeHash = func(p string) {
+		hashed = append(hashed, p)
+		cancel()
+	}
+	if _, err := l.VerifyContent(ctx, "j1", progress); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyContent = %v, want cancelled", err)
+	}
+	if len(hashed) != 1 || hashed[0] != big {
+		t.Fatalf("the tree check hashed %v, want only the changed file", hashed)
+	}
+	fi, err := os.Lstat(big)
+	must(t, err)
+	if _, ok := l.snapCache.lookup(big, fi); ok {
+		t.Fatal("the cancelled tree check read the changed file to its end")
+	}
+}
+
 // TestVerifyContentStopsInsideAFile: a cancel stops the hash of a large
 // file within one read, for an archive package's file and a snapshot
 // package's file alike, and progress counts the bytes as they are read
