@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert,
   Box,
@@ -267,6 +267,8 @@ type PackageRowProps = Readonly<{
   onDeps: (p: StoragePackage) => void;
   onDelete: (p: StoragePackage) => void;
   onExclude: (p: StoragePackage, excluded: boolean) => void;
+  // The package's clean-up exclusion request is pending.
+  excluding: boolean;
   t: Translation;
 }>;
 
@@ -306,8 +308,14 @@ function NameCell({
 }
 
 // The clean-up exclusion of a GitHub package (the retention of an auto
-// source removes only GitHub packages), for managers like a delete.
-function ExcludeToggle({ p, onExclude, t }: Pick<PackageRowProps, 'p' | 'onExclude' | 't'>) {
+// source removes only GitHub packages), for managers like a delete; disabled
+// while its request is pending, so answers cannot arrive out of order.
+function ExcludeToggle({
+  p,
+  excluding,
+  onExclude,
+  t,
+}: Pick<PackageRowProps, 'p' | 'excluding' | 'onExclude' | 't'>) {
   const pkgLabel = [p.name, p.version, p.variant].filter((x) => x !== '').join(' ');
   return (
     <FormControlLabel
@@ -315,6 +323,7 @@ function ExcludeToggle({ p, onExclude, t }: Pick<PackageRowProps, 'p' | 'onExclu
         <Checkbox
           size="small"
           checked={p.exclude_from_cleanup}
+          disabled={excluding}
           onChange={(e) => onExclude(p, e.target.checked)}
           slotProps={{ input: { 'aria-label': `${t.storageExcludeFromCleanup} ${pkgLabel}` } }}
         />
@@ -334,6 +343,7 @@ function RowActions({
   onDeps,
   onDelete,
   onExclude,
+  excluding,
   t,
 }: Pick<
   PackageRowProps,
@@ -346,6 +356,7 @@ function RowActions({
   | 'onDeps'
   | 'onDelete'
   | 'onExclude'
+  | 'excluding'
   | 't'
 >) {
   const hashes = open ? t.storageHideHashes : t.storageShowHashes;
@@ -389,7 +400,9 @@ function RowActions({
           {t.storageDeletePackage}
         </Button>
       )}
-      {canManage && p.source === 'github' && <ExcludeToggle p={p} onExclude={onExclude} t={t} />}
+      {canManage && p.source === 'github' && (
+        <ExcludeToggle p={p} excluding={excluding} onExclude={onExclude} t={t} />
+      )}
     </Stack>
   );
 }
@@ -486,6 +499,25 @@ function useCatalogPoll(
     })();
     return () => ctl.abort();
   }, [inFlux, pollSleep, load]);
+}
+
+// The ids whose request is pending: run starts one request per id at a time
+// (the ref guards a double click within one render; ids disables the control).
+function usePendingIds() {
+  const ref = useRef(new Set<string>());
+  const [ids, setIds] = useState<string[]>([]);
+  const run = async (id: string, fn: () => Promise<void>) => {
+    if (ref.current.has(id)) return;
+    ref.current.add(id);
+    setIds((prev) => [...prev, id]);
+    try {
+      await fn();
+    } finally {
+      ref.current.delete(id);
+      setIds((prev) => prev.filter((x) => x !== id));
+    }
+  };
+  return { ids, run };
 }
 
 // A list of ids with a toggle for one of them.
@@ -720,6 +752,7 @@ export function StorageCatalogSection({
   const { catalog, error, setError, load, replacePackage } = useCatalog(api, server.id, t);
   const expanded = useIdList();
   const selected = useIdList();
+  const excluding = usePendingIds();
   const [uploadOpen, setUploadOpen] = useState(false);
   const [hfOpen, setHfOpen] = useState(false);
   const [deleting, setDeleting] = useState<StoragePackage | null>(null);
@@ -750,13 +783,14 @@ export function StorageCatalogSection({
     setDeleting(null);
     if (pkg) void act(() => api.deleteStoragePackage(server.id, pkg.id));
   };
-  const setExcluded = async (p: StoragePackage, excluded: boolean) => {
-    try {
-      replacePackage(await api.setStoragePackageExcluded(server.id, p.id, excluded));
-    } catch (err) {
-      setError(formatPortalError(err, t));
-    }
-  };
+  const setExcluded = (p: StoragePackage, excluded: boolean) =>
+    excluding.run(p.id, async () => {
+      try {
+        replacePackage(await api.setStoragePackageExcluded(server.id, p.id, excluded));
+      } catch (err) {
+        setError(formatPortalError(err, t));
+      }
+    });
   const extractSuggestion = (p: StoragePackage, sharedId: string, files: string[]) =>
     act(() =>
       api.extractToSharedPackage(server.id, {
@@ -794,6 +828,7 @@ export function StorageCatalogSection({
       onDeps={setEditingDeps}
       onDelete={setDeleting}
       onExclude={(pk, excluded) => void setExcluded(pk, excluded)}
+      excluding={excluding.ids.includes(p.id)}
       t={t}
     />
   );

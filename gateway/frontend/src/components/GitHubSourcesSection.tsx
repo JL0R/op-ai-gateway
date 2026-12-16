@@ -245,6 +245,18 @@ function useDownload() {
   return { repo, tag, open, start, close: () => setOpen(false) };
 }
 
+// The source whose settings are open, as it was when they opened; kept while
+// the dialog closes so its title does not blank during the fade-out.
+function useSettingsTarget() {
+  const [source, setSource] = useState<GitHubSource | null>(null);
+  const [open, setOpen] = useState(false);
+  const start = (src: GitHubSource) => {
+    setSource(src);
+    setOpen(true);
+  };
+  return { source, open, start, close: () => setOpen(false) };
+}
+
 // The GitHub release sources of a storage server (shown to managers on an
 // agent that declares storage_github): add and remove a repository, download
 // assets of its releases into the catalog, change its mode, check interval,
@@ -261,8 +273,7 @@ export function GitHubSourcesSection({
   const { sources, error, setError, load, replace } = useGitHubSources(api, serverId, t);
   const download = useDownload();
   const [removing, setRemoving] = useState<GitHubSource | null>(null);
-  // The source whose settings are open, as it was when they opened.
-  const [editing, setEditing] = useState<GitHubSource | null>(null);
+  const settings = useSettingsTarget();
 
   const add = async (repo: string): Promise<boolean> => {
     try {
@@ -301,7 +312,7 @@ export function GitHubSourcesSection({
             sources={sources}
             onDownload={(s) => download.start(s, '')}
             onDownloadTag={(s) => download.start(s, s.available_tag)}
-            onSettings={setEditing}
+            onSettings={settings.start}
             onRemove={setRemoving}
             t={t}
           />
@@ -322,10 +333,11 @@ export function GitHubSourcesSection({
       />
       <GitHubSourceSettingsDialog
         serverId={serverId}
-        source={editing}
+        source={settings.source}
+        open={settings.open}
         status={status}
         packages={packages}
-        onClose={() => setEditing(null)}
+        onClose={settings.close}
         onSaved={replace}
         t={t}
         api={api}

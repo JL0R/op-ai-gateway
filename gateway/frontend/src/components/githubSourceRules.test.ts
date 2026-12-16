@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import type { GitHubAsset, GitHubAssetGuess } from '../api';
+import type { GitHubAsset, GitHubAssetGuess, GitHubTrack } from '../api';
 import {
   GITHUB_MAX_CHECK_INTERVAL_S,
   GITHUB_MIN_CHECK_INTERVAL_S,
@@ -31,6 +34,35 @@ function asset(name: string, guess: Partial<GitHubAssetGuess>): GitHubAsset {
     suggested_dependencies: [],
   };
 }
+
+// The table the gateway's TestGitHubTrackCasesMatchTheGateway checks against
+// ParseReleaseAsset and validateGitHubTrackGuesses: the guess the gateway
+// sends for each asset and the entry the portal must derive (or null).
+type TrackCase = {
+  repo: string;
+  tag: string;
+  asset: string;
+  guess: GitHubAssetGuess;
+  track: GitHubTrack | null;
+};
+const casesPath = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../backend/internal/portal/testdata/github_track_cases.json',
+);
+const trackCases = (JSON.parse(fs.readFileSync(casesPath, 'utf8')) as { cases: TrackCase[] }).cases;
+
+describe('trackOf against the gateway table', () => {
+  it('reads the shared table', () => {
+    expect(trackCases.length).toBeGreaterThan(0);
+  });
+
+  it.each(trackCases.map((c) => [`${c.asset}@${c.tag}`, c] as const))(
+    'derives the entry the gateway accepts for %s, or none',
+    (_name, c) => {
+      expect(trackOf(asset(c.asset, c.guess), c.tag)).toEqual(c.track);
+    },
+  );
+});
 
 describe('trackOf', () => {
   it('replaces the release tag in the asset name with {build}, keeping the guess', () => {

@@ -27,7 +27,7 @@ import {
   type StoragePackage,
 } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
-import { formatPortalError } from './shared/format';
+import { errorLabelByCode, formatPortalError } from './shared/format';
 import type { AbortableSleep } from './shared/abortableSleep';
 import { GitHubImportDialog } from './GitHubImportDialog';
 import {
@@ -54,8 +54,10 @@ type SettingsApi = Pick<
 
 export type GitHubSourceSettingsDialogProps = Readonly<{
   serverId: string;
-  // The source being edited; null closes the dialog.
+  // The source being edited, kept while the dialog closes (so its title
+  // stays); null before the first opening.
   source: GitHubSource | null;
+  open: boolean;
   status: StorageAgentStatus;
   packages: StoragePackage[];
   onClose: () => void;
@@ -67,32 +69,29 @@ export type GitHubSourceSettingsDialogProps = Readonly<{
 }>;
 
 // A refusal: the code's label and the server's message, which names the
-// field at fault for storage.github_source_invalid.
+// field at fault (storage.github_source_invalid) or what is missing. A code
+// without a label already shows its message (formatPortalError).
 function saveErrorText(err: unknown, t: Translation): string {
   const msg = formatPortalError(err, t);
-  if (
-    err instanceof PortalApiError &&
-    err.code === 'storage.github_source_invalid' &&
-    err.message
-  ) {
+  if (err instanceof PortalApiError && errorLabelByCode[err.code] && err.message) {
     return `${msg} (${err.message})`;
   }
   return msg;
 }
 
 // The editable fields, filled from the source each time the dialog opens.
-function useSettingsForm(source: GitHubSource | null) {
+function useSettingsForm(source: GitHubSource | null, open: boolean) {
   const [mode, setMode] = useState('manual');
   const [hours, setHours] = useState('');
   const [keep, setKeep] = useState('');
   const [tracked, setTracked] = useState<GitHubTrack[]>([]);
   useEffect(() => {
-    if (!source) return;
+    if (!open || !source) return;
     setMode(source.mode);
     setHours(hoursOf(source.check_interval_seconds));
     setKeep(String(source.keep_versions));
     setTracked(source.tracked);
-  }, [source]);
+  }, [open, source]);
   const addTracks = (add: GitHubTrack[]) =>
     setTracked((prev) => [
       ...prev,
@@ -201,10 +200,12 @@ function ScheduleFields({
 // Saves the form; the versions kept are sent as typed only in mode auto
 // (otherwise the source's own stay).
 function useSave(props: GitHubSourceSettingsDialogProps, form: Form) {
-  const { serverId, source, onSaved, onClose, api, t } = props;
+  const { serverId, source, open, onSaved, onClose, api, t } = props;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => setError(''), [source]);
+  useEffect(() => {
+    if (open) setError('');
+  }, [open, source]);
   const interval = checkIntervalSeconds(form.hours);
   const keep = form.mode === 'auto' ? keepVersionsOf(form.keep) : (source?.keep_versions ?? null);
   const save = async () => {
@@ -230,8 +231,8 @@ function useSave(props: GitHubSourceSettingsDialogProps, form: Form) {
 }
 
 export function GitHubSourceSettingsDialog(props: GitHubSourceSettingsDialogProps) {
-  const { serverId, source, status, packages, onClose, t, api, sleep } = props;
-  const form = useSettingsForm(source);
+  const { serverId, source, open, status, packages, onClose, t, api, sleep } = props;
+  const form = useSettingsForm(source, open);
   const sv = useSave(props, form);
   const [picking, setPicking] = useState(false);
   const repo = source?.repo ?? '';
@@ -239,7 +240,7 @@ export function GitHubSourceSettingsDialog(props: GitHubSourceSettingsDialogProp
   return (
     <>
       <Dialog
-        open={source !== null}
+        open={open && source !== null}
         onClose={sv.busy ? undefined : onClose}
         fullWidth
         maxWidth="md"
@@ -279,7 +280,7 @@ export function GitHubSourceSettingsDialog(props: GitHubSourceSettingsDialogProp
         repo={repo}
         status={status}
         packages={packages}
-        open={picking && source !== null}
+        open={open && picking && source !== null}
         mode="track"
         trackedPatterns={form.tracked.map((tr) => tr.pattern)}
         onTrack={form.addTracks}

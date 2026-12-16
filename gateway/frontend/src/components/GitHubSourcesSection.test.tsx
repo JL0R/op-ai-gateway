@@ -463,4 +463,41 @@ describe('GitHubSourcesSection', () => {
     expect(within(manual).getByText(t.githubSourceStateManual)).toBeInTheDocument();
     expect(within(manual).getByText(t.githubModeManual)).toBeInTheDocument();
   });
+
+  it('keeps the title of the settings while they close', async () => {
+    setup();
+    const dialog = await openSettings();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.storageDeleteCancel }));
+    // The dialog fades out still naming the repository.
+    expect(screen.getByText(t.githubSourceSettingsTitle('ggml-org/llama.cpp'))).toBeInTheDocument();
+    expect(screen.queryByText(t.githubSourceSettingsTitle('').trim())).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('starts the settings afresh after a cancelled edit', async () => {
+    setup();
+    let dialog = await openSettings();
+    fireEvent.change(within(dialog).getByLabelText(t.githubCheckIntervalHours), {
+      target: { value: '12' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.storageDeleteCancel }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    dialog = await openSettings();
+    expect(within(dialog).getByLabelText(t.githubCheckIntervalHours)).toHaveValue('6');
+  });
+
+  it("shows the server's message with any refusal that carries one", async () => {
+    setup({
+      updateGitHubSource: vi.fn(async () => {
+        throw new PortalApiError(404, 'storage.github_source_not_found', 'source gsr_1 is gone');
+      }),
+    });
+    const dialog = await openSettings();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.githubSourceSave }));
+    expect(
+      await within(dialog).findByText(
+        `storage.github_source_not_found: ${t.errorStorageGitHubSourceNotFound} (source gsr_1 is gone)`,
+      ),
+    ).toBeInTheDocument();
+  });
 });

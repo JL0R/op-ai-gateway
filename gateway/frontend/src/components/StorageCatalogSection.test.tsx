@@ -364,6 +364,35 @@ describe('StorageCatalogSection', () => {
     expect(api.getStorageCatalog).toHaveBeenCalledTimes(1);
   });
 
+  it('disables the clean-up exclusion while its request is pending', async () => {
+    const gh = pkg({
+      id: 'p3',
+      kind: 'binary',
+      category: '',
+      name: 'llama',
+      version: 'b1',
+      source: 'github',
+    });
+    let answer: (p: StoragePackage) => void = () => undefined;
+    const setStoragePackageExcluded = vi.fn(
+      () =>
+        new Promise<StoragePackage>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    renderIt(catalog({ packages: [gh] }), { setStoragePackageExcluded });
+    const box = await screen.findByRole('checkbox', {
+      name: `${t.storageExcludeFromCleanup} llama b1`,
+    });
+    fireEvent.click(box);
+    await waitFor(() => expect(box).toBeDisabled());
+    fireEvent.click(box);
+    expect(setStoragePackageExcluded).toHaveBeenCalledTimes(1);
+    answer({ ...gh, exclude_from_cleanup: true });
+    await waitFor(() => expect(box).toBeEnabled());
+    expect(box).toBeChecked();
+  });
+
   it('hides the clean-up exclusion from a viewer and shows a refusal', async () => {
     const gh = pkg({
       id: 'p3',
