@@ -17311,11 +17311,14 @@ finds instead.
   record not being deleted, an in-memory lookup with no disk access; any other binary pays only that lookup and starts
   with its environment as before. For a ledger file the runtime asks for its library directories. An exact
   `runtime_allowed_binaries` entry that points into an installed package is covered like the opt-in path. WSL specs
-  are never resolved: WSL targets get no shared packages.
+  are never resolved: WSL targets get no shared packages. Only the canonical path below
+  `install_binaries_dir` is recognised; an allowlist entry spelled differently (an unclean path, a symlink, a
+  Windows 8.3 short name) behaves as before this decision, unverified and without injection.
 - **The dependant's own package first.** The resolve re-verifies the started binary's whole package exactly as
   ADR-137 does, on every ledger-file start whatever permitted it; a failure refuses the start with ADR-137's refusal
-  (`runtime: installed binary failed verification (runtime_allow_installed_binaries): <class>`, no code). A record
-  without dependencies then starts with its environment unchanged.
+  (`runtime: installed binary failed verification (runtime_allow_installed_binaries): <class>`, no code), which names
+  the opt-in setting even when the opt-in is off. A record without dependencies then starts with its environment
+  unchanged.
 - **Re-verified like the binary.** For each dependency, the committed native shared record that satisfies it is
   checked exactly as ADR-137 checks a started package: every directory down to it real, no unlisted entry, every
   file of the recorded size and SHA-256 (a snapshot package against its snapshot), through the same hash cache keyed
@@ -17331,8 +17334,10 @@ finds instead.
   already present not added twice. The start's reported command and log masking see the injected environment; the
   directories are logged, never the variable's value.
 - **Off the event loop, once per start.** The resolve may hash whole packages, so it runs on a goroutine, at most one
-  in flight per binary and shared by every instance waiting on it at that moment, a burst instance included; the
-  instance waits before admission, queued and nothing evicted. A result is handed only to the admission its own wake
+  in flight per binary; the instance waits before admission, queued and nothing evicted. Each resolve has a generation,
+  and a start takes only the answer of a resolve that began no earlier than its wait: the instances that began waiting
+  before it share it, a burst instance included, and a start that begins while one is running waits for the next
+  generation, requested as soon as the running one answers, so a stale OK or failure never decides it. A result is handed only to the admission its own wake
   triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
   ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
   re-hash that a changed file would need. A failure refuses every waiting instance.
@@ -17357,9 +17362,11 @@ its next start instead of loading other code. The cost is one extra off-loop ste
 and directory reads over the dependant's package and each shared package on a warm cache, their bytes on a cold one
 (the prewarm keeps them warm); on the opt-in path the own package is checked twice, the second time on a warm cache.
 A non-ledger binary pays one in-memory lookup. `PATH` comes after the application and system directories in the
-Windows DLL search order, so a same-named DLL in either still wins; macOS strips `DYLD_LIBRARY_PATH` when the entry
-point is a script run through a system interpreter. The verify-to-exec window of ADR-137 applies to shared packages
-alike.
+Windows DLL search order, so a same-named DLL in either still wins. Under SafeDllSearchMode the current directory (the
+spec's `work_dir`) also comes before `PATH`. A process that uses `SetDefaultDllDirectories` or
+`LOAD_LIBRARY_SEARCH_*` never consults `PATH`. macOS strips `DYLD_LIBRARY_PATH` when the entry point is a script run
+through a system interpreter, and a hardened-runtime binary without the `allow-dyld-environment-variables`
+entitlement ignores it. The verify-to-exec window of ADR-137 applies to shared packages alike.
 → [Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
 [Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).

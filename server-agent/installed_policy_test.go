@@ -13,6 +13,7 @@ import (
 	"op-ai-server-agent/internal/install"
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -393,5 +394,121 @@ func TestDependencyResolverRefusesChangedOwnPackage(t *testing.T) {
 	}
 	if got, want := runtimectl.InstalledVerifyRefusal(err).Error(), installedRefusal+"file changed"; got != want {
 		t.Fatalf("refusal = %q, want %q", got, want)
+	}
+}
+
+// TestDependantStartsWithVerifiedSharedLibraries runs the whole chain on a
+// real ledger: a real executable recorded as an installed package that
+// depends on a shared package, permitted by an exact allowlist entry (the
+// opt-in off), is started by a real runtime manager with the shared
+// package's root on its library path variable -- and refused, without a
+// start, once a byte of the shared package changed.
+func TestDependantStartsWithVerifiedSharedLibraries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runtime's process tests are unix-only")
+	}
+	root := t.TempDir()
+	bins := filepath.Join(root, "bins")
+	ledger := install.OpenLedger(filepath.Join(root, "state", "ledger.json"), install.LedgerDirs{Binaries: bins}, t.Logf)
+
+	shared := filepath.Join(bins, ".shared", "cudart", "12.4")
+	lib := filepath.Join(shared, "libcudart.so.12")
+	libBytes := []byte("cudart-bytes")
+	writeTestFile(t, lib, libBytes, 0o644)
+	sharedRec := install.Record{
+		JobID: "job-cudart", PackageID: "pkg-cudart", Kind: "binary", Name: "cudart", Version: "12.4",
+		Digest: shaOf([]byte("cudart-digest")), Path: shared, InstalledAt: time.Now(), Shared: true, AsDependency: true,
+		Files: []install.RecordFile{{RelPath: "libcudart.so.12", Size: int64(len(libBytes)), SHA256: shaOf(libBytes)}},
+	}
+	if err := ledger.Add(sharedRec); err != nil {
+		t.Fatal(err)
+	}
+
+	pkg := filepath.Join(bins, "llama", "b5000")
+	exe := filepath.Join(pkg, "llama-server")
+	if out, err := exec.Command("go", "build", "-o", exe, "./internal/runtime/testdata/stubchild").CombinedOutput(); err != nil {
+		t.Fatalf("build the stub child: %v\n%s", err, out)
+	}
+	exeBytes, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ledger.Add(install.Record{
+		JobID: "job-llama", PackageID: "pkg-llama", Kind: "binary", Name: "llama", Version: "b5000",
+		Digest: shaOf([]byte("llama-digest")), Path: pkg, InstalledAt: time.Now(),
+		Files: []install.RecordFile{{RelPath: "llama-server", Size: int64(len(exeBytes)), SHA256: shaOf(exeBytes), Executable: true}},
+		Dependencies: []install.DependencyRef{{
+			Kind: sharedRec.Kind, Category: sharedRec.Category, Name: sharedRec.Name, Version: sharedRec.Version,
+			Variant: sharedRec.Variant, Digest: sharedRec.Digest,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	policy := runtimectl.LocalPolicy{AllowedBinaries: []string{exe}, Dependencies: dependencyResolver(ledger)}
+	m := runtimectl.NewManager(runtimectl.ManagerOptions{Policy: policy, Getenv: func(string) string { return "" }})
+	t.Cleanup(m.Close)
+	name := map[string]string{"darwin": "DYLD_LIBRARY_PATH"}[runtime.GOOS]
+	if name == "" {
+		name = "LD_LIBRARY_PATH"
+	}
+	envLog := filepath.Join(root, "env.log")
+	spec := runtimectl.Spec{
+		ID: "spec-llama", Model: "spec-llama", UpstreamModel: "llama", Binary: exe,
+		Args: []string{"-port", "${PORT}", "-health-delay", "0s", "-env-log", envLog, "-env-name", name},
+		Env:  map[string]string{}, HealthPath: "/health", HealthTimeoutSeconds: 2, StartupTimeoutSeconds: 10,
+		AdmissionWaitTimeoutSeconds: 10, GPUs: []runtimectl.SpecGPU{},
+	}
+	m.Apply(runtimectl.Config{Specs: []runtimectl.Spec{spec}})
+	ensure := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, release, err := m.EnsureRunning(ctx, "llama")
+		if err == nil {
+			release()
+		}
+		return err
+	}
+	if err := ensure(); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	got, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "set:" + shared; string(got) != want && !strings.HasPrefix(string(got), want+":") {
+		t.Fatalf("child %s = %q, want the shared package's root first (%q)", name, got, want)
+	}
+
+	m.Apply(runtimectl.Config{})
+	waitStatus(t, func() bool { return len(m.Status()) == 0 })
+	writeTestFile(t, lib, []byte("Cudart-bytes"), 0o644)
+	m.Apply(runtimectl.Config{Specs: []runtimectl.Spec{spec}})
+	if err := ensure(); !errors.Is(err, runtimectl.ErrNotPermitted) {
+		t.Fatalf("EnsureRunning after a changed shared byte = %v, want ErrNotPermitted", err)
+	}
+}
+
+// writeTestFile writes data to path with mode, creating its directory.
+func writeTestFile(t *testing.T, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitStatus polls cond for up to five seconds.
+func waitStatus(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
@@ -2823,23 +2824,31 @@ func (r *fakeResolver) set(f func(r *fakeResolver)) {
 	f(r)
 }
 
+// LibraryDirs answers what the resolver held when the call began -- what a
+// real resolve reads from disk -- and then blocks on the block channel of
+// that moment, if any.
 func (r *fakeResolver) LibraryDirs(string) ([]string, error) {
 	r.mu.Lock()
 	r.calls++
 	block := r.block
+	dirs, err := slices.Clone(r.dirs), r.err
 	r.mu.Unlock()
 	if block != nil {
 		<-block
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.dirs), r.err
+	return dirs, err
 }
 
 func (r *fakeResolver) callCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls
+}
+
+func (r *fakeResolver) lookupCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lookups
 }
 
 // libEnvSpec is baseSpec whose child records what it received for this
@@ -2881,13 +2890,11 @@ func TestStartInjectsDependencyDirsWithoutOptIn(t *testing.T) {
 		t.Fatalf("status = %+v, want running", st)
 	}
 
-	// A resolve is kept per binary for installedVerifyFreshness, so the
-	// binary the resolver knows nothing of starts on a manager of its own.
-	plainPolicy := allowlistPolicy()
-	plainPolicy.Dependencies = &fakeResolver{}
-	m = newTestManager(t, plainPolicy)
+	// Every start resolves on its own, so the next start of the same binary
+	// sees the resolver's new answer: no dependencies, no injection.
+	r.set(func(r *fakeResolver) { r.dirs = nil })
 	plain := libEnvSpec("spec-b", "model-b", filepath.Join(logs, "b"))
-	m.Apply(Config{Specs: []Spec{plain}})
+	m.Apply(Config{Specs: []Spec{withDeps, plain}})
 	if err := ensure(t, m, "model-b"); err != nil {
 		t.Fatalf("EnsureRunning(plain): %v", err)
 	}
@@ -2967,6 +2974,148 @@ func TestDependencyResolveOffLoop(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Fatalf("EnsureRunning: %v", err)
 		}
+	}
+}
+
+// knownDemandSpecs are baseSpecs with a known RAM demand, so admission lets
+// them start side by side in one wake (no unknown-demand bootstrap wait).
+func knownDemandSpecs(ids ...string) []Spec {
+	var specs []Spec
+	for _, id := range ids {
+		s := baseSpec("spec-"+id, "model-"+id)
+		s.RAMMB = 64
+		specs = append(specs, s)
+	}
+	return specs
+}
+
+// startLateJoiner is the setup of the generation tests: model-a's start
+// begins a resolve of the shared binary, which blocks; then the resolver's
+// answer changes to change (what a later read of the disk would see) and
+// each of late begins its start while that first resolve still runs. With
+// cancelFirst, model-a's request is withdrawn before the release, so
+// nothing but the generation rule stands between a late start and the first
+// resolve's answer (model-a starting would hold the others back in this
+// test's admission). It returns the results of model-a's start and of each
+// late start, and the channel that releases the first resolve.
+func startLateJoiner(t *testing.T, r *fakeResolver, m *Manager, cancelFirst bool, change func(*fakeResolver), late ...string) (first chan error, joined []chan error, release chan struct{}) {
+	t.Helper()
+	release = make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = release })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	t.Cleanup(cancel)
+	first = make(chan error, 1)
+	go func() {
+		_, done, err := m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		first <- err
+	}()
+	waitUntil(t, 5*time.Second, "the first resolve to start", func() bool { return r.callCount() == 1 })
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		change(r)
+	})
+	for i, model := range late {
+		ch := make(chan error, 1)
+		joined = append(joined, ch)
+		go func() { ch <- ensure(t, m, model) }()
+		waitUntil(t, 5*time.Second, "the late start to wait", func() bool { return r.lookupCount() >= 2+i })
+	}
+	if cancelFirst {
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatalf("withdrawn first start = %v, want context.Canceled", err)
+		}
+		first <- nil
+		_ = m.Status() // the withdrawal reached the owner before the answer can
+	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves before the release = %d, want 1", n)
+	}
+	return first, joined, release
+}
+
+// TestDependencyResolveLateJoinerResolvesAgain: a start that begins while
+// a resolve of its binary already runs does not take that resolve's answer
+// -- the files may have changed after it read them. The first resolve
+// answers OK (its requester withdrew); the late start gets a resolve of its
+// own, which sees the change and refuses it.
+func TestDependencyResolveLateJoinerResolvesAgain(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b")})
+	first, joined, release := startLateJoiner(t, r, m, true, func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	}, "model-b")
+	close(release)
+	<-first
+	if err := <-joined[0]; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("late start = %v, want ErrNotPermitted from a fresh resolve", err)
+	}
+	if st := statusFor(m, "spec-b"); st == nil || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("late status = %+v, want code %s", st, codeDependencyMismatch)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveLateJoinerAfterFailure: the mirror case -- a stale
+// failure refuses only the start that waited for it; a start that began
+// while it ran gets a fresh resolve, which sees the repair and lets it
+// start.
+func TestDependencyResolveLateJoinerAfterFailure(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{err: dependencyCoded{classErr{"changed", "file changed"}}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b")})
+	first, joined, release := startLateJoiner(t, r, m, false, func(r *fakeResolver) { r.err = nil }, "model-b")
+	close(release)
+	if err := <-first; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("first start = %v, want ErrNotPermitted from the failure it waited for", err)
+	}
+	if err := <-joined[0]; err != nil {
+		t.Fatalf("late start = %v, want a start after the fresh resolve", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveGenerationSharesItsAnswer: every waiter of the
+// answered generation takes that answer. Two starts that begin while the
+// first resolve runs are both of the next generation: one fresh resolve
+// answers both of them (here with the change, refusing both), not the first
+// resolve's OK.
+func TestDependencyResolveGenerationSharesItsAnswer(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b", "c")})
+	first, joined, release := startLateJoiner(t, r, m, true, func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	}, "model-b", "model-c")
+	close(release)
+	<-first
+	for i, ch := range joined {
+		if err := <-ch; !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("late start %d = %v, want ErrNotPermitted from the shared second resolve", i, err)
+		}
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (one per generation)", n)
 	}
 }
 

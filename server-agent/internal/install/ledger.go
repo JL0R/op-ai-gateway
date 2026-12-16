@@ -1764,7 +1764,8 @@ func (l *Ledger) dependenciesOf(binary string) (rec Record, deps []resolvedDepen
 }
 
 // sharedForLocked returns the committed native shared binary record that
-// satisfies ref and is not marked deleting. Caller holds mu.
+// satisfies ref and is not marked deleting. Caller holds mu. satisfies
+// itself requires Shared and Target == "" (a native shared record).
 func (l *Ledger) sharedForLocked(ref DependencyRef) resolvedDependency {
 	for _, r := range l.records {
 		if _, marked := l.deleting[r.JobID]; !marked && r.Kind == pkgfmt.KindBinary && r.satisfies(ref) {

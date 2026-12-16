@@ -27,9 +27,17 @@ import (
 const codeDependencyMismatch = "runtime.dependency_mismatch"
 
 // libraryPathVar names goos's library search path variable and its list
-// separator: PATH with ";" on windows (the DLL search order reads it after
-// the application and system directories), DYLD_LIBRARY_PATH on darwin,
+// separator: PATH with ";" on windows, DYLD_LIBRARY_PATH on darwin,
 // LD_LIBRARY_PATH on linux and every other Unix, each with ":".
+//
+// Limits of the variable, which the runtime cannot lift: on windows the DLL
+// search order reads PATH after the application directory, the system
+// directories and, under SafeDllSearchMode, the current directory (the
+// spec's work_dir); a process that calls SetDefaultDllDirectories or loads
+// with LOAD_LIBRARY_SEARCH_* flags never consults PATH at all. On darwin a
+// hardened-runtime binary without the allow-dyld-environment-variables
+// entitlement, and a script run through a protected system interpreter,
+// ignore DYLD_LIBRARY_PATH.
 func libraryPathVar(goos string) (name, sep string) {
 	switch goos {
 	case "windows":
@@ -190,10 +198,11 @@ func (p LocalPolicy) resolvesDependencies(spec Spec) bool {
 }
 
 // cmdDependenciesResolved carries one off-owner resolve (requestDependencies)
-// back to the owner: the binary it was for, the library dirs (nil: none) and
-// the failure.
+// back to the owner: the binary it was for, its generation, the library dirs
+// (nil: none) and the failure.
 type cmdDependenciesResolved struct {
 	key  string
+	gen  uint64
 	dirs []string
 	err  error
 }
@@ -222,9 +231,16 @@ type dependencyResult struct {
 // verification: the instance waits before admission, queued, state
 // untouched, nothing evicted, and the answer re-asks it with the result
 // (st.depsReady), which this very admission consumes. No result outlives the
-// wake it was handed to, so no start reuses another start's verification. A
-// burst instance waits for its own resolve too: there is no result it could
-// be refused in favour of.
+// wake it was handed to, so no start reuses another start's verification.
+// An instance that begins waiting while a resolve of its binary is already
+// running does not take that resolve's answer: it began reading the files
+// before the wait began and may have read them before a change. The
+// instance is tagged with the next generation (st.depsGen) and the answer
+// of the running resolve starts a fresh one for it (answerDependencyWaiters).
+// Every hold tags afresh, also the re-ask of an instance already waiting:
+// at worst one more resolve, never an answer older than the hold.
+// A burst instance waits for its own resolve too: there is no result it
+// could be refused in favour of.
 func (o *owner) heldForDependencies(st *specState, specID string) bool {
 	st.libDirs = nil
 	ready := st.depsReady
@@ -239,28 +255,35 @@ func (o *owner) heldForDependencies(st *specState, specID string) bool {
 	if !o.policy.Dependencies.InstalledFile(st.spec.Binary) {
 		return false
 	}
-	o.requestDependencies(st.spec.Binary)
+	st.depsGen = o.requestDependencies(st.spec.Binary)
 	st.waitingOnDeps = true
 	st.decidedTurn = 0
 	slog.Debug("runtime: instance waits for the verification of its installed package and shared libraries", "spec", specID)
 	return true
 }
 
-// requestDependencies starts the resolve of binary key off the owner, unless
-// one is already running for it: instances that wait for one binary at the
-// same time share it. Like requestInstalledVerify's check the goroutine is
-// not tracked in the manager's WaitGroup (a cold resolve reads whole
+// requestDependencies starts the resolve of binary key off the owner unless
+// one is already running for it, and returns the lowest generation whose
+// answer a start that waits from now on may take: the new resolve's, or the
+// generation after the running one's (that answer starts the next resolve,
+// answerDependencyWaiters). Like requestInstalledVerify's check the goroutine
+// is not tracked in the manager's WaitGroup (a cold resolve reads whole
 // packages and cannot be cancelled; Close must not wait for it); it touches
 // only the resolver, which is safe for concurrent use, and postCmd.
-func (o *owner) requestDependencies(key string) {
+func (o *owner) requestDependencies(key string) uint64 {
+	if g, running := o.depsInFlight[key]; running {
+		return g + 1
+	}
 	r := o.policy.Dependencies
-	if o.closing || r == nil || o.depsInFlight[key] {
-		return
+	if o.closing || r == nil {
+		return o.depsGen + 1
 	}
 	if o.depsInFlight == nil {
-		o.depsInFlight = make(map[string]bool)
+		o.depsInFlight = make(map[string]uint64)
 	}
-	o.depsInFlight[key] = true
+	o.depsGen++
+	gen := o.depsGen
+	o.depsInFlight[key] = gen
 	m := o.m
 	go func() {
 		if m.closing.Load() {
@@ -273,24 +296,40 @@ func (o *owner) requestDependencies(key string) {
 		if err != nil {
 			dirs = nil
 		}
-		m.postCmd(cmdDependenciesResolved{key: key, dirs: dirs, err: err})
+		m.postCmd(cmdDependenciesResolved{key: key, gen: gen, dirs: dirs, err: err})
 	}()
+	return gen
 }
 
-// handleDependenciesResolved takes a resolve's answer on the owner. A
-// failure refuses every instance waiting for that binary not_permitted
-// (dependencyRefusal). Success hands the result to each waiter and re-asks
-// them through the ordinary admission wake, whose Permit runs again in the
-// turn that starts the process; a result not consumed by that wake is
-// dropped.
+// handleDependenciesResolved takes a resolve's answer on the owner. Only the
+// instances waiting for that binary whose wait began no later than the
+// resolve did (st.depsGen up to the answer's generation) take it
+// (answerDependencyWaiters); for a later waiter it starts the next resolve.
 func (o *owner) handleDependenciesResolved(c cmdDependenciesResolved) {
-	delete(o.depsInFlight, c.key)
+	if o.depsInFlight[c.key] == c.gen {
+		delete(o.depsInFlight, c.key)
+	}
 	if o.closing {
 		return
 	}
-	waits := func(st *specState) bool {
+	waiting := func(st *specState) bool {
 		return st.waitingOnDeps && st.proc == nil && o.policy.resolvesDependencies(st.spec) && st.spec.Binary == c.key
 	}
+	o.answerDependencyWaiters(func(st *specState) bool { return waiting(st) && st.depsGen <= c.gen }, c)
+	for _, st := range o.specs {
+		if waiting(st) && st.depsGen > c.gen {
+			o.requestDependencies(c.key) // started now, after the late wait began
+			return
+		}
+	}
+}
+
+// answerDependencyWaiters hands one resolve's answer to the instances waits
+// selects. A failure refuses them not_permitted (dependencyRefusal). Success
+// hands the result to each and re-asks them through the ordinary admission
+// wake, whose Permit runs again in the turn that starts the process; a
+// result not consumed by that wake is dropped.
+func (o *owner) answerDependencyWaiters(waits func(*specState) bool, c cmdDependenciesResolved) {
 	if c.err != nil {
 		o.refuseDependencyWaiters(waits, c.err)
 		return

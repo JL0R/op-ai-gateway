@@ -1564,6 +1564,11 @@ type specState struct {
 	// heldForDependencies and dropped after the wake: no start reuses
 	// another start's verification.
 	depsReady *dependencyResult
+	// depsGen is the lowest resolve generation (owner.depsGen) whose answer
+	// this waiting instance may take: one that began no earlier than its
+	// wait did, so a file changed before the wait began is always re-read
+	// (heldForDependencies).
+	depsGen uint64
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
@@ -1906,10 +1911,13 @@ type owner struct {
 	// whose off-owner verification is running, so a burst of starts verifies
 	// each once (requestInstalledVerify).
 	installedVerifyInFlight map[string]bool
-	// depsInFlight names the binaries whose off-owner dependency resolve is
-	// running (requestDependencies), so instances waiting for one binary at
-	// the same time share it.
-	depsInFlight map[string]bool
+	// depsInFlight maps each binary whose off-owner dependency resolve is
+	// running (requestDependencies) to that resolve's generation, so
+	// instances that began waiting before it began share it; depsGen is the
+	// last generation handed out (one counter for all binaries, so a later
+	// resolve of a binary always has a higher generation).
+	depsInFlight map[string]uint64
+	depsGen      uint64
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro

@@ -429,10 +429,13 @@ ledger as the policy's `DependencyResolver` whenever it opened. After `Permit` l
 through, `heldForDependencies` (`libpath.go`) asks the in-memory `InstalledFile` on the loop; a
 binary that is no file of an installed package starts at once with its environment. A ledger file
 is held the same way as the installed-binary check (`waitingOnDeps`) until an off-owner
-`LibraryDirs` for its binary, at most one in flight per binary and shared by the instances waiting
-on it (a burst instance included), has re-verified the binary's own package and every shared
+`LibraryDirs` for its binary, at most one in flight per binary, has re-verified the binary's own package and every shared
 package it depends on. The result is handed only to the admission its wake triggers
-(`depsReady`): every start resolves again, through the identity-keyed hash cache. `startProcess`
+(`depsReady`): every start resolves again, through the identity-keyed hash cache. An instance takes
+only the answer of a resolve that began no earlier than its wait (`depsGen`, a generation per
+binary): those already waiting when a resolve begins share it, a burst instance included, and one
+that begins waiting while a resolve runs is answered by the next, which the running one's answer
+requests at once. `startProcess`
 then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
 anything reads the expansion. A failure of the own package refuses the waiting instances
 `not_permitted` with the opt-in refusal (no code), a failure of a dependency with

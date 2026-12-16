@@ -1764,7 +1764,11 @@ environment unchanged. For a ledger file the runtime then asks `Ledger.LibraryDi
 re-verifies the binary's **own whole package** exactly like a started package above, whatever
 permitted the start (the opt-in or an exact allowlist entry); a failure refuses the start with
 the opt-in path's refusal (`runtime: installed binary failed verification
-(runtime_allow_installed_binaries): <class>`, no code). A record without dependencies
+(runtime_allow_installed_binaries): <class>`, no code; it names the opt-in setting even when the
+opt-in is off and an exact allowlist entry permitted the start). Only the canonical spelling of a
+path below `install_binaries_dir` is recognised as a ledger file: an allowlist entry that reaches
+an installed file through an unclean path (`/./`), a symlink or a Windows 8.3 short name is not
+one, and starts as before this rule, unverified and without injection. A record without dependencies
 ([§7.1](#71-shared-packages)) then starts with its environment unchanged. For each dependency the
 committed native shared record that satisfies it (same key and digest, not being deleted) is
 verified exactly like a started package above (real
@@ -1782,9 +1786,12 @@ injected environment; the agent logs the injected directories, never the variabl
 dependency that is missing, being deleted or fails verification refuses the start `not_permitted`
 with code `runtime.dependency_mismatch` and `runtime: a shared package the binary depends on failed
 verification (runtime.dependency_mismatch): <class>` (the classes above, never a path). The resolve
-runs off the event loop like the installed-binary check, the instance waiting before admission;
-instances of one binary that wait at the same time share the resolve in flight, a burst instance
-included. No result outlives the start it was resolved for: every start of a ledger file re-runs
+runs off the event loop like the installed-binary check, the instance waiting before admission. A
+start takes only the answer of a resolve that began no earlier than its own wait: instances of one
+binary that began waiting before a resolve began share it, a burst instance included, while a
+start that begins while a resolve of its binary is already running waits for the next one, which
+begins as soon as the running one answers (a resolve generation per binary). A stale answer, OK or
+failure, therefore never decides a start that began after the files were read. No result outlives the start it was resolved for: every start of a ledger file re-runs
 it, and what repeated starts save is exactly what the installed-binary check saves, the hash
 cache keyed by file identity, size, mtime and ctime, so a file whose identity changed is hashed
 again. Cost per start: on a warm cache a `stat` per file and a directory read per directory of the
@@ -1792,8 +1799,12 @@ dependant's package and of each shared package, on a cold one their bytes; the p
 shared packages hot, also those whose descriptor declares no entry points. On the opt-in path the
 dependant's own package is thus verified twice, once by the permit check and once here, the second
 on a warm cache. Windows searches `PATH` after the application and system directories,
-so a same-named DLL there still loads first; macOS drops `DYLD_LIBRARY_PATH` when the entry point is
-a script run through a protected system interpreter.
+so a same-named DLL there still loads first. Under SafeDllSearchMode the current directory (the
+spec's `work_dir`) is searched before `PATH` as well. A process that calls
+`SetDefaultDllDirectories` or loads with `LOAD_LIBRARY_SEARCH_*` flags never consults `PATH`. macOS
+drops `DYLD_LIBRARY_PATH` when the entry point is a script run through a protected system
+interpreter, and a hardened-runtime binary without the `allow-dyld-environment-variables`
+entitlement ignores it.
 
 **What verification does not defend against: other writers of the install directory.** The
 check before every start sees the disk as it is at that moment. A local account that can write

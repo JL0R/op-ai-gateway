@@ -2899,6 +2899,69 @@ func TestLedgerLibraryDirsRefusesChangedDependency(t *testing.T) {
 	})
 }
 
+// TestLedgerLibraryDirsRefusesOtherDigest: a dependency whose record was
+// replaced by a shared record of the same key (kind, category, name,
+// version, variant) but another digest is not satisfied: the start is
+// refused, never served by the look-alike.
+func TestLedgerLibraryDirsRefusesOtherDigest(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	must(t, f.led.Remove(f.cudart.JobID))
+	other := libPackage(t, e, "j-cudart-other", map[string]string{"cudart64_12.dll": "other-bytes"}, nil, ".shared", "cudart", "12.4-other")
+	other.Version, other.Variant = f.cudart.Version, f.cudart.Variant
+	if other.Digest == f.cudart.Digest {
+		t.Fatal("fixture: the look-alike carries the same digest")
+	}
+	must(t, f.led.Add(other))
+	dirs, err := f.led.LibraryDirs(f.exe)
+	if dirs != nil {
+		t.Fatalf("dirs = %v alongside a refusal", dirs)
+	}
+	wantDependencyMismatch(t, err, e.bins)
+}
+
+// TestLedgerLibraryDirsSnapshotSharedPackage: a scripted shared package,
+// verified against its snapshot instead of an archive file list, resolves
+// to its root and its declared library dir; a file planted into it after
+// the snapshot refuses the start.
+func TestLedgerLibraryDirsSnapshotSharedPackage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install scripts do not run on Windows")
+	}
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	pkg := filepath.Join(e.bins, sharedDir, "cudart", "12.4")
+	must(t, os.MkdirAll(filepath.Join(pkg, "lib"), 0o755))
+	script := []byte("#!/bin/sh\necho build\n")
+	must(t, os.WriteFile(filepath.Join(pkg, "install.sh"), script, 0o644))
+	must(t, os.WriteFile(filepath.Join(pkg, "lib", "libcudart.so.12"), []byte("built-by-the-script"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(pkg, "bin"), 0o755))
+	must(t, os.WriteFile(filepath.Join(pkg, "bin", "cuda-info"), []byte("#!/bin/sh\n"), 0o755))
+	t.Cleanup(func() { _ = Unseal(pkg) })
+	desc := testDescriptor("install.sh", "bin/cuda-info") // a scripted descriptor names an entry point
+	desc.LibraryDirs = []string{"lib"}
+	sh := Record{
+		JobID: "j-cudart", PackageID: "p-cudart", Kind: pkgfmt.KindBinary, Name: "cudart", Version: "12.4",
+		Digest: shaHex([]byte("digest-cudart")), Path: pkg, InstalledAt: time.Unix(1000, 0).UTC(), Shared: true,
+		Files:      []RecordFile{{RelPath: "install.sh", Size: int64(len(script)), SHA256: shaHex(script)}},
+		Descriptor: desc,
+		Phase:      PhaseScripting,
+	}
+	installScripted(t, led, sh)
+	dep := libPackage(t, e, "j-dep", map[string]string{"server": "s"}, []string{"server"}, "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(dep))
+	exe := filepath.Join(dep.Path, "server")
+
+	got, err := led.LibraryDirs(exe)
+	if want := []string{pkg, filepath.Join(pkg, "lib")}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryDirs = %v, %v; want %v", got, err, want)
+	}
+	must(t, Unseal(pkg))
+	must(t, os.WriteFile(filepath.Join(pkg, "lib", "planted.so"), []byte("x"), 0o644))
+	_, err = led.LibraryDirs(exe)
+	wantDependencyMismatch(t, err, e.bins)
+}
+
 // TestLedgerLibraryDirsRefusesMissingDependency: a dependency whose files
 // are gone, whose record is gone, or whose record a delete has marked
 // refuses the start; so does a declared library dir that is not there.
