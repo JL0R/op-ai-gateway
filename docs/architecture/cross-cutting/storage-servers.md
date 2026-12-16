@@ -589,9 +589,17 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
 (the files left the disk, [§13](#13-drift)). A package that is not `failed` blocks
 its key (`409 storage.package_exists`); a `failed` one is replaced by the next
 upload or import of the same key, unless its files may still be on the agent's disk
-(`upload.result_mismatch`, `hf.result_mismatch`, `job.cancelled_installed`), in
-which case only a delete through the agent frees the name. A key whose package is
-`deleting` is `409 storage.package_busy`.
+(`upload.result_mismatch`, `hf.result_mismatch`, `github.result_mismatch`,
+`archive.platform_conflict`, `job.cancelled_installed`, `extract.result_invalid`), in
+which case only a delete through the agent frees the name. (`archive.descriptor_invalid`
+is not on that list: the agent also reports it for an archive it refused before installing
+anything, so a gateway-side descriptor rejection whose clean-up delete failed is replaced like
+a file-less package.) A key whose package is
+`deleting` is `409 storage.package_busy`. A binary of another key that records the same
+archive path (a descriptor platform changes a package's key but not its path) refuses an
+upload or import too, before anything is sent: `409 storage.package_exists`, or
+`409 storage.package_busy` while it is being deleted; a `failed` one whose files are not on
+disk does not count.
 
 **IDs.** A package id is `spk_`, a job id `sjb_`, a Hugging Face list request
 `hfl_`, each followed by 16 random bytes in lowercase hex (32 characters). The
@@ -691,7 +699,9 @@ script that is an extracted file, or a library directory that would hold no entr
 refused (the repacked archive would fail its own inspection). An existing target is a ready
 shared package every package may depend on ([§7.1](#71-shared-packages)) that **already holds
 every file**: a ready shared package never changes content, so a content it lacks needs a new
-shared package. A new one is created `ingesting` (source `extract`, shared) under the operator's
+shared package. It is also refused while the storage server's newest inventory in this gateway
+process lacks one of its catalogued files or reports one at another size (before its row turns
+`missing`): the packages' own copies would be released onto files that may not be there. A new one is created `ingesting` (source `extract`, shared) under the operator's
 name, version, variant and platform (for a model, also a category; a model names no platform;
 the platform must suit every binary package), its files are the extracted contents at the first
 package's paths (a model) or one archive of the first package's format (a binary), and its key
@@ -762,7 +772,9 @@ packages is refused (`409 storage.package_busy`) until the storage server has se
 report whose ingest began after the failure and that does not report the job running (the agent
 reports an extract it still runs as `installing`, also after its job left the document): such a
 report carries any outcome the agent kept, which is settled first. The gateway keeps this in
-memory; after a restart every such extract holds its packages until the server's first report.
+memory; after a restart every such extract holds its packages until the server's first report
+(the server's job history is read once for them, at the first delete, and each held job is
+re-read by id afterwards).
 An agent sends no transfer report before it has applied a document (a cached one included), so a
 report from an agent that just restarted already lists an extract its document restarted as
 `installing`, and cannot lift the hold on an extract the agent is about to run again.
@@ -1267,7 +1279,9 @@ source gets a list request through the same machinery as an operator's listing (
 fills at most half of a server's 8 pending requests (4) and never pushes an answered listing out of
 the 64-entry cache; when there is no room it skips the rest of the server's sources for this pass and
 asks again on the next, without touching their state. An unanswered request that expires is simply
-asked again. The agent's answer is applied when its report arrives; it never stays in the cache.
+asked again. The agent's answer is applied when its report arrives; it never stays in the cache. An
+answer that arrives while the storage module is off is dropped without an outcome (no import, no
+state, no `last_checked_at`), and the first pass after the module is back asks again.
 From the moment the answer is taken until its outcome is written the source counts as being applied,
 so a pass meanwhile (an automatic download can take a while) does not ask GitHub again. The
 in-process check times live in memory only and are dropped with their source (also a source removed
@@ -1290,7 +1304,9 @@ source whose last check failed is checked once at once.
   fetch it again; a failed one does not, so a failed download is tried again at every check. A
   release imported by hand counts like an automatic one.
 - **`notify`** sets `available_tag` to the newest new candidate's tag, or clears it when there is
-  none (so the notice disappears at the first check after the release was downloaded).
+  none. An operator's import of the noticed release clears it at once when that release then holds
+  no candidate for any of the source's tracks (every tracked asset of it is catalogued); otherwise
+  the notice goes at the first check after the release was downloaded.
 - **`auto`** imports the new candidates, one import per release, through the gates, validation and
   admission of `POST .../github/imports` (the same planning, space check, collision rules, server
   cap and dependency order): each asset at its guess, with the suggested dependencies the picker
@@ -1332,8 +1348,11 @@ keep it); a shared package needs more (below).
   counts nor is deleted again.
 - **Which versions stay.** Per track, the source's packages of one name, variant and platform that
   are not shared and are `ready` or `missing`, ordered newest first by `gh_published_at` (a missing
-  one counting as the oldest, ties by the larger tag in byte order), the first `keep_versions` stay,
-  so a newer Vulkan build never pushes a CUDA build out. A `failed` package is the scheduler's retry
+  publication time counting as the oldest, ties by the larger tag in byte order): the newest
+  `keep_versions` **ready** ones stay, so a newer Vulkan build never pushes a CUDA build out. A
+  `missing` package (drift) never fills a keep slot, so a build whose files went missing does not
+  leave its track without a usable package; it goes only once it is older than the oldest ready
+  package kept, and with fewer ready packages than `keep_versions` no package of the track goes. A `failed` package is the scheduler's retry
   and is never touched; an `ingesting` or `deleting` one is not counted.
 - **What is never removed.** Of the older ones, a package stays when it is **installed** on any AI
   server, when it is **excluded from clean-up**, when a package that stays **depends** on it, and
@@ -1357,20 +1376,32 @@ keep it); a shared package needs more (below).
   may show a package removed since, and a native row says nothing about a copy into a WSL distro),
   or one stored more than 5 seconds after the done report that does not (the package was removed
   again; the grace covers an inventory sampled just before the install). Until then the done
-  report may have run ahead of the inventory that shows the package. A run reads a server's report
+  report may have run ahead of the inventory that shows the package. A copy that changes nothing in
+  the agent's ledger sends no inventory at once: an explicit copy of a shared package the target
+  already holds on its own (the gateway's inventory of it was stale) reports `done` with the
+  earlier record, so the target blocks retention (`retention_blocked`) until the agent's next
+  periodic report, up to 30 minutes with the default `system_report_interval`. A run reads a server's report
   time and its unsettled copies before its rows, so rows older than the report time a copy is
   judged by never settle it; storing an inventory drops the copies its time settles, and a copy
   older than twice the age limit is dropped when the next copy is noted (an inventory that old is
   stale and blocks by itself). The ingest stores one server's inventories one at a time and drops a
-  report taken before the newest stored one ([§19](#19-installed-packages-and-their-deletion)), so
-  older rows never sit behind a newer report time. A failed or cancelled copy the agent reports
+  report received before the newest stored one ([§19](#19-installed-packages-and-their-deletion)), so
+  older rows never sit behind a newer report time. The receive times and the copy notes are taken
+  from the monotonic clock, so a wall-clock step on the gateway host neither drops every later
+  inventory as older nor lets an older inventory settle a newer copy; the order holds within one
+  gateway process (the marks are memory only). A failed or cancelled copy the agent reports
   installed nothing (the agent undid it) and never blocks. A running copy the gateway gives up on
   itself (the sweeper fails it, for instance after 10 minutes of agent silence, or an operator
   cancels it) may still finish on its agent: its package counts as installed, without blocking the
   rest of the target, until an inventory stored more than 5 seconds after the gateway gave up
   settles it like a done copy (one that holds it keeps the package installed through its row; one
-  without it ends the protection). If the agent finishes it, its late `done` turns it into a done
-  copy. While any
+  without it ends the protection). Each later report in which the target still shows the copy
+  running moves that point on (the 5 seconds then count from the newest such report), and a copy
+  an inventory had already settled is noted again. If the agent finishes it, its late `done` turns
+  it into a done copy; a cancel that races the `done` report never turns a done copy back into an
+  unsure one. Residual: an agent that keeps running a given-up copy without reporting it (a long
+  silence) is protected only until the first inventory stored more than 5 seconds after its last
+  report. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
   declaration is not known yet), unsupported or stale, the server counts as having every package
   installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
@@ -1726,7 +1757,11 @@ target.
 
 **Dependencies.** A package with dependencies is copied together with the shared packages it
 needs. For each dependency the target's installed inventory is read like the verdict above: one
-already installed there (same coordinates **and** digest) needs nothing; a queued or running copy
+already installed there (same coordinates **and** digest) needs nothing, except one installed only
+as a dependency while a delete of one of its dependants (an installed package listing it by key and
+digest) is active on the target: the agent may remove it with that delete, so it counts as absent
+and gets a dependency job (which the agent reports `done` at once while the package is still
+installed); a queued or running copy
 of it onto the same target is waited for (no second job); any other gets a copy job of its own,
 created **before** the dependant's in the same request and judged like a direct copy (a
 dependency the target cannot take refuses the dependant with that dependency's reason code, and a
@@ -2455,7 +2490,8 @@ tree once it was checked, and `verification` `{state, class?, at}`. A shared pac
 when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-144-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
-entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
+entries whole and drops a malformed entry (a job id or name that is not a safe segment, a
+variant that is the reserved `_` or not a safe segment, a model variant without a version, an
 invalid category or kind, a digest or a non-empty `snapshot_digest` that is not 64 lowercase hex
 digits, a target that is neither `native` nor `wsl:<distro>`, a malformed `verification` (an
 unknown state, a class outside the allowlist, a class with `ok`, no time), a path that is not
@@ -2469,9 +2505,10 @@ variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
 ([migration 129](../reference/data-model.md#4-migration-history-144-migrations)) wholesale. One
 server's inventory writes run one at a time (replace, then note the report time for retention,
-[§11.1](#111-github-releases)), and a sample taken before the newest inventory this process stored
+[§11.1](#111-github-releases)), and a sample received before the newest inventory this process stored
 for the server (an HTTP sample racing a WebSocket frame, or the old connection during a
-reconnect) is dropped rather than stored behind it. The
+reconnect) is dropped rather than stored behind it; the receive time is the monotonic clock's, so
+a wall-clock step does not reorder samples, and the order holds per gateway process. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2494,21 +2531,26 @@ finished delete does not edit the rows; the next sample drops the package.
   delete job. An agent that is not `supported` is `409 storage.installed_packages_unsupported`;
   an install job id the inventory does not list is `404 storage.installed_package_not_found`; a
   delete already running for the package answers that job. A new delete **cancels** a running
-  verify of the same package ([§19.1](#191-verifying-an-installed-package-on-demand)): the verify
+  verify of the same package ([§19.1](#191-verifying-an-installed-package-on-demand)) once the
+  delete job exists (a failed insert leaves the verify running): the verify
   job is finished `cancelled` with no code, like an operator's cancel, and the pushed document
-  carries the delete without the verify. The portal also offers Delete only while no verify of
+  carries the delete without the verify (a cancel that fails is logged; the agent then starts the
+  delete once the verify ends). The portal also offers Delete only while no verify of
   the package runs.
 - `POST /api/portal/servers/{id}/installed-packages/{installJobId}/verify` answers `202` with
   the verify job (below), with the delete's refusals plus `409
   storage.installed_verify_unsupported` for an agent that is `supported` but does not declare
   `installed_verify`; a verify already running for the package answers that job. The list
   carries `verify_supported` (whether the agent declares it) and per package `verify_job?`: the
-  running verify, or else the newest one whatever its outcome.
+  running verify, or else the newest one whatever its outcome. The list reads the active delete
+  and verify jobs plus a bounded window of the newest finished ones (64 plus 4 per listed package
+  and kind; `storage_jobs` is never pruned): a package whose newest finished job is older than
+  that window shows none, its `verification` still showing.
 
 **The job** is a `storage_jobs` row of kind `delete_installed`, created **running** (it counts
 against no transfer cap, needs no network path and is never queued) with no source server, the
 AI server as target, no catalog package id and a snapshot of the package's kind, category, name,
-version and install job id. It reaches the agent as a `{job_id, install_job_id}` entry of the
+version, variant and install job id. It reaches the agent as a `{job_id, install_job_id}` entry of the
 document's `target.deletes` ([§8](#8-the-transfer-document-and-reports)), so only an agent that
 declared `storage_target` is handed it; its outcome is accepted from the target alone. The
 sweeper fails it like any agent job (`job.agent_silent`, `job.server_deleted` for a deleted
@@ -3162,7 +3204,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
 | `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
 | `storage.compare_invalid` (400) | `POST .../compare` | Fewer than two or more than 16 packages, a duplicate, an unknown package, one of another server, mixed kinds, or a package that is not ready ([§7.2](#72-compare-and-extract)) |
-| `storage.extract_invalid` (400) | `POST .../extract` | Not exactly one target, too few or too many packages or files, a duplicate, an unknown (or another server's), shared, mixed-kind or not-ready package, a file not common to all packages, a binary's descriptor, a package left without a content of its own or without what its descriptor names, extracted libraries no shared descriptor can list, bad coordinates for a new shared package, or an unknown target, or one that does not hold every file or cannot be a dependency of every package ([§7.2](#72-compare-and-extract)) |
+| `storage.extract_invalid` (400) | `POST .../extract` | Not exactly one target, too few or too many packages or files, a duplicate, an unknown (or another server's), shared, mixed-kind or not-ready package, a file not common to all packages, a binary's descriptor, a package left without a content of its own or without what its descriptor names, extracted libraries no shared descriptor can list, bad coordinates for a new shared package, or an unknown target, or one that does not hold every file, whose files the newest inventory reports short, or that cannot be a dependency of every package ([§7.2](#72-compare-and-extract)) |
 | `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
