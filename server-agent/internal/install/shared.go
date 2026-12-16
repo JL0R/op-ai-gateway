@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
+	"slices"
 )
 
 // Shared packages: a shared package (the entry's package.shared) installs once,
@@ -15,7 +16,8 @@ import (
 // on shared packages (the entry's dependencies, by key and digest) is started
 // only once each of them is installed, and records them. A shared record that
 // a committed or pending record depends on is never deleted
-// (install.package_in_use); one installed only because a dependant needed it
+// (install.package_in_use), nor one a live dependant copy (admitted, not yet
+// recorded) needs; one installed only because a dependant needed it
 // (AsDependency) is removed with its last dependant.
 
 // sharedDir is the directory below each install dir that holds the shared
@@ -82,14 +84,15 @@ func validDependencyRefs(refs []DependencyRef) bool {
 
 // validDependencyRef reports whether d names a package this agent could have
 // installed: a lowercase hex SHA-256 digest and the segments finalPath
-// accepts for its kind (a model variant requires a version).
+// accepts for its kind (a binary has no category, a model variant requires a
+// version).
 func validDependencyRef(d DependencyRef) bool {
 	if !pkgfmt.ValidSHA256(d.Digest) || !pkgfmt.ValidSegment(d.Name) || (d.Variant != "" && !pkgfmt.ValidVariant(d.Variant)) {
 		return false
 	}
 	switch d.Kind {
 	case pkgfmt.KindBinary:
-		return pkgfmt.ValidSegment(d.Version)
+		return d.Category == "" && pkgfmt.ValidSegment(d.Version)
 	case pkgfmt.KindModel:
 		if d.Version == "" {
 			return d.Variant == "" && pkgfmt.ValidCategory(d.Category)
@@ -114,11 +117,104 @@ func manifestDigest(files []transfer.FileSpec) string {
 	return pkgfmt.PackageDigest(d)
 }
 
-// depsReady reports whether every dependency of st is installed (always
-// true for a job without dependencies; dependencies need a ledger, which
-// admission checked).
+// depsReady reports whether every dependency of st is installed, asking the
+// ledger (always true for a job without dependencies; dependencies need a
+// ledger, which admission checked). Never under mu: the scheduler and Report
+// read the cached jobState.depsOK instead (refreshDeps).
 func (in *Installer) depsReady(st *jobState) bool {
 	return len(st.deps) == 0 || in.opts.Ledger.DependenciesInstalled(st.deps)
+}
+
+// refreshDeps recomputes the cached readiness (jobState.depsOK) of every
+// dependant of the current document that has not started, asking the ledger
+// outside mu, and then starts what became startable. depsMu serialises the
+// refreshes, so a later one (which read a later ledger state) always writes
+// last. Run by watchDeps on every ledger change and after every publish.
+func (in *Installer) refreshDeps() {
+	in.depsMu.Lock()
+	defer in.depsMu.Unlock()
+	in.mu.Lock()
+	var waiting []*jobState
+	for _, st := range in.jobs {
+		if len(st.deps) > 0 && st.done == nil && st.terminal == nil {
+			waiting = append(waiting, st)
+		}
+	}
+	in.mu.Unlock()
+	if len(waiting) == 0 {
+		return
+	}
+	ready := make([]bool, len(waiting))
+	for i, st := range waiting {
+		ready[i] = in.depsReady(st) // st.deps is immutable after admission
+	}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for i, st := range waiting {
+		st.depsOK = ready[i]
+	}
+	in.scheduleLocked()
+}
+
+// watchDeps refreshes the dependants' readiness whenever the ledger's
+// committed set or a deleting mark changes (sub) and when Apply published
+// new jobs (depsKick), until Close.
+func (in *Installer) watchDeps(sub <-chan struct{}) {
+	defer in.wg.Done()
+	for {
+		select {
+		case <-in.stop:
+			return
+		case <-sub:
+		case <-in.depsKick:
+		}
+		in.refreshDeps()
+	}
+}
+
+// kickDeps asks watchDeps for a refresh (latest wins; never blocks, so it is
+// safe under mu).
+func (in *Installer) kickDeps() {
+	select {
+	case in.depsKick <- struct{}{}:
+	default:
+	}
+}
+
+// addLive and dropLive keep the live-dependant registry (liveDeps): an
+// admitted dependant copy that has not finished needs its shared packages
+// although no record of it exists yet. Both take only liveMu, a leaf.
+func (in *Installer) addLive(st *jobState) {
+	if len(st.deps) == 0 {
+		return
+	}
+	in.liveMu.Lock()
+	in.liveDeps[st] = st.deps
+	in.liveMu.Unlock()
+}
+
+func (in *Installer) dropLive(st *jobState) {
+	in.liveMu.Lock()
+	delete(in.liveDeps, st)
+	in.liveMu.Unlock()
+}
+
+// hasDependants reports whether the shared record rec is needed: another
+// record (committed, pending or dormant) lists it as a dependency, or a live
+// dependant copy does (admitted, queued or running, not yet recorded).
+// Called under installMu; takes the ledger's lock and liveMu, both leaves.
+func (in *Installer) hasDependants(rec Record) bool {
+	if in.opts.Ledger.HasDependants(rec.JobID) {
+		return true
+	}
+	in.liveMu.Lock()
+	defer in.liveMu.Unlock()
+	for _, deps := range in.liveDeps {
+		if slices.ContainsFunc(deps, rec.satisfies) {
+			return true
+		}
+	}
+	return false
 }
 
 // adoptShared handles a shared package whose final path abs already exists:
@@ -153,7 +249,8 @@ func (in *Installer) adoptShared(spec transfer.CopyJob, abs string) (transfer.Jo
 
 // removeUnneededShared removes, after the dependant dep was deleted, every
 // committed shared record dep depended on that was installed only as a
-// dependency (AsDependency) and has no dependant left, committed or pending.
+// dependency (AsDependency) and has no dependant left (hasDependants: no
+// record and no live copy needs it).
 // Called under installMu, which every install takes to re-check its
 // dependencies before its Begin: no dependant can be admitted between the
 // check and the removal. Each removal is a full delete (mark, in-use check,
@@ -165,7 +262,7 @@ func (in *Installer) removeUnneededShared(dep Record) {
 	}
 	led := in.opts.Ledger
 	for _, rec := range led.Records() {
-		if !rec.AsDependency || rec.Target != "" || !dependsOn(dep, rec) || led.HasDependants(rec.JobID) {
+		if !rec.AsDependency || rec.Target != "" || !dependsOn(dep, rec) || in.hasDependants(rec) {
 			continue
 		}
 		if err := in.deleteLocked(rec); err != nil {

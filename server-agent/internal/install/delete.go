@@ -189,7 +189,7 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 func (in *Installer) deleteLocked(rec Record) error {
 	led := in.opts.Ledger
 	led.MarkDeleting(rec.JobID)
-	if rec.Shared && led.HasDependants(rec.JobID) {
+	if rec.Shared && in.hasDependants(rec) {
 		led.ClearDeleting(rec.JobID)
 		return &Error{Code: CodePackageInUse, Err: errors.New("another installed package depends on the shared package")}
 	}

@@ -1588,9 +1588,11 @@ func (l *Ledger) satisfiedLocked(ref DependencyRef) bool {
 }
 
 // HasDependants reports whether jobID's committed record is a shared record
-// that another committed or pending record (one being deleted included)
-// lists as a dependency. A pending dependant counts: its install already
-// passed the dependency check and may commit any moment.
+// that another committed, pending or dormant record (one being deleted
+// included) lists as a dependency. A pending dependant counts: its install
+// already passed the dependency check and may commit any moment; a dormant
+// one counts too, so its package is not taken from under it while it is
+// kept for an operator to look at.
 func (l *Ledger) HasDependants(jobID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1599,7 +1601,7 @@ func (l *Ledger) HasDependants(jobID string) bool {
 		return false
 	}
 	sh := l.records[i]
-	for _, set := range [][]Record{l.records, l.pending} {
+	for _, set := range [][]Record{l.records, l.pending, l.dormant, l.dormantP} {
 		for _, o := range set {
 			if o.JobID != jobID && slices.ContainsFunc(o.Dependencies, sh.satisfies) {
 				return true

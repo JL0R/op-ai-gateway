@@ -266,8 +266,8 @@ type PackageLedger interface {
 	// DependenciesInstalled reports whether every ref is satisfied by a
 	// committed record that is not marked deleting.
 	DependenciesInstalled(refs []DependencyRef) bool
-	// HasDependants reports whether another committed or pending record
-	// lists a dependency jobID's committed record satisfies.
+	// HasDependants reports whether another committed, pending or dormant
+	// record lists a dependency jobID's committed record satisfies.
 	HasDependants(jobID string) bool
 	// ClearAsDependency clears the AsDependency mark of jobID's committed
 	// record (absent, or not marked, is not an error).
@@ -347,6 +347,19 @@ type Installer struct {
 	// A WSL target's lock (wslLocks) comes before mu: it is never taken
 	// while holding mu.
 	//
+	// liveMu (a leaf) guards liveDeps: the dependencies of every admitted
+	// dependant copy that has not finished, by job state (addLive,
+	// dropLive). Its record does not exist yet, but it needs its shared
+	// packages as much as an installed dependant (hasDependants).
+	liveMu   sync.Mutex
+	liveDeps map[*jobState][]DependencyRef
+
+	// depsMu serialises refreshDeps (taken before mu, never under it or
+	// under installMu); depsKick asks watchDeps for a refresh, stop ends it.
+	depsMu   sync.Mutex
+	depsKick chan struct{}
+	stop     chan struct{}
+
 	// mu guards everything below.
 	mu       sync.Mutex
 	jobs     map[string]*jobState     // copy jobs of the last document
@@ -378,6 +391,7 @@ func New(opts Options) (*Installer, error) {
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
 	for d, t := range opts.WSLTargets {
@@ -420,6 +434,10 @@ func New(opts Options) (*Installer, error) {
 	// owns (a start's verify, the re-verification while a distro runs).
 	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {
 		c.setWSLChecker(in)
+	}
+	if opts.Ledger != nil {
+		in.wg.Add(1)
+		go in.watchDeps(opts.Ledger.Subscribe())
 	}
 	return in, nil
 }
@@ -472,6 +490,7 @@ func (in *Installer) Close() {
 		return
 	}
 	in.closed = true
+	close(in.stop)
 	for _, st := range in.jobs {
 		if st.cancel != nil {
 			st.cancel()

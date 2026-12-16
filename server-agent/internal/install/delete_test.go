@@ -595,3 +595,59 @@ func TestExplicitlyInstalledSharedSurvivesDependantDelete(t *testing.T) {
 		}
 	})
 }
+
+// TestLiveDependantKeepsShared: a dependant copy that is admitted but not yet
+// recorded (here pulling) needs its shared package as much as an installed
+// one: deleting the last installed dependant does not auto-remove the
+// package, an explicit delete of it is refused install.package_in_use, and
+// the dependant then installs and records it as its dependency.
+func TestLiveDependantKeepsShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-d2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+
+	release := src.hold("job-d2")
+	d2 := binaryCopy(t, srv, "job-d2", archive)
+	r := refOf(sh)
+	d2.Dependencies = []transfer.DependencyRef{{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}}
+	in.Apply(docOf(d2))
+	waitPhase(t, in, "job-d2", transfer.PhaseTransferring)
+
+	withDelete := func(id, installJob string) transfer.JobReport {
+		t.Helper()
+		in.Apply(transfer.Document{ETag: "e", Target: &transfer.TargetSection{
+			Copies:  []transfer.CopyJob{d2},
+			Deletes: []transfer.InstalledDelete{{JobID: id, InstallJobID: installJob}},
+		}})
+		var rep transfer.JobReport
+		waitFor(t, id+" outcome", func() bool {
+			var ok bool
+			rep, ok = jobReport(in, id)
+			return ok && (rep.Phase == transfer.PhaseDone || rep.Phase == transfer.PhaseFailed)
+		})
+		return rep
+	}
+	if rep := withDelete("del-dep", "j-dep"); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", rep)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the shared package was auto-removed while a dependant copy was pulling")
+	}
+	if rep := withDelete("del-sh", "j-sh"); rep.Phase != transfer.PhaseFailed || rep.ErrorCode != CodePackageInUse {
+		t.Fatalf("explicit delete of a package a live copy needs = %+v", rep)
+	}
+	release()
+	waitPhase(t, in, "job-d2", transfer.PhaseDone)
+	if rec, ok := led.Committed("job-d2"); !ok || len(rec.Dependencies) != 1 {
+		t.Fatalf("dependant record = %+v (%v)", rec, ok)
+	}
+}

@@ -2691,6 +2691,13 @@ func TestLedgerRefusesInvalidSharedRecords(t *testing.T) {
 			r.Dependencies = []DependencyRef{refOf(good), refOf(good)}
 			return r
 		}},
+		{"binary reference with a category", func() Record {
+			r := binaryRecordAt(t, e, "j-8", "llama", "b8")
+			ref := refOf(good)
+			ref.Category = "chat"
+			r.Dependencies = []DependencyRef{ref}
+			return r
+		}},
 		{"model variant reference without a version", func() Record {
 			r := binaryRecordAt(t, e, "j-7", "llama", "b7")
 			r.Dependencies = []DependencyRef{{Kind: pkgfmt.KindModel, Category: "chat", Name: "mmproj", Variant: "f16", Digest: good.Digest}}
@@ -2725,4 +2732,31 @@ func TestLedgerRefusesInvalidSharedRecords(t *testing.T) {
 		}
 		must(t, wl.Add(r))
 	})
+}
+
+// TestHasDependantsCountsDormant: a dormant record (kept, never used) that
+// lists a shared package as a dependency still counts as its dependant, so
+// neither an explicit delete nor the auto-removal takes the package away
+// from it.
+func TestHasDependantsCountsDormant(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		e := newLedgerEnv(t)
+		sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1")
+		sh.AsDependency = true
+		dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(sh)}
+		dep.Path = filepath.Join(e.bins, "llama") // forged, invalid shape: dormant
+		if pending {
+			forgeLedger(t, e, []Record{sh}, []Record{dep})
+		} else {
+			forgeLedger(t, e, []Record{sh, dep}, nil)
+		}
+		led := e.open(t)
+		if _, ok := led.Committed("j-dep"); ok || led.Pending("j-dep") {
+			t.Fatalf("pending=%v: the forged dependant is not dormant", pending)
+		}
+		if !led.HasDependants("j-sh") {
+			t.Fatalf("pending=%v: a dormant dependant does not count", pending)
+		}
+	}
 }

@@ -62,6 +62,10 @@ type jobState struct {
 	// dependencies): it is not started while one is not installed
 	// (depsReady), and they are checked again before its record is begun.
 	deps []DependencyRef
+	// depsOK caches whether deps are installed (guarded by mu): computed at
+	// admission and by refreshDeps, both outside mu, because the scheduler
+	// and Report run under mu and never call the ledger there.
+	depsOK bool
 
 	// A job into a WSL target (finalize_wsl.go): wsl is the target (nil
 	// natively), wslKey its Options.WSLTargets key, wslAbs the final Linux
@@ -229,6 +233,7 @@ func (in *Installer) admitAll(fresh []transfer.CopyJob) []*jobState {
 func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 	for _, st := range admitted {
 		if in.closed {
+			in.dropLive(st)
 			in.release(st)
 			continue
 		}
@@ -237,6 +242,9 @@ func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 		}
 		in.jobs[st.id] = st
 	}
+	// A dependency may have been installed between a job's admission and
+	// its publication: refresh the cached readiness.
+	in.kickDeps()
 }
 
 // refreshLocked adopts the fields of a job's entry that may change while the
@@ -324,6 +332,8 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
+	st.depsOK = in.depsReady(st)
+	in.addLive(st)
 	return st
 }
 
@@ -625,13 +635,14 @@ func (in *Installer) scheduleLocked() {
 
 // startableLocked reports whether st is an admitted job that may start now:
 // not started, not finished, not blocked by a pending removal, runnable (it
-// has its secret) and with every dependency installed. Called with in.mu
-// held (the ledger's lock is a leaf).
+// has its secret) and with every dependency installed, as last cached
+// (depsOK; the worker checks again under installMu before its Begin). Called
+// with in.mu held; never asks the ledger.
 func (in *Installer) startableLocked(st *jobState) bool {
 	if st.job == nil || st.done != nil || st.terminal != nil || st.blocked || !st.job.Runnable() {
 		return false
 	}
-	return in.depsReady(st)
+	return len(st.deps) == 0 || st.depsOK
 }
 
 // work runs one job to its outcome. A finished job (done or failed) has its
@@ -643,6 +654,7 @@ func (in *Installer) work(ctx context.Context, st *jobState) {
 	rep, err := in.runJob(ctx, st)
 	cancelled := err != nil && ctx.Err() != nil
 	if !cancelled {
+		in.dropLive(st) // done: its record (if any) now counts instead
 		if err != nil {
 			rep = failedReport(st.id, err)
 		}
@@ -666,6 +678,7 @@ func (in *Installer) work(ctx context.Context, st *jobState) {
 // reservation released. A job admitted again under the same id stays blocked
 // until then.
 func (in *Installer) removeLocked(st *jobState) {
+	in.dropLive(st)
 	if st.cancel != nil {
 		st.cancel()
 	}
@@ -760,7 +773,7 @@ func (in *Installer) Report() transfer.Report {
 			CurrentFile: p.File,
 			ScriptLog:   st.job.scriptLog(),
 		}
-		if st.done == nil && !in.depsReady(st) {
+		if st.done == nil && len(st.deps) > 0 && !st.depsOK {
 			// Queued for a dependency: the reason travels with the queued
 			// phase (the gateway treats it as progress, never a failure).
 			r.ErrorCode, r.ErrorMessage = CodeDependencyPending, MessageFor(CodeDependencyPending)

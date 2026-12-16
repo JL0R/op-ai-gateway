@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1154,5 +1155,54 @@ func TestDependencyGoneBeforeInstallFails(t *testing.T) {
 	}
 	if exists(filepath.Join(e.bins, "llama.cpp", "b6100")) || led.Pending("job-d") {
 		t.Fatal("the dependant was installed without its dependency")
+	}
+}
+
+// blockingDepsLedger is a Ledger whose DependenciesInstalled, once armed,
+// waits until release is closed.
+type blockingDepsLedger struct {
+	*Ledger
+	armed   atomic.Bool
+	release chan struct{}
+}
+
+func (l *blockingDepsLedger) DependenciesInstalled(refs []DependencyRef) bool {
+	if l.armed.Load() {
+		<-l.release
+	}
+	return l.Ledger.DependenciesInstalled(refs)
+}
+
+// TestReportNeverWaitsForTheLedger: the ledger's lock is a leaf the installer
+// never takes under mu, so a ledger busy writing its file holds up neither
+// Report nor the scheduler: a waiting dependant's readiness is cached and
+// refreshed outside mu.
+func TestReportNeverWaitsForTheLedger(t *testing.T) {
+	_, srv := newFakeSource(t)
+	archive := tarGz(t)
+	e := newLedgerEnv(t)
+	led := &blockingDepsLedger{Ledger: e.open(t), release: make(chan struct{})}
+	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: led})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.Close)
+	t.Cleanup(func() { close(led.release) }) // runs before Close
+	sh := sharedCopy(t, srv, "job-s", archive)
+	dep := binaryCopy(t, srv, "job-d", archive)
+	dep.Dependencies = []transfer.DependencyRef{refOfCopy(sh)}
+	in.Apply(docOf(dep))
+	waitPhase(t, in, "job-d", transfer.PhaseQueued)
+
+	led.armed.Store(true)
+	done := make(chan transfer.Report, 1)
+	go func() { done <- in.Report() }()
+	select {
+	case rep := <-done:
+		if len(rep.Jobs) != 1 || rep.Jobs[0].ErrorCode != CodeDependencyPending {
+			t.Fatalf("report = %+v", rep.Jobs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Report waited for the ledger")
 	}
 }
