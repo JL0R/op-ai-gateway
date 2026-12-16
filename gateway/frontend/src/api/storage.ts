@@ -298,6 +298,9 @@ export interface InstalledPackage {
   snapshot_digest: string;
   install_snapshot_digest: string;
   state_changed: boolean;
+  // Installed from an earlier content of its catalog package (the record's
+  // digest is in the package's content history, not its current one).
+  installed_earlier?: boolean;
   verification?: InstalledVerification;
   // Installed below .shared; held only as a dependency (removed with its last
   // dependant); the key-and-digest references a dependant needs.

@@ -659,3 +659,80 @@ func TestInstalledEarlierContentIsNotCollision(t *testing.T) {
 		t.Fatalf("current digest installed: %q, want already_present", r)
 	}
 }
+
+// TestInstalledEarlierWithForeignCollisionIsCollision: one row from an
+// earlier content and another row of a different package at the same
+// coordinates: the collision wins, in either row order.
+func TestInstalledEarlierWithForeignCollisionIsCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	foreign := []routing.StoragePackageFile{fileOf("zzz.gguf", 12)}
+	cur := routing.StoragePackage{
+		ID: "spk_mix", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "mix", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.AddStoragePackageContent(ctx, cur.ID, catalogPackageDigest(earlier)); err != nil {
+		t.Fatal(err)
+	}
+	row := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "mix", catalogPackageDigest(files))
+		r.PackageID, r.Version = pkgID, "1"
+		return r
+	}
+	a, b := row("sjb_a", "spk_mix", earlier), row("sjb_b", "spk_other", foreign)
+	for name, rows := range map[string][]routing.InstalledPackage{"earlier first": {a, b}, "collision first": {b, a}} {
+		f.setInstalled(rows...)
+		reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, cur)
+		if err != nil || reason != CopyReasonCollision {
+			t.Errorf("%s: %q, %v; want collision", name, reason, err)
+		}
+	}
+}
+
+// TestInstalledPackagesFlagEarlierContent: the installed view flags a record
+// whose digest is in its catalog package's history but is not the current
+// one, and no other (current digest, unknown package, no package id).
+func TestInstalledPackagesFlagEarlierContent(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	cur := routing.StoragePackage{
+		ID: "spk_view", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "view", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{catalogPackageDigest(earlier), catalogPackageDigest(cur.Files)} {
+		if err := f.e.routes.AddStoragePackageContent(ctx, cur.ID, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "n-"+job, catalogPackageDigest(files))
+		r.PackageID = pkgID
+		return r
+	}
+	f.setInstalled(
+		mk("sjb_old", "spk_view", earlier), mk("sjb_old2", "spk_view", earlier), mk("sjb_cur", "spk_view", cur.Files),
+		mk("sjb_unk", "spk_gone", earlier), mk("sjb_none", "", earlier),
+	)
+	dto, err := f.e.svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range dto.Packages {
+		got[p.InstallJobID] = p.InstalledEarlier
+	}
+	want := map[string]bool{"sjb_old": true, "sjb_old2": true, "sjb_cur": false, "sjb_unk": false, "sjb_none": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("installed_earlier = %v, want %v", got, want)
+	}
+}

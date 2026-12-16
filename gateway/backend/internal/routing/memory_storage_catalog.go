@@ -93,6 +93,10 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c Sto
 	p.DescriptorJSON, p.Platform = c.DescriptorJSON, c.Platform
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
+	if m.storageContents[id] == nil {
+		m.storageContents[id] = map[string]struct{}{}
+	}
+	m.storageContents[id][StoragePackageDigest(c.Files)] = struct{}{}
 	return nil
 }
 

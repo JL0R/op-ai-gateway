@@ -136,7 +136,8 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 	return out, nil
 }
 
-// SetStoragePackageReady marks the package ready and replaces its file set.
+// SetStoragePackageReady marks the package ready, replaces its file set and
+// records the new content digest in its history.
 // A platform that makes the package's key equal to another package's is
 // ErrStoragePackageExists.
 func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c routing.StoragePackageContent) error {
@@ -163,6 +164,12 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c rout
 	}
 	if err := s.insertStoragePackageFiles(ctx, tx, id, c.Files); err != nil {
 		return err
+	}
+	// The content history grows in the same transaction, so no path that makes
+	// a package ready can lose its digest.
+	if _, err := s.execOn(ctx, tx, `insert into storage_package_contents (package_id, digest, created_at) values (?, ?, ?)
+		on conflict (package_id, digest) do nothing`, id, routing.StoragePackageDigest(c.Files), time.Now().UTC()); err != nil {
+		return fmt.Errorf("record storage package content: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit storage package ready: %w", err)

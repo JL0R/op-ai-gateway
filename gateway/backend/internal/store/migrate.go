@@ -6158,7 +6158,10 @@ func migration143Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return migration143Backfill(ctx, tx, dl)
 }
 
-// migration143Backfill records the current digest of every ready package.
+// migration143Backfill records the current digest of every ready package. It
+// depends on routing.StoragePackageDigest, which must stay equal to the
+// agent's pkgfmt.PackageDigest: the history is matched against the digests
+// agents report for installed packages.
 func migration143Backfill(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	files, err := migration143ReadyFiles(ctx, tx, dl)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,32 @@ func TestConformanceStoragePackageContents(t *testing.T) {
 		}
 		if got, err := s.StoragePackageContentDigests(ctx, "pkg_ct"); err != nil || len(got) != 0 {
 			t.Fatalf("after delete = %v, %v", got, err)
+		}
+	})
+}
+
+// TestConformanceSetStoragePackageReadyRecordsDigest pins that making a
+// package ready records its content digest in the same write, and a later
+// replacement of its files adds the new digest next to the old one.
+func TestConformanceSetStoragePackageReadyRecordsDigest(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_rd", now)
+		if err := s.CreateStoragePackage(ctx, storageTestPackage("pkg_rd", "srv_rd", now)); err != nil {
+			t.Fatal(err)
+		}
+		f1 := []routing.StoragePackageFile{{RelPath: "a.gguf", Size: 1, SHA256: "aa"}}
+		f2 := []routing.StoragePackageFile{{RelPath: "a.gguf", Size: 1, SHA256: "bb"}}
+		want := []string{routing.StoragePackageDigest(f1), routing.StoragePackageDigest(f2)}
+		slices.Sort(want)
+		for _, files := range [][]routing.StoragePackageFile{f1, f2, f1} {
+			if err := s.SetStoragePackageReady(ctx, "pkg_rd", routing.StoragePackageContent{Files: files}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := s.StoragePackageContentDigests(ctx, "pkg_rd"); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("digests = %v, %v; want %v", got, err, want)
 		}
 	})
 }

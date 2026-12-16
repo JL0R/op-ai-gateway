@@ -292,7 +292,9 @@ type StorageCatalogStore interface {
 	StoragePackage(ctx context.Context, id string) (StoragePackage, error)
 	// StoragePackagesByServer lists a server's packages with their files.
 	StoragePackagesByServer(ctx context.Context, serverID string) ([]StoragePackage, error)
-	// SetStoragePackageReady marks the package ready, REPLACING its files.
+	// SetStoragePackageReady marks the package ready, REPLACING its files, and
+	// records the digest of the new file list in the package's content history
+	// in the same write.
 	SetStoragePackageReady(ctx context.Context, id string, content StoragePackageContent) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error

@@ -273,6 +273,16 @@ describe('InstalledPackagesSection', () => {
     expect(screen.queryByText(t.installedPackagesStateChanged)).toBeNull();
   });
 
+  it('marks a package installed from an earlier content of its catalog package', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({ packages: [pkg({ installed_earlier: true }), pkg({ install_job_id: 'sjb_2' })] }),
+      ),
+    });
+    const marks = await screen.findAllByText(t.installedPackagesEarlierContent);
+    expect(marks).toHaveLength(1);
+  });
+
   it('marks a package whose verification failed, with the class and since when in its tooltip', async () => {
     const at = '2026-12-05T08:00:00Z';
     setup({

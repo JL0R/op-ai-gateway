@@ -422,6 +422,16 @@ export function InstalledPackagesSection({
                               />
                             </Tooltip>
                           )}
+                          {p.installed_earlier && (
+                            <Tooltip title={t.installedPackagesEarlierContentHint}>
+                              <Chip
+                                size="small"
+                                color="info"
+                                variant="outlined"
+                                label={t.installedPackagesEarlierContent}
+                              />
+                            </Tooltip>
+                          )}
                           {status(p)}
                         </Stack>
                       </TableCell>

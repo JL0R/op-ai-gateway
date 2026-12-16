@@ -800,19 +800,14 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 			platform = descPlatform
 		}
 	}
-	if err := s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
+	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
 		Files:          files,
 		EntriesJSON:    entries,
 		DescriptorJSON: descriptorJSON,
 		Platform:       platform,
 		SizeBytes:      size,
 		UnpackedBytes:  unpacked,
-	}); err != nil {
-		return err
-	}
-	// The package's content history: a copy installed from this content stays
-	// recognisable after the files are replaced later.
-	return s.routes.AddStoragePackageContent(ctx, pkg.ID, routing.StoragePackageDigest(files))
+	})
 }
 
 // ingestDescriptorInvalid reports whether a done binary upload or import

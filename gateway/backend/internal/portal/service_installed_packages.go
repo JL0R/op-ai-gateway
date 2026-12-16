@@ -70,7 +70,7 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 		return "", false, err
 	}
 	digest := catalogPackageDigest(pkg.Files)
-	var history map[string]struct{} // the package's content history, read on first need
+	earlier := s.newEarlierContents()
 	for _, r := range rows {
 		// A shared package installs below .shared and a plain one does
 		// not: a row of the other sharedness is another place, never
@@ -86,12 +86,9 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 		case r.Digest == digest:
 			return CopyReasonAlreadyPresent, false, nil
 		case reason != CopyReasonCollision:
-			if r.PackageID == pkg.ID && history == nil {
-				if history, err = s.contentHistory(ctx, pkg.ID); err != nil {
-					return "", false, err
-				}
+			if reason, err = earlier.otherDigestReason(ctx, r); err != nil {
+				return "", false, err
 			}
-			reason = otherDigestReason(r, pkg.ID, history)
 		}
 	}
 	if keep {
@@ -100,27 +97,76 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 	return reason, false, nil
 }
 
-// otherDigestReason judges an installed row at the package's coordinates with
-// another digest: installed earlier when the row came from this very catalog
-// package and its digest is one the package had (history), else a collision.
-func otherDigestReason(r routing.InstalledPackage, packageID string, history map[string]struct{}) string {
-	if _, ok := history[r.Digest]; ok && r.PackageID == packageID {
-		return CopyReasonInstalledEarlier
-	}
-	return CopyReasonCollision
+// earlierContents answers, once per catalog package, whether an installed
+// digest is an earlier content of it: the package's current digest and its
+// content history are read on first need and memoised, so a list of
+// installed rows costs at most two lookups per distinct package.
+type earlierContents struct {
+	s     *Service
+	byPkg map[string]packageContents
 }
 
-// contentHistory is the set of content digests the catalog package had.
-func (s *Service) contentHistory(ctx context.Context, packageID string) (map[string]struct{}, error) {
-	digests, err := s.routes.StoragePackageContentDigests(ctx, packageID)
+// packageContents is a package's current digest and every digest it had; both
+// empty for a package that no longer exists.
+type packageContents struct {
+	current string
+	history map[string]struct{}
+}
+
+func (s *Service) newEarlierContents() *earlierContents {
+	return &earlierContents{s: s, byPkg: map[string]packageContents{}}
+}
+
+// has reports whether digest is a content packageID had earlier: in its
+// history and not its current one. A package id that is empty or unknown never
+// matches.
+func (e *earlierContents) has(ctx context.Context, packageID, digest string) (bool, error) {
+	if packageID == "" {
+		return false, nil
+	}
+	c, ok := e.byPkg[packageID]
+	if !ok {
+		var err error
+		if c, err = e.load(ctx, packageID); err != nil {
+			return false, err
+		}
+		e.byPkg[packageID] = c
+	}
+	_, inHistory := c.history[digest]
+	return inHistory && digest != c.current, nil
+}
+
+func (e *earlierContents) load(ctx context.Context, packageID string) (packageContents, error) {
+	pkg, err := e.s.routes.StoragePackage(ctx, packageID)
+	if errors.Is(err, routing.ErrStoragePackageNotFound) {
+		return packageContents{}, nil
+	}
 	if err != nil {
-		return nil, err
+		return packageContents{}, err
 	}
-	out := make(map[string]struct{}, len(digests))
+	digests, err := e.s.routes.StoragePackageContentDigests(ctx, packageID)
+	if err != nil {
+		return packageContents{}, err
+	}
+	c := packageContents{current: catalogPackageDigest(pkg.Files), history: make(map[string]struct{}, len(digests))}
 	for _, d := range digests {
-		out[d] = struct{}{}
+		c.history[d] = struct{}{}
 	}
-	return out, nil
+	return c, nil
+}
+
+// otherDigestReason judges an installed row at the package's coordinates with
+// another digest: installed earlier when the row came from a catalog package
+// whose history holds its digest, else a collision.
+func (e *earlierContents) otherDigestReason(ctx context.Context, r routing.InstalledPackage) (string, error) {
+	ok, err := e.has(ctx, r.PackageID, r.Digest)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return CopyReasonInstalledEarlier, nil
+	}
+	return CopyReasonCollision, nil
 }
 
 // InstalledPackageDTO is one package installed on an AI server, as its agent
@@ -137,24 +183,28 @@ func (s *Service) contentHistory(ctx context.Context, packageID string) (map[str
 // agent's last verification result, and StateChanged flags a package whose
 // state differs from its install (installedStateChanged).
 type InstalledPackageDTO struct {
-	InstallJobID          string           `json:"install_job_id"`
-	PackageID             string           `json:"package_id"`
-	Kind                  string           `json:"kind"`
-	Category              string           `json:"category"`
-	Name                  string           `json:"name"`
-	Version               string           `json:"version"`
-	Variant               string           `json:"variant"`
-	Digest                string           `json:"digest"`
-	Path                  string           `json:"path"`
-	Files                 int              `json:"files"`
-	Bytes                 int64            `json:"bytes"`
-	InstalledAt           time.Time        `json:"installed_at"`
-	DeleteJob             *StorageJobDTO   `json:"delete_job,omitempty"`
-	Target                string           `json:"target"`
-	SnapshotDigest        string           `json:"snapshot_digest"`
-	InstallSnapshotDigest string           `json:"install_snapshot_digest"`
-	StateChanged          bool             `json:"state_changed"`
-	Verification          *VerificationDTO `json:"verification,omitempty"`
+	InstallJobID          string         `json:"install_job_id"`
+	PackageID             string         `json:"package_id"`
+	Kind                  string         `json:"kind"`
+	Category              string         `json:"category"`
+	Name                  string         `json:"name"`
+	Version               string         `json:"version"`
+	Variant               string         `json:"variant"`
+	Digest                string         `json:"digest"`
+	Path                  string         `json:"path"`
+	Files                 int            `json:"files"`
+	Bytes                 int64          `json:"bytes"`
+	InstalledAt           time.Time      `json:"installed_at"`
+	DeleteJob             *StorageJobDTO `json:"delete_job,omitempty"`
+	Target                string         `json:"target"`
+	SnapshotDigest        string         `json:"snapshot_digest"`
+	InstallSnapshotDigest string         `json:"install_snapshot_digest"`
+	StateChanged          bool           `json:"state_changed"`
+	// InstalledEarlier flags a package installed from an earlier content of its
+	// catalog package: the record's digest is in the package's content history
+	// and is not its current one.
+	InstalledEarlier bool             `json:"installed_earlier"`
+	Verification     *VerificationDTO `json:"verification,omitempty"`
 	// Shared marks a shared package, AsDependency one the agent installed
 	// only for a dependant (removed with its last dependant; an explicit
 	// copy keeps it); Dependencies are the shared packages the package
@@ -215,6 +265,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 	if err != nil {
 		return InstalledPackagesDTO{}, err
 	}
+	earlier := s.newEarlierContents()
 	for _, r := range rows {
 		dto := InstalledPackageDTO{
 			InstallJobID: r.InstallJobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category, Name: r.Name,
@@ -226,6 +277,9 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 			dto.Verification = &VerificationDTO{State: r.VerificationState, Class: r.VerificationClass, At: *r.VerifiedAt}
 		}
 		if dto.InstallSnapshotDigest, err = s.installSnapshotDigest(ctx, r); err != nil {
+			return InstalledPackagesDTO{}, err
+		}
+		if dto.InstalledEarlier, err = earlier.has(ctx, r.PackageID, r.Digest); err != nil {
 			return InstalledPackagesDTO{}, err
 		}
 		dto.StateChanged = installedStateChanged(r.SnapshotDigest, dto.InstallSnapshotDigest, r.VerificationState)

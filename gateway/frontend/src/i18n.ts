@@ -5339,7 +5339,7 @@ const de = {
   errorCopyCollision:
     'Auf dem KI-Server liegt unter demselben Namen und derselben Version ein anderes Paket',
   errorCopyInstalledEarlier:
-    'Auf dem KI-Server ist ein früherer Inhalt dieses Pakets installiert; der Inhalt wurde seitdem geändert',
+    'Auf dem KI-Server ist ein früherer Inhalt dieses Pakets installiert; zum Übernehmen des neuen Inhalts das installierte Paket löschen und erneut kopieren',
   errorStorageCompareInvalid: 'Der Vergleich ist ungültig',
   errorInstallPackageInUse:
     'Das Paket wird von einer Laufzeit-Instanz verwendet oder ein anderes installiertes Paket hängt davon ab; es bleibt erhalten',
@@ -5411,6 +5411,9 @@ const de = {
     'Ausdrücklich kopiert; bleibt installiert, auch wenn kein Paket davon abhängt',
   installedPackagesDependsOn: 'Hängt ab von',
   installedPackagesStateChanged: 'Zustand geändert',
+  installedPackagesEarlierContent: 'Früherer Inhalt des Pakets',
+  installedPackagesEarlierContentHint:
+    'Installiert aus einem früheren Inhalt dieses Pakets; der Katalog hat seitdem anderen Inhalt',
   installedPackagesStateDiffers: 'Der Zustand auf dem Datenträger weicht von der Installation ab.',
   installedPackagesVerificationOk: (since: string) => `Prüfung ok seit ${since}`,
   installedPackagesVerificationFailed: (cls: string, since: string) =>
@@ -10574,7 +10577,7 @@ const en: PortalMessages = {
   errorCopyAlreadyPresent: 'The package is already present on the AI server',
   errorCopyCollision: 'The AI server holds a different package under the same name and version',
   errorCopyInstalledEarlier:
-    'An earlier content of this package is installed on the AI server; the content has changed since',
+    'An earlier content of this package is installed on the AI server; to get the new content, uninstall it and copy the package again',
   errorStorageCompareInvalid: 'The comparison is not valid',
   errorInstallPackageInUse:
     'The package is used by a runtime instance or another installed package depends on it, and was kept',
@@ -10643,6 +10646,9 @@ const en: PortalMessages = {
     'Copied explicitly; stays installed even when no package depends on it',
   installedPackagesDependsOn: 'Depends on',
   installedPackagesStateChanged: 'State changed',
+  installedPackagesEarlierContent: 'Earlier package content',
+  installedPackagesEarlierContentHint:
+    'Installed from an earlier content of this package; the catalog has different content now',
   installedPackagesStateDiffers: 'The state on disk differs from the install.',
   installedPackagesVerificationOk: (since: string) => `Verification ok since ${since}`,
   installedPackagesVerificationFailed: (cls: string, since: string) =>

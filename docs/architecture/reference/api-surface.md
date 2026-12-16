@@ -2248,7 +2248,7 @@ Bodies:
 - **Installed packages** `GET /api/portal/servers/{id}/installed-packages`: `{supported,
   allow_installed_binaries, packages:[{install_job_id, package_id, kind, category, name,
   version, digest, path, files, bytes, installed_at, target, snapshot_digest,
-  install_snapshot_digest, state_changed, verification?, delete_job?, shared, as_dependency,
+  install_snapshot_digest, state_changed, installed_earlier, verification?, delete_job?, shared, as_dependency,
   dependencies}]}` (`dependencies` always an array of `{kind, category, name, version, variant,
   digest}`); `supported` is whether the
   agent declares `runtime_installed_binaries` and `storage_target`, `allow_installed_binaries`
@@ -2259,7 +2259,7 @@ Bodies:
   `install_snapshot_digest` the one the install job recorded (looked up only for a row with a
   witness), `verification` `{state: ok|failed, class?, at}` the agent's last re-verification
   (`at` since when that result holds), and `state_changed` true when it failed or both digests are
-  set and differ ([Storage Servers §20.5](../cross-cutting/storage-servers.md#205-re-verification-and-the-gateway-witness)). The `DELETE` answers a `delete_installed` job: no `source_server_id` or
+  set and differ ([Storage Servers §20.5](../cross-cutting/storage-servers.md#205-re-verification-and-the-gateway-witness)). `installed_earlier` is true when the row's digest is an earlier content of its catalog package ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)). The `DELETE` answers a `delete_installed` job: no `source_server_id` or
   `package_id`, the server as `target_server_id`, `package` holding kind, category, name, version
   and `install_job_id`; its failure codes include `install.package_in_use` (also: another
   installed package depends on the shared package) and

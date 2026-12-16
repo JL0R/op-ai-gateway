@@ -662,9 +662,13 @@ the shared packages' content hashes, then a lookup per package, linear in the ca
 without a query per package.
 
 **Content history.** `storage_package_contents` ([data model](../reference/data-model.md#1-current-tables-by-area))
-keeps the package digest of every content a package had; a package gets its first digest when it
-becomes ready. It lets the copy verdict ([§16.1](#161-creating-copies)) tell an installed earlier
-content from a collision.
+keeps the package digest of every content a package had; `SetStoragePackageReady` records the new
+file list's digest in the same transaction, so every path that makes a package ready (ingest, an
+extract) grows the history and none can lose it. It lets the copy verdict ([§16.1](#161-creating-copies)) tell an installed earlier
+content from a collision, and the installed view flag it: an installed-package row whose `package_id`
+names a catalog package whose history holds the row's digest, but whose current digest differs, carries
+`installed_earlier: true` (shown as "Earlier package content"). The history is read at most once per
+distinct package per listing.
 
 ## 8. The transfer document and reports
 
