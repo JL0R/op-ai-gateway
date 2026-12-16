@@ -69,13 +69,15 @@ function jobActive(p: InstalledPackage): boolean {
 }
 
 // The verify line of the status cell: running, verified unchanged (with when
-// it finished), a mismatch with the first differing path relative to the
-// package root, or another failure with its label; '' without a verify.
+// it finished), cancelled (by an operator or by a delete of the package), a
+// mismatch with the differing path relative to the package root, or another
+// failure with its label; '' without a verify.
 function verifyStatus(p: InstalledPackage, t: Translation): string {
   const j = p.verify_job;
   if (!j) return '';
   if (verifyActive(p)) return t.installedPackagesVerifying;
   if (j.state === 'done') return t.installedPackagesVerified(formatDate(j.finished_at ?? '', ''));
+  if (j.state === 'cancelled') return t.installedPackagesVerifyCancelled;
   if (j.error_code === 'install.verify_mismatch') {
     return t.installedPackagesVerifyMismatch(j.error_message);
   }
@@ -294,7 +296,7 @@ function RowActions({
       <Button
         size="small"
         color="error"
-        disabled={busy}
+        disabled={busy || verifyActive(p)}
         aria-label={`${t.installedPackagesDelete}: ${name}`}
         onClick={onDelete}
       >

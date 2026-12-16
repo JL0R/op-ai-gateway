@@ -398,8 +398,9 @@ entries are kept. The performance history and live view expose them as `disks`
   delete inline (`install.package_in_use` stays visible until the next delete). For an agent that
   declares `installed_verify` each row also has a **Verify** action (no confirmation: it changes
   nothing on disk) and shows the newest verify inline: running, "verified: unchanged" with when
-  it finished, or a mismatch naming the first differing path relative to the package root
-  ([§19](#19-installed-packages-and-their-deletion)); the list is polled while a verify runs. A warning banner
+  it finished, cancelled, or a mismatch naming the differing path relative to the package root
+  ([§19](#19-installed-packages-and-their-deletion)); the list is polled while a verify runs,
+  and Delete is unavailable meanwhile. A warning banner
   says that installed binaries run only once `runtime_allow_installed_binaries` is enabled on
   the agent, shown while the agent supports installed packages but reports the opt-in off; an
   agent that does not declare `runtime_installed_binaries` and `storage_target` gets a note
@@ -2453,7 +2454,11 @@ finished delete does not edit the rows; the next sample drops the package.
 - `DELETE /api/portal/servers/{id}/installed-packages/{installJobId}` answers `202` with the
   delete job. An agent that is not `supported` is `409 storage.installed_packages_unsupported`;
   an install job id the inventory does not list is `404 storage.installed_package_not_found`; a
-  delete already running for the package answers that job.
+  delete already running for the package answers that job. A new delete **cancels** a running
+  verify of the same package ([§19.1](#191-verifying-an-installed-package-on-demand)): the verify
+  job is finished `cancelled` with no code, like an operator's cancel, and the pushed document
+  carries the delete without the verify. The portal also offers Delete only while no verify of
+  the package runs.
 - `POST /api/portal/servers/{id}/installed-packages/{installJobId}/verify` answers `202` with
   the verify job (below), with the delete's refusals plus `409
   storage.installed_verify_unsupported` for an agent that is `supported` but does not declare
@@ -2472,7 +2477,10 @@ target; the empty source is ignored), and a cancel is admitted for whoever passe
 `authorizeServer` on the target.
 
 **What the agent removes.** The delete runs outside the copy concurrency cap and reports `queued`
-until its outcome:
+until its outcome. A delete adopted while a verify of the same package still reads it (the
+gateway cancelled that verify) starts only once the verify stopped, which a cancelled verify
+does after the file it is hashing: the agent never removes files a verify holds open (on
+Windows such a removal fails partway).
 
 After the package directory itself the agent also removes the now-empty parents a version or
 variant segment made (`<name>/<version>`, `<category>/<name>/<version>`, ...), nearest first,
@@ -2589,8 +2597,12 @@ accepted from the target alone, and the sweeper fails it like a delete (`job.age
 outcome.
 
 **What the agent checks.** The verify runs in its own goroutine, never on the runtime's event
-loop and outside the copy cap, and reports `verifying` with the bytes checked so far until its
-outcome:
+loop and outside the copy cap. At most **two** verifies read packages at once; a further one
+waits for a slot and reports `queued` meanwhile (it stays cancellable: an entry that leaves the
+document stops waiting at once). A verify adopted while a delete of the same package runs waits
+for that delete to end, then finds the package removed (`install.package_not_installed`) or,
+after a refused delete, checks it. A reading verify reports `verifying` with the bytes checked
+so far until its outcome:
 
 1. No ledger: `install.ledger_unavailable`. No committed record for the install job id, or one a
    delete has marked or removed by the end of the check: `install.package_not_installed`.
@@ -2600,21 +2612,35 @@ outcome:
    target, a directory by its mode). Every directory from the install directory down to each
    entry must be a real directory (never a link). Each file is hashed from disk; the cache is
    never consulted. A hard-linked file ([§17](#17-the-install-ledger)) is checked like a plain
-   one, by the bytes at its recorded path. It is a content check only: unlisted entries and the
-   link-count rule stay the start check's.
-3. The first entry that is missing or differs fails the job `install.verify_mismatch` with that
-   path, slash-separated and **relative to the package root**, as the job's `error_message`;
-   the agent's log names the same relative path, never an absolute one. Every hash the verify
-   computed is stored in the agent's hash caches, so the next start check of a binary sees the
-   bytes on disk rather than a stale cached hash; a mismatch also drops the package's fresh
-   start results, and for a snapshot package the stored verification state becomes `failed`
-   with its class (a clean verify stores `ok`), which the inventory reports.
-4. A package in a WSL distro is checked through its helper's `verify`
+   one, by the bytes at its recorded path. A package directory that is not a real directory
+   fails without naming a file.
+3. A clean content walk is followed by the **start check's tree check**, through the hashes the
+   walk just refreshed: an archive package may hold no file its record does not list, no
+   symlink and no special file, and every listed file must pass the link rule of
+   [§17](#17-the-install-ledger) (a hard link the agent did not make is class `extra link`); a
+   snapshot package's tree must be exactly its snapshot, unlisted entries included. A clean
+   verify therefore means what a start would accept, plus every model hashed.
+4. The first recorded entry that is missing or differs, or the file that fails the link rule,
+   fails the job `install.verify_mismatch` with that path, slash-separated and **relative to the
+   package root**, as the job's `error_message`; an unlisted entry or a package directory that
+   is not real fails it with an empty message (the portal shows "differs from what was
+   installed"). The agent's log names the same relative path and the failure class, never an
+   absolute path. Every hash the verify computed is stored in the agent's hash caches, so the
+   next start check of a binary sees the bytes on disk rather than a stale cached hash; a
+   mismatch also drops the package's fresh start results. A snapshot package's result is stored
+   exactly like the background re-check's ([§20](#20-install-packages-descriptor-scripts-and-snapshots)):
+   `ok` with the record's digest (and fresh start results for its entry points) only after the
+   full tree check passed, otherwise `failed` with its class and the digest recomputed from the
+   disk, which the inventory reports. A clean content walk can therefore never clear a "State
+   changed" the re-check found for a planted file.
+5. A package in a WSL distro is checked through its helper's `verify`
    ([§20.4](#204-wsl-install-targets)) with an empty hash cache, so every file is hashed inside
    the distro (the helper call may start a stopped distro, like a start's check). The helper's
-   verdict carries a failure class but no path, so its mismatch has an empty message; a check
-   that gets no verdict fails `install.wsl_helper_unavailable` (or `install.wsl_target_unknown`).
-5. Otherwise `done`.
+   check is the start check of such a package, tree check included (WSL packages are never
+   hard-linked, so the link rule does not apply to them at start either). Its verdict carries a
+   failure class but no path, so its mismatch has an empty message; a check that gets no verdict
+   fails `install.wsl_helper_unavailable` (or `install.wsl_target_unknown`).
+6. Otherwise `done`.
 
 ## 20. Install packages: descriptor, scripts and snapshots
 
@@ -3104,7 +3130,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on was deleted while it ran; checked under the install lock right before the record is begun, nothing is installed ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `install.dependencies_unsupported` | job error (target, WSL copy) | A shared package or a dependant into a WSL target, which the gateway already refuses with `copy.dependencies_unsupported` ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `runtime.dependency_mismatch` | runtime status `last_error.code` (agent), `not_permitted` | A shared package the started binary's package depends on is not installed, is being deleted, or failed its re-verification at start; the message names the failure class, never a path ([§18](#18-installed-binaries-the-local-opt-in)) |
-| `install.verify_mismatch` | job error (target, `installed_verify`) | A file of the installed package is missing or differs from its ledger record; the message is the first such path relative to the package root, empty for a package in a WSL distro ([§19.1](#191-verifying-an-installed-package-on-demand)) |
+| `install.verify_mismatch` | job error (target, `installed_verify`) | A recorded file of the installed package is missing or differs from its ledger record, the package holds an unlisted file, or a file has a hard link the agent did not make; the message is the recorded path concerned relative to the package root, empty for an unlisted file, a package directory that is not real and a package in a WSL distro ([§19.1](#191-verifying-an-installed-package-on-demand)) |
 | `install.package_not_installed` | job error (target, `installed_verify`) | The ledger records no package for the install job id, or a delete marked or removed it while the verify ran ([§19.1](#191-verifying-an-installed-package-on-demand)) |
 | `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.scripts_not_allowed`, `install.platform_mismatch`, `install.script_root_refused` | job error (target, copy) | The script opt-in is off (or scripts never run here, natively on Windows); the descriptor's platform is not the target's; the agent runs as uid 0, or `runtime_wsl_user` is refused ([§20.2](#202-the-scripted-install-natively)) |

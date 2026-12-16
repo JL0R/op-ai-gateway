@@ -2514,11 +2514,29 @@ func (l *Ledger) reverifyNativeRecord(ctx context.Context, rec Record) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	// A verified tree seeds the fresh results of its entry points (a
-	// start within the runtime's freshness window needs no check of its
-	// own); a failed one drops them.
+	return l.storeTreeResult(ctx, rec, treeCheck{gen: gen, seen: seen, at: at}, err)
+}
+
+// treeCheck is what a full check of a snapshot record noted before it
+// began: the fresh-results generation and entry-point stats
+// (storeFresh) and its start.
+type treeCheck struct {
+	gen  uint64
+	seen map[string]os.FileInfo
+	at   time.Time
+}
+
+// storeTreeResult stores the result err of a full check of the snapshot
+// record rec (its whole tree against its snapshot, unlisted entries
+// included) the way Reverify does: a verified tree seeds the fresh results
+// of its entry points (a start within the runtime's freshness window needs
+// no check of its own) and stores ok with the record's own digest; a failed
+// one drops them and stores the failure with the digest recomputed from the
+// disk. It reports false when ctx was cancelled while the digest was taken
+// (nothing is stored then).
+func (l *Ledger) storeTreeResult(ctx context.Context, rec Record, c treeCheck, err error) bool {
 	if err == nil {
-		l.storeFresh(rec.JobID, gen, seen, at, time.Now())
+		l.storeFresh(rec.JobID, c.gen, c.seen, c.at, time.Now())
 	} else {
 		l.dropFresh(rec.JobID)
 	}
@@ -2529,7 +2547,7 @@ func (l *Ledger) reverifyNativeRecord(ctx context.Context, rec Record) bool {
 			return false
 		}
 	}
-	l.storeVerification(rec, at, err, digest, true)
+	l.storeVerification(rec, c.at, err, digest, true)
 	return true
 }
 

@@ -938,3 +938,40 @@ func TestSweeperFailsSilentVerify(t *testing.T) {
 		t.Fatalf("bad snapshot = %+v", j)
 	}
 }
+
+// TestDeleteInstalledPackageCancelsVerify: a delete of a package with a
+// running verify finishes that verify as cancelled (no code, like a cancel)
+// and the pushed document carries the delete without the verify; a verify
+// of another package keeps running.
+func TestDeleteInstalledPackageCancelsVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.setInstalled(f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64)), f.installed("sjb_i2", "n-spk_c", strings.Repeat("b", 64)))
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.e.routes.StorageJob(ctx, verify.ID)
+	if err != nil || got.State != routing.StorageJobCancelled || got.ErrorCode != "" || got.ErrorMessage != "" {
+		t.Fatalf("verify after the delete = %+v, %v; want cancelled without a code", got, err)
+	}
+	if kept, err := f.e.routes.StorageJob(ctx, other.ID); err != nil || kept.State != routing.StorageJobRunning {
+		t.Fatalf("verify of another package = %+v, %v; want running", kept, err)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Deletes) != 1 || doc.Target.Deletes[0].JobID != del.ID ||
+		len(doc.Target.Verifies) != 1 || doc.Target.Verifies[0].JobID != other.ID {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	if again, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err != nil || again.ID != del.ID {
+		t.Fatalf("repeat delete = %+v, %v", again, err)
+	}
+}

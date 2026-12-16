@@ -5577,12 +5577,13 @@ const de = {
   installedPackagesDeleteFailed: 'Löschen fehlgeschlagen',
   installedPackagesVerify: 'Prüfen',
   installedPackagesVerifyHint:
-    'Liest jede Datei des Pakets neu und vergleicht sie mit dem, was der Agent installiert hat. Bei großen Modellen kann das dauern.',
+    'Liest jede Datei des Pakets neu, vergleicht sie mit dem, was der Agent installiert hat, und prüft das Paket wie vor jedem Start auf fremde Dateien und fremde Hardlinks. Bei großen Modellen kann das dauern.',
   installedPackagesVerifying: 'Wird geprüft',
   installedPackagesVerified: (at: string) => `Geprüft: unverändert (${at})`,
   installedPackagesVerifyMismatch: (path: string) =>
     path ? `Abweichung: ${path}` : 'Abweichung vom installierten Stand',
   installedPackagesVerifyFailed: 'Prüfung fehlgeschlagen',
+  installedPackagesVerifyCancelled: 'Prüfung abgebrochen',
   installedPackagesRefresh: 'Aktualisieren',
   installedPackagesDisk: (free: string, total: string) => `Speicher: ${free} frei von ${total}`,
   copyDialogTitle: 'Auf KI-Server kopieren',
@@ -10949,12 +10950,13 @@ const en: PortalMessages = {
   installedPackagesDeleteFailed: 'Delete failed',
   installedPackagesVerify: 'Verify',
   installedPackagesVerifyHint:
-    'Re-reads every file of the package and compares it with what the agent installed. This can take a while for large models.',
+    'Re-reads every file of the package, compares it with what the agent installed, and checks the package for foreign files and foreign hard links as every start does. This can take a while for large models.',
   installedPackagesVerifying: 'Verifying',
   installedPackagesVerified: (at: string) => `Verified: unchanged (${at})`,
   installedPackagesVerifyMismatch: (path: string) =>
     path ? `Mismatch: ${path}` : 'Differs from what was installed',
   installedPackagesVerifyFailed: 'Verify failed',
+  installedPackagesVerifyCancelled: 'Verify cancelled',
   installedPackagesRefresh: 'Refresh',
   installedPackagesDisk: (free: string, total: string) => `Storage: ${free} free of ${total}`,
   copyDialogTitle: 'Copy to AI server',

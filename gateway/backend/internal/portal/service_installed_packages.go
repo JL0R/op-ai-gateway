@@ -446,7 +446,10 @@ func (s *Service) installedDeleteJobs(ctx context.Context, serverID string) (map
 // package (else ErrInstalledPackageNotFound). It creates a running
 // delete_installed job with no source and the server as target, delivered as a
 // delete entry of the target's document; its outcome is accepted only from that
-// target. A delete already running for the package returns that job.
+// target. A delete already running for the package returns that job. A new
+// delete cancels a running verify of the package (cancelInstalledVerifiesLocked):
+// the operator chose to remove it, and the agent starts the delete only once
+// that verify stopped reading.
 func (s *Service) DeleteInstalledPackage(ctx context.Context, principal auth.Token, serverID, installJobID string) (StorageJobDTO, error) {
 	srv, err := s.authorizeServer(ctx, principal, serverID)
 	if err != nil {
@@ -518,6 +521,11 @@ func (s *Service) createInstalledJobLocked(ctx context.Context, principal auth.T
 			return j, false, nil
 		}
 	}
+	if kind == routing.StorageJobInstalledDelete {
+		if err := s.cancelInstalledVerifiesLocked(ctx, active, srv.ID, installJobID); err != nil {
+			return routing.StorageJob{}, false, err
+		}
+	}
 	raw, err := json.Marshal(StorageJobSnapshot{
 		Kind: row.Kind, Category: row.Category, Name: row.Name, Version: row.Version,
 		Files: []StorageSnapshotFile{}, InstallJobID: row.InstallJobID,
@@ -535,6 +543,25 @@ func (s *Service) createInstalledJobLocked(ctx context.Context, principal auth.T
 		return routing.StorageJob{}, false, err
 	}
 	return job, true, nil
+}
+
+// cancelInstalledVerifiesLocked finishes the active installed_verify jobs of
+// the package installJobID on serverID as cancelled (no code, like
+// CancelStorageJob): a delete supersedes a verify of the package it removes.
+// The document the caller pushes then carries the delete without the
+// verify; the agent starts the delete once that verify stopped reading.
+// Call with catalogMu held.
+func (s *Service) cancelInstalledVerifiesLocked(ctx context.Context, active []routing.StorageJob, serverID, installJobID string) error {
+	for _, j := range active {
+		if j.Kind != routing.StorageJobInstalledVerify || j.TargetServerID != serverID || installedJobIDOf(j) != installJobID {
+			continue
+		}
+		err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", "")
+		if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+			return err
+		}
+	}
+	return nil
 }
 
 // recordInstalledJobOutcome settles a delete_installed or installed_verify

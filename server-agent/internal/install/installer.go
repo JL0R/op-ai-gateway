@@ -387,6 +387,10 @@ type Installer struct {
 	depsKick chan struct{}
 	stop     chan struct{}
 
+	// verifySlots caps the verifies that read packages at once
+	// (maxConcurrentVerifies); a verify holds a slot while it checks.
+	verifySlots chan struct{}
+
 	// mu guards everything below.
 	mu       sync.Mutex
 	jobs     map[string]*jobState     // copy jobs of the last document
@@ -420,6 +424,7 @@ func New(opts Options) (*Installer, error) {
 		opts: opts, roots: map[string]*os.Root{}, blobs: map[string]*installBlobs{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
 		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, verifies: map[string]*verifyState{}, removing: map[string]chan struct{}{},
 		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
+		verifySlots: make(chan struct{}, maxConcurrentVerifies),
 	}
 	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
 	for d, t := range opts.WSLTargets {

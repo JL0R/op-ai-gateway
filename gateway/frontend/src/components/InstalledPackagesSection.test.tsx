@@ -425,7 +425,7 @@ describe('InstalledPackagesSection', () => {
       expect(screen.queryByRole('button', { name: /^Prüfen: / })).toBeNull();
     });
 
-    it('posts a verify, polls while it runs and shows the result', async () => {
+    it('posts a verify, polls while it runs (Delete held) and shows the result', async () => {
       const finished = '2026-12-16T09:00:00Z';
       const fn = vi
         .fn()
@@ -455,11 +455,14 @@ describe('InstalledPackagesSection', () => {
       expect(await screen.findByText(t.installedPackagesVerifying)).toBeTruthy();
       const busy = screen.getByRole('button', { name: /^Prüfen: / }) as HTMLButtonElement;
       expect(busy.disabled).toBe(true);
+      const del = () => screen.getByRole('button', { name: /^Löschen: / }) as HTMLButtonElement;
+      expect(del().disabled).toBe(true);
       release();
       expect(
         await screen.findByText(t.installedPackagesVerified(formatDate(finished, ''))),
       ).toBeTruthy();
       expect(fn).toHaveBeenCalledTimes(3);
+      expect(del().disabled).toBe(false);
     });
 
     it('shows a mismatch with the relative path', async () => {
@@ -503,6 +506,19 @@ describe('InstalledPackagesSection', () => {
           `${t.installedPackagesVerifyFailed}: ${t.errorInstallPackageNotInstalled}`,
         ),
       ).toBeTruthy();
+    });
+
+    it('shows a cancelled verify as cancelled, not failed', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [pkg({ verify_job: verifyJob({ state: 'cancelled' }) })],
+          }),
+        ),
+      });
+      expect(await screen.findByText(t.installedPackagesVerifyCancelled)).toBeTruthy();
+      expect(screen.queryByText(t.installedPackagesVerifyFailed)).toBeNull();
     });
 
     it('shows a verify API error', async () => {

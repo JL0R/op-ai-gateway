@@ -42,6 +42,12 @@ type deleteState struct {
 	id           string
 	installJobID string
 	cancel       context.CancelFunc
+	// after holds the stopped channels of the verifies of the same package
+	// that ran when the delete was adopted: it starts once they ended.
+	after []<-chan struct{}
+	// stopped is closed when the worker ended (a verify of the same
+	// package waits for it).
+	stopped chan struct{}
 
 	terminal *transfer.JobReport
 }
@@ -49,9 +55,10 @@ type deleteState struct {
 // applyDeletesLocked adopts the document's delete entries: an entry that left
 // it is cancelled (a removal already under way still completes, see
 // runDelete) and forgotten; a new one starts at once. Delete jobs count
-// against no copy concurrency: they are a handful of unlinks. An id that is
-// also a copy job of the document is ignored (one id, one job). Caller holds
-// mu and applyMu.
+// against no copy concurrency: they are a handful of unlinks. A new delete
+// of a package a verify still reads waits for that verify to end
+// (verifyStopsLocked). An id that is also a copy job of the document is
+// ignored (one id, one job). Caller holds mu and applyMu.
 func (in *Installer) applyDeletesLocked(deletes []transfer.InstalledDelete, copies map[string]transfer.CopyJob) {
 	want := make(map[string]transfer.InstalledDelete, len(deletes))
 	order := make([]string, 0, len(deletes))
@@ -76,19 +83,24 @@ func (in *Installer) applyDeletesLocked(deletes []transfer.InstalledDelete, copi
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		st := &deleteState{id: id, installJobID: want[id].InstallJobID, cancel: cancel}
+		job := want[id].InstallJobID
+		st := &deleteState{id: id, installJobID: job, cancel: cancel, after: in.verifyStopsLocked(job), stopped: make(chan struct{})}
 		in.deletes[id] = st
 		in.wg.Add(1)
 		go in.deleteWorker(ctx, st)
 	}
 }
 
-// deleteWorker runs one delete and records its outcome while the entry is
-// still the document's. A cancelled delete reports nothing (the entry left
+// deleteWorker runs one delete, once the verifies it waits for ended, and
+// records its outcome while the entry is still the document's. A cancelled delete reports nothing (the entry left
 // the document, or Close).
 func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 	defer in.wg.Done()
-	rep, ok := in.runDelete(ctx, st)
+	defer close(st.stopped)
+	rep, ok := transfer.JobReport{}, false
+	if waitStopped(ctx, st.after) {
+		rep, ok = in.runDelete(ctx, st)
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	st.cancel()

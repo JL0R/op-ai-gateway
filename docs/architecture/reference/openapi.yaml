@@ -3473,10 +3473,13 @@ paths:
         storage.installed_verify_unsupported unless the agent declares
         installed_verify. The agent re-hashes every file of the package
         (models included) against its ledger, never trusting its hash cache,
-        and ends the job done or failed install.verify_mismatch, whose
-        error_message is the first mismatching path relative to the package
-        root (empty for a package in a WSL distro); install.package_not_installed
-        when the ledger no longer records the package.
+        then runs the start check's tree check (no unlisted file, the link
+        rule), and ends the job done or failed install.verify_mismatch, whose
+        error_message is the mismatching recorded path relative to the
+        package root (empty for an unlisted file and for a package in a WSL
+        distro); install.package_not_installed when the ledger no longer
+        records the package. Creating a delete of the package cancels its
+        running verify.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '202': { $ref: '#/components/responses/OpaqueJSON' }

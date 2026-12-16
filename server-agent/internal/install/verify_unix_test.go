@@ -6,6 +6,7 @@
 package install
 
 import (
+	"context"
 	"encoding/json"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -95,4 +96,62 @@ func TestVerifyWSLPackage(t *testing.T) {
 	}
 	flipByte(t, filepath.Join(p.final, "lib", "libggml.so"))
 	requireMismatch(t, apply("ver-2"), "", p.final)
+}
+
+// TestVerifySnapshotUnlistedFile: a file planted beside a scripted
+// package's intact entries fails the verify (unexpected file, naming no
+// path) and keeps the failed result the background re-check stored: a
+// clean content walk does not turn it ok.
+func TestVerifySnapshotUnlistedFile(t *testing.T) {
+	s := installSnapshotPackage(t, createsVenv)
+	keep := []transfer.CopyJob{s.job}
+	bin := filepath.Join(s.final, "venv", "bin")
+	fi, err := os.Stat(bin)
+	must(t, err)
+	must(t, os.Chmod(bin, 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "libfoo.so"), []byte("x"), 0o644))
+	must(t, os.Chmod(bin, fi.Mode().Perm()))
+	s.led.Reverify(context.Background())
+	before := s.led.Verifications()["job-s"]
+	rec, _ := s.led.Committed("job-s")
+	if before.State != VerificationFailed || before.Class != "unexpected file" || before.Digest == rec.SnapshotDigest {
+		t.Fatalf("verification after the re-check = %+v", before)
+	}
+	requireMismatch(t, verifyReportKeeping(t, s.in, keep, "ver-1", "job-s"), "", s.final)
+	after := s.led.Verifications()["job-s"]
+	if after.State != VerificationFailed || after.Class != before.Class || after.Digest != before.Digest {
+		t.Fatalf("verification after the verify = %+v, want it kept as %+v", after, before)
+	}
+	requireVerdict(t, s.led, "job-s", "", "unexpected file")
+}
+
+// TestVerifySnapshotUnlistedFileWithoutRecheck: a planted file the
+// background re-check has not seen yet fails the verify too, and the verify
+// stores the failure.
+func TestVerifySnapshotUnlistedFileWithoutRecheck(t *testing.T) {
+	s := installSnapshotPackage(t, createsVenv)
+	keep := []transfer.CopyJob{s.job}
+	if r := verifyReportKeeping(t, s.in, keep, "ver-1", "job-s"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("verify = %+v", r)
+	}
+	bin := filepath.Join(s.final, "venv", "bin")
+	fi, err := os.Stat(bin)
+	must(t, err)
+	must(t, os.Chmod(bin, 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "libfoo.so"), []byte("x"), 0o644))
+	must(t, os.Chmod(bin, fi.Mode().Perm()))
+	requireMismatch(t, verifyReportKeeping(t, s.in, keep, "ver-2", "job-s"), "", s.final)
+	if v := s.led.Verifications()["job-s"]; v.State != VerificationFailed || v.Class != "unexpected file" {
+		t.Fatalf("verification after the verify = %+v", v)
+	}
+}
+
+// TestVerifyPackageDirNotReal: a package directory replaced by a symlink
+// (to an intact copy) is a mismatch that blames none of its files.
+func TestVerifyPackageDirNotReal(t *testing.T) {
+	in, led, pkg := installVerifyModel(t, false)
+	must(t, os.Rename(pkg, pkg+".real"))
+	must(t, os.Symlink(pkg+".real", pkg))
+	requireMismatch(t, verifyReport(t, in, "ver-1", "job-m"), "", pkg)
+	requireVerdict(t, led, "job-m", "", "unexpected file")
 }

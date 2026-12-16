@@ -4,10 +4,12 @@
 package install
 
 import (
+	"context"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,7 +23,17 @@ func verifyDoc(verifies ...transfer.InstalledVerify) transfer.Document {
 // outcome (done or failed).
 func verifyReport(t *testing.T, in *Installer, id, installJob string) transfer.JobReport {
 	t.Helper()
-	in.Apply(verifyDoc(transfer.InstalledVerify{JobID: id, InstallJobID: installJob}))
+	return verifyReportKeeping(t, in, nil, id, installJob)
+}
+
+// verifyReportKeeping is verifyReport with the copy jobs keep left in the
+// document.
+func verifyReportKeeping(t *testing.T, in *Installer, keep []transfer.CopyJob, id, installJob string) transfer.JobReport {
+	t.Helper()
+	in.Apply(transfer.Document{ETag: id, Target: &transfer.TargetSection{
+		Copies:   keep,
+		Verifies: []transfer.InstalledVerify{{JobID: id, InstallJobID: installJob}},
+	}})
 	var r transfer.JobReport
 	waitFor(t, id+" outcome", func() bool {
 		var ok bool
@@ -172,4 +184,169 @@ func TestVerifyLeavesDocumentQuietly(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("a verify that left the document is still reported")
+}
+
+// requireVerdict requires the ledger's verify of jobID to be a mismatch
+// at rel with class.
+func requireVerdict(t *testing.T, led *Ledger, jobID, rel, class string) {
+	t.Helper()
+	v, err := led.VerifyContent(context.Background(), jobID, nil)
+	if err != nil || !v.Installed || !v.Mismatch || v.RelPath != rel || v.Class != class {
+		t.Fatalf("VerifyContent = %+v, %v; want a mismatch at %q of class %q", v, err, rel, class)
+	}
+}
+
+// TestVerifyArchiveUnlistedFile: a file the ledger does not list, planted
+// in an archive package whose listed files are all intact, fails the
+// verify like it fails a start (unexpected file), naming no path.
+func TestVerifyArchiveUnlistedFile(t *testing.T) {
+	for _, dedup := range []bool{false, true} {
+		in, led, pkg := installVerifyModel(t, dedup)
+		must(t, os.WriteFile(filepath.Join(pkg, "sub", "evil.dll"), []byte("x"), 0o644))
+		requireMismatch(t, verifyReport(t, in, "ver-1", "job-m"), "", pkg)
+		requireVerdict(t, led, "job-m", "", "unexpected file")
+	}
+}
+
+// TestVerifyExtraLink: a hard link the agent did not make to a package
+// file (a plain one, or one the store linked) fails the verify with the
+// extra-link class, naming the file.
+func TestVerifyExtraLink(t *testing.T) {
+	for _, dedup := range []bool{false, true} {
+		in, led, pkg := installVerifyModel(t, dedup)
+		outside := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(pkg))), "foreign-link")
+		must(t, os.Link(filepath.Join(pkg, "a.gguf"), outside))
+		requireMismatch(t, verifyReport(t, in, "ver-1", "job-m"), "a.gguf", pkg)
+		requireVerdict(t, led, "job-m", "a.gguf", "extra link")
+		must(t, os.Remove(outside))
+		if r := verifyReport(t, in, "ver-2", "job-m"); r.Phase != transfer.PhaseDone {
+			t.Fatalf("dedup=%v: verify without the foreign link = %+v", dedup, r)
+		}
+	}
+}
+
+// gatedLedger is a PackageLedger whose VerifyContent waits for gate
+// (closed) before checking, ignoring ctx like a verify in the middle of
+// hashing one file, and counts the verifies inside it.
+type gatedLedger struct {
+	PackageLedger
+	gate chan struct{}
+	once sync.Once
+
+	mu           sync.Mutex
+	active, peak int
+}
+
+func (g *gatedLedger) VerifyContent(ctx context.Context, jobID string, progress func(int64)) (ContentVerdict, error) {
+	g.mu.Lock()
+	g.active++
+	g.peak = max(g.peak, g.active)
+	g.mu.Unlock()
+	<-g.gate
+	g.mu.Lock()
+	g.active--
+	g.mu.Unlock()
+	return g.PackageLedger.VerifyContent(ctx, jobID, progress)
+}
+
+// open opens the gate (once).
+func (g *gatedLedger) open() { g.once.Do(func() { close(g.gate) }) }
+
+func (g *gatedLedger) counts() (active, peak int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active, g.peak
+}
+
+// installGatedModel installs the model "job-m" through an installer whose
+// ledger verifies only once its gate opens.
+func installGatedModel(t *testing.T) (*Installer, *gatedLedger, string) {
+	t.Helper()
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	g := &gatedLedger{PackageLedger: e.open(t), gate: make(chan struct{})}
+	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: g})
+	must(t, err)
+	t.Cleanup(in.Close)
+	t.Cleanup(g.open) // runs first: a failed test must not leave Close waiting
+	a := []byte(strings.Repeat("a", 3000))
+	src.set("job-m", a)
+	installAll(t, in, modelCopy(t, srv, "job-m", "qwen3", tfile{"a.gguf", a}))
+	return in, g, filepath.Join(e.models, "chat", "qwen3")
+}
+
+// phaseCount counts the reported jobs among ids in phase.
+func phaseCount(in *Installer, phase string, ids ...string) int {
+	n := 0
+	for _, id := range ids {
+		if r, ok := jobReport(in, id); ok && r.Phase == phase {
+			n++
+		}
+	}
+	return n
+}
+
+// TestVerifyConcurrencyCapped: at most two verifies read at once; the
+// others report queued, a queued one that leaves the document is dropped
+// at once, and the rest run when a slot frees and report their outcome.
+func TestVerifyConcurrencyCapped(t *testing.T) {
+	in, g, _ := installGatedModel(t)
+	ids := []string{"ver-1", "ver-2", "ver-3", "ver-4"}
+	all := make([]transfer.InstalledVerify, 0, len(ids))
+	for _, id := range ids {
+		all = append(all, transfer.InstalledVerify{JobID: id, InstallJobID: "job-m"})
+	}
+	in.Apply(verifyDoc(all...))
+	waitFor(t, "two verifies reading, two queued", func() bool {
+		active, _ := g.counts()
+		return active == maxConcurrentVerifies && phaseCount(in, transfer.PhaseQueued, ids...) == 2 &&
+			phaseCount(in, transfer.PhaseVerifying, ids...) == 2
+	})
+	var dropped string
+	keep := make([]transfer.InstalledVerify, 0, len(all))
+	for _, v := range all {
+		if r, _ := jobReport(in, v.JobID); r.Phase == transfer.PhaseQueued && dropped == "" {
+			dropped = v.JobID
+			continue
+		}
+		keep = append(keep, v)
+	}
+	in.Apply(verifyDoc(keep...))
+	if _, ok := jobReport(in, dropped); ok {
+		t.Fatalf("the queued verify %s that left the document is still reported", dropped)
+	}
+	g.open()
+	for _, v := range keep {
+		waitPhase(t, in, v.JobID, transfer.PhaseDone)
+	}
+	if _, peak := g.counts(); peak != maxConcurrentVerifies {
+		t.Fatalf("peak concurrent verifies = %d, want %d", peak, maxConcurrentVerifies)
+	}
+}
+
+// TestDeleteWaitsForVerify: a delete of a package a verify still reads
+// (the verify left the document, as the gateway cancels it when it creates
+// the delete) starts only once that verify ended, then removes the
+// package.
+func TestDeleteWaitsForVerify(t *testing.T) {
+	in, g, pkg := installGatedModel(t)
+	in.Apply(verifyDoc(transfer.InstalledVerify{JobID: "ver-1", InstallJobID: "job-m"}))
+	waitFor(t, "the verify reading", func() bool { active, _ := g.counts(); return active == 1 })
+	in.Apply(transfer.Document{ETag: "d", Target: &transfer.TargetSection{
+		Deletes: []transfer.InstalledDelete{{JobID: "del-1", InstallJobID: "job-m"}},
+	}})
+	// The verify ignores its cancel while it hashes: the delete must not
+	// run meanwhile.
+	time.Sleep(150 * time.Millisecond)
+	if r, _ := jobReport(in, "del-1"); r.Phase != transfer.PhaseQueued {
+		t.Fatalf("delete while a verify reads = %+v, want queued", r)
+	}
+	if _, err := os.Stat(filepath.Join(pkg, "a.gguf")); err != nil {
+		t.Fatalf("the delete removed the package while a verify read it: %v", err)
+	}
+	g.open()
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	if _, ok := g.PackageLedger.Committed("job-m"); ok {
+		t.Fatal("the package is still recorded after the delete")
+	}
 }
