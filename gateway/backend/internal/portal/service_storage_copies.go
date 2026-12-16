@@ -599,10 +599,8 @@ func needsSharedPackages(pkg routing.StoragePackage) bool {
 // target of targetID exists: a copy natively and one into a WSL distro of the
 // same server are independent.
 func hasActiveCopy(active []routing.StorageJob, packageID, targetID, target string) bool {
-	return slices.ContainsFunc(active, func(j routing.StorageJob) bool {
-		return j.Kind == routing.StorageJobCopy && j.PackageID == packageID && j.TargetServerID == targetID &&
-			routing.StorageJobInstallTarget(j.InstallTarget) == target
-	})
+	_, ok := activeCopyJob(active, packageID, targetID, target)
+	return ok
 }
 
 // normalizeCopyTargets validates and deduplicates the requested targets,
@@ -827,6 +825,16 @@ func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src,
 			return links, created, verdict.Reason, nil
 		}
 		job, code, err := s.insertCopyJob(ctx, principal, src, dst, target, dep.StoragePackage, copyLinks{})
+		if code == CopyReasonAlreadyRunning && err == nil {
+			// Another request queued the dependency since the verdict: wait for
+			// that job like for one seen before.
+			id, found, rerr := s.activeCopyJobID(ctx, dep.ID, dst.ID, target)
+			if rerr != nil || !found {
+				return links, created, code, rerr
+			}
+			links.jobs = append(links.jobs, id)
+			continue
+		}
 		if err != nil || code != "" {
 			return links, created, code, err
 		}
@@ -834,6 +842,17 @@ func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src,
 		links.jobs = append(links.jobs, job.ID)
 	}
 	return links, created, "", nil
+}
+
+// activeCopyJobID re-reads the active jobs and finds the id of the copy of
+// packageID onto target of targetID.
+func (s *Service) activeCopyJobID(ctx context.Context, packageID, targetID, target string) (string, bool, error) {
+	active, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	j, ok := activeCopyJob(active, packageID, targetID, target)
+	return j.ID, ok, nil
 }
 
 // activeCopyJob finds the queued or running copy of packageID onto target of

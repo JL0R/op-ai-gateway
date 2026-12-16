@@ -560,3 +560,96 @@ func TestUploadAndImportMarkSharedPackages(t *testing.T) {
 		t.Fatalf("an import is not shared unless asked: %+v", op)
 	}
 }
+
+func TestDependencyQueuedByAnotherRequestIsLinked(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.mk("spk_dep2", func(*routing.StoragePackage) {})
+	f.setDeps("spk_dep", "spk_sh")
+	f.setDeps("spk_dep2", "spk_sh")
+
+	// The first request queues the shared package. The second one judged the
+	// target before that (a stale active list), so it meets the race inside
+	// insertCopyJob and must link the existing job instead of refusing.
+	first := f.copyTo("spk_dep")
+	if len(first) != 1 || first[0].Job == nil {
+		t.Fatalf("first = %+v", first)
+	}
+	p2, _ := f.e.routes.StoragePackage(ctx, "spk_dep2")
+	deps, err := svc.copyDependencies(ctx, copyPackage{StoragePackage: p2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := f.target()
+	links, created, code, err := svc.dependencyJobs(ctx, f.owner, f.server(), dst, svc.copyTargetView(ctx, dst), "native", deps, nil)
+	if err != nil || code != "" || len(created) != 0 || len(links.jobs) != 1 {
+		t.Fatalf("links = %+v created = %+v code = %q err = %v", links, created, code, err)
+	}
+	if shJobs := f.jobsOnPackage(f.ai.ID, "spk_sh"); len(shJobs) != 1 || links.jobs[0] != shJobs[0].ID {
+		t.Fatalf("shared jobs = %+v, linked %v", shJobs, links.jobs)
+	}
+}
+
+func (f depsFixture) jobsOnPackage(serverID, pkgID string) []routing.StorageJob {
+	var out []routing.StorageJob
+	for _, j := range f.jobsOn(serverID) {
+		if j.PackageID == pkgID {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+func TestQueuedCopyWithUnreadableSnapshotFailsClosed(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	job := routing.StorageJob{
+		ID: "sjb_bad", Kind: routing.StorageJobCopy, State: routing.StorageJobQueued, SourceServerID: f.st.ID, TargetServerID: f.ai.ID,
+		PackageID: "spk_c", PackageSnapshot: "{not json", CreatedAt: f.e.now, InstallTarget: "native",
+	}
+	if err := f.e.routes.CreateStorageJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.releaseQueuedStorageJobs(ctx, f.ai.ID); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := f.e.routes.StorageJob(ctx, "sjb_bad"); j.State != routing.StorageJobFailed || j.ErrorCode != StorageErrSnapshotInvalid {
+		t.Fatalf("job = %s %q", j.State, j.ErrorCode)
+	}
+}
+
+func TestSetDependenciesCapped(t *testing.T) {
+	f := newDepsFixture(t)
+	ids := make([]string, 0, maxStorageDependencies+1)
+	for i := 0; i <= maxStorageDependencies; i++ {
+		ids = append(ids, "spk_x"+strings.Repeat("a", i+1))
+	}
+	if _, err := f.e.svc.SetStoragePackageDependencies(f.e.ctx, f.owner, f.st.ID, "spk_dep", ids); !errors.Is(err, ErrStorageInvalidDependency) {
+		t.Fatalf("over the cap = %v", err)
+	}
+}
+
+func TestCopyRefusedWhenDependencyNotReady(t *testing.T) {
+	f := newDepsFixture(t)
+	ctx, svc := f.e.ctx, f.e.svc
+	f.setDeps("spk_dep", "spk_sh")
+	if err := f.e.routes.SetStoragePackageState(ctx, "spk_sh", routing.StoragePackageMissing, storageErrFilesMissing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateCopyJobs(ctx, f.owner, f.st.ID, "spk_dep", CreateCopyJobsRequest{TargetServerIDs: []string{f.ai.ID}}); !errors.Is(err, ErrStoragePackageNotReady) {
+		t.Fatalf("create = %v, want ErrStoragePackageNotReady", err)
+	}
+	// copy-targets judges the package only, not its dependencies.
+	got, err := svc.CopyTargets(ctx, f.owner, f.st.ID, "spk_dep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range got {
+		if d.ServerID == f.ai.ID && !d.Eligible {
+			t.Fatalf("row = %+v", d)
+		}
+	}
+	if n := len(f.jobsOn(f.ai.ID)); n != 0 {
+		t.Fatalf("jobs = %d", n)
+	}
+}

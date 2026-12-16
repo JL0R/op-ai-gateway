@@ -630,11 +630,15 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 // job that installs one of its dependencies (snapshot DependencyJobs) is done.
 // While one is still queued or running the copy waits (false, nil). When one
 // failed, was cancelled or is gone, the copy fails with
-// copy.dependency_failed and is not started (false, nil). Call with catalogMu
-// held.
+// copy.dependency_failed and is not started (false, nil). A snapshot that does
+// not parse fails closed: the copy fails with job.snapshot_invalid, the code
+// deriveCopy gives a running one. Call with catalogMu held.
 func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
 	snap, ok := parseStorageSnapshot(j)
-	if !ok || len(snap.DependencyJobs) == 0 {
+	if !ok {
+		return false, s.failQueuedCopy(ctx, j, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+	}
+	if len(snap.DependencyJobs) == 0 {
 		return true, nil
 	}
 	waiting := false
@@ -642,12 +646,12 @@ func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJo
 		dep, err := s.routes.StorageJob(ctx, id)
 		switch {
 		case errors.Is(err, routing.ErrStorageJobNotFound):
-			return false, s.failDependantCopy(ctx, j)
+			return false, s.failQueuedCopy(ctx, j, CopyReasonDependencyFailed, depFailedMsg)
 		case err != nil:
 			return false, err
 		case dep.State == routing.StorageJobDone:
 		case routing.IsTerminalStorageJobState(dep.State):
-			return false, s.failDependantCopy(ctx, j)
+			return false, s.failQueuedCopy(ctx, j, CopyReasonDependencyFailed, depFailedMsg)
 		default:
 			waiting = true
 		}
@@ -655,10 +659,12 @@ func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJo
 	return !waiting, nil
 }
 
-// failDependantCopy finishes the queued copy j as failed with
-// copy.dependency_failed (a job finished meanwhile is left alone).
-func (s *Service) failDependantCopy(ctx context.Context, j routing.StorageJob) error {
-	err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobFailed, s.clock().UTC(), CopyReasonDependencyFailed, "a shared package this package depends on could not be installed", "")
+const depFailedMsg = "a shared package this package depends on could not be installed"
+
+// failQueuedCopy finishes the queued copy j as failed with code (a job
+// finished meanwhile is left alone).
+func (s *Service) failQueuedCopy(ctx context.Context, j routing.StorageJob, code, msg string) error {
+	err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobFailed, s.clock().UTC(), code, msg, "")
 	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
 		return err
 	}

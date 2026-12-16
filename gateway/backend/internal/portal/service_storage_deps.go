@@ -11,6 +11,9 @@ import (
 	"op-ai-gateway/internal/routing"
 )
 
+// maxStorageDependencies bounds the dependencies of one package.
+const maxStorageDependencies = 32
+
 // ErrStorageInvalidDependency is a dependency set the rules refuse; the
 // wrapped message names the reason (not shared, not ready, another server,
 // another kind or platform, a shared package depending on anything).
@@ -34,6 +37,9 @@ func (s *Service) SetStoragePackageDependencies(ctx context.Context, principal a
 		return StoragePackageDTO{}, err
 	}
 	ids := routing.CleanStorageDepIDs(sharedIDs)
+	if len(ids) > maxStorageDependencies {
+		return StoragePackageDTO{}, storageInvalidDependency("a package has at most %d dependencies", maxStorageDependencies)
+	}
 	s.storage.catalogMu.Lock()
 	defer s.storage.catalogMu.Unlock()
 	pkg, err := s.routes.StoragePackage(ctx, packageID)

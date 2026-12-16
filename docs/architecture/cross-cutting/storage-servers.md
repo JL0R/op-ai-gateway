@@ -1204,7 +1204,10 @@ to the agent, and "installed" is judged by key and digest here as well. A shared
 carries `shared: true`. The
 dependant is **not started** until every such job is `done`; when one ends `failed` or
 `cancelled` (or its record is gone) the dependant fails with `copy.dependency_failed`, in the
-release pass that every outcome, cancel and sweeper tick runs. The agent admits the dependant
+release pass that every outcome, cancel and sweeper tick runs. A dependency that is not `ready` (or whose
+manifest is unusable) refuses the whole copy request with `409 storage.package_not_ready`, like the
+package itself; `GET .../copy-targets` judges the package only, never its dependencies. A queued
+copy whose snapshot cannot be read fails closed with `job.snapshot_invalid`. The agent admits the dependant
 only once a committed shared record with equal kind, category, name, version, variant and digest
 exists for each reference.
 
@@ -2252,7 +2255,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `copy.dependencies_unsupported` | verdict | A shared package or a dependant onto a WSL target ([§7.1](#71-shared-packages)) |
 | `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
 | `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
-| `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, or a shared package given dependencies ([§7.1](#71-shared-packages)) |
+| `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
