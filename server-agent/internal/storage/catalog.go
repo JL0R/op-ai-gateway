@@ -191,7 +191,7 @@ func noteBadManifests(rootKey string, bad map[string]error) {
 	sort.Strings(ids)
 	for _, id := range ids {
 		if _, seen := before[id]; !seen {
-			slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", bad[id])
+			slog.Warn("storage: skipping unreadable package manifest", "package", id, "error", logErr(bad[id]))
 		}
 	}
 }

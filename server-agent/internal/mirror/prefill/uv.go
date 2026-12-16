@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"op-ai-server-agent/internal/mirror"
 	"os"
 	"os/exec"
 	"regexp"
@@ -101,6 +102,24 @@ func (w *headWriter) Write(p []byte) (int, error) {
 // exist (as opposed to running and failing).
 func toolNotFound(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)
+}
+
+// logSentinels are the prefill's errors whose own text names no path.
+var logSentinels = []error{
+	errStalled, errToolOutputTooLarge, errPageTooLarge, errPageNotFound, errRedirectRefused,
+	errLockfileTooLarge, errNoPackages, errBadNext, errUnquotableTree,
+	exec.ErrNotFound, exec.ErrWaitDelay,
+}
+
+// logErr is err for a log line: never a path, neither a temporary
+// directory's nor a tool's (mirror.PathFree), and never the run's token. A
+// tool that ran and failed is its exit status or signal.
+func logErr(err error) string {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.String()
+	}
+	return mirror.PathFree(err, logSentinels...)
 }
 
 // pin is one line of the resolver's pinned list.

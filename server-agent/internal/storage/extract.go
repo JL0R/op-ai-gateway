@@ -720,7 +720,7 @@ func (p *extractPlan) repack(e catalogEntry, staged string, drop map[string]bool
 		err = cerr
 	}
 	if err != nil {
-		slog.Warn("storage: repacking an archive failed", "package", e.ID, "error", err)
+		slog.Warn("storage: repacking an archive failed", "package", e.ID, "error", logErr(err))
 		return pkgfmt.Listing{}, catalogFile{}, extractFail("a package's archive could not be repacked")
 	}
 	fi, err := p.root.Lstat(staged)
@@ -764,7 +764,7 @@ func (s *Server) commitExtract(p *extractPlan) *jobFailure {
 		if s.ctx.Err() != nil {
 			return errAborted
 		}
-		slog.Warn("storage: an extract failed; undoing it", "job", p.x.JobID, "error", err)
+		slog.Warn("storage: an extract failed; undoing it", "job", p.x.JobID, "error", logErr(err))
 		if !s.undoExtract(p.root, p.staging, in) {
 			return extractFail("the extract could not be completed and its undo failed; the storage agent completes or undoes it at its next start")
 		}
@@ -962,7 +962,7 @@ func (s *Server) finishExtract(root *os.Root, staging string, in extractIntent) 
 	rep := extractReport(root, in.JobID, intentPackageIDs(in))
 	if rep.Phase == transfer.PhaseDone {
 		if err := writeExtractOutcome(root, staging, rep); err != nil {
-			slog.Warn("storage: an extract's outcome could not be kept on disk", "job", in.JobID, "error", err)
+			slog.Warn("storage: an extract's outcome could not be kept on disk", "job", in.JobID, "error", logErr(err))
 		}
 	}
 	blobs := s.blobsFor(root)
@@ -975,7 +975,7 @@ func (s *Server) finishExtract(root *os.Root, staging string, in extractIntent) 
 	}
 	clearExtractStaging(root, staging)
 	if _, err := blobs.SweepSums(sums); err != nil {
-		slog.Debug("storage: sweeping after an extract failed", "error", err)
+		slog.Debug("storage: sweeping after an extract failed", "error", logErr(err))
 	}
 	return rep
 }
@@ -994,7 +994,7 @@ func releaseExtracted(root *os.Root, blobs *blobStore, o extractOriginal) {
 			continue
 		}
 		if err := blobs.Release(rel); err != nil {
-			slog.Warn("storage: releasing an extracted file failed", "package", o.Old.ID, "error", err)
+			slog.Warn("storage: releasing an extracted file failed", "package", o.Old.ID, "error", logErr(err))
 		}
 	}
 	removeEmptyDirs(root, dir, o.Released)
@@ -1027,11 +1027,11 @@ func clearExtractStaging(root *os.Root, staging string) {
 			continue
 		}
 		if err := root.RemoveAll(staging + "/" + n); err != nil {
-			slog.Warn("storage: removing an extract's staging failed", "error", err)
+			slog.Warn("storage: removing an extract's staging failed", "error", logErr(err))
 		}
 	}
 	if err := root.Remove(staging + "/" + extractIntentName); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("storage: removing an extract's intent failed", "error", err)
+		slog.Warn("storage: removing an extract's intent failed", "error", logErr(err))
 	}
 }
 
@@ -1064,13 +1064,13 @@ func (s *Server) rollbackExtract(root *os.Root, staging string, in extractIntent
 	ok := true
 	for _, o := range in.Originals {
 		if err := restoreOriginal(root, blobs, staging, o); err != nil {
-			slog.Warn("storage: restoring a package after a failed extract failed", "package", o.Old.ID, "error", err)
+			slog.Warn("storage: restoring a package after a failed extract failed", "package", o.Old.ID, "error", logErr(err))
 			ok = false
 		}
 	}
 	if in.Shared != nil {
 		if err := removeCreatedShared(root, blobs, *in.Shared); err != nil {
-			slog.Warn("storage: removing the shared package of a failed extract failed", "package", in.Shared.ID, "error", err)
+			slog.Warn("storage: removing the shared package of a failed extract failed", "package", in.Shared.ID, "error", logErr(err))
 			ok = false
 		}
 	}
@@ -1143,7 +1143,7 @@ func removeExtractStaging(root *os.Root, staging string) {
 		return
 	}
 	if err := root.RemoveAll(staging); err != nil {
-		slog.Warn("storage: removing an extract's staging failed", "error", err)
+		slog.Warn("storage: removing an extract's staging failed", "error", logErr(err))
 	}
 }
 
@@ -1309,7 +1309,7 @@ func (s *Server) keepExtractOutcome(x transfer.Extract, rep transfer.JobReport) 
 	}
 	staging := stagingDirName + "/" + extractStagingPrefix + x.JobID
 	if err := writeExtractOutcome(root, staging, rep); err != nil {
-		slog.Warn("storage: an extract's outcome could not be kept on disk", "job", x.JobID, "error", err)
+		slog.Warn("storage: an extract's outcome could not be kept on disk", "job", x.JobID, "error", logErr(err))
 	}
 }
 

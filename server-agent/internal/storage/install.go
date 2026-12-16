@@ -424,7 +424,7 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 		return nil, ioFail
 	}
 	if err := writeFileAtomic(root, j.staging, intentFileName, raw); err != nil {
-		slog.Warn("storage: writing an install intent failed", "job", j.jobID, "error", err)
+		slog.Warn("storage: writing an install intent failed", "job", j.jobID, "error", logErr(err))
 		return nil, ioFail
 	}
 	dests := j.dests()
@@ -469,7 +469,7 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 			if s.ctx.Err() != nil {
 				return nil, errAborted
 			}
-			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
+			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", logErr(err))
 			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
@@ -491,7 +491,7 @@ func (s *Server) rollbackInstall(j *installJob, dests []string, moved []int) {
 	blobs := s.blobsFor(root)
 	for _, i := range moved {
 		if err := blobs.Unplace(dests[i], j.files[i].staged, j.files[i].sum); err != nil {
-			slog.Warn("storage: undoing a package file's placement failed", "job", j.jobID, "error", err)
+			slog.Warn("storage: undoing a package file's placement failed", "job", j.jobID, "error", logErr(err))
 		}
 	}
 	removeEmptyDirs(root, j.pkgDir, dests)
@@ -643,7 +643,7 @@ func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *i
 			if s.ctx.Err() != nil {
 				return errAborted
 			}
-			slog.Warn("storage: completing an interrupted install failed", "job", j.jobID, "error", err)
+			slog.Warn("storage: completing an interrupted install failed", "job", j.jobID, "error", logErr(err))
 			return ioFail
 		}
 		placed.note(blobs, dests[i], sum)
@@ -670,7 +670,7 @@ func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *insta
 	}
 	syncParents(j.root, dests)
 	if err := writeCatalogEntry(j.root, e); err != nil {
-		slog.Warn("storage: writing a package manifest failed", "job", j.jobID, "error", err)
+		slog.Warn("storage: writing a package manifest failed", "job", j.jobID, "error", logErr(err))
 		return nil, ioFail
 	}
 	return res, nil
@@ -929,7 +929,7 @@ func (s *Server) undoIntentFile(root *os.Root, jobID, dest string, f intentFile)
 	}
 	if err == nil && sum == f.SHA256 {
 		if err := root.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("storage: removing a partial install failed", "job", jobID, "error", err)
+			slog.Warn("storage: removing a partial install failed", "job", jobID, "error", logErr(err))
 		}
 	}
 	return true

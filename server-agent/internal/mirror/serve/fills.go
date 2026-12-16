@@ -10,6 +10,7 @@ import (
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
+	"runtime"
 	"runtime/debug"
 	"strings"
 )
@@ -186,9 +187,15 @@ func (s *Service) fetchThrough(ctx context.Context, h http.Handler, path string)
 	return w.status, w.header.Get(mirror.HeaderMirror) == mirror.MissOffline
 }
 
+// panicText is a panic's value for the log: a runtime error's own text
+// (it names no path), any other error's class (mirror.PathFree, never its
+// text), else a fixed word.
 func panicText(p any) string {
+	if re, ok := p.(runtime.Error); ok {
+		return re.Error()
+	}
 	if e, ok := p.(error); ok {
-		return e.Error()
+		return mirror.PathFree(e)
 	}
 	return "non-error panic"
 }

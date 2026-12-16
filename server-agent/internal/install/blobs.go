@@ -13,7 +13,6 @@ import (
 	"path"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -517,16 +516,10 @@ func linkCountIn(root *os.Root, rel string) (uint64, error) {
 
 // pathFreeErr is err for a log line without the path a *fs.PathError or
 // *os.LinkError carries (log lines may leave the host): the system error
-// number's text where there is one, a fixed word otherwise.
+// number's text where there is one, the text of one of the package's
+// path-free sentinels, a fixed word otherwise (fsx.PathFree).
 func pathFreeErr(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno.Error()
-	}
-	if errors.Is(err, errDedupSimulatedCrash) || errors.Is(err, errNotRegularFile) || errors.Is(err, errInvalidEntrySum) {
-		return err.Error()
-	}
-	return "unclassified error"
+	return fsx.PathFree(err, errDedupSimulatedCrash, errNotRegularFile, errInvalidEntrySum)
 }
 
 // readDirNamesIn lists dir below root; an absent dir lists nothing.

@@ -266,7 +266,7 @@ func (s *state) storedIndex(ctx context.Context, env mirror.Env, key string, e s
 	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
 	if err != nil {
-		s.log.Debug("mirror: npm packument not readable", "source", env.Source.Name, "key", key, "error", err)
+		s.log.Debug("mirror: npm packument not readable", "source", env.Source.Name, "key", key, "error", mirror.PathFree(err))
 		return nil
 	}
 	defer stream.Close()
@@ -300,7 +300,7 @@ func (s *state) index(env mirror.Env, key string, e store.Entry, body []byte) *p
 func (s *state) parse(env mirror.Env, key string, e store.Entry, body []byte) *packIndex {
 	files, err := parseIndex(body, env.Source.Name, strings.TrimPrefix(key, CorgiPrefix))
 	if err != nil {
-		s.log.Warn("mirror: npm packument not parsed; it lists nothing", "source", env.Source.Name, "key", key, "error", err)
+		s.log.Warn("mirror: npm packument not parsed; it lists nothing", "source", env.Source.Name, "key", key, "error", mirror.PathFree(err))
 		files = map[string]sums{}
 	}
 	idx := &packIndex{files: files}

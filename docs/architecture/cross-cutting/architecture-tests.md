@@ -89,6 +89,15 @@ seal of one cache value, shared by the runtime-config cache (`runtime → caches
 and the transfer-document cache (`transfer → cacheseal`); each caller keeps its own
 document walk, and `transfer` still never imports `runtime`.
 
+`internal/fsx` is a leaf with an empty entry too: the hardlink counts,
+link-support detection and in-use check that `storage` and `install` share, and
+`PathFree`, the path-free text of an error for a log line
+([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
+Besides `storage` and `install`, `transfer`, `mirror` and `mirror/forward`
+import it for that (`transfer → fsx`, `mirror → fsx`, `mirror/forward → fsx`);
+the mirror's adapters, `serve` and `prefill` reach it through `mirror.PathFree`,
+so they gained no edge.
+
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a
 leaf: its allowlist entry is empty, and its one importer is `internal/agent`

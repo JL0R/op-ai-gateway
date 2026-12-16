@@ -175,7 +175,7 @@ func (s *Server) handleCopy(w http.ResponseWriter, r *http.Request) {
 	entry, ok, err := s.lookupPackage(v.spec.PackageID)
 	switch {
 	case err != nil:
-		slog.Warn("storage: copy source manifest unreadable", "package", v.spec.PackageID, "error", err)
+		slog.Warn("storage: copy source manifest unreadable", "package", v.spec.PackageID, "error", logErr(err))
 		writeJSON(w, http.StatusInternalServerError, apiError{Code: errCopyIOFailed})
 		return
 	case !ok:

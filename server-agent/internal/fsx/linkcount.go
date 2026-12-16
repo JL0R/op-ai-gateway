@@ -2,8 +2,9 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // Package fsx holds small filesystem helpers shared by the storage blob
-// store and AI-server dedup: hardlink counts, link-support detection and
-// the file-in-use check of a rename.
+// store and AI-server dedup: hardlink counts, link-support detection, the
+// file-in-use check of a rename, and the path-free text of an error for a
+// log line (PathFree).
 package fsx
 
 import (

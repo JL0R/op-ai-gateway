@@ -257,7 +257,7 @@ func (p *syncPass) get(ctx context.Context, route string, q url.Values) (*http.R
 		return nil, codePeerFailed
 	}
 	if err != nil {
-		p.s.log.Debug("mirror: sync request failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "route", route, "error", err)
+		p.s.log.Debug("mirror: sync request failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "route", route, "error", mirror.PathFree(err))
 		return nil, codePeerUnreachable
 	}
 	return resp, ""
@@ -279,7 +279,7 @@ func (p *syncPass) fetchPage(after string) (syncIndexPage, string) {
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, maxSyncPullPageBytes+1))
 	if err != nil {
-		p.s.log.Debug("mirror: sync index read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", err)
+		p.s.log.Debug("mirror: sync index read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", mirror.PathFree(err))
 		return syncIndexPage{}, codePeerUnreachable
 	}
 	var page syncIndexPage
@@ -572,7 +572,7 @@ func (t *readTracker) Read(b []byte) (int, error) {
 func (p *syncPass) store(en syncIndexEntry, h http.Header, body io.Reader) (code string, end bool) {
 	w, err := p.s.st.BeginNoEvict(p.pair.source, en.Key, store.KindArtifact)
 	if err != nil {
-		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", err)
+		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", mirror.PathFree(err))
 		return codeIOFailed, true
 	}
 	defer w.Abort()
@@ -583,10 +583,10 @@ func (p *syncPass) store(en syncIndexEntry, h http.Header, body io.Reader) (code
 	n, err := io.Copy(w, io.LimitReader(src, en.Size+1))
 	switch {
 	case src.err != nil:
-		p.s.log.Debug("mirror: sync blob read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", src.err)
+		p.s.log.Debug("mirror: sync blob read failed", "source", p.pair.source, "peer", p.pair.peer.ServerID, "error", mirror.PathFree(src.err))
 		return codePeerUnreachable, true
 	case err != nil:
-		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", err)
+		p.s.log.Debug("mirror: sync write failed", "source", p.pair.source, "error", mirror.PathFree(err))
 		return storeCode(err), true
 	case n != en.Size:
 		return p.entryFailed(en, codeIntegrityFailed)
@@ -619,7 +619,7 @@ func (p *syncPass) commit(w *store.Writer, en syncIndexEntry, h http.Header) (co
 	case errors.Is(err, store.ErrIntegrity):
 		return p.entryFailed(en, codeIntegrityFailed)
 	case err != nil:
-		p.s.log.Debug("mirror: sync commit failed", "source", p.pair.source, "error", err)
+		p.s.log.Debug("mirror: sync commit failed", "source", p.pair.source, "error", mirror.PathFree(err))
 		return codeIOFailed, true
 	}
 	p.res.Pulled++

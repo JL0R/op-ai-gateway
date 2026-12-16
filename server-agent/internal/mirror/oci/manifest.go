@@ -165,7 +165,7 @@ func (h *handler) readDigestManifest(ctx context.Context, name, key, upstream, d
 	}
 	if !slices.Contains(ManifestMediaTypes, mt) || len(body) > maxManifestBytes {
 		if rerr := env.Cache.Remove(env.Source, key); rerr != nil {
-			slog.Default().Debug("mirror: removing an unusable oci manifest failed", "source", env.Source.Name, "error", rerr)
+			slog.Default().Debug("mirror: removing an unusable oci manifest failed", "source", env.Source.Name, "error", mirror.PathFree(rerr))
 		}
 		return "", nil, fmt.Errorf("%w: stored manifest unusable", mirror.ErrUpstream)
 	}

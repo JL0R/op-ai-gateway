@@ -34,18 +34,7 @@ func Cleanup(ctx context.Context, home string, wsl []HelperCaller) {
 }
 
 func cleanup(ctx context.Context, home string, wsl []HelperCaller, tick <-chan time.Time) {
-	if home != "" {
-		for _, f := range clientcfg.UserFiles(home) {
-			if managed, err := clientcfg.IsManagedFile(f.Path); err != nil || !managed {
-				continue
-			}
-			if st, err := clientcfg.RemoveManaged(f.Path); err != nil {
-				slog.Warn("mirror client off: removing the client config failed", "file", f.Name, "error", err)
-			} else if st == clientcfg.StateRemoved {
-				slog.Info("mirror client off: removed the client config the agent wrote", "file", f.Name)
-			}
-		}
-	}
+	removeUserConfigs(home)
 	pending := slices.Clone(wsl)
 	for {
 		pending = slices.DeleteFunc(pending, func(h HelperCaller) bool { return wslCleanupDone(ctx, h) })
@@ -56,6 +45,25 @@ func cleanup(ctx context.Context, home string, wsl []HelperCaller, tick <-chan t
 		case <-ctx.Done():
 			return
 		case <-tick:
+		}
+	}
+}
+
+// removeUserConfigs removes the native user-level client config files the
+// agent wrote below home ("" = none); a user's file stays. A failure is
+// logged with the file's report name, never its path.
+func removeUserConfigs(home string) {
+	if home == "" {
+		return
+	}
+	for _, f := range clientcfg.UserFiles(home) {
+		if managed, err := clientcfg.IsManagedFile(f.Path); err != nil || !managed {
+			continue
+		}
+		if st, err := clientcfg.RemoveManaged(f.Path); err != nil {
+			slog.Warn("mirror client off: removing the client config failed", "file", f.Name, "error", logErr(err))
+		} else if st == clientcfg.StateRemoved {
+			slog.Info("mirror client off: removed the client config the agent wrote", "file", f.Name)
 		}
 	}
 }
@@ -81,7 +89,7 @@ func wslCleanupDone(ctx context.Context, h HelperCaller) bool {
 	_, _, err = h.MirrorConfig(mctx, mirrorConfigHeader{Remove: true})
 	cancel()
 	if err != nil {
-		slog.Warn("mirror client off: WSL mirror-config remove failed", "distro", h.Distro(), "error", err)
+		slog.Warn("mirror client off: WSL mirror-config remove failed", "distro", h.Distro(), "error", logErr(err))
 		return false
 	}
 	return true

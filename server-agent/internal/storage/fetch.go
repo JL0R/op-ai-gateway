@@ -265,7 +265,7 @@ func writeFailure(err error, codes downloadCodes) *fetchError {
 	if isNoSpace(err) {
 		return fetchFail(codes.noSpace, "the storage volume is full")
 	}
-	slog.Warn("storage: writing a download to staging failed", "error", err)
+	slog.Warn("storage: writing a download to staging failed", "error", logErr(err))
 	return fetchFail(codes.ioFailed, "staging could not be written")
 }
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"op-ai-server-agent/internal/fsx"
 	"op-ai-server-agent/internal/gwapi"
 	"os"
 	"path/filepath"
@@ -130,7 +131,7 @@ func (s *GatewaySource) Load(ctx context.Context) (Document, bool, error) {
 	ep := &gwapi.Endpoint{Base: s.base, Token: s.token, Client: s.http}
 	resp, err := ep.GetConditional(ctx, transfersPath, knownETag)
 	if err != nil {
-		slog.Debug("transfer: gateway document fetch failed; keeping current document", "error", err)
+		slog.Debug("transfer: gateway document fetch failed; keeping current document", "error", fsx.PathFree(err))
 		return current, false, nil
 	}
 	defer gwapi.DrainLimited(resp)
@@ -151,12 +152,12 @@ func (s *GatewaySource) Load(ctx context.Context) (Document, bool, error) {
 
 	raw, err := io.ReadAll(gwapi.LimitReader(resp))
 	if err != nil {
-		slog.Debug("transfer: gateway document read failed; keeping current document", "error", err)
+		slog.Debug("transfer: gateway document read failed; keeping current document", "error", fsx.PathFree(err))
 		return current, false, nil
 	}
 	doc, err := parseDocument(raw)
 	if err != nil {
-		slog.Debug("transfer: gateway document parse failed; keeping current document", "error", err)
+		slog.Debug("transfer: gateway document parse failed; keeping current document", "error", fsx.PathFree(err))
 		return current, false, nil
 	}
 	changed := !sameETag(doc.ETag, knownETag)
@@ -208,16 +209,16 @@ func (s *GatewaySource) persist(doc Document) {
 	}
 	sealed, err := sealCacheSecrets(doc, s.cacheKey)
 	if err != nil {
-		slog.Debug("transfer: seal document for disk cache failed", "error", err)
+		slog.Debug("transfer: seal document for disk cache failed", "error", fsx.PathFree(err))
 		return
 	}
 	raw, err := marshalDocument(sealed)
 	if err != nil {
-		slog.Debug("transfer: marshal document for disk cache failed", "error", err)
+		slog.Debug("transfer: marshal document for disk cache failed", "error", fsx.PathFree(err))
 		return
 	}
 	if err := writeCacheFile(s.cachePath, raw); err != nil {
-		slog.Debug("transfer: write document disk cache failed", "error", err)
+		slog.Debug("transfer: write document disk cache failed", "error", fsx.PathFree(err))
 	}
 }
 

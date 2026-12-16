@@ -257,7 +257,7 @@ func (s *Server) blobsFor(root *os.Root) *blobStore {
 func (s *Server) sweepBlobs(root *os.Root) {
 	removed, err := s.blobsFor(root).Sweep()
 	if err != nil {
-		slog.Warn("storage: sweeping unreferenced blobs failed", "error", err)
+		slog.Warn("storage: sweeping unreferenced blobs failed", "error", logErr(err))
 	}
 	if removed > 0 {
 		slog.Debug("storage: removed unreferenced blobs", "count", removed)
@@ -273,7 +273,7 @@ func (s *Server) sweepReleasedBlobs(root *os.Root, e catalogEntry) {
 	}
 	removed, err := s.blobsFor(root).SweepSums(sums)
 	if err != nil {
-		slog.Warn("storage: sweeping a deleted package's blobs failed", "package", e.ID, "error", err)
+		slog.Warn("storage: sweeping a deleted package's blobs failed", "package", e.ID, "error", logErr(err))
 	}
 	if removed > 0 {
 		slog.Debug("storage: removed unreferenced blobs", "package", e.ID, "count", removed)
@@ -725,7 +725,7 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 			continue
 		}
 		if err := deletePackage(root, s.blobsFor(root), name, e); err != nil {
-			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", err)
+			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", logErr(err))
 			return fail("delete failed")
 		}
 		s.sweepReleasedBlobs(root, e)
@@ -847,7 +847,7 @@ func removeStagingDir(root *os.Root, jobID string) {
 		return
 	}
 	if err := root.RemoveAll(p); err != nil {
-		slog.Warn("storage: staging removal failed", "job", jobID, "error", err)
+		slog.Warn("storage: staging removal failed", "job", jobID, "error", logErr(err))
 	}
 }
 

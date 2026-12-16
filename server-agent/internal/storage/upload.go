@@ -378,13 +378,13 @@ func checkRelPaths(rels []string) string {
 func (s *Server) restoreStaging(u *uploadSession) *jobFailure {
 	ioFail := &jobFailure{errUploadIOFailed, "staging could not be prepared"}
 	if err := u.root.MkdirAll(u.staging+"/files", 0o700); err != nil {
-		slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
+		slog.Warn("storage: upload staging failed", "job", u.jobID, "error", logErr(err))
 		return ioFail
 	}
 	for _, f := range u.files {
 		rf, err := resumable.OpenIn(u.root, f.staged)
 		if err != nil {
-			slog.Warn("storage: upload staging failed", "job", u.jobID, "error", err)
+			slog.Warn("storage: upload staging failed", "job", u.jobID, "error", logErr(err))
 			return ioFail
 		}
 		if rf.Offset() > f.size {
@@ -638,7 +638,7 @@ func (s *Server) putChunk(u *uploadSession, f *uploadFile, offset int64, body io
 	}
 	rf, err := resumable.OpenIn(u.root, f.staged)
 	if err != nil {
-		slog.Warn("storage: upload file open failed", "job", u.jobID, "error", err)
+		slog.Warn("storage: upload file open failed", "job", u.jobID, "error", logErr(err))
 		return chunkErr(f, 500, errUploadIOFailed), false
 	}
 	defer rf.Close()
@@ -736,7 +736,7 @@ func writeChunk(u *uploadSession, f *uploadFile, rf *resumable.File, offset int6
 		if isNoSpace(err) {
 			return chunkRecord{}, chunkErr(f, 507, errUploadNoSpace), true
 		}
-		slog.Warn("storage: upload checkpoint failed", "job", u.jobID, "error", err)
+		slog.Warn("storage: upload checkpoint failed", "job", u.jobID, "error", logErr(err))
 		return chunkRecord{}, chunkErr(f, 500, errUploadIOFailed), true
 	}
 	var rec chunkRecord
@@ -753,7 +753,7 @@ func chunkCopyError(u *uploadSession, f *uploadFile, err error) chunkResult {
 		if isNoSpace(we.err) {
 			return chunkErr(f, 507, errUploadNoSpace)
 		}
-		slog.Warn("storage: upload write failed", "job", u.jobID, "error", we.err)
+		slog.Warn("storage: upload write failed", "job", u.jobID, "error", logErr(we.err))
 		return chunkErr(f, 500, errUploadIOFailed)
 	}
 	// Not checkpointed: the next OpenIn truncates the partial bytes.
@@ -915,7 +915,7 @@ func (s *Server) finalizeListing(u *uploadSession) (*pkgfmt.Listing, bool) {
 		if errors.As(err, &ae) {
 			u.failLocked(ae.Code, "archive refused: "+ae.Code)
 		} else {
-			slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", err)
+			slog.Warn("storage: archive inspection failed", "job", u.jobID, "error", logErr(err))
 			u.failLocked(errUploadIOFailed, "archive could not be read")
 		}
 		u.mu.Unlock()

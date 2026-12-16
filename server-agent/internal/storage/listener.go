@@ -80,7 +80,7 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) ReloadCert() {
 	if s.opts.ReloadLeaf != nil {
 		if err := s.opts.ReloadLeaf(); err != nil {
-			slog.Debug("storage: leaf reload failed; keeping the current one", "error", err)
+			slog.Debug("storage: leaf reload failed; keeping the current one", "error", logErr(err))
 		}
 	}
 	if s.leafLoaded() && !s.tlsMode.Swap(true) {
@@ -115,7 +115,7 @@ func (s *Server) retryListen() {
 		return
 	}
 	if err := s.bindLocked(); err != nil {
-		slog.Warn("storage listener bind retry failed", "error", err)
+		slog.Warn("storage listener bind retry failed", "error", logErr(err))
 	}
 }
 
@@ -141,7 +141,7 @@ func (s *Server) bindLocked() error {
 		if errors.Is(err, http.ErrServerClosed) {
 			return
 		}
-		slog.Error("storage listener stopped; retrying later", "error", err)
+		slog.Error("storage listener stopped; retrying later", "error", logErr(err))
 		l.mu.Lock()
 		if l.srv == srv {
 			l.srv, l.ln = nil, nil

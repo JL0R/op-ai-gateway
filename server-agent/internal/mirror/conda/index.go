@@ -305,7 +305,7 @@ func (s *state) read(ctx context.Context, env mirror.Env, subdir, key, upstream 
 	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
 	if err != nil {
-		s.log.Debug("mirror: conda repodata not readable", "source", env.Source.Name, "subdir", subdir, "error", err)
+		s.log.Debug("mirror: conda repodata not readable", "source", env.Source.Name, "subdir", subdir, "error", mirror.PathFree(err))
 		if errors.Is(err, mirror.ErrMissOffline) {
 			return nil, "", err
 		}
@@ -326,7 +326,7 @@ func (s *state) read(ctx context.Context, env mirror.Env, subdir, key, upstream 
 		}
 		idx = &index{}
 	case err != nil:
-		s.log.Warn("mirror: conda repodata not parsed; its packages are not served", "source", env.Source.Name, "subdir", subdir, "error", err)
+		s.log.Warn("mirror: conda repodata not parsed; its packages are not served", "source", env.Source.Name, "subdir", subdir, "error", mirror.PathFree(err, errBadRepodata, errValueTooLarge, errTooLarge))
 		idx = &index{}
 	}
 	return idx, held.SHA256, nil

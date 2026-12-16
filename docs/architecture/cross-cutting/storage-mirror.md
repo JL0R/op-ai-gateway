@@ -444,6 +444,17 @@ store entry points serve sync ([§3.14](#314-sync-between-storage-servers)):
 - **`OpenBlobQuiet`** opens a blob for the sync blob route without touching its last access, so a
   peer copying a whole source does not make every entry look recently used to `lru`.
 
+**Log lines.** Agent log lines of the mirror never carry a file path from a file-system error;
+they name the source, the run or the peer and the error class. A store read or write that fails
+names its blob or journal path in its error, and a prefill's temporary tree or a client config
+file names a path below the agent's temporary directory or the user's home, so every error the
+mirror logs (the store side, its adapters, sync, the forwarder and prefill) goes through
+`mirror.PathFree` (the forwarder `fsx.PathFree`): the errno text, the own text of a known
+mirror error (`mirror: upstream failed`, `mirror store: space exhausted`), a tool's exit status,
+an endpoint answer's status, or `unclassified error`. Upstream URLs and hosts are not file paths
+and keep their own fields (redacted where they carry a run token). The rule is Storage Servers'
+([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
+
 ### 3.5 Cache deletes
 
 A storage server's manager can delete cached entries by source and path prefix

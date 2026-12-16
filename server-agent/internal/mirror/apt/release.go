@@ -374,7 +374,7 @@ func (h *handler) loadRelease(ctx context.Context, key string) (*release, error)
 	}
 	rel, perr := parseRelease(body)
 	if perr != nil {
-		h.st.log.Warn("mirror: apt release not parsed; it lists nothing", "source", h.env.Source.Name, "key", key, "error", perr)
+		h.st.log.Warn("mirror: apt release not parsed; it lists nothing", "source", h.env.Source.Name, "key", key, "error", mirror.PathFree(perr, errNoSignature))
 		rel = &release{SHA256: map[string]string{}}
 	}
 	h.st.releases.Put(h.env.Source.Name, key, e.SHA256, rel)

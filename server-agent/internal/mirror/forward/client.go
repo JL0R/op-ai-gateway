@@ -553,7 +553,7 @@ func (c *Client) writeNative() sample.MirrorConfigStatus {
 			st, err = clientcfg.WriteManaged(f.Path, content)
 		}
 		if err != nil {
-			slog.Warn("mirror client: writing the client config failed", "file", f.Name, "error", err)
+			slog.Warn("mirror client: writing the client config failed", "file", f.Name, "error", logErr(err))
 			failed = err
 			continue
 		}
@@ -873,14 +873,14 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, al
 	ln, err := net.Listen("tcp", want)
 	if err != nil {
 		if c.bindFailed[want] {
-			slog.Debug("mirror client: forwarder bind failed again", "addr", want, "error", err)
+			slog.Debug("mirror client: forwarder bind failed again", "addr", want, "error", logErr(err))
 			return nil
 		}
 		if c.bindFailed == nil {
 			c.bindFailed = map[string]bool{}
 		}
 		c.bindFailed[want] = true
-		slog.Warn("mirror client: forwarder bind failed; retrying", "addr", want, "error", err)
+		slog.Warn("mirror client: forwarder bind failed; retrying", "addr", want, "error", logErr(err))
 		return nil
 	}
 	if c.bindFailed[want] {
@@ -929,7 +929,7 @@ func (c *Client) serve(b *boundListener, ln net.Listener) {
 	if errors.Is(err, http.ErrServerClosed) {
 		return
 	}
-	slog.Warn("mirror client: forwarder listener stopped; retrying", "addr", b.addr, "error", err)
+	slog.Warn("mirror client: forwarder listener stopped; retrying", "addr", b.addr, "error", logErr(err))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.lo == b {
