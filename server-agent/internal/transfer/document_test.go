@@ -368,3 +368,26 @@ func TestMirrorSourceSpecSyncWire(t *testing.T) {
 		t.Fatalf("unknown field: %v", err)
 	}
 }
+
+// TestCopyJobSharedWire pins the wire names of a shared package and a
+// dependant's copy entry, exactly as the gateway sends them: the package's
+// shared flag, the entry's as_dependency flag and its dependencies by key and
+// digest.
+func TestCopyJobSharedWire(t *testing.T) {
+	raw := `{"job_id":"j","package":{"id":"p","kind":"binary","name":"cudart","version":"b1","variant":"cuda-12.4","shared":true,"files":[]},` +
+		`"as_dependency":true,"dependencies":[{"kind":"binary","category":"","name":"cudart","version":"b1","variant":"cuda-12.4","digest":"ab"}]}`
+	var c CopyJob
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	want := DependencyRef{Kind: "binary", Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: "ab"}
+	if !c.Package.Shared || !c.AsDependency || len(c.Dependencies) != 1 || c.Dependencies[0] != want {
+		t.Fatalf("decoded = %+v", c)
+	}
+	out, _ := json.Marshal(CopyJob{JobID: "j"})
+	for _, k := range []string{"as_dependency", "dependencies", "shared"} {
+		if strings.Contains(string(out), k) {
+			t.Fatalf("an unset %s travels: %s", k, out)
+		}
+	}
+}

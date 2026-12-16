@@ -5337,7 +5337,11 @@ const de = {
   errorCopyCollision:
     'Auf dem KI-Server liegt unter demselben Namen und derselben Version ein anderes Paket',
   errorInstallPackageInUse:
-    'Das Paket wird von einer Laufzeit-Instanz verwendet und bleibt erhalten',
+    'Das Paket wird von einer Laufzeit-Instanz verwendet oder ein anderes installiertes Paket hängt davon ab; es bleibt erhalten',
+  errorInstallDependencyMissing:
+    'Ein gemeinsames Paket, von dem dieses Paket abhängt, ist auf dem KI-Server nicht mehr installiert',
+  errorInstallDependenciesUnsupported:
+    'Gemeinsame Pakete und Abhängigkeiten werden in WSL-Zielen nicht unterstützt',
   errorInstallLedgerUnavailable:
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
   errorStorageInstalledPackagesUnsupported:
@@ -10530,7 +10534,12 @@ const en: PortalMessages = {
   storageCopyAction: 'Copy to AI server',
   errorCopyAlreadyPresent: 'The package is already present on the AI server',
   errorCopyCollision: 'The AI server holds a different package under the same name and version',
-  errorInstallPackageInUse: 'The package is used by a runtime instance and was kept',
+  errorInstallPackageInUse:
+    'The package is used by a runtime instance or another installed package depends on it, and was kept',
+  errorInstallDependencyMissing:
+    'A shared package this package depends on is no longer installed on the AI server',
+  errorInstallDependenciesUnsupported:
+    'Shared packages and dependencies are not supported on WSL targets',
   errorInstallLedgerUnavailable:
     "The AI server's install ledger is not readable; nothing was deleted",
   errorStorageInstalledPackagesUnsupported:

@@ -2171,6 +2171,7 @@ gets `403 storage.manage_forbidden`
 | 409 | `storage.agent_too_old` | An upload or Hugging Face import needs `storage_versions` (a variant, a model with an explicit version, a binary with a platform) and the storage server's agent does not declare it |
 | 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
 | job error | `archive.platform_conflict` | An upload's descriptor platform makes its key equal to another package's: the job fails and the package is removed from the storage server (not an HTTP status) |
+| job error | `install.dependency_missing`, `install.dependencies_unsupported` | A copy's shared dependency was deleted while it ran; a shared package or a dependant onto a WSL target, which the gateway already refuses. `install.dependency_pending` is no error: it is the `error_code` of a `queued` copy report while a dependency is not installed yet (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |
 | job error | `install.target_nested` | An install's final path on the AI server lies inside, or would contain, another recorded package's directory: the job fails and nothing is written (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |
 | job error | `storage.target_nested` | An upload's or import's model directory lies inside, or would contain, another catalogued model's directory on the storage server: the job fails and nothing is written (not an HTTP status) |
 | 409 | `storage.package_in_use` | `DELETE` of a shared package other packages still depend on |
@@ -2253,7 +2254,8 @@ Bodies:
   (`at` since when that result holds), and `state_changed` true when it failed or both digests are
   set and differ ([Storage Servers §20.5](../cross-cutting/storage-servers.md#205-re-verification-and-the-gateway-witness)). The `DELETE` answers a `delete_installed` job: no `source_server_id` or
   `package_id`, the server as `target_server_id`, `package` holding kind, category, name, version
-  and `install_job_id`; its failure codes include `install.package_in_use` and
+  and `install_job_id`; its failure codes include `install.package_in_use` (also: another
+  installed package depends on the shared package) and
   `install.ledger_unavailable`, and for a snapshot package `install.package_changed`.
 - **Upload** `POST .../uploads`: request `{kind, category, name, version, archive_format,
   files:[{rel_path, size, expected_sha256}]}`.
@@ -2380,7 +2382,7 @@ Session-or-bearer, scope **`system`** (role `system_admin` + step-up elevation) 
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport). Among its optional blocks, `installed_packages` (agent feature `runtime_installed_binaries`) is a delta of the agent's install ledger like `binaries`: absent is unchanged, `[]` is none, each entry `{job_id, package_id, kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target?, snapshot_digest?, verification?}`; the `install` block carries `allow_installed_binaries`, `platform`, `allow_scripts` and `targets` (agent 0.29.0: `[{target, platform, helper?, last_status?, allow_scripts?, total_bytes?, free_bytes?}]`, native first) ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion), [§20](../cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) |
+| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport). Among its optional blocks, `installed_packages` (agent feature `runtime_installed_binaries`) is a delta of the agent's install ledger like `binaries`: absent is unchanged, `[]` is none, each entry `{job_id, package_id, kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target?, snapshot_digest?, verification?, shared?, dependencies?}` (`dependencies` `[{kind, category, name, version, variant, digest}]`, agent 0.34.0); the `install` block carries `allow_installed_binaries`, `platform`, `allow_scripts` and `targets` (agent 0.29.0: `[{target, platform, helper?, last_status?, allow_scripts?, total_bytes?, free_bytes?}]`, native first) ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion), [§20](../cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) |
 | `/api/agent/v1/stream` | GET (WebSocket upgrade) | Persistent telemetry stream (WebSocket transport) + server-pushed doorbells (e.g. certificate updates) |
 | `/api/agent/v1/system-report` | POST | Ingest the static hardware inventory report (per GPU `vendor`, `vram_measurable`, `vulkan_ordinal`, and `vulkan_device_count` and `gpu_legacy_vendor`, from an agent with `gpu_vendor_identity`; a report that carries vendors also drives the legacy-vendor backfill (every report rewrites the empty-vendor rows present at that moment), which uses the agent's `gpu_legacy_vendor` as is and, without it, never moves the stored vendor down the NVIDIA, AMD, Apple order, [GPU vendors](#gpu-vendors-on-gpu-rows)) |
 | `/api/agent/v1/certificate` | GET | Fetch the agent's current mesh leaf certificate (cert modes `files`/`proxy`) |
@@ -2674,9 +2676,12 @@ repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`), `del
 (`{job_id, package_id}`) and `grants` (`{job_id, package_id, files, requester_addrs,
 secret_sha256, expires_at}`). A server that declared `storage_target` also gets
 `"target":{"copies":[{job_id, package, entries?, unpacked_bytes?, target?, source:{host, port, tls,
-server_name?}, secret, expires_at}], "deletes":[{job_id, install_job_id}]}` (the running
+server_name?}, secret, expires_at, dependencies?, as_dependency?}], "deletes":[{job_id, install_job_id}]}` (the running
 `delete_installed` jobs of the server; both arrays always present); a `package` is `{id, kind, category, name, version,
-archive_format, files:[{rel_path, size, sha256?}]}` and a copy's `target` is
+variant, platform, archive_format, files:[{rel_path, size, sha256?}], shared?}`, a copy's
+`dependencies` the shared packages its package depends on as `[{kind, category, name, version,
+variant, digest}]`, `as_dependency: true` marks a shared package's copy created only for a
+dependant (agent feature `storage_shared_packages`, [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) and a copy's `target` is
 `wsl:<distro>` for a WSL copy (absent natively; sent only to an agent declaring
 `install_wsl_targets`). A copy past its pull is delivered from its last good derivation, or
 without a source, so it no longer needs one. A failed derivation is a static

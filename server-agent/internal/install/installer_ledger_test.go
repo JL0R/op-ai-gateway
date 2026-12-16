@@ -122,6 +122,33 @@ func (l *fakeLedger) MarkDeleting(string) {}
 
 func (l *fakeLedger) ClearDeleting(string) {}
 
+func (l *fakeLedger) DependenciesInstalled(refs []DependencyRef) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, ref := range refs {
+		found := false
+		for _, r := range l.recs {
+			found = found || r.satisfies(ref)
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *fakeLedger) HasDependants(string) bool { return false }
+
+func (l *fakeLedger) ClearAsDependency(id string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r, ok := l.recs[id]; ok {
+		r.AsDependency = false
+		l.recs[id] = r
+	}
+	return nil
+}
+
 func (l *fakeLedger) Pending(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

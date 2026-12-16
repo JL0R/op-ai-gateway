@@ -453,3 +453,145 @@ func TestDeleteWSLPackageInUse(t *testing.T) {
 		t.Fatal("the package survived its delete")
 	}
 }
+
+// deleteReport applies one installed-package delete and waits for its
+// outcome (done or failed).
+func deleteReport(t *testing.T, in *Installer, id, installJob string) transfer.JobReport {
+	t.Helper()
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: id, InstallJobID: installJob}))
+	var r transfer.JobReport
+	waitFor(t, id+" outcome", func() bool {
+		var ok bool
+		r, ok = jobReport(in, id)
+		return ok && (r.Phase == transfer.PhaseDone || r.Phase == transfer.PhaseFailed)
+	})
+	return r
+}
+
+// TestDeleteSharedWithDependantRefused: a shared package with an installed
+// dependant is not deleted (install.package_in_use, nothing touched, the
+// mark cleared); once the dependant is gone it is.
+func TestDeleteSharedWithDependantRefused(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+
+	if r := deleteReport(t, in, "del-1", "j-sh"); r.Phase != transfer.PhaseFailed || r.ErrorCode != CodePackageInUse {
+		t.Fatalf("delete of a needed shared package = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the refused delete touched the shared package")
+	}
+	if !led.DependenciesInstalled([]DependencyRef{refOf(sh)}) {
+		t.Fatal("the refused delete left the deleting mark")
+	}
+	if r := deleteReport(t, in, "del-2", "j-dep"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok {
+		t.Fatal("an explicitly installed shared package was removed with its dependant")
+	}
+	if r := deleteReport(t, in, "del-3", "j-sh"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("delete of the unneeded shared package = %+v", r)
+	}
+	if exists(filepath.Join(e.bins, ".shared")) || !exists(e.bins) {
+		t.Fatal("the shared package's parents were not pruned up to the install dir")
+	}
+}
+
+// TestLastDependantRemovesAutoInstalledShared: a shared package installed
+// only as a dependency goes with its last dependant (files, parents and
+// record); one still needed, or not referenced at all, stays.
+func TestLastDependantRemovesAutoInstalledShared(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	unrelated := binaryRecordAt(t, e, "j-un", ".shared", "cudart", "b2")
+	unrelated.AsDependency = true
+	a := binaryRecordAt(t, e, "j-a", "llama", "b1")
+	b := binaryRecordAt(t, e, "j-b", "llama", "b2")
+	a.Dependencies = []DependencyRef{refOf(sh)}
+	b.Dependencies = []DependencyRef{refOf(sh)}
+	for _, r := range []Record{sh, unrelated, a, b} {
+		must(t, led.Add(r))
+	}
+	in := ledgerInstaller(t, e, led, nil)
+
+	if r := deleteReport(t, in, "del-a", "j-a"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("first dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the shared package went while a dependant remains")
+	}
+	if r := deleteReport(t, in, "del-b", "j-b"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("last dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); ok || exists(filepath.Join(e.bins, ".shared", "cudart", "b1")) {
+		t.Fatal("the auto-installed shared package survived its last dependant")
+	}
+	if _, ok := led.Committed("j-un"); !ok || !exists(filepath.Join(unrelated.Path, "lib.so")) {
+		t.Fatal("an unreferenced shared package was removed")
+	}
+}
+
+// TestExplicitlyInstalledSharedSurvivesDependantDelete: a shared package
+// installed on its own stays after its last dependant is deleted; an
+// explicit copy of a package installed as a dependency adopts that install
+// (done, at its path) and clears the mark, so it stays too.
+func TestExplicitlyInstalledSharedSurvivesDependantDelete(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+	if r := deleteReport(t, in, "del-1", "j-dep"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the explicitly installed shared package was removed")
+	}
+
+	t.Run("an explicit copy clears the mark", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		archive := tarGz(t)
+		src.set("job-s1", archive)
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		in := ledgerInstaller(t, e, led, nil)
+		first := sharedCopy(t, srv, "job-s1", archive)
+		first.AsDependency = true
+		in.Apply(docOf(first))
+		r1 := waitPhase(t, in, "job-s1", transfer.PhaseDone)
+		explicit := sharedCopy(t, srv, "job-s2", archive)
+		in.Apply(docOf(first, explicit))
+		r2 := waitPhase(t, in, "job-s2", transfer.PhaseDone)
+		if r2.Result == nil || r2.Result.Path != r1.Result.Path || len(r2.Result.Files) != len(r1.Result.Files) {
+			t.Fatalf("explicit copy = %+v", r2.Result)
+		}
+		if rec, ok := led.Committed("job-s1"); !ok || rec.AsDependency {
+			t.Fatalf("the adopted install = %+v (%v)", rec, ok)
+		}
+		if _, ok := led.Committed("job-s2"); ok {
+			t.Fatal("the explicit copy recorded a second install")
+		}
+		rec, _ := led.Committed("job-s1")
+		dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(rec)}
+		must(t, led.Add(dep))
+		if r := deleteReport(t, in, "del-2", "j-dep"); r.Phase != transfer.PhaseDone {
+			t.Fatalf("dependant delete = %+v", r)
+		}
+		if _, ok := led.Committed("job-s1"); !ok {
+			t.Fatal("the explicitly wanted shared package was removed with its dependant")
+		}
+	})
+}

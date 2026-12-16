@@ -263,6 +263,26 @@ type CopyJob struct {
 	// Target is where the package is installed: "" or "native" on this
 	// host, "wsl:<distro>" in one of its WSL install roots.
 	Target string `json:"target,omitempty"`
+	// Dependencies are the shared packages the package depends on, by key
+	// and digest (package ids are per storage server): the target admits
+	// the copy only once it holds a committed shared install with equal
+	// coordinates and digest for each.
+	Dependencies []DependencyRef `json:"dependencies,omitempty"`
+	// AsDependency marks the copy of a shared package the gateway created
+	// only because a dependant needs it: the target removes such a package
+	// again once its last dependant is deleted.
+	AsDependency bool `json:"as_dependency,omitempty"`
+}
+
+// DependencyRef names a shared package by its key and its package digest
+// (pkgfmt.PackageDigest over the package's manifest files).
+type DependencyRef struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // SourceEndpoint is where the storage server's listener is reached.
@@ -285,6 +305,9 @@ type PackageSpec struct {
 	Platform      string     `json:"platform"`
 	ArchiveFormat string     `json:"archive_format"`
 	Files         []FileSpec `json:"files"`
+	// Shared marks a shared package: a copy target installs it below the
+	// .shared directory of its install directory.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // FileSpec is one file of a package. SHA256 is empty until it is known.

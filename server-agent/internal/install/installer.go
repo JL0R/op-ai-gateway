@@ -79,6 +79,37 @@ type Record struct {
 	// snapshot itself is kept in a file beside the ledger; a committed record
 	// with a digest is verified against it instead of against Files.
 	SnapshotDigest string `json:",omitempty"`
+	// Shared marks a shared package, installed once below the .shared
+	// directory of its kind's install dir (native only) and kept while any
+	// record depends on it. A shared record has no Dependencies.
+	Shared bool `json:",omitempty"`
+	// AsDependency marks a shared record installed only because a dependant
+	// needed it (the copy entry's as_dependency): it is removed again once
+	// its last dependant is deleted. An explicit copy of the same package
+	// clears it.
+	AsDependency bool `json:",omitempty"`
+	// Dependencies are the shared packages this package depends on, by key
+	// and digest (the copy entry's dependencies; native only).
+	Dependencies []DependencyRef `json:",omitempty"`
+}
+
+// DependencyRef names a shared package by its key and package digest: a
+// record satisfies it when it is a native shared record with exactly these
+// coordinates and Digest (Record.satisfies).
+type DependencyRef struct {
+	Kind     string
+	Category string `json:",omitempty"`
+	Name     string
+	Version  string `json:",omitempty"`
+	Variant  string `json:",omitempty"`
+	Digest   string
+}
+
+// satisfies reports whether r is a native shared record with exactly ref's
+// coordinates and digest.
+func (r Record) satisfies(ref DependencyRef) bool {
+	return r.Shared && r.Target == "" && r.Kind == ref.Kind && r.Category == ref.Category && r.Name == ref.Name &&
+		r.Version == ref.Version && r.Variant == ref.Variant && r.Digest == ref.Digest
 }
 
 // PhaseScripting is the pending phase of a scripted install: the tree was
@@ -232,6 +263,15 @@ type PackageLedger interface {
 	// Subscribe returns a channel signalled when the committed set, a
 	// deleting mark or a snapshot record's verification state changes.
 	Subscribe() <-chan struct{}
+	// DependenciesInstalled reports whether every ref is satisfied by a
+	// committed record that is not marked deleting.
+	DependenciesInstalled(refs []DependencyRef) bool
+	// HasDependants reports whether another committed or pending record
+	// lists a dependency jobID's committed record satisfies.
+	HasDependants(jobID string) bool
+	// ClearAsDependency clears the AsDependency mark of jobID's committed
+	// record (absent, or not marked, is not an error).
+	ClearAsDependency(jobID string) error
 }
 
 var _ PackageLedger = (*Ledger)(nil)

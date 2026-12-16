@@ -107,7 +107,9 @@ that carry a version, a variant or a platform at paths of their own
 a copy of one onto an agent without it is `copy.agent_too_old`, and a legacy package stays
 deliverable to every agent exactly as before. `storage_content_store` (agent 0.34.0) states that
 the storage server keeps byte-identical files once, in a content store of hard links
-([§7](#7-the-storage-catalog), [ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)). The security model as a whole is summarized in
+([§7](#7-the-storage-catalog), [ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)). `storage_shared_packages` (agent 0.34.0) gates shared
+packages and their dependants on a copy target ([§7.1](#71-shared-packages),
+[§16.4](#164-the-target-pulls-verifies-and-installs)). The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
@@ -695,8 +697,11 @@ server carries the `storage` role and holds five arrays:
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
-expires_at, target?}` per running copy onto this server: `package` is `{id, kind, category,
-name, version, archive_format, files[]}` with the gateway manifest, `entries` and
+expires_at, target?, dependencies?, as_dependency?}` per running copy onto this server: `package` is `{id, kind, category,
+name, version, variant, platform, archive_format, files[], shared?}` with the gateway manifest
+(`shared: true` for a shared package, [§7.1](#71-shared-packages)), `dependencies` the shared
+packages it depends on by key and digest and `as_dependency: true` on a copy the gateway created
+only for a dependant ([§16.1](#161-creating-copies), [§16.4](#164-the-target-pulls-verifies-and-installs)), `entries` and
 `unpacked_bytes` (binary only) come from the job's snapshot, `source` is `{host, port,
 tls, server_name?}` and `secret` is the plaintext copy secret (the target needs it to
 authenticate; see the cache seal below). `target` is `wsl:<distro>` for a copy into a WSL install
@@ -1201,7 +1206,11 @@ snapshot. Its agent entry lists the dependencies as references by **key and dige
 (`dependencies: [{kind, category, name, version, variant, digest}]`, the digest being the
 package digest the install record carries): package ids are per storage server and mean nothing
 to the agent, and "installed" is judged by key and digest here as well. A shared package's entry
-carries `shared: true`. The
+carries `shared: true`, and the entry of a dependency job the request created carries
+`as_dependency: true` (kept in its snapshot, so a gateway restart keeps it): the agent removes
+such a shared package again with its last dependant ([§19](#19-installed-packages-and-their-deletion)).
+A shared package copied on its own, or one whose running copy a dependant waits for, carries no
+mark. The
 dependant is **not started** until every such job is `done`; when one ends `failed` or
 `cancelled` (or its record is gone) the dependant fails with `copy.dependency_failed`, in the
 release pass that every outcome, cancel and sweeper tick runs. A dependency that is not `ready` (or whose
@@ -1405,6 +1414,31 @@ descriptor, which limits what may start to its declared entry points (none, when
 none). A copy into a **WSL** target pulls and verifies exactly
 as above, natively, then streams into the distro through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
 
+**Shared packages and dependants** ([§7.1](#71-shared-packages); agent feature
+`storage_shared_packages`). A shared package (`package.shared`) installs **once**, natively,
+below `.shared/` of its kind's install directory with the same segment rules:
+`<install_binaries_dir>/.shared/<name>/<version>[/<variant>]/` or
+`<install_models_dir>/.shared/<category>/<name>[/<version>[/<variant>]]/`
+(`pkgfmt.ValidSegment` refuses a leading dot, so no package path can reach into `.shared`). Its
+record carries `Shared`, and `AsDependency` when the entry carried `as_dependency`. A shared
+copy whose final path already holds a committed shared record with the same key and digest
+(installed by an earlier job) reports `done` with that record instead of
+`install.target_exists`; an explicit copy (without `as_dependency`) clears the record's
+`AsDependency`, so it is then kept after its last dependant. A copy with `dependencies` is
+admitted at once (validation, final path, space) but **not started** while any reference lacks
+a committed shared record with equal kind, category, name, version, variant and digest that is
+not being deleted: it reports `queued` with `error_code` `install.dependency_pending` (a reason,
+never a failure; the gateway treats any non-terminal phase as progress) and starts as soon as the
+dependency commits. Under the install lock, right before its `Begin`, the dependencies are
+checked again: one deleted since the job started fails it `install.dependency_missing` with
+nothing installed. From its `Begin` on the pending record counts as a dependant, so a delete of
+the shared package refuses ([§19](#19-installed-packages-and-their-deletion)). The record keeps
+the references (`Dependencies`). Defensively the agent refuses what the gateway never sends: a
+shared package or a dependant into a WSL target (`install.dependencies_unsupported`), either
+without a ledger (`install.ledger_unavailable`), and an inconsistent entry (`as_dependency`
+without `shared`, a shared package with dependencies, more than 32, repeated or malformed
+references: `copy.invalid_job`).
+
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
 `installing`, `scripting` (a scripted package), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
 header timeout and `404 copy.grant_unknown` (the storage agent has not applied the grant yet,
@@ -1529,9 +1563,14 @@ the distro spelled as configured and the path a Linux path there; absent nativel
 (the package's `op-package.json`, whose entry points are then the only files that may start),
 `Phase` (on a pending record only: `scripting` while the tree is at its final path and the
 script runs or ran there) and `SnapshotDigest` (a scripted install's digest over its sealed
-tree). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
+tree). A shared-package install ([§16.4](#164-the-target-pulls-verifies-and-installs)) adds
+three more, native only: `Shared` (the package lies below `.shared/`), `AsDependency` (a shared
+record installed only for a dependant) and `Dependencies` (the references `{Kind, Category?,
+Name, Version?, Variant?, Digest}` a dependant was admitted against). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
 and `"version":2` otherwise, so an agent downgraded below 0.29.0 keeps reading a ledger that holds
-no install package; it reads both. A `Variant` adds no ledger version either: a ledger that holds a variant record cannot be read by an agent older than the one that introduced variants (the strict parse rejects the unknown field), so a downgrade after variant installs needs those packages deleted first. A binary's
+no install package; it reads both. A `Variant` adds no ledger version either: a ledger that holds a variant record cannot be read by an agent older than the one that introduced variants (the strict parse rejects the unknown field), so a downgrade after variant installs needs those packages deleted first. The shared-package
+fields are the same: an agent older than 0.34.0 fails on a ledger that holds one, so delete the
+shared packages and their dependants before downgrading. A binary's
 file is executable when its listing entry is ([§14](#14-archive-compatibility)) and, **on a
 Windows host**, also when its name ends in `.exe` (ASCII case-insensitive,
 `pkgfmt.HasExeSuffix`, the same rule `Permit` applies there, [§18](#18-installed-binaries-the-local-opt-in)):
@@ -1545,8 +1584,11 @@ directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Window
 temporary files are removed at open. A write that fails rolls the in-memory change back, so
 memory never runs ahead of the file. Every record (written or loaded) is validated: a job id,
 an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>[/<variant>]`
-or `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]`, and the same under the configured WSL root of its
-distro for a WSL record), at least one file,
+or `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]`, the same below `.shared/` for a
+shared record and only for one, and the same under the configured WSL root of its
+distro for a WSL record), the shared fields only on a native record, `AsDependency` only on a
+shared one, no dependencies on a shared record and at most 32 distinct, well-formed references
+(a lowercase hex digest, the segments the agent accepts for the kind), at least one file,
 each relative path local, clean and unique, a lowercase hex SHA-256, a size of at least 0, the
 executable flag on binaries only; a second record with the same job id or path is a conflict.
 
@@ -1722,11 +1764,14 @@ the portal shows ([§19](#19-installed-packages-and-their-deletion)).
 `installed_packages`, a delta like `binaries`: absent means unchanged, `[]` means none, and the
 list is sent on the first sample after start, after every ledger change (compared by hash), and
 again on every reconnect and on the system-report cadence. An entry is `{job_id, package_id,
-kind, category?, name, version?, digest, path, files, bytes, installed_at, target,
-snapshot_digest?, verification?}`, `files` being the count and `bytes` the sum of the sizes;
+kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target,
+snapshot_digest?, verification?, shared?, dependencies?}`, `files` being the count and `bytes` the sum of the sizes;
 `target` is `native` or `wsl:<distro>` (a WSL package's `path` is a Linux path inside the
 distro), and a snapshot package carries the witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots): the digest recomputed from its
-tree once it was checked, and `verification` `{state, class?, at}`. Pending records are never listed; a record that is being
+tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
+`shared: true` and a dependant its `dependencies` as `[{kind, category, name, version, variant,
+digest}]` (agent 0.34.0, both omitted when unset; the gateway's ingest ignores them for now).
+Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
 invalid category or kind, a digest or a non-empty `snapshot_digest` that is not 64 lowercase hex
@@ -1788,7 +1833,10 @@ with `install.target_exists`.
    turn of the runtime's event loop and the question is answered on that loop, so a start either
    happened before the answer (it is in the list) or comes after the mark (it is refused). A
    match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
-   `install.package_in_use`; nothing is touched.
+   `install.package_in_use`; nothing is touched. A **shared** package that another committed or
+   pending record depends on (by key and digest) is refused the same way before the runtime is
+   asked: a dependant's `Begin` happens under the same install lock, after its dependencies were
+   checked again, so no dependant can appear between this check and the removal.
 3. Otherwise the agent recomputes the package path from the record's validated segments and
    requires it to equal the recorded path exactly (a mismatch is `copy.invalid_job`). Through the
    install directory's `os.Root`, every component of the package path must be present under its
@@ -1807,6 +1855,17 @@ with `install.target_exists`.
    `copy.io_failed`, clears the mark and **keeps the record**, so the delete can run again.
 4. The ledger record is removed **last** (which clears the mark); a failure there is
    `install.record_failed` with the files gone, and a re-run is idempotent. Then `done`.
+5. Still under the install lock, every shared package the deleted package depended on that was
+   installed **only as a dependency** (`AsDependency`) and now has no dependant left, committed or
+   pending, is deleted the same way (steps 2 to 4, with the same in-use check). A failure there is
+   logged with the shared package's install job id and code, leaves it installed and listed (an
+   operator deletes it later) and never fails the dependant's delete. A shared package installed
+   on its own, or whose `AsDependency` an explicit copy cleared, stays. An auto-installed shared
+   package whose dependant never installed (its copy failed) has no dependant to trigger this and
+   stays until it is deleted.
+
+A shared package lies below `.shared/`; its delete prunes the empty parents up to and including
+`.shared` itself (never the install directory).
 
 Setting and clearing the mark wake the binary inventory, so after a refused delete it lists the
 package's binaries as verified again at once rather than at its next periodic scan.
@@ -2261,7 +2320,10 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.target_nested` | job error (target) | The final path lies inside, or would contain, another recorded package's directory ([§16.4](#164-the-target-pulls-verifies-and-installs)); nothing is written |
 | `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
-| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted or WSL copy) | A running instance uses a binary of the package (model files are not checked, [§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted, WSL or shared copy and a dependant) | A running instance uses a binary of the package (model files are not checked), or another installed package depends on the shared package ([§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.dependency_pending` | `error_code` of a `queued` copy report (target), never a failure | A shared package the copy depends on is not installed yet; the copy starts once it is ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on was deleted while it ran; checked under the install lock right before the record is begun, nothing is installed ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `install.dependencies_unsupported` | job error (target, WSL copy) | A shared package or a dependant into a WSL target, which the gateway already refuses with `copy.dependencies_unsupported` ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.scripts_not_allowed`, `install.platform_mismatch`, `install.script_root_refused` | job error (target, copy) | The script opt-in is off (or scripts never run here, natively on Windows); the descriptor's platform is not the target's; the agent runs as uid 0, or `runtime_wsl_user` is refused ([§20.2](#202-the-scripted-install-natively)) |
 | `install.script_failed`, `install.script_timeout`, `install.script_interrupted`, `install.entrypoint_missing`, `install.snapshot_too_large` | job error (target, copy) | The script failed to start, exited non-zero or left a special file; it ran past `install_script_timeout`; the agent crashed while it ran; an entry point is not an executable regular file of the result; more than 200,000 entries |

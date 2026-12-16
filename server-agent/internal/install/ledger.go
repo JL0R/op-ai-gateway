@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -703,7 +704,27 @@ func (l *Ledger) validate(r Record, pending bool) error {
 	if err := validateV2Fields(r, pending); err != nil {
 		return err
 	}
+	if err := validateSharedFields(r); err != nil {
+		return err
+	}
 	return l.validateFiles(r)
+}
+
+// validateSharedFields checks Shared, AsDependency and Dependencies: all of
+// them only on a native record, AsDependency only on a shared record, no
+// dependencies on a shared record, and at most MaxDependencies well-formed,
+// distinct references (validDependencyRef).
+func validateSharedFields(r Record) error {
+	if !r.Shared && !r.AsDependency && len(r.Dependencies) == 0 {
+		return nil
+	}
+	if r.Target != "" || (r.AsDependency && !r.Shared) || (r.Shared && len(r.Dependencies) > 0) {
+		return ErrLedgerRecordInvalid
+	}
+	if !validDependencyRefs(r.Dependencies) {
+		return ErrLedgerRecordInvalid
+	}
+	return nil
 }
 
 // validatePlace checks the record's path against its target: natively a
@@ -719,7 +740,16 @@ func (l *Ledger) validatePlace(r Record) error {
 		}
 		// ASCII folding keeps byte lengths, so the remainder is a plain slice.
 		rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
-		if !validInstallShape(r.Kind, strings.Split(rel, string(filepath.Separator))) {
+		segs := strings.Split(rel, string(filepath.Separator))
+		if r.Shared {
+			// A shared package lies below .shared, which no package
+			// segment can name (ValidSegment refuses a leading dot).
+			if len(segs) < 2 || segs[0] != sharedDir {
+				return ErrLedgerRecordInvalid
+			}
+			segs = segs[1:]
+		}
+		if !validInstallShape(r.Kind, segs) {
 			return ErrLedgerRecordInvalid
 		}
 		return nil
@@ -841,6 +871,7 @@ func validRecordFiles(kind string, files []RecordFile, fold bool) bool {
 
 func cloneRecord(r Record) Record {
 	r.Files = append([]RecordFile(nil), r.Files...)
+	r.Dependencies = append([]DependencyRef(nil), r.Dependencies...)
 	if r.Descriptor != nil {
 		d := *r.Descriptor
 		d.Entrypoints = append([]string(nil), d.Entrypoints...)
@@ -1528,6 +1559,75 @@ func (l *Ledger) ClearDeleting(jobID string) {
 	}
 	delete(l.deleting, jobID)
 	l.notify()
+}
+
+// DependenciesInstalled reports whether every ref is satisfied by a
+// committed record (Record.satisfies: a native shared record with exactly
+// its key and digest) that is not marked deleting. A dependant is admitted
+// only while this holds; nil refs are always installed.
+func (l *Ledger) DependenciesInstalled(refs []DependencyRef) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, ref := range refs {
+		if !l.satisfiedLocked(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// satisfiedLocked reports whether a committed record not marked deleting
+// satisfies ref. Caller holds mu.
+func (l *Ledger) satisfiedLocked(ref DependencyRef) bool {
+	for _, r := range l.records {
+		if _, deleting := l.deleting[r.JobID]; !deleting && r.satisfies(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDependants reports whether jobID's committed record is a shared record
+// that another committed or pending record (one being deleted included)
+// lists as a dependency. A pending dependant counts: its install already
+// passed the dependency check and may commit any moment.
+func (l *Ledger) HasDependants(jobID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i := slices.IndexFunc(l.records, func(r Record) bool { return r.JobID == jobID })
+	if i < 0 || !l.records[i].Shared {
+		return false
+	}
+	sh := l.records[i]
+	for _, set := range [][]Record{l.records, l.pending} {
+		for _, o := range set {
+			if o.JobID != jobID && slices.ContainsFunc(o.Dependencies, sh.satisfies) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ClearAsDependency clears the AsDependency mark of jobID's committed record,
+// persisted (an explicit copy of a package installed as a dependency: it is
+// now wanted on its own). Absent, or not marked, is not an error and writes
+// nothing.
+func (l *Ledger) ClearAsDependency(jobID string) error {
+	l.mu.Lock()
+	marked := slices.ContainsFunc(l.records, func(r Record) bool { return r.JobID == jobID && r.AsDependency })
+	l.mu.Unlock()
+	if !marked {
+		return nil
+	}
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+		for i := range rs {
+			if rs[i].JobID == jobID {
+				rs[i].AsDependency = false
+			}
+		}
+		return rs, ps, nil
+	})
 }
 
 // Records returns a copy of the committed records, native and WSL (Target

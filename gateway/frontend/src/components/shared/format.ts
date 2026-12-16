@@ -122,6 +122,8 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'install.no_space': 'errorInstallNoSpace',
   'install.space_unknown': 'errorInstallSpaceUnknown',
   'install.package_in_use': 'errorInstallPackageInUse',
+  'install.dependency_missing': 'errorInstallDependencyMissing',
+  'install.dependencies_unsupported': 'errorInstallDependenciesUnsupported',
   'install.ledger_unavailable': 'errorInstallLedgerUnavailable',
   'storage.installed_packages_unsupported': 'errorStorageInstalledPackagesUnsupported',
   'storage.installed_package_not_found': 'errorStorageInstalledPackageNotFound',

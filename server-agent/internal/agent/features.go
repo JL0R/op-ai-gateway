@@ -610,6 +610,18 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureStorageContentStore, Since: sinceStorageVersions},
+	// storage_shared_packages: this agent installs a shared package (the
+	// copy entry's package.shared) once, below the .shared directory of its
+	// install directory, admits a package with dependencies (the entry's
+	// dependencies, by key and digest) only once each is installed, refuses
+	// deleting a shared package another installed package depends on and
+	// removes one installed only as a dependency (as_dependency) with its
+	// last dependant; its installed-package inventory carries shared and
+	// dependencies. The gateway delivers a shared package or a dependant
+	// only to an agent declaring this name (copy.agent_too_old otherwise).
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureSharedPackages, Since: sinceStorageVersions},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -619,6 +631,10 @@ const FeatureStorageVersions = "storage_versions"
 // FeatureStorageContentStore names the storage_content_store feature (see
 // its registry entry): the storage server's per-directory content store.
 const FeatureStorageContentStore = "storage_content_store"
+
+// FeatureSharedPackages names the storage_shared_packages feature (see its
+// registry entry): shared packages and dependencies on a copy target.
+const FeatureSharedPackages = "storage_shared_packages"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.

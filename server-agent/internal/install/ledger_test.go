@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -2561,4 +2562,167 @@ func TestRemoveAndReAddDuringCheck(t *testing.T) {
 	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
 		t.Fatalf("a check that began before Remove + Add stored a result: %v", err)
 	}
+}
+
+// binaryRecordAt writes a binary package (one library) at <bins>/<segs...>
+// and returns its record: a path below .shared makes a shared record, and
+// name, version and variant are the remaining segments.
+func binaryRecordAt(t *testing.T, e ledgerEnv, job string, segs ...string) Record {
+	t.Helper()
+	dir := filepath.Join(append([]string{e.bins}, segs...)...)
+	must(t, os.MkdirAll(dir, 0o755))
+	data := []byte("lib-bytes-" + job)
+	must(t, os.WriteFile(filepath.Join(dir, "lib.so"), data, 0o644))
+	r := Record{
+		JobID: job, PackageID: "p-" + job, Kind: pkgfmt.KindBinary, Path: dir, InstalledAt: time.Unix(1000, 0).UTC(),
+		Digest: shaHex([]byte("digest-" + job)),
+		Files:  []RecordFile{{RelPath: "lib.so", Size: int64(len(data)), SHA256: shaHex(data)}},
+	}
+	rest := segs
+	if segs[0] == ".shared" {
+		r.Shared, rest = true, segs[1:]
+	}
+	r.Name, r.Version = rest[0], rest[1]
+	if len(rest) > 2 {
+		r.Variant = rest[2]
+	}
+	return r
+}
+
+// refOf is the dependency reference a shared record satisfies.
+func refOf(r Record) DependencyRef {
+	return DependencyRef{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}
+}
+
+// TestLedgerSharedRecords: a shared record below .shared and a dependant
+// persist their fields; a dependency is installed only while a committed
+// shared record with equal key and digest exists and is not being deleted;
+// committed and pending dependants count; the AsDependency mark clears
+// persistently.
+func TestLedgerSharedRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	must(t, led.Add(sh))
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(dep))
+
+	re := e.open(t)
+	if got, ok := re.Committed("j-sh"); !ok || !got.Shared || !got.AsDependency || len(got.Dependencies) != 0 {
+		t.Fatalf("reloaded shared record = %+v (%v)", got, ok)
+	}
+	if got, ok := re.Committed("j-dep"); !ok || got.Shared || !reflect.DeepEqual(got.Dependencies, dep.Dependencies) {
+		t.Fatalf("reloaded dependant = %+v (%v)", got, ok)
+	}
+
+	if !led.DependenciesInstalled([]DependencyRef{refOf(sh)}) || !led.DependenciesInstalled(nil) {
+		t.Fatal("the installed shared record does not satisfy its reference")
+	}
+	other := refOf(sh)
+	other.Digest = shaHex([]byte("another content"))
+	if led.DependenciesInstalled([]DependencyRef{refOf(sh), other}) {
+		t.Fatal("a reference with another digest counted as installed")
+	}
+	led.MarkDeleting("j-sh")
+	if led.DependenciesInstalled([]DependencyRef{refOf(sh)}) {
+		t.Fatal("a shared record being deleted counted as installed")
+	}
+	led.ClearDeleting("j-sh")
+
+	if !led.HasDependants("j-sh") || led.HasDependants("j-dep") || led.HasDependants("j-none") {
+		t.Fatal("dependants misjudged")
+	}
+	must(t, led.ClearAsDependency("j-sh"))
+	if got, _ := e.open(t).Committed("j-sh"); got.AsDependency || !got.Shared {
+		t.Fatalf("after ClearAsDependency = %+v", got)
+	}
+
+	must(t, led.Remove("j-dep"))
+	if led.HasDependants("j-sh") {
+		t.Fatal("a removed dependant still counts")
+	}
+	must(t, led.Begin(dep))
+	if !led.HasDependants("j-sh") {
+		t.Fatal("a pending dependant does not count")
+	}
+}
+
+// TestLedgerRefusesInvalidSharedRecords: the shared fields must fit the
+// record's place and each other.
+func TestLedgerRefusesInvalidSharedRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	good := binaryRecordAt(t, e, "j-good", ".shared", "cudart", "b1")
+	bad := []struct {
+		name string
+		rec  func() Record
+	}{
+		{"shared outside .shared", func() Record {
+			r := binaryRecordAt(t, e, "j-1", "cudart", "b1")
+			r.Shared = true
+			return r
+		}},
+		{"not shared below .shared", func() Record {
+			r := binaryRecordAt(t, e, "j-2", ".shared", "cudart", "b2")
+			r.Shared = false
+			return r
+		}},
+		{"as dependency without shared", func() Record {
+			r := binaryRecordAt(t, e, "j-3", "llama", "b3")
+			r.AsDependency = true
+			return r
+		}},
+		{"shared with dependencies", func() Record {
+			r := binaryRecordAt(t, e, "j-4", ".shared", "cudart", "b4")
+			r.Dependencies = []DependencyRef{refOf(good)}
+			return r
+		}},
+		{"malformed reference", func() Record {
+			r := binaryRecordAt(t, e, "j-5", "llama", "b5")
+			ref := refOf(good)
+			ref.Digest = "d"
+			r.Dependencies = []DependencyRef{ref}
+			return r
+		}},
+		{"duplicate reference", func() Record {
+			r := binaryRecordAt(t, e, "j-6", "llama", "b6")
+			r.Dependencies = []DependencyRef{refOf(good), refOf(good)}
+			return r
+		}},
+		{"model variant reference without a version", func() Record {
+			r := binaryRecordAt(t, e, "j-7", "llama", "b7")
+			r.Dependencies = []DependencyRef{{Kind: pkgfmt.KindModel, Category: "chat", Name: "mmproj", Variant: "f16", Digest: good.Digest}}
+			return r
+		}},
+	}
+	for _, c := range bad {
+		if err := led.Add(c.rec()); !errors.Is(err, ErrLedgerRecordInvalid) {
+			t.Errorf("%s: Add = %v, want ErrLedgerRecordInvalid", c.name, err)
+		}
+	}
+	must(t, led.Add(good))
+
+	t.Run("no shared fields in a WSL record", func(t *testing.T) {
+		const root = "/srv/ai"
+		wl := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models, WSLRoots: map[string]string{testDistro: root}}, t.Logf)
+		r := Record{
+			JobID: "j-w", PackageID: "p", Kind: pkgfmt.KindBinary, Name: "llama", Version: "b1", Digest: good.Digest,
+			Path: path.Join(root, "binaries", "llama", "b1"), Target: "wsl:" + testDistro,
+			Files: good.Files, InstalledAt: time.Unix(1000, 0).UTC(),
+		}
+		for name, mod := range map[string]func(*Record){
+			"shared":        func(r *Record) { r.Shared = true },
+			"as dependency": func(r *Record) { r.Shared, r.AsDependency = true, true },
+			"dependencies":  func(r *Record) { r.Dependencies = []DependencyRef{refOf(good)} },
+		} {
+			c := r
+			mod(&c)
+			if err := wl.Add(c); !errors.Is(err, ErrLedgerRecordInvalid) {
+				t.Errorf("%s: Add = %v, want ErrLedgerRecordInvalid", name, err)
+			}
+		}
+		must(t, wl.Add(r))
+	})
 }

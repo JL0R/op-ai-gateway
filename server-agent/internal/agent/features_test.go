@@ -1086,3 +1086,19 @@ func TestStorageContentStoreFeature(t *testing.T) {
 		t.Error("not declared without a mirror role")
 	}
 }
+
+// TestSharedPackagesFeature pins storage_shared_packages: its wire literal
+// (the gateway's AgentFeatureSharedPackages), its Since (0.34.0) and that it
+// is declared unconditionally.
+func TestSharedPackagesFeature(t *testing.T) {
+	if FeatureSharedPackages != "storage_shared_packages" {
+		t.Fatalf("FeatureSharedPackages = %q", FeatureSharedPackages)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureSharedPackages })
+	if i < 0 || Features[i].Since != "0.34.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false), FeatureSharedPackages) {
+		t.Error("not declared without a mirror role")
+	}
+}

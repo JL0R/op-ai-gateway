@@ -434,8 +434,14 @@ func (in *Installer) moveLocked(ctx context.Context, st *jobState, tree string, 
 	} else if exists {
 		return nil, "", &Error{Code: CodeTargetExists}
 	}
+	if !in.depsReady(st) {
+		// A shared package it depends on was deleted since the job started;
+		// under installMu no delete runs now, and a delete of a shared
+		// package counts this job's pending record from Begin on.
+		return nil, "", &Error{Code: CodeDependencyMissing}
+	}
 	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
-	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel), keep: nativeKeep(st.kind)}
+	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel), keep: nativeKeep(st.kind, st.job.spec.Package.Shared)}
 	if err := in.beginRecord(st, abs, files, desc, phase); err != nil {
 		return nil, "", err
 	}
@@ -575,16 +581,13 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, d
 		return nil
 	}
 	j := st.job
-	digests := make([]pkgfmt.FileDigest, len(j.spec.Package.Files))
-	for i, f := range j.spec.Package.Files {
-		digests[i] = pkgfmt.FileDigest{RelPath: f.RelPath, SHA256: f.SHA256}
-	}
 	pkg := j.spec.Package
 	rec := Record{
 		JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
-		Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant, Digest: pkgfmt.PackageDigest(digests),
+		Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant, Digest: manifestDigest(pkg.Files),
 		Path: abs, Files: files, InstalledAt: in.opts.Now(),
 		Descriptor: desc, Phase: phase,
+		Shared: pkg.Shared, AsDependency: pkg.Shared && j.spec.AsDependency, Dependencies: st.deps,
 	}
 	if st.wsl != nil {
 		rec.Target = wslTargetName(st.wsl)

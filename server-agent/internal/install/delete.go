@@ -95,6 +95,9 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 	if ok && in.deletes[st.id] == st {
 		st.terminal = &rep
 	}
+	// A refused delete cleared a deleting mark: a copy that waits for that
+	// shared package may start now.
+	in.scheduleLocked()
 }
 
 // runDelete removes the installed package the ledger records under the
@@ -108,7 +111,9 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //  2. the record is marked deleting: from here on the ledger answers
 //     "not installed" for its binaries, so the runtime's Permit refuses a
 //     start from the package and the inventory does not probe it;
-//  3. the runtime is asked which binaries are in use (BinariesInUse). Permit
+//  3. a shared record that another committed or pending record depends on
+//     is refused install.package_in_use, the mark cleared. Then the
+//     runtime is asked which binaries are in use (BinariesInUse). Permit
 //     and the exec of a start run in one turn of its event loop, and the
 //     query is answered on that loop, so every start either ran before the
 //     answer (and is in it) or comes after the mark (and is refused). Any
@@ -122,6 +127,11 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //     record (last, so a failure leaves it deletable again; Remove clears the
 //     mark, a failure clears it here); done. A snapshot record follows its
 //     snapshot instead (removeSnapshotIn).
+//
+// After a successful delete, every shared record the package depended on
+// that was installed only as a dependency and has no dependant left is
+// deleted the same way (removeUnneededShared); a failure there is logged
+// and never fails this delete.
 //
 // A foreign file in the package survives, and with it every directory up to
 // the package path. For a snapshot record that fails the delete with
@@ -163,28 +173,47 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if !ok {
 		return done, true
 	}
-	led.MarkDeleting(st.installJobID)
+	if err := in.deleteLocked(rec); err != nil {
+		return failedReport(st.id, err), true
+	}
+	in.removeUnneededShared(rec)
+	return done, true
+}
+
+// deleteLocked runs steps 2 to 4 of runDelete for the native committed
+// record rec, under installMu: mark it deleting; refuse a shared record that
+// a committed or pending record depends on, and a package a running instance
+// uses (install.package_in_use, the mark cleared); remove its files and
+// directories, then its record. Any failure clears the mark and keeps the
+// record.
+func (in *Installer) deleteLocked(rec Record) error {
+	led := in.opts.Ledger
+	led.MarkDeleting(rec.JobID)
+	if rec.Shared && led.HasDependants(rec.JobID) {
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodePackageInUse, Err: errors.New("another installed package depends on the shared package")}
+	}
 	var inUse []string
 	if f := in.opts.BinariesInUse; f != nil {
 		inUse = f()
 	}
 	var snap []SnapshotEntry
 	if rec.SnapshotDigest != "" {
-		snap, _ = led.Snapshot(st.installJobID)
+		snap, _ = led.Snapshot(rec.JobID)
 	}
 	if packageInUse(rec, snap, inUse) {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodePackageInUse}
 	}
 	if err := in.removePackage(rec); err != nil {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, err), true
+		led.ClearDeleting(rec.JobID)
+		return err
 	}
-	if err := led.Remove(st.installJobID); err != nil {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}), true
+	if err := led.Remove(rec.JobID); err != nil {
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}
 	}
-	return done, true
+	return nil
 }
 
 // packageInUse reports whether a binary in inUse belongs to rec: any path
@@ -358,9 +387,9 @@ func (in *Installer) removePackage(rec Record) error {
 		return err
 	}
 	if rec.SnapshotDigest != "" {
-		return removeSnapshotIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind), snap, in.beforePackageOpen)
+		return removeSnapshotIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind, rec.Shared), snap, in.beforePackageOpen)
 	}
-	return removeArchiveIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind), rec.Files, in.beforePackageOpen)
+	return removeArchiveIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind, rec.Shared), rec.Files, in.beforePackageOpen)
 }
 
 // RemoveArchivePackage removes the package at rel (slash-separated) inside
@@ -377,9 +406,11 @@ func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
 }
 
 // nativeKeep is the number of leading segments of a native package path that
-// belong to the install layout and are never pruned: the model category.
-func nativeKeep(kind string) int {
-	if kind == pkgfmt.KindModel {
+// belong to the install layout and are never pruned: the model category. A
+// shared package keeps none: its parents below .shared, and .shared itself,
+// go once empty (the install dir itself is never pruned).
+func nativeKeep(kind string, shared bool) int {
+	if kind == pkgfmt.KindModel && !shared {
 		return 1
 	}
 	return 0
