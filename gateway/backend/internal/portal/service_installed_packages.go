@@ -5,14 +5,11 @@ package portal
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -37,18 +34,7 @@ var (
 // gateway's file list of the catalog package; for a binary that is the archive
 // file, for a model its files.
 func catalogPackageDigest(files []routing.StoragePackageFile) string {
-	sorted := slices.Clone(files)
-	slices.SortStableFunc(sorted, func(a, b routing.StoragePackageFile) int {
-		if c := strings.Compare(a.RelPath, b.RelPath); c != 0 {
-			return c
-		}
-		return strings.Compare(a.SHA256, b.SHA256)
-	})
-	h := sha256.New()
-	for _, f := range sorted {
-		h.Write([]byte(f.RelPath + "\x00" + f.SHA256 + "\n"))
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return routing.StoragePackageDigest(files)
 }
 
 // installedDeclared reports whether the agent of serverID declares
@@ -64,7 +50,9 @@ func (s *Service) installedDeclared(serverID string) bool {
 // pkg for a target that declares runtime_installed_binaries: a row of that
 // target with the same kind, category, name, version and variant and an equal digest is
 // CopyReasonAlreadyPresent, with a different digest CopyReasonCollision,
-// otherwise "". An equal row that is a shared package the agent installed
+// unless that row was installed from this same catalog package and its digest
+// is one the package had earlier (its content history): that is
+// CopyReasonInstalledEarlier. Otherwise "". An equal row that is a shared package the agent installed
 // only as a dependency is no refusal but keep (true): an explicit copy of it
 // is eligible and keeps it installed (copyVerdict); a row installed on
 // its own wins over it. A row of another target never counts: a package installed
@@ -82,6 +70,7 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 		return "", false, err
 	}
 	digest := catalogPackageDigest(pkg.Files)
+	var history map[string]struct{} // the package's content history, read on first need
 	for _, r := range rows {
 		// A shared package installs below .shared and a plain one does
 		// not: a row of the other sharedness is another place, never
@@ -92,18 +81,46 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 			continue
 		}
 		switch {
-		case r.Digest != digest:
-			reason = CopyReasonCollision
-		case r.Shared && r.AsDependency:
+		case r.Digest == digest && r.Shared && r.AsDependency:
 			keep = true
-		default:
+		case r.Digest == digest:
 			return CopyReasonAlreadyPresent, false, nil
+		case reason != CopyReasonCollision:
+			if r.PackageID == pkg.ID && history == nil {
+				if history, err = s.contentHistory(ctx, pkg.ID); err != nil {
+					return "", false, err
+				}
+			}
+			reason = otherDigestReason(r, pkg.ID, history)
 		}
 	}
 	if keep {
 		return "", true, nil
 	}
 	return reason, false, nil
+}
+
+// otherDigestReason judges an installed row at the package's coordinates with
+// another digest: installed earlier when the row came from this very catalog
+// package and its digest is one the package had (history), else a collision.
+func otherDigestReason(r routing.InstalledPackage, packageID string, history map[string]struct{}) string {
+	if _, ok := history[r.Digest]; ok && r.PackageID == packageID {
+		return CopyReasonInstalledEarlier
+	}
+	return CopyReasonCollision
+}
+
+// contentHistory is the set of content digests the catalog package had.
+func (s *Service) contentHistory(ctx context.Context, packageID string) (map[string]struct{}, error) {
+	digests, err := s.routes.StoragePackageContentDigests(ctx, packageID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(digests))
+	for _, d := range digests {
+		out[d] = struct{}{}
+	}
+	return out, nil
 }
 
 // InstalledPackageDTO is one package installed on an AI server, as its agent

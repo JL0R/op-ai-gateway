@@ -45,6 +45,7 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStoragePackageBusy, status: http.StatusConflict, code: "storage.package_busy", msg: "the package is being changed; try again once that is finished"},
 	{err: routing.ErrStoragePackageHasDependants, status: http.StatusConflict, code: "storage.package_in_use", msg: "other packages still depend on this shared package; remove the dependency first"},
 	{err: portal.ErrStorageInvalidDependency, status: http.StatusBadRequest, code: "storage.invalid_dependency", msgFn: storageInvalidDependencyMsg},
+	{err: portal.ErrStorageCompareInvalid, status: http.StatusBadRequest, code: "storage.compare_invalid", msgFn: storageCompareInvalidMsg},
 	{err: routing.ErrStoragePackageNotFound, status: http.StatusNotFound, code: "storage.package_not_found", msg: "package not found"},
 	{err: routing.ErrStorageJobFinished, status: http.StatusConflict, code: "storage.job_finished", msg: "the job has already finished"},
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
@@ -82,6 +83,11 @@ func storageInvalidDependencyMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageInvalidDependency.Error()+": ")
 }
 
+// storageCompareInvalidMsg is the reason wrapped in an ErrStorageCompareInvalid.
+func storageCompareInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageCompareInvalid.Error()+": ")
+}
+
 // storageHFImportInvalidMsg is the validation detail wrapped in an
 // ErrStorageHFImportInvalid.
 func storageHFImportInvalidMsg(err error) string {
@@ -105,7 +111,8 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../uploads/{job}/files/{index}?offset=N, and the Hugging Face routes POST
 // .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
 // copy routes GET .../packages/{pkg}/copy-targets and POST
-// .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies.
+// .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies, and POST
+// .../compare.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -134,6 +141,8 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		s.handleStorageCopyTargets(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
 		s.handleStorageCopies(w, r, token, serverID, parts[2])
+	case len(parts) == 2 && parts[1] == "compare":
+		s.handleStorageCompare(w, r, token, serverID)
 	case len(parts) == 2 && parts[1] == "mirror":
 		s.handleStorageMirror(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "mirror" && parts[2] == "cache-deletes":
@@ -201,6 +210,29 @@ func (s *Server) handleStoragePackageDependencies(w http.ResponseWriter, r *http
 		return
 	}
 	dto, err := s.Portal.SetStoragePackageDependencies(r.Context(), token, serverID, pkg, req.Dependencies)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// storageCompareRequest is the body of POST .../compare: the package ids to
+// compare.
+type storageCompareRequest struct {
+	PackageIDs []string `json:"package_ids"`
+}
+
+// handleStorageCompare serves POST .../compare (a read: the catalog gate).
+func (s *Server) handleStorageCompare(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req storageCompareRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	dto, err := s.Portal.CompareStoragePackages(r.Context(), token, serverID, req.PackageIDs)
 	if err != nil {
 		writePortalStorageError(w, err, codeStorageCatalogFailed)
 		return

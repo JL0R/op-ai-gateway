@@ -5,6 +5,8 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -201,6 +203,26 @@ func CheckStorageDep(pkg, dep StoragePackage) error {
 	return nil
 }
 
+// StoragePackageDigest is the digest of a package's file list, identical to
+// the agent's pkgfmt.PackageDigest: hex SHA-256 over rel_path + NUL + sha256 +
+// LF for every file, sorted by rel_path (ties by SHA-256). The agent records it
+// for an installed package, and the content history of a catalog package keeps
+// one per content it had.
+func StoragePackageDigest(files []StoragePackageFile) string {
+	sorted := slices.Clone(files)
+	slices.SortStableFunc(sorted, func(a, b StoragePackageFile) int {
+		if c := strings.Compare(a.RelPath, b.RelPath); c != 0 {
+			return c
+		}
+		return strings.Compare(a.SHA256, b.SHA256)
+	})
+	h := sha256.New()
+	for _, f := range sorted {
+		h.Write([]byte(f.RelPath + "\x00" + f.SHA256 + "\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // StorageJob is a persisted storage job. PackageSnapshot is the package's JSON
 // at job creation so the history survives package deletion (PackageID has no
 // foreign key). SecretSealed is cleared when the job finishes.
@@ -288,6 +310,14 @@ type StorageCatalogStore interface {
 	// StoragePackageDependants lists, sorted, the ids of the packages that
 	// depend on sharedID.
 	StoragePackageDependants(ctx context.Context, sharedID string) ([]string, error)
+	// AddStoragePackageContent records digest (StoragePackageDigest) as a
+	// content the package had; recording one again changes nothing. An unknown
+	// package is ErrStoragePackageNotFound.
+	AddStoragePackageContent(ctx context.Context, packageID, digest string) error
+	// StoragePackageContentDigests lists, sorted, every content digest the
+	// package ever had (the current one included once recorded); empty for a
+	// package without any.
+	StoragePackageContentDigests(ctx context.Context, packageID string) ([]string, error)
 
 	CreateStorageJob(ctx context.Context, job StorageJob) error
 	StorageJob(ctx context.Context, id string) (StorageJob, error)

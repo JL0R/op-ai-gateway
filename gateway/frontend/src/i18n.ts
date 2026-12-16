@@ -5338,6 +5338,9 @@ const de = {
   errorCopyAlreadyPresent: 'Das Paket ist auf dem KI-Server bereits vorhanden',
   errorCopyCollision:
     'Auf dem KI-Server liegt unter demselben Namen und derselben Version ein anderes Paket',
+  errorCopyInstalledEarlier:
+    'Auf dem KI-Server ist ein früherer Inhalt dieses Pakets installiert; der Inhalt wurde seitdem geändert',
+  errorStorageCompareInvalid: 'Der Vergleich ist ungültig',
   errorInstallPackageInUse:
     'Das Paket wird von einer Laufzeit-Instanz verwendet oder ein anderes installiertes Paket hängt davon ab; es bleibt erhalten',
   errorInstallDependencyMissing:
@@ -10570,6 +10573,9 @@ const en: PortalMessages = {
   storageCopyAction: 'Copy to AI server',
   errorCopyAlreadyPresent: 'The package is already present on the AI server',
   errorCopyCollision: 'The AI server holds a different package under the same name and version',
+  errorCopyInstalledEarlier:
+    'An earlier content of this package is installed on the AI server; the content has changed since',
+  errorStorageCompareInvalid: 'The comparison is not valid',
   errorInstallPackageInUse:
     'The package is used by a runtime instance or another installed package depends on it, and was kept',
   errorInstallDependencyMissing:

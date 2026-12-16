@@ -571,3 +571,34 @@ func TestStorageDependenciesEndpoint(t *testing.T) {
 		t.Fatalf("delete code = %q", errBody.Error.Code)
 	}
 }
+
+func TestStorageCompareEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"spk_c1", "spk_c2"} {
+		if err := env.srv.Routes.CreateStoragePackage(context.Background(), routing.StoragePackage{
+			ID: id, ServerID: env.storageServer, Kind: routing.StorageKindModel, Category: "chat", Name: "n-" + id,
+			Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: now, UpdatedAt: now,
+			Files: []routing.StoragePackageFile{{RelPath: id + ".gguf", Size: 1, SHA256: strings.Repeat(id[len(id)-1:], 64)}, {RelPath: "mmproj.gguf", Size: 4, SHA256: strings.Repeat("9", 64)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	url := "/api/portal/storage-servers/" + env.storageServer + "/compare"
+	var got portal.StorageCompareDTO
+	// A viewer who may read the catalog may compare.
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, url, map[string]any{"package_ids": []string{"spk_c1", "spk_c2"}}, http.StatusOK, &got)
+	if len(got.Common) != 1 || got.Common[0].Paths["spk_c2"] != "mmproj.gguf" {
+		t.Fatalf("common = %+v", got.Common)
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]any{"package_ids": []string{"spk_c1"}}, http.StatusBadRequest, &errBody)
+	if errBody.Error.Code != "storage.compare_invalid" {
+		t.Fatalf("code = %q", errBody.Error.Code)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}

@@ -508,6 +508,18 @@ func (_d *APIWithTracing) CompareModels(ctx context.Context) (ca1 []CompareModel
 	return _d.API.CompareModels(ctx)
 }
 
+func (_d *APIWithTracing) CompareStoragePackages(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (s2 StorageCompareDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CompareStoragePackages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CompareStoragePackages(ctx, t1, s1, sa1)
+}
+
 func (_d *APIWithTracing) CompleteVendorAccountConnect(ctx context.Context, t1 auth.Token, s1 string, s2 string) (v1 VendorAccountDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CompleteVendorAccountConnect")
 	defer span.End()

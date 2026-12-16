@@ -114,7 +114,7 @@ packages and their dependants on a copy target ([§7.1](#71-shared-packages),
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-142-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-143-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -361,7 +361,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-142-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-143-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -425,7 +425,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-142-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-143-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -637,6 +637,34 @@ Copying a shared package, or a package with dependencies, needs an agent that de
 `storage_shared_packages` (`copy.agent_too_old` otherwise, also when the agent withdraws it
 while the job waits) and a **native** target: a WSL target gets no shared packages
 (`copy.dependencies_unsupported`). The copy semantics are in [§16.1](#161-creating-copies).
+
+### 7.2 Compare and extract
+
+**Compare** answers which contents several packages share. `POST
+/api/portal/storage-servers/{id}/compare` with `{"package_ids":[ids]}` (the catalog read gate:
+whoever may see the server's catalog, a viewer included) lists every content, by SHA-256, that
+**all** the packages hold, as `common: [{sha256, size, paths}]` where `paths` maps each package id
+to the path of that content in it. A model compares its files (`storage_package_files`); a
+binary compares the non-directory entries of its archive manifest (`entries_json`, whose entries
+carry a SHA-256 and size), so the archive is never opened and a package without entry hashes
+shares nothing. A content held under two paths of one package is reported at its smallest path.
+The result is ordered by the first package's path. At least two and at most 16 distinct ready
+packages of this server and one kind are required, else `400 storage.compare_invalid` (the
+message names the reason: too few or too many, a duplicate, an unknown package, another server,
+mixed kinds, a package that is not ready).
+
+**Suggestions.** Every package in the catalog answer carries `shared_suggestions: [{shared_id,
+files}]`: the ready shared packages of the same server and kind (and, when both state one, the
+same platform) that already hold at least one of its contents and that it does not depend on yet;
+`files` are the SHA-256 of those contents. A shared package and a package that is not ready get
+an empty list. The list is computed from the catalog read the answer is built from: one index of
+the shared packages' content hashes, then a lookup per package, linear in the catalog's files and
+without a query per package.
+
+**Content history.** `storage_package_contents` ([data model](../reference/data-model.md#1-current-tables-by-area))
+keeps the package digest of every content a package had; a package gets its first digest when it
+becomes ready. It lets the copy verdict ([§16.1](#161-creating-copies)) tell an installed earlier
+content from a collision.
 
 ## 8. The transfer document and reports
 
@@ -1152,6 +1180,7 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
 | `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest, unless that package is shared and held only as a dependency (`keep`, below) |
 | `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
+| `copy.installed_earlier` | The different digest is one this very catalog package had earlier (the row's `package_id` is the package and the digest is in its content history, [§7.2](#72-compare-and-extract)): the files were replaced since. Not a collision, but still no job: nothing is copied over the installed content |
 | `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time); a running copy that is a dependency job (`as_dependency`) does not refuse an explicit copy, which waits for it (`keep`, below) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
 | `copy.space_unknown` | A native target: no disk sample of the last 10 minutes names the install directory's kind |
@@ -1864,7 +1893,7 @@ distro), and a snapshot package carries the witness of [§20](#20-install-packag
 tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
 `shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
 `dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
-when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-142-migrations)).
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-143-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
@@ -1879,7 +1908,7 @@ safe name, a 64-hex digest, a variant that is empty or a safe segment other than
 without a category and with a version, a model with a valid category and a version under a
 variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-142-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-143-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2424,11 +2453,12 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.package_not_ready` (409) | `copy-targets`, `copies`; also a per-target result | The package is not `ready` or its manifest is unreadable |
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
-| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.installed_earlier`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
 | `copy.target_not_configured`, `copy.scripts_unsupported`, `copy.agent_too_old` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy), `install_scripts` (a script package), `storage_versions` (a versioned, variant or platform package) or `storage_shared_packages` (a shared package or a dependant) while the copy ran ([§16.1](#161-creating-copies)) |
 | `copy.dependencies_unsupported` | verdict | A shared package or a dependant onto a WSL target ([§7.1](#71-shared-packages)) |
 | `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
 | `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
+| `storage.compare_invalid` (400) | `POST .../compare` | Fewer than two or more than 16 packages, a duplicate, an unknown package, one of another server, mixed kinds, or a package that is not ready ([§7.2](#72-compare-and-extract)) |
 | `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
@@ -2560,7 +2590,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-142-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-143-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

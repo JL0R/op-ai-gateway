@@ -45,6 +45,11 @@ const (
 	// only for a target that declares runtime_installed_binaries.
 	CopyReasonAlreadyPresent = "copy.already_present"
 	CopyReasonCollision      = "copy.collision"
+	// CopyReasonInstalledEarlier: the target holds this very catalog package
+	// as an earlier content of it (the package's files were replaced since,
+	// e.g. by an extract into a shared package). Nothing is copied over it and
+	// it is no collision.
+	CopyReasonInstalledEarlier = "copy.installed_earlier"
 	// CopyReasonPlatformMismatch: the package's platform is not the
 	// target's (a legacy binary without a platform is offered to native
 	// targets only, with a warning). CopyReasonHelperUnavailable: a WSL
@@ -1384,12 +1389,7 @@ func copyWantedFiles(snap StorageJobSnapshot) (map[string]copyWantedFile, string
 		}
 		return wanted, ""
 	}
-	var entries []struct {
-		Path   string `json:"path"`
-		Size   int64  `json:"size"`
-		SHA256 string `json:"sha256"`
-		Dir    bool   `json:"dir"`
-	}
+	var entries []storageArchiveEntry
 	if json.Unmarshal(snap.Entries, &entries) != nil {
 		return nil, "the job's archive manifest is unreadable"
 	}

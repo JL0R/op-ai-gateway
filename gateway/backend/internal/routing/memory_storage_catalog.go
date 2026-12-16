@@ -119,7 +119,34 @@ func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
 		return ErrStoragePackageHasDependants
 	}
 	delete(m.storagePackages, id)
+	delete(m.storageContents, id)
 	return nil
+}
+
+// AddStoragePackageContent records one content digest of the package.
+func (m *MemoryStore) AddStoragePackageContent(_ context.Context, packageID, digest string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.storagePackages[packageID]; !ok {
+		return ErrStoragePackageNotFound
+	}
+	if m.storageContents[packageID] == nil {
+		m.storageContents[packageID] = map[string]struct{}{}
+	}
+	m.storageContents[packageID][digest] = struct{}{}
+	return nil
+}
+
+// StoragePackageContentDigests lists the package's recorded digests, sorted.
+func (m *MemoryStore) StoragePackageContentDigests(_ context.Context, packageID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.storageContents[packageID]))
+	for d := range m.storageContents[packageID] {
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // SetStoragePackageDeps replaces the package's dependency set after checking
@@ -383,6 +410,7 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 	for id, p := range m.storagePackages {
 		if p.ServerID == serverID {
 			delete(m.storagePackages, id)
+			delete(m.storageContents, id)
 		}
 	}
 	delete(m.transferCaps, serverID)

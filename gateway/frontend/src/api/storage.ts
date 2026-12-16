@@ -67,6 +67,14 @@ export interface StoragePackage {
   shared: boolean;
   dependencies: string[];
   dependants: string[];
+  // Shared packages that already hold some of this package's contents (the
+  // sha256 of those) and that it does not depend on yet.
+  shared_suggestions: StorageSharedSuggestion[];
+}
+
+export interface StorageSharedSuggestion {
+  shared_id: string;
+  files: string[];
 }
 
 export interface StorageAgentStatus {

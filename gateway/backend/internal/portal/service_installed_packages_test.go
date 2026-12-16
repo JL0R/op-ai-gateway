@@ -610,3 +610,52 @@ func TestInstalledPackagesShowSharedFields(t *testing.T) {
 		t.Fatalf("dependant = %+v", p)
 	}
 }
+
+// TestInstalledEarlierContentIsNotCollision: a copy installed from a content
+// the same catalog package had earlier (its digest is in the history) is not
+// a collision; another package's digest at the same coordinates still is.
+func TestInstalledEarlierContentIsNotCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	now := routing.StoragePackage{
+		ID: "spk_hist", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "hist", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	row := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "hist", catalogPackageDigest(files))
+		r.PackageID, r.Version = pkgID, "1"
+		return r
+	}
+	verdict := func() string {
+		reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reason
+	}
+	f.setInstalled(row("sjb_e", "spk_hist", earlier))
+	if r := verdict(); r != CopyReasonCollision {
+		t.Fatalf("no history yet: %q, want collision", r)
+	}
+	if err := f.e.routes.AddStoragePackageContent(ctx, "spk_hist", catalogPackageDigest(earlier)); err != nil {
+		t.Fatal(err)
+	}
+	if r := verdict(); r != CopyReasonInstalledEarlier {
+		t.Fatalf("in history: %q, want installed_earlier", r)
+	}
+	// The same digest installed from another catalog package is no earlier content of this one.
+	f.setInstalled(row("sjb_e", "spk_foreign", earlier))
+	if r := verdict(); r != CopyReasonCollision {
+		t.Fatalf("other package: %q, want collision", r)
+	}
+	// An equal current digest still wins as already present.
+	f.setInstalled(row("sjb_e", "spk_hist", earlier), row("sjb_c", "spk_hist", now.Files))
+	if r := verdict(); r != CopyReasonAlreadyPresent {
+		t.Fatalf("current digest installed: %q, want already_present", r)
+	}
+}

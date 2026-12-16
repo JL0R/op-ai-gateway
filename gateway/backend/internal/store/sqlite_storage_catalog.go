@@ -221,6 +221,30 @@ func (s *SQLStore) StoragePackageDependants(ctx context.Context, sharedID string
 	return out, err
 }
 
+// AddStoragePackageContent records one content digest of the package; a
+// digest already recorded stays as it is.
+func (s *SQLStore) AddStoragePackageContent(ctx context.Context, packageID, digest string) error {
+	_, err := s.exec(ctx, `insert into storage_package_contents (package_id, digest, created_at) values (?, ?, ?)
+		on conflict (package_id, digest) do nothing`, packageID, digest, time.Now().UTC())
+	if err != nil {
+		// The package is gone (the foreign key refuses the row).
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.ErrStoragePackageNotFound
+		}
+		return fmt.Errorf("add storage package content: %w", err)
+	}
+	return nil
+}
+
+// StoragePackageContentDigests lists the package's content digests, sorted.
+func (s *SQLStore) StoragePackageContentDigests(ctx context.Context, packageID string) ([]string, error) {
+	out, err := s.storageIDList(ctx, `select digest from storage_package_contents where package_id = ? order by digest`, packageID)
+	if out == nil {
+		out = []string{}
+	}
+	return out, err
+}
+
 func (s *SQLStore) storageIDList(ctx context.Context, query, arg string) ([]string, error) {
 	rows, err := s.query(ctx, query, arg)
 	if err != nil {

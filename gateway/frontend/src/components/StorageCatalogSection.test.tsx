@@ -43,6 +43,7 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     shared: false,
     dependencies: [],
     dependants: [],
+    shared_suggestions: [],
     ...over,
   };
 }

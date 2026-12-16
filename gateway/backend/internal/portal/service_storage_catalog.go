@@ -83,6 +83,10 @@ type StoragePackageDTO struct {
 	Shared       bool     `json:"shared"`
 	Dependencies []string `json:"dependencies"`
 	Dependants   []string `json:"dependants"`
+	// SharedSuggestions are the shared packages that already hold some of
+	// this package's contents and that it does not depend on yet; never null,
+	// empty for a shared or not ready package.
+	SharedSuggestions []StorageSharedSuggestionDTO `json:"shared_suggestions"`
 }
 
 // StorageCatalogDTO is a storage server's catalog and its live status.
@@ -151,8 +155,12 @@ func (s *Service) StorageCatalog(ctx context.Context, principal auth.Token, serv
 			dependants[dep] = append(dependants[dep], p.ID)
 		}
 	}
+	suggestions := storageSharedSuggestions(pkgs)
 	for _, p := range pkgs {
 		dto := storagePackageDTO(p)
+		if sugg := suggestions[p.ID]; sugg != nil {
+			dto.SharedSuggestions = sugg
+		}
 		dto.Dependants = routing.CleanStorageDepIDs(dependants[p.ID])
 		if dto.Dependants == nil {
 			dto.Dependants = []string{}
@@ -168,7 +176,7 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 		Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Source: p.Source, HFRepo: p.HFRepo, HFRevision: p.HFRevision,
 		State: p.State, Error: p.Error, SizeBytes: p.SizeBytes, UnpackedBytes: p.UnpackedBytes,
 		Files: make([]StoragePackageFileDTO, 0, len(p.Files)), CreatedAt: p.CreatedAt,
-		Shared: p.Shared, Dependencies: append([]string{}, p.Deps...), Dependants: []string{},
+		Shared: p.Shared, Dependencies: append([]string{}, p.Deps...), Dependants: []string{}, SharedSuggestions: []StorageSharedSuggestionDTO{},
 	}
 	for _, f := range p.Files {
 		dto.Files = append(dto.Files, StoragePackageFileDTO{RelPath: f.RelPath, SizeBytes: f.Size, SHA256: f.SHA256})

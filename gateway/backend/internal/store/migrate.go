@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"op-ai-gateway/internal/routing"
 	"sort"
 	"strings"
 	"time"
@@ -175,6 +176,7 @@ var migrations = []migration{
 	{version: 140, name: "installed_package_variant", up: migration140Up},
 	{version: 141, name: "storage_shared_packages", up: migration141Up},
 	{version: 142, name: "installed_package_shared", up: migration142Up},
+	{version: 143, name: "storage_package_contents", up: migration143Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6130,4 +6132,84 @@ func migration142Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration143Up adds the content history of a catalog package and the
+// upstream hash of a file. storage_package_contents holds, per package, every
+// content digest (routing.StoragePackageDigest) it had: a package whose files
+// are replaced (an extract into a shared package) keeps the digests of its
+// earlier contents, so a copy installed from one of them is recognised as
+// installed earlier and not as a collision. Every ready package is backfilled
+// with its current digest, computed here because SQL has no digest over the
+// ordered file list. storage_package_files.upstream_sha256 is the hash a file
+// had at ingest before an extract replaced it, empty for every existing file.
+func migration143Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := execTx(ctx, tx, dl, `create table if not exists storage_package_contents (
+		package_id text not null references storage_packages(id) on delete cascade,
+		digest text not null,
+		created_at `+dl.timestampType()+` not null,
+		primary key (package_id, digest)
+	)`); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_package_files", "upstream_sha256 text not null default ''"); err != nil {
+		return err
+	}
+	return migration143Backfill(ctx, tx, dl)
+}
+
+// migration143Backfill records the current digest of every ready package.
+func migration143Backfill(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	files, err := migration143ReadyFiles(ctx, tx, dl)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for id, fs := range files {
+		if _, err := tx.ExecContext(ctx, dl.rebind(`insert into storage_package_contents (package_id, digest, created_at)
+			values (?, ?, ?) on conflict (package_id, digest) do nothing`), id, routing.StoragePackageDigest(fs), now); err != nil {
+			return fmt.Errorf("backfill storage package contents: %w", err)
+		}
+	}
+	return nil
+}
+
+// migration143ReadyFiles reads the files of every ready package, keyed by
+// package id (a ready package without files maps to nil).
+func migration143ReadyFiles(ctx context.Context, tx *sql.Tx, dl dialect) (map[string][]routing.StoragePackageFile, error) {
+	out := map[string][]routing.StoragePackageFile{}
+	rows, err := tx.QueryContext(ctx, dl.rebind(`select id from storage_packages where state = ?`), routing.StoragePackageReady)
+	if err != nil {
+		return nil, fmt.Errorf("list ready storage packages: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan ready storage package: %w", err)
+		}
+		out[id] = nil
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	frows, err := tx.QueryContext(ctx, `select package_id, rel_path, sha256 from storage_package_files`)
+	if err != nil {
+		return nil, fmt.Errorf("list storage package files: %w", err)
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var id string
+		var f routing.StoragePackageFile
+		if err := frows.Scan(&id, &f.RelPath, &f.SHA256); err != nil {
+			return nil, fmt.Errorf("scan storage package file: %w", err)
+		}
+		if _, ok := out[id]; ok {
+			out[id] = append(out[id], f)
+		}
+	}
+	return out, frows.Err()
 }
