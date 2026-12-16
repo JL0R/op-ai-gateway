@@ -341,12 +341,20 @@ func prepareSnapshot(entries []SnapshotEntry) *preparedSnapshot {
 
 // verifyPrepared is verifySnapshot over a prepared snapshot.
 func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, cache fileHashCache, hash bool) error {
+	return verifyPreparedWith(ctx, root, snap, cache, hashPathFor(hash))
+}
+
+// verifyPreparedWith is verifyPrepared hashing a file the cache does not
+// cover with hashPath (nil: ErrVerificationCold). hashFile ignores ctx
+// inside a file; an on-demand verify passes one that does not
+// (verifyHashPath), so its cancel stops inside a file's hash too.
+func verifyPreparedWith(ctx context.Context, root string, snap *preparedSnapshot, cache fileHashCache, hashPath func(string) (string, int64, error)) error {
 	v := &snapshotVerifier{
-		root:  root,
-		snap:  snap,
-		cache: cacheOrNone(cache),
-		hash:  hash,
-		seen:  make(map[string]struct{}, len(snap.sorted)),
+		root:     root,
+		snap:     snap,
+		cache:    cacheOrNone(cache),
+		hashPath: hashPath,
+		seen:     make(map[string]struct{}, len(snap.sorted)),
 	}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
@@ -363,11 +371,11 @@ func verifyPrepared(ctx context.Context, root string, snap *preparedSnapshot, ca
 // snapshotVerifier holds the state of one verifyPrepared walk: the paths
 // seen so far, and how files are checked.
 type snapshotVerifier struct {
-	root  string
-	snap  *preparedSnapshot
-	cache fileHashCache
-	hash  bool
-	seen  map[string]struct{}
+	root     string
+	snap     *preparedSnapshot
+	cache    fileHashCache
+	hashPath func(string) (string, int64, error) // nil: ErrVerificationCold
+	seen     map[string]struct{}
 }
 
 // visit checks one node of the walk (the WalkDir callback after the
@@ -395,7 +403,7 @@ func (v *snapshotVerifier) visit(p string, d fs.DirEntry, err error) error {
 	if err != nil {
 		return ErrInstalledFileChanged
 	}
-	return verifyEntry(p, e, fi, v.cache, v.hash)
+	return verifyEntry(p, e, fi, v.cache, v.hashPath)
 }
 
 // firstMissing reports the first recorded entry the walk did not see:
@@ -414,7 +422,10 @@ func (v *snapshotVerifier) firstMissing() error {
 	return nil
 }
 
-func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hash bool) error {
+// verifyEntry checks the node at p (fi is its Lstat) against its snapshot
+// entry e, hashing a recorded file the cache does not cover with hashPath
+// (verifyFileEntryWith; nil: ErrVerificationCold).
+func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hashPath func(string) (string, int64, error)) error {
 	m := fi.Mode()
 	if !m.IsDir() && m&fs.ModeSymlink == 0 && !m.IsRegular() {
 		return ErrInstalledUnexpectedFile
@@ -434,26 +445,24 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache,
 		}
 		return nil
 	case EntryFile:
-		return verifyFileEntry(p, e, fi, cache, hash)
+		return verifyFileEntryWith(p, e, fi, cache, hashPath)
 	}
 	return ErrInstalledFileChanged
 }
 
-// verifyFileEntry is verifyEntry for a recorded regular file: the node must
-// still be a regular file with the recorded permission bits, size and
-// SHA-256. The hash comes from cache while it holds; otherwise, without
-// hash, the result is ErrVerificationCold, with hash the file is hashed
-// (hashFile).
-func verifyFileEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hash bool) error {
-	var hashPath func(string) (string, int64, error)
+// hashPathFor is the hash function of a snapshot check with hash (hashFile)
+// or without (nil: a file the cache does not cover is ErrVerificationCold).
+func hashPathFor(hash bool) func(string) (string, int64, error) {
 	if hash {
-		hashPath = hashFile
+		return hashFile
 	}
-	return verifyFileEntryWith(p, e, fi, cache, hashPath)
+	return nil
 }
 
-// verifyFileEntryWith is verifyFileEntry hashing a cache miss with hashPath
-// (nil: ErrVerificationCold).
+// verifyFileEntryWith is verifyEntry for a recorded regular file: the node
+// must still be a regular file with the recorded permission bits, size and
+// SHA-256. The hash comes from cache while it holds; otherwise the file is
+// hashed with hashPath (nil: ErrVerificationCold).
 func verifyFileEntryWith(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hashPath func(string) (string, int64, error)) error {
 	m := fi.Mode()
 	if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {

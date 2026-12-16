@@ -2733,7 +2733,10 @@ progress as it is hashed); a cancel takes effect within one such read:
    walk just refreshed: an archive package may hold no file its record does not list, no
    symlink and no special file, and every listed file must pass the link rule of
    [§17](#17-the-install-ledger) (a hard link the agent did not make is class `extra link`); a
-   snapshot package's tree must be exactly its snapshot, unlisted entries included. A clean
+   snapshot package's tree must be exactly its snapshot, unlisted entries included. A snapshot
+   file that changed after the walk read it (a new hard link bumps its change time, say) is
+   hashed again there, in the same reads of at most 1 MiB, so a cancel stops that hash as well
+   (those bytes do not count toward the progress). A clean
    verify therefore means what a start would accept, plus every model hashed.
 4. The first recorded entry that is missing or differs, or the file that fails the link rule,
    fails the job `install.verify_mismatch` with that path, slash-separated and **relative to the

@@ -233,6 +233,10 @@ type Ledger struct {
 	links   map[linkKey][]linkPath
 	changed chan struct{}
 	subs    []chan struct{} // Subscribe's channels, signalled with changed
+
+	// beforeTreeHash runs before an on-demand verify's tree check hashes a
+	// file its cache does not cover (treeCheckHash; tests only).
+	beforeTreeHash func(path string)
 }
 
 // LedgerDirs are the install directories records are validated against.
@@ -2298,6 +2302,12 @@ func (l *Ledger) verifyPackage(rec Record, hash bool) error {
 // ErrVerificationCold). Hashing happens outside the ledger lock. A cancelled
 // ctx stops the walk and returns its error.
 func (l *Ledger) verifySnapshotRecord(ctx context.Context, rec Record, hash bool) error {
+	return l.verifySnapshotRecordWith(ctx, rec, hashPathFor(hash))
+}
+
+// verifySnapshotRecordWith is verifySnapshotRecord hashing a file the cache
+// does not cover with hashPath (nil: ErrVerificationCold).
+func (l *Ledger) verifySnapshotRecordWith(ctx context.Context, rec Record, hashPath func(string) (string, int64, error)) error {
 	prep, ok := l.preparedSnapshotFor(rec.JobID)
 	if !ok {
 		return ErrInstalledFileMissing // removed since Lookup
@@ -2305,7 +2315,7 @@ func (l *Ledger) verifySnapshotRecord(ctx context.Context, rec Record, hash bool
 	if err := l.checkPackageDirs(rec); err != nil {
 		return err
 	}
-	return verifyPrepared(ctx, rec.Path, prep, l.snapCache, hash)
+	return verifyPreparedWith(ctx, rec.Path, prep, l.snapCache, hashPath)
 }
 
 // preparedSnapshotFor returns jobID's snapshot prepared for verification,
