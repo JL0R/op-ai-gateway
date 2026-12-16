@@ -40,12 +40,21 @@ const (
 	// installedInventoryMaxAge is how old an AI server's newest inventory
 	// may be before retention stops trusting it.
 	installedInventoryMaxAge = 2 * agentSystemReportInterval
+	// installedCopyReportGrace is how much later than a done copy an
+	// inventory must be stored to settle it without holding the copy (the
+	// package was removed again): an inventory sampled just before the
+	// install may reach the gateway just after the done report.
+	installedCopyReportGrace = 5 * time.Second
 )
 
 // installedMark is what this process knows about an AI server's installed
-// inventory: when it last stored one (reportedAt) and when a copy onto the
-// server last finished (copyAt, the inventory may not show it yet).
-type installedMark struct{ reportedAt, copyAt time.Time }
+// inventory: when it last stored one (reportedAt) and the copies onto the
+// server reported done that no stored inventory has settled yet (copy job id
+// -> done time; an inventory row's install_job_id is its copy job's id).
+type installedMark struct {
+	reportedAt time.Time
+	copies     map[string]time.Time
+}
 
 // ghRetentionMark is a source's newest retention run in this process: when,
 // and whether the next pass should run it again regardless of its interval
@@ -74,14 +83,16 @@ func (s *Service) NoteInstalledPackagesReported(serverID string, at time.Time) {
 	s.storage.installedMarks[serverID] = m
 }
 
-// noteRetentionOutcome feeds a job outcome to retention: a finished copy
-// makes its target's inventory untrusted until the target reports again
-// (noteInstalledCopy), and any outcome but a failed or cancelled package
+// noteRetentionOutcome feeds a job outcome to retention: a done copy makes
+// its target's inventory untrusted until an inventory settles it
+// (noteInstalledCopy; a failed or cancelled copy installed nothing, the agent
+// undid it, and one the agent finishes anyway reports done late,
+// ingestFinishedJobReport), and any outcome but a failed or cancelled package
 // delete makes the retention of the job's storage server due (a failed
 // delete is retried at the next interval, not at once).
 func (s *Service) noteRetentionOutcome(job routing.StorageJob, out storageOutcome) {
-	if job.Kind == routing.StorageJobCopy {
-		s.noteInstalledCopy(job.TargetServerID)
+	if job.Kind == routing.StorageJobCopy && out.State == routing.StorageJobDone {
+		s.noteInstalledCopy(job.TargetServerID, job.ID)
 	}
 	if job.SourceServerID == "" || (job.Kind == routing.StorageJobStorageDelete && out.State != routing.StorageJobDone) {
 		return
@@ -94,10 +105,12 @@ func (s *Service) noteRetentionOutcome(job routing.StorageJob, out storageOutcom
 	s.storage.ghRetentionDirty[job.SourceServerID] = struct{}{}
 }
 
-// noteInstalledCopy records that a copy onto targetID finished now: until
-// the target reports its inventory again, retention trusts none of it.
-func (s *Service) noteInstalledCopy(targetID string) {
-	if targetID == "" {
+// noteInstalledCopy records that copy job jobID onto targetID was reported
+// done now: until a stored inventory holds it, or one stored more than
+// installedCopyReportGrace later does not (it was removed again), retention
+// trusts none of the target's inventory (pendingCopiesLocked).
+func (s *Service) noteInstalledCopy(targetID, jobID string) {
+	if targetID == "" || jobID == "" {
 		return
 	}
 	now := s.clock().UTC()
@@ -107,7 +120,10 @@ func (s *Service) noteInstalledCopy(targetID string) {
 		s.storage.installedMarks = map[string]installedMark{}
 	}
 	m := s.storage.installedMarks[targetID]
-	m.copyAt = now
+	if m.copies == nil {
+		m.copies = map[string]time.Time{}
+	}
+	m.copies[jobID] = now
 	s.storage.installedMarks[targetID] = m
 }
 
@@ -156,6 +172,15 @@ func (s *Service) githubRetentionDue(src routing.GitHubSource, dirty bool, now t
 	return !ok || mark.again || !now.Before(mark.at.Add(interval))
 }
 
+// forgetGitHubRetention drops sourceID's retention mark, so the next pass
+// runs its retention (the source changed). Takes mu: call without mu held
+// (ghSourceMu may be held).
+func (s *Service) forgetGitHubRetention(sourceID string) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	delete(s.storage.ghRetention, sourceID)
+}
+
 // --- one run --------------------------------------------------------------------
 
 // applyRetention runs the retention of an auto source once: nothing while an
@@ -200,8 +225,62 @@ func (s *Service) retainGitHubSource(ctx context.Context, src routing.GitHubSour
 	}
 	busy := activeJobPackages(active)
 	ids := githubRetentionBuilds(src, pkgs, installed, busy)
-	ids = append(ids, githubRetentionShared(src, pkgs, installed, busy)...)
-	return false, s.deleteForRetention(ctx, src, ids)
+	shared, err := s.retentionReleasedShared(ctx, src.ServerID, githubRetentionShared(src, pkgs, installed, busy))
+	if err != nil {
+		return true, err
+	}
+	return false, s.deleteForRetention(ctx, src, append(ids, shared...))
+}
+
+// retentionReleasedShared keeps of the orphaned shared candidates those
+// retention may remove: a dependency of a package a retention delete removed
+// (the done delete job's snapshot lists the package's dependencies), or a
+// package the scheduler imported (its import job's snapshot carries reason
+// auto_download). A shared package an operator imported and that never lost
+// a dependant to retention stays. Both come from the server's job history,
+// so they hold across a gateway restart; it is read only when there is a
+// candidate.
+func (s *Service) retentionReleasedShared(ctx context.Context, serverID string, candidates []string) ([]string, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	jobs, err := s.routes.StorageJobsBySource(ctx, serverID, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	released := map[string]bool{}
+	for _, j := range jobs {
+		for _, id := range retentionReleasedBy(j) {
+			released[id] = true
+		}
+	}
+	out := candidates[:0]
+	for _, id := range candidates {
+		if released[id] {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// retentionReleasedBy lists the shared packages job j releases to retention:
+// a done retention delete its package's dependencies, a scheduler's GitHub
+// import its own package.
+func retentionReleasedBy(j routing.StorageJob) []string {
+	isDelete := j.Kind == routing.StorageJobStorageDelete && j.State == routing.StorageJobDone
+	if !isDelete && j.Kind != routing.StorageJobGitHubImport {
+		return nil
+	}
+	snap, ok := parseStorageSnapshot(j)
+	switch {
+	case !ok:
+		return nil
+	case isDelete && snap.Reason == githubReasonRetention:
+		return snap.Dependencies
+	case !isDelete && snap.Reason == githubReasonAutoDownload:
+		return []string{j.PackageID}
+	}
+	return nil
 }
 
 // githubImportsPending reports whether a GitHub import of src's repository
@@ -246,13 +325,13 @@ func (s *Service) retentionInstalled(ctx context.Context) (installed map[string]
 	now := s.clock().UTC()
 	installed = map[string]bool{}
 	for _, srv := range servers {
-		uncertain, err := s.installedInventoryUncertain(ctx, srv.ID, now)
-		if err != nil || uncertain {
-			return nil, uncertain, err
-		}
 		rows, err := s.routes.InstalledPackages(ctx, srv.ID)
 		if err != nil {
 			return nil, false, err
+		}
+		uncertain, err := s.installedInventoryUncertain(ctx, srv.ID, rows, now)
+		if err != nil || uncertain {
+			return nil, uncertain, err
 		}
 		for _, r := range rows {
 			installed[r.PackageID] = true
@@ -267,9 +346,9 @@ func (s *Service) retentionInstalled(ctx context.Context) (installed map[string]
 // none. Otherwise its agent must declare storage_target and
 // runtime_installed_binaries (unknown: not reported since the gateway
 // started; unsupported: it cannot say what it holds), and this process must
-// have stored its inventory within installedInventoryMaxAge and after the
-// last copy onto it finished.
-func (s *Service) installedInventoryUncertain(ctx context.Context, serverID string, now time.Time) (bool, error) {
+// have stored its inventory (rows) within installedInventoryMaxAge, and
+// every copy onto it reported done must be settled (pendingCopiesLocked).
+func (s *Service) installedInventoryUncertain(ctx context.Context, serverID string, rows []routing.InstalledPackage, now time.Time) (bool, error) {
 	caps, ok, err := s.routes.TransferCapabilities(ctx, serverID)
 	if err != nil {
 		return false, err
@@ -282,9 +361,35 @@ func (s *Service) installedInventoryUncertain(ctx context.Context, serverID stri
 		return true, nil
 	}
 	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
 	m, known := s.storage.installedMarks[serverID]
-	s.storage.mu.Unlock()
-	return !known || m.reportedAt.IsZero() || m.copyAt.After(m.reportedAt) || now.Sub(m.reportedAt) > installedInventoryMaxAge, nil
+	if !known || m.reportedAt.IsZero() || now.Sub(m.reportedAt) > installedInventoryMaxAge {
+		return true, nil
+	}
+	return pendingCopiesLocked(m, rows), nil
+}
+
+// pendingCopiesLocked drops the done copies of m that the stored inventory
+// settles (rows hold the copy's install job, or the inventory was stored
+// more than installedCopyReportGrace after the copy and does not, so it was
+// removed again) and reports whether any is left. Call with mu held.
+func pendingCopiesLocked(m installedMark, rows []routing.InstalledPackage) bool {
+	if len(m.copies) == 0 {
+		return false
+	}
+	held := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		held[r.InstallJobID] = true
+	}
+	pending := false
+	for id, doneAt := range m.copies {
+		if held[id] || m.reportedAt.After(doneAt.Add(installedCopyReportGrace)) {
+			delete(m.copies, id)
+			continue
+		}
+		pending = true
+	}
+	return pending
 }
 
 // recordRetentionState writes the retention outcome to src (re-read under
@@ -337,21 +442,15 @@ func retentionFree(p routing.StoragePackage, installed, busy map[string]bool) bo
 type retentionTrack struct{ name, variant, platform string }
 
 // githubRetentionBuilds lists the packages of src's tracks past the newest
-// keep_versions (githubTrackSurplus) that may go: free (retentionFree) and
-// no dependency of a package that stays. Sorted by id.
+// keep_versions (githubTrackSurplus) that may go: free (retentionFree).
+// Sorted by id. A track holds no shared package and only shared packages
+// can be depended on, so no build is a dependency; the dependency
+// protection is githubRetentionShared's (a shared package with any
+// dependant stays).
 func githubRetentionBuilds(src routing.GitHubSource, pkgs []routing.StoragePackage, installed, busy map[string]bool) []string {
-	surplus := githubTrackSurplus(src, pkgs)
-	needed := map[string]bool{}
-	for _, p := range pkgs {
-		if _, going := surplus[p.ID]; !going {
-			for _, d := range p.Deps {
-				needed[d] = true
-			}
-		}
-	}
 	var out []string
-	for id, p := range surplus {
-		if retentionFree(p, installed, busy) && !needed[id] {
+	for id, p := range githubTrackSurplus(src, pkgs) {
+		if retentionFree(p, installed, busy) {
 			out = append(out, id)
 		}
 	}
@@ -402,7 +501,8 @@ func newestGitHubPackageFirst(a, b routing.StoragePackage) int {
 // githubRetentionShared lists the shared packages created from src's
 // repository that nothing depends on (a dependant being deleted still
 // counts, so its shared package goes on a later run) and that are free
-// (retentionFree). Sorted by id.
+// (retentionFree): the candidates retentionReleasedShared narrows down.
+// Sorted by id.
 func githubRetentionShared(src routing.GitHubSource, pkgs []routing.StoragePackage, installed, busy map[string]bool) []string {
 	depended := map[string]bool{}
 	for _, p := range pkgs {

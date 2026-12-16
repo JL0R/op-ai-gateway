@@ -287,6 +287,11 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	now := s.clock().UTC()
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState, snap.Reason = prev, reason
+	if reason == githubReasonRetention {
+		// The shared packages it depended on may follow it
+		// (retentionReleasedShared).
+		snap.Dependencies = slices.Clone(pkg.Deps)
+	}
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return StorageJobDTO{}, touched, err

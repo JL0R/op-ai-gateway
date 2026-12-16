@@ -1283,15 +1283,17 @@ source whose last check failed is checked once at once.
 **The gateway: retention (`auto`).** The same scheduler pass removes old versions of the packages
 an `auto` source downloaded (`applyRetention`); `manual` and `notify` sources, uploads and Hugging
 Face imports are never cleaned up. The packages of a source are those with source `github` and the
-source's repository in `gh_repo`, whether the scheduler or an operator imported them: a manual
-import of the same repository counts in the order below and can be removed like an automatic one
-(exclude it to keep it).
+source's repository in `gh_repo`, whether the scheduler or an operator imported them: a build
+imported by hand counts in the order below and can be removed like an automatic one (exclude it to
+keep it); a shared package needs more (below).
 
 - **When.** Retention runs for an `auto` source in a pass when this process has not run it yet (so
   at the first pass after a gateway restart), when a job whose source is the storage server
   reported its outcome since the last run (an import, a copy, a done package delete; not a failed
-  or cancelled delete, which is tried again at the next interval rather than at once), when its last
-  run waited (for imports or inventories) or failed, and otherwise once per check interval. It waits
+  or cancelled delete, which is tried again at the next interval rather than at once), when an
+  operator changed the source (a lower `keep_versions` or the switch back to `auto` applies at the
+  next pass), when its last run waited (for imports or inventories) or failed, and otherwise once
+  per check interval. It waits
   while a `github_import` of the repository on that server is queued or running, so a release is
   ranked only once all of its downloads have ended. Only servers that pass the scheduled check's
   gates (module on, `storage_github`, role effective with a binaries directory) are retained. The run
@@ -1315,8 +1317,14 @@ import of the same repository counts in the order below and can be removed like 
   must have an inventory retention can trust: its agent declares `storage_target` and
   `runtime_installed_binaries`, this gateway process stored its inventory less than twice the
   agent's default report interval ago (60 minutes; the agent sends a changed inventory at once and
-  an unchanged one every `system_report_interval`, 30 minutes by default) and after the last copy
-  onto it finished (the done report reaches the gateway before the next inventory does). While any
+  an unchanged one every `system_report_interval`, 30 minutes by default), and every copy onto it
+  reported `done` must be settled by a stored inventory: one that holds the copy (its rows'
+  `install_job_id` is the copy job's id, so an inventory that arrived before the done report
+  settles it at once), or one stored more than 5 seconds after the done report that does not (the
+  package was removed again; the grace covers an inventory sampled just before the install). Until
+  then the done report may have run ahead of the inventory that shows the package. A failed or
+  cancelled copy installed nothing (the agent undid it) and never blocks; one the agent finishes
+  after the gateway gave up on it reports `done` late and counts like any done copy. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
   declaration is not known yet), unsupported or stale, the server counts as having every package
   installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
@@ -1324,10 +1332,15 @@ import of the same repository counts in the order below and can be removed like 
   therefore stops all clean-up until it reports again or is removed from the gateway.
 - **Shared packages.** After the builds, a shared package created from the source (source `github`,
   same repository) is removed when no package depends on it, it is not installed anywhere, not
-  excluded and not busy. A dependant that is being deleted still depends on it, so the shared package
-  goes on a later run, once the dependant's delete is done (the normal delete refuses a shared
-  package with dependants). Shared packages from uploads, extracts or other repositories are never
-  touched.
+  excluded and not busy, **and** retention released it: it was a dependency of a package a
+  retention delete removed (the done delete job's snapshot lists the deleted package's
+  `dependencies`), or the scheduler imported it (its `github_import` job carries `"reason":
+  "auto_download"`). Both are read from the server's job history, so they hold across a gateway
+  restart. A shared package an operator imported on purpose that never lost a dependant to retention
+  is never removed by it, even when nothing depends on it. A dependant that is being deleted still
+  depends on it, so the shared package goes on a later run, once the dependant's delete is done (the
+  normal delete refuses a shared package with dependants). Shared packages from uploads, extracts or
+  other repositories are never touched.
 - **How.** Each removal is the normal package delete (`storage_delete` job, the package
   `deleting` until the agent confirms) with no initiating user and `"reason": "retention"` in the
   job's snapshot ([§12](#12-ingest-jobs-progress-and-history)). Every candidate is checked again
@@ -2840,10 +2853,11 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   its last reported install capabilities and blocks retention the same way. After a gateway
   restart retention waits until every copy target has reported its inventory again (an agent
   connected over WebSocket does so when it reconnects).
-- **Retention also removes builds you imported by hand.** Every package of the source's
-  repository counts in its tracks, and a shared package of that repository that nothing depends on
-  any more is removed, also one imported on its own. Tick "exclude from clean-up" on a package to
-  keep it.
+- **Retention also removes builds you imported by hand.** Every non-shared package of the source's
+  repository counts in its tracks, whoever imported it. A shared package of that repository goes
+  only when the scheduler imported it or retention removed a package that depended on it; a runtime
+  you imported on its own stays until you delete it. Tick "exclude from clean-up" on a package to
+  keep it in any case.
 - **A failed or missing package and retention.** A `failed` package is never removed by retention
   (delete it yourself); a `missing` one counts as a version and is removed like a `ready` one once
   it is old enough.

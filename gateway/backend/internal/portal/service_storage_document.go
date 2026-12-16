@@ -526,7 +526,9 @@ type StorageJobSnapshot struct {
 	// the shared packages a copy's package depends on, DependencyJobs the copy
 	// jobs onto the same target that install the missing ones: the copy starts
 	// only once they are done and fails with copy.dependency_failed when one
-	// is not. Additive; absent on every other job.
+	// is not. A retention delete lists in Dependencies the shared packages
+	// the deleted package depended on (retentionReleasedShared). Additive;
+	// absent on every other job.
 	Shared              bool     `json:"shared,omitempty"`
 	NeedsSharedPackages bool     `json:"needs_shared_packages,omitempty"`
 	Dependencies        []string `json:"dependencies,omitempty"`
@@ -569,8 +571,9 @@ type StorageJobSnapshot struct {
 	GHAssetID   int64  `json:"gh_asset_id,omitempty"`
 	GHAssetName string `json:"gh_asset_name,omitempty"`
 	// Reason is why the gateway created the job by itself: auto_download
-	// for a GitHub import of a source in mode auto. Additive; absent on a
-	// job an operator created.
+	// for a GitHub import of a source in mode auto, retention for a package
+	// delete of its retention. Additive; absent on a job an operator
+	// created.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -1200,7 +1203,7 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID && jr.Phase == transferPhaseDone {
 		// A copy cancelled or failed by the gateway that the target finished
 		// anyway: its inventory may not show the package yet.
-		s.noteInstalledCopy(job.TargetServerID)
+		s.noteInstalledCopy(job.TargetServerID, job.ID)
 	}
 	if lateIngestDone(job, serverID, jr) {
 		return s.removeLateIngest(ctx, job)

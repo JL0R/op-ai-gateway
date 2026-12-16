@@ -368,6 +368,9 @@ func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, 
 	if err := s.routes.UpdateGitHubSource(ctx, src); err != nil {
 		return GitHubSourceDTO{}, mapGitHubSourceErr(err)
 	}
+	// A changed keep_versions or mode applies at the next pass, not only
+	// after the next job outcome or check interval.
+	s.forgetGitHubRetention(src.ID)
 	return githubSourceDTO(src), nil
 }
 
