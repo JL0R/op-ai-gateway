@@ -736,3 +736,35 @@ func TestInstalledPackagesFlagEarlierContent(t *testing.T) {
 		t.Fatalf("installed_earlier = %v, want %v", got, want)
 	}
 }
+
+// TestInstalledOtherPackagesEarlierContentIsCollision: a row installed from
+// package B's earlier content, at the coordinates of package A, is a
+// collision for A even though the digest is in B's history.
+func TestInstalledOtherPackagesEarlierContentIsCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	mk := func(id, platform string, files []routing.StoragePackageFile) routing.StoragePackage {
+		return routing.StoragePackage{
+			ID: id, ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "twin", Version: "1", Platform: platform,
+			Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now, Files: files,
+		}
+	}
+	earlierB := []routing.StoragePackageFile{fileOf("old-b.gguf", 10)}
+	a := mk("spk_a", "", []routing.StoragePackageFile{fileOf("a.gguf", 11)})
+	b := mk("spk_b", "linux-x86_64", []routing.StoragePackageFile{fileOf("b.gguf", 12)})
+	for _, p := range []routing.StoragePackage{a, b} {
+		if err := f.e.routes.CreateStoragePackage(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.e.routes.AddStoragePackageContent(ctx, "spk_b", catalogPackageDigest(earlierB)); err != nil {
+		t.Fatal(err)
+	}
+	r := f.installed("sjb_b", "twin", catalogPackageDigest(earlierB))
+	r.PackageID, r.Version = "spk_b", "1"
+	f.setInstalled(r)
+	reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, a)
+	if err != nil || reason != CopyReasonCollision {
+		t.Fatalf("other package's earlier content: %q, %v; want collision", reason, err)
+	}
+}

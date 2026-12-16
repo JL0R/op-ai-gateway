@@ -86,7 +86,7 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 		case r.Digest == digest:
 			return CopyReasonAlreadyPresent, false, nil
 		case reason != CopyReasonCollision:
-			if reason, err = earlier.otherDigestReason(ctx, r); err != nil {
+			if reason, err = earlier.otherDigestReason(ctx, r, pkg.ID); err != nil {
 				return "", false, err
 			}
 		}
@@ -156,9 +156,13 @@ func (e *earlierContents) load(ctx context.Context, packageID string) (packageCo
 }
 
 // otherDigestReason judges an installed row at the package's coordinates with
-// another digest: installed earlier when the row came from a catalog package
-// whose history holds its digest, else a collision.
-func (e *earlierContents) otherDigestReason(ctx context.Context, r routing.InstalledPackage) (string, error) {
+// another digest: installed earlier when the row came from this very catalog
+// package (packageID) and its history holds the digest, else a collision: a
+// row from another package's earlier content still blocks the coordinates.
+func (e *earlierContents) otherDigestReason(ctx context.Context, r routing.InstalledPackage, packageID string) (string, error) {
+	if r.PackageID != packageID {
+		return CopyReasonCollision, nil
+	}
 	ok, err := e.has(ctx, r.PackageID, r.Digest)
 	if err != nil {
 		return "", err
