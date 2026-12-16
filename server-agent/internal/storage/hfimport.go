@@ -27,6 +27,10 @@ const (
 	hfRetryAfterMax    = 2 * time.Minute
 	hfMaxListsInFlight = 2
 	hfMaxRequestIDLen  = 128
+	// rateLimitWaitTotalMax bounds the rate-limit waits of one download
+	// (they do not count as failed attempts); past it the download fails
+	// with the rate-limit code.
+	rateLimitWaitTotalMax = 24 * time.Hour
 )
 
 // importJob is one Hugging Face or GitHub import of the document: its files
@@ -61,6 +65,40 @@ type importJob struct {
 	// inspecting is the open archive of a running binary inspection; closing
 	// it (Close, the job leaving) aborts the inspection.
 	inspecting *os.File
+	// waitCode and waitMsg say why a started job waits (a rate limit until
+	// its reset): it reports queued with them as a non-terminal reason.
+	waitCode, waitMsg string
+
+	// slot is the worker's hold on an import slot; only the worker
+	// goroutine touches it.
+	slot importSlot
+}
+
+// importSlot is a worker's hold on one of the server's import slots
+// (importSem). A worker gives its slot back while it waits for a rate-limit
+// reset, so other imports run meanwhile.
+type importSlot struct {
+	sem  chan struct{}
+	held bool
+}
+
+// acquire takes a slot; false when ctx ended first.
+func (sl *importSlot) acquire(ctx context.Context) bool {
+	select {
+	case sl.sem <- struct{}{}:
+		sl.held = true
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// release gives the slot back when it is held.
+func (sl *importSlot) release() {
+	if sl.held {
+		<-sl.sem
+		sl.held = false
+	}
 }
 
 // importSource is where an import's files come from.
@@ -120,7 +158,10 @@ func (s *Server) newHFImportJob(spec transfer.HFImport) *importJob {
 // newImportJob is a queued import job of src, not yet validated.
 func (s *Server) newImportJob(jobID string, src importSource, codes importCodes) *importJob {
 	ctx, cancel := context.WithCancel(s.ctx)
-	return &importJob{jobID: jobID, src: src, codes: codes, validJob: validID(jobID), ctx: ctx, cancel: cancel, phase: transfer.PhaseQueued}
+	return &importJob{
+		jobID: jobID, src: src, codes: codes, validJob: validID(jobID), ctx: ctx, cancel: cancel,
+		phase: transfer.PhaseQueued, slot: importSlot{sem: s.importSem},
+	}
 }
 
 // setupImport restores or creates a validated job's staging. It leaves the
@@ -439,9 +480,7 @@ func (s *Server) runImport(j *importJob) {
 // worker is to stop: the job failed (recorded), or Close (staging kept) or
 // the job leaving (staging goes) aborted it.
 func (s *Server) fetchImport(j *importJob) (*pkgfmt.Listing, bool) {
-	select {
-	case s.importSem <- struct{}{}:
-	case <-j.ctx.Done():
+	if !j.slot.acquire(j.ctx) {
 		return nil, false
 	}
 	f := s.transferImport(j)
@@ -452,7 +491,7 @@ func (s *Server) fetchImport(j *importJob) (*pkgfmt.Listing, bool) {
 	if f == nil && j.pkg.Kind == pkgfmt.KindBinary {
 		listing, f = s.inspectImport(j)
 	}
-	<-s.importSem
+	j.slot.release()
 	if j.ctx.Err() != nil || f == errAborted {
 		return nil, false
 	}
@@ -570,9 +609,10 @@ func (s *Server) downloadImportFile(j *importJob, f *importFile) *jobFailure {
 // downloadWithRetries runs download attempts of f into rf until one
 // succeeds, a failure is final, the job is aborted, or hfMaxAttempts
 // consecutive attempts made no progress. A free retry (a rate limit waiting
-// for its reset) is not counted as an attempt.
+// for its reset) is not counted as an attempt, but the free waits are
+// bounded in total (nextRetry).
 func (s *Server) downloadWithRetries(j *importJob, f *importFile, rf *resumable.File, progress func(int64)) *jobFailure {
-	failures := 0
+	var st retryState
 	for {
 		before := rf.Offset()
 		err := j.src.download(j.ctx, f.spec, rf, progress)
@@ -584,18 +624,46 @@ func (s *Server) downloadWithRetries(j *importJob, f *importFile, rf *resumable.
 			return fl
 		}
 		if rf.Offset() > before {
-			failures = 0
+			st.failures = 0
 		}
-		if !he.free {
-			failures++
+		d, fl := s.nextRetry(&st, he)
+		if fl != nil {
+			return fl
 		}
-		if failures >= hfMaxAttempts {
-			return &jobFailure{he.code, he.msg + " (retries exhausted)"}
-		}
-		if !s.waitHFRetry(j, max(failures, 1), he) {
+		if !s.waitHFRetry(j, d, he) {
 			return errAborted
 		}
 	}
+}
+
+// retryState is what downloadWithRetries counts: consecutive failed
+// attempts without progress and the free (rate-limit) waiting so far.
+type retryState struct {
+	failures   int
+	freeWaited time.Duration
+}
+
+// nextRetry counts a failed attempt and returns the wait before the next
+// one, or the failure that ends the download: hfMaxAttempts counted
+// failures, or free waits beyond the total bound.
+func (s *Server) nextRetry(st *retryState, he *fetchError) (time.Duration, *jobFailure) {
+	if !he.free {
+		st.failures++
+	}
+	if st.failures >= hfMaxAttempts {
+		return 0, &jobFailure{he.code, he.msg + " (retries exhausted)"}
+	}
+	d := s.retryWait(max(st.failures, 1), he)
+	if he.free {
+		limit := rateLimitWaitTotalMax
+		if h := s.opts.hooks.rateLimitWaitTotal; h > 0 {
+			limit = h
+		}
+		if st.freeWaited += d; st.freeWaited > limit {
+			return 0, &jobFailure{he.code, he.msg + " (still limited after the longest wait)"}
+		}
+	}
+	return d, nil
 }
 
 // retryableImportFailure classifies a failed download attempt: the
@@ -620,19 +688,45 @@ func retryableImportFailure(j *importJob, rf *resumable.File, err error) (*fetch
 	return he, nil
 }
 
-// waitHFRetry waits before the n-th retry; false when the job ended first.
-func (s *Server) waitHFRetry(j *importJob, n int, he *fetchError) bool {
-	d := s.retryWait(n, he)
+// waitHFRetry waits d before a retry; false when the job ended first. A
+// free wait (a rate limit until its reset) gives the import slot back, takes
+// one again afterwards and reports the job queued with the reason meanwhile.
+func (s *Server) waitHFRetry(j *importJob, d time.Duration, he *fetchError) bool {
 	if h := s.opts.hooks.retryWait; h != nil {
 		d = h(d)
+	}
+	if he.free {
+		j.slot.release()
+		j.setWaiting(he)
 	}
 	t := time.NewTimer(d)
 	select {
 	case <-t.C:
-		return true
 	case <-j.ctx.Done():
 		t.Stop()
+		j.setWaiting(nil)
 		return false
+	}
+	if he.free {
+		j.setWaiting(nil)
+		return j.slot.acquire(j.ctx)
+	}
+	return true
+}
+
+// setWaiting records why the started job waits (he's code, with the reset
+// time when known), or clears it (nil): a waiting job reports queued with
+// the reason, without a rate.
+func (j *importJob) setWaiting(he *fetchError) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if he == nil {
+		j.waitCode, j.waitMsg = "", ""
+		return
+	}
+	j.waitCode, j.waitMsg = he.code, he.msg
+	if !he.resetAt.IsZero() {
+		j.waitMsg += " until " + he.resetAt.UTC().Format(time.RFC3339)
 	}
 }
 
@@ -679,10 +773,10 @@ func (s *Server) verifyImport(j *importJob) *jobFailure {
 			return errAborted
 		}
 		if err != nil {
-			return &jobFailure{errHFIOFailed, "staged file could not be read"}
+			return &jobFailure{j.codes.download.ioFailed, "staged file could not be read"}
 		}
 		if blob != f.spec.BlobID {
-			return &jobFailure{errHFHashMismatch, "file content does not match its git blob id"}
+			return &jobFailure{j.codes.hashMismatch, "file content does not match its git blob id"}
 		}
 	}
 	return nil
@@ -698,6 +792,12 @@ func (j *importJob) report(now time.Time) transfer.JobReport {
 	}
 	switch j.phase {
 	case transfer.PhaseTransferring:
+		if j.waitCode != "" {
+			// Not a failure: the reason a started job waits, like
+			// install.dependency_pending on a queued copy.
+			r.Phase, r.ErrorCode, r.ErrorMessage = transfer.PhaseQueued, j.waitCode, j.waitMsg
+			break
+		}
 		r.RateBPS = j.meter.value(now)
 	case transfer.PhaseDone:
 		r.Result, r.CurrentFile = j.result, ""

@@ -90,7 +90,9 @@ func (s *Server) validateGitHubImport(j *importJob, g transfer.GitHubImport) *jo
 }
 
 // checkGitHubAsset checks the import's package id, repository, tag and
-// asset fields.
+// asset fields. The tag is informational: it is validated as text but not
+// cross-checked against the asset, which is downloaded by its id and
+// verified by its digest alone.
 func checkGitHubAsset(g transfer.GitHubImport) *jobFailure {
 	switch {
 	case !validID(g.PackageID):
@@ -175,21 +177,4 @@ func (s *Server) runGitHubList(ctx context.Context, req transfer.GitHubList) tra
 // Called with s.mu held.
 func (s *Server) applyGitHubListsLocked(reqs []transfer.GitHubList) {
 	applyListsLocked(s, s.ghLists, reqs, func(r transfer.GitHubList) string { return r.ID }, s.runGitHubList)
-}
-
-// boundGitHubListReport keeps the finished GitHub list results of one report
-// within transfer.MaxGitHubListReportBytes, in order; a result that does not
-// fit waits for a later report (the first always goes).
-func boundGitHubListReport(list []transfer.GitHubListResult) []transfer.GitHubListResult {
-	out := make([]transfer.GitHubListResult, 0, len(list))
-	left := transfer.MaxGitHubListReportBytes
-	for i, r := range list {
-		n := transfer.EncodedLen(r)
-		if i > 0 && n > left {
-			continue
-		}
-		left -= n
-		out = append(out, r)
-	}
-	return out
 }

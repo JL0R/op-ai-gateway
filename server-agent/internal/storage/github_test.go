@@ -652,3 +652,120 @@ func TestGitHubImportWaitsOutRateLimit(t *testing.T) {
 		t.Errorf("waits = %v, want the reset time each", waits)
 	}
 }
+
+// TestGitHubBare429IsRateLimited pins the documented rule: any 429 is a rate
+// limit; without a reset time it is an ordinary (counted) retry.
+func TestGitHubBare429IsRateLimited(t *testing.T) {
+	st := newGHStub(t)
+	st.on(ghAPIHost, "/repos/"+ghTestRepo+"/releases", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	_, err := st.client("").ListReleases(context.Background(), ghTestRepo, 5)
+	var fe *fetchError
+	if !errors.As(err, &fe) || fe.code != errGitHubRateLimited || fe.free || !fe.resetAt.IsZero() || !fe.retryable {
+		t.Fatalf("bare 429: %+v", err)
+	}
+	// A 403 without an exhausted limit or Retry-After is access denied.
+	st.on(ghAPIHost, "/repos/"+ghTestRepo+"/releases", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "12")
+		w.WriteHeader(http.StatusForbidden)
+	})
+	if _, err := st.client("").ListReleases(context.Background(), ghTestRepo, 5); ghErrCode(err) != errGitHubUnauthorized {
+		t.Fatalf("plain 403: %v", err)
+	}
+}
+
+// TestCheckGitHubRedirectDropsAuthorization calls the redirect policy
+// directly: net/http already strips Authorization across domains, so only a
+// direct call shows the explicit delete (kept as defence in depth).
+func TestCheckGitHubRedirectDropsAuthorization(t *testing.T) {
+	first, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/o/r/releases/assets/1", http.NoBody)
+	for host, keep := range map[string]bool{
+		"objects.githubusercontent.com":        false,
+		"release-assets.githubusercontent.com": false,
+		"github.com":                           true,
+		"api.github.com":                       true,
+	} {
+		req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/x", http.NoBody)
+		req.Header.Set("Authorization", "Bearer "+ghTestToken)
+		if err := checkGitHubRedirect(req, []*http.Request{first}); err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+		if got := req.Header.Get("Authorization") != ""; got != keep {
+			t.Errorf("%s: Authorization kept = %v, want %v", host, got, keep)
+		}
+	}
+}
+
+// rateLimitForever answers the asset's API URL with an exhausted rate limit
+// that resets in an hour.
+func rateLimitForever(st *ghStub, id int64) {
+	st.on(ghAPIHost, "/repos/"+ghTestRepo+"/releases/assets/"+strconv.FormatInt(id, 10), func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+	})
+}
+
+// TestGitHubRateLimitWaitReleasesSlot: a download waiting for a rate-limit
+// reset gives its import slot back (another import runs meanwhile) and
+// reports queued with the reason github.rate_limited and the reset time.
+func TestGitHubRateLimitWaitReleasesSlot(t *testing.T) {
+	limited := zipOf(t, map[string]string{"a": "1"})
+	other := zipOf(t, map[string]string{"b": "2"})
+	st := newGHStub(t)
+	rateLimitForever(st, 42)
+	st.serveAsset(43, other)
+	e := newGHEnv(t, st, func(o *Options) {
+		o.MaxConcurrent = 1
+		o.hooks.retryWait = func(d time.Duration) time.Duration {
+			if d > time.Minute {
+				return 10 * time.Second // a rate-limit wait: long enough to observe
+			}
+			return time.Millisecond
+		}
+	})
+	a := ghImportSpec("job-gh-a", 42, limited)
+	applyGH(e.s, "e1", []transfer.GitHubImport{a})
+	j := waitPhase(t, e.s, "job-gh-a", transfer.PhaseQueued, transfer.PhaseFailed, transfer.PhaseDone)
+	deadline := time.Now().Add(10 * time.Second)
+	for j.ErrorCode != errGitHubRateLimited && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		j = waitPhase(t, e.s, "job-gh-a", transfer.PhaseQueued, transfer.PhaseFailed, transfer.PhaseDone)
+	}
+	if j.Phase != transfer.PhaseQueued || j.ErrorCode != errGitHubRateLimited || !strings.Contains(j.ErrorMessage, "until 20") {
+		t.Fatalf("waiting report: %+v", j)
+	}
+	b := ghImportSpec("job-gh-b", 43, other)
+	b.PackageID, b.Version = "spk_b", "b2"
+	applyGH(e.s, "e2", []transfer.GitHubImport{a, b})
+	if j := waitPhase(t, e.s, "job-gh-b", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+		t.Fatalf("the other import did not run while one waited: %+v", j)
+	}
+}
+
+// TestGitHubRateLimitWaitIsCapped: rate-limit waits of one download are
+// bounded in total; past the bound the job fails as github.rate_limited.
+func TestGitHubRateLimitWaitIsCapped(t *testing.T) {
+	content := zipOf(t, map[string]string{"a": "1"})
+	st := newGHStub(t)
+	rateLimitForever(st, 42)
+	var mu sync.Mutex
+	waits := 0
+	e := newGHEnv(t, st, func(o *Options) {
+		o.hooks.rateLimitWaitTotal = 90 * time.Minute
+		o.hooks.retryWait = func(time.Duration) time.Duration {
+			mu.Lock()
+			waits++
+			mu.Unlock()
+			return time.Millisecond
+		}
+	})
+	applyGH(e.s, "e1", []transfer.GitHubImport{ghImportSpec("job-gh-cap", 42, content)})
+	j := waitPhase(t, e.s, "job-gh-cap", transfer.PhaseFailed, transfer.PhaseDone)
+	mu.Lock()
+	defer mu.Unlock()
+	if j.Phase != transfer.PhaseFailed || j.ErrorCode != errGitHubRateLimited || waits != 1 {
+		t.Fatalf("report %+v after %d waits", j, waits)
+	}
+}

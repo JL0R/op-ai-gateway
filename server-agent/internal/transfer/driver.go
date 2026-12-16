@@ -135,6 +135,7 @@ func (d *Driver) merged() (json.RawMessage, bool) {
 		r := c.Report()
 		merged.Jobs = append(merged.Jobs, r.Jobs...)
 		merged.HFLists = append(merged.HFLists, r.HFLists...)
+		merged.GitHubLists = append(merged.GitHubLists, r.GitHubLists...)
 		if m := r.Mirror; m != nil {
 			mirror.Prefill = append(mirror.Prefill, m.Prefill...)
 			mirror.Fills = append(mirror.Fills, m.Fills...)
@@ -147,7 +148,10 @@ func (d *Driver) merged() (json.RawMessage, bool) {
 		normalizeMirrorReport(&mirror)
 		merged.Mirror = &mirror
 	}
-	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 && merged.Mirror == nil {
+	if len(merged.GitHubLists) > 0 {
+		merged.GitHubLists = BoundGitHubListReport(merged.GitHubLists)
+	}
+	if len(merged.Jobs) == 0 && len(merged.HFLists) == 0 && len(merged.GitHubLists) == 0 && merged.Mirror == nil {
 		return nil, false
 	}
 	raw, err := marshalReport(merged)

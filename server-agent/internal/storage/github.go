@@ -182,6 +182,10 @@ func checkGitHubRedirect(req *http.Request, via []*http.Request) error {
 	if !ghHostAllowed(req.URL) {
 		return fetchFail(errGitHubHostNotAllowed, "redirect to a host outside github refused")
 	}
+	// net/http already drops Authorization when a redirect leaves the
+	// original domain (api.github.com to an asset host); the explicit delete
+	// stays as defence in depth, so the token rule holds by this policy alone
+	// whatever the client's header-copy rules are.
 	if !ghTokenHost(req.URL) {
 		req.Header.Del("Authorization")
 	}
@@ -252,7 +256,7 @@ func ghStatusError(resp *http.Response) *fetchError {
 	}
 }
 
-// ghRateLimit recognises a rate-limit answer: a 429, or a 403 with
+// ghRateLimit recognises a rate-limit answer: any 429, or a 403 with
 // x-ratelimit-remaining 0 or a Retry-After (a secondary limit). The error
 // carries the reset time (Retry-After, else x-ratelimit-reset; zero when
 // GitHub gave neither) and waits until then; such a wait is not a failed

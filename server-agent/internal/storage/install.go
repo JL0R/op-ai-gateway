@@ -67,6 +67,8 @@ type testHooks struct {
 	// retryWait sees the wait computed before a download retry and returns
 	// the one to use.
 	retryWait func(d time.Duration) time.Duration
+	// rateLimitWaitTotal replaces rateLimitWaitTotalMax.
+	rateLimitWaitTotal time.Duration
 	// githubTransport adjusts the GitHub client's transport (a host mapping
 	// to a test server).
 	githubTransport func(*http.Transport)

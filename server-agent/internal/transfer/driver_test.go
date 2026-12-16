@@ -305,3 +305,62 @@ func TestReportMergesSync(t *testing.T) {
 		t.Error("no consumer with anything must report nothing")
 	}
 }
+
+// TestTransferDriverReportsGitHubLists: GitHub listing results leave the
+// agent like Hugging Face ones, alone (a report holding only them is sent)
+// and beside jobs.
+func TestTransferDriverReportsGitHubLists(t *testing.T) {
+	open := func(context.Context) bool { return true }
+	only := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open,
+		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{{ID: "l1", ErrorCode: "github.not_found"}}}})
+	raw, ok := only.Report()
+	if !ok {
+		t.Fatal("a report holding only GitHub lists was not sent")
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if string(m["github_lists"]) != `[{"id":"l1","error_code":"github.not_found"}]` {
+		t.Fatalf("report = %s", raw)
+	}
+
+	both := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open,
+		&fakeConsumer{report: Report{Jobs: []JobReport{{JobID: "a", Phase: PhaseQueued}}}},
+		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{{ID: "l2"}}}})
+	raw, ok = both.Report()
+	var got Report
+	if !ok || json.Unmarshal(raw, &got) != nil || len(got.Jobs) != 1 || len(got.GitHubLists) != 1 || got.GitHubLists[0].ID != "l2" {
+		t.Fatalf("report = %s", raw)
+	}
+}
+
+// TestTransferDriverBoundsGitHubLists: the GitHub results of one merged
+// report stay within MaxGitHubListReportBytes; one that does not fit waits
+// for a later report (the first always goes).
+func TestTransferDriverBoundsGitHubLists(t *testing.T) {
+	big := func(id string) GitHubListResult {
+		as := make([]GitHubAsset, 500)
+		for i := range as {
+			as[i] = GitHubAsset{ID: int64(i + 1), Name: strings.Repeat("n", 120) + ".zip", Size: 1, SHA256: strings.Repeat("a", 64)}
+		}
+		return GitHubListResult{ID: id, Releases: []GitHubRelease{{Tag: "b1", Assets: as}}}
+	}
+	if n := EncodedLen(big("x")); n < 100<<10 || n > MaxGitHubListReportBytes/2 {
+		t.Fatalf("fixture size %d", n)
+	}
+	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true },
+		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{big("l1"), big("l2")}}},
+		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{big("l3")}}})
+	raw, ok := d.Report()
+	var got Report
+	if !ok || json.Unmarshal(raw, &got) != nil {
+		t.Fatalf("report = %.200s", raw)
+	}
+	if len(got.GitHubLists) != 2 || got.GitHubLists[0].ID != "l1" || got.GitHubLists[1].ID != "l2" {
+		t.Fatalf("kept %d GitHub results", len(got.GitHubLists))
+	}
+	if n := EncodedLen(got.GitHubLists); n > MaxGitHubListReportBytes {
+		t.Fatalf("GitHub results encode to %d bytes", n)
+	}
+}

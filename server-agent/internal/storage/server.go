@@ -683,7 +683,7 @@ func (s *Server) Report() transfer.Report {
 		imports = append(imports, j)
 	}
 	lists := doneListResults(s.lists)
-	ghLists := doneListResults(s.ghLists) // a done result never changes: bounded after unlock
+	ghLists := doneListResults(s.ghLists)
 	s.mu.Unlock()
 	now := s.opts.Now()
 	for _, u := range sessions {
@@ -698,7 +698,9 @@ func (s *Server) Report() transfer.Report {
 		r.HFLists = lists
 	}
 	if len(ghLists) > 0 {
-		r.GitHubLists = boundGitHubListReport(ghLists)
+		// Bounded per report by the transfer driver, which merges every
+		// consumer's results (transfer.BoundGitHubListReport).
+		r.GitHubLists = ghLists
 	}
 	return r
 }

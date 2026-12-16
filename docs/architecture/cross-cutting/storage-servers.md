@@ -1108,8 +1108,9 @@ truncated?, error_code?, error_message?, rate_limit_reset?}` lists the releases 
 `truncated`), and the GitHub results of one report within 256 KiB (a result that does not fit waits for
 a later report). A failed listing keeps one of `github.invalid_request` (the repository is not
 `owner/name` in GitHub's alphabet), `github.not_found`, `github.unauthorized`, `github.rate_limited`,
-`github.unavailable`, `github.bad_response` or `github.host_not_allowed`; a rate-limited one carries the
-reset time when GitHub sent it (`x-ratelimit-reset`, or `Retry-After` for a secondary limit).
+`github.unavailable`, `github.bad_response` or `github.host_not_allowed`. Any 429, and a 403 with
+`x-ratelimit-remaining: 0` or a `Retry-After` (a secondary limit), is `github.rate_limited`; a
+rate-limited listing carries the reset time when GitHub sent it (`x-ratelimit-reset`, or `Retry-After`).
 
 **Import.** A `github_imports` entry `{job_id, package_id, repo, tag, asset_id, asset_name, size,
 sha256, name, version, variant?, platform?, shared?}` is one job. The asset name must end in `.zip` or
@@ -1124,8 +1125,13 @@ hash state, retries with backoff, `github.size_mismatch` for a body longer or sh
 `github.digest_mismatch`. The verified archive is inspected like an upload's ([§14](#14-archive-compatibility),
 an `archive.*` code on refusal), so the done result carries `entries` with per-entry SHA-256 and the
 descriptor, and it is installed through the same intent, content store and manifest as every other
-ingest. A rate-limited download waits until the reset time (at most 65 minutes per wait) without
-counting as a failed attempt; any other transient failure counts like a Hugging Face one.
+ingest. A rate-limited download with a reset time waits until then (at most 65 minutes per wait and
+24 hours in total, then it fails as `github.rate_limited`) without counting as a failed attempt; it
+gives its import slot back while it waits, so other imports run, and reports `queued` with the reason
+`github.rate_limited` in `error_code` (the reset time in `error_message`), which the gateway shows as
+the progress reason like `install.dependency_pending` and which is never a failure. Any other transient
+failure, a 429 without a reset time included, counts like a Hugging Face one. The `tag` of an import is
+informational: the asset is fetched by its id and verified by its digest, not checked against the tag.
 
 ## 12. Ingest jobs, progress and history
 

@@ -397,7 +397,8 @@ type GitHubList struct {
 // its name, size and GitHub's SHA-256 digest from the listing) becomes the
 // binary package PackageID at name/version/variant/platform; its archive
 // format follows from the asset name (.zip or .tar.gz). Shared marks a
-// shared package. An asset without a digest is refused.
+// shared package. An asset without a digest is refused. Tag is
+// informational (the asset is fetched by id and verified by digest).
 type GitHubImport struct {
 	JobID     string `json:"job_id"`
 	PackageID string `json:"package_id"`
@@ -761,6 +762,26 @@ func BoundGitHubListResult(r GitHubListResult) GitHubListResult {
 		}
 	}
 	return cut(lo)
+}
+
+// BoundGitHubListReport keeps the GitHub list results of one report, in
+// order, within MaxGitHubListReportBytes encoded. A result that does not fit
+// is left out of this report and goes in a later one, once the results
+// before it left the document (a listing result is repeated until then);
+// the first result always goes (BoundGitHubListResult keeps it below the
+// bound).
+func BoundGitHubListReport(list []GitHubListResult) []GitHubListResult {
+	out := make([]GitHubListResult, 0, len(list))
+	left := MaxGitHubListReportBytes
+	for i, r := range list {
+		n := EncodedLen(r)
+		if i > 0 && n > left {
+			continue
+		}
+		left -= n
+		out = append(out, r)
+	}
+	return out
 }
 
 // Consumer acts on the document and reports what it did. Apply is called with

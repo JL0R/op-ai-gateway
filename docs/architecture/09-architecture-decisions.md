@@ -17478,9 +17478,11 @@ the storage server a general web client.
   `storage_github_token_env` names (file and environment only) and sent only to `api.github.com` and `github.com`;
   the asset hosts, which get signed URLs, never see it. Without a token the agent is unauthenticated (60 API
   requests per hour), which a listing per check interval and one API request per download fit.
-- **A rate limit waits, it does not fail.** A 403 or 429 with an exhausted limit (or a `Retry-After`) is
-  `github.rate_limited` with the reset time: a listing reports it with `rate_limit_reset`, a download waits until the
-  reset (at most 65 minutes per wait) without counting a failed attempt.
+- **A rate limit waits, it does not fail.** Any 429, and a 403 with an exhausted limit (or a `Retry-After`), is
+  `github.rate_limited`, with the reset time when GitHub sends one: a listing reports it with `rate_limit_reset`; a
+  download waits until the reset (at most 65 minutes per wait, 24 hours in total) without counting a failed attempt,
+  gives its import slot back meanwhile so other imports run, and reports `queued` with the reason
+  `github.rate_limited` (the reset time in its message). A 429 without a reset time is an ordinary counted retry.
 - **Bounded results.** A listing asks for 20 releases and lists at most 100 uploaded assets per release; one result
   encodes within 128 KiB (oldest releases dropped, `truncated`) and the results of one report within 256 KiB, so a
   report stays within one WebSocket frame.
