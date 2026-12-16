@@ -146,7 +146,8 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../uploads/{job}/files/{index}?offset=N, and the Hugging Face routes POST
 // .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
 // copy routes GET .../packages/{pkg}/copy-targets and POST
-// .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies, and POST
+// .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies and
+// .../packages/{pkg}/exclude-from-cleanup, and POST
 // .../compare, and POST .../extract, and the GitHub routes GET|POST
 // .../github/sources, PUT|DELETE .../github/sources/{sid}, POST
 // .../github/listings, GET .../github/listings/{rid} and POST
@@ -175,6 +176,8 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		s.handleStoragePackageDelete(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "dependencies":
 		s.handleStoragePackageDependencies(w, r, token, serverID, parts[2])
+	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "exclude-from-cleanup":
+		s.handleStoragePackageExcluded(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copy-targets":
 		s.handleStorageCopyTargets(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
@@ -256,6 +259,36 @@ func (s *Server) handleStoragePackageDependencies(w http.ResponseWriter, r *http
 		return
 	}
 	dto, err := s.Portal.SetStoragePackageDependencies(r.Context(), token, serverID, pkg, req.Dependencies)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// storageExcludedRequest is the body of PUT
+// .../packages/{pkg}/exclude-from-cleanup; excluded is required.
+type storageExcludedRequest struct {
+	Excluded *bool `json:"excluded"`
+}
+
+// handleStoragePackageExcluded serves PUT
+// .../packages/{pkg}/exclude-from-cleanup: it marks the package as excluded
+// from the automatic retention of GitHub sources, or lifts the mark, and
+// answers the package.
+func (s *Server) handleStoragePackageExcluded(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var req storageExcludedRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	if req.Excluded == nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the body must carry excluded (true or false)", ""))
+		return
+	}
+	dto, err := s.Portal.SetStoragePackageExcluded(r.Context(), token, serverID, pkg, *req.Excluded)
 	if err != nil {
 		writePortalStorageError(w, err, codeStorageCatalogFailed)
 		return

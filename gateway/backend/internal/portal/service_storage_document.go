@@ -633,6 +633,19 @@ type storageRuntime struct {
 	// last_checked_at decides). Guarded by mu.
 	ghChecks   map[string]ghCheckMark
 	ghApplying map[string]struct{}
+	// ghRetention is, per auto source, this process's newest retention run
+	// (ghRetentionMark), and ghRetentionDirty the storage servers a job of
+	// which finished since their sources' last run: both decide when the
+	// next run is due (githubRetentionDue). Memory only: after a restart
+	// every auto source is retained at the first pass. Guarded by mu.
+	ghRetention      map[string]ghRetentionMark
+	ghRetentionDirty map[string]struct{}
+	// installedMarks are, per AI server, when this process last stored its
+	// installed-package inventory and when a copy onto it last finished
+	// (installedMark); retention trusts only a fresh inventory newer than
+	// its copies. Memory only: after a restart no inventory counts until
+	// the server reports it again. Guarded by mu.
+	installedMarks map[string]installedMark
 	// ghSourceMu serializes the read-modify-write of GitHub source rows (an
 	// operator's change, a delete and the scheduler's outcome with its
 	// mark). Lock order: ghSourceMu, then mu; never taken with mu or
@@ -1184,6 +1197,11 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 	if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
 		slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
 	}
+	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID && jr.Phase == transferPhaseDone {
+		// A copy cancelled or failed by the gateway that the target finished
+		// anyway: its inventory may not show the package yet.
+		s.noteInstalledCopy(job.TargetServerID)
+	}
 	if lateIngestDone(job, serverID, jr) {
 		return s.removeLateIngest(ctx, job)
 	}
@@ -1212,8 +1230,12 @@ func reportedJobState(phase string) (string, bool) {
 // delete handler in service_storage_catalog.go, the copy handler in
 // service_storage_copies.go), then releases the queued jobs of the job's
 // source (and a copy's target): a finished job may have freed a slot. A failed
-// release is logged; the sweeper retries it.
+// release is logged; the sweeper retries it. Retention learns of every
+// outcome first (noteRetentionOutcome).
 func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	// Before the handler: a copy may have installed its package even when
+	// recording the outcome fails.
+	s.noteRetentionOutcome(job, out)
 	var err error
 	switch job.Kind {
 	case routing.StorageJobUpload:

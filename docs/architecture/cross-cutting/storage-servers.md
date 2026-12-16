@@ -1280,6 +1280,74 @@ source whose last check failed is checked once at once.
   is retried one interval later. A source switched to `manual` or deleted while its request was
   outstanding ignores the answer.
 
+**The gateway: retention (`auto`).** The same scheduler pass removes old versions of the packages
+an `auto` source downloaded (`applyRetention`); `manual` and `notify` sources, uploads and Hugging
+Face imports are never cleaned up. The packages of a source are those with source `github` and the
+source's repository in `gh_repo`, whether the scheduler or an operator imported them: a manual
+import of the same repository counts in the order below and can be removed like an automatic one
+(exclude it to keep it).
+
+- **When.** Retention runs for an `auto` source in a pass when this process has not run it yet (so
+  at the first pass after a gateway restart), when a job whose source is the storage server
+  reported its outcome since the last run (an import, a copy, a done package delete; not a failed
+  or cancelled delete, which is tried again at the next interval rather than at once), when its last
+  run waited (for imports or inventories) or failed, and otherwise once per check interval. It waits
+  while a `github_import` of the repository on that server is queued or running, so a release is
+  ranked only once all of its downloads have ended. Only servers that pass the scheduled check's
+  gates (module on, `storage_github`, role effective with a binaries directory) are retained. The run
+  marks live in memory only. Running it twice changes nothing: a package being deleted neither
+  counts nor is deleted again.
+- **Which versions stay.** Per track, the source's packages of one name, variant and platform that
+  are not shared and are `ready` or `missing`, ordered newest first by `gh_published_at` (a missing
+  one counting as the oldest, ties by the larger tag in byte order), the first `keep_versions` stay,
+  so a newer Vulkan build never pushes a CUDA build out. A `failed` package is the scheduler's retry
+  and is never touched; an `ingesting` or `deleting` one is not counted.
+- **What is never removed.** Of the older ones, a package stays when it is **installed** on any AI
+  server, when it is **excluded from clean-up**, when a package that stays **depends** on it, and
+  when a queued or running job works on it (a copy included: retention never cancels a copy, which
+  an operator's delete would). Installed means a row of any AI server's installed-package inventory
+  ([§19](#19-installed-packages-and-their-deletion)) whose `package_id` is the package's id: the agent's
+  ledger record carries the id of the catalog package it was copied from, also after the package's
+  content changed (an extract), so it is the inventory's most reliable key; a copy installs its
+  shared dependencies under their own ids. Being installed counts whether or not an instance runs it.
+- **Unknown inventories block everything.** An AI server that ever reported an install directory
+  (the stored install capabilities; a copy needs one, so any other server holds no copied package)
+  must have an inventory retention can trust: its agent declares `storage_target` and
+  `runtime_installed_binaries`, this gateway process stored its inventory less than twice the
+  agent's default report interval ago (60 minutes; the agent sends a changed inventory at once and
+  an unchanged one every `system_report_interval`, 30 minutes by default) and after the last copy
+  onto it finished (the done report reaches the gateway before the next inventory does). While any
+  such server's inventory is unknown (not reported since the gateway started, or the agent's
+  declaration is not known yet), unsupported or stale, the server counts as having every package
+  installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
+  `storage.retention_blocked` until a run finds every inventory fresh. An offline copy target
+  therefore stops all clean-up until it reports again or is removed from the gateway.
+- **Shared packages.** After the builds, a shared package created from the source (source `github`,
+  same repository) is removed when no package depends on it, it is not installed anywhere, not
+  excluded and not busy. A dependant that is being deleted still depends on it, so the shared package
+  goes on a later run, once the dependant's delete is done (the normal delete refuses a shared
+  package with dependants). Shared packages from uploads, extracts or other repositories are never
+  touched.
+- **How.** Each removal is the normal package delete (`storage_delete` job, the package
+  `deleting` until the agent confirms) with no initiating user and `"reason": "retention"` in the
+  job's snapshot ([§12](#12-ingest-jobs-progress-and-history)). Every candidate is checked again
+  under the catalog lock just before its delete (still not excluded, no job on it); a package the
+  delete refuses then (`storage.package_busy`, among it a late extract result that may still change
+  it, `storage.package_in_use`, or gone) is skipped for this run and logged, and the rest of the run
+  goes on. A store error fails the run, which the next pass repeats.
+- **Source state precedence.** The source's `state` is shared with the scheduled check: a failed
+  check (`rate_limited` or `error`) and a failing download (`error` with its code) come first and
+  are never replaced by retention; `retention_blocked` is set only on a source without another
+  state; a successful check clears its own states but keeps `retention_blocked`, which only a
+  retention run that finds every inventory fresh clears; a successful retention never clears a
+  check's state. Leaving mode `auto` clears `retention_blocked`.
+
+**Excluding a package.** `PUT /api/portal/storage-servers/{id}/packages/{pkg}/exclude-from-cleanup
+{"excluded": true|false}` (manage gate, like a delete; `excluded` is required) marks any package of
+the server as excluded from the automatic retention, or lifts the mark, and answers the package
+(`exclude_from_cleanup`, also in the catalog). The mark changes nothing else: an operator can still
+delete an excluded package.
+
 **The portal.** The catalog view of a storage server shows a **GitHub sources** section to a caller
 with the manage right when the agent declares `storage_github` (the status' `github`). It adds a
 repository (only the repository: a source added there is `manual` with the defaults) and removes one
@@ -1311,7 +1379,8 @@ storage.invalid_limit`) lists the jobs of the server newest first, each with
 `id`, `kind`, `state`, `initiated_by(_name)`, `source_server_id`,
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
 snapshot; a job the gateway created by itself has an empty `initiated_by` and the
-snapshot's `reason`, `auto_download` for a scheduled GitHub download,
+snapshot's `reason`: `auto_download` for a scheduled GitHub download and `retention` for a
+package delete of a source's automatic retention,
 [§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
 the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
@@ -2761,6 +2830,23 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   release again, and the source shows `state` `error` with the earlier failure's code (for example
   `github.digest_mismatch`) until a download succeeds. Look at the failed job, fix the cause or
   switch the source to `notify`; deleting the failed package does not stop the retries.
+- **Retention waits for every copy target.** An `auto` source deletes nothing while any AI server
+  that ever reported an install directory is offline, runs an agent that does not report its
+  installed packages, or has not reported them for an hour, and its source shows
+  `retention_blocked` ([§11.1](#111-github-releases)). Bring the server back or remove it from the
+  gateway. The gateway assumes the agent's default `system_report_interval` of 30 minutes; an agent
+  configured with a longer one looks stale between its reports, so retention runs only shortly
+  after each. An AI server whose install directories were removed from its configuration keeps
+  its last reported install capabilities and blocks retention the same way. After a gateway
+  restart retention waits until every copy target has reported its inventory again (an agent
+  connected over WebSocket does so when it reconnects).
+- **Retention also removes builds you imported by hand.** Every package of the source's
+  repository counts in its tracks, and a shared package of that repository that nothing depends on
+  any more is removed, also one imported on its own. Tick "exclude from clean-up" on a package to
+  keep it.
+- **A failed or missing package and retention.** A `failed` package is never removed by retention
+  (delete it yourself); a `missing` one counts as a version and is removed like a `ready` one once
+  it is old enough.
 
 ## 22. Failure and restart behaviour
 
@@ -2774,6 +2860,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
+| Gateway restart and GitHub retention | The retention marks and the inventory times are memory only: every `auto` source is retained at the first pass, and nothing is deleted until every copy target has reported its installed packages to this process; meanwhile the source shows `retention_blocked` ([§11.1](#111-github-releases)) |
 | Gateway restart with scheduled GitHub checks outstanding | The outstanding list requests are gone; a due source asks again on the scheduler's next pass. `last_checked_at` is persisted, so sources checked recently are not asked again; a source whose last check failed is checked once at once ([§11.1](#111-github-releases)) |
 | Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages, a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
@@ -2836,6 +2923,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.agent_too_old` (409) | `github/sources` (create), `github/listings`, `github/imports` | The storage agent does not declare `storage_github` (the message says so); as a job error (gateway, `github_import`) the agent withdrew it before the import was sent ([§11.1](#111-github-releases)) |
 | `storage.invalid_dependency` | job error (gateway, `github_import`) | A shared package the import depends on could not be imported, or no longer is a valid dependency when the import starts ([§11.1](#111-github-releases)) |
 | `github.*` listing codes; `storage.package_exists`, `storage.package_not_found`, `storage.package_busy`, `storage.github_import_invalid`, `storage.invalid_dependency`, `storage.invalid_platform`, `storage.agent_too_old`, `storage.dir_not_configured`, `storage.space_unknown`, `storage.space_insufficient` | a source's `error` (scheduled check) | The source's last check failed: its listing failed (`state` `rate_limited` for `github.rate_limited`, `error` otherwise) or the automatic download was refused (`state` `error`); no job was created ([§11.1](#111-github-releases)) |
+| `storage.retention_blocked` | a source's `error` (state `retention_blocked`) | The source's automatic retention deletes nothing because an AI server that may hold installed packages has an unknown, stale or unsupported installed-package inventory; it clears at the first retention run that finds every inventory fresh, and never replaces a check's `rate_limited` or `error` ([§11.1](#111-github-releases)) |
 | `github.result_mismatch` | job error (gateway, `github_import`) | The done report does not match the asset the job asked for ([§11.1](#111-github-releases)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |

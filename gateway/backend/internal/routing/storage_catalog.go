@@ -323,6 +323,10 @@ type StorageCatalogStore interface {
 	SetStoragePackageReady(ctx context.Context, id string, content StoragePackageContent) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error
+	// SetStoragePackageExcluded writes exclude_from_cleanup only (the
+	// automatic retention of a GitHub source leaves an excluded package
+	// alone). An unknown package is ErrStoragePackageNotFound.
+	SetStoragePackageExcluded(ctx context.Context, id string, excluded bool) error
 	// DeleteStoragePackage removes the package, its files and its own
 	// dependencies. A shared package that other packages still depend on is
 	// ErrStoragePackageHasDependants.

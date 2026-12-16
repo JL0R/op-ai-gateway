@@ -89,6 +89,35 @@ func TestStorageCatalogEndpoint(t *testing.T) {
 	doGroupReq(t, env.srv, env.viewer, http.MethodDelete, base+"/packages/spk_1", nil, http.StatusForbidden, nil)
 }
 
+func TestStoragePackageExcludeEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_1", routing.StoragePackageReady)
+	url := "/api/portal/storage-servers/" + env.storageServer + "/packages/spk_1/exclude-from-cleanup"
+
+	var dto portal.StoragePackageDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusOK, &dto)
+	if dto.ID != "spk_1" || !dto.ExcludeFromCleanup {
+		t.Fatalf("excluded package = %+v", dto)
+	}
+	var cat portal.StorageCatalogDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/storage-servers/"+env.storageServer+"/packages", nil, http.StatusOK, &cat)
+	if len(cat.Packages) != 1 || !cat.Packages[0].ExcludeFromCleanup {
+		t.Fatalf("catalog after the exclusion = %+v", cat.Packages)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, url, map[string]bool{"excluded": false}, http.StatusOK, &dto)
+	if dto.ExcludeFromCleanup {
+		t.Fatalf("lifted exclusion = %+v", dto)
+	}
+	rec := doGroupReqRecorder(t, env.srv, env.owner, http.MethodPut, url, map[string]string{})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "excluded") {
+		t.Fatalf("body without excluded = %d %s", rec.Code, rec.Body.String())
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]bool{"excluded": true}, http.StatusMethodNotAllowed, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, "/api/portal/storage-servers/"+env.storageServer+"/packages/spk_nope/exclude-from-cleanup", map[string]bool{"excluded": true}, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.other, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusNotFound, nil)
+}
+
 func TestStorageJobsEndpointOverlaysProgress(t *testing.T) {
 	env := newStorageEndpointEnv(t)
 	env.pkg(t, "spk_1", routing.StoragePackageReady)

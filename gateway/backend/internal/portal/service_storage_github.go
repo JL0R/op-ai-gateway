@@ -361,6 +361,10 @@ func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, 
 		// its last check would never change again.
 		src.AvailableTag, src.State, src.Error = "", "", ""
 	}
+	if src.Mode != routing.GitHubModeAuto && src.State == githubSourceRetentionBlocked {
+		// Only an auto source has a retention that could clear it.
+		src.State, src.Error = "", ""
+	}
 	if err := s.routes.UpdateGitHubSource(ctx, src); err != nil {
 		return GitHubSourceDTO{}, mapGitHubSourceErr(err)
 	}

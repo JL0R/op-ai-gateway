@@ -205,6 +205,16 @@ func (s *SQLStore) SetStoragePackageState(ctx context.Context, id, state, errMsg
 	return requireAffectedAs(res, routing.ErrStoragePackageNotFound)
 }
 
+// SetStoragePackageExcluded writes exclude_from_cleanup only.
+func (s *SQLStore) SetStoragePackageExcluded(ctx context.Context, id string, excluded bool) error {
+	res, err := s.exec(ctx, `update storage_packages set exclude_from_cleanup = ?, updated_at = ? where id = ?`,
+		boolInt(excluded), time.Now().UTC(), id)
+	if err != nil {
+		return fmt.Errorf("set storage package excluded: %w", err)
+	}
+	return requireAffectedAs(res, routing.ErrStoragePackageNotFound)
+}
+
 // DeleteStoragePackage removes the package; its files and its own
 // dependencies cascade. The shared_package_id foreign key has no cascade, so a
 // shared package that still has dependants is refused with

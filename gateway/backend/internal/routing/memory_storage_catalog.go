@@ -117,6 +117,20 @@ func (m *MemoryStore) SetStoragePackageState(_ context.Context, id, state, errMs
 	return nil
 }
 
+// SetStoragePackageExcluded mirrors the SQL update of exclude_from_cleanup.
+func (m *MemoryStore) SetStoragePackageExcluded(_ context.Context, id string, excluded bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[id]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	p.ExcludeFromCleanup = excluded
+	p.UpdatedAt = time.Now().UTC()
+	m.storagePackages[id] = p
+	return nil
+}
+
 func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

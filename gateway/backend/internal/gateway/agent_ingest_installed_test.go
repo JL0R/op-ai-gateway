@@ -6,6 +6,8 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"op-ai-gateway/internal/portal"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +72,38 @@ func TestIngestInstalledPackagesDelta(t *testing.T) {
 	ingestInstalledSample(t, srv, `,"installed_packages":[]`)
 	if got := installedJobIDs(t, srv); len(got) != 0 {
 		t.Fatalf("[] must clear, got %v", got)
+	}
+}
+
+// installedNoteRecorder records the inventory notes the ingest hands the
+// portal.
+type installedNoteRecorder struct {
+	portal.API
+	notes []string
+}
+
+func (r *installedNoteRecorder) NoteInstalledPackagesReported(serverID string, _ time.Time) {
+	r.notes = append(r.notes, serverID)
+}
+
+// TestIngestInstalledPackagesNotesPortal pins that a stored inventory, an
+// empty one included, is noted with the portal (retention trusts only a
+// fresh inventory), and that a sample without the field or with an
+// oversized list notes nothing.
+func TestIngestInstalledPackagesNotesPortal(t *testing.T) {
+	srv := NewTestServer()
+	rec := &installedNoteRecorder{API: srv.Portal}
+	srv.Portal = rec
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+installedEntry("sjb_a", "llama")+`]`)
+	ingestInstalledSample(t, srv, ``)
+	ingestInstalledSample(t, srv, `,"installed_packages":[]`)
+	list := make([]string, maxInstalledPackagesPerSample+1)
+	for i := range list {
+		list[i] = installedEntry("sjb_"+strconv.Itoa(i), "llama")
+	}
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join(list, ",")+`]`)
+	if got := strings.Join(rec.notes, ","); got != transfersServerID+","+transfersServerID {
+		t.Fatalf("notes = %q, want two for %s", got, transfersServerID)
 	}
 }
 

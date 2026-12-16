@@ -757,3 +757,32 @@ func TestDeletingSharedWithDependantFails(t *testing.T) {
 		}
 	})
 }
+
+func TestStoragePackageExcludedRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		pkg := storageTestPackage("pkg_1", "srv_a", now)
+		pkg.State = routing.StoragePackageReady
+		if err := s.CreateStoragePackage(ctx, pkg); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_1", true); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_1")
+		if err != nil || !got.ExcludeFromCleanup || got.State != routing.StoragePackageReady {
+			t.Fatalf("excluded package = %+v, %v", got, err)
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_1", false); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.StoragePackage(ctx, "pkg_1"); got.ExcludeFromCleanup {
+			t.Fatal("exclusion not lifted")
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_nope", true); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+			t.Fatalf("unknown package = %v", err)
+		}
+	})
+}

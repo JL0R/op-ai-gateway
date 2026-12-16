@@ -92,6 +92,8 @@ func githubTrackMatch(repo, tag string, tr routing.GitHubTrack, name string) (As
 // while the storage module is off. The answer is applied when the agent
 // reports it (applyGitHubCheck). A server whose share of pending requests is
 // taken is skipped for the rest of this pass and asked again on the next.
+// The same pass runs the retention of the auto sources of those servers
+// that is due (retainGitHubSources).
 // A store error of one server does not stop the others; the errors are
 // returned together.
 func (s *Service) RunGitHubSourceChecks(ctx context.Context, now time.Time) error {
@@ -115,7 +117,8 @@ func (s *Service) RunGitHubSourceChecks(ctx context.Context, now time.Time) erro
 	return errors.Join(errs...)
 }
 
-// checkServerGitHubSources asks for the listings of srv's due sources.
+// checkServerGitHubSources asks for the listings of srv's due sources and
+// runs the retention of its auto sources that is due.
 func (s *Service) checkServerGitHubSources(ctx context.Context, srv routing.AIServer, now time.Time) error {
 	if !srv.HasRole(routing.ServerRoleStorage) || !s.agentHas(srv.ID, AgentFeatureStorageGitHub) {
 		return nil
@@ -127,13 +130,20 @@ func (s *Service) checkServerGitHubSources(ctx context.Context, srv routing.AISe
 	if err != nil {
 		return err
 	}
+	s.askGitHubSourceChecks(srv.ID, sources, now)
+	return s.retainGitHubSources(ctx, srv.ID, sources, now)
+}
+
+// askGitHubSourceChecks adds a list request for each of sources that is due
+// and pushes the server's document when it asked for one.
+func (s *Service) askGitHubSourceChecks(serverID string, sources []routing.GitHubSource, now time.Time) {
 	asked := false
 	for _, src := range sources {
 		if !s.githubSourceDue(src, now) {
 			continue
 		}
 		l := &ghListing{
-			id: "ghl_" + compactRandomHex(16), serverID: srv.ID, repo: src.Repo, sourceID: src.ID,
+			id: "ghl_" + compactRandomHex(16), serverID: serverID, repo: src.Repo, sourceID: src.ID,
 			state: GitHubListingPending, createdAt: now, expiresAt: now.Add(githubListingTTL),
 		}
 		if err := s.addGitHubListing(l, now); err != nil {
@@ -143,9 +153,8 @@ func (s *Service) checkServerGitHubSources(ctx context.Context, srv routing.AISe
 		asked = true
 	}
 	if asked {
-		s.transferDocumentChanged(srv.ID)
+		s.transferDocumentChanged(serverID)
 	}
-	return nil
 }
 
 // ghCheckMark is a source's newest scheduled check this process finished:
@@ -210,14 +219,16 @@ func (s *Service) forgetGitHubSourceChecks(sourceID string) {
 	defer s.storage.mu.Unlock()
 	delete(s.storage.ghChecks, sourceID)
 	delete(s.storage.ghApplying, sourceID)
+	delete(s.storage.ghRetention, sourceID)
 }
 
-// pruneGitHubCheckMarks drops the marks of sources that no longer exist (a
-// source removed with its server, which DeleteGitHubSource never sees).
+// pruneGitHubCheckMarks drops the check and retention marks of sources that
+// no longer exist (a source removed with its server, which
+// DeleteGitHubSource never sees).
 // It reads the sources of every server, and only while there are marks.
 func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.AIServer) error {
 	s.storage.mu.Lock()
-	marks := len(s.storage.ghChecks) + len(s.storage.ghApplying)
+	marks := len(s.storage.ghChecks) + len(s.storage.ghApplying) + len(s.storage.ghRetention)
 	s.storage.mu.Unlock()
 	if marks == 0 {
 		return nil
@@ -244,6 +255,11 @@ func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.A
 			delete(s.storage.ghApplying, id)
 		}
 	}
+	for id := range s.storage.ghRetention {
+		if _, ok := exists[id]; !ok {
+			delete(s.storage.ghRetention, id)
+		}
+	}
 	return nil
 }
 
@@ -251,7 +267,8 @@ func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.A
 
 // ghCheckOutcome is what one answered check does to its source. failed sets
 // state and code and leaves the rest; otherwise availableTag is written,
-// last_checked_at set and state and error cleared, unless downloadFailed
+// last_checked_at set and state and error cleared (retention_blocked
+// excepted, which only a retention run clears), unless downloadFailed
 // names the failure code of a release that was downloaded before and
 // failed (state error with that code; the download was started again).
 // retryAfter is, for a failed check, the earliest retry GitHub asked for (a
@@ -362,7 +379,12 @@ func (s *Service) recordGitHubCheck(ctx context.Context, src routing.GitHubSourc
 	case out.failed:
 		cur.State, cur.Error = out.state, out.code
 	default:
-		cur.State, cur.Error, cur.AvailableTag, cur.LastCheckedAt = "", "", out.availableTag, now
+		cur.AvailableTag, cur.LastCheckedAt = out.availableTag, now
+		if cur.State != githubSourceRetentionBlocked {
+			// retention_blocked is retention's state, which only a
+			// retention run clears.
+			cur.State, cur.Error = "", ""
+		}
 		if out.downloadFailed != "" {
 			cur.State, cur.Error = githubSourceError, out.downloadFailed
 		}

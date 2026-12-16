@@ -232,8 +232,21 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 	if err != nil {
 		return StorageJobDTO{}, err
 	}
+	var dto StorageJobDTO
+	err = s.runStoragePackageDelete(ctx, func() ([]string, error) {
+		d, touched, err := s.deleteStoragePackageLocked(ctx, principal, srv, packageID, "")
+		dto = d
+		return touched, err
+	})
+	return dto, err
+}
+
+// runStoragePackageDelete runs del under catalogMu, then releases the
+// queued jobs of and pushes the documents of the servers it touched (the
+// source, and the servers of the copies it cancelled), whatever its error.
+func (s *Service) runStoragePackageDelete(ctx context.Context, del func() ([]string, error)) error {
 	s.storage.catalogMu.Lock()
-	dto, touched, err := s.deleteStoragePackageLocked(ctx, principal, srv, packageID)
+	touched, err := del()
 	s.storage.catalogMu.Unlock()
 	// Cancelled copies free slots and leave the documents of both servers.
 	wctx := context.WithoutCancel(ctx)
@@ -243,12 +256,14 @@ func (s *Service) DeleteStoragePackage(ctx context.Context, principal auth.Token
 		}
 		s.transferDocumentChanged(id)
 	}
-	return dto, err
+	return err
 }
 
-// deleteStoragePackageLocked is DeleteStoragePackage under catalogMu. touched
-// lists the servers of the copies it cancelled.
-func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth.Token, srv routing.AIServer, packageID string) (StorageJobDTO, []string, error) {
+// deleteStoragePackageLocked is DeleteStoragePackage under catalogMu, with
+// reason as the job snapshot's reason (retention for the automatic
+// retention, empty for an operator). touched lists the servers of the
+// copies it cancelled.
+func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth.Token, srv routing.AIServer, packageID, reason string) (StorageJobDTO, []string, error) {
 	var touched []string
 	pkg, err := s.routes.StoragePackage(ctx, packageID)
 	if err != nil {
@@ -271,7 +286,7 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 	}
 	now := s.clock().UTC()
 	snap := storageDeleteSnapshot(pkg)
-	snap.PreviousState = prev
+	snap.PreviousState, snap.Reason = prev, reason
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return StorageJobDTO{}, touched, err

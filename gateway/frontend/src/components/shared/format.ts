@@ -104,6 +104,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'storage.github_listing_not_ready': 'errorStorageGitHubListingNotReady',
   'storage.github_listing_limit': 'errorStorageGitHubListingLimit',
   'storage.github_import_invalid': 'errorStorageGitHubImportInvalid',
+  'storage.retention_blocked': 'errorStorageRetentionBlocked',
   'job.agent_silent': 'errorJobAgentSilent',
   'job.failed': 'errorJobFailed',
   'job.snapshot_invalid': 'errorJobSnapshotInvalid',

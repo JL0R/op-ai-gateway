@@ -3181,6 +3181,27 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/exclude-from-cleanup:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Exclude a package from the automatic retention
+      description: >
+        Body {excluded: true|false} (required, else 400 request.invalid_json).
+        Marks the package as excluded from the automatic retention of the
+        storage server's GitHub sources in mode auto, or lifts the mark; any
+        package may carry it and an operator can still delete it. Answers 200
+        with the package (exclude_from_cleanup). 403 storage.manage_forbidden
+        for a viewer, 404 storage.package_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/storage-servers/{id}/compare:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }

@@ -5329,6 +5329,8 @@ const de = {
   errorStorageGitHubListingLimit:
     'Zu viele Release-Listen angefordert; bitte später erneut versuchen',
   errorStorageGitHubImportInvalid: 'Ungültige Import-Angaben',
+  errorStorageRetentionBlocked:
+    'Das automatische Aufräumen wartet auf die Listen der installierten Pakete aller KI-Server',
   errorJobAgentSilent: 'Der Storage-Server hat sich nicht mehr gemeldet',
   errorJobFailed: 'Der Job ist fehlgeschlagen',
   errorJobSnapshotInvalid: 'Der Job enthält keine gültigen Paketangaben',
@@ -10659,6 +10661,8 @@ const en: PortalMessages = {
   errorStorageGitHubListingNotReady: 'The release list is not ready yet',
   errorStorageGitHubListingLimit: 'Too many release lists requested; please try again later',
   errorStorageGitHubImportInvalid: 'Invalid import request',
+  errorStorageRetentionBlocked:
+    'Automatic clean-up waits for the installed-package lists of all AI servers',
   errorJobAgentSilent: 'The storage server stopped reporting',
   errorJobFailed: 'The job failed',
   errorJobSnapshotInvalid: 'The job holds no valid package details',

@@ -2008,6 +2008,11 @@ func (_d *APIWithTracing) NetbirdTokenStatus(ctx context.Context) (n1 NetbirdTok
 	return _d.API.NetbirdTokenStatus(ctx)
 }
 
+func (_d *APIWithTracing) NoteInstalledPackagesReported(s1 string, t1 time.Time) {
+	_d.API.NoteInstalledPackagesReported(s1, t1)
+	return
+}
+
 func (_d *APIWithTracing) NoteUploadChunk(s1 string, t1 time.Time) {
 	_d.API.NoteUploadChunk(s1, t1)
 	return
@@ -3229,6 +3234,18 @@ func (_d *APIWithTracing) SetStoragePackageDependencies(ctx context.Context, t1 
 		}
 	}()
 	return _d.API.SetStoragePackageDependencies(ctx, t1, s1, s2, sa1)
+}
+
+func (_d *APIWithTracing) SetStoragePackageExcluded(ctx context.Context, t1 auth.Token, s1 string, s2 string, b1 bool) (s3 StoragePackageDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetStoragePackageExcluded")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetStoragePackageExcluded(ctx, t1, s1, s2, b1)
 }
 
 func (_d *APIWithTracing) SetUserLimits(ctx context.Context, t1 auth.Token, s1 string, l1 LimitConfigDTO) (u1 UserLimitsDTO, err error) {

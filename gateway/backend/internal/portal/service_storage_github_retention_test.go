@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"testing"
+	"time"
+)
+
+// newRetentionFixture is the GitHub fixture with an auto source for the
+// CUDA and Vulkan builds that keeps keep versions, and f.ai as a copy target
+// (an install directory, storage_target and runtime_installed_binaries)
+// whose installed inventory was reported just now (empty).
+func newRetentionFixture(t *testing.T, keep int) (uploadFixture, routing.GitHubSource) {
+	t.Helper()
+	f := newGitHubFixture(t)
+	feats := f.e.svc.agentFeatures.(fakeAgentFeatures)
+	feats[f.ai.ID] = []string{AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}
+	f.retentionInstallCaps(f.ai.ID, InstallCaps{BinariesDir: true, MaxConcurrentTransfers: 2})
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, f.e.now)
+	dto, err := f.e.svc.CreateGitHubSource(f.e.ctx, f.owner, f.st.ID, GitHubSourceRequest{
+		Repo: ghRepo, Mode: routing.GitHubModeAuto, KeepVersions: keep, Tracked: []routing.GitHubTrack{trackCUDA, trackVulkan},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, f.sourceNow(t, dto.ID)
+}
+
+func (f uploadFixture) retentionInstallCaps(id string, c InstallCaps) {
+	f.e.t.Helper()
+	raw, _ := json.Marshal(c)
+	s := string(raw)
+	if err := f.e.routes.UpsertTransferCapabilities(f.e.ctx, id, nil, &s, nil, nil, f.e.now); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// retain runs the retention of the stored source.
+func (f uploadFixture) retain(t *testing.T, id string) {
+	t.Helper()
+	if err := f.e.svc.applyRetention(f.e.ctx, f.sourceNow(t, id)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cuda and vulkan catalogue a ready build of the track at hour h.
+func (f uploadFixture) cuda(t *testing.T, id string, h int) {
+	t.Helper()
+	b := "b" + id
+	f.ghCatalogued(t, id, b, trackCUDA.Variant, trackCUDA.Platform, b, ghDay(h))
+}
+
+func (f uploadFixture) vulkan(t *testing.T, id string, h int) {
+	t.Helper()
+	b := "b" + id
+	f.ghCatalogued(t, id, b, trackVulkan.Variant, trackVulkan.Platform, b, ghDay(h))
+}
+
+// ghRuntime catalogues a ready shared runtime of the repository (source
+// github unless source says otherwise) that the given packages depend on.
+func (f uploadFixture) ghRuntime(t *testing.T, id, version, source string, dependants ...string) {
+	t.Helper()
+	p := routing.StoragePackage{
+		ID: id, ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "cudart-llama", Version: version, Variant: "cuda-" + version,
+		Platform: trackCUDA.Platform, ArchiveFormat: routing.StorageArchiveZip, Source: source, Shared: true,
+		State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if source == routing.StorageSourceGitHub {
+		p.GHRepo, p.GHTag = ghRepo, "b1"
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dependants {
+		cur, err := f.e.routes.StoragePackage(f.e.ctx, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.routes.SetStoragePackageDeps(f.e.ctx, d, append(cur.Deps, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// installedOn records pkgID as installed on serverID (the inventory the
+// agent reported, with its report time noted).
+func (f uploadFixture) installedOn(t *testing.T, serverID string, pkgIDs ...string) {
+	t.Helper()
+	var rows []routing.InstalledPackage
+	for i, id := range pkgIDs {
+		rows = append(rows, routing.InstalledPackage{
+			ServerID: serverID, InstallJobID: "sjb_inst" + string(rune('a'+i)), PackageID: id, Kind: routing.StorageKindBinary,
+			Name: "llama", Version: "v" + id, Digest: hexOf("d"), Path: "/opt/llama/" + id, InstalledAt: f.e.now,
+		})
+	}
+	if err := f.e.routes.ReplaceInstalledPackages(f.e.ctx, serverID, rows); err != nil {
+		t.Fatal(err)
+	}
+	f.e.svc.NoteInstalledPackagesReported(serverID, f.e.now)
+}
+
+// deleteJobs returns the server's package deletes by package id.
+func (f uploadFixture) deleteJobs(t *testing.T) map[string]StorageJobDTO {
+	t.Helper()
+	out := map[string]StorageJobDTO{}
+	for _, j := range f.ghJobs(t) {
+		if j.Kind == routing.StorageJobStorageDelete {
+			out[j.PackageID] = j
+		}
+	}
+	return out
+}
+
+// wantStates fails unless every package has the given state.
+func (f uploadFixture) wantStates(t *testing.T, state string, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if got := f.state(id); got != state {
+			t.Errorf("package %s state = %q, want %q", id, got, state)
+		}
+	}
+}
+
+// finishDelete reports the delete job of pkgID done.
+func (f uploadFixture) finishDelete(t *testing.T, pkgID string) {
+	t.Helper()
+	j, ok := f.deleteJobs(t)[pkgID]
+	if !ok {
+		t.Fatalf("no delete job of %s", pkgID)
+	}
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: j.ID, Phase: transferPhaseDone}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.routes.StoragePackage(f.e.ctx, pkgID); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+		t.Fatalf("package %s after its delete = %v", pkgID, err)
+	}
+}
+
+func TestRetentionKeepsNewestPerTrack(t *testing.T) {
+	f, src := newRetentionFixture(t, 2)
+	for i, id := range []string{"c1", "c2", "c3", "c4"} {
+		f.cuda(t, id, 1+i)
+	}
+	// Vulkan builds newer than every CUDA build: they never push a CUDA
+	// build out.
+	for i, id := range []string{"v5", "v6", "v7"} {
+		f.vulkan(t, id, 5+i)
+	}
+	// Not this source's: another repository, and an upload of the same name.
+	other := routing.StoragePackage{
+		ID: "fork1", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama", Version: "bf1", Variant: trackCUDA.Variant,
+		Platform: trackCUDA.Platform, ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceGitHub, GHRepo: "fork/llama.cpp",
+		GHTag: "bf1", State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	upload := other
+	upload.ID, upload.Version, upload.Source, upload.GHRepo, upload.GHTag = "up1", "bu1", routing.StorageSourceUpload, "", ""
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, upload); err != nil {
+		t.Fatal(err)
+	}
+
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1", "c2", "v5")
+	f.wantStates(t, routing.StoragePackageReady, "c3", "c4", "v6", "v7", "fork1", "up1")
+	if n := len(f.deleteJobs(t)); n != 3 {
+		t.Fatalf("delete jobs = %d, want 3", n)
+	}
+	if st := f.sourceNow(t, src.ID); st.State != "" || st.Error != "" {
+		t.Fatalf("source after a retention = %q/%q", st.State, st.Error)
+	}
+	// Idempotent: a second run deletes nothing more (the deleting packages
+	// neither count nor are deleted again).
+	f.retain(t, src.ID)
+	if n := len(f.deleteJobs(t)); n != 3 {
+		t.Fatalf("delete jobs after a second run = %d, want 3", n)
+	}
+}
+
+func TestRetentionSkipsInstalledPackage(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	f.cuda(t, "c4", 4)
+	// c1 is installed on an AI server; c2 is being copied to one right now.
+	f.installedOn(t, f.ai.ID, "c1")
+	now := f.e.now
+	if err := f.e.routes.CreateStorageJob(f.e.ctx, routing.StorageJob{
+		ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, SourceServerID: f.st.ID,
+		TargetServerID: f.ai.ID, PackageID: "c2", PackageSnapshot: `{}`, CreatedAt: now, StartedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2", "c4")
+	f.wantStates(t, routing.StoragePackageDeleting, "c3")
+	if j, err := f.e.routes.StorageJob(f.e.ctx, "sjb_copy"); err != nil || j.State != routing.StorageJobRunning {
+		t.Fatalf("the running copy = %+v, %v; retention must not cancel it", j, err)
+	}
+}
+
+func TestRetentionSkipsExcludedPackage(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+
+	if _, err := f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.member, f.st.ID, "c1", true); !errors.Is(err, ErrStorageManageForbidden) {
+		t.Fatalf("a viewer's exclusion = %v, want ErrStorageManageForbidden", err)
+	}
+	if _, err := f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.owner, f.outsider.ID, "c1", true); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("exclusion on another server = %v, want ErrServerNotFound", err)
+	}
+	if _, err := f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.owner, f.st.ID, "nope", true); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+		t.Fatalf("exclusion of an unknown package = %v", err)
+	}
+	dto, err := f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.owner, f.st.ID, "c1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dto.ExcludeFromCleanup || dto.ID != "c1" || dto.Dependants == nil {
+		t.Fatalf("excluded package = %+v", dto)
+	}
+
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c3")
+	f.wantStates(t, routing.StoragePackageDeleting, "c2")
+
+	// Lifting the exclusion makes it a candidate again.
+	dto, err = f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.owner, f.st.ID, "c1", false)
+	if err != nil || dto.ExcludeFromCleanup {
+		t.Fatalf("lifted exclusion = %+v, %v", dto, err)
+	}
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+}
+
+func TestRetentionKeepsDependencyOfKeptPackage(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	// The runtime both builds depend on stays while the kept c2 needs it.
+	f.ghRuntime(t, "rt", "12.4", routing.StorageSourceGitHub, "c1", "c2")
+
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+	f.wantStates(t, routing.StoragePackageReady, "c2", "rt")
+	f.finishDelete(t, "c1")
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c2", "rt")
+	if _, ok := f.deleteJobs(t)["rt"]; ok {
+		t.Fatal("the dependency of a kept package was deleted")
+	}
+}
+
+func TestRetentionBlockedByUnknownInventory(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	wantBlocked := func(why string) {
+		t.Helper()
+		f.retain(t, src.ID)
+		f.wantStates(t, routing.StoragePackageReady, "c1", "c2", "c3")
+		st := f.sourceNow(t, src.ID)
+		if st.State != githubSourceRetentionBlocked || st.Error != storageReasonRetentionBlocked {
+			t.Fatalf("%s: source = %q/%q, want %s/%s", why, st.State, st.Error, githubSourceRetentionBlocked, storageReasonRetentionBlocked)
+		}
+	}
+
+	// A copy target whose inventory this process never received.
+	f.e.svc.storage.mu.Lock()
+	delete(f.e.svc.storage.installedMarks, f.ai.ID)
+	f.e.svc.storage.mu.Unlock()
+	wantBlocked("unknown inventory")
+
+	// Unsupported: the agent declares storage_target without
+	// runtime_installed_binaries (it cannot say what it holds).
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, f.e.now)
+	feats := f.e.svc.agentFeatures.(fakeAgentFeatures)
+	feats[f.ai.ID] = []string{AgentFeatureStorageTarget}
+	wantBlocked("unsupported inventory")
+	// A declaration not known yet (a gateway restart before the first
+	// sample) is unknown too.
+	delete(feats, f.ai.ID)
+	wantBlocked("undeclared agent")
+	feats[f.ai.ID] = []string{AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}
+
+	// Stale: the last report is older than twice the agent's report interval.
+	later := f.e.now.Add(2*agentSystemReportInterval + time.Second)
+	f.e.svc.clock = func() time.Time { return later }
+	wantBlocked("stale inventory")
+
+	// A copy onto the target finished after its last report: the package
+	// may be installed without the inventory saying so yet.
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, later)
+	f.e.svc.storage.mu.Lock()
+	m := f.e.svc.storage.installedMarks[f.ai.ID]
+	m.copyAt = later.Add(time.Second)
+	f.e.svc.storage.installedMarks[f.ai.ID] = m
+	f.e.svc.storage.mu.Unlock()
+	wantBlocked("copy after the report")
+
+	// A check error is never hidden by retention_blocked.
+	cur := f.sourceNow(t, src.ID)
+	cur.State, cur.Error = githubSourceError, "github.unavailable"
+	if err := f.e.routes.UpdateGitHubSource(f.e.ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	f.retain(t, src.ID)
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceError || st.Error != "github.unavailable" {
+		t.Fatalf("a check error was replaced: %q/%q", st.State, st.Error)
+	}
+
+	// A fresh report unblocks: c1 and c2 go; a successful retention leaves
+	// the check error alone.
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, later.Add(2*time.Second))
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1", "c2")
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceError || st.Error != "github.unavailable" {
+		t.Fatalf("a successful retention cleared the check error: %q/%q", st.State, st.Error)
+	}
+	// ... and clears its own blocked state.
+	cur = f.sourceNow(t, src.ID)
+	cur.State, cur.Error = githubSourceRetentionBlocked, storageReasonRetentionBlocked
+	if err := f.e.routes.UpdateGitHubSource(f.e.ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	f.retain(t, src.ID)
+	if st := f.sourceNow(t, src.ID); st.State != "" || st.Error != "" {
+		t.Fatalf("source after an unblocked retention = %q/%q", st.State, st.Error)
+	}
+}
+
+func TestRetentionRemovesOrphanedSharedFromSource(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	// rt_old is needed only by c1, which retention removes.
+	f.ghRuntime(t, "rt_old", "12.2", routing.StorageSourceGitHub, "c1")
+	// Orphans that stay: an excluded and an installed runtime of the
+	// repository, and an uploaded one.
+	f.ghRuntime(t, "rt_ex", "12.3", routing.StorageSourceGitHub)
+	f.ghRuntime(t, "rt_inst", "12.5", routing.StorageSourceGitHub)
+	f.ghRuntime(t, "rt_up", "12.6", routing.StorageSourceUpload)
+	if _, err := f.e.svc.SetStoragePackageExcluded(f.e.ctx, f.owner, f.st.ID, "rt_ex", true); err != nil {
+		t.Fatal(err)
+	}
+	f.installedOn(t, f.ai.ID, "rt_inst")
+
+	// First pass: the build goes; its runtime waits for the delete.
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+	f.wantStates(t, routing.StoragePackageReady, "rt_old", "rt_ex", "rt_inst", "rt_up", "c2")
+	// The delete still runs: a later pass leaves the runtime alone.
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "rt_old")
+
+	// Once the build is gone, the runtime nothing needs any more goes too.
+	f.finishDelete(t, "c1")
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "rt_old")
+	f.wantStates(t, routing.StoragePackageReady, "rt_ex", "rt_inst", "rt_up", "c2")
+	if snap := snapshotOf(t, f.deleteJobs(t)["rt_old"]); snap.Reason != githubReasonRetention {
+		t.Fatalf("shared delete reason = %q", snap.Reason)
+	}
+}
+
+func TestRetentionJobsCarryReason(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	// An operator's delete carries no reason.
+	if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	f.retain(t, src.ID)
+	jobs := f.deleteJobs(t)
+	if len(jobs) != 2 {
+		t.Fatalf("delete jobs = %+v", jobs)
+	}
+	if j := jobs["c1"]; snapshotOf(t, j).Reason != "" || j.InitiatedBy != f.owner.UserID {
+		t.Fatalf("operator delete = %+v", j)
+	}
+	j := jobs["c2"]
+	if snap := snapshotOf(t, j); snap.Reason != githubReasonRetention || snap.ID != "c2" || snap.PreviousState != routing.StoragePackageReady {
+		t.Fatalf("retention delete snapshot = %+v", snap)
+	}
+	if j.InitiatedBy != "" || j.State != routing.StorageJobRunning {
+		t.Fatalf("retention delete = %+v", j)
+	}
+}
+
+// TestRetentionRunsFromSchedulerPass pins when retention runs: in a
+// scheduler pass for an auto source whose imports are all finished (not
+// while one is queued or running), at once after a restart, again when a
+// job of its server finishes, and otherwise once per check interval.
+func TestRetentionRunsFromSchedulerPass(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	// An import of the repository is still running: retention waits.
+	now := f.e.now
+	imp := routing.StorageJob{
+		ID: "sjb_imp", Kind: routing.StorageJobGitHubImport, State: routing.StorageJobRunning, SourceServerID: f.st.ID,
+		PackageID: "c2", PackageSnapshot: `{"gh_repo":"` + ghRepo + `"}`, CreatedAt: now, StartedAt: &now,
+	}
+	if err := f.e.routes.CreateStorageJob(f.e.ctx, imp); err != nil {
+		t.Fatal(err)
+	}
+	f.runChecks(t, now)
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+	if err := f.e.routes.FinishStorageJob(f.e.ctx, "sjb_imp", routing.StorageJobDone, now, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.runChecks(t, now.Add(time.Minute))
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+
+	// Not again before the interval, unless a job of the server finishes.
+	f.cuda(t, "c3", 3)
+	f.runChecks(t, now.Add(2*time.Minute))
+	f.wantStates(t, routing.StoragePackageReady, "c2")
+	f.finishDelete(t, "c1")
+	f.runChecks(t, now.Add(3*time.Minute))
+	f.wantStates(t, routing.StoragePackageDeleting, "c2")
+
+	// A source that is not in mode auto gets none.
+	f.cuda(t, "c4", 4)
+	if _, err := f.e.svc.UpdateGitHubSource(f.e.ctx, f.owner, f.st.ID, src.ID, GitHubSourceRequest{Mode: routing.GitHubModeNotify, KeepVersions: 1, Tracked: []routing.GitHubTrack{trackCUDA}}); err != nil {
+		t.Fatal(err)
+	}
+	f.runChecks(t, now.Add(30*time.Hour))
+	f.wantStates(t, routing.StoragePackageReady, "c3", "c4")
+	if jobs := f.deleteJobs(t); slices.ContainsFunc([]string{"c3", "c4"}, func(id string) bool { _, ok := jobs[id]; return ok }) {
+		t.Fatalf("a notify source got a retention: %+v", jobs)
+	}
+}
+
+// TestRetentionBlockedStateSurvivesCheck pins the precedence on the source:
+// a successful check keeps retention_blocked (only retention clears it), a
+// failed check replaces it, and leaving mode auto clears it.
+func TestRetentionBlockedStateSurvivesCheck(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.e.svc.storage.mu.Lock()
+	delete(f.e.svc.storage.installedMarks, f.ai.ID)
+	f.e.svc.storage.mu.Unlock()
+	f.retain(t, src.ID)
+	cur := f.sourceNow(t, src.ID)
+	if cur.State != githubSourceRetentionBlocked {
+		t.Fatalf("state = %q", cur.State)
+	}
+	f.e.svc.recordGitHubCheck(f.e.ctx, cur, ghCheckOutcome{})
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRetentionBlocked || st.Error != storageReasonRetentionBlocked {
+		t.Fatalf("a successful check cleared retention_blocked: %q/%q", st.State, st.Error)
+	}
+	f.e.svc.recordGitHubCheck(f.e.ctx, cur, ghCheckOutcome{failed: true, state: githubSourceRateLimited, code: storageReasonGitHubRateLimited})
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRateLimited {
+		t.Fatalf("a failed check left %q", st.State)
+	}
+	f.retain(t, src.ID)
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRateLimited {
+		t.Fatalf("retention replaced a failed check: %q", st.State)
+	}
+	cur = f.sourceNow(t, src.ID)
+	cur.State, cur.Error = githubSourceRetentionBlocked, storageReasonRetentionBlocked
+	if err := f.e.routes.UpdateGitHubSource(f.e.ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.svc.UpdateGitHubSource(f.e.ctx, f.owner, f.st.ID, src.ID, GitHubSourceRequest{Mode: routing.GitHubModeNotify, KeepVersions: 1, Tracked: []routing.GitHubTrack{trackCUDA}}); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.sourceNow(t, src.ID); st.State != "" || st.Error != "" {
+		t.Fatalf("leaving auto kept %q/%q", st.State, st.Error)
+	}
+}
+
+// TestRetentionWaitsForInventoryAfterCopy pins that a copy finishing on a
+// target makes retention wait for the target's next inventory, which may
+// show the package installed.
+func TestRetentionWaitsForInventoryAfterCopy(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	now := f.e.now
+	if err := f.e.routes.CreateStorageJob(f.e.ctx, routing.StorageJob{
+		ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, SourceServerID: f.st.ID,
+		TargetServerID: f.ai.ID, PackageID: "c1", PackageSnapshot: `{}`, CreatedAt: now, StartedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Second)
+	f.e.svc.clock = func() time.Time { return later }
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: "sjb_copy", Phase: transferPhaseDone}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c1")
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRetentionBlocked {
+		t.Fatalf("source after a copy = %q", st.State)
+	}
+	// The target's next inventory shows c1 installed: it stays, and
+	// retention runs again.
+	f.e.svc.clock = func() time.Time { return later.Add(time.Second) }
+	f.installedOn(t, f.ai.ID, "c1")
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, later.Add(time.Second))
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+	if st := f.sourceNow(t, src.ID); st.State != "" {
+		t.Fatalf("source after the inventory = %q", st.State)
+	}
+}

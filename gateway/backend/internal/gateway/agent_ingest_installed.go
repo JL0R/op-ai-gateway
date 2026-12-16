@@ -229,6 +229,8 @@ func absoluteReportedPath(p, target string) bool {
 // with the sample's list. Same three states as the binaries delta: absent keeps
 // the stored inventory, an empty array records "none installed". Best-effort: a
 // store failure or an oversized list is logged and never rejects the sample.
+// A stored inventory is noted with the portal (its time decides whether the
+// retention of GitHub sources may trust it).
 func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string, reported *[]agentInstalledPackage, now time.Time) {
 	if reported == nil || s.Routes == nil {
 		return
@@ -240,5 +242,11 @@ func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string
 	}
 	if err := s.Routes.ReplaceInstalledPackages(ctx, serverID, rows); err != nil {
 		slog.Warn("agent installed packages write failed", "server_id", serverID, "err", err)
+		return
+	}
+	// The retention of GitHub sources trusts only an inventory it knows to
+	// be fresh.
+	if s.Portal != nil {
+		s.Portal.NoteInstalledPackagesReported(serverID, now)
 	}
 }

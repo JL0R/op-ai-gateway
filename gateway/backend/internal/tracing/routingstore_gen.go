@@ -2212,6 +2212,18 @@ func (_d *RoutingStoreWithTracing) SetStoragePackageDeps(ctx context.Context, pa
 	return _d.Store.SetStoragePackageDeps(ctx, packageID, sharedIDs)
 }
 
+func (_d *RoutingStoreWithTracing) SetStoragePackageExcluded(ctx context.Context, id string, excluded bool) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetStoragePackageExcluded")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetStoragePackageExcluded(ctx, id, excluded)
+}
+
 func (_d *RoutingStoreWithTracing) SetStoragePackageReady(ctx context.Context, id string, content _sourceRouting.StoragePackageContent) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetStoragePackageReady")
 	defer span.End()

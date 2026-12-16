@@ -36,6 +36,7 @@ type API interface {
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
+	NoteInstalledPackagesReported(string, time.Time)
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error
@@ -50,6 +51,7 @@ type API interface {
 	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	SetStoragePackageDependencies(context.Context, auth.Token, string, string, []string) (StoragePackageDTO, error)
+	SetStoragePackageExcluded(context.Context, auth.Token, string, string, bool) (StoragePackageDTO, error)
 	CompareStoragePackages(context.Context, auth.Token, string, []string) (StorageCompareDTO, error)
 	ExtractToSharedPackage(context.Context, auth.Token, string, ExtractRequest) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
