@@ -103,6 +103,25 @@ export function safeSegment(v: string): boolean {
   return !RESERVED_DEVICE.test(v.split('.')[0]);
 }
 
+// The variant rule the gateway enforces (validateStorageVariant): none, or a
+// safe segment other than the reserved _ (the agent's directory name for an
+// unset variant).
+export function variantOk(v: string): boolean {
+  return v === '' || (v !== '_' && safeSegment(v));
+}
+
+// A package's label: the name, the version, and the variant and platform in
+// parentheses, so the packages of one name (versions, variants, platforms)
+// read apart wherever one is named alone.
+export function storagePackageLabel(
+  p: Readonly<{ name: string; version?: string; variant?: string; platform?: string }>,
+): string {
+  const version = p.version ? ` ${p.version}` : '';
+  const qualifiers = [p.variant, p.platform].filter((x) => !!x);
+  const extra = qualifiers.length > 0 ? ` (${qualifiers.join(', ')})` : '';
+  return `${p.name}${version}${extra}`;
+}
+
 // The message key naming each model category.
 export const STORAGE_CATEGORY_LABEL: Record<StorageModelCategory, MessageKey> = {
   chat: 'storageCategoryChat',

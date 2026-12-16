@@ -117,7 +117,9 @@ const rowOf = async (repo: string) => (await screen.findByText(repo)).closest('t
 
 // Opens the settings of the source in repo's row and answers the dialog.
 async function openSettings(repo = 'ggml-org/llama.cpp') {
-  fireEvent.click(within(await rowOf(repo)).getByRole('button', { name: t.githubSourceSettings }));
+  fireEvent.click(
+    within(await rowOf(repo)).getByRole('button', { name: `${t.githubSourceSettings} ${repo}` }),
+  );
   return screen.findByRole('dialog', { name: t.githubSourceSettingsTitle(repo) });
 }
 
@@ -211,7 +213,9 @@ describe('GitHubSourcesSection', () => {
   it('removes a source only after the confirmation', async () => {
     const { api } = setup();
     const row = (await screen.findByText('ggml-org/llama.cpp')).closest('tr') as HTMLElement;
-    fireEvent.click(within(row).getByRole('button', { name: t.githubSourceRemove }));
+    fireEvent.click(
+      within(row).getByRole('button', { name: `${t.githubSourceRemove} ggml-org/llama.cpp` }),
+    );
     expect(api.deleteGitHubSource).not.toHaveBeenCalled();
     const dialog = screen.getByRole('dialog');
     expect(
@@ -225,13 +229,49 @@ describe('GitHubSourcesSection', () => {
   it('opens the download dialog for the source, which lists its releases', async () => {
     const { api } = setup();
     const row = (await screen.findByText('ggml-org/llama.cpp')).closest('tr') as HTMLElement;
-    fireEvent.click(within(row).getByRole('button', { name: t.githubSourceDownload }));
+    fireEvent.click(
+      within(row).getByRole('button', { name: `${t.githubSourceDownload} ggml-org/llama.cpp` }),
+    );
     expect(await screen.findByText(t.githubImportTitle('ggml-org/llama.cpp'))).toBeInTheDocument();
     await waitFor(() =>
       expect(api.requestGitHubListing).toHaveBeenCalledWith('srv_1', {
         repo: 'ggml-org/llama.cpp',
       }),
     );
+  });
+
+  it('reloads the sources once a download was queued', async () => {
+    const newest = CUDA.replace('b13340', 'b13341');
+    const { api, onImported } = setup({
+      requestGitHubListing: vi.fn(async () => listing()),
+      createGitHubImport: vi.fn(async () => []),
+    });
+    fireEvent.click(
+      within(await rowOf('ggml-org/llama.cpp')).getByRole('button', {
+        name: `${t.githubSourceDownload} ggml-org/llama.cpp`,
+      }),
+    );
+    fireEvent.click(await screen.findByRole('checkbox', { name: newest }));
+    fireEvent.click(screen.getByRole('button', { name: t.githubImportStart }));
+    await waitFor(() => expect(onImported).toHaveBeenCalled());
+    await waitFor(() => expect(api.listGitHubSources).toHaveBeenCalledTimes(2));
+  });
+
+  it('reloads the sources when the refresh key changes', async () => {
+    const listGitHubSources = vi.fn(async () => [source()]);
+    const props = {
+      t,
+      api: { listGitHubSources } as never,
+      serverId: 'srv_1',
+      status,
+      packages: [],
+      onImported: vi.fn(),
+    };
+    const { rerender } = render(<GitHubSourcesSection {...props} refreshKey={0} />);
+    await screen.findByText('ggml-org/llama.cpp');
+    expect(listGitHubSources).toHaveBeenCalledTimes(1);
+    rerender(<GitHubSourcesSection {...props} refreshKey={1} />);
+    await waitFor(() => expect(listGitHubSources).toHaveBeenCalledTimes(2));
   });
 
   it('saves a changed mode and shows the source the server answers', async () => {

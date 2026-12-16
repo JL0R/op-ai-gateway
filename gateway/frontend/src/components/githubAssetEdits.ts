@@ -12,7 +12,7 @@ import type {
   GitHubRelease,
   StorageAgentStatus,
 } from '../api';
-import { safeSegment } from './storagePackageName';
+import { safeSegment, variantOk } from './storagePackageName';
 
 // One asset's coordinates as edited. deps holds the ticked suggestions as
 // keys: a:<asset id> for an asset of the release, s:<package id> for an
@@ -75,7 +75,7 @@ export function variantRequired(a: GitHubAsset, versions: boolean): boolean {
 export function editValid(a: GitHubAsset, e: AssetEdit, versions: boolean): boolean {
   if (!safeSegment(e.name) || !safeSegment(e.version)) return false;
   if (e.variant === '') return !variantRequired(a, versions);
-  return e.variant !== '_' && safeSegment(e.variant);
+  return variantOk(e.variant);
 }
 
 // The chosen assets a package can depend on: those chosen as shared packages.

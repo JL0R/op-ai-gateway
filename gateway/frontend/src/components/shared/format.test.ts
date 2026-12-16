@@ -8,6 +8,7 @@ import {
   formatDate,
   formatMetric,
   formatPortalError,
+  formatPortalErrorWithDetail,
   clusterWarningLabelByCode,
   parseMetricInput,
 } from './format';
@@ -360,6 +361,24 @@ describe('formatPortalError', () => {
       expect(formatPortalError(err, messages[locale])).toBe(`${code}: ${label}`);
     }
     expect(messages.de[key]).not.toBe(messages.en[key]);
+  });
+});
+
+describe('formatPortalErrorWithDetail', () => {
+  const t = messages.en;
+  const codes: ReadonlySet<string> = new Set(['storage.extract_invalid', 'storage.not_labelled']);
+  it('appends the message of a listed, labelled code', () => {
+    const err = new PortalApiError(400, 'storage.extract_invalid', 'name must be a safe segment');
+    expect(formatPortalErrorWithDetail(err, t, codes)).toBe(
+      `storage.extract_invalid: ${t.errorStorageExtractInvalid} (name must be a safe segment)`,
+    );
+  });
+  it('leaves other codes as formatPortalError shows them', () => {
+    const other = new PortalApiError(409, 'storage.package_busy', 'busy');
+    expect(formatPortalErrorWithDetail(other, t, codes)).toBe(formatPortalError(other, t));
+    // An unlabelled code already shows its message once.
+    const raw = new PortalApiError(400, 'storage.not_labelled', 'why');
+    expect(formatPortalErrorWithDetail(raw, t, codes)).toBe('storage.not_labelled: why');
   });
 });
 

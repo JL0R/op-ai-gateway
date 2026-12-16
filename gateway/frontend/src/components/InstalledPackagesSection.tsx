@@ -258,9 +258,10 @@ function SharedInfo({ p, t }: Readonly<{ p: InstalledPackage; t: Translation }>)
   );
 }
 
-// The row's actions: Verify (only for an agent that can verify; not while a
-// verify of the package runs) and Delete, both disabled while a delete is
-// active or a finished one's row waits to vanish (busy).
+// The row's actions: Verify (only for an agent that can verify) and Delete,
+// both disabled while a delete is active or a finished one's row waits to
+// vanish (busy), and while a verify of the package runs (Delete is held until
+// the verify stopped, so it never races the agent's reading of the files).
 function RowActions({
   p,
   t,

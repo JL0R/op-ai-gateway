@@ -112,6 +112,17 @@ describe('HFImportDialog', () => {
     expect(screen.getByLabelText(t.hfVariant)).toBeDisabled();
   });
 
+  it('refuses the reserved variant _ like the server', async () => {
+    setup();
+    list();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    const start = screen.getByRole('button', { name: t.hfImportStart });
+    expect(start).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(t.hfVariant), { target: { value: '_' } });
+    expect(start).toBeDisabled();
+    expect(screen.getByText(t.storageUploadErrVariant)).toBeInTheDocument();
+  });
+
   it('hides version and variant and sends no commit for a server without version support', async () => {
     const { api } = setup({}, { ...status, versions: false });
     list();

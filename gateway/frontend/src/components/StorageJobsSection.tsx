@@ -22,6 +22,7 @@ import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/
 import { formatBytes } from './shared/formatBytes';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
+import { storagePackageLabel } from './storagePackageName';
 
 // Active jobs are polled once a second, only while any is active.
 export const JOBS_POLL_MS = 1000;
@@ -76,18 +77,29 @@ export type StorageJobsSectionProps = Readonly<{
   canManage?: boolean;
 }>;
 
-// The package a job works on, from its snapshot (opaque JSON on the wire).
+// A snapshot field as a string ('' when absent or not a string).
+function snapshotString(o: Record<string, unknown>, key: string): string {
+  const v = o[key];
+  return typeof v === 'string' ? v : '';
+}
+
+// The package a job works on, from its snapshot (opaque JSON on the wire):
+// category, name, version, variant and platform, so the jobs of one name
+// (a GitHub import's assets, copies of two variants) read apart.
 function packageLabel(job: StorageJob): string {
   const p = job.package;
-  if (p && typeof p === 'object') {
-    const o = p as { name?: unknown; version?: unknown; category?: unknown };
-    if (typeof o.name === 'string' && o.name !== '') {
-      const extra = typeof o.version === 'string' && o.version !== '' ? ` ${o.version}` : '';
-      const cat = typeof o.category === 'string' && o.category !== '' ? `${o.category}/` : '';
-      return `${cat}${o.name}${extra}`;
-    }
-  }
-  return job.package_id;
+  if (!p || typeof p !== 'object') return job.package_id;
+  const o = p as Record<string, unknown>;
+  const name = snapshotString(o, 'name');
+  if (name === '') return job.package_id;
+  const category = snapshotString(o, 'category');
+  const label = storagePackageLabel({
+    name,
+    version: snapshotString(o, 'version'),
+    variant: snapshotString(o, 'variant'),
+    platform: snapshotString(o, 'platform'),
+  });
+  return category ? `${category}/${label}` : label;
 }
 
 // The label of the reason the job's snapshot carries (a scheduled GitHub

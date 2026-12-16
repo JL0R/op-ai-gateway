@@ -41,11 +41,18 @@ export type GitHubSourcesSectionProps = Readonly<{
   packages: StoragePackage[];
   // Called once a download was queued (the catalog shows the new packages).
   onImported: () => void;
+  // A change reloads the sources (the catalog's Refresh).
+  refreshKey?: number;
   // Passed to the download dialog so tests can replace the poll wait.
   sleep?: AbortableSleep;
 }>;
 
-function useGitHubSources(api: GitHubSourcesSectionProps['api'], serverId: string, t: Translation) {
+function useGitHubSources(
+  api: GitHubSourcesSectionProps['api'],
+  serverId: string,
+  refreshKey: number,
+  t: Translation,
+) {
   const [sources, setSources] = useState<GitHubSource[] | null>(null);
   const [error, setError] = useState('');
   const load = useCallback(async () => {
@@ -56,9 +63,10 @@ function useGitHubSources(api: GitHubSourcesSectionProps['api'], serverId: strin
       setError(formatPortalError(err, t));
     }
   }, [api, serverId, t]);
+  // Loads on mount and again whenever the caller's refresh key changes.
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, refreshKey]);
   // Shows the source as the gateway answered a change.
   const replace = (src: GitHubSource) =>
     setSources((prev) => prev?.map((x) => (x.id === src.id ? src : x)) ?? prev);
@@ -212,13 +220,27 @@ function SourcesTable({
               <TableCell>{formatDate(s.created_at, '')}</TableCell>
               <TableCell>
                 <Stack direction="row" spacing={1}>
-                  <Button size="small" variant="contained" onClick={() => onDownload(s)}>
+                  <Button
+                    size="small"
+                    variant="contained"
+                    aria-label={`${t.githubSourceDownload} ${s.repo}`}
+                    onClick={() => onDownload(s)}
+                  >
                     {t.githubSourceDownload}
                   </Button>
-                  <Button size="small" onClick={() => onSettings(s)}>
+                  <Button
+                    size="small"
+                    aria-label={`${t.githubSourceSettings} ${s.repo}`}
+                    onClick={() => onSettings(s)}
+                  >
                     {t.githubSourceSettings}
                   </Button>
-                  <Button size="small" color="error" onClick={() => onRemove(s)}>
+                  <Button
+                    size="small"
+                    color="error"
+                    aria-label={`${t.githubSourceRemove} ${s.repo}`}
+                    onClick={() => onRemove(s)}
+                  >
                     {t.githubSourceRemove}
                   </Button>
                 </Stack>
@@ -268,9 +290,15 @@ export function GitHubSourcesSection({
   status,
   packages,
   onImported,
+  refreshKey = 0,
   sleep,
 }: GitHubSourcesSectionProps) {
-  const { sources, error, setError, load, replace } = useGitHubSources(api, serverId, t);
+  const { sources, error, setError, load, replace } = useGitHubSources(
+    api,
+    serverId,
+    refreshKey,
+    t,
+  );
   const download = useDownload();
   const [removing, setRemoving] = useState<GitHubSource | null>(null);
   const settings = useSettingsTarget();
@@ -326,7 +354,11 @@ export function GitHubSourcesSection({
         packages={packages}
         open={download.open}
         onClose={download.close}
-        onDone={onImported}
+        onDone={() => {
+          // A queued download changes a source's notice and state too.
+          onImported();
+          void load();
+        }}
         t={t}
         api={api}
         sleep={sleep}

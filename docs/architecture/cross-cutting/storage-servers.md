@@ -1412,7 +1412,8 @@ The sources table shows each source's mode and state: waiting for the GitHub rat
 inventories (`retention_blocked`), or OK with the time of the last check (a `manual` source says it is
 not checked automatically, a scheduled one that tracks nothing that nothing is checked). Only a `notify`
 source shows its `available_tag` as "<tag> available", with a download action that opens the asset
-picker at that release. **Settings** edits the mode, the check interval in hours (0.25 to 168, refused
+picker at that release. The table reloads with the catalog's **Refresh** and after a download was
+queued. **Settings** edits the mode, the check interval in hours (0.25 to 168, refused
 in the browser outside these bounds; a refusal of the gateway shows its message), for `auto` the
 versions kept per build (1 to 50) and the tracked assets, and saves them with one `PUT`. **Choose
 assets** opens the asset picker in a track mode: only an asset with a `complete`, non-shared guess

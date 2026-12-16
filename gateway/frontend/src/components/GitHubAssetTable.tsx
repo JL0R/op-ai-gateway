@@ -21,8 +21,12 @@ import {
 import type { GitHubAsset, GitHubRelease, StorageAgentStatus, StoragePackage } from '../api';
 import type { Translation } from './shared/types';
 import { formatBytes } from './shared/formatBytes';
-import { STORAGE_PLATFORMS, safeSegment } from './storagePackageName';
-import { sharedPackageLabel } from './StorageDependenciesDialog';
+import {
+  STORAGE_PLATFORMS,
+  safeSegment,
+  storagePackageLabel,
+  variantOk,
+} from './storagePackageName';
 import {
   depKey,
   editValid,
@@ -59,9 +63,16 @@ function columnCount(st: Features): number {
   return 4 + (st.versions ? 2 : 0) + (st.shared_packages ? 1 : 0);
 }
 
+// The field rules of editValid: a name and version are required safe
+// segments; a variant may be empty where none is required and is never _.
 function segmentError(value: string, required: boolean): boolean {
   if (value === '') return required;
-  return value === '_' || !safeSegment(value);
+  return !safeSegment(value);
+}
+
+function variantError(value: string, required: boolean): boolean {
+  if (value === '') return required;
+  return !variantOk(value);
 }
 
 // The editable coordinates of a chosen asset.
@@ -106,7 +117,7 @@ function EditCells({
           {text(
             t.githubColVariant,
             edit.variant,
-            segmentError(edit.variant, variantRequired(asset, true)),
+            variantError(edit.variant, variantRequired(asset, true)),
             'variant',
           )}
           <TableCell>
@@ -172,7 +183,7 @@ function dependencyLabel(key: string, release: GitHubRelease, packages: StorageP
     return release.assets.find((a) => String(a.id) === id)?.name ?? id;
   }
   const p = packages.find((x) => x.id === id);
-  return p ? sharedPackageLabel(p) : id;
+  return p ? storagePackageLabel(p) : id;
 }
 
 // One suggested dependency. A release asset the operator has not marked

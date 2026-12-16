@@ -5577,7 +5577,7 @@ const de = {
   installedPackagesDeleteFailed: 'Löschen fehlgeschlagen',
   installedPackagesVerify: 'Prüfen',
   installedPackagesVerifyHint:
-    'Liest jede Datei des Pakets neu, vergleicht sie mit dem, was der Agent installiert hat, und prüft das Paket wie vor jedem Start auf fremde Dateien und fremde Hardlinks. Bei großen Modellen kann das dauern.',
+    'Liest jede Datei des Pakets neu, vergleicht sie mit dem, was der Agent installiert hat, und prüft das Paket auf fremde Dateien und fremde Hardlinks, wie es auch der Start eines Binärpakets tut. Bei großen Modellen kann das dauern.',
   installedPackagesVerifying: 'Wird geprüft',
   installedPackagesVerified: (at: string) => `Geprüft: unverändert (${at})`,
   installedPackagesVerifyMismatch: (path: string) =>
@@ -10950,7 +10950,7 @@ const en: PortalMessages = {
   installedPackagesDeleteFailed: 'Delete failed',
   installedPackagesVerify: 'Verify',
   installedPackagesVerifyHint:
-    'Re-reads every file of the package, compares it with what the agent installed, and checks the package for foreign files and foreign hard links as every start does. This can take a while for large models.',
+    'Re-reads every file of the package, compares it with what the agent installed, and checks the package for foreign files and foreign hard links, the same check a start of a binary runs. This can take a while for large models.',
   installedPackagesVerifying: 'Verifying',
   installedPackagesVerified: (at: string) => `Verified: unchanged (${at})`,
   installedPackagesVerifyMismatch: (path: string) =>

@@ -26,10 +26,15 @@ import {
   type StoragePackage,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatPortalError } from './shared/format';
+import { formatPortalError, formatPortalErrorWithDetail } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
-import { sharedPackageLabel } from './StorageDependenciesDialog';
-import { STORAGE_CATEGORY_LABEL, STORAGE_PLATFORMS } from './storagePackageName';
+import {
+  STORAGE_CATEGORY_LABEL,
+  STORAGE_PLATFORMS,
+  safeSegment,
+  storagePackageLabel,
+  variantOk,
+} from './storagePackageName';
 
 export type StorageCompareDialogProps = Readonly<{
   serverId: string;
@@ -145,6 +150,8 @@ type NewForm = Readonly<{
 function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
   const set = (k: keyof NewSharedPackage) => (e: { target: { value: string } }) =>
     onChange({ ...value, [k]: e.target.value });
+  // A field shows its error once typed into (an empty required one is plain).
+  const errors = newTargetErrors(value, kind, versions);
   return (
     <Stack spacing={1} sx={{ pl: 4 }}>
       <TextField
@@ -152,6 +159,7 @@ function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
         required
         label={t.storageUploadName}
         value={value.name}
+        error={value.name !== '' && errors.name}
         onChange={set('name')}
       />
       {kind === 'model' && (
@@ -175,6 +183,7 @@ function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
           required={kind === 'binary'}
           label={t.storageUploadVersion}
           value={value.version}
+          error={value.version !== '' && errors.version}
           onChange={set('version')}
         />
       )}
@@ -183,6 +192,7 @@ function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
           size="small"
           label={t.storageUploadVariant}
           value={value.variant}
+          error={errors.variant}
           onChange={set('variant')}
         />
       )}
@@ -231,11 +241,35 @@ function CommonSection({
   );
 }
 
-// The name is required; a binary also names a version when the agent keeps one.
-function newTargetValid(n: NewSharedPackage, kind: string, versions: boolean): boolean {
-  const needsVersion = kind === 'binary' && versions;
-  return n.name.trim() !== '' && (!needsVersion || n.version.trim() !== '');
+// The field problems of a new shared package, by the server's rules
+// (checkNewSharedCoordinates): the name a safe segment; on an agent that keeps
+// versions a binary's version a safe segment, a model's empty or one, and the
+// variant none or a safe segment other than _, a model's only with a version.
+// An agent without versions gets no version or variant (buildExtractBody).
+function newTargetErrors(
+  n: NewSharedPackage,
+  kind: string,
+  versions: boolean,
+): { name: boolean; version: boolean; variant: boolean } {
+  const name = !safeSegment(n.name);
+  if (!versions) return { name, version: false, variant: false };
+  const version = kind === 'binary' ? !safeSegment(n.version) : !versionOk(n.version);
+  const variant =
+    !variantOk(n.variant) || (kind === 'model' && n.variant !== '' && n.version === '');
+  return { name, version, variant };
 }
+
+function versionOk(v: string): boolean {
+  return v === '' || safeSegment(v);
+}
+
+function newTargetValid(n: NewSharedPackage, kind: string, versions: boolean): boolean {
+  const e = newTargetErrors(n, kind, versions);
+  return !e.name && !e.version && !e.variant;
+}
+
+// The refusal whose message names the field at fault.
+const EXTRACT_DETAIL_CODES: ReadonlySet<string> = new Set(['storage.extract_invalid']);
 
 // The request body: the chosen existing shared package, or the new one (an
 // agent without versions keeps no version, variant or platform).
@@ -318,7 +352,7 @@ function ExtractTargetPicker({
             key={c.id}
             value={c.id}
             control={<Radio size="small" />}
-            label={sharedPackageLabel(c)}
+            label={storagePackageLabel(c)}
           />
         ))}
         <FormControlLabel
@@ -387,7 +421,7 @@ export function StorageCompareDialog({
       onDone();
       onClose();
     } catch (err) {
-      setSubmitError(formatPortalError(err, t));
+      setSubmitError(formatPortalErrorWithDetail(err, t, EXTRACT_DETAIL_CODES));
       setBusy(false);
     }
   };
@@ -396,7 +430,7 @@ export function StorageCompareDialog({
   return (
     <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="md">
       <DialogTitle>
-        {t.storageCompareTitle}: {packages.map((p) => sharedPackageLabel(p)).join(', ')}
+        {t.storageCompareTitle}: {packages.map((p) => storagePackageLabel(p)).join(', ')}
       </DialogTitle>
       <DialogContent>
         <Stack spacing={1.5} sx={{ mt: 1 }}>

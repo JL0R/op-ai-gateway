@@ -29,7 +29,7 @@ import {
   type StorageUploadRequest,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatPortalError } from './shared/format';
+import { formatPortalErrorWithDetail } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
 import {
   STORAGE_CATEGORY_LABEL,
@@ -37,6 +37,7 @@ import {
   packageNameFromArchive,
   parseArchiveName,
   safeSegment,
+  variantOk,
 } from './storagePackageName';
 
 const MAX_MODEL_FILES = 64;
@@ -136,7 +137,7 @@ function uploadProblems(
   if (form.kind === 'model' && form.versions && form.version !== '' && !safeSegment(form.version)) {
     problems.push(t.storageUploadErrModelVersion);
   }
-  if (form.versions && form.variant !== '' && !safeSegment(form.variant)) {
+  if (form.versions && !variantOk(form.variant)) {
     problems.push(t.storageUploadErrVariant);
   }
   return problems;
@@ -177,10 +178,14 @@ function buildUploadRequest(
   };
 }
 
-// The error line of a failed upload: the formatted error, its listener code
-// and the note that the job was cancelled once it existed.
+// The refusal whose message names the field at fault.
+const UPLOAD_DETAIL_CODES: ReadonlySet<string> = new Set(['storage.upload_invalid']);
+
+// The error line of a failed upload: the formatted error (with the field a
+// refusal names), its listener code and the note that the job was cancelled
+// once it existed.
 function uploadFailureMessage(err: unknown, t: Translation, jobStarted: boolean): string {
-  let msg = formatPortalError(err, t);
+  let msg = formatPortalErrorWithDetail(err, t, UPLOAD_DETAIL_CODES);
   if (err instanceof PortalApiError && err.errorCode) msg += ` (${err.errorCode})`;
   if (jobStarted) msg += ` ${t.storageUploadCancelledNote}`;
   return msg;
@@ -613,7 +618,7 @@ export function StorageUploadDialog({
               onChange={(e) => setVariant(e.target.value)}
               disabled={uploading || (kind === 'model' && version === '')}
               size="small"
-              error={variant !== '' && !safeSegment(variant)}
+              error={!variantOk(variant)}
             />
           )}
           {versions && kind === 'binary' && (

@@ -15,16 +15,20 @@ import {
   TextField,
   Typography,
 } from '@mui/material';
-import {
-  PortalApiError,
-  type GitHubListing,
-  type GitHubRelease,
-  type GitHubTrack,
-  type StorageAgentStatus,
-  type StoragePackage,
+import type {
+  GitHubListing,
+  GitHubRelease,
+  GitHubTrack,
+  StorageAgentStatus,
+  StoragePackage,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
+import {
+  formatChatRunErrorCode,
+  formatDate,
+  formatPortalError,
+  formatPortalErrorWithDetail,
+} from './shared/format';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { GitHubAssetTable } from './GitHubAssetTable';
 import { GitHubTrackTable } from './GitHubTrackTable';
@@ -270,11 +274,7 @@ const DETAILED_IMPORT_CODES: ReadonlySet<string> = new Set([
 
 // A refused import: the code's label, and the message where it names the field.
 function importErrorText(err: unknown, t: Translation): string {
-  const msg = formatPortalError(err, t);
-  if (err instanceof PortalApiError && DETAILED_IMPORT_CODES.has(err.code) && err.message) {
-    return `${msg} (${err.message})`;
-  }
-  return msg;
+  return formatPortalErrorWithDetail(err, t, DETAILED_IMPORT_CODES);
 }
 
 type Selection = ReturnType<typeof useAssetSelection>;

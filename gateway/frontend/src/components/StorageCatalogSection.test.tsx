@@ -445,6 +445,47 @@ describe('StorageCatalogSection', () => {
     await waitFor(() => expect(api.deleteStoragePackage).toHaveBeenCalledWith('srv_1', 'p1'));
   });
 
+  it('names version, variant and platform in the delete confirmation and the row actions', async () => {
+    const build = (id: string, variant: string) =>
+      pkg({
+        id,
+        kind: 'binary',
+        category: '',
+        name: 'llama',
+        version: 'b6000',
+        variant,
+        platform: 'windows-x86_64',
+        archive_format: 'zip',
+      });
+    const api = renderIt(catalog({ packages: [build('p1', 'cuda'), build('p2', 'vulkan')] }));
+    const label = 'llama b6000 (vulkan, windows-x86_64)';
+    expect(
+      await screen.findByRole('button', { name: `${t.storageCopyAction} ${label}` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('checkbox', { name: `${t.storageCompareSelect} ${label}` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: `${t.storageShowHashes} ${label}` }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: `${t.storageDeletePackage} ${label}` }));
+    const dlg = await screen.findByRole('dialog');
+    expect(within(dlg).getByText(`${label}: ${t.storageDeleteConfirmBody}`)).toBeInTheDocument();
+    fireEvent.click(within(dlg).getByRole('button', { name: t.storageDeletePackage }));
+    await waitFor(() => expect(api.deleteStoragePackage).toHaveBeenCalledWith('srv_1', 'p2'));
+  });
+
+  it('reloads the GitHub sources on the catalog refresh', async () => {
+    const listGitHubSources = vi.fn(async () => []);
+    const c = catalog();
+    c.status = { ...c.status, github: true };
+    renderIt(c, { listGitHubSources });
+    await screen.findByText(t.githubSourcesEmpty);
+    expect(listGitHubSources).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: t.storageCatalogRefresh }));
+    await waitFor(() => expect(listGitHubSources).toHaveBeenCalledTimes(2));
+  });
+
   it('reloads every 2 s while a package is ingesting, then stops', async () => {
     const states = ['ingesting', 'ingesting', 'ready'];
     let n = 0;

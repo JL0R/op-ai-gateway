@@ -197,6 +197,46 @@ describe('StorageCompareDialog', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it('checks the coordinates of a new shared package like the server', async () => {
+    renderIt();
+    await screen.findByText('mmproj.gguf');
+    const start = screen.getByRole('button', { name: t.storageExtractStart });
+    const name = screen.getByLabelText(new RegExp(`^${t.storageUploadName}`));
+    fireEvent.change(name, { target: { value: 'CUDA runtime' } });
+    expect(start).toBeDisabled();
+    expect(name).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(name, { target: { value: 'mmproj' } });
+    expect(start).toBeEnabled();
+    // A model variant needs a version, and _ is reserved.
+    fireEvent.change(screen.getByLabelText(t.storageUploadVariant), { target: { value: 'q8' } });
+    expect(start).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(t.storageUploadVersion), { target: { value: 'v1' } });
+    expect(start).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(t.storageUploadVariant), { target: { value: '_' } });
+    expect(start).toBeDisabled();
+  });
+
+  it("appends the server's field message to a refused extract", async () => {
+    renderIt(
+      {},
+      {
+        extractToSharedPackage: vi.fn(async () => {
+          throw new PortalApiError(400, 'storage.extract_invalid', 'name must be a safe segment');
+        }),
+      },
+    );
+    await screen.findByText('mmproj.gguf');
+    fireEvent.change(screen.getByLabelText(new RegExp(`^${t.storageUploadName}`)), {
+      target: { value: 'mmproj' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.storageExtractStart }));
+    expect(
+      await screen.findByText(
+        `storage.extract_invalid: ${t.errorStorageExtractInvalid} (name must be a safe segment)`,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('is comparison only without the extract right', async () => {
     renderIt({ canExtract: false, candidates: [shared('s1', 'both', [A, B])] });
     await screen.findByText('mmproj.gguf');

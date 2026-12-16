@@ -37,8 +37,8 @@ import { GitHubSourcesSection } from './GitHubSourcesSection';
 import { HFImportDialog, type HFImportDialogProps } from './HFImportDialog';
 import { StorageUploadDialog, type StorageUploadDialogProps } from './StorageUploadDialog';
 import { StorageCompareDialog } from './StorageCompareDialog';
-import { StorageDependenciesDialog, sharedPackageLabel } from './StorageDependenciesDialog';
-import { STORAGE_CATEGORY_LABEL } from './storagePackageName';
+import { StorageDependenciesDialog } from './StorageDependenciesDialog';
+import { STORAGE_CATEGORY_LABEL, storagePackageLabel } from './storagePackageName';
 
 const STATE_LABEL: Record<string, MessageKey> = {
   ingesting: 'storagePackageStateIngesting',
@@ -147,7 +147,7 @@ function SharedInfo({
       )}
       {deps.length > 0 && (
         <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
-          {`${t.storageDependsOn}: ${deps.map((d) => sharedPackageLabel(d)).join(', ')}`}
+          {`${t.storageDependsOn}: ${deps.map((d) => storagePackageLabel(d)).join(', ')}`}
         </Typography>
       )}
     </>
@@ -185,11 +185,11 @@ function SuggestionBanner({
         return (
           <Stack key={s.shared_id} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
             <Typography variant="caption">
-              {t.storageSuggestionText(s.files.length, sharedPackageLabel(target))}
+              {t.storageSuggestionText(s.files.length, storagePackageLabel(target))}
             </Typography>
             <Button
               size="small"
-              aria-label={`${t.storageSuggestionUse} ${p.name}`}
+              aria-label={`${t.storageSuggestionUse} ${storagePackageLabel(p)}`}
               onClick={() => onUse(p, s.shared_id, s.files)}
             >
               {t.storageSuggestionUse}
@@ -294,7 +294,9 @@ function NameCell({
             size="small"
             checked={selected}
             onChange={onSelect}
-            slotProps={{ input: { 'aria-label': `${t.storageCompareSelect} ${p.name}` } }}
+            slotProps={{
+              input: { 'aria-label': `${t.storageCompareSelect} ${storagePackageLabel(p)}` },
+            }}
           />
         )}
         <span>{p.name}</span>
@@ -316,7 +318,6 @@ function ExcludeToggle({
   onExclude,
   t,
 }: Pick<PackageRowProps, 'p' | 'excluding' | 'onExclude' | 't'>) {
-  const pkgLabel = [p.name, p.version, p.variant].filter((x) => x !== '').join(' ');
   return (
     <FormControlLabel
       control={
@@ -325,7 +326,9 @@ function ExcludeToggle({
           checked={p.exclude_from_cleanup}
           disabled={excluding}
           onChange={(e) => onExclude(p, e.target.checked)}
-          slotProps={{ input: { 'aria-label': `${t.storageExcludeFromCleanup} ${pkgLabel}` } }}
+          slotProps={{
+            input: { 'aria-label': `${t.storageExcludeFromCleanup} ${storagePackageLabel(p)}` },
+          }}
         />
       }
       label={<Typography variant="caption">{t.storageExcludeFromCleanup}</Typography>}
@@ -360,13 +363,16 @@ function RowActions({
   | 't'
 >) {
   const hashes = open ? t.storageHideHashes : t.storageShowHashes;
+  // Every action names the whole package: the rows of one name differ only
+  // in version, variant or platform.
+  const label = storagePackageLabel(p);
   return (
     <Stack direction="row" spacing={1}>
       {p.files.length > 0 && (
         <Button
           size="small"
           aria-expanded={open}
-          aria-label={`${hashes} ${p.name}`}
+          aria-label={`${hashes} ${label}`}
           onClick={onToggleFiles}
         >
           {hashes}
@@ -375,7 +381,7 @@ function RowActions({
       {p.state === 'ready' && (
         <Button
           size="small"
-          aria-label={`${t.storageCopyAction} ${p.name}`}
+          aria-label={`${t.storageCopyAction} ${label}`}
           onClick={() => onCopy(p)}
         >
           {t.storageCopyAction}
@@ -384,7 +390,7 @@ function RowActions({
       {canEditDeps && !p.shared && depsEditable(p) && (
         <Button
           size="small"
-          aria-label={`${t.storageDepsAction} ${p.name}`}
+          aria-label={`${t.storageDepsAction} ${label}`}
           onClick={() => onDeps(p)}
         >
           {t.storageDepsAction}
@@ -394,7 +400,7 @@ function RowActions({
         <Button
           size="small"
           color="error"
-          aria-label={`${t.storageDeletePackage} ${p.name}`}
+          aria-label={`${t.storageDeletePackage} ${label}`}
           onClick={() => onDelete(p)}
         >
           {t.storageDeletePackage}
@@ -719,7 +725,7 @@ function CatalogDialogs(d: CatalogDialogsProps) {
           serverId={server.id}
           pkg={editingDeps}
           candidates={dependencyCandidates(editingDeps, packages)}
-          knownNames={Object.fromEntries(packages.map((x) => [x.id, sharedPackageLabel(x)]))}
+          knownNames={Object.fromEntries(packages.map((x) => [x.id, storagePackageLabel(x)]))}
           open
           onClose={() => d.close('deps')}
           onSaved={d.onReload}
@@ -730,7 +736,7 @@ function CatalogDialogs(d: CatalogDialogsProps) {
       <ConfirmDialog
         open={deleting !== null}
         title={t.storageDeleteConfirmTitle}
-        body={`${deleting?.name ?? ''}: ${t.storageDeleteConfirmBody}`}
+        body={`${deleting ? storagePackageLabel(deleting) : ''}: ${t.storageDeleteConfirmBody}`}
         confirmLabel={t.storageDeletePackage}
         cancelLabel={t.storageDeleteCancel}
         onConfirm={d.onConfirmDelete}
@@ -759,6 +765,8 @@ export function StorageCatalogSection({
   const [copying, setCopying] = useState<StoragePackage | null>(null);
   const [editingDeps, setEditingDeps] = useState<StoragePackage | null>(null);
   const [comparing, setComparing] = useState<StoragePackage[] | null>(null);
+  // Bumped by Refresh, so the GitHub sources reload with the catalog.
+  const [sourcesKey, setSourcesKey] = useState(0);
 
   const status = catalog?.status;
   const canManage = catalog?.can_manage ?? false;
@@ -854,7 +862,10 @@ export function StorageCatalogSection({
             showCompare={packages.length > 1}
             canCompare={comparable(picked)}
             onCompare={() => setComparing(picked)}
-            onRefresh={() => void load()}
+            onRefresh={() => {
+              setSourcesKey((k) => k + 1);
+              void load();
+            }}
             onUpload={() => setUploadOpen(true)}
             onHF={() => setHfOpen(true)}
             t={t}
@@ -903,6 +914,7 @@ export function StorageCatalogSection({
           serverId={server.id}
           status={status}
           packages={packages}
+          refreshKey={sourcesKey}
           onImported={() => void load()}
         />
       )}

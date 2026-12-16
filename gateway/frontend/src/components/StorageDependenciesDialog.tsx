@@ -17,6 +17,7 @@ import {
 import type { StoragePackage } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
+import { storagePackageLabel } from './storagePackageName';
 
 export type StorageDependenciesDialogProps = Readonly<{
   serverId: string;
@@ -33,13 +34,6 @@ export type StorageDependenciesDialogProps = Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'setStoragePackageDependencies'>;
 }>;
-
-// A shared package's label: name, version and variant.
-export function sharedPackageLabel(p: StoragePackage): string {
-  const version = p.version ? ` ${p.version}` : '';
-  const variant = p.variant ? ` (${p.variant})` : '';
-  return `${p.name}${version}${variant}`;
-}
 
 export function StorageDependenciesDialog({
   serverId,
@@ -87,7 +81,7 @@ export function StorageDependenciesDialog({
   return (
     <Dialog open={open} onClose={saving ? undefined : onClose} fullWidth maxWidth="sm">
       <DialogTitle>
-        {t.storageDepsTitle}: {sharedPackageLabel(pkg)}
+        {t.storageDepsTitle}: {storagePackageLabel(pkg)}
       </DialogTitle>
       <DialogContent>
         <Stack spacing={1} sx={{ mt: 1 }}>
@@ -119,7 +113,7 @@ export function StorageDependenciesDialog({
                   onChange={() => toggle(c.id)}
                 />
               }
-              label={sharedPackageLabel(c)}
+              label={storagePackageLabel(c)}
             />
           ))}
         </Stack>

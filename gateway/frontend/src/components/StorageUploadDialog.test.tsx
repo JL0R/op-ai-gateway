@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageUploadDialog } from './StorageUploadDialog';
 import { messages } from '../i18n';
-import type { StorageAgentStatus } from '../api';
+import { PortalApiError, type StorageAgentStatus } from '../api';
 
 afterEach(cleanup);
 const t = messages.en;
@@ -189,6 +189,29 @@ describe('StorageUploadDialog', () => {
       t.errorStorageUploadSessionFailed,
     );
     expect(cancelStorageJob).toHaveBeenCalledWith('j1');
+  });
+
+  it('refuses the reserved variant _ like the server', () => {
+    setup();
+    pick([new File(['abc'], 'tool-1.0.zip')]);
+    expect(startBtn()).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(t.storageUploadVariant), { target: { value: '_' } });
+    expect(startBtn()).toBeDisabled();
+    expect(screen.getByText(t.storageUploadErrVariant)).toBeInTheDocument();
+  });
+
+  it("appends the server's field message to a refused upload", async () => {
+    setup(STATUS, undefined, async () => {
+      throw new PortalApiError(400, 'storage.upload_invalid', 'version must be a safe segment');
+    });
+    pick([new File(['abc'], 'tool-1.0.zip')]);
+    fireEvent.click(startBtn());
+    expect(
+      await screen.findByText(
+        `storage.upload_invalid: ${t.errorStorageUploadInvalid} (version must be a safe segment)`,
+        { exact: false },
+      ),
+    ).toBeInTheDocument();
   });
 
   it('cancels the job that a create finishing after the Cancel click made', async () => {

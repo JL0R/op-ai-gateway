@@ -864,6 +864,29 @@ export function formatPortalError(err: unknown, t: Translation): string {
 }
 
 /**
+ * formatPortalError plus, for the given codes, the server's message in
+ * parentheses: refusals whose message names the field or dependency at fault
+ * (an import, upload or extract the form let through). An unlabelled code
+ * already shows its message, so it is not repeated.
+ */
+export function formatPortalErrorWithDetail(
+  err: unknown,
+  t: Translation,
+  detailCodes: ReadonlySet<string>,
+): string {
+  const msg = formatPortalError(err, t);
+  if (
+    err instanceof PortalApiError &&
+    detailCodes.has(err.code) &&
+    errorLabelByCode[err.code] &&
+    err.message
+  ) {
+    return `${msg} (${err.message})`;
+  }
+  return msg;
+}
+
+/**
  * Maps a chat run's terminal error CODE (the SSE `done`/`snapshot` event's
  * `error` field -- see useChatRuns.ts) to a localized, user-facing message.
  *

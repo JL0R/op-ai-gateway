@@ -26,7 +26,7 @@ import {
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
-import { sharedPackageLabel } from './StorageDependenciesDialog';
+import { storagePackageLabel } from './storagePackageName';
 
 export type CopyPackageDialogProps = Readonly<{
   // The storage server the package lives on.
@@ -168,9 +168,7 @@ export function CopyPackageDialog({
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
       <DialogTitle>
-        {t.copyDialogTitle}: {pkg.name}
-        {pkg.version ? ` ${pkg.version}` : ''}
-        {pkg.variant ? ` (${pkg.variant})` : ''}
+        {t.copyDialogTitle}: {storagePackageLabel(pkg)}
       </DialogTitle>
       <DialogContent>
         {error && (
@@ -189,7 +187,7 @@ export function CopyPackageDialog({
                 <Typography variant="body2">{t.copyDialogDependencies}</Typography>
                 {dependencies.map((d) => (
                   <Typography key={d.id} variant="caption" component="div">
-                    {sharedPackageLabel(d)}
+                    {storagePackageLabel(d)}
                   </Typography>
                 ))}
               </Box>

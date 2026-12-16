@@ -393,6 +393,37 @@ describe('StorageJobsSection', () => {
     expect(screen.queryByText('secret output')).toBeNull();
   });
 
+  it('labels a job with the variant and platform of its package', async () => {
+    const build = (id: string, variant: string) =>
+      job({
+        id,
+        kind: 'github_import',
+        package: { name: 'llama', version: 'b6000', variant, platform: 'windows-x86_64' },
+      });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [build('j1', 'cuda'), build('j2', 'vulkan')] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    expect(await screen.findByTestId('storage-active-job-j1')).toHaveTextContent(
+      'llama b6000 (cuda, windows-x86_64)',
+    );
+    expect(screen.getByTestId('storage-active-job-j2')).toHaveTextContent(
+      'llama b6000 (vulkan, windows-x86_64)',
+    );
+  });
+
   it('shows the dependency wait reason of a queued active job', async () => {
     const queued = job({
       state: 'running',

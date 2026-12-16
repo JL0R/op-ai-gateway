@@ -2,7 +2,12 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, expect, it } from 'vitest';
-import { packageNameFromArchive, parseArchiveName } from './storagePackageName';
+import {
+  packageNameFromArchive,
+  parseArchiveName,
+  storagePackageLabel,
+  variantOk,
+} from './storagePackageName';
 
 describe('packageNameFromArchive', () => {
   it('splits a llama.cpp release name', () => {
@@ -50,5 +55,37 @@ describe('parseArchiveName', () => {
   ];
   it.each(cases)('%s', (file, name, version, variant, platform) => {
     expect(parseArchiveName(file)).toEqual({ name, version, variant, platform });
+  });
+});
+
+describe('storagePackageLabel', () => {
+  it('names the version, and the variant and platform in parentheses', () => {
+    expect(storagePackageLabel({ name: 'qwen' })).toBe('qwen');
+    expect(storagePackageLabel({ name: 'llama', version: 'b6000' })).toBe('llama b6000');
+    expect(
+      storagePackageLabel({
+        name: 'llama',
+        version: 'b6000',
+        variant: 'cuda',
+        platform: 'windows-x86_64',
+      }),
+    ).toBe('llama b6000 (cuda, windows-x86_64)');
+    expect(
+      storagePackageLabel({
+        name: 'cudart',
+        version: '12.4',
+        variant: '',
+        platform: 'linux-x86_64',
+      }),
+    ).toBe('cudart 12.4 (linux-x86_64)');
+  });
+});
+
+describe('variantOk', () => {
+  it('accepts no variant and a safe segment, refuses the reserved _', () => {
+    expect(variantOk('')).toBe(true);
+    expect(variantOk('cuda-12.4')).toBe(true);
+    expect(variantOk('_')).toBe(false);
+    expect(variantOk('cuda 12')).toBe(false);
   });
 });
