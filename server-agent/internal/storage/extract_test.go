@@ -623,3 +623,98 @@ func TestExtractRunningOutsideTheDocumentIsReported(t *testing.T) {
 		t.Fatalf("report: %+v", rep)
 	}
 }
+
+// replaceKeepingStat replaces the file at p with data (same size expected)
+// as a new inode, keeping its mode and mtime: damage nothing on the
+// storage side notices (drift checks presence and size only).
+func replaceKeepingStat(t *testing.T, p string, data []byte) {
+	t.Helper()
+	fi := mustStat(t, p)
+	tmp := p + ".replace"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tmp, fi.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// flipped is data with its middle byte changed.
+func flipped(data []byte) []byte {
+	out := slices.Clone(data)
+	out[len(out)/2] ^= 0xff
+	return out
+}
+
+// TestExtractIntoExistingSharedVerifiesItsFiles: an extract into a shared
+// package that already exists releases the originals' copies only once the
+// shared package's own copy of every extracted file hashes to its SHA-256;
+// a damaged one (a separate inode of the same size) fails the extract with
+// nothing changed, and the originals keep the only good copy.
+func TestExtractIntoExistingSharedVerifiesItsFiles(t *testing.T) {
+	t.Run("model", func(t *testing.T) {
+		e := modelExtractEnv(t, nil)
+		if rep := e.extract(modelExtract("sjb_x1")); rep.Phase != transfer.PhaseDone {
+			t.Fatalf("first extract: %+v", rep)
+		}
+		e.uploadModel("m3", "qwen-q4", map[string][]byte{"model-Q4.gguf": []byte("weights q4"), "mmproj.gguf": projBytes})
+		shared := filepath.Join(e.mod, "chat", "qwen-proj", "1", "mmproj.gguf")
+		replaceKeepingStat(t, shared, flipped(projBytes))
+		x := modelExtract("sjb_x2")
+		x.Packages, x.Existing = []string{"spk_m3"}, true
+		if rep := e.extract(x); rep.Phase != transfer.PhaseFailed || rep.ErrorCode != errExtractFailed {
+			t.Fatalf("extract into a damaged shared package: %+v", rep)
+		}
+		if m := e.verifies(e.s.mod, e.mod, "spk_m3"); len(m.Files) != 2 {
+			t.Fatalf("spk_m3 changed: %+v", m.Files)
+		}
+		e.stagingClean(e.mod)
+
+		replaceKeepingStat(t, shared, projBytes)
+		x.JobID = "sjb_x3"
+		if rep := e.extract(x); rep.Phase != transfer.PhaseDone {
+			t.Fatalf("extract into the intact shared package: %+v", rep)
+		}
+		if m := e.verifies(e.s.mod, e.mod, "spk_m3"); len(m.Files) != 1 {
+			t.Fatalf("spk_m3 files = %+v, want only its weights", m.Files)
+		}
+	})
+	t.Run("binary", func(t *testing.T) {
+		e, _ := binaryExtractEnv(t, nil)
+		if rep := e.extract(binaryExtract("sjb_xb")); rep.Phase != transfer.PhaseDone {
+			t.Fatalf("first extract: %+v", rep)
+		}
+		c := zipOf(t, map[string]string{"build/bin/llama-server": "build c", "build/bin/libcudart.so": "cuda runtime 12"})
+		e.uploadBinary("b3", "b3", c)
+		shared := filepath.Join(e.bin, "cudart", "12", "linux-x86_64", "_.zip")
+		good := readBytes(t, shared)
+		replaceKeepingStat(t, shared, flipped(good))
+		x := binaryExtract("sjb_xb2")
+		x.Packages, x.Existing = []string{"spk_b3"}, true
+		if rep := e.extract(x); rep.Phase != transfer.PhaseFailed || rep.ErrorCode != errExtractFailed {
+			t.Fatalf("extract into a damaged shared archive: %+v", rep)
+		}
+		if got := inspectPaths(t, filepath.Join(e.bin, "llama", "b3.zip")); len(got) == 0 {
+			t.Fatal("b3's archive is unreadable")
+		} else if _, ok := got["build/bin/libcudart.so"]; !ok {
+			t.Fatalf("b3 lost the entry: %v", got)
+		}
+		e.verifies(e.s.bin, e.bin, "spk_b3")
+		e.stagingClean(e.bin)
+
+		replaceKeepingStat(t, shared, good)
+		x.JobID = "sjb_xb3"
+		if rep := e.extract(x); rep.Phase != transfer.PhaseDone {
+			t.Fatalf("extract into the intact shared archive: %+v", rep)
+		}
+		if _, ok := inspectPaths(t, filepath.Join(e.bin, "llama", "b3.zip"))["build/bin/libcudart.so"]; ok {
+			t.Fatal("b3 still holds the extracted entry")
+		}
+	})
+}

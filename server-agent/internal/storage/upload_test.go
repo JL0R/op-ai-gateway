@@ -1092,3 +1092,26 @@ func TestUploadBinaryWithOverriddenPlatformAcceptsRecordedPath(t *testing.T) {
 		t.Fatal("archive not at its recorded path")
 	}
 }
+
+// TestUploadManifestOfAnotherVariantIsAConflict: a manifest under the
+// session's package id is "this job, completed before a restart" only when
+// it describes the same package, its variant and platform included; one of
+// another variant is a conflict, never done.
+func TestUploadManifestOfAnotherVariantIsAConflict(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("weights")
+	first := modelSession("job-a", map[string][]byte{"a.gguf": data}, []string{"a.gguf"}, true)
+	first.Package.Version = "1"
+	applyUploads(e.s, "e1", first)
+	if r := put(t, e.s, "job-a", 0, 0, data, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-a", transfer.PhaseDone)
+
+	other := first
+	other.JobID, other.Package.Variant = "job-b", "q8"
+	applyUploads(e.s, "e2", other)
+	if j := waitPhase(t, e.s, "job-b", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseFailed || j.ErrorCode != errPackagePathExists {
+		t.Fatalf("a manifest of another variant = %+v, want %s", j, errPackagePathExists)
+	}
+}

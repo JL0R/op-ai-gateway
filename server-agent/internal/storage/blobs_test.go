@@ -778,3 +778,70 @@ func TestBlobStoreAdoptReplacesABlobOfTheWrongSize(t *testing.T) {
 		t.Fatal("the damaged blob was linked instead of replaced")
 	}
 }
+
+// A present blob of the right size whose bytes rotted is damaged too: Place
+// hashes it on a dedup hit, and the verified staged file replaces it, so
+// the new package path holds the bytes its manifest records. A package
+// still linking the damaged inode keeps it.
+func TestBlobStoreReplacesADamagedBlobOfTheRightSize(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	if !b.linksWork() {
+		t.Skip("the test filesystem has no hard links")
+	}
+	data := []byte("the verified bytes")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	if err := b.Place(".staging/j1/0", "m/a/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	rotten := bytes.Clone(data)
+	rotten[3] ^= 0xff
+	if err := os.WriteFile(blobPath(dir, sum), rotten, 0o600); err != nil { // in place: m/a/f rots with it
+		t.Fatal(err)
+	}
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	if err := b.Place(".staging/j2/0", "m/b/f", sum); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(dir, "m", "b", "f")
+	if !bytes.Equal(readBytes(t, f), data) || !sameFile(t, f, blobPath(dir, sum)) || !bytes.Equal(readBytes(t, blobPath(dir, sum)), data) {
+		t.Fatal("a damaged blob of the right size was linked instead of replaced")
+	}
+	if exists(filepath.Join(dir, ".staging", "j2", "0")) {
+		t.Fatal("the staged file was left behind")
+	}
+}
+
+// A volume that accepts links but reports one link for every file (some
+// FUSE and network mounts) gets no links at all: the store trusts a link
+// count of 1 to mean that nothing else links a file (a rollback reclaims
+// such a blob into staging, where a resumed upload truncates it), so it
+// keeps plain files there and never links a package file to a blob.
+func TestBlobStoreKeepsPlainFilesWhereLinkCountsLie(t *testing.T) {
+	root, dir := newBlobRoot(t)
+	b := newBlobStore(root)
+	b.countLinks = func(*os.Root, string) (uint64, error) { return 1, nil }
+	if b.linksWork() {
+		t.Fatal("linksWork trusted a volume whose link counts lie")
+	}
+	data := []byte("shared bytes")
+	sum := sha(data)
+	stage(t, root, ".staging/j1/0", "m/a/f", data)
+	stage(t, root, ".staging/j2/0", "m/b/f", data)
+	for _, p := range [][2]string{{".staging/j1/0", "m/a/f"}, {".staging/j2/0", "m/b/f"}} {
+		if err := b.Place(p[0], p[1], sum); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, c := filepath.Join(dir, "m", "a", "f"), filepath.Join(dir, "m", "b", "f")
+	if sameFile(t, a, c) || exists(blobPath(dir, sum)) || !bytes.Equal(readBytes(t, a), data) || !bytes.Equal(readBytes(t, c), data) {
+		t.Fatal("the store linked package files on a volume whose link counts lie")
+	}
+	if err := b.Adopt("m/a/f", sum); err != nil || exists(blobPath(dir, sum)) {
+		t.Fatalf("Adopt on a volume whose link counts lie: %v, blob present %v", err, exists(blobPath(dir, sum)))
+	}
+	if err := b.Unplace("m/b/f", ".staging/j2/0", sum); err != nil || !bytes.Equal(readBytes(t, a), data) {
+		t.Fatalf("rollback: %v", err)
+	}
+}

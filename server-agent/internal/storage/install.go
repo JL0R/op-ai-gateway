@@ -171,8 +171,9 @@ func (j *installJob) intentPath() string { return j.staging + "/" + intentFileNa
 func (j *installJob) ioFail(msg string) *jobFailure { return &jobFailure{j.ioCode, msg} }
 
 // matchingManifest handles a manifest already present for the package id: one
-// that describes exactly this job means an install completed before a
-// restart (done); any other is a conflict.
+// that describes exactly this job (its coordinates, variant and platform
+// included, and its files) means an install completed before a restart
+// (done); any other is a conflict.
 func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailure) {
 	e, ok, err := readCatalogEntry(j.root, j.spec.ID)
 	if err != nil {
@@ -183,7 +184,8 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 	}
 	conflict := &jobFailure{errPackagePathExists, "a different package with this id is installed"}
 	p := j.spec
-	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
+	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.Variant != p.Variant ||
+		e.Platform != p.Platform || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
 		return nil, conflict
 	}
 	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes, Descriptor: e.Descriptor}

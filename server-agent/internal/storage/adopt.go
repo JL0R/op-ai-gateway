@@ -155,9 +155,9 @@ func (p *adoptPass) file(rootName string, root *os.Root, blobs *blobStore, id st
 	case p.ctx.Err() != nil:
 		return p.ctx.Err()
 	case errors.Is(err, errAdoptBusy):
-		slog.Debug("storage: a package file is in use; adopting it later", "file", rel, "reason", err)
+		slog.Debug("storage: a package file is in use; adopting it later", "package", id)
 	case err != nil:
-		slog.Debug("storage: adopting a package file failed", "file", rel, "error", err)
+		slog.Debug("storage: adopting a package file failed", "package", id, "error", err)
 		p.failed++
 		if p.first == nil {
 			p.first = err
@@ -183,7 +183,7 @@ func (p *adoptPass) adoptFile(rootName string, root *os.Root, blobs *blobStore, 
 		h(rel)
 	}
 	if sum != cf.SHA256 {
-		slog.Warn("storage: a package file does not match its manifest's SHA-256; leaving it as it is", "file", rel)
+		slog.Warn("storage: a package file does not match its manifest's SHA-256; leaving it as it is", "package", id)
 		return false, nil
 	}
 	verdict, damaged, err := p.checkBlob(rootName, root, blobs, rel, sum)
@@ -357,7 +357,7 @@ func (s *Server) removeAdoptLeftovers(root *os.Root, id string) (sums []string) 
 			return
 		}
 		for _, i := range adoptLeftoverIndexes(rels) {
-			if removeLeftover(root, adoptTempRel(rels[i])) {
+			if removeLeftover(root, id, adoptTempRel(rels[i])) {
 				sums = append(sums, e.Files[i].SHA256)
 			}
 		}
@@ -365,12 +365,12 @@ func (s *Server) removeAdoptLeftovers(root *os.Root, id string) (sums []string) 
 	return sums
 }
 
-// removeLeftover removes one leftover adopt link and reports whether one was
-// there.
-func removeLeftover(root *os.Root, tmp string) bool {
+// removeLeftover removes one leftover adopt link of package id and reports
+// whether one was there.
+func removeLeftover(root *os.Root, id, tmp string) bool {
 	err := root.Remove(tmp)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Debug("storage: removing a leftover adopt link failed", "file", tmp, "error", err)
+		slog.Debug("storage: removing a leftover adopt link failed", "package", id)
 	}
 	return err == nil
 }

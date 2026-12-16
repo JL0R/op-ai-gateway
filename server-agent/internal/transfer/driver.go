@@ -103,18 +103,23 @@ func (d *Driver) Applied() bool {
 
 // Report merges every consumer's report and marshals it; false when it is
 // empty, unless a document was applied and no report went out for
-// reportHeartbeat (then the empty report is returned). The consumers'
-// mirror lists are concatenated into one mirror part, present only when one
-// of them holds an entry.
+// reportHeartbeat (then the empty report is returned). Before the consumers
+// applied a document it reports nothing at all, also what they hold from
+// before a restart (kept extract outcomes): every report the gateway sees
+// then comes after the consumers adopted a document, so a job a cached
+// document restarted is already reported running, and a report can never
+// lift a gateway-side hold on a job the agent is about to restart. The
+// consumers' mirror lists are concatenated into one mirror part, present
+// only when one of them holds an entry.
 func (d *Driver) Report() (json.RawMessage, bool) {
-	if d == nil {
+	if d == nil || !d.applied.Load() {
 		return nil, false
 	}
 	raw, ok := d.merged()
 	d.reportMu.Lock()
 	defer d.reportMu.Unlock()
 	now := d.now()
-	if !ok && (!d.applied.Load() || now.Sub(d.reportedAt) < reportHeartbeat) {
+	if !ok && now.Sub(d.reportedAt) < reportHeartbeat {
 		return nil, false
 	}
 	if !ok {

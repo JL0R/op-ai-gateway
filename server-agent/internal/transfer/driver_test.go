@@ -26,6 +26,15 @@ type fakeConsumer struct {
 func (f *fakeConsumer) Apply(d Document) { f.applied = append(f.applied, d) }
 func (f *fakeConsumer) Report() Report   { return f.report }
 
+// appliedDriver is a driver over consumers that has applied a document
+// (Report says nothing before), its gate open.
+func appliedDriver(t *testing.T, consumers ...Consumer) *Driver {
+	t.Helper()
+	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true }, consumers...)
+	d.applied.Store(true)
+	return d
+}
+
 func TestTransferDriverGateOffDoesNothing(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -76,7 +85,7 @@ func TestTransferDriverMergesReports(t *testing.T) {
 		Jobs:    []JobReport{{JobID: "b", Phase: PhaseTransferring, BytesDone: 5}},
 		HFLists: []HFListResult{{RequestID: "r1", Commit: "c"}},
 	}}
-	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true }, a, b)
+	d := appliedDriver(t, a, b)
 	raw, ok := d.Report()
 	if !ok {
 		t.Fatal("report empty")
@@ -178,7 +187,7 @@ func TestReportFitsTheGatewayFrameLimit(t *testing.T) {
 	if len(full) <= int(gwapi.MaxWSFrameBytes) {
 		t.Fatalf("setup: the unbounded report is %d bytes, not over the limit", len(full))
 	}
-	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), nil, &fakeConsumer{report: Report{Jobs: jobs}})
+	d := appliedDriver(t, &fakeConsumer{report: Report{Jobs: jobs}})
 	raw, ok := d.Report()
 	if !ok || len(raw)+reportFrameEnvelopeBytes > int(gwapi.MaxWSFrameBytes) {
 		t.Fatalf("report = %d bytes, ok %v", len(raw), ok)
@@ -201,7 +210,7 @@ func TestReportFitsTheGatewayFrameLimit(t *testing.T) {
 	}
 
 	small := []JobReport{{JobID: "a", Phase: PhaseScripting, ScriptLog: log}}
-	raw, _ = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), nil, &fakeConsumer{report: Report{Jobs: small}}).Report()
+	raw, _ = appliedDriver(t, &fakeConsumer{report: Report{Jobs: small}}).Report()
 	if err := json.Unmarshal(raw, &got); err != nil || got.Jobs[0].ScriptLog != log {
 		t.Fatalf("a report that fits must keep its log whole: %v", err)
 	}
@@ -223,7 +232,7 @@ func TestReportMergesMirror(t *testing.T) {
 	}}
 	c := &fakeConsumer{}
 	open := func(context.Context) bool { return true }
-	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b, c).Report()
+	raw, ok := appliedDriver(t, a, b, c).Report()
 	if !ok {
 		t.Fatal("report empty")
 	}
@@ -236,7 +245,7 @@ func TestReportMergesMirror(t *testing.T) {
 	}
 
 	// Mirror state alone is a report; its absent lists travel as [].
-	raw, ok = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a).Report()
+	raw, ok = appliedDriver(t, a).Report()
 	if !ok {
 		t.Fatal("a mirror-only report must not be empty")
 	}
@@ -256,7 +265,7 @@ func TestReportMergesMirror(t *testing.T) {
 		jobs[i] = JobReport{JobID: fmt.Sprintf("job_%02d", i), Phase: PhaseScripting, ScriptLog: strings.Repeat("<", 16<<10)}
 	}
 	big := &fakeConsumer{report: Report{Jobs: jobs, Mirror: a.report.Mirror}}
-	raw, ok = NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, big).Report()
+	raw, ok = appliedDriver(t, big).Report()
 	var cut Report
 	if err := json.Unmarshal(raw, &cut); !ok || err != nil || len(raw) > maxReportBytes || cut.Mirror == nil || len(cut.Mirror.Prefill) != 1 {
 		t.Fatalf("cut report = %d bytes, ok %v, err %v, mirror %+v", len(raw), ok, err, cut.Mirror)
@@ -266,8 +275,7 @@ func TestReportMergesMirror(t *testing.T) {
 func TestReportMergesCacheLists(t *testing.T) {
 	a := &fakeConsumer{report: Report{Mirror: &MirrorReport{CacheLists: []MirrorCacheListResult{{ID: "l1", State: "done", Entries: []MirrorCacheEntry{{Key: "k", Size: 1, Kind: "artifact", Origin: "prefill"}}, Matched: 1}}}}}
 	b := &fakeConsumer{report: Report{Mirror: &MirrorReport{CacheLists: []MirrorCacheListResult{{ID: "l2", State: "failed", Code: "mirror.config_invalid"}}}}}
-	open := func(context.Context) bool { return true }
-	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b).Report()
+	raw, ok := appliedDriver(t, a, b).Report()
 	if !ok {
 		t.Fatal("a cache-list-only report must not be empty")
 	}
@@ -290,7 +298,7 @@ func TestReportMergesSync(t *testing.T) {
 	res := MirrorSyncResult{Source: "pypi", PeerServerID: "s2", State: "partial", Listed: 3, Pulled: 2, Failed: 1}
 	a := &fakeConsumer{}
 	b := &fakeConsumer{report: Report{Mirror: &MirrorReport{Sync: []MirrorSyncResult{res}}}}
-	raw, ok := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open, a, b).Report()
+	raw, ok := appliedDriver(t, a, b).Report()
 	if !ok {
 		t.Fatal("a sync-only report must not be empty")
 	}
@@ -310,8 +318,7 @@ func TestReportMergesSync(t *testing.T) {
 // agent like Hugging Face ones, alone (a report holding only them is sent)
 // and beside jobs.
 func TestTransferDriverReportsGitHubLists(t *testing.T) {
-	open := func(context.Context) bool { return true }
-	only := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open,
+	only := appliedDriver(t,
 		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{{ID: "l1", ErrorCode: "github.not_found"}}}})
 	raw, ok := only.Report()
 	if !ok {
@@ -325,7 +332,7 @@ func TestTransferDriverReportsGitHubLists(t *testing.T) {
 		t.Fatalf("report = %s", raw)
 	}
 
-	both := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), open,
+	both := appliedDriver(t,
 		&fakeConsumer{report: Report{Jobs: []JobReport{{JobID: "a", Phase: PhaseQueued}}}},
 		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{{ID: "l2"}}}})
 	raw, ok = both.Report()
@@ -349,7 +356,7 @@ func TestTransferDriverBoundsGitHubLists(t *testing.T) {
 	if n := EncodedLen(big("x")); n < 100<<10 || n > MaxGitHubListReportBytes/2 {
 		t.Fatalf("fixture size %d", n)
 	}
-	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true },
+	d := appliedDriver(t,
 		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{big("l1"), big("l2")}}},
 		&fakeConsumer{report: Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{big("l3")}}})
 	raw, ok := d.Report()
@@ -362,5 +369,22 @@ func TestTransferDriverBoundsGitHubLists(t *testing.T) {
 	}
 	if n := EncodedLen(got.GitHubLists); n > MaxGitHubListReportBytes {
 		t.Fatalf("GitHub results encode to %d bytes", n)
+	}
+}
+
+// TestTransferDriverReportsNothingBeforeItApplied: until the consumers
+// applied a document, the driver sends no report, also one with jobs (an
+// agent restart's kept outcomes): every report the gateway sees comes after
+// the consumers adopted a document, so a job a cached document restarts is
+// already running when the gateway first hears from this process.
+func TestTransferDriverReportsNothingBeforeItApplied(t *testing.T) {
+	c := &fakeConsumer{report: Report{Jobs: []JobReport{{JobID: "a", Phase: PhaseDone}}}}
+	d := NewDriver(newTestSource(t, "http://127.0.0.1:1", ""), func(context.Context) bool { return true }, c)
+	if raw, ok := d.Report(); ok {
+		t.Fatalf("a driver that applied no document reported %s", raw)
+	}
+	d.Sync(context.Background(), json.RawMessage(docV1))
+	if _, ok := d.Report(); !ok {
+		t.Fatal("no report once a document was applied")
 	}
 }

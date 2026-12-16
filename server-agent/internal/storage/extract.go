@@ -408,9 +408,15 @@ func (p *extractPlan) sharedDir() string {
 // models get every new shared file's link source verified (its SHA-256
 // hashed afresh) and the originals' new manifests; binaries get every
 // original repacked without the extracted entries, and the new shared
-// archive built from the first original, all into staging. Nothing in the
-// layout changes.
+// archive built from the first original, all into staging. An existing
+// shared package first has what the originals will rely on hashed
+// (verifyExistingShared). Nothing in the layout changes.
 func (s *Server) prepareExtract(p *extractPlan) *jobFailure {
+	if p.x.Existing {
+		if f := s.verifyExistingShared(p); f != nil {
+			return f
+		}
+	}
 	if p.x.Shared.Kind == pkgfmt.KindBinary {
 		return s.prepareBinaryExtract(p)
 	}
@@ -467,12 +473,42 @@ func (s *Server) verifyLinkSource(p *extractPlan, src, sum string) *jobFailure {
 	if fi, err := p.root.Lstat(blobRel(sum)); err == nil && fi.Mode().IsRegular() {
 		target = blobRel(sum)
 	}
-	got, err := hashFile(s.ctx, p.root, target, sha256.New())
+	return s.hashMatches(p, target, sum, "a file to extract does not match its recorded SHA-256")
+}
+
+// verifyExistingShared hashes, before anything changes, what the originals
+// will rely on once their copies are released: an existing shared model
+// package's own file of every extracted SHA-256, an existing shared binary
+// package's archive against its manifest. The manifest alone proves
+// nothing: the shared package's copy may be a separate inode that was
+// damaged at the same size, or removed, since it was last inventoried, and
+// the originals' copies (and the blobs only they hold) would be gone.
+func (s *Server) verifyExistingShared(p *extractPlan) *jobFailure {
+	const msg = "the shared package does not hold the files it lists"
+	_, rels, ok := p.shared.fileRels()
+	if !ok {
+		return extractFail("the shared package's manifest is unusable")
+	}
+	for k, f := range p.shared.Files {
+		if p.shared.Kind != pkgfmt.KindBinary && !p.sums[f.SHA256] {
+			continue
+		}
+		if fl := s.hashMatches(p, rels[k], f.SHA256, msg); fl != nil {
+			return fl
+		}
+	}
+	return nil
+}
+
+// hashMatches hashes the root-relative file rel afresh: it must hold sum,
+// else the extract fails with msg (stopped when the server closes).
+func (s *Server) hashMatches(p *extractPlan, rel, sum, msg string) *jobFailure {
+	got, err := hashFile(s.ctx, p.root, rel, sha256.New())
 	if s.ctx.Err() != nil {
 		return &jobFailure{errAborted.code, "the extract was stopped"}
 	}
 	if err != nil || got != sum {
-		return extractFail("a file to extract does not match its recorded SHA-256")
+		return extractFail(msg)
 	}
 	return nil
 }
@@ -1085,7 +1121,7 @@ func (s *Server) recoverExtract(root *os.Root, staging string) {
 	}
 	var in extractIntent
 	if err != nil || json.Unmarshal(raw, &in) != nil {
-		slog.Warn("storage: an interrupted extract's intent is unreadable; keeping its staging", "staging", staging)
+		slog.Warn("storage: an interrupted extract's intent is unreadable; keeping its staging", "job", strings.TrimPrefix(path.Base(staging), extractStagingPrefix))
 		return
 	}
 	if extractCommitted(root, in) {

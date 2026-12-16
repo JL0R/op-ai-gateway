@@ -227,6 +227,7 @@ func (s *Server) openRoots() error {
 			return err
 		}
 		s.binBlobs = newBlobStore(s.bin)
+		s.binBlobs.ctx = s.ctx
 	}
 	if s.opts.ModelsDir != "" {
 		if s.mod, err = openStorageRoot(s.opts.ModelsDir); err != nil {
@@ -236,6 +237,7 @@ func (s *Server) openRoots() error {
 			return err
 		}
 		s.modBlobs = newBlobStore(s.mod)
+		s.modBlobs.ctx = s.ctx
 	}
 	return nil
 }
