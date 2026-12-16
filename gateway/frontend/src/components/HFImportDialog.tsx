@@ -75,6 +75,7 @@ export function HFImportDialog({
   const [name, setName] = useState('');
   const [version, setVersion] = useState('');
   const [variant, setVariant] = useState('');
+  const [shared, setShared] = useState(false);
   const [error, setError] = useState('');
   // The poll loop's controller: aborted on unmount, on close and on a new request.
   const pollRef = useRef<AbortController | null>(null);
@@ -91,6 +92,7 @@ export function HFImportDialog({
     setPhase('form');
     setListing(null);
     setChosen([]);
+    setShared(false);
     setError('');
   }, [open]);
 
@@ -150,6 +152,7 @@ export function HFImportDialog({
         name,
         version: status.versions ? version : '',
         variant: status.versions ? variant : '',
+        ...(status.shared_packages && shared ? { shared: true } : {}),
         // Never a path the storage layout cannot hold, whatever was ticked.
         paths: chosen.filter((p) => listing.files.some((f) => f.path === p && f.importable)),
       });
@@ -288,6 +291,19 @@ export function HFImportDialog({
                   </MenuItem>
                 ))}
               </TextField>
+              {status.shared_packages && (
+                <FormControlLabel
+                  control={
+                    <Checkbox
+                      size="small"
+                      checked={shared}
+                      onChange={(e) => setShared(e.target.checked)}
+                      disabled={phase !== 'ready'}
+                    />
+                  }
+                  label={t.storageUploadShared}
+                />
+              )}
               {phase === 'ready' && chosen.length === 0 && (
                 <Typography variant="caption">{t.hfNoFileChosen}</Typography>
               )}

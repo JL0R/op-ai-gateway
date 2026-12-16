@@ -21,6 +21,7 @@ const STATUS: StorageAgentStatus = {
   max_concurrent_transfers: 2,
   max_transfer_mbps: 0,
   versions: true,
+  shared_packages: true,
 };
 
 function json(body: unknown, status = 200) {
@@ -372,5 +373,31 @@ describe('StorageUploadDialog', () => {
       's1',
       expect.objectContaining({ variant: '', platform: '' }),
     );
+  });
+
+  it('sends shared: true for a model when the shared box is ticked', async () => {
+    const fetcher = vi.fn(async (_u: unknown, init?: RequestInit) =>
+      !init?.method
+        ? json({
+            state: 'receiving',
+            files: [{ rel_path: 'a.gguf', received_bytes: 0, complete: false }],
+          })
+        : json({ received_bytes: 5, complete: true }),
+    ) as unknown as typeof fetch;
+    const { createStorageUpload, onDone } = setup({ ...STATUS, binaries_dir: false }, fetcher);
+    fireEvent.change(screen.getByLabelText(t.storageUploadName), { target: { value: 'mmproj' } });
+    pick([new File(['12345'], 'a.gguf')]);
+    fireEvent.click(screen.getByRole('checkbox', { name: t.storageUploadShared }));
+    fireEvent.click(startBtn());
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(createStorageUpload).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ shared: true }),
+    );
+  });
+
+  it('hides the shared box without shared package support', () => {
+    setup({ ...STATUS, shared_packages: false, binaries_dir: false });
+    expect(screen.queryByRole('checkbox', { name: t.storageUploadShared })).toBeNull();
   });
 });

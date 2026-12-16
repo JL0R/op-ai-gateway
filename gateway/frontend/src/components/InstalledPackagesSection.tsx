@@ -18,7 +18,7 @@ import {
   Typography,
 } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import type { InstalledPackage, InstalledPackages, PerfDisk } from '../api';
+import type { InstalledDependency, InstalledPackage, InstalledPackages, PerfDisk } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes, formatDiskBytes } from './shared/formatBytes';
@@ -190,11 +190,41 @@ function StateChangedHint({ p, t }: Readonly<{ p: InstalledPackage; t: Translati
   );
 }
 
-function packageName(p: InstalledPackage): string {
+function packageName(p: InstalledPackage | InstalledDependency): string {
   const category = p.category ? `${p.category}/` : '';
   const version = p.version ? ` ${p.version}` : '';
   const variant = p.variant ? ` (${p.variant})` : '';
   return `${category}${p.name}${version}${variant}`;
+}
+
+// Shared state under the name: the shared badge, how a shared package is held
+// (only as a dependency, or kept because it was copied explicitly) and the
+// shared packages the package depends on.
+function SharedInfo({ p, t }: Readonly<{ p: InstalledPackage; t: Translation }>) {
+  const deps = p.dependencies ?? [];
+  return (
+    <>
+      {p.shared && (
+        <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <Chip size="small" color="info" label={t.installedPackagesShared} />
+          {p.as_dependency ? (
+            <Tooltip title={t.installedPackagesAsDependencyHint}>
+              <Chip size="small" variant="outlined" label={t.installedPackagesAsDependency} />
+            </Tooltip>
+          ) : (
+            <Tooltip title={t.installedPackagesKeptHint}>
+              <Chip size="small" variant="outlined" label={t.installedPackagesKept} />
+            </Tooltip>
+          )}
+        </Stack>
+      )}
+      {deps.length > 0 && (
+        <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
+          {`${t.installedPackagesDependsOn}: ${deps.map(packageName).join(', ')}`}
+        </Typography>
+      )}
+    </>
+  );
 }
 
 export function InstalledPackagesSection({
@@ -346,7 +376,10 @@ export function InstalledPackagesSection({
                     <TableRow key={p.install_job_id} data-testid={`installed-${p.install_job_id}`}>
                       <TableCell>{kindLabel(t, p.kind)}</TableCell>
                       <TableCell>{p.category}</TableCell>
-                      <TableCell>{p.name}</TableCell>
+                      <TableCell>
+                        {p.name}
+                        <SharedInfo p={p} t={t} />
+                      </TableCell>
                       <TableCell>{p.variant ? `${p.version} (${p.variant})` : p.version}</TableCell>
                       <TableCell>{formatBytes(p.bytes)}</TableCell>
                       <TableCell>{formatDate(p.installed_at, '')}</TableCell>

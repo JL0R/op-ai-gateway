@@ -339,4 +339,68 @@ describe('InstalledPackagesSection', () => {
     fireEvent.mouseOver(await screen.findByText(t.installedPackagesStateChanged));
     expect(await screen.findByRole('tooltip')).toHaveTextContent('brand new');
   });
+
+  it('shows a shared model with its path, copy button and as-dependency state', async () => {
+    const path = '/opt/install/.shared/models/mmproj/v1/mmproj.gguf';
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              kind: 'model',
+              category: 'chat',
+              name: 'mmproj',
+              version: 'v1',
+              path,
+              shared: true,
+              as_dependency: true,
+            }),
+          ],
+        }),
+      ),
+    });
+    expect(await screen.findByText(path)).toBeTruthy();
+    expect(screen.getByText(t.installedPackagesShared)).toBeTruthy();
+    expect(screen.getByText(t.installedPackagesAsDependency)).toBeTruthy();
+    expect(screen.queryByText(t.installedPackagesKept)).toBeNull();
+    expect(
+      screen.getByRole('button', { name: new RegExp(t.installedPackagesCopyPath) }),
+    ).toBeTruthy();
+  });
+
+  it('shows a shared package that was copied explicitly as kept', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({ packages: [pkg({ shared: true, as_dependency: false })] }),
+      ),
+    });
+    expect(await screen.findByText(t.installedPackagesKept)).toBeTruthy();
+    expect(screen.queryByText(t.installedPackagesAsDependency)).toBeNull();
+  });
+
+  it('lists the dependencies of an installed package', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              dependencies: [
+                {
+                  kind: 'model',
+                  category: 'chat',
+                  name: 'mmproj',
+                  version: 'v1',
+                  variant: 'f16',
+                  digest: 'd',
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+    });
+    expect(
+      await screen.findByText(`${t.installedPackagesDependsOn}: chat/mmproj v1 (f16)`),
+    ).toBeTruthy();
+  });
 });

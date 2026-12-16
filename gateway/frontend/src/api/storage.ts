@@ -61,6 +61,12 @@ export interface StoragePackage {
   entrypoints: string[];
   network: boolean;
   created_at: string;
+  // A shared package other packages can depend on. Dependencies are the ids of
+  // the shared packages this package depends on, dependants the ids of the
+  // packages depending on this shared one.
+  shared: boolean;
+  dependencies: string[];
+  dependants: string[];
 }
 
 export interface StorageAgentStatus {
@@ -77,6 +83,9 @@ export interface StorageAgentStatus {
   // The storage server's agent can hold a model version, a variant and a
   // platform; false hides those fields in the dialogs.
   versions: boolean;
+  // The agent can hold shared packages and dependencies; false hides the
+  // shared option and the dependency editor.
+  shared_packages: boolean;
 }
 
 export interface StorageCatalog {
@@ -143,6 +152,8 @@ export interface StorageUploadRequest {
   platform: string;
   // A binary's archive format; '' for a model.
   archive_format: StorageArchiveFormat | '';
+  // Makes the package a shared package other packages can depend on.
+  shared?: boolean;
   files: UploadFileRequest[];
 }
 
@@ -203,6 +214,8 @@ export interface HFImportRequest {
   version: string;
   variant: string;
   paths: string[];
+  // Makes the imported model a shared package.
+  shared?: boolean;
 }
 
 // The install target of an AI server's native install directories.
@@ -321,6 +334,12 @@ export function storageApi(fetcher: Fetcher) {
       request<StorageJob>(fetcher, `${base(serverId)}/packages/${encodeURIComponent(packageId)}`, {
         method: 'DELETE',
       }),
+    setStoragePackageDependencies: (serverId: string, packageId: string, dependencies: string[]) =>
+      request<StoragePackage>(
+        fetcher,
+        `${base(serverId)}/packages/${encodeURIComponent(packageId)}/dependencies`,
+        { method: 'PUT', body: { dependencies } },
+      ),
     createStorageUpload: (serverId: string, body: StorageUploadRequest) =>
       request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
     getStorageUploadStatus: (serverId: string, jobId: string, signal?: AbortSignal) =>

@@ -1460,6 +1460,10 @@ type StorageAgentStatusDTO struct {
 	// model version, a variant or a platform can be stored on it. The portal
 	// hides those fields when it is false.
 	Versions bool `json:"versions"`
+	// SharedPackages: the agent declares storage_shared_packages, so a shared
+	// package and dependencies can be stored on it. The portal hides the
+	// shared option and the dependency editor when it is false.
+	SharedPackages bool `json:"shared_packages"`
 }
 
 // storageStatus derives srv's storage status from the declared features and
@@ -1482,6 +1486,7 @@ func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (S
 	}
 	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageRole)
 	st.Versions = s.storageAgentHasVersions(srv.ID)
+	st.SharedPackages = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureSharedPackages)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
 		return st, err

@@ -26,11 +26,14 @@ import {
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
+import { sharedPackageLabel } from './StorageDependenciesDialog';
 
 export type CopyPackageDialogProps = Readonly<{
   // The storage server the package lives on.
   serverId: string;
   pkg: StoragePackage;
+  // The shared packages pkg depends on; the copy installs them too.
+  dependencies?: StoragePackage[];
   open: boolean;
   onClose: () => void;
   onDone: () => void;
@@ -78,6 +81,7 @@ function FitInfo({ target, t }: Readonly<{ target: CopyTarget; t: Translation }>
 export function CopyPackageDialog({
   serverId,
   pkg,
+  dependencies = [],
   open,
   onClose,
   onDone,
@@ -180,6 +184,16 @@ export function CopyPackageDialog({
             <Typography variant="body2" sx={{ mb: 1 }}>
               {t.copyDialogIntro}
             </Typography>
+            {dependencies.length > 0 && (
+              <Box sx={{ mb: 1 }} data-testid="copy-dependencies">
+                <Typography variant="body2">{t.copyDialogDependencies}</Typography>
+                {dependencies.map((d) => (
+                  <Typography key={d.id} variant="caption" component="div">
+                    {sharedPackageLabel(d)}
+                  </Typography>
+                ))}
+              </Box>
+            )}
             {targets.length === 0 && !error && (
               <Typography variant="body2">{t.copyDialogNoTargets}</Typography>
             )}
@@ -199,6 +213,11 @@ export function CopyPackageDialog({
                       label={targetName(target)}
                     />
                     <FitInfo target={target} t={t} />
+                    {target.eligible && target.keep && (
+                      <Typography variant="caption" color="text.secondary" component="div">
+                        {t.copyDialogKeep}
+                      </Typography>
+                    )}
                     {target.platform_warning && (
                       <Typography variant="caption" color="warning.main" component="div">
                         {t.copyDialogPlatformWarning}

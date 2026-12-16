@@ -331,6 +331,12 @@ func TestStorageStatusEffective(t *testing.T) {
 	e.svc.agentFeatures = fakeAgentFeatures{"srv_s": {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
 	if st := e.svc.storageStatus(ctx, srv); !st.Versions {
 		t.Fatalf("storage_versions declared but versions = false: %+v", st)
+	} else if st.SharedPackages {
+		t.Fatalf("storage_shared_packages not declared but shared_packages = true: %+v", st)
+	}
+	e.svc.agentFeatures = fakeAgentFeatures{"srv_s": {AgentFeatureStorageRole, AgentFeatureSharedPackages}}
+	if st := e.svc.storageStatus(ctx, srv); !st.SharedPackages {
+		t.Fatalf("storage_shared_packages declared but shared_packages = false: %+v", st)
 	}
 	// Neither directory: not effective.
 	none := `{"binaries_dir":false,"models_dir":false}`

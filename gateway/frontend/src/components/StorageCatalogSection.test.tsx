@@ -5,7 +5,12 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StorageCatalogSection } from './StorageCatalogSection';
 import { messages } from '../i18n';
-import type { PortalServer, StorageCatalog, StoragePackage } from '../api';
+import {
+  PortalApiError,
+  type PortalServer,
+  type StorageCatalog,
+  type StoragePackage,
+} from '../api';
 
 const t = messages.de;
 afterEach(cleanup);
@@ -35,6 +40,9 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     entrypoints: [],
     network: false,
     created_at: '2026-01-01T00:00:00Z',
+    shared: false,
+    dependencies: [],
+    dependants: [],
     ...over,
   };
 }
@@ -55,6 +63,7 @@ function catalog(over: Partial<StorageCatalog> = {}): StorageCatalog {
       max_concurrent_transfers: 1,
       max_transfer_mbps: 0,
       versions: true,
+      shared_packages: true,
     },
     ...over,
   };
@@ -375,5 +384,93 @@ describe('StorageCatalogSection', () => {
       { server_id: 'a', target: 'native' },
     ]);
     await waitFor(() => expect(api.getStorageCatalog.mock.calls.length).toBeGreaterThan(loads));
+  });
+
+  it('shows the shared badge, the dependants and the dependencies', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'sh', name: 'mmproj', shared: true, dependants: ['p1', 'p9'] }),
+          pkg({ id: 'p1', name: 'qwen', dependencies: ['sh'] }),
+        ],
+      }),
+    );
+    expect(await screen.findByText(t.storageSharedBadge)).toBeInTheDocument();
+    expect(screen.getByText(t.storageDependantsCount(2))).toBeInTheDocument();
+    expect(screen.getByText(`${t.storageDependsOn}: mmproj`)).toBeInTheDocument();
+  });
+
+  it('saves the dependencies chosen in the editor, offering only ready shared packages of the kind', async () => {
+    const setStoragePackageDependencies = vi.fn(async () => ({}));
+    const api = renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'sh1', name: 'mmproj', shared: true }),
+          pkg({ id: 'sh2', name: 'vocab', shared: true }),
+          pkg({ id: 'shx', name: 'ingesting-one', shared: true, state: 'ingesting' }),
+          pkg({ id: 'shb', name: 'binshared', kind: 'binary', category: '', shared: true }),
+          pkg({ id: 'p1', name: 'qwen' }),
+        ],
+      }),
+      { setStoragePackageDependencies },
+    );
+    fireEvent.click(await screen.findByRole('button', { name: `${t.storageDepsAction} qwen` }));
+    const dlg = await screen.findByRole('dialog');
+    expect(within(dlg).queryByRole('checkbox', { name: 'ingesting-one' })).toBeNull();
+    expect(within(dlg).queryByRole('checkbox', { name: 'binshared' })).toBeNull();
+    expect(within(dlg).queryByRole('checkbox', { name: 'qwen' })).toBeNull();
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: 'mmproj' }));
+    fireEvent.click(within(dlg).getByRole('checkbox', { name: 'vocab' }));
+    const loads = api.getStorageCatalog.mock.calls.length;
+    fireEvent.click(within(dlg).getByRole('button', { name: t.storageDepsSave }));
+    await waitFor(() =>
+      expect(setStoragePackageDependencies).toHaveBeenCalledWith('srv_1', 'p1', ['sh1', 'sh2']),
+    );
+    await waitFor(() => expect(api.getStorageCatalog.mock.calls.length).toBeGreaterThan(loads));
+  });
+
+  it('offers no dependency editor on a server without shared package support or on a shared package', async () => {
+    const cat = catalog({ packages: [pkg({ id: 'sh', name: 'mmproj', shared: true })] });
+    renderIt(cat);
+    await screen.findByText(t.storageSharedBadge);
+    expect(screen.queryByRole('button', { name: `${t.storageDepsAction} mmproj` })).toBeNull();
+    cleanup();
+    renderIt(
+      catalog({
+        packages: [pkg({})],
+        status: { ...catalog().status, shared_packages: false },
+      }),
+    );
+    await screen.findByText('qwen');
+    expect(screen.queryByRole('button', { name: `${t.storageDepsAction} qwen` })).toBeNull();
+  });
+
+  it('labels the refusal of deleting a shared package that has dependants', async () => {
+    const deleteStoragePackage = vi.fn(async () => {
+      throw new PortalApiError(409, 'storage.package_in_use', 'raw server text');
+    });
+    renderIt(catalog({ packages: [pkg({ shared: true, dependants: ['p2'] })] }), {
+      deleteStoragePackage,
+    });
+    fireEvent.click(await screen.findByRole('button', { name: `${t.storageDeletePackage} qwen` }));
+    const dlg = await screen.findByRole('dialog');
+    fireEvent.click(within(dlg).getByRole('button', { name: t.storageDeletePackage }));
+    expect(
+      await screen.findByText(`storage.package_in_use: ${t.errorStoragePackageInUse}`),
+    ).toBeInTheDocument();
+  });
+
+  it('passes the dependencies of a package to the copy dialog', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'sh', name: 'mmproj', shared: true }),
+          pkg({ id: 'p1', name: 'qwen', dependencies: ['sh'] }),
+        ],
+      }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: `${t.storageCopyAction} qwen` }));
+    const deps = await screen.findByTestId('copy-dependencies');
+    expect(within(deps).getByText('mmproj')).toBeInTheDocument();
   });
 });

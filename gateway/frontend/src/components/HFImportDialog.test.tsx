@@ -199,4 +199,24 @@ describe('HFImportDialog', () => {
     expect(await screen.findByText(new RegExp(t.errorStorageHFListingExpired))).toBeInTheDocument();
     expect(api.createHFImport).toHaveBeenCalled();
   });
+
+  it('sends shared: true when the shared box is ticked and hides it without support', async () => {
+    const { api } = setup({}, { ...status, shared_packages: true });
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    fireEvent.click(screen.getByRole('checkbox', { name: t.storageUploadShared }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    fireEvent.click(screen.getByRole('button', { name: t.hfImportStart }));
+    await waitFor(() =>
+      expect(api.createHFImport).toHaveBeenCalledWith(
+        'srv_1',
+        expect.objectContaining({ shared: true }),
+      ),
+    );
+    cleanup();
+    setup();
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    expect(screen.queryByRole('checkbox', { name: t.storageUploadShared })).toBeNull();
+  });
 });

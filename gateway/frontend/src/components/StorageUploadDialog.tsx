@@ -6,10 +6,12 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   LinearProgress,
   MenuItem,
   Stack,
@@ -110,6 +112,9 @@ type FormState = {
   platform: string;
   // The storage server's agent holds a model version, a variant and a platform.
   versions: boolean;
+  // The server's agent holds shared packages; the choice is then sent.
+  sharedPackages: boolean;
+  shared: boolean;
   category: StorageModelCategory;
   binaryFile: File | null;
   modelFiles: File[];
@@ -163,6 +168,7 @@ function buildUploadRequest(
     variant: form.versions ? form.variant : '',
     platform: kind === 'binary' && form.versions ? form.platform : '',
     archive_format: kind === 'binary' && archive ? archive.format : '',
+    ...(form.sharedPackages && form.shared ? { shared: true } : {}),
     files: list.map((f, i) => ({
       rel_path: f.name,
       size: f.size,
@@ -415,6 +421,7 @@ export function StorageUploadDialog({
   const [version, setVersion] = useState('');
   const [variant, setVariant] = useState('');
   const [platform, setPlatform] = useState('');
+  const [shared, setShared] = useState(false);
   const [category, setCategory] = useState<StorageModelCategory>('chat');
   const [modelFiles, setModelFiles] = useState<File[]>([]);
   const [sha, setSha] = useState<string[]>([]);
@@ -436,6 +443,7 @@ export function StorageUploadDialog({
     setVersion('');
     setVariant('');
     setPlatform('');
+    setShared(false);
     setProgress([]);
     setRate(0);
     setError('');
@@ -452,6 +460,8 @@ export function StorageUploadDialog({
     variant,
     platform,
     versions,
+    sharedPackages: status.shared_packages,
+    shared,
     category,
     binaryFile,
     modelFiles,
@@ -622,6 +632,18 @@ export function StorageUploadDialog({
                 </MenuItem>
               ))}
             </TextField>
+          )}
+          {status.shared_packages && (
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={shared}
+                  onChange={(e) => setShared(e.target.checked)}
+                  disabled={uploading}
+                />
+              }
+              label={t.storageUploadShared}
+            />
           )}
           {files.map((f, i) => (
             <UploadFileRow

@@ -32,6 +32,7 @@ import { ConfirmDialog } from './shared/ConfirmDialog';
 import { CopyPackageDialog } from './CopyPackageDialog';
 import { HFImportDialog, type HFImportDialogProps } from './HFImportDialog';
 import { StorageUploadDialog, type StorageUploadDialogProps } from './StorageUploadDialog';
+import { StorageDependenciesDialog, sharedPackageLabel } from './StorageDependenciesDialog';
 import { STORAGE_CATEGORY_LABEL } from './storagePackageName';
 
 const STATE_LABEL: Record<string, MessageKey> = {
@@ -65,6 +66,7 @@ export type StorageCatalogSectionProps = Readonly<{
     | 'createHFImport'
     | 'listCopyTargets'
     | 'createCopyJobs'
+    | 'setStoragePackageDependencies'
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
@@ -92,6 +94,53 @@ function sourceLabel(p: StoragePackage, t: Translation): string {
     return `${t.storageSourceHF} ${p.hf_repo}@${p.hf_revision.slice(0, 12)}`;
   }
   return p.source;
+}
+
+// The ready shared packages p may depend on: same kind, and the same
+// platform when both state one (the server refuses anything else).
+function dependencyCandidates(p: StoragePackage, all: StoragePackage[]): StoragePackage[] {
+  return all.filter(
+    (c) =>
+      c.shared &&
+      c.id !== p.id &&
+      c.state === 'ready' &&
+      c.kind === p.kind &&
+      (c.platform === '' || p.platform === '' || c.platform === p.platform),
+  );
+}
+
+// Badges and relations under a package's name: shared, the dependants count
+// and the shared packages it depends on.
+function SharedInfo({
+  p,
+  all,
+  t,
+}: Readonly<{ p: StoragePackage; all: StoragePackage[]; t: Translation }>) {
+  const deps = p.dependencies.map((id) => all.find((x) => x.id === id)).filter((x) => !!x);
+  return (
+    <>
+      {p.shared && (
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+          <Chip size="small" color="info" label={t.storageSharedBadge} />
+          {p.dependants.length > 0 && (
+            <Typography variant="caption">
+              {t.storageDependantsCount(p.dependants.length)}
+            </Typography>
+          )}
+        </Stack>
+      )}
+      {deps.length > 0 && (
+        <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
+          {`${t.storageDependsOn}: ${deps.map((d) => sharedPackageLabel(d)).join(', ')}`}
+        </Typography>
+      )}
+    </>
+  );
+}
+
+// The server refuses a dependency edit on a package being ingested or deleted.
+function depsEditable(p: StoragePackage): boolean {
+  return p.state !== 'ingesting' && p.state !== 'deleting';
 }
 
 function StateCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
@@ -134,6 +183,7 @@ export function StorageCatalogSection({
   const [hfOpen, setHfOpen] = useState(false);
   const [deleting, setDeleting] = useState<StoragePackage | null>(null);
   const [copying, setCopying] = useState<StoragePackage | null>(null);
+  const [editingDeps, setEditingDeps] = useState<StoragePackage | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -212,7 +262,10 @@ export function StorageCatalogSection({
     const open = expanded.includes(p.id);
     return [
       <TableRow key={p.id}>
-        <TableCell>{p.name}</TableCell>
+        <TableCell>
+          {p.name}
+          <SharedInfo p={p} all={packages} t={t} />
+        </TableCell>
         <TableCell>{p.version}</TableCell>
         <TableCell>{p.variant}</TableCell>
         {withBinary && <TableCell>{p.archive_format}</TableCell>}
@@ -258,6 +311,15 @@ export function StorageCatalogSection({
                 onClick={() => setCopying(p)}
               >
                 {t.storageCopyAction}
+              </Button>
+            )}
+            {canManage && status?.shared_packages && !p.shared && depsEditable(p) && (
+              <Button
+                size="small"
+                aria-label={`${t.storageDepsAction} ${p.name}`}
+                onClick={() => setEditingDeps(p)}
+              >
+                {t.storageDepsAction}
               </Button>
             )}
             {canManage && (
@@ -404,9 +466,22 @@ export function StorageCatalogSection({
         <CopyPackageDialog
           serverId={server.id}
           pkg={copying}
+          dependencies={packages.filter((x) => copying.dependencies.includes(x.id))}
           open
           onClose={() => setCopying(null)}
           onDone={() => void load()}
+          t={t}
+          api={api}
+        />
+      )}
+      {editingDeps && (
+        <StorageDependenciesDialog
+          serverId={server.id}
+          pkg={editingDeps}
+          candidates={dependencyCandidates(editingDeps, packages)}
+          open
+          onClose={() => setEditingDeps(null)}
+          onSaved={() => void load()}
           t={t}
           api={api}
         />

@@ -5344,6 +5344,15 @@ const de = {
     'Ein gemeinsames Paket, von dem dieses Paket abhängt, ist auf dem KI-Server nicht mehr installiert',
   errorInstallDependenciesUnsupported:
     'Gemeinsame Pakete und Abhängigkeiten werden in WSL-Zielen nicht unterstützt',
+  errorStoragePackageInUse:
+    'Andere Pakete hängen von diesem gemeinsamen Paket ab; bitte zuerst die Abhängigkeit entfernen',
+  errorStorageInvalidDependency: 'Die Abhängigkeiten sind ungültig',
+  errorCopyDependenciesUnsupported:
+    'Gemeinsame Pakete und Abhängigkeiten werden auf WSL-Zielen nicht unterstützt',
+  errorCopyDependencyFailed:
+    'Die Kopie eines gemeinsamen Pakets, von dem dieses Paket abhängt, ist fehlgeschlagen',
+  errorInstallDependencyPending:
+    'Wartet darauf, dass das gemeinsame Paket, von dem es abhängt, installiert wird',
   errorInstallLedgerUnavailable:
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
   errorStorageInstalledPackagesUnsupported:
@@ -5375,6 +5384,27 @@ const de = {
   installedPackagesColPath: 'Pfad',
   installedPackagesColTarget: 'Ziel',
   installedPackagesTargetNative: 'Nativ',
+  storageUploadShared: 'Gemeinsames Paket (andere Pakete können davon abhängen)',
+  storageSharedBadge: 'Gemeinsam',
+  storageDependantsCount: (n: number) => (n === 1 ? '1 Abhängiges Paket' : `${n} abhängige Pakete`),
+  storageDependsOn: 'Hängt ab von',
+  storageDepsAction: 'Abhängigkeiten',
+  storageDepsTitle: 'Abhängigkeiten',
+  storageDepsIntro:
+    'Gemeinsame Pakete, die zusammen mit diesem Paket auf den KI-Server installiert werden',
+  storageDepsNoCandidates: 'Es gibt kein passendes gemeinsames Paket',
+  storageDepsSave: 'Speichern',
+  storageDepsCancel: 'Abbrechen',
+  copyDialogDependencies: 'Diese gemeinsamen Pakete werden mit installiert:',
+  copyDialogKeep: 'Bereits als Abhängigkeit installiert; die Kopie behält es dauerhaft',
+  installedPackagesShared: 'Gemeinsam',
+  installedPackagesAsDependency: 'Als Abhängigkeit',
+  installedPackagesAsDependencyHint:
+    'Nur für ein anderes Paket installiert; wird mit dem letzten abhängigen Paket entfernt',
+  installedPackagesKept: 'Behalten',
+  installedPackagesKeptHint:
+    'Ausdrücklich kopiert; bleibt installiert, auch wenn kein Paket davon abhängt',
+  installedPackagesDependsOn: 'Hängt ab von',
   installedPackagesStateChanged: 'Zustand geändert',
   installedPackagesStateDiffers: 'Der Zustand auf dem Datenträger weicht von der Installation ab.',
   installedPackagesVerificationOk: (since: string) => `Prüfung ok seit ${since}`,
@@ -10544,6 +10574,13 @@ const en: PortalMessages = {
     'A shared package this package depends on is no longer installed on the AI server',
   errorInstallDependenciesUnsupported:
     'Shared packages and dependencies are not supported on WSL targets',
+  errorStoragePackageInUse:
+    'Other packages still depend on this shared package; remove the dependency first',
+  errorStorageInvalidDependency: 'The dependencies are not valid',
+  errorCopyDependenciesUnsupported:
+    'Shared packages and dependencies are not supported on WSL targets',
+  errorCopyDependencyFailed: 'The copy of a shared package this package depends on failed',
+  errorInstallDependencyPending: 'Waiting for the shared package it depends on to be installed',
   errorInstallLedgerUnavailable:
     "The AI server's install ledger is not readable; nothing was deleted",
   errorStorageInstalledPackagesUnsupported:
@@ -10575,6 +10612,26 @@ const en: PortalMessages = {
   installedPackagesColPath: 'Path',
   installedPackagesColTarget: 'Target',
   installedPackagesTargetNative: 'Native',
+  storageUploadShared: 'Shared package (other packages can depend on it)',
+  storageSharedBadge: 'Shared',
+  storageDependantsCount: (n: number) => (n === 1 ? '1 dependant' : `${n} dependants`),
+  storageDependsOn: 'Depends on',
+  storageDepsAction: 'Dependencies',
+  storageDepsTitle: 'Dependencies',
+  storageDepsIntro: 'Shared packages installed on the AI server together with this package',
+  storageDepsNoCandidates: 'There is no matching shared package',
+  storageDepsSave: 'Save',
+  storageDepsCancel: 'Cancel',
+  copyDialogDependencies: 'These shared packages are installed too:',
+  copyDialogKeep: 'Already installed as a dependency; the copy keeps it installed',
+  installedPackagesShared: 'Shared',
+  installedPackagesAsDependency: 'As dependency',
+  installedPackagesAsDependencyHint:
+    'Installed only for another package; removed with its last dependant',
+  installedPackagesKept: 'Kept',
+  installedPackagesKeptHint:
+    'Copied explicitly; stays installed even when no package depends on it',
+  installedPackagesDependsOn: 'Depends on',
   installedPackagesStateChanged: 'State changed',
   installedPackagesStateDiffers: 'The state on disk differs from the install.',
   installedPackagesVerificationOk: (since: string) => `Verification ok since ${since}`,
