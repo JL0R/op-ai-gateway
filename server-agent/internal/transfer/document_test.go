@@ -425,4 +425,16 @@ func TestExtractWire(t *testing.T) {
 	if want := `{"packages":[{"id":"spk_a","files":[{"rel_path":"a","size":1,"sha256":"bb"}],"entries":[],"unpacked_bytes":4}]}`; string(raw) != want {
 		t.Fatalf("result = %s, want %s", raw, want)
 	}
+	raw, _ = json.Marshal(PackageResult{ID: "spk_s", Files: []FileSpec{}, Descriptor: json.RawMessage(`{"platform":"linux-x86_64"}`)})
+	if want := `{"id":"spk_s","files":[],"descriptor":{"platform":"linux-x86_64"}}`; string(raw) != want {
+		t.Fatalf("shared result = %s, want %s", raw, want)
+	}
+	acked, err := parseDocument([]byte(`{"etag":"a","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],"extract_acks":["sjb_x"]}}`))
+	if err != nil || acked.Storage == nil || len(acked.Storage.ExtractAcks) != 1 || acked.Storage.ExtractAcks[0] != "sjb_x" {
+		t.Fatalf("acks = %+v, %v", acked.Storage, err)
+	}
+	raw, _ = json.Marshal(StorageSection{})
+	if strings.Contains(string(raw), "extract_acks") {
+		t.Fatalf("an empty ack list travels: %s", raw)
+	}
 }

@@ -476,7 +476,7 @@ func (s *Service) replaceableFailedPackage(ctx context.Context, pkgs []routing.S
 			return "", ErrStoragePackageBusy
 		case p.State != routing.StoragePackageFailed:
 			return "", routing.ErrStoragePackageExists
-		case storageErrFilesOnDisk(p.Error):
+		case storagePackageFilesOnDisk(p):
 			// A rejected or late-installed ingest whose removal failed: its
 			// files may still be on disk, so only a delete (through the
 			// agent) frees the name.

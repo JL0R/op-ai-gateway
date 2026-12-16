@@ -111,13 +111,31 @@ func (e *extractEnv) verifies(root *os.Root, dir, id string) catalogEntry {
 	return m
 }
 
+// stagingClean fails the test when an extract staging holds anything but a
+// kept outcome (outcome.json alone, until the gateway acknowledges it).
 func (e *extractEnv) stagingClean(dir string) {
+	e.t.Helper()
+	e.checkStaging(dir, true)
+}
+
+// noExtractStaging fails the test when any extract staging is left.
+func (e *extractEnv) noExtractStaging(dir string) {
+	e.t.Helper()
+	e.checkStaging(dir, false)
+}
+
+func (e *extractEnv) checkStaging(dir string, outcomeOK bool) {
 	e.t.Helper()
 	names, _ := os.ReadDir(filepath.Join(dir, stagingDirName))
 	for _, n := range names {
-		if len(n.Name()) > len(extractStagingPrefix) && n.Name()[:len(extractStagingPrefix)] == extractStagingPrefix {
-			e.t.Fatalf("extract staging %s left behind", n.Name())
+		if len(n.Name()) <= len(extractStagingPrefix) || n.Name()[:len(extractStagingPrefix)] != extractStagingPrefix {
+			continue
 		}
+		inside, _ := os.ReadDir(filepath.Join(dir, stagingDirName, n.Name()))
+		if outcomeOK && len(inside) == 1 && inside[0].Name() == extractOutcomeName {
+			continue
+		}
+		e.t.Fatalf("extract staging %s left behind", n.Name())
 	}
 }
 
@@ -199,8 +217,8 @@ func mustStat(t *testing.T, p string) os.FileInfo {
 func binaryExtractEnv(t *testing.T, fault func(string) error) (*extractEnv, [2][]byte) {
 	t.Helper()
 	e := newExtractEnv(t, fault)
-	a := zipOf(t, map[string]string{"bin/llama-server": "build a", "lib/cudart.so": "cuda runtime 12"})
-	b := zipOf(t, map[string]string{"bin/llama-server": "build b", "lib/cudart.so": "cuda runtime 12"})
+	a := zipOf(t, map[string]string{"build/bin/llama-server": "build a", "build/bin/libcudart.so": "cuda runtime 12"})
+	b := zipOf(t, map[string]string{"build/bin/llama-server": "build b", "build/bin/libcudart.so": "cuda runtime 12"})
 	e.uploadBinary("b1", "b1", a)
 	e.uploadBinary("b2", "b2", b)
 	return e, [2][]byte{a, b}
@@ -210,8 +228,8 @@ func binaryExtract(job string) transfer.Extract {
 	return transfer.Extract{
 		JobID: job,
 		Shared: transfer.PackageSpec{
-			ID: "spk_cudart", Kind: "binary", Name: "cudart", Version: "12", ArchiveFormat: "zip",
-			Files: []transfer.FileSpec{{RelPath: "12.zip"}}, Shared: true,
+			ID: "spk_cudart", Kind: "binary", Name: "cudart", Version: "12", Platform: pkgfmt.PlatformLinuxX8664, ArchiveFormat: "zip",
+			Files: []transfer.FileSpec{{RelPath: "12/linux-x86_64/_.zip"}}, Shared: true,
 		},
 		Packages: []string{"spk_b1", "spk_b2"},
 		Files:    []string{sha([]byte("cuda runtime 12"))},
@@ -239,10 +257,10 @@ func TestExtractBinaryRepacksArchives(t *testing.T) {
 	}
 	for _, v := range []string{"b1", "b2"} {
 		got := inspectPaths(t, filepath.Join(e.bin, "llama", v+".zip"))
-		if _, ok := got["lib/cudart.so"]; ok {
+		if _, ok := got["build/bin/libcudart.so"]; ok {
 			t.Fatalf("%s still holds the extracted entry: %v", v, got)
 		}
-		if _, ok := got["bin/llama-server"]; !ok {
+		if _, ok := got["build/bin/llama-server"]; !ok {
 			t.Fatalf("%s lost an entry it keeps: %v", v, got)
 		}
 		m := e.verifies(e.s.bin, e.bin, "spk_"+v)
@@ -251,11 +269,29 @@ func TestExtractBinaryRepacksArchives(t *testing.T) {
 			t.Fatalf("%s manifest entries %v do not describe the archive %v", v, entries, got)
 		}
 	}
-	shared := inspectPaths(t, filepath.Join(e.bin, "cudart", "12.zip"))
-	if en, ok := shared["lib/cudart.so"]; !ok || en.SHA256 != sha([]byte("cuda runtime 12")) || len(shared) != 1 {
-		t.Fatalf("shared archive = %v, want lib/cudart.so alone", shared)
+	sharedArchive := filepath.Join(e.bin, "cudart", "12", "linux-x86_64", "_.zip")
+	shared := inspectPaths(t, sharedArchive)
+	if en, ok := shared["build/bin/libcudart.so"]; !ok || en.SHA256 != sha([]byte("cuda runtime 12")) {
+		t.Fatalf("shared archive = %v, want build/bin/libcudart.so", shared)
 	}
-	e.verifies(e.s.bin, e.bin, "spk_cudart")
+	// The shared archive carries a descriptor naming the library's
+	// directory, so a dependant finds it on its library path; the
+	// directories leading to it are all the rest.
+	for p := range shared {
+		if p != "build/bin/libcudart.so" && p != pkgfmt.DescriptorName && p != "build" && p != "build/bin" {
+			t.Fatalf("shared archive holds %s: %v", p, shared)
+		}
+	}
+	l, err := pkgfmt.Inspect(sharedArchive, pkgfmt.FormatZip, pkgfmt.DefaultLimits)
+	if err != nil || l.Descriptor == nil || l.Descriptor.Platform != pkgfmt.PlatformLinuxX8664 || len(l.Descriptor.LibraryDirs) != 1 || l.Descriptor.LibraryDirs[0] != "build/bin" {
+		t.Fatalf("shared descriptor = %+v, %v", l.Descriptor, err)
+	}
+	if m := e.verifies(e.s.bin, e.bin, "spk_cudart"); m.Descriptor == nil || m.Descriptor.LibraryDirs[0] != "build/bin" {
+		t.Fatalf("shared manifest descriptor = %+v", m.Descriptor)
+	}
+	if d := rep.Result.Packages[0]; d.ID != "spk_cudart" || !bytes.Contains(d.Descriptor, []byte(`"library_dirs":["build/bin"]`)) {
+		t.Fatalf("shared result = %+v, want its descriptor", d)
+	}
 	for _, pr := range rep.Result.Packages {
 		m, _, _ := readCatalogEntry(e.s.bin, pr.ID)
 		if len(pr.Files) != 1 || pr.Files[0].SHA256 != m.Files[0].SHA256 || string(pr.Entries) != string(m.Entries) {
@@ -322,7 +358,7 @@ func TestExtractFailureLeavesPackagesIntact(t *testing.T) {
 			if _, ok, _ := readCatalogEntry(root(), x.Shared.ID); ok {
 				t.Fatal("the shared package of the failed extract is still catalogued")
 			}
-			for _, p := range []string{filepath.Join(e.bin, "cudart", "12.zip"), filepath.Join(e.mod, "chat", "qwen-proj")} {
+			for _, p := range []string{filepath.Join(e.bin, "cudart", "12"), filepath.Join(e.mod, "chat", "qwen-proj")} {
 				if exists(p) {
 					t.Fatalf("%s left behind", p)
 				}
@@ -378,5 +414,98 @@ func TestExtractRefusesPackagesWithoutTheFiles(t *testing.T) {
 		if m := e.verifies(e.s.mod, e.mod, id); len(m.Files) != 2 {
 			t.Fatalf("%s changed", id)
 		}
+	}
+}
+
+// reportOf is the server's current report of job id.
+func reportOf(s *Server, id string) (transfer.JobReport, bool) {
+	for _, r := range s.Report().Jobs {
+		if r.JobID == id {
+			return r, true
+		}
+	}
+	return transfer.JobReport{}, false
+}
+
+// TestExtractOutcomeKeptUntilAcknowledged: a done extract keeps reporting its
+// outcome after its job left the document (the gateway may have failed the
+// job in the meantime and needs the result to settle its catalog), also
+// across a restart, until the document acknowledges it.
+func TestExtractOutcomeKeptUntilAcknowledged(t *testing.T) {
+	e := modelExtractEnv(t, nil)
+	if rep := e.extract(modelExtract("sjb_xk")); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("report: %+v", rep)
+	}
+	empty := transfer.Document{ETag: "empty", Storage: &transfer.StorageSection{}}
+	e.s.Apply(empty)
+	if r, ok := reportOf(e.s, "sjb_xk"); !ok || r.Phase != transfer.PhaseDone || r.Result == nil || len(r.Result.Packages) != 3 {
+		t.Fatalf("after the job left the document: %+v %v, want the done outcome", r, ok)
+	}
+	e.reopen(nil)
+	e.s.Apply(empty)
+	if r, ok := reportOf(e.s, "sjb_xk"); !ok || r.Phase != transfer.PhaseDone || len(r.Result.Packages) != 3 {
+		t.Fatalf("after a restart: %+v %v, want the done outcome", r, ok)
+	}
+	e.s.Apply(transfer.Document{ETag: "ack", Storage: &transfer.StorageSection{ExtractAcks: []string{"sjb_xk"}}})
+	if r, ok := reportOf(e.s, "sjb_xk"); ok {
+		t.Fatalf("an acknowledged outcome is still reported: %+v", r)
+	}
+	e.noExtractStaging(e.mod)
+	e.reopen(nil)
+	e.s.Apply(empty)
+	if _, ok := reportOf(e.s, "sjb_xk"); ok {
+		t.Fatal("an acknowledged outcome came back after a restart")
+	}
+}
+
+// TestExtractUndoFailureNamesTheRecovery: an extract whose undo fails once
+// is undone by a second attempt at once; one whose undo keeps failing says
+// the undo runs at the next start, and the restart does it.
+func TestExtractUndoFailureNamesTheRecovery(t *testing.T) {
+	boom := errors.New("injected failure")
+	for _, tc := range []struct {
+		name     string
+		failures int
+	}{{"retried", 1}, {"next start", 100}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := modelExtractEnv(t, func(step string) error {
+				if step == "original-0" {
+					return boom
+				}
+				return nil
+			})
+			undoFails := tc.failures
+			e.s.opts.hooks.extractUndoFault = func() error {
+				if undoFails > 0 {
+					undoFails--
+					return boom
+				}
+				return nil
+			}
+			before := map[string]catalogEntry{}
+			for _, id := range []string{"spk_m1", "spk_m2"} {
+				before[id] = e.verifies(e.s.mod, e.mod, id)
+			}
+			rep := e.extract(modelExtract("sjb_xu"))
+			if rep.Phase != transfer.PhaseFailed || rep.ErrorCode != errExtractFailed {
+				t.Fatalf("report: %+v", rep)
+			}
+			pending := tc.failures > 1
+			if mentions := bytes.Contains([]byte(rep.ErrorMessage), []byte("next start")); mentions != pending {
+				t.Fatalf("message %q: pending undo %v", rep.ErrorMessage, pending)
+			}
+			if !pending && !bytes.Contains([]byte(rep.ErrorMessage), []byte("unchanged")) {
+				t.Fatalf("message %q, want the packages unchanged", rep.ErrorMessage)
+			}
+			if pending {
+				e.reopen(nil)
+			}
+			for id, b := range before {
+				if m := e.verifies(e.s.mod, e.mod, id); !sameManifest(m, b) {
+					t.Fatalf("%s changed", id)
+				}
+			}
+			e.stagingClean(e.mod)
+		})
 	}
 }

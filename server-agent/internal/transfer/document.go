@@ -72,6 +72,10 @@ type StorageSection struct {
 	// Extracts move files common to several packages into a shared package
 	// (sent only to an agent declaring storage_content_store).
 	Extracts []Extract `json:"extracts,omitempty"`
+	// ExtractAcks are the extract jobs whose outcome the gateway settled:
+	// the agent stops reporting them (it keeps reporting a finished
+	// extract's outcome after its job left the document until then).
+	ExtractAcks []string `json:"extract_acks,omitempty"`
 }
 
 // Extract asks the storage server to move the contents with the SHA-256 in
@@ -636,6 +640,9 @@ type PackageResult struct {
 	Files         []FileSpec      `json:"files"`
 	Entries       json.RawMessage `json:"entries,omitempty"`
 	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	// Descriptor is a binary package's op-package.json after the extract
+	// (a new shared package's is the one the extract wrote).
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.

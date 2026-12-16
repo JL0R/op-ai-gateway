@@ -3334,11 +3334,13 @@ paths:
         [{target_server_id, target, job, error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
-        onto or that has no ai role, storage.package_not_ready, or
+        onto or that has no ai role, storage.package_not_ready,
+        storage.package_busy for a dependency an extract works on, or
         storage.copy_failed for a store error). A refused target does not stop
         the others. The job records the initiating user and is released to
         running while the source's imports plus copies and the target's copies
-        are below their caps.
+        are below their caps. A package an extract works on is 409
+        storage.package_busy for the whole request.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

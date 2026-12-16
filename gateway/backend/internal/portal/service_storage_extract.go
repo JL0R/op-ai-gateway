@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -161,7 +163,14 @@ func (s *Service) createExtractLocked(ctx context.Context, principal auth.Token,
 	if err := s.checkStorageVersions(srv.ID, pkg); err != nil {
 		return routing.StorageJob{}, err
 	}
+	dirs, err := sharedLibraryDirs(pkg, in)
+	if err != nil {
+		return routing.StorageJob{}, err
+	}
 	if err := fillExtractJob(&job, pkg, in, false); err != nil {
+		return routing.StorageJob{}, err
+	}
+	if err := setExtractLibraryDirs(&job, dirs); err != nil {
 		return routing.StorageJob{}, err
 	}
 	return job, s.insertStorageIngestLocked(ctx, pkg, job)
@@ -219,8 +228,76 @@ func checkExtractFiles(in extractInput) error {
 		if !keepsOwnContent(p, in.files) {
 			return storageExtractInvalid("every package must keep at least one file of its own")
 		}
+		if err := checkDescriptorKept(p, in.files); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// checkDescriptorKept refuses an extract that would take from a binary
+// package what its descriptor names: an entry point or install script that
+// is an extracted file, or a library directory left without an entry (the
+// repacked archive would fail its own inspection).
+func checkDescriptorKept(p routing.StoragePackage, files []string) error {
+	if p.Kind != routing.StorageKindBinary || p.DescriptorJSON == "" {
+		return nil
+	}
+	d, err := parseStorageDescriptor([]byte(p.DescriptorJSON))
+	if err != nil {
+		return nil // validated at ingest; nothing to protect
+	}
+	kept := keptEntries(p, files)
+	byPath := make(map[string]storageArchiveEntry, len(kept))
+	for _, e := range kept {
+		byPath[e.Path] = e
+	}
+	for _, ep := range d.Entrypoints {
+		if e, ok := byPath[ep]; !ok || e.Dir {
+			return storageExtractInvalid("a package's entry point %s would be extracted", ep)
+		}
+	}
+	if d.InstallScript != "" {
+		if e, ok := byPath[d.InstallScript]; !ok || e.Dir {
+			return storageExtractInvalid("a package's install script would be extracted")
+		}
+	}
+	for _, dir := range d.LibraryDirs {
+		if !archiveHoldsDir(kept, byPath, dir) {
+			return storageExtractInvalid("a package's library directory %s would hold nothing after the extract", dir)
+		}
+	}
+	return nil
+}
+
+// keptEntries are a binary package's archive entries that stay after the
+// extract: every directory and every file that is not extracted.
+func keptEntries(p routing.StoragePackage, files []string) []storageArchiveEntry {
+	var entries []storageArchiveEntry
+	if json.Unmarshal([]byte(p.EntriesJSON), &entries) != nil {
+		return nil
+	}
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.Dir || !slices.Contains(files, e.SHA256) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
+// archiveHoldsDir mirrors pkgfmt's rule for a library directory: an
+// explicit directory entry, or the parent of an entry.
+func archiveHoldsDir(entries []storageArchiveEntry, byPath map[string]storageArchiveEntry, dir string) bool {
+	if e, ok := byPath[dir]; ok {
+		return e.Dir
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Path, dir+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // namesDescriptor reports whether a common file is a package's descriptor
@@ -244,7 +321,9 @@ const storageDescriptorName = "op-package.json"
 func checkExtractSource(serverID string, taken []routing.StoragePackage, p routing.StoragePackage) error {
 	switch {
 	case p.ServerID != serverID:
-		return storageExtractInvalid("the package belongs to another storage server")
+		// Answered like an unknown id: the id of another server's package
+		// is not this caller's to learn.
+		return storageExtractInvalid("the package does not exist")
 	case p.State != routing.StoragePackageReady:
 		return storageExtractInvalid("the package is not ready")
 	case p.Shared:
@@ -331,6 +410,9 @@ func newExtractShared(serverID, userID string, n NewSharedPackage, in extractInp
 		Version: n.Version, Variant: n.Variant, Platform: n.Platform, Source: routing.StorageSourceExtract,
 		State: routing.StoragePackageIngesting, Shared: true, CreatedBy: userID, CreatedAt: now, UpdatedAt: now,
 	}
+	if kind == routing.StorageKindBinary && pkg.Platform == "" {
+		pkg.Platform = commonPlatform(in.pkgs)
+	}
 	for _, p := range in.pkgs {
 		if p.Platform != "" && pkg.Platform != "" && p.Platform != pkg.Platform {
 			return routing.StoragePackage{}, storageExtractInvalid("the shared package is for another platform than a package")
@@ -355,6 +437,63 @@ func newExtractShared(serverID, userID string, n NewSharedPackage, in extractInp
 		return routing.StoragePackage{}, storageExtractInvalid("%s", msg)
 	}
 	return pkg, nil
+}
+
+// commonPlatform is the platform every package states, "" when one states
+// none or they differ: a binary shared package inherits it.
+func commonPlatform(pkgs []routing.StoragePackage) string {
+	plat := pkgs[0].Platform
+	for _, p := range pkgs[1:] {
+		if p.Platform != plat {
+			return ""
+		}
+	}
+	return plat
+}
+
+// sharedLibraryDirs are the library_dirs of a new binary shared package's
+// descriptor: the distinct directories of the extracted files below the
+// archive root (the root is always on a dependant's library path), sorted.
+// More than a descriptor may list, or any without a platform to write a
+// descriptor for, is refused. A model gets none.
+func sharedLibraryDirs(pkg routing.StoragePackage, in extractInput) ([]string, error) {
+	if pkg.Kind != routing.StorageKindBinary {
+		return nil, nil
+	}
+	first := in.pkgs[0].ID
+	set := map[string]bool{}
+	for _, f := range in.files {
+		if d := path.Dir(in.common[f].Paths[first]); d != "." {
+			set[d] = true
+		}
+	}
+	dirs := slices.Sorted(maps.Keys(set))
+	switch {
+	case len(dirs) > maxDescriptorLibraryDirs:
+		return nil, storageExtractInvalid("the extracted files lie in more than %d directories, more than a descriptor may list as library directories", maxDescriptorLibraryDirs)
+	case len(dirs) > 0 && pkg.Platform == "":
+		return nil, storageExtractInvalid("the extracted files lie below the archive root: name a platform for the shared package, so its descriptor can list their directories")
+	}
+	return dirs, nil
+}
+
+// setExtractLibraryDirs records the planned library directories in the
+// job's snapshot (the done result's descriptor is checked against them).
+func setExtractLibraryDirs(job *routing.StorageJob, dirs []string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	var snap StorageJobSnapshot
+	if err := json.Unmarshal([]byte(job.PackageSnapshot), &snap); err != nil {
+		return err
+	}
+	snap.ExtractLibraryDirs = dirs
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	job.PackageSnapshot = string(raw)
+	return nil
 }
 
 // withSharedArchive gives a new binary shared package its archive file: the
@@ -544,8 +683,9 @@ func (s *Service) applyExtractResult(ctx context.Context, snap StorageJobSnapsho
 	if !snap.ExtractExisting {
 		r := byID[snap.ID]
 		files := extractCarryFiles(nil, r.Files, false)
+		descriptorJSON, _ := checkedDescriptor(snap.ID, r.Descriptor)
 		content := routing.StoragePackageContent{
-			Files: files, EntriesJSON: string(r.Entries), Platform: snap.Platform,
+			Files: files, EntriesJSON: string(r.Entries), DescriptorJSON: descriptorJSON, Platform: snap.Platform,
 			SizeBytes: storageFilesSize(files), UnpackedBytes: r.UnpackedBytes,
 		}
 		if err := s.routes.SetStoragePackageReady(ctx, snap.ID, content); err != nil {
@@ -691,6 +831,24 @@ func extractSharedMismatch(snap StorageJobSnapshot, r AgentPackageResultDTO, ext
 			return "the shared archive does not hold every extracted file"
 		}
 	}
+	return sharedDescriptorMismatch(snap, r.Descriptor)
+}
+
+// sharedDescriptorMismatch checks a new binary shared package's reported
+// descriptor: none when the snapshot names no platform, else exactly the
+// platform and the planned library directories.
+func sharedDescriptorMismatch(snap StorageJobSnapshot, raw json.RawMessage) string {
+	if snap.Platform == "" {
+		if !noDescriptor(raw) {
+			return "the shared package has a descriptor, none was planned"
+		}
+		return ""
+	}
+	d, err := parseStorageDescriptor(raw)
+	if err != nil || d.Platform != snap.Platform || d.InstallScript != "" || len(d.Entrypoints) != 0 || d.Network ||
+		!slices.Equal(d.LibraryDirs, snap.ExtractLibraryDirs) {
+		return "the shared package's descriptor differs from the planned one"
+	}
 	return ""
 }
 
@@ -777,4 +935,137 @@ func sameAgentFiles(a, b []AgentFileSpecDTO) bool {
 		delete(byPath, f.RelPath)
 	}
 	return len(byPath) == 0
+}
+
+// settleLateExtract handles the outcome an agent reports for an extract the
+// gateway already finished. A done result for a job the gateway failed
+// itself (lateExtractRepairable) may describe a layout the agent did change,
+// so it is applied when it matches the job, exactly as a timely one would
+// have been: the packages get their new files and the dependency, a new
+// shared package becomes ready. The job keeps its failed state (a finished
+// job is never rewritten). Any terminal outcome is then acknowledged, so
+// the agent stops reporting it; a store error is returned instead, and the
+// agent's repeated report retries.
+func (s *Service) settleLateExtract(ctx context.Context, serverID string, job routing.StorageJob, jr AgentTransferJobReport) error {
+	if _, terminal := reportedJobState(jr.Phase); !terminal {
+		return nil
+	}
+	if jr.Phase == transferPhaseDone && lateExtractRepairable(job) {
+		s.storage.catalogMu.Lock()
+		err := s.repairLateExtractLocked(ctx, job.ID, jr.Result)
+		s.storage.catalogMu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	s.ackExtract(serverID, job.ID)
+	return nil
+}
+
+// lateExtractRepairable reports whether job is an extract the gateway failed
+// itself while its agent may have completed it: the sweeper's
+// job.agent_silent or a withdrawn storage_content_store.
+func lateExtractRepairable(job routing.StorageJob) bool {
+	return job.Kind == routing.StorageJobExtract && job.State == routing.StorageJobFailed &&
+		(job.ErrorCode == StorageErrAgentSilent || job.ErrorCode == ErrStorageAgentTooOld.Error())
+}
+
+// repairLateExtractLocked applies a late done result (settleLateExtract)
+// when the catalog still matches the job: the new shared package failed or
+// already repaired, an existing one still a ready shared package, and the
+// result consistent with the packages (extractResultMismatch). Anything
+// else is logged and left alone. Call with catalogMu held.
+func (s *Service) repairLateExtractLocked(ctx context.Context, jobID string, res *AgentTransferJobResult) error {
+	cur, err := s.routes.StorageJob(ctx, jobID)
+	if errors.Is(err, routing.ErrStorageJobNotFound) {
+		return nil
+	}
+	if err != nil || !lateExtractRepairable(cur) {
+		return err
+	}
+	snap, ok := parseStorageSnapshot(cur)
+	if !ok {
+		return nil
+	}
+	if ok, err := s.lateExtractTargetFits(ctx, snap); err != nil || !ok {
+		return err
+	}
+	pkgs, err := s.extractPackagesByID(ctx, snap.ExtractPackages)
+	if err != nil {
+		return err
+	}
+	if msg := extractResultMismatch(snap, pkgs, res); msg != "" {
+		slog.Warn("storage extract: a late result does not match the job; left alone", "job_id", jobID, "reason", msg)
+		return nil
+	}
+	if err := s.applyExtractResult(ctx, snap, pkgs, res); err != nil {
+		return err
+	}
+	slog.Info("storage extract: settled the late result of a failed extract", "job_id", jobID)
+	return nil
+}
+
+// lateExtractTargetFits reports whether a late extract's shared package can
+// still take its result: a new one failed by the gateway (or already
+// repaired, ready), an existing one still a ready shared package.
+func (s *Service) lateExtractTargetFits(ctx context.Context, snap StorageJobSnapshot) (bool, error) {
+	sh, err := s.routes.StoragePackage(ctx, snap.ID)
+	if errors.Is(err, routing.ErrStoragePackageNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if snap.ExtractExisting {
+		return sh.State == routing.StoragePackageReady && sh.Shared, nil
+	}
+	return sh.State == routing.StoragePackageReady || (sh.State == routing.StoragePackageFailed && storagePackageFilesOnDisk(sh)), nil
+}
+
+// ackExtract adds a settled extract to its server's acknowledgements and
+// pushes the document when the set changed.
+func (s *Service) ackExtract(serverID, jobID string) {
+	s.storage.mu.Lock()
+	if s.storage.extractAcks == nil {
+		s.storage.extractAcks = map[string]map[string]struct{}{}
+	}
+	acks := s.storage.extractAcks[serverID]
+	if acks == nil {
+		acks = map[string]struct{}{}
+		s.storage.extractAcks[serverID] = acks
+	}
+	_, had := acks[jobID]
+	acks[jobID] = struct{}{}
+	s.storage.mu.Unlock()
+	if !had {
+		s.transferDocumentChanged(serverID)
+	}
+}
+
+// pruneExtractAcks drops the acknowledgements of a server whose jobs its
+// report no longer carries (the agent forgot their outcomes) and pushes the
+// document when the set changed.
+func (s *Service) pruneExtractAcks(serverID string, reported map[string]struct{}) {
+	s.storage.mu.Lock()
+	changed := false
+	for id := range s.storage.extractAcks[serverID] {
+		if _, ok := reported[id]; !ok {
+			delete(s.storage.extractAcks[serverID], id)
+			changed = true
+		}
+	}
+	if len(s.storage.extractAcks[serverID]) == 0 {
+		delete(s.storage.extractAcks, serverID)
+	}
+	s.storage.mu.Unlock()
+	if changed {
+		s.transferDocumentChanged(serverID)
+	}
+}
+
+// extractAcksOf is the sorted acknowledgement list of a server's document.
+func (s *Service) extractAcksOf(serverID string) []string {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.storage.extractAcks[serverID]))
 }

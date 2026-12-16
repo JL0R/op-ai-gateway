@@ -17406,10 +17406,20 @@ installed once and used by every dependant, so a change of its content would cha
   copied without recompression) and the shared archive is built from the first package's entries. The new package
   files get new digests, which the content history records, and a repacked archive file keeps its first ingest digest
   as `upstream_sha256`.
+- **A binary shared package says where its libraries are.** It inherits the packages' common platform and carries a
+  descriptor whose `library_dirs` are the directories of the extracted files below the archive root (at most 16; the
+  root itself is always on the path), because a dependant's library path holds only the shared package's root and
+  those directories (ADR-153). Extracted libraries below the root without a platform, or in more directories, are
+  refused, as is taking an entry point, install script or library directory a package's own descriptor needs.
 - **All or nothing, across crashes.** The agent writes an intent file before the first layout change, swaps archives
   and manifests under its install lock, and releases old model paths only after every manifest is new; a failure
   undoes every step, and a crash is rolled forward when every manifest is already new and rolled back otherwise. The
   gateway accepts a done result only when it matches the job, and an extract cannot be cancelled.
+- **A late result still settles the catalog.** The agent reports a finished extract's outcome, kept on disk across
+  restarts, until the transfer document acknowledges it (`extract_acks`). A done result for an extract the gateway
+  failed itself (agent silence, a withdrawn feature) is applied when it matches the job, as a timely one would have
+  been; until then the failed new shared package counts as possibly on disk, so an upload of its key cannot replace
+  it.
 
 **Rejected:**
 
@@ -17418,11 +17428,14 @@ installed once and used by every dependant, so a change of its content would cha
 - *Copying model files into the shared package:* it doubles the bytes until the originals are released, and the
   content store already holds the bytes once.
 - *Rebuilding archives on the gateway:* the gateway never holds package bytes (ADR-134).
+- *Dropping an outcome once its job left the document:* after a partition the gateway has failed the job while the
+  disk holds the new layout, and nothing would bring the catalog back in line; the packages would stay missing.
 
 **Consequence:** Packages change content once, through a job, and their history says so; a copy target that holds an
 earlier content of a package sees it as installed earlier, not as a collision. The extract needs a storage agent that
 declares `storage_content_store`, and, while it runs, its packages and target refuse a delete, a dependency change, a
-copy and another extract. A done report that arrives after the sweeper failed the job is dropped, so the catalog keeps
-the old files until the next inventory shows them missing.
+copy and another extract, and an inventory leaves them alone. A job the gateway failed but the agent completed stays
+failed in the history while its packages show the extract's result. A late result that no longer matches the job (a
+package or the shared package deleted meanwhile) is logged and left alone.
 → [Storage Servers §7.2](cross-cutting/storage-servers.md#72-compare-and-extract),
 [ADR-152](#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links).

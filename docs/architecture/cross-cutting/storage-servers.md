@@ -659,46 +659,70 @@ depend on ([ADR-154](../09-architecture-decisions.md#adr-154--extraction-creates
 `POST /api/portal/storage-servers/{id}/extract` (manage gate) takes `{"package_ids":[ids],
 "files":[sha256], "existing_shared_id"?, "new"?: {name, version, variant, platform, category}}`
 and answers the created `storage_extract` job ([§12](#12-ingest-jobs-progress-and-history)).
-Exactly one target is named. The packages (1 to 64 distinct, at least two for a new shared
-package) are ready, not shared, of this server and one kind; the files (1 to 1024 distinct
-SHA-256) are contents **all** of them hold (the compare's common contents), never a binary's
-`op-package.json`, and every package keeps at least one content of its own. An existing target
-is a ready shared package every package may depend on ([§7.1](#71-shared-packages)) that
-**already holds every file**: a ready shared package never changes content, so a content it
-lacks needs a new shared package. A new one is created `ingesting` (source `extract`, shared)
-under the operator's name, version, variant and platform (for a model, also a category; a model
-names no platform; the platform must suit every binary package), its files are the extracted
-contents at the first package's paths (a model) or one archive of the first package's format
-(a binary), and its key is checked like an upload's (`409 storage.package_exists`, a
-`storage_versions` agent for a versioned key). Anything else, an unknown package or target included, is `400 storage.extract_invalid`
-(the message names the reason); an agent
-without `storage_content_store` is `409 storage.agent_too_old`. A package an active job works on
-is `409 storage.package_busy`, and while the extract runs its packages and its target are busy
-for a delete, a dependency change and another extract, and a copy of one of them is refused as
-`storage.package_not_ready`; the job itself cannot be cancelled
-(`409 storage.package_busy`), because it stops only at a consistent layout.
+Exactly one target is named. The packages (1 to 16 distinct, at least two for a new shared
+package; the agent itself accepts up to 64) are ready, not shared, of this server and one kind;
+the files (1 to 1024 distinct SHA-256) are contents **all** of them hold (the compare's common
+contents), never a binary's `op-package.json`, and every package keeps at least one content of
+its own. A binary package also keeps what its descriptor names: an entry point or install
+script that is an extracted file, or a library directory that would hold no entry afterwards, is
+refused (the repacked archive would fail its own inspection). An existing target is a ready
+shared package every package may depend on ([§7.1](#71-shared-packages)) that **already holds
+every file**: a ready shared package never changes content, so a content it lacks needs a new
+shared package. A new one is created `ingesting` (source `extract`, shared) under the operator's
+name, version, variant and platform (for a model, also a category; a model names no platform;
+the platform must suit every binary package), its files are the extracted contents at the first
+package's paths (a model) or one archive of the first package's format (a binary), and its key
+is checked like an upload's (`409 storage.package_exists`, a `storage_versions` agent for a
+versioned key). A **binary** shared package without a named platform inherits the one every
+package states, and its archive carries a descriptor (`op-package.json`) with that platform and,
+as `library_dirs`, the directories of the extracted files below the archive root, so a dependant
+finds them on its library path ([§18](#18-installed-binaries-the-local-opt-in)); extracted files
+in more than 16 directories, or below the root with no platform to write a descriptor for, are
+refused. Anything else, an unknown package or target included (a package of another server is
+answered like an unknown one), is `400 storage.extract_invalid` (the message names the reason);
+an agent without `storage_content_store` is `409 storage.agent_too_old`. A package an active job
+works on is `409 storage.package_busy`, and while the extract runs its packages and its target
+are busy for a delete, a dependency change, a copy and another extract, and an inventory leaves
+them alone (the extract changes their files on disk before its outcome reaches the catalog); the
+job itself cannot be cancelled (`409 storage.package_busy`), because it stops only at a
+consistent layout.
 
 The agent ([§8](#8-the-transfer-document-and-reports), `extracts[]`) works on the storage
 server's own files: a **model** content is relinked, the shared package's path becoming one
 more hard link to the existing content-store blob, so nothing is copied, and the extracted
 paths leave the packages; a **binary** is repacked: each package's archive is rewritten without
 the extracted entries (zip entries copied without recompression), and the shared archive is built
-from the first package's archive holding only those entries, with free space reserved first
-(`extract.no_space`). The agent writes an intent file before it changes the layout, swaps every
-archive and manifest under its install lock, keeps the replaced archives until every manifest is
-written, and releases the old model paths only after that. A failure undoes every step
-(`extract.failed`, the packages unchanged); a crash is rolled forward at the next start when every
-manifest is already new, and rolled back otherwise. A package that holds none of the files while
-the shared package exists is a finished extract, so a re-delivered entry reports done again; a
-package holding some of them is refused (`extract.files_missing`). The done result carries
-`packages[]`, `{id, files[], entries?, unpacked_bytes?}` for the new shared package and every
-package. The gateway checks it against the job (a model package's files are its files without
-the extracted ones, a repacked archive holds exactly the kept entries, a new shared package
-exactly the planned files or entries; else `extract.result_invalid`), then makes the shared
-package ready, stores every package's new files (their content history grows, see below) and
-adds the shared package to their dependencies. A repacked archive's file keeps the digest it had
-at ingest as `upstream_sha256` (the first one, across later repacks), so its origin stays
-traceable. A failed extract fails its new shared package; the packages keep their content.
+from the first package's archive holding only those entries (and the descriptor above), with
+free space reserved first (`extract.no_space`). The agent writes an intent file before it changes
+the layout, swaps every archive and manifest under its install lock, keeps the replaced archives
+until every manifest is written, and releases the old model paths only after that. A failure
+undoes every step (`extract.failed`, the packages unchanged); an undo that fails is tried once
+more at once, and when that fails too the message says so and the agent undoes it at its next
+start. A crash is rolled forward at the next start when every manifest is already new, and
+rolled back otherwise. A package that holds none of the files while the shared package exists is
+a finished extract, so a re-delivered entry reports done again; a package holding some of them
+is refused (`extract.files_missing`). The done result carries `packages[]`, `{id, files[],
+entries?, unpacked_bytes?, descriptor?}` for the new shared package and every package. The
+gateway checks it against the job (a model package's files are its files without the extracted
+ones, a repacked archive holds exactly the kept entries, a new shared package exactly the planned
+files or entries and the planned descriptor; else `extract.result_invalid`), then makes the
+shared package ready with its descriptor, stores every package's new files (their content
+history grows, see below) and adds the shared package to their dependencies. A repacked
+archive's file keeps the digest it had at ingest as `upstream_sha256` (the first one, across
+later repacks), so its origin stays traceable. A failed extract fails its new shared package; the
+packages keep their content.
+
+**A late result.** The agent keeps reporting a finished extract's outcome, also after the job
+left the document and across a restart (a done outcome is kept as `outcome.json` in the
+extract's staging), until the document acknowledges it (`extract_acks`). The gateway
+acknowledges every outcome it has settled. When it failed the job itself while the agent may
+have completed it (the sweeper's `job.agent_silent`, or a withdrawn `storage_content_store`), a
+late done result that matches the job is applied exactly as a timely one would have been: the
+packages get their new files and the dependency (also when an inventory marked them missing
+meanwhile) and the new shared package becomes ready; the job keeps its failed state. Until then
+that shared package counts as possibly on disk: an upload of its key does not replace it, and
+its delete goes through the agent. A late result that does not match the job (or whose shared
+package was deleted meanwhile) is logged and left alone.
 
 **Suggestions.** Every package in the catalog answer carries `shared_suggestions: [{shared_id,
 files}]`: the ready shared packages of the same server and kind (and, when both state one, the
@@ -764,7 +788,8 @@ The agent keeps the document it applied (or its cache) on every status but `200`
 `503` changes nothing on the agent.
 
 **The document** is `{etag, storage?, target?}`. `storage` is present only while the
-server carries the `storage` role and holds six arrays (`extracts` only when not empty):
+server carries the `storage` role and holds the arrays below (`extracts` and `extract_acks` only
+when not empty):
 
 | Array | Entry |
 |---|---|
@@ -774,6 +799,7 @@ server carries the `storage` role and holds six arrays (`extracts` only when not
 | `deletes` | `{job_id, package_id}`: a package to remove |
 | `grants` | `{job_id, package_id, files[], requester_addrs[], secret_sha256, expires_at}`: a running copy the storage listener serves ([§16](#16-copy-jobs)); `files` is the gateway manifest (`rel_path`, `size`, `sha256`) and only the secret's hash travels |
 | `extracts` | `{job_id, shared, existing?, packages[], files[]}`: an extract into the shared package `shared` (a package spec with its planned files; `existing: true` when it is already ready), `packages` the package ids and `files` the extracted SHA-256 ([§7.2](#72-compare-and-extract)) |
+| `extract_acks` | job ids, sorted: finished extracts whose outcome the gateway has settled; the agent stops reporting them ([§7.2](#72-compare-and-extract)) |
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
@@ -1079,7 +1105,8 @@ derived from the ingest job's id, so it is created once however often the agent
 repeats the report, also across restarts) and marks the package `deleting` with
 `job.cancelled_installed`; a failed delete restores `failed` with that code and the
 name stays blocked until a delete through the agent succeeds. A cancel or sweep that
-lands while a done outcome is being recorded takes the same path.
+lands while a done outcome is being recorded takes the same path. A late extract result is settled instead
+of removed: it is applied when it matches the job ([§7.2](#72-compare-and-extract)).
 
 **The sweeper** runs every 30 s and fails a **running** job whose newest sign of
 life is old: an agent-driven job (`hf_import`, `storage_delete`, `copy`, `delete_installed`, `storage_extract`) 10 minutes after
@@ -2486,7 +2513,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
-| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages |
+| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages, a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
 | A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
 | A start while the package is being deleted | Refused as not installed ([§19](#19-installed-packages-and-their-deletion)) |
@@ -2514,7 +2541,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
 | `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
 | `storage.compare_invalid` (400) | `POST .../compare` | Fewer than two or more than 16 packages, a duplicate, an unknown package, one of another server, mixed kinds, or a package that is not ready ([§7.2](#72-compare-and-extract)) |
-| `storage.extract_invalid` (400) | `POST .../extract` | Not exactly one target, too few or too many packages or files, a duplicate, an unknown, shared, foreign, mixed-kind or not-ready package, a file not common to all packages, a binary's descriptor, a package left without a content of its own, bad coordinates for a new shared package, or an unknown target, or one that does not hold every file or cannot be a dependency of every package ([§7.2](#72-compare-and-extract)) |
+| `storage.extract_invalid` (400) | `POST .../extract` | Not exactly one target, too few or too many packages or files, a duplicate, an unknown (or another server's), shared, mixed-kind or not-ready package, a file not common to all packages, a binary's descriptor, a package left without a content of its own or without what its descriptor names, extracted libraries no shared descriptor can list, bad coordinates for a new shared package, or an unknown target, or one that does not hold every file or cannot be a dependency of every package ([§7.2](#72-compare-and-extract)) |
 | `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
@@ -2537,7 +2564,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
 | `storage.agent_too_old` (409) | `uploads`, `hf/imports`, `extract` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)). On `extract` also a storage agent without `storage_content_store` (the message says so) ([§7.2](#72-compare-and-extract)) |
 | `storage.agent_too_old` | job error (gateway, `storage_extract`) | The storage agent withdrew `storage_content_store` while the extract ran ([§7.2](#72-compare-and-extract)) |
-| `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged; a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
+| `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and runs at the agent's next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |

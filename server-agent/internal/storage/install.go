@@ -83,6 +83,8 @@ type testHooks struct {
 	// "original-<i>"); an error fails the extract there (it is undone),
 	// errExtractSimulatedCrash stops it as if the process had died.
 	extractFault func(step string) error
+	// extractUndoFault, when set, fails an extract undo attempt (tests only).
+	extractUndoFault func() error
 }
 
 // jobFailure is a job-level failure: an error code and a short English

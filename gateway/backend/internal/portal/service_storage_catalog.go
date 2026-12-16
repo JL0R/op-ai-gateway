@@ -46,6 +46,18 @@ func storageErrFilesOnDisk(code string) bool {
 	return false
 }
 
+// storagePackageFilesOnDisk reports whether a failed package may still have
+// files on the storage disk: an error of storageErrFilesOnDisk, or a new
+// shared package of an extract the gateway failed itself (the sweeper's
+// job.agent_silent, a withdrawn storage_content_store) while the agent may
+// have completed it; its late result settles it (settleLateExtract).
+func storagePackageFilesOnDisk(p routing.StoragePackage) bool {
+	if storageErrFilesOnDisk(p.Error) {
+		return true
+	}
+	return p.Source == routing.StorageSourceExtract && (p.Error == StorageErrAgentSilent || p.Error == ErrStorageAgentTooOld.Error())
+}
+
 // StoragePackageFileDTO is one file of a catalog package.
 type StoragePackageFileDTO struct {
 	RelPath   string `json:"rel_path"`
@@ -278,7 +290,7 @@ func (s *Service) deleteStoragePackageLocked(ctx context.Context, principal auth
 		InitiatedBy: principal.UserID, SourceServerID: srv.ID, PackageID: pkg.ID,
 		PackageSnapshot: string(raw), BytesTotal: pkg.SizeBytes, CreatedAt: now, StartedAt: &now,
 	}
-	if pkg.State == routing.StoragePackageFailed && !storageErrFilesOnDisk(pkg.Error) {
+	if pkg.State == routing.StoragePackageFailed && !storagePackageFilesOnDisk(pkg) {
 		dto, err := s.deleteFilelessPackage(ctx, job, pkg, now)
 		return dto, touched, err
 	}
@@ -333,7 +345,7 @@ func storageDeletePreviousState(pkg routing.StoragePackage) (string, bool) {
 		// An orphan whose files were never catalogued (storageErrFilesOnDisk)
 		// returns to failed with its error when the delete fails, like the
 		// delete that orphaned it would have restored it.
-		if storageErrFilesOnDisk(pkg.Error) {
+		if storagePackageFilesOnDisk(pkg) {
 			return routing.StoragePackageFailed, true
 		}
 		return routing.StoragePackageMissing, true
@@ -539,15 +551,13 @@ func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, i
 	if err != nil {
 		return err
 	}
+	active, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return err
+	}
 	for _, p := range pkgs {
-		if p.State != routing.StoragePackageReady && p.State != routing.StoragePackageMissing {
-			continue
-		}
-		want, errMsg := routing.StoragePackageReady, ""
-		if !inventoryHolds(reported, p) {
-			want, errMsg = routing.StoragePackageMissing, storageErrFilesMissing
-		}
-		if want == p.State {
+		want, errMsg, change := inventoryVerdict(p, active, reported)
+		if !change {
 			continue
 		}
 		if err := s.routes.SetStoragePackageState(ctx, p.ID, want, errMsg); err != nil {
@@ -555,6 +565,25 @@ func (s *Service) RecordStorageInventory(ctx context.Context, serverID string, i
 		}
 	}
 	return nil
+}
+
+// inventoryVerdict is the state an inventory gives a ready or missing
+// package (ready when it holds every catalogued file, else missing) and
+// whether that changes it. A package an active extract works on is left
+// alone: the extract changes its files on disk before its outcome reaches
+// the catalog, and settles the package itself.
+func inventoryVerdict(p routing.StoragePackage, active []routing.StorageJob, reported map[string]map[string]int64) (want, errMsg string, change bool) {
+	if p.State != routing.StoragePackageReady && p.State != routing.StoragePackageMissing {
+		return "", "", false
+	}
+	if extractingPackage(active, p.ID) {
+		return "", "", false
+	}
+	want = routing.StoragePackageReady
+	if !inventoryHolds(reported, p) {
+		want, errMsg = routing.StoragePackageMissing, storageErrFilesMissing
+	}
+	return want, errMsg, want != p.State
 }
 
 // inventoryHolds reports whether the reported inventory has the package with

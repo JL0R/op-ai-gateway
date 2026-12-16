@@ -7,10 +7,15 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"path"
+	"slices"
+	"time"
 )
 
 // Repack writes a copy of the archive src (zip or tar.gz, per format) to dst
@@ -24,6 +29,15 @@ import (
 // their start with ReadAt and Write; dst must be empty and is neither synced
 // nor closed.
 func Repack(src, dst *os.File, format string, drop map[string]bool) (Listing, error) {
+	return RepackWithDescriptor(src, dst, format, drop, nil)
+}
+
+// RepackWithDescriptor is Repack that also writes descriptor (when not nil)
+// as the archive's root op-package.json, in place of any descriptor src
+// holds. The written archive's inspection checks it like any descriptor
+// (ParseDescriptor, then CheckAgainst the written entries), so a descriptor
+// the archive does not satisfy is an error.
+func RepackWithDescriptor(src, dst *os.File, format string, drop map[string]bool, descriptor []byte) (Listing, error) {
 	if _, err := InspectFile(src, format, DefaultLimits); err != nil {
 		return Listing{}, err
 	}
@@ -31,16 +45,50 @@ func Repack(src, dst *os.File, format string, drop map[string]bool) (Listing, er
 	if err != nil {
 		return Listing{}, fmt.Errorf("pkgfmt: stat archive: %w", stripPath(err))
 	}
+	if descriptor != nil {
+		drop = maps.Clone(drop)
+		if drop == nil {
+			drop = map[string]bool{}
+		}
+		drop[DescriptorName] = true
+	}
 	if format == FormatZip {
-		err = repackZip(src, st.Size(), dst, drop)
+		err = repackZip(src, st.Size(), dst, drop, descriptor)
 	} else {
-		err = repackTarGz(io.NewSectionReader(src, 0, st.Size()), dst, drop)
+		err = repackTarGz(io.NewSectionReader(src, 0, st.Size()), dst, drop, descriptor)
 	}
 	if err != nil {
 		return Listing{}, fmt.Errorf("pkgfmt: repack archive: %w", stripPath(err))
 	}
 	return InspectFile(dst, format, DefaultLimits)
 }
+
+// SharedDescriptor is the descriptor of a shared package built from the
+// files at the given archive paths: the platform, and as library_dirs the
+// distinct directories holding them, sorted (the package root is always on a
+// dependant's library path, so it is not listed). More directories than
+// library_dirs may hold is an error, as is a missing platform.
+func SharedDescriptor(platform string, files []string) ([]byte, error) {
+	dirs := map[string]bool{}
+	for _, f := range files {
+		if d := path.Dir(f); d != "." {
+			dirs[d] = true
+		}
+	}
+	d := Descriptor{Platform: platform, LibraryDirs: slices.Sorted(maps.Keys(dirs))}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseDescriptor(raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// descriptorModTime is the modification time of a written descriptor: fixed,
+// so the same repack writes the same bytes.
+var descriptorModTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // keepEntry reports whether the raw entry name survives a repack: its
 // cleaned path is not in drop. The archive root entry is dropped (the
@@ -53,7 +101,7 @@ func keepEntry(raw string, drop map[string]bool) (bool, error) {
 	return name != "" && !drop[name], nil
 }
 
-func repackZip(src io.ReaderAt, size int64, dst io.Writer, drop map[string]bool) error {
+func repackZip(src io.ReaderAt, size int64, dst io.Writer, drop map[string]bool, descriptor []byte) error {
 	zr, err := zip.NewReader(src, size)
 	if err != nil {
 		return err
@@ -71,10 +119,19 @@ func repackZip(src io.ReaderAt, size int64, dst io.Writer, drop map[string]bool)
 			return err
 		}
 	}
+	if descriptor != nil {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: DescriptorName, Method: zip.Deflate, Modified: descriptorModTime})
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(descriptor); err != nil {
+			return err
+		}
+	}
 	return zw.Close()
 }
 
-func repackTarGz(src io.Reader, dst io.Writer, drop map[string]bool) error {
+func repackTarGz(src io.Reader, dst io.Writer, drop map[string]bool, descriptor []byte) error {
 	gz, err := gzip.NewReader(src)
 	if err != nil {
 		return err
@@ -95,6 +152,9 @@ func repackTarGz(src io.Reader, dst io.Writer, drop map[string]bool) error {
 		if err := copyTarEntry(tw, tr, hdr, drop); err != nil {
 			return err
 		}
+	}
+	if err := writeTarDescriptor(tw, descriptor); err != nil {
+		return err
 	}
 	if err := tw.Close(); err != nil {
 		return err
@@ -119,5 +179,19 @@ func copyTarEntry(tw *tar.Writer, tr *tar.Reader, hdr *tar.Header, drop map[stri
 		return nil
 	}
 	_, err = io.Copy(tw, tr)
+	return err
+}
+
+// writeTarDescriptor appends descriptor (when not nil) as a regular file
+// op-package.json.
+func writeTarDescriptor(tw *tar.Writer, descriptor []byte) error {
+	if descriptor == nil {
+		return nil
+	}
+	hdr := &tar.Header{Name: DescriptorName, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(descriptor)), ModTime: descriptorModTime, Format: tar.FormatPAX}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(descriptor)
 	return err
 }

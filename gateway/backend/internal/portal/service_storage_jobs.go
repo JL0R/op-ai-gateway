@@ -434,7 +434,7 @@ func (s *Service) retryLateIngestMarkLocked(ctx context.Context, del routing.Sto
 	if err != nil {
 		return err
 	}
-	if (pkg.State != routing.StoragePackageFailed && pkg.State != routing.StoragePackageIngesting) || storageErrFilesOnDisk(pkg.Error) {
+	if (pkg.State != routing.StoragePackageFailed && pkg.State != routing.StoragePackageIngesting) || storagePackageFilesOnDisk(pkg) {
 		return nil
 	}
 	return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, StorageErrJobCancelledInstalled)

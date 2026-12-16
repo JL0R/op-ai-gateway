@@ -2856,6 +2856,43 @@ func TestLedgerLibraryDirsReturnsSharedRoots(t *testing.T) {
 	}
 }
 
+// TestLedgerLibraryDirsOfAnExtractedSharedPackage: a shared package an
+// extract built carries the descriptor pkgfmt.SharedDescriptor derives from
+// the extracted files, so a dependant finds a library extracted from below
+// the archive root (build/bin) as well as one from the root.
+func TestLedgerLibraryDirsOfAnExtractedSharedPackage(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	extracted := []string{"build/bin/libcudart.so.12", "libnvrtc.so.12"}
+	raw, err := pkgfmt.SharedDescriptor(pkgfmt.PlatformLinuxX8664, extracted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := pkgfmt.ParseDescriptor(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"op-package.json": string(raw)}
+	for _, f := range extracted {
+		files[f] = f + "-bytes"
+	}
+	shared := libPackage(t, e, "j-cudart", files, nil, ".shared", "cudart", "12")
+	shared.AsDependency = true
+	shared.Descriptor = &desc
+	must(t, led.Add(shared))
+	dep := libPackage(t, e, "j-llama", map[string]string{"build/bin/llama-server": "llama-bytes"}, []string{"build/bin/llama-server"}, "llama", "b6000")
+	dep.Dependencies = []DependencyRef{refOf(shared)}
+	must(t, led.Add(dep))
+	got, err := led.LibraryDirs(filepath.Join(dep.Path, "build", "bin", "llama-server"))
+	if err != nil {
+		t.Fatalf("LibraryDirs: %v", err)
+	}
+	want := []string{shared.Path, filepath.Join(shared.Path, "build", "bin")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryDirs = %v, want %v (the extracted library's directory)", got, want)
+	}
+}
+
 // TestLedgerLibraryDirsRefusesChangedDependency: one changed byte of a
 // cudart DLL refuses the start with runtime.dependency_mismatch, also once
 // the hash cache had verified the file before.

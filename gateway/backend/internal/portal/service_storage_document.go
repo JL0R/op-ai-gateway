@@ -192,6 +192,10 @@ type AgentStorageSectionDTO struct {
 	// Extracts move files common to several packages into a shared package;
 	// absent when there are none (an agent before 0.34.0 never gets one).
 	Extracts []AgentExtractDTO `json:"extracts,omitempty"`
+	// ExtractAcks are the extract jobs whose outcome the gateway settled,
+	// sorted: the agent stops reporting them (it reports a finished
+	// extract's outcome until then, also after the job left Extracts).
+	ExtractAcks []string `json:"extract_acks,omitempty"`
 }
 
 // AgentExtractDTO asks the storage server to move the contents with the
@@ -389,6 +393,8 @@ type AgentPackageResultDTO struct {
 	Files         []AgentFileSpecDTO `json:"files"`
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
+	// Descriptor is a binary package's op-package.json after the extract.
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
 }
 
 // AgentHFListResult is the outcome of one Hugging Face list request.
@@ -476,6 +482,11 @@ type StorageJobSnapshot struct {
 	ExtractPackages []string `json:"extract_packages,omitempty"`
 	ExtractFiles    []string `json:"extract_files,omitempty"`
 	ExtractExisting bool     `json:"extract_existing,omitempty"`
+	// ExtractLibraryDirs are the library_dirs a new binary shared package's
+	// descriptor must list (the directories of the extracted files below
+	// the archive root); the descriptor is expected exactly when the
+	// snapshot names a platform.
+	ExtractLibraryDirs []string `json:"extract_library_dirs,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -531,6 +542,12 @@ type storageRuntime struct {
 	// id, kept for mirrorCacheListTTL (service_mirror_cache_list.go).
 	// Guarded by mu.
 	cacheListings map[string]*mirrorCacheListing
+	// extractAcks are, per server, the finished extract jobs whose outcome
+	// the agent still reports and the gateway has settled: the document
+	// lists them (extract_acks) until the agent's report drops them.
+	// Memory only: after a restart the agent's repeated report is
+	// acknowledged again. Guarded by mu.
+	extractAcks map[string]map[string]struct{}
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -750,6 +767,7 @@ func (s *Service) storageSection(ctx context.Context, serverID string, now time.
 	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
 		sec.HFLists = append(sec.HFLists, reqs...)
 	}
+	sec.ExtractAcks = s.extractAcksOf(serverID)
 	return sec, held, nil
 }
 
@@ -958,7 +976,9 @@ func clampText(s string, n int) string {
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
 	var firstErr error
 	var accepted []AgentTransferJobReport
+	reported := make(map[string]struct{}, len(rep.Jobs))
 	for _, jr := range rep.Jobs {
+		reported[jr.JobID] = struct{}{}
 		ok, err := s.ingestReportedJob(ctx, serverID, jr)
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -967,6 +987,7 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 			accepted = append(accepted, jr)
 		}
 	}
+	s.pruneExtractAcks(serverID, reported)
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
 	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
 	// runs, fills and cache deletes of the server's document.
@@ -988,13 +1009,7 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 		return false, err
 	}
 	if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
-		if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
-			slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
-		}
-		if lateIngestDone(job, serverID, jr) {
-			return false, s.removeLateIngest(ctx, job)
-		}
-		return false, nil
+		return false, s.ingestFinishedJobReport(ctx, serverID, job, jr)
 	}
 	state, terminal := reportedJobState(jr.Phase)
 	if !terminal {
@@ -1015,7 +1030,31 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 	if state == routing.StorageJobFailed && out.ErrorCode == "" {
 		out.ErrorCode = storageErrJobFailed
 	}
-	return true, s.dispatchStorageOutcome(ctx, job, out)
+	if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
+		return true, err
+	}
+	if job.Kind == routing.StorageJobExtract {
+		s.ackExtract(serverID, job.ID)
+	}
+	return true, nil
+}
+
+// ingestFinishedJobReport handles a report entry for a job that is not
+// running or not this server's to report: a late done of an upload or
+// import starts its removal (lateIngestDone), a finished extract's outcome
+// is settled late and acknowledged (settleLateExtract); anything else is
+// dropped.
+func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, job routing.StorageJob, jr AgentTransferJobReport) error {
+	if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
+		slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
+	}
+	if lateIngestDone(job, serverID, jr) {
+		return s.removeLateIngest(ctx, job)
+	}
+	if job.Kind == routing.StorageJobExtract && StorageJobReportedBy(job, serverID) && routing.IsTerminalStorageJobState(job.State) {
+		return s.settleLateExtract(ctx, serverID, job, jr)
+	}
+	return nil
 }
 
 // reportedJobState maps a terminal report phase to its job state; any other

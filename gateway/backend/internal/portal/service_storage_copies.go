@@ -699,7 +699,8 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 // every other target gets a queued copy job recording the initiating user,
 // the package snapshot, the byte total and a fresh sealed secret. The
 // storage policy pass (a hook Task 8 fills) and the release of queued jobs
-// of the source and every target follow.
+// of the source and every target follow. A package an extract works on is
+// ErrStoragePackageBusy for the whole request.
 func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, storageID, packageID string, req CreateCopyJobsRequest) ([]CopyJobResultDTO, error) {
 	refs, err := normalizeCopyTargets(req)
 	if err != nil {
@@ -716,6 +717,10 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 	active, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if extractingPackage(active, pkg.ID) {
+		// An extract is changing the package's files.
+		return nil, ErrStoragePackageBusy
 	}
 	results := make([]CopyJobResultDTO, 0, len(refs))
 	var created []routing.StorageJob
@@ -782,6 +787,8 @@ func (s *Service) copyFailure(res *CopyJobResultDTO, code string, err error, fai
 	switch {
 	case errors.Is(err, ErrStoragePackageNotReady):
 		res.ErrorCode = ErrStoragePackageNotReady.Error()
+	case errors.Is(err, ErrStoragePackageBusy):
+		res.ErrorCode = ErrStoragePackageBusy.Error()
 	case err != nil:
 		fail(err)
 	default:
@@ -954,7 +961,8 @@ func copyTargetIDs(jobs []routing.StorageJob) []string {
 // ready cannot start deleting before its job exists (the job is always
 // written first). A
 // concurrent copy to the same (server, target) answers copy.already_running; a
-// package that changed meanwhile answers ErrStoragePackageNotReady.
+// package that changed meanwhile answers ErrStoragePackageNotReady, one an
+// extract works on ErrStoragePackageBusy.
 func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, dst routing.AIServer, target string, pkg routing.StoragePackage, links copyLinks) (routing.StorageJob, string, error) {
 	secret, err := compactRandomHexWithError(storageUploadSecretBytes)
 	if err != nil {
@@ -981,7 +989,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	if extractingPackage(active, cur.ID) {
 		// An extract is changing the package's files: the copy's snapshot
 		// would not match what the source serves.
-		return routing.StorageJob{}, "", ErrStoragePackageNotReady
+		return routing.StorageJob{}, "", ErrStoragePackageBusy
 	}
 	blocking, depJobs := activeCopies(active, cur.ID, dst.ID, target)
 	if blocking || (links.asDependency && len(depJobs) > 0) {

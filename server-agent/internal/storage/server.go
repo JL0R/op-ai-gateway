@@ -412,8 +412,10 @@ func (s *Server) Apply(doc transfer.Document) {
 	s.applyHFListsLocked(st.HFLists)
 	s.applyGrantsLocked(st.Grants)
 	s.startDeletesLocked(st.Deletes)
-	s.applyExtractsLocked(st.Extracts)
+	forget := s.applyExtractsLocked(st.Extracts, st.ExtractAcks)
 	s.mu.Unlock()
+
+	s.forgetExtractOutcomes(forget)
 
 	s.cleanLeftStaging(first, want, prev, leaving, leavingHF)
 	s.endUploads(leaving)
