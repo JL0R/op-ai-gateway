@@ -487,4 +487,57 @@ describe('StorageJobsSection', () => {
     expect(resetPrefix.length).toBeGreaterThan(5);
     expect(row).not.toHaveTextContent(resetPrefix);
   });
+
+  it('labels the jobs the gateway created by itself with their reason', async () => {
+    const rows = [
+      job({
+        id: 'r1',
+        kind: 'storage_delete',
+        state: 'done',
+        initiated_by: '',
+        initiated_by_name: '',
+        package: { kind: 'binary', name: 'llama', version: 'b1', reason: 'retention' },
+      }),
+      job({
+        id: 'r2',
+        kind: 'github_import',
+        state: 'done',
+        initiated_by: '',
+        initiated_by_name: '',
+        package: { kind: 'binary', name: 'llama', version: 'b2', reason: 'auto_download' },
+      }),
+      job({ id: 'r3', kind: 'storage_delete', state: 'done', package: { name: 'qwen' } }),
+    ];
+    const active = [
+      job({
+        id: 'a1',
+        kind: 'github_import',
+        state: 'queued',
+        package: { name: 'llama', version: 'b3', reason: 'auto_download' },
+      }),
+    ];
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? active : rows,
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    expect(await screen.findByText(t.storageJobReasonRetention)).toBeInTheDocument();
+    const retention = screen.getByText(t.storageJobReasonRetention).closest('tr') as HTMLElement;
+    expect(retention).toHaveTextContent('llama b1');
+    const auto = screen.getAllByText(t.storageJobReasonAutoDownload);
+    // The history row and the active job.
+    expect(auto).toHaveLength(2);
+    expect(screen.getByTestId('storage-active-job-a1')).toHaveTextContent(
+      t.storageJobReasonAutoDownload,
+    );
+    const manual = screen.getByText('qwen').closest('tr') as HTMLElement;
+    expect(manual).not.toHaveTextContent(t.storageJobReasonRetention);
+  });
 });

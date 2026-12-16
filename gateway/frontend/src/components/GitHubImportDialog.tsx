@@ -19,6 +19,7 @@ import {
   PortalApiError,
   type GitHubListing,
   type GitHubRelease,
+  type GitHubTrack,
   type StorageAgentStatus,
   type StoragePackage,
 } from '../api';
@@ -26,6 +27,8 @@ import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { GitHubAssetTable } from './GitHubAssetTable';
+import { GitHubTrackTable } from './GitHubTrackTable';
+import { trackOf } from './githubSourceRules';
 import {
   assetDepIds,
   choiceOf,
@@ -62,6 +65,16 @@ export type GitHubImportDialogProps = Readonly<{
   api: DialogApi;
   // Replaceable in tests (the 1 s poll wait); rejects when the signal aborts.
   sleep?: AbortableSleep;
+  // The release shown first (a notice's tag); the newest when absent or not
+  // listed.
+  initialTag?: string;
+  // 'track' picks the assets a source tracks instead of importing: only a
+  // complete, non-shared guess can be ticked, and the entries go to onTrack
+  // (the dialog then closes). Default 'import'.
+  mode?: 'import' | 'track';
+  // Track mode: the patterns the source tracks already (shown ticked).
+  trackedPatterns?: string[];
+  onTrack?: (tracks: GitHubTrack[]) => void;
 }>;
 
 // Requests a listing and polls it until it is no longer pending: the final
@@ -169,6 +182,12 @@ function useGitHubListing(p: GitHubImportDialogProps, onReady: (l: GitHubListing
   return { phase, setPhase, listing, error, setError, request };
 }
 
+// ids with id ticked (once) or unticked.
+function toggled(ids: number[], id: number, on: boolean): number[] {
+  const rest = ids.filter((x) => x !== id);
+  return on ? [...rest, id] : rest;
+}
+
 // The release shown and the operator's choices in it.
 function useAssetSelection(status: StorageAgentStatus) {
   const [tag, setTag] = useState('');
@@ -181,6 +200,8 @@ function useAssetSelection(status: StorageAgentStatus) {
     setEdits(rel ? initialEdits(rel, status) : {});
   };
   const choose = (ids: number[]) => setChosen((prev) => Array.from(new Set([...prev, ...ids])));
+  // Ticks or unticks one asset alone (the track mode has no dependencies).
+  const toggleOnly = (id: number, on: boolean) => setChosen((prev) => toggled(prev, id, on));
   // Choosing a package chooses the assets of its ticked suggestions too.
   const toggleAsset = (id: number, on: boolean) => {
     if (!on) {
@@ -200,7 +221,28 @@ function useAssetSelection(status: StorageAgentStatus) {
   const edit = (id: number, patch: Partial<AssetEdit>) =>
     setEdits((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
 
-  return { tag, chosen, edits, show, toggleAsset, toggleDep, edit };
+  return { tag, chosen, edits, show, toggleAsset, toggleOnly, toggleDep, edit };
+}
+
+// The release a ready listing shows first: the wanted tag when listed, else
+// the newest.
+function initialRelease(l: GitHubListing, tag: string | undefined): GitHubRelease | undefined {
+  return l.releases.find((r) => r.tag === tag) ?? l.releases[0];
+}
+
+// The tracked entries of the ticked assets of release, the patterns tracked
+// already left out.
+function chosenTracks(
+  release: GitHubRelease | undefined,
+  chosen: number[],
+  tracked: string[],
+): GitHubTrack[] {
+  const out: GitHubTrack[] = [];
+  for (const a of release?.assets ?? []) {
+    const entry = chosen.includes(a.id) ? trackOf(a, release?.tag ?? '') : null;
+    if (entry && !tracked.includes(entry.pattern)) out.push(entry);
+  }
+  return out;
 }
 
 function releaseLabel(r: GitHubRelease, t: Translation): string {
@@ -263,6 +305,7 @@ function ReleaseView({
   editable,
   status,
   packages,
+  tracked,
   t,
 }: Readonly<{
   listing: GitHubListing;
@@ -270,6 +313,8 @@ function ReleaseView({
   editable: boolean;
   status: StorageAgentStatus;
   packages: StoragePackage[];
+  // The tracked patterns in track mode; null when importing.
+  tracked: string[] | null;
   t: Translation;
 }>) {
   if (listing.releases.length === 0) {
@@ -295,7 +340,18 @@ function ReleaseView({
         ))}
       </TextField>
       {release?.assets_truncated && <Alert severity="warning">{t.githubAssetsTruncated}</Alert>}
-      {release && (
+      {release && tracked && (
+        <GitHubTrackTable
+          release={release}
+          chosen={sel.chosen}
+          tracked={tracked}
+          status={status}
+          disabled={!editable}
+          onToggle={sel.toggleOnly}
+          t={t}
+        />
+      )}
+      {release && !tracked && (
         <GitHubAssetTable
           release={release}
           chosen={sel.chosen}
@@ -320,6 +376,7 @@ function ReleaseView({
 function ImportActions({
   phase,
   valid,
+  startLabel,
   onRetry,
   onClose,
   onStart,
@@ -327,6 +384,7 @@ function ImportActions({
 }: Readonly<{
   phase: Phase;
   valid: boolean;
+  startLabel: string;
   onRetry: () => void;
   onClose: () => void;
   onStart: () => void;
@@ -342,7 +400,7 @@ function ImportActions({
       </Button>
       {start && (
         <Button variant="contained" disabled={phase === 'importing' || !valid} onClick={onStart}>
-          {t.githubImportStart}
+          {startLabel}
         </Button>
       )}
     </DialogActions>
@@ -351,26 +409,29 @@ function ImportActions({
 
 const SHOWS_RELEASE: ReadonlySet<Phase> = new Set<Phase>(['ready', 'importing', 'done']);
 
-export function GitHubImportDialog(props: GitHubImportDialogProps) {
-  const { serverId, repo, status, packages, open, onClose, onDone, t, api } = props;
-  const sel = useAssetSelection(status);
-  const lst = useGitHubListing(props, (l) => sel.show(l.releases[0]));
-  const { phase, listing } = lst;
-  const release = listing?.releases.find((r) => r.tag === sel.tag);
-  const picked = release ? chosenAssets(release, sel.chosen, sel.edits) : [];
-  const valid =
-    picked.length > 0 && picked.every((c) => editValid(c.asset, c.edit, status.versions));
-  const busy = phase === 'listing' || phase === 'importing';
+// What the dialog's start button does: its label, whether it can be
+// pressed, and the action.
+type StartAction = { label: string; valid: boolean; start: () => void };
+type Listing = ReturnType<typeof useGitHubListing>;
 
-  const startImport = async () => {
-    if (!listing || !release) return;
+// Import mode: the chosen assets with valid fields are imported as one
+// request; done or the refusal is shown in the dialog.
+function importAction(
+  props: GitHubImportDialogProps,
+  sel: Selection,
+  lst: Listing,
+  release: GitHubRelease | undefined,
+): StartAction {
+  const { serverId, status, onDone, t, api } = props;
+  const picked = release ? chosenAssets(release, sel.chosen, sel.edits) : [];
+  const run = async (listing: GitHubListing, rel: GitHubRelease) => {
     const targets = sharedChosen(sel.chosen, sel.edits, status);
     lst.setError('');
     lst.setPhase('importing');
     try {
       await api.createGitHubImport(serverId, {
         request_id: listing.request_id,
-        tag: release.tag,
+        tag: rel.tag,
         assets: picked.map((c) => choiceOf(c.asset, c.edit, targets, status)),
       });
       lst.setPhase('done');
@@ -380,10 +441,48 @@ export function GitHubImportDialog(props: GitHubImportDialogProps) {
       lst.setPhase('ready');
     }
   };
+  return {
+    label: t.githubImportStart,
+    valid: picked.length > 0 && picked.every((c) => editValid(c.asset, c.edit, status.versions)),
+    start: () => {
+      if (lst.listing && release) void run(lst.listing, release);
+    },
+  };
+}
+
+// Track mode: the ticked trackable assets go to onTrack and the dialog closes.
+function trackAction(
+  props: GitHubImportDialogProps,
+  sel: Selection,
+  release: GitHubRelease | undefined,
+  tracked: string[],
+): StartAction {
+  const tracks = chosenTracks(release, sel.chosen, tracked);
+  return {
+    label: props.t.githubTrackStart,
+    valid: tracks.length > 0,
+    start: () => {
+      props.onTrack?.(tracks);
+      props.onClose();
+    },
+  };
+}
+
+export function GitHubImportDialog(props: GitHubImportDialogProps) {
+  const { repo, status, packages, open, onClose, t } = props;
+  const tracked = props.mode === 'track' ? (props.trackedPatterns ?? []) : null;
+  const sel = useAssetSelection(status);
+  const lst = useGitHubListing(props, (l) => sel.show(initialRelease(l, props.initialTag)));
+  const { phase, listing } = lst;
+  const release = listing?.releases.find((r) => r.tag === sel.tag);
+  const action = tracked
+    ? trackAction(props, sel, release, tracked)
+    : importAction(props, sel, lst, release);
+  const busy = phase === 'listing' || phase === 'importing';
 
   return (
     <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="lg">
-      <DialogTitle>{t.githubImportTitle(repo)}</DialogTitle>
+      <DialogTitle>{tracked ? t.githubTrackTitle(repo) : t.githubImportTitle(repo)}</DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ mt: 1 }}>
           <ListingState phase={phase} listing={listing} t={t} />
@@ -394,6 +493,7 @@ export function GitHubImportDialog(props: GitHubImportDialogProps) {
               editable={phase === 'ready'}
               status={status}
               packages={packages}
+              tracked={tracked}
               t={t}
             />
           )}
@@ -403,10 +503,11 @@ export function GitHubImportDialog(props: GitHubImportDialogProps) {
       </DialogContent>
       <ImportActions
         phase={phase}
-        valid={valid}
+        valid={action.valid}
+        startLabel={action.label}
         onRetry={() => void lst.request()}
         onClose={onClose}
-        onStart={() => void startImport()}
+        onStart={action.start}
         t={t}
       />
     </Dialog>

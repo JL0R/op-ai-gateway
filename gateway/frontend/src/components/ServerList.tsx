@@ -476,6 +476,8 @@ export function ServerList({
     | 'requestGitHubListing'
     | 'getGitHubListing'
     | 'createGitHubImport'
+    | 'updateGitHubSource'
+    | 'setStoragePackageExcluded'
     | 'listStorageJobs'
     | 'listServerStorageJobs'
     | 'listInstalledPackages'

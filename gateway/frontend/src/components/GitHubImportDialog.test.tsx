@@ -496,4 +496,74 @@ describe('GitHubImportDialog', () => {
       await screen.findByText(new RegExp(`^${code}: .+ \\(${message}\\)$`)),
     ).toBeInTheDocument();
   });
+
+  it('opens at the given release when it is listed', async () => {
+    render(
+      <GitHubImportDialog
+        serverId="srv_1"
+        repo="ggml-org/llama.cpp"
+        status={status}
+        packages={[]}
+        open
+        initialTag="b4499"
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+        t={t}
+        api={
+          {
+            requestGitHubListing: vi.fn(async () => listing()),
+            getGitHubListing: vi.fn(),
+            createGitHubImport: vi.fn(),
+          } as never
+        }
+        sleep={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(await screen.findByText('llama-b4499-bin-macos-arm64.zip')).toBeInTheDocument();
+    expect(screen.getByLabelText(t.githubRelease)).toHaveValue('b4499');
+  });
+
+  it('in track mode shows a tracked asset ticked and disabled and hands over only new ones', async () => {
+    const onTrack = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <GitHubImportDialog
+        serverId="srv_1"
+        repo="ggml-org/llama.cpp"
+        status={status}
+        packages={[]}
+        open
+        mode="track"
+        trackedPatterns={['llama-{build}-bin-ubuntu-x64.zip']}
+        onTrack={onTrack}
+        onClose={onClose}
+        onDone={vi.fn()}
+        t={t}
+        api={
+          {
+            requestGitHubListing: vi.fn(async () => listing()),
+            getGitHubListing: vi.fn(),
+            createGitHubImport: vi.fn(),
+          } as never
+        }
+        sleep={vi.fn(async () => undefined)}
+      />,
+    );
+    const tracked = await screen.findByRole('checkbox', { name: UBUNTU });
+    expect(tracked).toBeChecked();
+    expect(tracked).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: SUMS })).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: CUDA }));
+    fireEvent.click(screen.getByRole('button', { name: t.githubTrackStart }));
+    expect(onTrack).toHaveBeenCalledWith([
+      {
+        pattern: 'llama-{build}-bin-win-cuda-12.4-x64.zip',
+        name: 'llama',
+        variant: 'cuda-12.4',
+        platform: 'windows-x86_64',
+        shared: false,
+      },
+    ]);
+    expect(onClose).toHaveBeenCalled();
+  });
 });

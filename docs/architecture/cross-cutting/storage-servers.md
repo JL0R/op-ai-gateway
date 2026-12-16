@@ -1401,6 +1401,23 @@ with a hint, while that asset's shared flag is cleared). The jobs view labels a
 `github_import` whose progress is `queued` with the reason `github.rate_limited` as waiting for the
 GitHub rate limit, with `reset_at` in local time when present.
 
+The sources table shows each source's mode and state: waiting for the GitHub rate limit
+(`rate_limited`), the label of the code in `error` (`error`), clean-up waiting for the AI servers'
+inventories (`retention_blocked`), or OK with the time of the last check (a `manual` source says it is
+not checked automatically, a scheduled one that tracks nothing that nothing is checked). Only a `notify`
+source shows its `available_tag` as "<tag> available", with a download action that opens the asset
+picker at that release. **Settings** edits the mode, the check interval in hours (0.25 to 168, refused
+in the browser outside these bounds; a refusal of the gateway shows its message), for `auto` the
+versions kept per build (1 to 50) and the tracked assets, and saves them with one `PUT`. **Choose
+assets** opens the asset picker in a track mode: only an asset with a `complete`, non-shared guess
+whose version is the release tag, named in the asset once, can be ticked; its entry is the asset name
+with that tag replaced by `{build}` and the guess's own coordinates (no operator overrides), and an
+asset tracked already shows ticked. A shared runtime such as `cudart-llama-bin-…` cannot be ticked:
+the automatic download attaches it as a dependency. The catalog shows **Exclude from clean-up** on
+each GitHub package to a caller with the manage right (the gate of a delete) and updates the row from
+the package the endpoint answers. The jobs view labels a job whose snapshot carries a `reason` as an
+automatic download (`auto_download`) or as removed by retention (`retention`).
+
 ## 12. Ingest jobs, progress and history
 
 A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `github_import` ([§11.1](#111-github-releases)), `storage_delete`,

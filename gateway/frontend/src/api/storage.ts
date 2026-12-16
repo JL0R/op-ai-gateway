@@ -52,6 +52,9 @@ export interface StoragePackage {
   gh_repo: string;
   gh_tag: string;
   gh_published_at: string | null;
+  // Kept out of the automatic retention of the server's GitHub sources in
+  // mode auto (any package may carry it; an operator can still delete it).
+  exclude_from_cleanup: boolean;
   // ingesting, ready, failed, deleting ... typed wide on purpose.
   state: string;
   error: string;
@@ -168,7 +171,10 @@ export interface StorageJob {
   package_id: string;
   error_code: string;
   error_message: string;
-  // The job's package snapshot (opaque JSON).
+  // The job's package snapshot (opaque JSON). Its optional string reason
+  // says why the gateway created the job by itself: auto_download for a
+  // scheduled GitHub download, retention for a delete of a source's
+  // retention (read with jobReason in StorageJobsSection).
   package: unknown;
   bytes_total: number;
   created_at: string;
@@ -298,6 +304,14 @@ export interface GitHubSource {
 // Creates a source: the repository only, the gateway sets the defaults.
 export interface GitHubSourceRequest {
   repo: string;
+}
+
+// Changes a source (everything but the repository, which never changes).
+export interface GitHubSourceUpdate {
+  mode: string;
+  check_interval_seconds: number;
+  keep_versions: number;
+  tracked: GitHubTrack[];
 }
 
 // What a release asset's name says about its package (portal.AssetGuess): an
@@ -498,6 +512,12 @@ export function storageApi(fetcher: Fetcher) {
         `${base(serverId)}/packages/${encodeURIComponent(packageId)}/dependencies`,
         { method: 'PUT', body: { dependencies } },
       ),
+    setStoragePackageExcluded: (serverId: string, packageId: string, excluded: boolean) =>
+      request<StoragePackage>(
+        fetcher,
+        `${base(serverId)}/packages/${encodeURIComponent(packageId)}/exclude-from-cleanup`,
+        { method: 'PUT', body: { excluded } },
+      ),
     compareStoragePackages: (serverId: string, packageIds: string[]) =>
       request<StorageCompare>(fetcher, `${base(serverId)}/compare`, {
         method: 'POST',
@@ -541,6 +561,12 @@ export function storageApi(fetcher: Fetcher) {
     },
     createGitHubSource: (serverId: string, body: GitHubSourceRequest) =>
       request<GitHubSource>(fetcher, `${base(serverId)}/github/sources`, { method: 'POST', body }),
+    updateGitHubSource: (serverId: string, sourceId: string, body: GitHubSourceUpdate) =>
+      request<GitHubSource>(
+        fetcher,
+        `${base(serverId)}/github/sources/${encodeURIComponent(sourceId)}`,
+        { method: 'PUT', body },
+      ),
     deleteGitHubSource: (serverId: string, sourceId: string) =>
       requestNoContent(
         fetcher,

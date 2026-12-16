@@ -32,6 +32,7 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     gh_repo: '',
     gh_tag: '',
     gh_published_at: null,
+    exclude_from_cleanup: false,
     state: 'ready',
     error: '',
     size_bytes: 2048,
@@ -330,6 +331,63 @@ describe('StorageCatalogSection', () => {
       }),
     );
     expect(await screen.findByText('GitHub ggml-org/llama.cpp@b4500')).toBeInTheDocument();
+  });
+
+  it('excludes a GitHub package from the clean-up and shows the answered package', async () => {
+    const gh = pkg({
+      id: 'p3',
+      kind: 'binary',
+      category: '',
+      name: 'llama',
+      version: 'b4500',
+      archive_format: 'zip',
+      source: 'github',
+      gh_repo: 'ggml-org/llama.cpp',
+      gh_tag: 'b4500',
+    });
+    const setStoragePackageExcluded = vi.fn(async () => ({ ...gh, exclude_from_cleanup: true }));
+    const api = renderIt(catalog({ packages: [gh, pkg({})] }), { setStoragePackageExcluded });
+    const box = await screen.findByRole('checkbox', {
+      name: `${t.storageExcludeFromCleanup} llama b4500`,
+    });
+    expect(box).not.toBeChecked();
+    // Only a GitHub package offers it.
+    expect(
+      screen.queryByRole('checkbox', { name: `${t.storageExcludeFromCleanup} qwen` }),
+    ).toBeNull();
+    fireEvent.click(box);
+    await waitFor(() =>
+      expect(setStoragePackageExcluded).toHaveBeenCalledWith('srv_1', 'p3', true),
+    );
+    await waitFor(() => expect(box).toBeChecked());
+    // The row is updated from the answer, without reloading the catalog.
+    expect(api.getStorageCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the clean-up exclusion from a viewer and shows a refusal', async () => {
+    const gh = pkg({
+      id: 'p3',
+      kind: 'binary',
+      category: '',
+      name: 'llama',
+      version: 'b1',
+      source: 'github',
+    });
+    renderIt(catalog({ can_manage: false, packages: [gh] }));
+    await screen.findByText('llama');
+    expect(
+      screen.queryByRole('checkbox', { name: `${t.storageExcludeFromCleanup} llama b1` }),
+    ).toBeNull();
+    cleanup();
+    renderIt(catalog({ packages: [gh] }), {
+      setStoragePackageExcluded: vi.fn(async () => {
+        throw new PortalApiError(403, 'storage.manage_forbidden', 'no');
+      }),
+    });
+    fireEvent.click(
+      await screen.findByRole('checkbox', { name: `${t.storageExcludeFromCleanup} llama b1` }),
+    );
+    expect(await screen.findByText(/^storage\.manage_forbidden: /)).toBeInTheDocument();
   });
 
   it('offers the manage actions and the HF token chip to a manager', async () => {

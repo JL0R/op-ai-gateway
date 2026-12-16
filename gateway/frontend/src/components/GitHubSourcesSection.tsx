@@ -16,11 +16,12 @@ import {
 } from '@mui/material';
 import type { GitHubSource, StorageAgentStatus, StoragePackage } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatDate, formatPortalError } from './shared/format';
+import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import type { AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { GitHubImportDialog } from './GitHubImportDialog';
+import { GITHUB_MODE_LABEL, GitHubSourceSettingsDialog } from './GitHubSourceSettingsDialog';
 
 export type GitHubSourcesSectionProps = Readonly<{
   t: Translation;
@@ -32,6 +33,7 @@ export type GitHubSourcesSectionProps = Readonly<{
     | 'requestGitHubListing'
     | 'getGitHubListing'
     | 'createGitHubImport'
+    | 'updateGitHubSource'
   >;
   serverId: string;
   status: StorageAgentStatus;
@@ -57,7 +59,10 @@ function useGitHubSources(api: GitHubSourcesSectionProps['api'], serverId: strin
   useEffect(() => {
     void load();
   }, [load]);
-  return { sources, error, setError, load };
+  // Shows the source as the gateway answered a change.
+  const replace = (src: GitHubSource) =>
+    setSources((prev) => prev?.map((x) => (x.id === src.id ? src : x)) ?? prev);
+  return { sources, error, setError, load, replace };
 }
 
 // The add form: a repository as owner/name (the gateway validates it).
@@ -94,51 +99,156 @@ function AddSource({
   );
 }
 
+// The outcome of the source's last check or retention as one line: a
+// rate-limit wait, a failure's code label, a retention waiting for the AI
+// servers' inventories, or OK (a manual source is never checked).
+function stateText(s: GitHubSource, t: Translation): string {
+  switch (s.state) {
+    case 'rate_limited':
+      return t.githubSourceStateRateLimited;
+    case 'error':
+      return formatChatRunErrorCode(s.error, t);
+    case 'retention_blocked':
+      return t.githubSourceStateRetentionBlocked;
+    case '':
+      return s.mode === 'manual' ? t.githubSourceStateManual : t.githubSourceStateOk;
+    default:
+      return s.error ? formatChatRunErrorCode(s.error, t) : s.state;
+  }
+}
+
+function stateColor(state: string): string {
+  if (state === '') return 'text.primary';
+  return state === 'error' ? 'error.main' : 'warning.main';
+}
+
+// When the source was last checked (a scheduled source not checked yet says so).
+function checkedText(s: GitHubSource, t: Translation): string {
+  const at = formatDate(s.last_checked_at, '');
+  if (at) return t.githubSourceLastChecked(at);
+  return s.mode === 'manual' ? '' : t.githubSourceNotChecked;
+}
+
+// The source's state, its last check, a notify source's notice of a new
+// release with its download action, and the hint that a scheduled source
+// tracking nothing checks nothing.
+function SourceState({
+  s,
+  onDownloadTag,
+  t,
+}: Readonly<{ s: GitHubSource; onDownloadTag: (s: GitHubSource) => void; t: Translation }>) {
+  const checked = checkedText(s, t);
+  const notice = s.mode === 'notify' ? s.available_tag : '';
+  return (
+    <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+      <Typography variant="body2" color={stateColor(s.state)}>
+        {stateText(s, t)}
+      </Typography>
+      {checked && (
+        <Typography variant="caption" color="text.secondary">
+          {checked}
+        </Typography>
+      )}
+      {notice && (
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+          <Typography variant="body2" color="info.main">
+            {t.githubSourceAvailable(notice)}
+          </Typography>
+          <Button
+            size="small"
+            aria-label={`${t.githubSourceDownload} ${notice}`}
+            onClick={() => onDownloadTag(s)}
+          >
+            {t.githubSourceDownload}
+          </Button>
+        </Stack>
+      )}
+      {s.mode !== 'manual' && s.tracked.length === 0 && (
+        <Typography variant="caption" color="warning.main">
+          {t.githubSourceNoTracked}
+        </Typography>
+      )}
+    </Stack>
+  );
+}
+
+type RowActionsProps = Readonly<{
+  onDownload: (s: GitHubSource) => void;
+  onDownloadTag: (s: GitHubSource) => void;
+  onSettings: (s: GitHubSource) => void;
+  onRemove: (s: GitHubSource) => void;
+  t: Translation;
+}>;
+
 function SourcesTable({
   sources,
   onDownload,
+  onDownloadTag,
+  onSettings,
   onRemove,
   t,
-}: Readonly<{
-  sources: GitHubSource[];
-  onDownload: (s: GitHubSource) => void;
-  onRemove: (s: GitHubSource) => void;
-  t: Translation;
-}>) {
+}: RowActionsProps & Readonly<{ sources: GitHubSource[] }>) {
   return (
     <Table size="small" aria-label={t.githubSourcesTitle}>
       <TableHead>
         <TableRow>
           <TableCell>{t.githubColRepo}</TableCell>
+          <TableCell>{t.githubColMode}</TableCell>
+          <TableCell>{t.githubColState}</TableCell>
           <TableCell>{t.githubColAdded}</TableCell>
           <TableCell>{t.storageColActions}</TableCell>
         </TableRow>
       </TableHead>
       <TableBody>
-        {sources.map((s) => (
-          <TableRow key={s.id}>
-            <TableCell sx={{ wordBreak: 'break-all' }}>{s.repo}</TableCell>
-            <TableCell>{formatDate(s.created_at, '')}</TableCell>
-            <TableCell>
-              <Stack direction="row" spacing={1}>
-                <Button size="small" variant="contained" onClick={() => onDownload(s)}>
-                  {t.githubSourceDownload}
-                </Button>
-                <Button size="small" color="error" onClick={() => onRemove(s)}>
-                  {t.githubSourceRemove}
-                </Button>
-              </Stack>
-            </TableCell>
-          </TableRow>
-        ))}
+        {sources.map((s) => {
+          const mode = GITHUB_MODE_LABEL[s.mode];
+          return (
+            <TableRow key={s.id}>
+              <TableCell sx={{ wordBreak: 'break-all' }}>{s.repo}</TableCell>
+              <TableCell>{mode ? t[mode] : s.mode}</TableCell>
+              <TableCell>
+                <SourceState s={s} onDownloadTag={onDownloadTag} t={t} />
+              </TableCell>
+              <TableCell>{formatDate(s.created_at, '')}</TableCell>
+              <TableCell>
+                <Stack direction="row" spacing={1}>
+                  <Button size="small" variant="contained" onClick={() => onDownload(s)}>
+                    {t.githubSourceDownload}
+                  </Button>
+                  <Button size="small" onClick={() => onSettings(s)}>
+                    {t.githubSourceSettings}
+                  </Button>
+                  <Button size="small" color="error" onClick={() => onRemove(s)}>
+                    {t.githubSourceRemove}
+                  </Button>
+                </Stack>
+              </TableCell>
+            </TableRow>
+          );
+        })}
       </TableBody>
     </Table>
   );
 }
 
+// The download dialog's repository and the release it opens at (a notice's
+// tag, else the newest); kept while the dialog closes.
+function useDownload() {
+  const [repo, setRepo] = useState('');
+  const [tag, setTag] = useState('');
+  const [open, setOpen] = useState(false);
+  const start = (src: GitHubSource, at: string) => {
+    setRepo(src.repo);
+    setTag(at);
+    setOpen(true);
+  };
+  return { repo, tag, open, start, close: () => setOpen(false) };
+}
+
 // The GitHub release sources of a storage server (shown to managers on an
-// agent that declares storage_github): add and remove a repository, and
-// download assets of its releases into the catalog.
+// agent that declares storage_github): add and remove a repository, download
+// assets of its releases into the catalog, change its mode, check interval,
+// versions kept and tracked assets, and see its state and a new release.
 export function GitHubSourcesSection({
   t,
   api,
@@ -148,11 +258,11 @@ export function GitHubSourcesSection({
   onImported,
   sleep,
 }: GitHubSourcesSectionProps) {
-  const { sources, error, setError, load } = useGitHubSources(api, serverId, t);
-  // The repository of the download dialog; kept while it closes.
-  const [downloadRepo, setDownloadRepo] = useState('');
-  const [downloadOpen, setDownloadOpen] = useState(false);
+  const { sources, error, setError, load, replace } = useGitHubSources(api, serverId, t);
+  const download = useDownload();
   const [removing, setRemoving] = useState<GitHubSource | null>(null);
+  // The source whose settings are open, as it was when they opened.
+  const [editing, setEditing] = useState<GitHubSource | null>(null);
 
   const add = async (repo: string): Promise<boolean> => {
     try {
@@ -189,10 +299,9 @@ export function GitHubSourcesSection({
         {sources && sources.length > 0 && (
           <SourcesTable
             sources={sources}
-            onDownload={(s) => {
-              setDownloadRepo(s.repo);
-              setDownloadOpen(true);
-            }}
+            onDownload={(s) => download.start(s, '')}
+            onDownloadTag={(s) => download.start(s, s.available_tag)}
+            onSettings={setEditing}
             onRemove={setRemoving}
             t={t}
           />
@@ -200,12 +309,24 @@ export function GitHubSourcesSection({
       </Panel>
       <GitHubImportDialog
         serverId={serverId}
-        repo={downloadRepo}
+        repo={download.repo}
+        initialTag={download.tag}
         status={status}
         packages={packages}
-        open={downloadOpen}
-        onClose={() => setDownloadOpen(false)}
+        open={download.open}
+        onClose={download.close}
         onDone={onImported}
+        t={t}
+        api={api}
+        sleep={sleep}
+      />
+      <GitHubSourceSettingsDialog
+        serverId={serverId}
+        source={editing}
+        status={status}
+        packages={packages}
+        onClose={() => setEditing(null)}
+        onSaved={replace}
         t={t}
         api={api}
         sleep={sleep}

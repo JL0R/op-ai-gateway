@@ -419,6 +419,8 @@ function baseServerListApi(): ServerListApi {
     requestGitHubListing: vi.fn(),
     getGitHubListing: vi.fn(),
     createGitHubImport: vi.fn(),
+    updateGitHubSource: vi.fn(),
+    setStoragePackageExcluded: vi.fn(),
     listStorageJobs: vi.fn(async () => []),
     listServerStorageJobs: vi.fn(async () => []),
     listInstalledPackages: vi.fn(async () => ({

@@ -28,6 +28,7 @@ function pkg(over: Partial<StoragePackage>): StoragePackage {
     gh_repo: '',
     gh_tag: '',
     gh_published_at: null,
+    exclude_from_cleanup: false,
     state: 'ready',
     error: '',
     size_bytes: 2048,

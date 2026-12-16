@@ -45,6 +45,11 @@ const STATE_LABEL: Record<string, MessageKey> = {
   failed: 'storageJobStateFailed',
   cancelled: 'storageJobStateCancelled',
 };
+// Why the gateway created a job by itself (the snapshot's reason).
+const REASON_LABEL: Record<string, MessageKey> = {
+  auto_download: 'storageJobReasonAutoDownload',
+  retention: 'storageJobReasonRetention',
+};
 const PHASE_LABEL: Record<string, MessageKey> = {
   queued: 'storageJobPhaseQueued',
   transferring: 'storageJobPhaseTransferring',
@@ -82,6 +87,28 @@ function packageLabel(job: StorageJob): string {
     }
   }
   return job.package_id;
+}
+
+// The label of the reason the job's snapshot carries (a scheduled GitHub
+// download, a retention delete); empty for a job an operator created.
+function jobReason(job: StorageJob, t: Translation): string {
+  const p = job.package;
+  if (!p || typeof p !== 'object') return '';
+  const reason = (p as { reason?: unknown }).reason;
+  if (typeof reason !== 'string' || reason === '') return '';
+  const key = REASON_LABEL[reason];
+  return key ? t[key] : reason;
+}
+
+// The reason below a job's kind, when it has one.
+function ReasonCaption({ job, t }: Readonly<{ job: StorageJob; t: Translation }>) {
+  const text = jobReason(job, t);
+  if (!text) return null;
+  return (
+    <Typography variant="caption" component="div" color="text.secondary">
+      {text}
+    </Typography>
+  );
 }
 
 // A copy into a WSL distro names it after the package; native adds nothing.
@@ -410,6 +437,7 @@ export function StorageJobsSection({
                       {pr.current_file ? ` · ${pr.current_file}` : ''}
                     </Typography>
                   )}
+                  <ReasonCaption job={j} t={t} />
                   {pr && <WaitReason pr={pr} t={t} />}
                   {canManage && <ScriptLog job={j} t={t} />}
                 </Box>
@@ -438,7 +466,10 @@ export function StorageJobsSection({
               {history.map((j) => (
                 <Fragment key={j.id}>
                   <TableRow>
-                    <TableCell>{label(KIND_LABEL, j.kind, t)}</TableCell>
+                    <TableCell>
+                      {label(KIND_LABEL, j.kind, t)}
+                      <ReasonCaption job={j} t={t} />
+                    </TableCell>
                     <TableCell>
                       {packageLabel(j)}
                       {targetSuffix(j)}

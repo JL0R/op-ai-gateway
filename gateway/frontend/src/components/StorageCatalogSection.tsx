@@ -8,6 +8,7 @@ import {
   Button,
   Checkbox,
   Chip,
+  FormControlLabel,
   Stack,
   Table,
   TableBody,
@@ -79,6 +80,8 @@ export type StorageCatalogSectionProps = Readonly<{
     | 'requestGitHubListing'
     | 'getGitHubListing'
     | 'createGitHubImport'
+    | 'updateGitHubSource'
+    | 'setStoragePackageExcluded'
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
@@ -263,6 +266,7 @@ type PackageRowProps = Readonly<{
   onCopy: (p: StoragePackage) => void;
   onDeps: (p: StoragePackage) => void;
   onDelete: (p: StoragePackage) => void;
+  onExclude: (p: StoragePackage, excluded: boolean) => void;
   t: Translation;
 }>;
 
@@ -301,6 +305,25 @@ function NameCell({
   );
 }
 
+// The clean-up exclusion of a GitHub package (the retention of an auto
+// source removes only GitHub packages), for managers like a delete.
+function ExcludeToggle({ p, onExclude, t }: Pick<PackageRowProps, 'p' | 'onExclude' | 't'>) {
+  const pkgLabel = [p.name, p.version, p.variant].filter((x) => x !== '').join(' ');
+  return (
+    <FormControlLabel
+      control={
+        <Checkbox
+          size="small"
+          checked={p.exclude_from_cleanup}
+          onChange={(e) => onExclude(p, e.target.checked)}
+          slotProps={{ input: { 'aria-label': `${t.storageExcludeFromCleanup} ${pkgLabel}` } }}
+        />
+      }
+      label={<Typography variant="caption">{t.storageExcludeFromCleanup}</Typography>}
+    />
+  );
+}
+
 function RowActions({
   p,
   open,
@@ -310,6 +333,7 @@ function RowActions({
   onCopy,
   onDeps,
   onDelete,
+  onExclude,
   t,
 }: Pick<
   PackageRowProps,
@@ -321,6 +345,7 @@ function RowActions({
   | 'onCopy'
   | 'onDeps'
   | 'onDelete'
+  | 'onExclude'
   | 't'
 >) {
   const hashes = open ? t.storageHideHashes : t.storageShowHashes;
@@ -364,6 +389,7 @@ function RowActions({
           {t.storageDeletePackage}
         </Button>
       )}
+      {canManage && p.source === 'github' && <ExcludeToggle p={p} onExclude={onExclude} t={t} />}
     </Stack>
   );
 }
@@ -417,7 +443,23 @@ function useCatalog(api: StorageCatalogSectionProps['api'], serverId: string, t:
   useEffect(() => {
     void load();
   }, [load]);
-  return { catalog, error, setError, load };
+  // Shows a package as an endpoint answered it. The suggestions are computed
+  // over the whole catalog only, so the row keeps its own.
+  const replacePackage = useCallback(
+    (dto: StoragePackage) =>
+      setCatalog((c) =>
+        c
+          ? {
+              ...c,
+              packages: c.packages.map((p) =>
+                p.id === dto.id ? { ...dto, shared_suggestions: p.shared_suggestions } : p,
+              ),
+            }
+          : c,
+      ),
+    [],
+  );
+  return { catalog, error, setError, load, replacePackage };
 }
 
 // Reload every 2 s while a package is ingesting or deleting; the effect (and
@@ -675,7 +717,7 @@ export function StorageCatalogSection({
   hfSleep,
   pollSleep,
 }: StorageCatalogSectionProps) {
-  const { catalog, error, setError, load } = useCatalog(api, server.id, t);
+  const { catalog, error, setError, load, replacePackage } = useCatalog(api, server.id, t);
   const expanded = useIdList();
   const selected = useIdList();
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -707,6 +749,13 @@ export function StorageCatalogSection({
     const pkg = deleting;
     setDeleting(null);
     if (pkg) void act(() => api.deleteStoragePackage(server.id, pkg.id));
+  };
+  const setExcluded = async (p: StoragePackage, excluded: boolean) => {
+    try {
+      replacePackage(await api.setStoragePackageExcluded(server.id, p.id, excluded));
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    }
   };
   const extractSuggestion = (p: StoragePackage, sharedId: string, files: string[]) =>
     act(() =>
@@ -744,6 +793,7 @@ export function StorageCatalogSection({
       onCopy={setCopying}
       onDeps={setEditingDeps}
       onDelete={setDeleting}
+      onExclude={(pk, excluded) => void setExcluded(pk, excluded)}
       t={t}
     />
   );

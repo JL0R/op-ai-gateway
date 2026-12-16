@@ -81,6 +81,16 @@ describe('storage routes', () => {
     ]);
   });
 
+  it('puts the clean-up exclusion of a package with the documented body', async () => {
+    const fetcher = vi.fn().mockResolvedValue(json({ id: 'p 1', exclude_from_cleanup: true }));
+    const res = await createPortalApi(fetcher).setStoragePackageExcluded('s/1', 'p 1', true);
+    expect(res.exclude_from_cleanup).toBe(true);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/storage-servers/s%2F1/packages/p%201/exclude-from-cleanup');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({ excluded: true });
+  });
+
   it('posts the copy targets, never the legacy target_server_ids', async () => {
     const fetcher = vi.fn().mockResolvedValue(json({ data: [] }));
     await createPortalApi(fetcher).createCopyJobs('s1', 'p1', [
@@ -110,6 +120,12 @@ describe('storage routes', () => {
     expect(await api.listGitHubSources('s/1')).toEqual([{ id: 'x' }]);
     await api.createGitHubSource('s1', { repo: 'ggml-org/llama.cpp' });
     await api.deleteGitHubSource('s1', 'gsr 1');
+    await api.updateGitHubSource('s1', 'gsr 1', {
+      mode: 'auto',
+      check_interval_seconds: 900,
+      keep_versions: 2,
+      tracked: [],
+    });
     await api.requestGitHubListing('s1', { repo: 'ggml-org/llama.cpp' });
     await api.getGitHubListing('s1', 'ghl_1');
     const body = {
@@ -134,12 +150,19 @@ describe('storage routes', () => {
       ['GET', '/api/portal/storage-servers/s%2F1/github/sources'],
       ['POST', '/api/portal/storage-servers/s1/github/sources'],
       ['DELETE', '/api/portal/storage-servers/s1/github/sources/gsr%201'],
+      ['PUT', '/api/portal/storage-servers/s1/github/sources/gsr%201'],
       ['POST', '/api/portal/storage-servers/s1/github/listings'],
       ['GET', '/api/portal/storage-servers/s1/github/listings/ghl_1'],
       ['POST', '/api/portal/storage-servers/s1/github/imports'],
     ]);
     expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ repo: 'ggml-org/llama.cpp' });
-    expect(JSON.parse(fetcher.mock.calls[5][1].body)).toEqual(body);
+    expect(JSON.parse(fetcher.mock.calls[3][1].body)).toEqual({
+      mode: 'auto',
+      check_interval_seconds: 900,
+      keep_versions: 2,
+      tracked: [],
+    });
+    expect(JSON.parse(fetcher.mock.calls[6][1].body)).toEqual(body);
   });
 
   it('cancels a job with POST and reads the 204', async () => {
