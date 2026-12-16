@@ -4,7 +4,9 @@
 package prefill
 
 import (
+	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,5 +61,40 @@ func TestPrefillLogErr(t *testing.T) {
 	}
 	if got := logErr(&statusError{what: "project page", url: "http://127.0.0.1:1/r/<redacted>/pypi/simple/demo/", status: 502}); got != "project page answered 502" {
 		t.Fatalf("logErr(status) = %q", got)
+	}
+}
+
+// A fetch that cannot reach the endpoint logs the redacted URL and the
+// transport class, never the run token.
+func TestFetchFailureLogsRedactedURL(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens there now: the dial is refused
+	r := newRunner(&fakeUV{})
+	logs := logBuffer(r)
+	base := "http://" + addr + "/r/" + token + "/"
+	if _, code := r.fetchDoc(context.Background(), "run-1", base+"pypi/simple/demo/", nil, 0); code == "" {
+		t.Fatal("fetchDoc succeeded")
+	}
+	if _, code := r.fetchArtifact(context.Background(), "run-1", base+"pypi/files/demo.whl", nil); code == "" {
+		t.Fatal("fetchArtifact succeeded")
+	}
+	out := logs.String()
+	for _, msg := range []string{"prefill document fetch failed", "prefill file fetch failed"} {
+		line := ""
+		for l := range strings.SplitSeq(out, "\n") {
+			if strings.Contains(l, msg) {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "/r/<redacted>/") || !strings.Contains(line, "error=") || strings.Contains(line, "unclassified") {
+			t.Errorf("%s: %q", msg, line)
+		}
+	}
+	if strings.Contains(out, token) {
+		t.Fatalf("the run token reached the log:\n%s", out)
 	}
 }

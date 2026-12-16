@@ -13,9 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"op-ai-server-agent/internal/fsx"
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -217,7 +219,26 @@ func upstreamError(err error, host string) error {
 	if errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrUpstream) {
 		return err
 	}
-	return fmt.Errorf("%w: %s: %w", ErrUpstream, host, err)
+	return &upstreamFailure{host: host, err: err}
+}
+
+// upstreamFailure is a transport error of a request to host: an
+// ErrUpstream that also wraps its cause. Its log class is the host and the
+// cause's path-free class (a host is no file path; the URL is not kept).
+type upstreamFailure struct {
+	host string
+	err  error
+}
+
+func (e *upstreamFailure) Error() string {
+	return ErrUpstream.Error() + ": " + e.host + ": " + e.err.Error()
+}
+
+func (e *upstreamFailure) Unwrap() []error { return []error{ErrUpstream, e.err} }
+
+// PathFreeClass is "upstream <host>: <class of the cause>" (fsx.Classed).
+func (e *upstreamFailure) PathFreeClass() string {
+	return "upstream " + e.host + ": " + fsx.PathFree(e.err)
 }
 
 // checkRedirect allows at most maxRedirects hops, each to an https URL on an
@@ -371,3 +392,7 @@ func (e *StatusError) Error() string { return fmt.Sprintf("mirror: upstream answ
 
 // Unwrap makes a StatusError match ErrUpstream.
 func (e *StatusError) Unwrap() error { return ErrUpstream }
+
+// PathFreeClass is the answer's status: "upstream answered <status>"
+// (fsx.Classed).
+func (e *StatusError) PathFreeClass() string { return "upstream answered " + strconv.Itoa(e.Status) }

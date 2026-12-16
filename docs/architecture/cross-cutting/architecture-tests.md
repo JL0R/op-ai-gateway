@@ -90,7 +90,8 @@ and the transfer-document cache (`transfer → cacheseal`); each caller keeps it
 document walk, and `transfer` still never imports `runtime`.
 
 `internal/fsx` is a leaf with an empty entry too: the hardlink counts,
-link-support detection and in-use check that `storage` and `install` share, and
+link-support detection and in-use check that `storage` and `install` share,
+`TransportKind` (the transport class of `storage` and the mirror forwarder) and
 `PathFree`, the path-free text of an error for a log line
 ([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
 Besides `storage` and `install`, `transfer`, `mirror` and `mirror/forward`

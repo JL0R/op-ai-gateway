@@ -5,10 +5,14 @@ package fsx
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,5 +95,84 @@ func TestPathFreeKnownOrder(t *testing.T) {
 	}
 	if got := PathFree(fmt.Errorf("x: %w", context.DeadlineExceeded)); got != context.DeadlineExceeded.Error() {
 		t.Fatalf("deadline: %q", got)
+	}
+}
+
+type codedErr struct {
+	code  string
+	inner error
+}
+
+func (e *codedErr) Error() string     { return e.code + ": " + e.inner.Error() }
+func (e *codedErr) Unwrap() error     { return e.inner }
+func (e *codedErr) ErrorCode() string { return e.code }
+
+// Transport failures keep a fixed, path-free class: the name lookup, TLS,
+// the connection and the operation, never a URL, host or path.
+func TestPathFreeTransportClasses(t *testing.T) {
+	certErr := &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"dns", &url.Error{Op: "Get", URL: "https://gw.example/api/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "gw.example"}}}, "dns lookup failed"},
+		{"tls certificate", &url.Error{Op: "Get", URL: "https://peer.example/v1/x", Err: certErr}, "tls certificate verification failed"},
+		{"x509 hostname", fmt.Errorf("peer: %w", x509.HostnameError{Host: "peer.example", Certificate: &x509.Certificate{}}), "tls certificate verification failed"},
+		{"tls handshake", fmt.Errorf("peer: %w", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), "tls handshake failed"},
+		{"refused", &url.Error{Op: "Get", URL: "http://127.0.0.1:1/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}, syscall.ECONNREFUSED.Error()},
+		{"op without errno", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("weird /srv/x")}, "read failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := PathFree(c.err); got != c.want {
+				t.Fatalf("PathFree(%v) = %q, want %q", c.err, got, c.want)
+			}
+		})
+	}
+}
+
+// TransportKind is the short class storage logs as "kind".
+func TestTransportKind(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&net.DNSError{Name: "x"}, TransportDNS},
+		{&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, TransportTLSCertificate},
+		{tls.RecordHeaderError{}, TransportTLSHandshake},
+		{os.NewSyscallError("connect", syscall.ECONNREFUSED), TransportRefused},
+		{os.NewSyscallError("read", syscall.ECONNRESET), TransportReset},
+		{fmt.Errorf("x: %w", timeoutErr{}), TransportTimeout},
+		{&net.OpError{Op: "write", Err: errors.New("x")}, "write"},
+		{errors.New("plain"), ""},
+	}
+	for _, c := range cases {
+		if got := TransportKind(c.err); got != c.want {
+			t.Errorf("TransportKind(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
+// An error carrying a fixed code (ErrorCode) logs the code, with the
+// path-free class of what it wraps when there is one.
+func TestPathFreeErrorCode(t *testing.T) {
+	inner := &fs.PathError{Op: "open", Path: "/home/u/.config/pip/pip.conf", Err: syscall.EACCES}
+	if got := PathFree(fmt.Errorf("wsl: %w", &codedErr{"copy.io_failed", inner})); got != "copy.io_failed: "+syscall.EACCES.Error() {
+		t.Fatalf("coded with errno = %q", got)
+	}
+	if got := PathFree(&codedErr{"install.helper_unavailable", errors.New("helper /usr/lib/op/install-helper: gone")}); got != "install.helper_unavailable" {
+		t.Fatalf("coded without class = %q", got)
+	}
+}
+
+// errors.Join: the first class found in the tree, never a joined text.
+func TestPathFreeJoin(t *testing.T) {
+	j := errors.Join(errors.New("rename /srv/x/a /srv/x/b"), &os.LinkError{Op: "link", Old: "/srv/a", New: "/srv/b", Err: syscall.EXDEV})
+	if got := PathFree(j); got != syscall.EXDEV.Error() {
+		t.Fatalf("PathFree(join) = %q", got)
+	}
+	if got := PathFree(errors.Join(errors.New("/srv/x"), errors.New("/srv/y"))); got != Unclassified {
+		t.Fatalf("PathFree(join of unknown) = %q", got)
 	}
 }

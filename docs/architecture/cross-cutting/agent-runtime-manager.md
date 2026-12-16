@@ -7741,8 +7741,9 @@ cancelled on-demand verify of a snapshot package stops within one read in its tr
 wire shape changed; what an operator reads in the agent's log did. The log lines of the
 storage role, the transfer document source and the storage mirror (its forwarder and
 prefill included) no longer carry a file path from a file-system error: they name the job
-and the error class (the errno text, a known error's own text or `unclassified error`), and a
-replaced blob by its SHA-256 instead of its path. Job reports keep their codes and messages
+and the error class (the errno text, an error code, an upstream status or transport class such
+as `dns lookup failed`, a known error's own text or `unclassified error`), and a replaced blob by
+its SHA-256 instead of its path. Job reports keep their codes and messages
 ([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The

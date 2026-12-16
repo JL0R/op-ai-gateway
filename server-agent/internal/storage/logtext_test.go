@@ -4,10 +4,15 @@
 package storage
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -70,5 +75,25 @@ func TestLogErrClasses(t *testing.T) {
 	}
 	if got := logErr(fmt.Errorf("blob %s: %w", ".blobs/sha256/aa/aabb", errBlobUnreadable)); got != errBlobUnreadable.Error() {
 		t.Fatalf("logErr(sentinel) = %q", got)
+	}
+}
+
+// transportKind keeps storage's short classes on top of fsx.TransportKind.
+func TestTransportKindKeepsStorageClasses(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, "tls"},
+		{tls.RecordHeaderError{}, "tls"},
+		{&net.DNSError{Name: "huggingface.co"}, "dns"},
+		{os.NewSyscallError("connect", syscall.ECONNREFUSED), "refused"},
+		{&net.OpError{Op: "read", Err: errors.New("x")}, "read"},
+		{errors.New("plain"), "other"},
+	}
+	for _, c := range cases {
+		if got := transportKind(c.err); got != c.want {
+			t.Errorf("transportKind(%v) = %q, want %q", c.err, got, c.want)
+		}
 	}
 }

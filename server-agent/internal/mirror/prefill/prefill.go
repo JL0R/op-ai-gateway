@@ -518,7 +518,7 @@ func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Head
 	}
 	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
-		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "error", logErr(err))
+		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "url", redact(u), "error", logErr(err))
 		return docAnswer{}, codeUpstreamFailed
 	}
 	defer done()
@@ -544,7 +544,7 @@ func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Head
 func (r *Runner) fetchArtifact(ctx context.Context, runID, u string, header http.Header) (holder, code string) {
 	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
-		r.log.Debug("mirror: prefill file fetch failed", "run", runID, "error", logErr(err))
+		r.log.Debug("mirror: prefill file fetch failed", "run", runID, "url", redact(u), "error", logErr(err))
 		return "", codeUpstreamFailed
 	}
 	defer done()

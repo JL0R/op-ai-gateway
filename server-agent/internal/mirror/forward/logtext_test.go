@@ -5,6 +5,8 @@ package forward
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -60,5 +62,37 @@ func TestConfigWriteFailureLogNamesNoPath(t *testing.T) {
 		if strings.Contains(out, bad) {
 			t.Fatalf("the log names %q:\n%s", bad, out)
 		}
+	}
+}
+
+type codedHelperErr struct {
+	code string
+	err  error
+}
+
+func (e *codedHelperErr) Error() string     { return e.code + ": " + e.err.Error() }
+func (e *codedHelperErr) Unwrap() error     { return e.err }
+func (e *codedHelperErr) ErrorCode() string { return e.code }
+
+// A failed WSL mirror-config removal logs the helper error's code (the
+// install package's fixed codes), never the helper's message, which may
+// name paths inside the distro.
+func TestWSLFailureLogsTheCode(t *testing.T) {
+	buf := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	helperErr := &codedHelperErr{code: "copy.io_failed", err: errors.New("mirror-config: open /home/u/.config/pip/pip.conf: read-only file system")}
+	h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, err: helperErr}
+	if wslCleanupDone(context.Background(), h) {
+		t.Fatal("a failed removal counted as done")
+	}
+	out := buf.String()
+	if !strings.Contains(out, `WSL mirror-config remove failed" distro=Ubuntu error=copy.io_failed`) {
+		t.Fatalf("no coded failure line:\n%s", out)
+	}
+	if strings.Contains(out, "/home/u") || strings.Contains(out, "pip.conf") {
+		t.Fatalf("the log names the helper's path:\n%s", out)
 	}
 }

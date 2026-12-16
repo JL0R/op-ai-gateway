@@ -449,11 +449,16 @@ they name the source, the run or the peer and the error class. A store read or w
 names its blob or journal path in its error, and a prefill's temporary tree or a client config
 file names a path below the agent's temporary directory or the user's home, so every error the
 mirror logs (the store side, its adapters, sync, the forwarder and prefill) goes through
-`mirror.PathFree` (the forwarder `fsx.PathFree`): the errno text, the own text of a known
-mirror error (`mirror: upstream failed`, `mirror store: space exhausted`), a tool's exit status,
-an endpoint answer's status, or `unclassified error`. Upstream URLs and hosts are not file paths
-and keep their own fields (redacted where they carry a run token). The rule is Storage Servers'
-([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
+`mirror.PathFree` (the forwarder `fsx.PathFree`): an upstream answer's status (`upstream
+answered 503`), an upstream transport failure's host and class (`upstream <host>: dns lookup
+failed`), a WSL helper error's code, the errno text, the own text of a known mirror error
+(`mirror store: space exhausted`), a TLS, DNS or timeout class, a tool's exit status, a prefill
+endpoint answer's status, or `unclassified error`. Upstream and peer hosts and redacted URLs are
+not file paths and keep their own fields (redacted where they carry a run token). The one
+exception is a failed prefill tool's own stdout and stderr: they are logged at debug level only,
+with the run token removed ([§9](#9-prefill)), and since they are the tool's text, not an error
+the agent formats, they may name paths inside the run's private temporary tree. The rule is
+Storage Servers' ([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)).
 
 ### 3.5 Cache deletes
 
