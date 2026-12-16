@@ -114,7 +114,9 @@ func TestStorageModuleFlagsCacheInvalidatedOnSettingsWrite(t *testing.T) {
 		t.Fatalf("cached read after the write = %+v, %v, want on at once", flags, err)
 	}
 
-	// A failed read is reported and not retained.
+	// A failed read is reported and not retained. The storage policy pass the
+	// write started on its own goroutine reads the store: let it finish first.
+	svc.waitPolicySideEffects()
 	svc.invalidateStorageModuleFlags()
 	store.failing = true
 	if _, err := svc.storageModuleFlagsCached(ctx); err == nil {
