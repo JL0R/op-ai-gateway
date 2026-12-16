@@ -1026,7 +1026,43 @@ func (s *Service) CreateGitHubImport(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return nil, err
 	}
+	s.clearSatisfiedGitHubNotice(context.WithoutCancel(ctx), srv.ID, listing.repo, rel)
 	return s.storageJobDTOs(ctx, jobs), nil
+}
+
+// clearSatisfiedGitHubNotice clears the available_tag of a notify source of
+// repo on serverID that announced rel once rel holds no candidate for any of
+// its tracks any more (every tracked asset of rel is catalogued): the
+// operator imported the noticed release, so the notice does not wait for the
+// next scheduled check. Under ghSourceMu, like every source write; a failure
+// is logged and left to that check.
+func (s *Service) clearSatisfiedGitHubNotice(ctx context.Context, serverID, repo string, rel AgentGitHubReleaseDTO) {
+	s.storage.ghSourceMu.Lock()
+	defer s.storage.ghSourceMu.Unlock()
+	srcs, err := s.routes.GitHubSources(ctx, serverID)
+	if err != nil {
+		slog.Warn("storage github import: reading the sources failed", "server_id", serverID, "err", err)
+		return
+	}
+	var pkgs []routing.StoragePackage
+	for _, src := range srcs {
+		if src.Mode != routing.GitHubModeNotify || src.Repo != repo || src.AvailableTag == "" || src.AvailableTag != rel.Tag {
+			continue
+		}
+		if pkgs == nil {
+			if pkgs, err = s.routes.StoragePackagesByServer(ctx, serverID); err != nil {
+				slog.Warn("storage github import: reading the catalog failed", "server_id", serverID, "err", err)
+				return
+			}
+		}
+		if len(githubTrackCandidates(repo, src.Tracked, []AgentGitHubReleaseDTO{rel}, pkgs)) > 0 {
+			continue
+		}
+		src.AvailableTag = ""
+		if err := s.routes.UpdateGitHubSource(ctx, src); err != nil && !errors.Is(err, routing.ErrGitHubSourceNotFound) {
+			slog.Warn("storage github import: clearing the notice failed", "source_id", src.ID, "err", err)
+		}
+	}
 }
 
 // githubImportGate is the server side of an import's admission: the agent

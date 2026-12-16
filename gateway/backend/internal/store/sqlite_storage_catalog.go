@@ -132,15 +132,37 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 	}
 	rows.Close()
 	routing.SortStoragePackages(out)
+	deps, err := s.storageDepsByServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
 	for i := range out {
 		if out[i].Files, err = s.storagePackageFiles(ctx, out[i].ID); err != nil {
 			return nil, err
 		}
-		if out[i].Deps, err = s.storagePackageDeps(ctx, out[i].ID); err != nil {
-			return nil, err
-		}
+		out[i].Deps = routing.CleanStorageDepIDs(deps[out[i].ID])
 	}
 	return out, nil
+}
+
+// storageDepsByServer reads the dependencies of every package of serverID in
+// one query, by package id (unsorted; nil for a package without any).
+func (s *SQLStore) storageDepsByServer(ctx context.Context, serverID string) (map[string][]string, error) {
+	rows, err := s.query(ctx, `select d.package_id, d.shared_package_id from storage_package_deps d
+		join storage_packages p on p.id = d.package_id where p.server_id = ?`, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("list storage package deps: %w", err)
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var pkgID, sharedID string
+		if err := rows.Scan(&pkgID, &sharedID); err != nil {
+			return nil, fmt.Errorf("scan storage package dep: %w", err)
+		}
+		out[pkgID] = append(out[pkgID], sharedID)
+	}
+	return out, rows.Err()
 }
 
 // SetStoragePackageReady marks the package ready, replaces its file set and
@@ -243,21 +265,6 @@ func (s *SQLStore) StoragePackageDependants(ctx context.Context, sharedID string
 		out = []string{}
 	}
 	return out, err
-}
-
-// AddStoragePackageContent records one content digest of the package; a
-// digest already recorded stays as it is.
-func (s *SQLStore) AddStoragePackageContent(ctx context.Context, packageID, digest string) error {
-	_, err := s.exec(ctx, `insert into storage_package_contents (package_id, digest, created_at) values (?, ?, ?)
-		on conflict (package_id, digest) do nothing`, packageID, digest, time.Now().UTC())
-	if err != nil {
-		// The package is gone (the foreign key refuses the row).
-		if s.dl.isForeignKeyViolation(err) {
-			return routing.ErrStoragePackageNotFound
-		}
-		return fmt.Errorf("add storage package content: %w", err)
-	}
-	return nil
 }
 
 // StoragePackageContentDigests lists the package's content digests, sorted.

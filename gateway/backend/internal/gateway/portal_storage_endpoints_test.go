@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -653,4 +654,21 @@ func TestStorageExtractEndpoint(t *testing.T) {
 		t.Fatalf("error = %+v", errBody.Error)
 	}
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}
+
+// TestInvalidPlatformMessageNamesEveryPlatform pins that the
+// storage.invalid_platform message lists the platform vocabulary itself, so
+// it cannot drift from routing's list.
+func TestInvalidPlatformMessageNamesEveryPlatform(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writePortalStorageError(rec, portal.ErrStorageInvalidPlatform, "storage.failed")
+	body := rec.Body.String()
+	if rec.Code != http.StatusBadRequest || !strings.Contains(body, "storage.invalid_platform") {
+		t.Fatalf("response = %d %s", rec.Code, body)
+	}
+	for _, p := range routing.StoragePlatforms() {
+		if !strings.Contains(body, p) {
+			t.Fatalf("message %s does not name %s", body, p)
+		}
+	}
 }

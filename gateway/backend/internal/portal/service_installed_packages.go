@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -63,19 +64,20 @@ func (s *Service) installedVerifyDeclared(serverID string) bool {
 
 // installedCopyVerdict compares the installed inventory of dst at target with
 // pkg for a target that declares runtime_installed_binaries: a row of that
-// target with the same kind, category, name, version and variant and an equal digest is
-// CopyReasonAlreadyPresent, with a different digest CopyReasonCollision,
-// unless that row was installed from this same catalog package and its digest
-// is one the package had earlier (its content history): that is
-// CopyReasonInstalledEarlier. Otherwise "". An equal row that is a shared package the agent installed
-// only as a dependency is no refusal but keep (true): an explicit copy of it
-// is eligible and keeps it installed (copyVerdict); a row installed on
-// its own wins over it. A row of another target never counts: a package installed
-// natively does not block a copy into a WSL distro, nor the other way round.
-// The verdict reads only the coordinates, the package digest and the target,
-// never the re-verification witness (snapshot digest, verification). A target
-// that does not declare the feature is never judged here (its agent refuses
-// with install.target_exists).
+// target with the same kind, category, name, version and variant and an
+// equal digest is CopyReasonAlreadyPresent, with a different digest
+// CopyReasonCollision, unless that row was installed from this same catalog
+// package and its digest is one the package had earlier (its content
+// history): that is CopyReasonInstalledEarlier. Otherwise "". An equal row
+// that is a shared package the agent installed only as a dependency is no
+// refusal but keep (true): an explicit copy of it is eligible and keeps it
+// installed (copyVerdict); a row installed on its own wins over it. A row of
+// another target never counts: a package installed natively does not block
+// a copy into a WSL distro, nor the other way round. The verdict reads only
+// the coordinates, the package digest and the target, never the
+// re-verification witness (snapshot digest, verification). A target that
+// does not declare the feature is never judged here (its agent refuses with
+// install.target_exists).
 func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer, target string, pkg routing.StoragePackage) (reason string, keep bool, err error) {
 	if !s.installedDeclared(dst.ID) {
 		return "", false, nil
@@ -287,7 +289,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 	}
 	out := InstalledPackagesDTO{Supported: s.installedDeclared(srv.ID), VerifySupported: s.installedVerifyDeclared(srv.ID), Packages: make([]InstalledPackageDTO, 0, len(rows))}
 	out.AllowInstalledBinaries = s.copyTargetView(ctx, srv).caps.AllowInstalledBinaries
-	jobs, err := s.installedJobsOf(ctx, srv.ID)
+	jobs, err := s.installedJobsOf(ctx, srv.ID, len(rows))
 	if err != nil {
 		return InstalledPackagesDTO{}, err
 	}
@@ -344,12 +346,12 @@ type installedJobs struct {
 	deletes, verifies map[string]routing.StorageJob
 }
 
-func (s *Service) installedJobsOf(ctx context.Context, serverID string) (installedJobs, error) {
-	deletes, err := s.installedDeleteJobs(ctx, serverID)
+func (s *Service) installedJobsOf(ctx context.Context, serverID string, packages int) (installedJobs, error) {
+	deletes, err := s.installedDeleteJobs(ctx, serverID, packages)
 	if err != nil {
 		return installedJobs{}, err
 	}
-	verifies, err := s.installedVerifyJobs(ctx, serverID)
+	verifies, err := s.installedVerifyJobs(ctx, serverID, packages)
 	if err != nil {
 		return installedJobs{}, err
 	}
@@ -373,8 +375,8 @@ func (j installedJobs) dtosOf(ctx context.Context, s *Service, installJobID stri
 // installedVerifyJobs maps an install job id to the verify job to show for
 // it: the active one, else the newest one, whatever its outcome. The jobs
 // are read by target and kind, newest first.
-func (s *Service) installedVerifyJobs(ctx context.Context, serverID string) (map[string]routing.StorageJob, error) {
-	jobs, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobInstalledVerify, false, 0)
+func (s *Service) installedVerifyJobs(ctx context.Context, serverID string, packages int) (map[string]routing.StorageJob, error) {
+	jobs, err := s.recentInstalledJobs(ctx, serverID, routing.StorageJobInstalledVerify, packages)
 	if err != nil {
 		return nil, err
 	}
@@ -389,6 +391,31 @@ func (s *Service) installedVerifyJobs(ctx context.Context, serverID string) (map
 		}
 	}
 	return out, nil
+}
+
+// installedJobWindow is how many of a server's newest finished jobs of one
+// installed-job kind the list reads per installed package it shows, plus
+// installedJobWindowMin: storage_jobs is never pruned, and a list poll must
+// not read the whole history. A package whose newest finished job is older
+// than the window shows none (its verification state still shows).
+const (
+	installedJobWindowPerPackage = 4
+	installedJobWindowMin        = 64
+)
+
+// recentInstalledJobs is serverID's active jobs of kind followed by its
+// newest jobs of kind within the window for packages installed packages,
+// each newest first (an active job may appear twice).
+func (s *Service) recentInstalledJobs(ctx context.Context, serverID, kind string, packages int) ([]routing.StorageJob, error) {
+	active, err := s.routes.StorageJobsByTargetKind(ctx, serverID, kind, true, 0)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := s.routes.StorageJobsByTargetKind(ctx, serverID, kind, false, installedJobWindowMin+installedJobWindowPerPackage*packages)
+	if err != nil {
+		return nil, err
+	}
+	return append(active, recent...), nil
 }
 
 // isInstalledJobKind reports whether kind is a job on an installed package
@@ -411,8 +438,8 @@ func installedJobIDOf(job routing.StorageJob) string {
 // installedDeleteJobs maps an install job id to the delete job to show for it:
 // the active one, else the newest one that did not succeed. The jobs are read
 // by target and kind (not from the mixed per-server list), newest first.
-func (s *Service) installedDeleteJobs(ctx context.Context, serverID string) (map[string]routing.StorageJob, error) {
-	jobs, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobInstalledDelete, false, 0)
+func (s *Service) installedDeleteJobs(ctx context.Context, serverID string, packages int) (map[string]routing.StorageJob, error) {
+	jobs, err := s.recentInstalledJobs(ctx, serverID, routing.StorageJobInstalledDelete, packages)
 	if err != nil {
 		return nil, err
 	}
@@ -521,13 +548,8 @@ func (s *Service) createInstalledJobLocked(ctx context.Context, principal auth.T
 			return j, false, nil
 		}
 	}
-	if kind == routing.StorageJobInstalledDelete {
-		if err := s.cancelInstalledVerifiesLocked(ctx, active, srv.ID, installJobID); err != nil {
-			return routing.StorageJob{}, false, err
-		}
-	}
 	raw, err := json.Marshal(StorageJobSnapshot{
-		Kind: row.Kind, Category: row.Category, Name: row.Name, Version: row.Version,
+		Kind: row.Kind, Category: row.Category, Name: row.Name, Version: row.Version, Variant: row.Variant,
 		Files: []StorageSnapshotFile{}, InstallJobID: row.InstallJobID,
 	})
 	if err != nil {
@@ -541,6 +563,14 @@ func (s *Service) createInstalledJobLocked(ctx context.Context, principal auth.T
 	}
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
 		return routing.StorageJob{}, false, err
+	}
+	// The delete exists before a verify is cancelled: a failed insert must
+	// not leave the verify cancelled with no delete. A failed cancel leaves
+	// the verify running; the agent starts the delete once it ends.
+	if kind == routing.StorageJobInstalledDelete {
+		if err := s.cancelInstalledVerifiesLocked(ctx, active, srv.ID, installJobID); err != nil {
+			slog.Warn("installed package delete: cancelling its verify failed", "server_id", srv.ID, "job_id", job.ID, "err", err)
+		}
 	}
 	return job, true, nil
 }

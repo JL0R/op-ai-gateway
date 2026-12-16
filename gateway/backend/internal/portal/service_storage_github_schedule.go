@@ -299,9 +299,15 @@ type ghCheckOutcome struct {
 // newest of those releases as available_tag, auto imports them
 // (autoDownloadGitHub). The source carries an applying mark from the moment
 // its answer was taken (recordGitHubListResult) until the outcome is
-// recorded, so no pass asks again meanwhile.
+// recorded, so no pass asks again meanwhile. An answer that arrives while
+// the storage module is off (or its switch cannot be read) is dropped
+// without an outcome: the scheduler skips storage servers then, and the
+// first pass after the module is back asks again.
 func (s *Service) applyGitHubCheck(ctx context.Context, l ghListing) {
 	defer s.doneGitHubApplying(l.sourceID)
+	if flags, err := s.storageModuleFlagsCached(ctx); err != nil || !flags.Storage {
+		return
+	}
 	src, err := s.githubSourceOf(ctx, l.serverID, l.sourceID)
 	if err != nil {
 		if !errors.Is(err, ErrStorageGitHubSourceNotFound) {

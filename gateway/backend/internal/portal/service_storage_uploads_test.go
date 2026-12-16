@@ -1288,3 +1288,36 @@ func TestHFImportOnAgentWithoutStorageVersions(t *testing.T) {
 		}
 	}
 }
+
+// TestUploadRefusedWhenPathTaken: a package whose descriptor platform
+// changed its key but not its recorded path keeps that path, so an upload
+// of another key that computes the same path is refused at once
+// (storage.package_exists) instead of after the whole archive was sent; a
+// failed package without files there does not block it.
+func TestUploadRefusedWhenPathTaken(t *testing.T) {
+	for _, tc := range []struct {
+		state, code string
+		want        error
+	}{
+		{routing.StoragePackageReady, "", routing.ErrStoragePackageExists},
+		{routing.StoragePackageFailed, StorageErrUploadResultMismatch, routing.ErrStoragePackageExists},
+		{routing.StoragePackageFailed, "copy.io_failed", nil},
+	} {
+		t.Run(tc.state+tc.code, func(t *testing.T) {
+			f := newUploadFixture(t)
+			p := routing.StoragePackage{
+				ID: "spk_r5", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama.cpp", Version: "b6100",
+				Platform: "linux-x86_64", ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceUpload,
+				State: tc.state, Error: tc.code, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+				Files: []routing.StoragePackageFile{{RelPath: "b6100.zip", Size: 1000}},
+			}
+			if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			_, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, binaryUpload())
+			if !errors.Is(err, tc.want) && (tc.want != nil || err != nil) {
+				t.Fatalf("upload over a taken path = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}

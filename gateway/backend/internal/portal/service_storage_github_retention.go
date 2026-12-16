@@ -147,7 +147,9 @@ func (s *Service) NoteInstalledPackagesReported(serverID string, at time.Time) {
 		s.storage.installedMarks = map[string]installedMark{}
 	}
 	m := s.storage.installedMarks[serverID]
-	if at = at.UTC(); at.After(m.reportedAt) {
+	// at keeps its monotonic reading (the ingest's receive time), which
+	// orders it against the copy notes (markNow).
+	if at.After(m.reportedAt) {
 		m.reportedAt = at
 	}
 	m.pruneCopies(m.reportedAt)
@@ -190,27 +192,79 @@ func (s *Service) noteRetentionOutcome(job routing.StorageJob, out storageOutcom
 // keeps its package as installed. Both move installedEpoch on, so a
 // retention run that read the inventories before deletes nothing more
 // (retentionDeleteLocked). A done copy replaces an unsure note of the same
-// job (the agent finished it after all).
+// job (the agent finished it after all); an unsure note never replaces a
+// done one (a cancel that raced the done report).
 func (s *Service) noteInstalledCopy(job routing.StorageJob, unsure bool) {
 	if job.TargetServerID == "" || job.ID == "" {
 		return
 	}
-	now := s.clock().UTC()
+	now := s.markNow(s.clock().UTC())
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
-	s.storage.installedEpoch++
-	if s.storage.installedMarks == nil {
-		s.storage.installedMarks = map[string]installedMark{}
-	}
-	m := s.storage.installedMarks[job.TargetServerID]
-	if m.copies == nil {
-		m.copies = map[string]installedCopy{}
-	}
+	m := s.installedMarkLocked(job.TargetServerID)
 	m.pruneCopies(now)
+	if c, ok := m.copies[job.ID]; ok && unsure && !c.unsure {
+		return
+	}
+	s.storage.installedEpoch++
 	m.copies[job.ID] = installedCopy{
 		doneAt: now, packageID: job.PackageID, target: routing.StorageJobInstallTarget(job.InstallTarget), unsure: unsure,
 	}
 	s.storage.installedMarks[job.TargetServerID] = m
+}
+
+// installedMarkLocked is serverID's installed mark with a copies map, for
+// the caller to change and store back. Call with mu held.
+func (s *Service) installedMarkLocked(serverID string) installedMark {
+	if s.storage.installedMarks == nil {
+		s.storage.installedMarks = map[string]installedMark{}
+	}
+	m := s.storage.installedMarks[serverID]
+	if m.copies == nil {
+		m.copies = map[string]installedCopy{}
+	}
+	return m
+}
+
+// noteGivenUpCopyRunning refreshes the unsure note of a copy the gateway
+// gave up on (cancelled or failed it) while its target still reports it
+// running: the agent may finish it later, so its package stays installed
+// for retention until an inventory stored more than
+// installedCopyReportGrace after the newest such report settles it. A
+// refresh does not move installedEpoch (the agent reports a running job
+// often, and retention would stall); a note an inventory had already
+// settled is noted again and does.
+func (s *Service) noteGivenUpCopyRunning(job routing.StorageJob) {
+	if job.TargetServerID == "" || job.ID == "" {
+		return
+	}
+	now := s.markNow(s.clock().UTC())
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	m := s.installedMarkLocked(job.TargetServerID)
+	m.pruneCopies(now)
+	c, ok := m.copies[job.ID]
+	if ok && !c.unsure {
+		return // reported done meanwhile
+	}
+	if !ok {
+		s.storage.installedEpoch++
+	}
+	m.copies[job.ID] = installedCopy{
+		doneAt: now, packageID: job.PackageID, target: routing.StorageJobInstallTarget(job.InstallTarget), unsure: true,
+	}
+	s.storage.installedMarks[job.TargetServerID] = m
+}
+
+// markNow is the time retention's installed marks are taken at: the
+// monotonic clock under the default service clock, so a wall-clock step on
+// the gateway host never makes an older inventory settle a newer copy or
+// keep a future-dated mark trusted; fallback (the injected clock) in tests.
+func (s *Service) markNow(fallback time.Time) time.Time {
+	if s.monotonicMarks {
+		return time.Now()
+	}
+	return fallback
 }
 
 // noteCopyGivenUp notes a running copy the gateway is about to cancel or
@@ -541,6 +595,7 @@ func (s *Service) trustedInstalledMark(serverID string, now time.Time) (installe
 	}
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
+	now = s.markNow(now)
 	m, known := s.storage.installedMarks[serverID]
 	if !known || m.reportedAt.IsZero() || now.Sub(m.reportedAt) > installedInventoryMaxAge {
 		return installedMark{}, false
@@ -664,9 +719,8 @@ func githubRetentionBuilds(src routing.GitHubSource, pkgs []routing.StoragePacka
 }
 
 // githubTrackSurplus is, per track of src's packages that are not shared and
-// are counted (retentionCounted), every package past the newest
-// keep_versions (by gh_published_at, a missing one the oldest, ties by the
-// larger tag), by id.
+// are counted (retentionCounted), the packages past what the track keeps
+// (trackSurplus), by id.
 func githubTrackSurplus(src routing.GitHubSource, pkgs []routing.StoragePackage) map[string]routing.StoragePackage {
 	tracks := map[retentionTrack][]routing.StoragePackage{}
 	for _, p := range pkgs {
@@ -677,12 +731,32 @@ func githubTrackSurplus(src routing.GitHubSource, pkgs []routing.StoragePackage)
 	}
 	surplus := map[string]routing.StoragePackage{}
 	for _, list := range tracks {
-		slices.SortFunc(list, newestGitHubPackageFirst)
-		for _, p := range list[min(src.KeepVersions, len(list)):] {
+		for _, p := range trackSurplus(list, src.KeepVersions) {
 			surplus[p.ID] = p
 		}
 	}
 	return surplus
+}
+
+// trackSurplus is the surplus of one track's packages, ranked newest first
+// (by gh_published_at, a missing one the oldest, ties by the larger tag):
+// only ready packages fill the keep slots, so a missing one never leaves the
+// track without a usable package. Every ready package past the newest keep
+// goes, and a missing one only once it is older than the oldest ready
+// package kept (with fewer ready packages than keep, none goes).
+func trackSurplus(list []routing.StoragePackage, keep int) []routing.StoragePackage {
+	slices.SortFunc(list, newestGitHubPackageFirst)
+	var out []routing.StoragePackage
+	kept := 0
+	for _, p := range list {
+		switch {
+		case p.State == routing.StoragePackageReady && kept < keep:
+			kept++
+		case p.State == routing.StoragePackageReady || kept >= keep:
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // newestGitHubPackageFirst orders packages newest release first.

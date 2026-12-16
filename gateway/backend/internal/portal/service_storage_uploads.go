@@ -458,15 +458,57 @@ func (s *Service) insertStorageIngestLocked(ctx context.Context, pkg routing.Sto
 	return nil
 }
 
+// binaryPathTaken refuses a binary whose archive path a catalogued binary of
+// another key records: a descriptor platform changes a package's key but not
+// its path, so the key check alone would let the upload run and fail only on
+// the agent (storage.package_path_exists). Same name and sharedness, a
+// recorded file at one of pkg's paths: deleting gives ErrStoragePackageBusy,
+// a failed package whose files are not on disk does not count, anything
+// else is routing.ErrStoragePackageExists. A model's file paths are relative
+// to its version's directory and never collide this way.
+func binaryPathTaken(pkgs []routing.StoragePackage, pkg routing.StoragePackage) error {
+	if pkg.Kind != routing.StorageKindBinary {
+		return nil
+	}
+	paths := make(map[string]struct{}, len(pkg.Files))
+	for _, f := range pkg.Files {
+		paths[f.RelPath] = struct{}{}
+	}
+	for _, p := range pkgs {
+		if p.Kind != pkg.Kind || p.Name != pkg.Name || p.Shared != pkg.Shared || storagePackageKeyEqual(p, pkg) ||
+			!slices.ContainsFunc(p.Files, func(f routing.StoragePackageFile) bool { _, ok := paths[f.RelPath]; return ok }) {
+			continue
+		}
+		switch {
+		case p.State == routing.StoragePackageDeleting:
+			return ErrStoragePackageBusy
+		case p.State == routing.StoragePackageFailed && !storagePackageFilesOnDisk(p):
+			continue
+		}
+		return routing.ErrStoragePackageExists
+	}
+	return nil
+}
+
+// storagePackageKeyEqual reports whether a and b have the same full key
+// (kind, category, name, version, variant, platform).
+func storagePackageKeyEqual(a, b routing.StoragePackage) bool {
+	return a.Kind == b.Kind && a.Category == b.Category && a.Name == b.Name && a.Version == b.Version &&
+		a.Variant == b.Variant && a.Platform == b.Platform
+}
+
 // replaceableFailedPackage checks pkgs for a package of pkg's full key (kind,
 // category, name, version, variant, platform): none gives
 // "", a failed one whose files are not on disk and that has no active job gives
-// its id (it is replaced), anything else refuses the new one.
+// its id (it is replaced), anything else refuses the new one. A binary of
+// another key at pkg's archive path refuses it too (binaryPathTaken).
 func (s *Service) replaceableFailedPackage(ctx context.Context, pkgs []routing.StoragePackage, pkg routing.StoragePackage) (string, error) {
+	if err := binaryPathTaken(pkgs, pkg); err != nil {
+		return "", err
+	}
 	var replaced string
 	for _, p := range pkgs {
-		if p.Kind != pkg.Kind || p.Category != pkg.Category || p.Name != pkg.Name || p.Version != pkg.Version ||
-			p.Variant != pkg.Variant || p.Platform != pkg.Platform {
+		if !storagePackageKeyEqual(p, pkg) {
 			continue
 		}
 		switch {
@@ -664,6 +706,23 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 	return s.recordIngestOutcome(ctx, job, out, StorageErrHFResultMismatch)
 }
 
+// judgeIngestRejection judges a done ingest outcome before any lock: files
+// that do not match the job fail it with mismatchCode, a descriptor that does
+// not validate with StorageErrDescriptorInvalid. It returns the outcome to
+// record, the reject code and whether the result was rejected (out unchanged
+// and mismatchCode when not).
+func judgeIngestRejection(job routing.StorageJob, out storageOutcome, mismatchCode string) (storageOutcome, string, bool) {
+	if msg := ingestResultMismatch(job, out.Result); msg != "" {
+		slog.Warn("storage ingest: reported files do not match the job", "job_id", job.ID, "kind", job.Kind, "reason", msg)
+		return storageOutcome{State: routing.StorageJobFailed, ErrorCode: mismatchCode, ErrorMessage: msg}, mismatchCode, true
+	}
+	if ingestDescriptorInvalid(job, out.Result) {
+		slog.Warn("storage ingest: the reported descriptor does not validate", "job_id", job.ID, "kind", job.Kind)
+		return storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrDescriptorInvalid, ErrorMessage: "op-package.json is malformed or does not match the archive"}, StorageErrDescriptorInvalid, true
+	}
+	return out, mismatchCode, false
+}
+
 // recordIngestOutcome settles an upload or import job. A done outcome is
 // checked against the job's snapshot (defence in depth: the agent already
 // verified it): exactly the snapshot's files with their sizes, a
@@ -685,19 +744,10 @@ func (s *Service) recordHFImportOutcome(ctx context.Context, job routing.Storage
 // released.
 func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome, mismatchCode string) error {
 	agentDone := out.State == routing.StorageJobDone
-	rejected := false
 	rejectCode := mismatchCode
+	rejected := false
 	if agentDone {
-		if msg := ingestResultMismatch(job, out.Result); msg != "" {
-			slog.Warn("storage ingest: reported files do not match the job", "job_id", job.ID, "kind", job.Kind, "reason", msg)
-			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: mismatchCode, ErrorMessage: msg}
-			rejected = true
-		} else if ingestDescriptorInvalid(job, out.Result) {
-			slog.Warn("storage ingest: the reported descriptor does not validate", "job_id", job.ID, "kind", job.Kind)
-			rejectCode = StorageErrDescriptorInvalid
-			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: rejectCode, ErrorMessage: "op-package.json is malformed or does not match the archive"}
-			rejected = true
-		}
+		out, rejectCode, rejected = judgeIngestRejection(job, out, mismatchCode)
 	}
 	s.storage.catalogMu.Lock()
 	// The caller read the job running, but a cancel or the sweeper may have

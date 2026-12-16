@@ -120,7 +120,19 @@ func sanitizeInstalledPackages(in []agentInstalledPackage, serverID string, now 
 	return out, true
 }
 
+// validInstalledPackage reports whether p is an entry the inventory keeps:
+// well-formed coordinates (validInstalledCoords) and a well-formed witness
+// (validInstalledWitness).
 func validInstalledPackage(p agentInstalledPackage) bool {
+	return validInstalledCoords(p) && validInstalledWitness(p)
+}
+
+// validInstalledCoords reports whether p's identity is well-formed: a safe
+// job id and name, an optional safe package id and version, a variant that is
+// empty or a safe segment other than the reserved "_" (on a model only under
+// a version, as the agent's paths require), an optional valid category and a
+// known kind.
+func validInstalledCoords(p agentInstalledPackage) bool {
 	if !routing.ValidStorageSegment(p.JobID) || !routing.ValidStorageSegment(p.Name) {
 		return false
 	}
@@ -130,15 +142,26 @@ func validInstalledPackage(p agentInstalledPackage) bool {
 	if p.Version != "" && !routing.ValidStorageSegment(p.Version) {
 		return false
 	}
-	if p.Variant != "" && !routing.ValidStorageSegment(p.Variant) {
+	if p.Variant != "" && (p.Variant == "_" || !routing.ValidStorageSegment(p.Variant)) {
 		return false
 	}
 	if p.Category != "" && !routing.ValidStorageCategory(p.Category) {
 		return false
 	}
-	if p.Kind != routing.StorageKindBinary && p.Kind != routing.StorageKindModel {
-		return false
+	switch p.Kind {
+	case routing.StorageKindBinary:
+		return true
+	case routing.StorageKindModel:
+		return p.Variant == "" || p.Version != ""
 	}
+	return false
+}
+
+// validInstalledWitness reports whether what p reports about its content is
+// well-formed: 64-hex digests, a verification result from the allowlist with
+// its time, a known install target with valid shared-package fields, and an
+// absolute path of that target.
+func validInstalledWitness(p agentInstalledPackage) bool {
 	if !installedHexDigest(p.Digest) || (p.SnapshotDigest != "" && !installedHexDigest(p.SnapshotDigest)) {
 		return false
 	}
@@ -232,9 +255,12 @@ func absoluteReportedPath(p, target string) bool {
 // store failure or an oversized list is logged and never rejects the sample.
 // A stored inventory is noted with the portal (its time decides whether the
 // retention of GitHub sources may trust it). The replace and the note run
-// under the server's installedWrite lock, and a report taken before the newest
-// stored one is dropped: otherwise older rows could land behind a newer report
-// time and retention would trust an inventory that misses a package.
+// under the server's installedWrite lock, and a report received before the
+// newest stored one is dropped: otherwise older rows could land behind a
+// newer report time and retention would trust an inventory that misses a
+// package. now is the receive time with its monotonic reading, so the order
+// survives a wall-clock step; it holds within one gateway process (the
+// marks are not persisted).
 func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string, reported *[]agentInstalledPackage, now time.Time) {
 	if reported == nil || s.Routes == nil {
 		return
@@ -262,8 +288,9 @@ func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string
 	}
 }
 
-// installedWrite is one AI server's inventory write lock and the report time
-// of its newest stored inventory (zero before the first in this process).
+// installedWrite is one AI server's inventory write lock and the receive
+// time (with its monotonic reading) of its newest stored inventory (zero
+// before the first in this process).
 type installedWrite struct {
 	mu sync.Mutex
 	at time.Time

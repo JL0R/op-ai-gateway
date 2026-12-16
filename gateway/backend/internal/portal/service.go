@@ -1073,8 +1073,11 @@ type Service struct {
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
 	benchmarkReserved func(serverID string) bool
 	clock             func() time.Time
-	secretGenerator   func() (string, error)
-	idGenerator       func() string
+	// monotonicMarks makes retention's installed marks use the monotonic
+	// clock (markNow): set when no clock was injected.
+	monotonicMarks  bool
+	secretGenerator func() (string, error)
+	idGenerator     func() string
 	// themes is the loaded external-theme registry (see ServiceDeps.Themes).
 	// Always non-nil after NewService -- a nil deps.Themes is defaulted to an
 	// empty *theme.Registry so every reader can call its methods unguarded.
@@ -1146,6 +1149,7 @@ func (s *Service) waitNetbirdResolve() { s.netbird.resolveWG.Wait() }
 
 func NewService(deps ServiceDeps) *Service {
 	clock := deps.Clock
+	monotonicMarks := clock == nil
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -1255,6 +1259,7 @@ func NewService(deps ServiceDeps) *Service {
 		settingsVolatile:            deps.SettingsVolatile,
 		runtimeChanged:              deps.OnRuntimeConfigChanged,
 		clock:                       clock,
+		monotonicMarks:              monotonicMarks,
 		secretGenerator:             secretGenerator,
 		idGenerator:                 idGenerator,
 		themes:                      themes,

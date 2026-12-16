@@ -35,12 +35,17 @@ const (
 
 // storageErrFilesOnDisk reports whether a failed package with this error may
 // still have files on the storage disk: a rejected upload or import (its
-// result did not match) or an ingest the agent finished after its cancel (a
-// late done). Such a package is
-// never removed or replaced without a delete through the agent.
+// result did not match, or its reported platform collided with another
+// package), an ingest the agent finished after its cancel (a late done) or a
+// rejected extract result. Such a package is never removed or replaced
+// without a delete through the agent. archive.descriptor_invalid is not one:
+// the agent also reports it for an archive it refused before installing
+// anything, and a gateway-side descriptor rejection whose clean-up delete
+// failed is the one case it misses.
 func storageErrFilesOnDisk(code string) bool {
 	switch code {
-	case StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled, StorageErrExtractResultInvalid:
+	case StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrGitHubResultMismatch,
+		StorageErrPlatformConflict, StorageErrJobCancelledInstalled, StorageErrExtractResultInvalid:
 		return true
 	}
 	return false

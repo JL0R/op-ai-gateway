@@ -10,6 +10,7 @@ import (
 	"maps"
 	"op-ai-gateway/internal/routing"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1041,5 +1042,99 @@ func TestInstalledMarksPrunedWithServer(t *testing.T) {
 	f.e.svc.storage.mu.Unlock()
 	if gone || !kept {
 		t.Fatalf("marks after a pass: removed server kept %v, live server kept %v", gone, kept)
+	}
+}
+
+// TestRetentionGivenUpCopyStillReportedKeepsPackage: a copy the gateway gave
+// up on that its target still reports as running keeps its package as
+// installed for an installedCopyReportGrace after each such report, so an
+// inventory stored after the give-up's grace but before the agent finished
+// does not settle it.
+func TestRetentionGivenUpCopyStillReportedKeepsPackage(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	f.runningCopy(t, "sjb_copy", "c1")
+	if err := f.e.svc.CancelStorageJob(f.e.ctx, f.owner, "sjb_copy"); err != nil {
+		t.Fatal(err)
+	}
+	at := f.e.now.Add(time.Minute)
+	f.e.svc.clock = func() time.Time { return at }
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: "sjb_copy", Phase: "transferring"}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.installedJobs(t, f.ai.ID, at.Add(time.Second))
+	f.retain(t, src.ID)
+	if _, ok := f.deleteJobs(t)["c1"]; ok {
+		t.Fatal("retention deleted the package of a given-up copy its agent still runs")
+	}
+	f.installedJobs(t, f.ai.ID, at.Add(installedCopyReportGrace+time.Second))
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+}
+
+// TestCancelAfterDoneKeepsDoneNote: an operator's cancel that races the
+// target's done report never turns the done note into an unsure one.
+func TestCancelAfterDoneKeepsDoneNote(t *testing.T) {
+	f, _ := newRetentionFixture(t, 1)
+	job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, TargetServerID: f.ai.ID, PackageID: "c1"}
+	f.e.svc.noteInstalledCopy(job, false)
+	f.e.svc.noteCopyGivenUp(job)
+	if c := f.e.svc.storage.installedMarks[f.ai.ID].copies["sjb_copy"]; c.unsure {
+		t.Fatalf("note after a cancel racing done = %+v, want the done note", c)
+	}
+}
+
+// TestInstalledMarksUseMonotonicClock: without an injected clock the
+// retention marks carry a monotonic reading, so a wall-clock step on the
+// gateway host never reorders an inventory against a copy note; an injected
+// clock is used as is.
+func TestInstalledMarksUseMonotonicClock(t *testing.T) {
+	svc := NewService(ServiceDeps{Routes: routing.NewMemoryStore()})
+	job := routing.StorageJob{ID: "sjb_copy", Kind: routing.StorageJobCopy, TargetServerID: "srv_ai", PackageID: "c1"}
+	svc.noteInstalledCopy(job, false)
+	if c := svc.storage.installedMarks["srv_ai"].copies["sjb_copy"]; !strings.Contains(c.doneAt.String(), " m=") {
+		t.Fatalf("copy note time %v has no monotonic reading", c.doneAt)
+	}
+	fixed := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	svc = NewService(ServiceDeps{Routes: routing.NewMemoryStore(), Clock: func() time.Time { return fixed }})
+	svc.noteInstalledCopy(job, false)
+	if c := svc.storage.installedMarks["srv_ai"].copies["sjb_copy"]; !c.doneAt.Equal(fixed) {
+		t.Fatalf("copy note time %v, want the injected %v", c.doneAt, fixed)
+	}
+}
+
+// TestRetentionMissingFillsNoKeepSlot: a missing package never fills a keep
+// slot (its track would be left without a usable package), and is surplus
+// only once it is older than the oldest ready package kept.
+func TestRetentionMissingFillsNoKeepSlot(t *testing.T) {
+	src := routing.GitHubSource{Repo: ghRepo, KeepVersions: 1}
+	pkg := func(id, state string, h int) routing.StoragePackage {
+		pub := ghDay(h)
+		return routing.StoragePackage{
+			ID: id, Kind: routing.StorageKindBinary, Name: "llama", Version: "b" + id, Variant: trackCUDA.Variant, Platform: trackCUDA.Platform,
+			Source: routing.StorageSourceGitHub, GHRepo: ghRepo, GHTag: "b" + id, GHPublishedAt: &pub, State: state,
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		pkgs []routing.StoragePackage
+		want []string
+	}{
+		{"newest missing keeps the older ready", []routing.StoragePackage{
+			pkg("m3", routing.StoragePackageMissing, 3), pkg("r2", routing.StoragePackageReady, 2), pkg("r1", routing.StoragePackageReady, 1),
+		}, []string{"r1"}},
+		{"missing older than the kept ready goes", []routing.StoragePackage{
+			pkg("r3", routing.StoragePackageReady, 3), pkg("m2", routing.StoragePackageMissing, 2), pkg("r1", routing.StoragePackageReady, 1),
+		}, []string{"m2", "r1"}},
+		{"no ready package: nothing goes", []routing.StoragePackage{
+			pkg("m2", routing.StoragePackageMissing, 2), pkg("m1", routing.StoragePackageMissing, 1),
+		}, nil},
+	} {
+		got := slices.Sorted(maps.Keys(githubTrackSurplus(src, tc.pkgs)))
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: surplus = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

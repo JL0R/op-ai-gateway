@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
@@ -611,6 +612,20 @@ func TestInstalledPackagesShowSharedFields(t *testing.T) {
 	}
 }
 
+// recordEarlier gives pkg the content history of a package that held
+// earlier and then its current files: it is made ready with each in turn
+// (SetStoragePackageReady records every content digest).
+func (f copyFixture) recordEarlier(t *testing.T, pkg routing.StoragePackage, earlier []routing.StoragePackageFile) {
+	t.Helper()
+	for _, files := range [][]routing.StoragePackageFile{earlier, pkg.Files} {
+		if err := f.e.routes.SetStoragePackageReady(f.e.ctx, pkg.ID, routing.StoragePackageContent{
+			Files: files, EntriesJSON: pkg.EntriesJSON, DescriptorJSON: pkg.DescriptorJSON, Platform: pkg.Platform, SizeBytes: pkg.SizeBytes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestInstalledEarlierContentIsNotCollision: a copy installed from a content
 // the same catalog package had earlier (its digest is in the history) is not
 // a collision; another package's digest at the same coordinates still is.
@@ -642,9 +657,7 @@ func TestInstalledEarlierContentIsNotCollision(t *testing.T) {
 	if r := verdict(); r != CopyReasonCollision {
 		t.Fatalf("no history yet: %q, want collision", r)
 	}
-	if err := f.e.routes.AddStoragePackageContent(ctx, "spk_hist", catalogPackageDigest(earlier)); err != nil {
-		t.Fatal(err)
-	}
+	f.recordEarlier(t, now, earlier)
 	if r := verdict(); r != CopyReasonInstalledEarlier {
 		t.Fatalf("in history: %q, want installed_earlier", r)
 	}
@@ -676,9 +689,7 @@ func TestInstalledEarlierWithForeignCollisionIsCollision(t *testing.T) {
 	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.e.routes.AddStoragePackageContent(ctx, cur.ID, catalogPackageDigest(earlier)); err != nil {
-		t.Fatal(err)
-	}
+	f.recordEarlier(t, cur, earlier)
 	row := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
 		r := f.installed(job, "mix", catalogPackageDigest(files))
 		r.PackageID, r.Version = pkgID, "1"
@@ -709,11 +720,7 @@ func TestInstalledPackagesFlagEarlierContent(t *testing.T) {
 	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{catalogPackageDigest(earlier), catalogPackageDigest(cur.Files)} {
-		if err := f.e.routes.AddStoragePackageContent(ctx, cur.ID, d); err != nil {
-			t.Fatal(err)
-		}
-	}
+	f.recordEarlier(t, cur, earlier)
 	mk := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
 		r := f.installed(job, "n-"+job, catalogPackageDigest(files))
 		r.PackageID = pkgID
@@ -757,9 +764,7 @@ func TestInstalledOtherPackagesEarlierContentIsCollision(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.e.routes.AddStoragePackageContent(ctx, "spk_b", catalogPackageDigest(earlierB)); err != nil {
-		t.Fatal(err)
-	}
+	f.recordEarlier(t, b, earlierB)
 	r := f.installed("sjb_b", "twin", catalogPackageDigest(earlierB))
 	r.PackageID, r.Version = "spk_b", "1"
 	f.setInstalled(r)
@@ -973,5 +978,94 @@ func TestDeleteInstalledPackageCancelsVerify(t *testing.T) {
 	}
 	if again, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err != nil || again.ID != del.ID {
 		t.Fatalf("repeat delete = %+v, %v", again, err)
+	}
+}
+
+// TestDeleteInstalledInsertFailureKeepsVerify: a delete whose job cannot be
+// created leaves a running verify of the package running (the delete job is
+// created before the verify is cancelled).
+func TestDeleteInstalledInsertFailureKeepsVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.routes = &flakyStore{Store: f.e.routes, failCreateJob: true}
+	if _, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err == nil {
+		t.Fatal("delete with a failing insert succeeded")
+	}
+	if got, err := f.e.routes.StorageJob(ctx, verify.ID); err != nil || got.State != routing.StorageJobRunning {
+		t.Fatalf("verify after a failed delete = %+v, %v; want running", got, err)
+	}
+}
+
+// TestInstalledJobSnapshotCarriesVariant: the delete and verify jobs of an
+// installed package name its variant, so the jobs view can tell two variants
+// of one name apart.
+func TestInstalledJobSnapshotCarriesVariant(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	row := f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64))
+	row.Version, row.Variant = "1", "q4"
+	f.setInstalled(row)
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{verify.ID, del.ID} {
+		j, err := f.e.routes.StorageJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, ok := parseStorageSnapshot(j)
+		if !ok || snap.Variant != "q4" || snap.Version != "1" {
+			t.Fatalf("snapshot of %s = %+v", j.Kind, snap)
+		}
+	}
+}
+
+// targetKindLimits records the reads of jobs by target and kind.
+type targetKindLimits struct {
+	routing.Store
+	unbounded int
+}
+
+func (s *targetKindLimits) StorageJobsByTargetKind(ctx context.Context, serverID, kind string, active bool, limit int) ([]routing.StorageJob, error) {
+	if !active && limit == 0 {
+		s.unbounded++
+	}
+	return s.Store.StorageJobsByTargetKind(ctx, serverID, kind, active, limit)
+}
+
+// TestInstalledListReadsBoundedJobHistory: a list poll reads the active
+// delete and verify jobs and a bounded window of finished ones, never the
+// whole job history, and still shows the running and the newest finished
+// job of a package.
+func TestInstalledListReadsBoundedJobHistory(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	first, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: first.ID, Phase: "done"}}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &targetKindLimits{Store: f.e.routes}
+	svc.routes = rec
+	list, err := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.unbounded != 0 {
+		t.Fatalf("%d unbounded job history reads", rec.unbounded)
+	}
+	if v := list.Packages[0].VerifyJob; v == nil || v.ID != first.ID || v.State != routing.StorageJobDone {
+		t.Fatalf("verify shown = %+v", v)
 	}
 }

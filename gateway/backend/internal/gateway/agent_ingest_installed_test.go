@@ -147,6 +147,9 @@ func TestIngestInstalledPackagesDropsInvalidEntries(t *testing.T) {
 		delete(m, "installed_at")
 	})
 	add(func(m map[string]any) { m["job_id"] = "sjb_big"; m["files"] = int64(1) << 40 })
+	// The reserved variant "_", and a model variant without a version.
+	add(func(m map[string]any) { m["job_id"] = "sjb_us"; m["version"] = "v1"; m["variant"] = "_" })
+	add(func(m map[string]any) { m["job_id"] = "sjb_nv"; m["variant"] = "q4" })
 	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join(list, ",")+`]`)
 	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_big,sjb_neg,sjb_ok,sjb_unc,sjb_win" {
 		t.Fatalf("kept = %s, want only the valid entries", got)
@@ -458,5 +461,27 @@ func TestInstalledPackagesWritesSerialized(t *testing.T) {
 				t.Fatalf("notes = %v, want %v", got, tc.wantNotes)
 			}
 		})
+	}
+}
+
+// TestInstalledPackagesOrderedByMonotonicReceipt pins that a sample's
+// inventory write is ordered and noted by a receive time that keeps its
+// monotonic reading: a wall-clock step on the gateway host must not drop
+// every later inventory as older, nor let the portal's retention marks
+// compare it by wall time.
+func TestInstalledPackagesOrderedByMonotonicReceipt(t *testing.T) {
+	srv := NewTestServer()
+	rec := &installedTimeRecorder{API: srv.Portal}
+	srv.Portal = rec
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+installedEntry("sjb_a", "llama")+`]`)
+	got := rec.noted()
+	if len(got) != 1 || !strings.Contains(got[0].String(), " m=") {
+		t.Fatalf("noted receive times = %v, want one with a monotonic reading", got)
+	}
+	w := srv.lockInstalledWrite(transfersServerID)
+	at := w.at
+	w.mu.Unlock()
+	if !strings.Contains(at.String(), " m=") {
+		t.Fatalf("stored write time %v has no monotonic reading", at)
 	}
 }

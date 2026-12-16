@@ -793,7 +793,10 @@ func TestLateDoneAfterCancelRemovesFiles(t *testing.T) {
 // returns to failed with its error when the agent's delete fails, not to
 // missing.
 func TestOrphanedMismatchDeleteFailureRestoresFailed(t *testing.T) {
-	for _, code := range []string{StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled} {
+	for _, code := range []string{
+		StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled,
+		StorageErrGitHubResultMismatch, StorageErrPlatformConflict,
+	} {
 		t.Run(code, func(t *testing.T) {
 			f := newUploadFixture(t)
 			svc, ctx := f.e.svc, f.e.ctx

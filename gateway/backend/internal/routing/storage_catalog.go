@@ -126,6 +126,12 @@ func ValidStorageRelPath(p string) bool {
 // agent's pkgfmt platforms.
 var storagePlatforms = []string{"linux-x86_64", "linux-aarch64", "darwin-arm64", "windows-x86_64"}
 
+// StoragePlatforms returns the platforms a binary package may carry, in
+// their fixed order (a copy the caller may keep).
+func StoragePlatforms() []string {
+	return slices.Clone(storagePlatforms)
+}
+
 // ValidStoragePlatform reports whether s is one of the four known platforms
 // (the same set as the storage agent's pkgfmt.ValidPlatform). The empty
 // string is not a platform; callers allow it where a platform is optional.
@@ -344,10 +350,6 @@ type StorageCatalogStore interface {
 	// StoragePackageDependants lists, sorted, the ids of the packages that
 	// depend on sharedID.
 	StoragePackageDependants(ctx context.Context, sharedID string) ([]string, error)
-	// AddStoragePackageContent records digest (StoragePackageDigest) as a
-	// content the package had; recording one again changes nothing. An unknown
-	// package is ErrStoragePackageNotFound.
-	AddStoragePackageContent(ctx context.Context, packageID, digest string) error
 	// StoragePackageContentDigests lists, sorted, every content digest the
 	// package ever had (the current one included once recorded); empty for a
 	// package without any.

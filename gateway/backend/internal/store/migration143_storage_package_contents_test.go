@@ -5,7 +5,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"slices"
@@ -52,8 +51,8 @@ func TestMigration143BackfillsCurrentDigest(t *testing.T) {
 }
 
 // TestConformanceStoragePackageContents pins the content history on every
-// routing store: digests are kept once each, sorted, per package; an unknown
-// package is refused; deleting the package drops its history.
+// routing store: a fresh package has none, and deleting the package drops
+// it (SetStoragePackageReady records the digests, pinned below).
 func TestConformanceStoragePackageContents(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
@@ -65,16 +64,12 @@ func TestConformanceStoragePackageContents(t *testing.T) {
 		if got, err := s.StoragePackageContentDigests(ctx, "pkg_ct"); err != nil || len(got) != 0 {
 			t.Fatalf("fresh = %v, %v", got, err)
 		}
-		for _, d := range []string{"bb", "aa", "bb"} {
-			if err := s.AddStoragePackageContent(ctx, "pkg_ct", d); err != nil {
-				t.Fatalf("add %s: %v", d, err)
-			}
+		files := []routing.StoragePackageFile{{RelPath: "a.gguf", Size: 1, SHA256: "aa"}}
+		if err := s.SetStoragePackageReady(ctx, "pkg_ct", routing.StoragePackageContent{Files: files}); err != nil {
+			t.Fatal(err)
 		}
-		if got, err := s.StoragePackageContentDigests(ctx, "pkg_ct"); err != nil || !reflect.DeepEqual(got, []string{"aa", "bb"}) {
-			t.Fatalf("digests = %v, %v", got, err)
-		}
-		if err := s.AddStoragePackageContent(ctx, "pkg_nope", "aa"); !errors.Is(err, routing.ErrStoragePackageNotFound) {
-			t.Fatalf("unknown package = %v", err)
+		if got, err := s.StoragePackageContentDigests(ctx, "pkg_ct"); err != nil || len(got) != 1 {
+			t.Fatalf("after ready = %v, %v", got, err)
 		}
 		if err := s.DeleteStoragePackage(ctx, "pkg_ct"); err != nil {
 			t.Fatal(err)

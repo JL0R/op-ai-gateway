@@ -595,7 +595,11 @@ func TestStoragePackageDepsRoundTrip(t *testing.T) {
 		sharedTestPackage(ctx, t, s, "pkg_z", "srv_a", "zlib", true, now)
 		sharedTestPackage(ctx, t, s, "pkg_a", "srv_a", "cudart", true, now)
 
+		sharedTestPackage(ctx, t, s, "pkg_b", "srv_a", "whisper", false, now)
 		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_z", "pkg_a", "pkg_z"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStoragePackageDeps(ctx, "pkg_b", []string{"pkg_a"}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.StoragePackage(ctx, "pkg_main")
@@ -617,6 +621,10 @@ func TestStoragePackageDepsRoundTrip(t *testing.T) {
 			case "pkg_main":
 				if !reflect.DeepEqual(p.Deps, []string{"pkg_a", "pkg_z"}) {
 					t.Errorf("listed pkg_main Deps = %v", p.Deps)
+				}
+			case "pkg_b":
+				if !reflect.DeepEqual(p.Deps, []string{"pkg_a"}) {
+					t.Errorf("listed pkg_b Deps = %v", p.Deps)
 				}
 			case "pkg_a", "pkg_z":
 				if !p.Shared || len(p.Deps) != 0 {

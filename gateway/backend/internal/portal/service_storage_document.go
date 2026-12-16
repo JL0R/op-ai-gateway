@@ -702,6 +702,11 @@ type storageRuntime struct {
 	// mu.
 	lateExtracts    map[string]map[string]time.Time
 	transferReports map[string]transferReportMark
+	// lateExtractHistory is, per server, the ids of the extracts in its job
+	// history a late result could still repair, read once per process
+	// (lateExtractHistoryIDs) for the deletes before the server's first
+	// report. Guarded by mu.
+	lateExtractHistory map[string][]string
 }
 
 // transferReportMark is a transfer report ingested without error: when its
@@ -1231,10 +1236,8 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 	if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
 		slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
 	}
-	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID && jr.Phase == transferPhaseDone {
-		// A copy cancelled or failed by the gateway that the target finished
-		// anyway: its inventory may not show the package yet.
-		s.noteInstalledCopy(job, false)
+	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID {
+		s.noteLateCopyReport(job, jr.Phase)
 	}
 	if lateIngestDone(job, serverID, jr) {
 		return s.removeLateIngest(ctx, job)
@@ -1243,6 +1246,23 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 		return s.settleLateExtract(ctx, serverID, job, jr)
 	}
 	return nil
+}
+
+// noteLateCopyReport feeds retention a report of the target for a copy the
+// gateway already finished. Done: a copy cancelled or failed by the gateway
+// that the target finished anyway, whose inventory may not show the package
+// yet. A phase that is not terminal while the gateway cancelled or failed
+// the copy: the agent still runs it, so its unsure note is kept fresh
+// (noteGivenUpCopyRunning).
+func (s *Service) noteLateCopyReport(job routing.StorageJob, phase string) {
+	if phase == transferPhaseDone {
+		s.noteInstalledCopy(job, false)
+		return
+	}
+	if _, terminal := reportedJobState(phase); !terminal &&
+		(job.State == routing.StorageJobCancelled || job.State == routing.StorageJobFailed) {
+		s.noteGivenUpCopyRunning(job)
+	}
 }
 
 // reportedJobState maps a terminal report phase to its job state; any other

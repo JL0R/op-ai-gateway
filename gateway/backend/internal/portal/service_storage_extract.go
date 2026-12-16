@@ -387,6 +387,11 @@ func (s *Service) loadExtractTarget(ctx context.Context, serverID, id string, in
 			return routing.StoragePackage{}, storageExtractInvalid("the shared package cannot be a dependency of every package")
 		}
 	}
+	if s.inventoryShort(t) {
+		// The originals' copies would be released onto files that may not
+		// be there.
+		return routing.StoragePackage{}, storageExtractInvalid("the shared package's files are not all on the storage disk")
+	}
 	held := pathsBySHA(storageContents(t))
 	for _, f := range in.files {
 		if _, ok := held[f]; !ok {
@@ -397,6 +402,16 @@ func (s *Service) loadExtractTarget(ctx context.Context, serverID, id string, in
 		return routing.StoragePackage{}, storageExtractInvalid("the existing shared package holds an extracted file in %s, which is neither its root nor one of its library directories", dir)
 	}
 	return t, nil
+}
+
+// inventoryShort reports whether the newest inventory p's server reported in
+// this process lacks a catalogued file of p or reports it at another size
+// (false when none was reported yet).
+func (s *Service) inventoryShort(p routing.StoragePackage) bool {
+	s.storage.mu.Lock()
+	inv, known := s.storage.lastInventory[p.ServerID]
+	s.storage.mu.Unlock()
+	return known && !inventoryHolds(inv, p)
 }
 
 // uncoveredLibraryDir is a directory where a binary shared package holds
@@ -1135,13 +1150,12 @@ func (s *Service) markTransferReport(serverID string, at time.Time, running map[
 // result nothing to apply to.
 func (s *Service) lateExtractHolds(ctx context.Context, pkg routing.StoragePackage) (bool, error) {
 	ids, known := s.unsettledLateExtracts(pkg.ServerID)
-	var jobs []routing.StorageJob
 	if !known {
-		all, err := s.routes.StorageJobsBySource(ctx, pkg.ServerID, false, 0)
+		hist, err := s.lateExtractHistoryIDs(ctx, pkg.ServerID)
 		if err != nil {
 			return false, err
 		}
-		jobs = all
+		ids = append(ids, hist...)
 	}
 	for _, id := range ids {
 		j, err := s.routes.StorageJob(ctx, id)
@@ -1151,14 +1165,43 @@ func (s *Service) lateExtractHolds(ctx context.Context, pkg routing.StoragePacka
 		if err != nil {
 			return false, err
 		}
-		jobs = append(jobs, j)
-	}
-	for _, j := range jobs {
 		if lateExtractRepairable(j) && slices.Contains(storageJobPackageIDs(j), pkg.ID) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// lateExtractHistoryIDs is the ids of serverID's extracts in its job
+// history a late result could still repair (lateExtractRepairable), read
+// once per process and remembered: the deletes before the server's first
+// report each judge them, re-read by id, instead of reading the whole
+// history again under catalogMu. An extract this process fails later is
+// noted in lateExtracts.
+func (s *Service) lateExtractHistoryIDs(ctx context.Context, serverID string) ([]string, error) {
+	s.storage.mu.Lock()
+	ids, read := s.storage.lateExtractHistory[serverID]
+	s.storage.mu.Unlock()
+	if read {
+		return ids, nil
+	}
+	all, err := s.routes.StorageJobsBySource(ctx, serverID, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	ids = []string{}
+	for _, j := range all {
+		if lateExtractRepairable(j) {
+			ids = append(ids, j.ID)
+		}
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	if s.storage.lateExtractHistory == nil {
+		s.storage.lateExtractHistory = map[string][]string{}
+	}
+	s.storage.lateExtractHistory[serverID] = ids
+	return ids, nil
 }
 
 // unsettledLateExtracts lists the late extracts of serverID no report has

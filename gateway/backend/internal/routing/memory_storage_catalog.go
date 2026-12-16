@@ -145,20 +145,6 @@ func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
 	return nil
 }
 
-// AddStoragePackageContent records one content digest of the package.
-func (m *MemoryStore) AddStoragePackageContent(_ context.Context, packageID, digest string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.storagePackages[packageID]; !ok {
-		return ErrStoragePackageNotFound
-	}
-	if m.storageContents[packageID] == nil {
-		m.storageContents[packageID] = map[string]struct{}{}
-	}
-	m.storageContents[packageID][digest] = struct{}{}
-	return nil
-}
-
 // StoragePackageContentDigests lists the package's recorded digests, sorted.
 func (m *MemoryStore) StoragePackageContentDigests(_ context.Context, packageID string) ([]string, error) {
 	m.mu.RLock()

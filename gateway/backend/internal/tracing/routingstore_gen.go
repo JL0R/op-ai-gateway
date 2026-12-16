@@ -100,18 +100,6 @@ func (_d *RoutingStoreWithTracing) ActiveStorageJobs(ctx context.Context) (sa1 [
 	return _d.Store.ActiveStorageJobs(ctx)
 }
 
-func (_d *RoutingStoreWithTracing) AddStoragePackageContent(ctx context.Context, packageID string, digest string) (err error) {
-	ctx, span := Start(ctx, "routing.Store.AddStoragePackageContent")
-	defer span.End()
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-	}()
-	return _d.Store.AddStoragePackageContent(ctx, packageID, digest)
-}
-
 func (_d *RoutingStoreWithTracing) AddVendorAccountPrice(ctx context.Context, p _sourceRouting.VendorAccountPrice) (err error) {
 	ctx, span := Start(ctx, "routing.Store.AddVendorAccountPrice")
 	defer span.End()

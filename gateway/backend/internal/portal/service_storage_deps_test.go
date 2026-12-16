@@ -734,6 +734,51 @@ func TestCopyKeepsSharedInstalledAsDependency(t *testing.T) {
 			t.Fatalf("jobs = %+v, want only the dependant", jobs)
 		}
 	})
+	t.Run("a dependant delete makes it absent", func(t *testing.T) {
+		// The agent removes a dependency-only shared package with its last
+		// dependant: while such a delete is active, a new dependant gets a
+		// dependency job instead of relying on the installed row.
+		f := newDepsFixture(t)
+		f.setDeps("spk_dep", "spk_sh")
+		f.installShared(true)
+		sh, _ := f.e.routes.StoragePackage(f.e.ctx, "spk_sh")
+		rows, _ := f.e.routes.InstalledPackages(f.e.ctx, f.ai.ID)
+		old := routing.InstalledPackage{
+			InstallJobID: "sjb_old_dep", Kind: routing.StorageKindModel, Category: "chat", Name: "old", Version: "1",
+			Digest: strings.Repeat("cd", 32), Path: "/models/chat/old/1", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+			Dependencies: []routing.InstalledDependency{{
+				Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version, Variant: sh.Variant,
+				Digest: catalogPackageDigest(sh.Files),
+			}},
+		}
+		if err := f.e.routes.ReplaceInstalledPackages(f.e.ctx, f.ai.ID, append(rows, old)); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(StorageJobSnapshot{
+			Kind: old.Kind, Category: old.Category, Name: old.Name, Version: old.Version,
+			Files: []StorageSnapshotFile{}, InstallJobID: old.InstallJobID,
+		})
+		now := f.e.now
+		if err := f.e.routes.CreateStorageJob(f.e.ctx, routing.StorageJob{
+			ID: "sjb_del_old", Kind: routing.StorageJobInstalledDelete, State: routing.StorageJobRunning,
+			TargetServerID: f.ai.ID, PackageSnapshot: string(raw), CreatedAt: now, StartedAt: &now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res := f.copyTo("spk_dep"); len(res) != 1 || res[0].Job == nil {
+			t.Fatalf("dependant copy = %+v", res)
+		}
+		var copies []routing.StorageJob
+		for _, j := range f.jobsOn(f.ai.ID) {
+			if j.Kind == routing.StorageJobCopy {
+				copies = append(copies, j)
+			}
+		}
+		if len(copies) != 2 || copies[0].PackageID != "spk_sh" || !f.snapshot(copies[0]).AsDependency ||
+			!reflect.DeepEqual(f.snapshot(copies[1]).DependencyJobs, []string{copies[0].ID}) {
+			t.Fatalf("copies = %+v, want a dependency job the dependant waits for", copies)
+		}
+	})
 	t.Run("installed on its own stays already present", func(t *testing.T) {
 		f := newDepsFixture(t)
 		f.installShared(false)

@@ -4,12 +4,14 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -867,5 +869,76 @@ func TestExtractIntoExistingBinaryNeedsItsLibraryPath(t *testing.T) {
 				t.Fatalf("err = %v, want a refusal naming the library path", err)
 			}
 		})
+	}
+}
+
+// sourceJobsCounter counts the reads of a server's whole job history.
+type sourceJobsCounter struct {
+	routing.Store
+	calls atomic.Int32
+}
+
+func (c *sourceJobsCounter) StorageJobsBySource(ctx context.Context, serverID string, active bool, limit int) ([]routing.StorageJob, error) {
+	c.calls.Add(1)
+	return c.Store.StorageJobsBySource(ctx, serverID, active, limit)
+}
+
+// TestExtractLateHoldsReadHistoryOnce: after a restart, before the storage
+// server's first report, the deletes of its packages still wait for a late
+// extract result, but its job history is read once, not per delete.
+func TestExtractLateHoldsReadHistoryOnce(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	dto, err := f.extract(ExtractRequest{PackageIDs: []string{"spk_bf", "spk_q8"}, Files: []string{hashOf("9")}, New: newProj()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sweep()
+	f.e.svc.storage.mu.Lock()
+	f.e.svc.storage.lateExtracts, f.e.svc.storage.transferReports = nil, nil
+	f.e.svc.storage.mu.Unlock()
+	counter := &sourceJobsCounter{Store: f.e.svc.routes}
+	f.e.svc.routes = counter
+	for range 2 {
+		for _, id := range []string{dto.PackageID, "spk_bf", "spk_q8"} {
+			if _, err := f.e.svc.DeleteStoragePackage(f.e.ctx, f.owner, f.st.ID, id); !errors.Is(err, ErrStoragePackageBusy) {
+				t.Fatalf("delete %s after a restart = %v, want busy", id, err)
+			}
+		}
+	}
+	if n := counter.calls.Load(); n != 1 {
+		t.Fatalf("job history read %d times, want once", n)
+	}
+}
+
+// TestExtractIntoExistingRefusedWhenInventoryShort: an existing shared
+// package the storage server's last inventory judged short (a file missing
+// or of another size) is refused as an extract target, even before its row
+// turned missing: the originals' copies would be released onto it.
+func TestExtractIntoExistingRefusedWhenInventoryShort(t *testing.T) {
+	f := newExtractFixture(t)
+	f.twoQwens()
+	f.mkModel("spk_px", map[string]string{"mmproj.gguf": "9"})
+	p := f.pkg("spk_px")
+	p.Shared = true
+	if err := f.e.routes.DeleteStoragePackage(f.e.ctx, "spk_px"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	setInventory := func(files map[string]int64) {
+		f.e.svc.storage.mu.Lock()
+		defer f.e.svc.storage.mu.Unlock()
+		f.e.svc.storage.lastInventory = map[string]map[string]map[string]int64{f.st.ID: {"spk_px": files}}
+	}
+	setInventory(map[string]int64{p.Files[0].RelPath: p.Files[0].Size - 1})
+	req := ExtractRequest{PackageIDs: []string{"spk_bf"}, Files: []string{hashOf("9")}, ExistingSharedID: "spk_px"}
+	if _, err := f.extract(req); !errors.Is(err, ErrStorageExtractInvalid) || !strings.Contains(err.Error(), "not all on the storage disk") {
+		t.Fatalf("extract into a short shared package = %v", err)
+	}
+	setInventory(map[string]int64{p.Files[0].RelPath: p.Files[0].Size})
+	if _, err := f.extract(req); err != nil {
+		t.Fatalf("extract into a complete shared package = %v", err)
 	}
 }

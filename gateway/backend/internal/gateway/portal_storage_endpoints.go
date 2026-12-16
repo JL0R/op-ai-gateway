@@ -53,7 +53,7 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
 	{err: portal.ErrStorageVariantRequiresVersion, status: http.StatusBadRequest, code: "storage.variant_requires_version", msg: "a model variant needs a version"},
 	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msgFn: storageAgentTooOldMsg},
-	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64"},
+	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of " + strings.Join(routing.StoragePlatforms(), ", ")},
 	{err: portal.ErrStorageDirNotConfigured, status: http.StatusConflict, code: "storage.dir_not_configured", msg: "the storage server has no active storage directory for this package kind"},
 	{err: portal.ErrStorageSpaceUnknown, status: http.StatusConflict, code: "storage.space_unknown", msg: "the free space of the storage directory is not known"},
 	{err: portal.ErrStorageSpaceInsufficient, status: http.StatusConflict, code: "storage.space_insufficient", msg: "the storage directory does not have enough free space"},
@@ -448,40 +448,47 @@ func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *h
 	}
 	switch {
 	case len(rest) == 0:
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.InstalledPackages(r.Context(), token, serverID)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageInstalledFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleInstalledPackageList(w, r, token, serverID)
 	case len(rest) == 1 && rest[0] != "":
-		if !requireMethod(w, r, http.MethodDelete) {
-			return
-		}
-		job, err := s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageInstalledFailed)
-			return
-		}
-		s.overlayStorageProgress([]portal.StorageJobDTO{job})
-		writeJSON(w, http.StatusAccepted, job)
+		s.handleInstalledPackageJob(w, r, http.MethodDelete, func() (portal.StorageJobDTO, error) {
+			return s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
+		})
 	case len(rest) == 2 && rest[0] != "" && rest[1] == "verify":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		job, err := s.Portal.VerifyInstalledPackage(r.Context(), token, serverID, rest[0])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageInstalledFailed)
-			return
-		}
-		s.overlayStorageProgress([]portal.StorageJobDTO{job})
-		writeJSON(w, http.StatusAccepted, job)
+		s.handleInstalledPackageJob(w, r, http.MethodPost, func() (portal.StorageJobDTO, error) {
+			return s.Portal.VerifyInstalledPackage(r.Context(), token, serverID, rest[0])
+		})
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleInstalledPackageList backs GET .../installed-packages.
+func (s *Server) handleInstalledPackageList(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	dto, err := s.Portal.InstalledPackages(r.Context(), token, serverID)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageInstalledFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleInstalledPackageJob backs the delete and verify routes of one
+// installed package: method is the route's, create starts (or returns) the
+// running job, answered 202 with its live progress.
+func (s *Server) handleInstalledPackageJob(w http.ResponseWriter, r *http.Request, method string, create func() (portal.StorageJobDTO, error)) {
+	if !requireMethod(w, r, method) {
+		return
+	}
+	job, err := create()
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageInstalledFailed)
+		return
+	}
+	s.overlayStorageProgress([]portal.StorageJobDTO{job})
+	writeJSON(w, http.StatusAccepted, job)
 }
 
 // handlePortalStorageJobItem backs POST /api/portal/storage-jobs/{job}/cancel.

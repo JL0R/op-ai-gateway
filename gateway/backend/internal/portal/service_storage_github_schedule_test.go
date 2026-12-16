@@ -632,3 +632,59 @@ func TestRepeatedAutoFailureShowsOnSource(t *testing.T) {
 		t.Fatalf("source after the download succeeded = %+v", got)
 	}
 }
+
+// TestAutoCheckAnsweredWhileModuleOffImportsNothing: a listing the agent
+// reports after the storage module was switched off neither imports nor
+// records a check on the source (the scheduler skips storage servers while
+// the module is off).
+func TestAutoCheckAnsweredWhileModuleOffImportsNothing(t *testing.T) {
+	f := newGitHubFixture(t)
+	src := f.ghSource(t, routing.GitHubModeAuto, trackVulkan)
+	f.ghCatalogued(t, "spk_old", "b13330", "vulkan", "linux-x86_64", "b13330", ghDay(1))
+	rid := f.scheduledListing(t, f.e.now)
+	setStorageModules(t, f.e.svc, false, false)
+	f.e.svc.invalidateStorageModuleFlags()
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: []AgentGitHubReleaseDTO{
+		ghBuild("b13334", ghDay(5), 400), ghBuild("b13330", ghDay(1), 0),
+	}})
+	if jobs, _ := f.e.routes.ActiveStorageJobs(f.e.ctx); len(jobs) != 0 {
+		t.Fatalf("an answer while the module is off created jobs: %+v", jobs)
+	}
+	if got := f.sourceNow(t, src.ID); !got.LastCheckedAt.IsZero() {
+		t.Fatalf("source after an answer while the module is off = %+v", got)
+	}
+}
+
+// TestImportingNoticedReleaseClearsNotice: once an operator imports the
+// release a notify source announced (every tracked asset of it catalogued),
+// the notice goes at once instead of at the next scheduled check; an import
+// of another release leaves it.
+func TestImportingNoticedReleaseClearsNotice(t *testing.T) {
+	f := newGitHubFixture(t)
+	src := f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	f.ghCatalogued(t, "spk_old", "b13330", "vulkan", "linux-x86_64", "b13330", ghDay(1))
+	releases := []AgentGitHubReleaseDTO{ghBuild("b13340", ghDay(12), 300), ghBuild("b13335", ghDay(10), 0), ghBuild("b13330", ghDay(1), 100)}
+	rid := f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: releases})
+	if got := f.sourceNow(t, src.ID); got.AvailableTag != "b13340" {
+		t.Fatalf("notice = %+v", got)
+	}
+	importOf := func(tag string, assetID int64) {
+		t.Helper()
+		lid := f.ghListing(t)
+		f.reportGitHubListing(t, AgentGitHubListResult{ID: lid, Releases: releases})
+		if _, err := f.e.svc.CreateGitHubImport(f.e.ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: lid, Tag: tag, Assets: []GitHubAssetChoice{{
+			AssetID: assetID, Name: "llama", Version: tag, Variant: "vulkan", Platform: "linux-x86_64",
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	importOf("b13335", 3)
+	if got := f.sourceNow(t, src.ID); got.AvailableTag != "b13340" {
+		t.Fatalf("notice after importing another release = %+v", got)
+	}
+	importOf("b13340", 303)
+	if got := f.sourceNow(t, src.ID); got.AvailableTag != "" {
+		t.Fatalf("notice after importing the noticed release = %+v", got)
+	}
+}
