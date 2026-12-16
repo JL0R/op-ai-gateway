@@ -130,6 +130,9 @@ type installFile struct {
 	size     int64
 	sum      string // computed SHA-256 (once complete)
 	expected string // SHA-256 the file must have ("" = none known in advance)
+	// verified is the present blob of sum, hashed before the install lock
+	// (blobStore.VerifyBlob; nil: none, or it did not hold sum).
+	verified os.FileInfo
 }
 
 // installLocked runs fn while holding the server-wide install lock. Every
@@ -147,7 +150,14 @@ func (s *Server) installLocked(fn func()) {
 // writes its manifest, or completes an install interrupted after its intent
 // was written. It takes the install lock; uploads and imports share it, so
 // both go through the same destination checks, intent, renames and manifest.
+// The blobs a new install deduplicates against are hashed before that
+// (verifyBlobs), so their read holds no other install, delete or extract.
 func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent *installIntent) (res *transfer.JobResult, f *jobFailure) {
+	if intent == nil {
+		if f := s.verifyBlobs(j); f != nil {
+			return nil, f
+		}
+	}
 	s.installLocked(func() {
 		if intent != nil {
 			res, f = s.recoverInstall(j, intent)
@@ -156,6 +166,22 @@ func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent 
 		}
 	})
 	return res, f
+}
+
+// verifyBlobs hashes the present blob of every staged file's SHA-256
+// (blobStore.VerifyBlob) and keeps the result for moveStagedIntoPlace. A
+// shutdown during a hash returns errAborted: nothing moved yet, and the job
+// finalizes again after the restart.
+func (s *Server) verifyBlobs(j *installJob) *jobFailure {
+	blobs := s.blobsFor(j.root)
+	for i := range j.files {
+		v, err := blobs.VerifyBlob(j.files[i].staged, j.files[i].sum)
+		if err != nil {
+			return errAborted
+		}
+		j.files[i].verified = v
+	}
+	return nil
 }
 
 func (j *installJob) dests() []string {
@@ -393,7 +419,9 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 // file's agent-computed SHA-256, or a regular file where links do not work),
 // creating the directories on the way, and returns the indexes it moved. On a failure
 // it rolls back what it moved (see rollbackInstall) and returns ioFail; a
-// simulated crash returns errSimulatedCrash without a rollback.
+// simulated crash returns errSimulatedCrash and a shutdown during a blob's
+// hash errAborted, both without a rollback (the intent is written: the
+// restart completes the install from it).
 func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobFailure) ([]int, *jobFailure) {
 	root := j.root
 	var moved []int
@@ -402,9 +430,12 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
-		if err := s.blobsFor(root).Place(f.staged, dests[i], f.sum); err != nil {
+		if err := s.blobsFor(root).PlaceVerified(f.staged, dests[i], f.sum, f.verified); err != nil {
 			if errors.Is(err, errBlobSimulatedCrash) {
 				return nil, errSimulatedCrash
+			}
+			if s.ctx.Err() != nil {
+				return nil, errAborted
 			}
 			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
 			s.rollbackInstall(j, dests, moved)

@@ -255,6 +255,15 @@ func (in *Installer) setFreshDeps(fresh []transfer.CopyJob) {
 	in.liveMu.Unlock()
 }
 
+// setDocShared registers the package references of the current
+// document's shared package copies (sharedRefs) as needed (hasDependants).
+// Takes only liveMu.
+func (in *Installer) setDocShared(refs map[DependencyRef]struct{}) {
+	in.liveMu.Lock()
+	in.docShared = refs
+	in.liveMu.Unlock()
+}
+
 // watchDeps refreshes the dependants' readiness whenever the ledger's
 // committed set or a deleting mark changes (sub) and when Apply published
 // new jobs (depsKick), until Close.
@@ -300,10 +309,12 @@ func (in *Installer) dropLive(st *jobState) {
 
 // hasDependants reports whether the shared record rec is needed: another
 // record (committed, pending or dormant) lists it as a dependency, a live
-// dependant copy does (admitted, queued or running, not yet recorded), or a
+// dependant copy does (admitted, queued or running, not yet recorded), a
 // new copy of the document being applied does (freshDeps, not admitted
-// yet). Called under installMu; takes the ledger's lock and liveMu, both
-// leaves.
+// yet), or the current document carries a copy of the package itself
+// (docShared: the gateway's dependency job for a dependant it releases
+// next, answered with this record). Called under installMu; takes the
+// ledger's lock and liveMu, both leaves.
 func (in *Installer) hasDependants(rec Record) bool {
 	if in.opts.Ledger.HasDependants(rec.JobID) {
 		return true
@@ -312,6 +323,11 @@ func (in *Installer) hasDependants(rec Record) bool {
 	defer in.liveMu.Unlock()
 	if slices.ContainsFunc(in.freshDeps, rec.satisfies) {
 		return true
+	}
+	for ref := range in.docShared {
+		if rec.satisfies(ref) {
+			return true
+		}
 	}
 	for _, deps := range in.liveDeps {
 		if slices.ContainsFunc(deps, rec.satisfies) {

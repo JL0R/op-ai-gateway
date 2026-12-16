@@ -784,3 +784,45 @@ func TestRunningDependantReportsNoDependencyReason(t *testing.T) {
 	release()
 	waitPhase(t, in, "job-d2", transfer.PhaseDone)
 }
+
+// TestDocumentSharedCopyKeepsShared: a document that deletes the last
+// dependant of an as-dependency shared package and also carries a copy of
+// that package (the gateway's dependency job for a dependant it releases
+// next) keeps the package installed, whichever of the delete and the copy's
+// admission runs first: the copy is answered with the installed package,
+// which the dependant then finds.
+func TestDocumentSharedCopyKeepsShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-s1", archive)
+	src.set("job-s2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := ledgerInstaller(t, e, led, nil)
+	first := sharedCopy(t, srv, "job-s1", archive)
+	first.AsDependency = true
+	in.Apply(docOf(first))
+	waitPhase(t, in, "job-s1", transfer.PhaseDone)
+	rec, _ := led.Committed("job-s1")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(rec)}
+	must(t, led.Add(dep))
+
+	again := sharedCopy(t, srv, "job-s2", archive)
+	again.AsDependency = true
+	in.Apply(transfer.Document{ETag: "e2", Target: &transfer.TargetSection{
+		Copies:  []transfer.CopyJob{again},
+		Deletes: []transfer.InstalledDelete{{JobID: "del-1", InstallJobID: "j-dep"}},
+	}})
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	waitFor(t, "job-s2 outcome", func() bool {
+		rep, ok := jobReport(in, "job-s2")
+		return ok && (rep.Phase == transfer.PhaseDone || rep.Phase == transfer.PhaseFailed)
+	})
+	if rep, _ := jobReport(in, "job-s2"); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("shared copy = %+v", rep)
+	}
+	if _, ok := led.Committed("job-s1"); !ok || !exists(filepath.Join(rec.Path, filepath.FromSlash(rec.Files[0].RelPath))) {
+		t.Fatal("the shared package was removed although the document carries a copy of it")
+	}
+}

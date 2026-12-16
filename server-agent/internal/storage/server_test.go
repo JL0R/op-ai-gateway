@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -832,6 +833,29 @@ func TestAdoptCatalogCountsAFailedRename(t *testing.T) {
 		t.Fatal("the pass stopped at the failed file")
 	}
 	manifestVerifies(t, s, mod, "m2")
+}
+
+// A failed adopt names no package path: neither its log lines nor the
+// pass's error (which startAdopt logs) carry the failure's path-bearing text.
+func TestAdoptCatalogFailureNamesNoPath(t *testing.T) {
+	logs := captureLogs(t)
+	s, mod, _ := newAdoptServer(t)
+	shared := []byte("identical weights")
+	addPlainModel(t, s.mod, mod, "m1", "one", map[string][]byte{"x.gguf": shared})
+	addPlainModel(t, s.mod, mod, "m2", "two", map[string][]byte{"x.gguf": shared})
+	s.modBlobs.rename = func(r *os.Root, oldname, newname string) error {
+		if newname == "chat/two/x.gguf" {
+			return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: syscall.EIO}
+		}
+		return r.Rename(oldname, newname)
+	}
+	err := s.adoptCatalog(context.Background())
+	if err == nil {
+		t.Fatal("adoptCatalog reported no failure")
+	}
+	if strings.Contains(err.Error(), "x.gguf") || strings.Contains(logs.String(), "x.gguf") {
+		t.Fatalf("a package path reached the log: %v\n%s", err, logs.String())
+	}
 }
 
 // The blob a leftover temporary link alone held is swept after the pass,

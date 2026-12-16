@@ -91,6 +91,11 @@ type extractPlan struct {
 	sources      []string
 	staged       []string
 	sharedStaged string
+	// stagedVerified and sharedVerified are the present blobs the staged
+	// archives deduplicate against, hashed before the commit takes the
+	// install lock (blobStore.VerifyBlob; nil: none).
+	stagedVerified []os.FileInfo
+	sharedVerified os.FileInfo
 	// done: the extract completed before (a re-delivered document).
 	done bool
 }
@@ -532,10 +537,36 @@ func (s *Server) prepareBinaryExtract(p *extractPlan) *jobFailure {
 			return &jobFailure{errAborted.code, "the extract was stopped"}
 		}
 	}
-	if p.x.Existing {
+	if !p.x.Existing {
+		if f := p.buildSharedArchive(); f != nil {
+			return f
+		}
+	}
+	return s.verifyExtractBlobs(p)
+}
+
+// verifyExtractBlobs hashes the present blob of every staged archive's
+// SHA-256 (blobStore.VerifyBlob) for the commit, which places them under the
+// install lock (see finalizePackage).
+func (s *Server) verifyExtractBlobs(p *extractPlan) *jobFailure {
+	stopped := &jobFailure{errAborted.code, "the extract was stopped"}
+	p.stagedVerified = make([]os.FileInfo, len(p.staged))
+	for i, staged := range p.staged {
+		v, err := p.blobs.VerifyBlob(staged, p.originals[i].New.Files[0].SHA256)
+		if err != nil {
+			return stopped
+		}
+		p.stagedVerified[i] = v
+	}
+	if p.sharedStaged == "" {
 		return nil
 	}
-	return p.buildSharedArchive()
+	v, err := p.blobs.VerifyBlob(p.sharedStaged, p.shared.Files[0].SHA256)
+	if err != nil {
+		return stopped
+	}
+	p.sharedVerified = v
+	return nil
 }
 
 // repackOriginal writes original i's archive without the extracted entries
@@ -807,7 +838,7 @@ func (p *extractPlan) placeShared() error {
 // all are the bytes copied through staging.
 func (p *extractPlan) placeSharedFile(i int, final, sum string) error {
 	if p.shared.Kind == pkgfmt.KindBinary {
-		return p.blobs.Place(p.sharedStaged, final, sum)
+		return p.blobs.PlaceVerified(p.sharedStaged, final, sum, p.sharedVerified)
 	}
 	staged := fmt.Sprintf("%s/shared-%d", p.staging, i)
 	if !p.blobPresent(sum) {
@@ -867,7 +898,7 @@ func (p *extractPlan) commitOriginal(i int) error {
 	if err := p.blobs.Release(tmp); err != nil {
 		return err
 	}
-	if err := p.blobs.Place(p.staged[i], tmp, o.New.Files[0].SHA256); err != nil {
+	if err := p.blobs.PlaceVerified(p.staged[i], tmp, o.New.Files[0].SHA256, p.stagedVerified[i]); err != nil {
 		return err
 	}
 	if err := p.root.Rename(final, oldArchiveRel(p.staging, o.Old)); err != nil {

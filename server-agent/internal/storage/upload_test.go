@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1113,5 +1114,90 @@ func TestUploadManifestOfAnotherVariantIsAConflict(t *testing.T) {
 	applyUploads(e.s, "e2", other)
 	if j := waitPhase(t, e.s, "job-b", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseFailed || j.ErrorCode != errPackagePathExists {
 		t.Fatalf("a manifest of another variant = %+v, want %s", j, errPackagePathExists)
+	}
+}
+
+// dedupSession is a model session for the bytes of another package under a
+// name of its own, so its install is a dedup hit on the stored blob.
+func dedupSession(job string, data []byte) transfer.UploadSession {
+	sess := modelSession(job, map[string][]byte{"a.gguf": data}, []string{"a.gguf"}, true)
+	sess.Package.Name = "qwen-" + job
+	return sess
+}
+
+// A dedup hit hashes the present blob before the install lock: another
+// install, delete or extract commit is not held for the read.
+func TestUploadDedupHashRunsOutsideTheInstallLock(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("shared model bytes")
+	applyUploads(e.s, "e1", dedupSession("job-1", data))
+	put(t, e.s, "job-1", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+
+	var hashes, lockFree atomic.Int32
+	e.s.modBlobs.beforeHash = func() {
+		hashes.Add(1)
+		got := make(chan struct{})
+		go e.s.installLocked(func() { close(got) })
+		select {
+		case <-got:
+			lockFree.Add(1)
+		case <-time.After(5 * time.Second):
+		}
+	}
+	applyUploads(e.s, "e2", dedupSession("job-1", data), dedupSession("job-2", data))
+	put(t, e.s, "job-2", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-2", transfer.PhaseDone)
+	if hashes.Load() != 1 || lockFree.Load() != 1 {
+		t.Fatalf("hashes %d, with the install lock free %d; want 1 hash without the lock", hashes.Load(), lockFree.Load())
+	}
+	a, _ := os.Stat(filepath.Join(e.mod, "chat", "qwen-job-1", "a.gguf"))
+	b, _ := os.Stat(filepath.Join(e.mod, "chat", "qwen-job-2", "a.gguf"))
+	if a == nil || b == nil || !os.SameFile(a, b) {
+		t.Fatal("the second install does not link the stored blob")
+	}
+}
+
+// A shutdown while a dedup hit is hashed leaves the job to resume: it is
+// not failed as an I/O error, and the restart completes it. "before the
+// lock" stops the hash before the install lock; "under the lock" stops the
+// hash Place repeats under it because the blob changed after the first.
+func TestUploadShutdownDuringDedupHashResumes(t *testing.T) {
+	for _, name := range []string{"before the lock", "under the lock"} {
+		t.Run(name, func(t *testing.T) {
+			bin, mod := t.TempDir(), t.TempDir()
+			e := newUploadEnvAt(t, bin, mod, nil)
+			data := []byte("shared model bytes")
+			applyUploads(e.s, "e1", dedupSession("job-1", data))
+			put(t, e.s, "job-1", 0, 0, data, testSecret)
+			waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+
+			blob := filepath.Join(mod, filepath.FromSlash(blobRel(sha(data))))
+			calls := 0
+			e.s.modBlobs.beforeHash = func() {
+				calls++
+				if name == "under the lock" && calls == 1 {
+					// Same bytes, another file: the first hash cannot vouch for it.
+					_ = os.Remove(blob)
+					_ = os.WriteFile(blob, data, 0o444)
+					return
+				}
+				e.s.cancel()
+			}
+			sess := dedupSession("job-2", data)
+			applyUploads(e.s, "e2", dedupSession("job-1", data), sess)
+			put(t, e.s, "job-2", 0, 0, data, testSecret)
+			waitFor(t, func() bool { return e.s.ctx.Err() != nil })
+			e.s.Close()
+			if j, _ := jobReport(e.s, "job-2"); j.Phase == transfer.PhaseFailed {
+				t.Fatalf("the shutdown failed the job: %+v", j)
+			}
+
+			e2 := newUploadEnvAt(t, bin, mod, nil)
+			applyUploads(e2.s, "e2", dedupSession("job-1", data), sess)
+			if j := waitPhase(t, e2.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+				t.Fatalf("after the restart: %+v", j)
+			}
+		})
 	}
 }

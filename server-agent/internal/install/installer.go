@@ -382,10 +382,14 @@ type Installer struct {
 	// applied that are not admitted yet. Apply sets them before it adopts
 	// the document's deletes and clears them once those copies are admitted
 	// (counted in liveDeps from then on) or refused, so a delete of the same
-	// document never removes a shared package one of them needs.
+	// document never removes a shared package one of them needs. And it
+	// guards docShared: the package references of the current document's
+	// shared package copies (provides, readable under installMu), so a
+	// delete never auto-removes a package the document asks to install.
 	liveMu    sync.Mutex
 	liveDeps  map[*jobState][]DependencyRef
 	freshDeps []DependencyRef
+	docShared map[DependencyRef]struct{}
 	// provides (guarded by mu) holds the package references of the current
 	// document's shared package copies: a dependency one of them installs
 	// is worth waiting for (missingDependency).

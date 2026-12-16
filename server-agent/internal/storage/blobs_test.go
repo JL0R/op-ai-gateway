@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -843,5 +844,54 @@ func TestBlobStoreKeepsPlainFilesWhereLinkCountsLie(t *testing.T) {
 	}
 	if err := b.Unplace("m/b/f", ".staging/j2/0", sum); err != nil || !bytes.Equal(readBytes(t, a), data) {
 		t.Fatalf("rollback: %v", err)
+	}
+}
+
+// The link probe decides once: a volume without links, and one whose probe
+// link count cannot be read (untrusted counts: plain files, like counts that
+// lie), keep their verdict, and every answer agrees with it.
+func TestBlobStoreLinkProbeDecidesOnce(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		link       func(*os.Root, string, string) error
+		count      func(*os.Root, string) (uint64, error)
+		linksWork  bool
+		countsWork bool
+	}{
+		{"no links", linkErr(syscall.EXDEV), nil, false, true},
+		{"unreadable count", nil, func(*os.Root, string) (uint64, error) { return 0, syscall.EIO }, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, _ := newBlobRoot(t)
+			b := newBlobStore(root)
+			probes := 0
+			inner := b.link
+			if c.link != nil {
+				inner = c.link
+			}
+			b.link = func(r *os.Root, oldname, newname string) error {
+				if strings.HasSuffix(newname, linkProbeName+".link") {
+					probes++
+				}
+				return inner(r, oldname, newname)
+			}
+			if c.count != nil {
+				b.countLinks = c.count
+			}
+			for range 3 {
+				if got := b.linksWork(); got != c.linksWork {
+					t.Fatalf("linksWork %v, want %v", got, c.linksWork)
+				}
+				b.mu.Lock()
+				got := b.countsLinksLocked()
+				b.mu.Unlock()
+				if got != c.countsWork {
+					t.Fatalf("countsLinksLocked %v, want %v", got, c.countsWork)
+				}
+			}
+			if probes != 1 {
+				t.Fatalf("%d probes, want 1", probes)
+			}
+		})
 	}
 }

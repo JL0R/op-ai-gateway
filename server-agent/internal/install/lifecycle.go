@@ -184,9 +184,11 @@ func (in *Installer) Apply(doc transfer.Document) {
 	}
 	fresh := in.freshCopiesLocked(want, order)
 	// Before any delete of this document runs: the new copies' shared
-	// packages stay until their admission counts them (freshDeps), and a
+	// packages stay until their admission counts them (freshDeps), a
+	// package one of the copies installs stays too (docShared), and a
 	// dependency one of the copies installs is worth waiting for.
 	in.provides = sharedRefs(want)
+	in.setDocShared(in.provides)
 	in.setFreshDeps(fresh)
 	in.applyDeletesLocked(deletes, want)
 	in.applyVerifiesLocked(verifies, func(id string) bool {

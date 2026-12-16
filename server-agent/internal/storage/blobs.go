@@ -37,9 +37,9 @@ type blobStore struct {
 	mu   sync.Mutex
 	// ctx stops a Place's hash of a present blob (the server's context).
 	ctx context.Context
-	// linkCounts caches whether the volume's link counts can be trusted
-	// (countsLinksLocked), once a probe decided it; guarded by mu.
-	linkCounts *bool
+	// linkVerdict is the link probe's verdict once one probe decided it
+	// (linkVerdictLocked; probeUndecided until then); guarded by mu.
+	linkVerdict linkProbeResult
 
 	// link makes newname a hard link to oldname (os.Root.Link; tests inject
 	// failures).
@@ -56,6 +56,9 @@ type blobStore struct {
 	// copyData copies a blob's bytes in copyBlob (io.Copy; tests inject a
 	// stop part-way).
 	copyData func(dst io.Writer, src io.Reader) (int64, error)
+	// beforeHash runs in VerifyBlob right before it hashes a present blob
+	// (tests only).
+	beforeHash func()
 	// beforeLink runs inside Place right before the link (tests only).
 	beforeLink func(finalRel string)
 	// crashBeforeLink, when it returns true, makes Place stop after a new
@@ -86,11 +89,11 @@ const blobShardsDir = blobsDirName + "/sha256"
 // must be the SHA-256 the agent itself computed for the staged bytes. When
 // the blob is absent the staged file becomes the blob; when it is present the
 // staged file is dropped once the link exists. A present blob is first
-// hashed (verifiedBlob, outside the store's lock): one whose size or bytes
-// differ from the staged file is damaged and replaced by it, so the package
-// path always holds the bytes its manifest records. On a volume whose link
-// counts cannot be trusted (countsLinksLocked) the staged file becomes
-// finalRel as a plain file. The parent of finalRel must exist.
+// hashed (VerifyBlob): one whose size or bytes differ from the staged file is
+// damaged and replaced by it, so the package path always holds the bytes its
+// manifest records. On a volume whose link counts cannot be trusted
+// (countsLinksLocked) the staged file becomes finalRel as a plain file. The
+// parent of finalRel must exist.
 //
 // Crash safety: the install writes its intent (with every file's SHA-256)
 // before the first Place. A stop after a new blob was renamed into the store
@@ -101,12 +104,25 @@ const blobShardsDir = blobsDirName + "/sha256"
 // intent names, so that blob survives until the recovery ran or the staging
 // was discarded.
 func (b *blobStore) Place(stagedRel, finalRel, sum string) error {
+	return b.PlaceVerified(stagedRel, finalRel, sum, nil)
+}
+
+// PlaceVerified is Place with the blob's hash done beforehand: verified is
+// what VerifyBlob returned for this staged file and sum, called before the
+// caller took the server's install lock, so a large blob's read holds no
+// other install or delete. Place only re-checks that the blob is still that
+// file (sameBlobState); a blob that appeared or changed since is hashed here
+// (VerifyBlob again).
+func (b *blobStore) PlaceVerified(stagedRel, finalRel, sum string, verified os.FileInfo) error {
 	if !pkgfmt.ValidSHA256(sum) {
 		return errInvalidBlobSum
 	}
-	verified, err := b.verifiedBlob(stagedRel, sum)
-	if err != nil {
-		return err
+	if !b.stillVerified(sum, verified) {
+		v, err := b.VerifyBlob(stagedRel, sum)
+		if err != nil {
+			return err
+		}
+		verified = v
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -135,12 +151,27 @@ func (b *blobStore) Place(stagedRel, finalRel, sum string) error {
 	return b.placeNew(blob, stagedRel, finalRel)
 }
 
-// verifiedBlob hashes the blob of sum when the staged file is present and
-// the blob is a regular file of its size (a dedup hit), without the store's
-// lock (a large blob takes long to read), and returns the blob's FileInfo
-// when its bytes hold sum and it is still the same file afterwards; nil
-// otherwise. The error is set only when the server is closing.
-func (b *blobStore) verifiedBlob(stagedRel, sum string) (os.FileInfo, error) {
+// stillVerified reports whether the blob of sum is still the file verified
+// describes (nil: nothing was verified).
+func (b *blobStore) stillVerified(sum string, verified os.FileInfo) bool {
+	if verified == nil {
+		return false
+	}
+	fi, err := b.root.Lstat(blobRel(sum))
+	return err == nil && sameBlobState(verified, fi)
+}
+
+// VerifyBlob hashes the blob of sum when the staged file is present and the
+// blob is a regular file of its size (a dedup hit), without any lock (a large
+// blob takes long to read), and returns the blob's FileInfo when its bytes
+// hold sum and it is still the same file afterwards; nil otherwise. The
+// error is set only when the server is closing (the caller leaves the job to
+// resume). Callers that hold the install lock while placing call it before
+// taking the lock and hand the result to PlaceVerified.
+func (b *blobStore) VerifyBlob(stagedRel, sum string) (os.FileInfo, error) {
+	if !pkgfmt.ValidSHA256(sum) {
+		return nil, nil
+	}
 	si, err := b.root.Lstat(stagedRel)
 	if err != nil {
 		return nil, nil
@@ -149,6 +180,9 @@ func (b *blobStore) verifiedBlob(stagedRel, sum string) (os.FileInfo, error) {
 	fi, err := b.root.Lstat(blob)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() != si.Size() {
 		return nil, nil
+	}
+	if b.beforeHash != nil {
+		b.beforeHash()
 	}
 	got, err := hashFile(b.ctx, b.root, blob, sha256.New())
 	if cerr := b.ctx.Err(); cerr != nil {
@@ -172,7 +206,7 @@ func sameBlobState(a, c os.FileInfo) bool {
 
 // blobHolds reports whether the present blob (blob is its Lstat) may be
 // linked: when the staged file is absent (the recovery of an interrupted
-// Place, which hashed the blob first), or when verifiedBlob hashed this very
+// Place, which hashed the blob first), or when VerifyBlob hashed this very
 // blob to the staged file's SHA-256 (verified). A blob of another size, or
 // one that did not hash to sum or changed since, is damaged.
 func (b *blobStore) blobHolds(blob os.FileInfo, stagedRel string, verified os.FileInfo) bool {
@@ -543,27 +577,26 @@ type linkProbeResult int
 const (
 	// probeUndecided: the probe could not be made, or its link failed for
 	// another reason than missing link support; the per-file attempts
-	// decide.
+	// decide, and the next call probes again.
 	probeUndecided linkProbeResult = iota
 	// probeNoLinks: the volume has no hard links (fsx.IsLinkUnsupported).
 	probeNoLinks
 	// probeCountsWrong: the link worked but the probe does not count two
-	// links (or its count is unreadable).
+	// links, or its count cannot be read: the counts are not trusted.
 	probeCountsWrong
 	// probeLinksCount: the link worked and the probe counts two links.
 	probeLinksCount
 )
 
 // linksWork reports whether the store's volume supports hard links at all,
-// with link counts the store can trust, by linking a fresh probe file
-// inside .blobs (probeLinksLocked). It is false for a link failure that
-// means no hardlinks (fsx.IsLinkUnsupported) and for a volume whose link
-// counts lie (countsLinksLocked); any other failure leaves the answer to
-// the per-file attempts.
+// with link counts the store can trust (linkVerdictLocked). It is false for
+// a volume without hardlinks (fsx.IsLinkUnsupported) and for one whose link
+// counts are not trusted (countsLinksLocked); an undecided probe leaves the
+// answer to the per-file attempts.
 func (b *blobStore) linksWork() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	r := b.probeLinksLocked()
+	r := b.linkVerdictLocked()
 	return r != probeNoLinks && r != probeCountsWrong
 }
 
@@ -572,20 +605,31 @@ func (b *blobStore) linksWork() bool {
 // store trusts a link count of 1 to mean that no package path links a file
 // (Unplace reclaims such a blob into staging, where a resumed upload
 // truncates it; Sweep removes it), so on a volume that accepts link(2) but
-// reports one link for every file (some FUSE and network mounts) it makes no
-// links at all. The verdict is cached once a probe decided it; a volume
-// without links, or a probe that could not be made, answers true (the
-// per-file attempts fall back to plain files). Caller holds mu.
+// reports one link for every file (some FUSE and network mounts), or whose
+// count cannot be read, it makes no links at all. A volume without links,
+// or a probe that could not be made, answers true (the per-file attempts
+// fall back to plain files). Caller holds mu.
 func (b *blobStore) countsLinksLocked() bool {
-	if b.linkCounts == nil {
-		b.probeLinksLocked()
+	return b.linkVerdictLocked() != probeCountsWrong
+}
+
+// linkVerdictLocked returns the link probe's verdict: the first decided one
+// (no links, counts not trusted, or counts trusted) is kept for the store's
+// lifetime; an undecided probe is repeated at the next call. Caller holds
+// mu.
+func (b *blobStore) linkVerdictLocked() linkProbeResult {
+	if b.linkVerdict != probeUndecided {
+		return b.linkVerdict
 	}
-	return b.linkCounts == nil || *b.linkCounts
+	b.linkVerdict = b.probeLinksLocked()
+	if b.linkVerdict == probeCountsWrong {
+		slog.Warn("storage: the storage directory reports wrong or unreadable link counts; its packages stay plain files")
+	}
+	return b.linkVerdict
 }
 
 // probeLinksLocked links a fresh probe file inside .blobs and reads its
-// link count; a probe that linked and counted (two links or not) sets the
-// cached linkCounts. Caller holds mu.
+// link count. Caller holds mu.
 func (b *blobStore) probeLinksLocked() linkProbeResult {
 	probe := blobsDirName + "/" + linkProbeName
 	link := probe + ".link"
@@ -607,19 +651,10 @@ func (b *blobStore) probeLinksLocked() linkProbeResult {
 		}
 		return probeUndecided
 	}
-	n, err := b.countLinks(b.root, probe)
-	if err != nil {
+	if n, err := b.countLinks(b.root, probe); err != nil || n != 2 {
 		return probeCountsWrong
 	}
-	counts, first := n == 2, b.linkCounts == nil
-	b.linkCounts = &counts
-	if counts {
-		return probeLinksCount
-	}
-	if first {
-		slog.Warn("storage: the storage directory reports wrong link counts; its packages stay plain files")
-	}
-	return probeCountsWrong
+	return probeLinksCount
 }
 
 // Release removes one package path (unlink only; the blob and every other

@@ -12,6 +12,7 @@ import (
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"slices"
+	"syscall"
 )
 
 // startAdopt runs adoptCatalog once in the background after New: hashing a
@@ -70,9 +71,20 @@ func (s *Server) adoptCatalog(ctx context.Context) error {
 		slog.Info("storage: linked package files into the content store", "count", p.linked)
 	}
 	if p.failed > 0 {
-		return fmt.Errorf("storage: %d package files could not be adopted: %w", p.failed, p.first)
+		return fmt.Errorf("storage: %d package files could not be adopted (first: %s)", p.failed, adoptFailureClass(p.first))
 	}
 	return nil
+}
+
+// adoptFailureClass names an adopt failure without the package paths its
+// error text carries (an *os.PathError or *os.LinkError names one or two):
+// the system error where there is one, else a fixed class.
+func adoptFailureClass(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	return "adopt failed"
 }
 
 // adoptPass is the state of one adoptCatalog run.
@@ -157,7 +169,7 @@ func (p *adoptPass) file(rootName string, root *os.Root, blobs *blobStore, id st
 	case errors.Is(err, errAdoptBusy):
 		slog.Debug("storage: a package file is in use; adopting it later", "package", id)
 	case err != nil:
-		slog.Debug("storage: adopting a package file failed", "package", id, "error", err)
+		slog.Debug("storage: adopting a package file failed", "package", id, "error", adoptFailureClass(err))
 		p.failed++
 		if p.first == nil {
 			p.first = err

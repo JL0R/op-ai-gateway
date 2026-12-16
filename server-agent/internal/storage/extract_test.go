@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // extractEnv is a storage server for extract tests; reopen starts a new one
@@ -717,4 +719,42 @@ func TestExtractIntoExistingSharedVerifiesItsFiles(t *testing.T) {
 			t.Fatal("b3 still holds the extracted entry")
 		}
 	})
+}
+
+// A binary extract whose repacked archive is already stored hashes that blob
+// before its commit takes the install lock, and links it.
+func TestExtractDedupHashRunsOutsideTheInstallLock(t *testing.T) {
+	first, _ := binaryExtractEnv(t, nil)
+	if rep := first.extract(binaryExtract("sjb_x1")); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("first extract: %+v", rep)
+	}
+	repacked, err := os.ReadFile(filepath.Join(first.bin, "llama", "b1.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	e, _ := binaryExtractEnv(t, nil)
+	e.uploadBinary("b3", "b3", repacked)
+	var hashes, lockFree atomic.Int32
+	e.s.binBlobs.beforeHash = func() {
+		hashes.Add(1)
+		got := make(chan struct{})
+		go e.s.installLocked(func() { close(got) })
+		select {
+		case <-got:
+			lockFree.Add(1)
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if rep := e.extract(binaryExtract("sjb_x2")); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("extract: %+v", rep)
+	}
+	if hashes.Load() != 1 || lockFree.Load() != 1 {
+		t.Fatalf("hashes %d, with the install lock free %d; want 1 hash without the lock", hashes.Load(), lockFree.Load())
+	}
+	a := mustStat(t, filepath.Join(e.bin, "llama", "b1.zip"))
+	b := mustStat(t, filepath.Join(e.bin, "llama", "b3.zip"))
+	if !os.SameFile(a, b) {
+		t.Fatal("the repacked archive does not link the stored blob")
+	}
 }
