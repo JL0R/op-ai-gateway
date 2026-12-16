@@ -4,8 +4,10 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"testing"
@@ -304,7 +306,7 @@ func TestRetentionBlockedByUnknownInventory(t *testing.T) {
 	// copy yet: the package may be installed without the inventory saying
 	// so.
 	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, later)
-	f.e.svc.noteInstalledCopy(f.ai.ID, "sjb_pending")
+	f.e.svc.noteInstalledCopy(f.ai.ID, "sjb_pending", "pkg_pending")
 	wantBlocked("copy after the report")
 
 	// A check error is never hidden by retention_blocked.
@@ -683,4 +685,199 @@ func TestRetentionFailedCopyDoesNotBlock(t *testing.T) {
 	if st := f.sourceNow(t, src.ID); st.State != "" {
 		t.Fatalf("source after a failed copy = %q", st.State)
 	}
+}
+
+// retentionHookStore runs a hook once before the next read of a kind, to
+// force an interleaving of a retention run with an ingest or an operator.
+type retentionHookStore struct {
+	routing.Store
+	beforeInstalled func(serverID string) bool // true: the hook ran, drop it
+	beforeActive    func()
+	beforePackages  func()
+}
+
+func (h *retentionHookStore) InstalledPackages(ctx context.Context, serverID string) ([]routing.InstalledPackage, error) {
+	rows, err := h.Store.InstalledPackages(ctx, serverID)
+	if hook := h.beforeInstalled; hook != nil && hook(serverID) {
+		h.beforeInstalled = nil
+	}
+	return rows, err
+}
+
+func (h *retentionHookStore) ActiveStorageJobs(ctx context.Context) ([]routing.StorageJob, error) {
+	if hook := h.beforeActive; hook != nil {
+		h.beforeActive = nil
+		hook()
+	}
+	return h.Store.ActiveStorageJobs(ctx)
+}
+
+func (h *retentionHookStore) StoragePackagesByServer(ctx context.Context, serverID string) ([]routing.StoragePackage, error) {
+	if hook := h.beforePackages; hook != nil {
+		h.beforePackages = nil
+		hook()
+	}
+	return h.Store.StoragePackagesByServer(ctx, serverID)
+}
+
+func (f uploadFixture) hookRetention() *retentionHookStore {
+	h := &retentionHookStore{Store: f.e.svc.routes}
+	f.e.svc.routes = h
+	return h
+}
+
+// TestRetentionInventoryNotedDuringRowsRead pins the read order: an
+// inventory stored and noted after the run read the target's rows (which
+// do not hold a copy yet) must not settle that copy by time, or the copied
+// package, missing from the rows, would be deleted while installed.
+func TestRetentionInventoryNotedDuringRowsRead(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	f.runningCopy(t, "sjb_copy", "c1")
+	done := f.e.now.Add(time.Second)
+	f.e.svc.clock = func() time.Time { return done }
+	f.reportCopy(t, "sjb_copy", transferPhaseDone)
+	h := f.hookRetention()
+	// The run has read the old rows (no c1); the new inventory holding the
+	// copy is stored and noted, well after the copy's grace, before the run
+	// judges the copies.
+	h.beforeInstalled = func(serverID string) bool {
+		if serverID != f.ai.ID {
+			return false
+		}
+		f.installedJobs(t, f.ai.ID, done.Add(installedCopyReportGrace+time.Second), "sjb_copy", "c1")
+		return true
+	}
+	f.retain(t, src.ID)
+	if _, ok := f.deleteJobs(t)["c1"]; ok {
+		t.Fatal("retention deleted the package a copy installed while the run read the older inventory")
+	}
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRetentionBlocked {
+		t.Fatalf("source = %q, want retention_blocked while the copy is unsettled", st.State)
+	}
+	// The next run reads the inventory that holds the copy.
+	f.retain(t, src.ID)
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c3")
+	f.wantStates(t, routing.StoragePackageDeleting, "c2")
+}
+
+// TestRetentionCopyDoneDuringRunStopsDeletes pins that a copy created and
+// reported done after the run read the inventories (so neither busy nor in
+// them) stops the run's deletes, and the next pass runs it again.
+func TestRetentionCopyDoneDuringRunStopsDeletes(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	h := f.hookRetention()
+	h.beforePackages = func() {
+		f.runningCopy(t, "sjb_late", "c1")
+		f.reportCopy(t, "sjb_late", transferPhaseDone)
+	}
+	again, err := f.e.svc.retainGitHubSource(f.e.ctx, f.sourceNow(t, src.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again {
+		t.Fatal("a run whose deletes a copy stopped did not ask to run again")
+	}
+	if jobs := f.deleteJobs(t); len(jobs) != 0 {
+		t.Fatalf("retention deleted %v after a copy finished during the run", slices.Collect(maps.Keys(jobs)))
+	}
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+}
+
+// TestRetentionSourceChangedDuringRun pins that a change of the source while
+// its retention runs keeps it due: the run, working from the old row, does
+// not write its mark over the change's forget.
+func TestRetentionSourceChangedDuringRun(t *testing.T) {
+	f, src := newRetentionFixture(t, 3)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	h := f.hookRetention()
+	h.beforeActive = func() {
+		if _, err := f.e.svc.UpdateGitHubSource(f.e.ctx, f.owner, f.st.ID, src.ID, GitHubSourceRequest{
+			Mode: routing.GitHubModeAuto, KeepVersions: 1, Tracked: []routing.GitHubTrack{trackCUDA, trackVulkan},
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	now := f.e.now
+	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{src}, now); err != nil {
+		t.Fatal(err)
+	}
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+	if !f.e.svc.githubRetentionDue(f.sourceNow(t, src.ID), false, now) {
+		t.Fatal("the run overwrote the forget of a source changed while it ran")
+	}
+	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{f.sourceNow(t, src.ID)}, now); err != nil {
+		t.Fatal(err)
+	}
+	f.wantStates(t, routing.StoragePackageDeleting, "c1")
+	if f.e.svc.githubRetentionDue(f.sourceNow(t, src.ID), false, now) {
+		t.Fatal("an unchanged source is still due right after its run")
+	}
+}
+
+// pendingCopies is how many copies onto serverID wait to be settled.
+func (f uploadFixture) pendingCopies(serverID string) int {
+	f.e.svc.storage.mu.Lock()
+	defer f.e.svc.storage.mu.Unlock()
+	return len(f.e.svc.storage.installedMarks[serverID].copies)
+}
+
+// TestInstalledCopiesPrunedWithoutRetention pins that done copies do not
+// pile up when no retention run settles them: a noted inventory drops those
+// it settles by time, and a copy older than twice the inventory age limit
+// is dropped when the next copy is noted.
+func TestInstalledCopiesPrunedWithoutRetention(t *testing.T) {
+	f, _ := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.runningCopy(t, "sjb_a", "c1")
+	f.reportCopy(t, "sjb_a", transferPhaseDone)
+	// Within the grace the copy stays.
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, f.e.now.Add(time.Second))
+	if n := f.pendingCopies(f.ai.ID); n != 1 {
+		t.Fatalf("copies within the grace = %d, want 1", n)
+	}
+	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, f.e.now.Add(installedCopyReportGrace+time.Second))
+	if n := f.pendingCopies(f.ai.ID); n != 0 {
+		t.Fatalf("copies after an inventory past the grace = %d, want 0", n)
+	}
+	// No inventory any more: an aged copy goes when the next is noted.
+	f.runningCopy(t, "sjb_b", "c2")
+	f.reportCopy(t, "sjb_b", transferPhaseDone)
+	f.e.svc.clock = func() time.Time { return f.e.now.Add(2*installedInventoryMaxAge + time.Second) }
+	f.runningCopy(t, "sjb_c", "c1")
+	f.reportCopy(t, "sjb_c", transferPhaseDone)
+	if n := f.pendingCopies(f.ai.ID); n != 1 {
+		t.Fatalf("copies after an aged one = %d, want 1 (the new one)", n)
+	}
+}
+
+// TestRetentionCopyOfInstalledPackageSettles pins that an explicit copy of
+// a package already installed (the agent adopts the earlier record, so no
+// inventory row carries the new job id) is settled by the row holding its
+// package and does not block retention.
+func TestRetentionCopyOfInstalledPackageSettles(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	f.installedJobs(t, f.ai.ID, f.e.now, "sjb_first", "c1")
+	f.runningCopy(t, "sjb_again", "c1")
+	done := f.e.now.Add(time.Second)
+	f.e.svc.clock = func() time.Time { return done }
+	f.reportCopy(t, "sjb_again", transferPhaseDone)
+	f.installedJobs(t, f.ai.ID, done.Add(time.Second), "sjb_first", "c1")
+	f.retain(t, src.ID)
+	if st := f.sourceNow(t, src.ID); st.State != "" {
+		t.Fatalf("source = %q, want no retention_blocked", st.State)
+	}
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c3")
+	f.wantStates(t, routing.StoragePackageDeleting, "c2")
 }

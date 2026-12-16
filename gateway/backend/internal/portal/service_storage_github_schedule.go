@@ -213,13 +213,14 @@ func (s *Service) doneGitHubApplying(sourceID string) {
 
 // forgetGitHubSourceChecks drops a source's marks (the source is gone).
 // Call with ghSourceMu held, so a check being recorded cannot add them
-// back.
+// back; a retention run in flight does not either (forgetGitHubRetention
+// moves its generation on; pruneGitHubCheckMarks drops that later).
 func (s *Service) forgetGitHubSourceChecks(sourceID string) {
 	s.storage.mu.Lock()
-	defer s.storage.mu.Unlock()
 	delete(s.storage.ghChecks, sourceID)
 	delete(s.storage.ghApplying, sourceID)
-	delete(s.storage.ghRetention, sourceID)
+	s.storage.mu.Unlock()
+	s.forgetGitHubRetention(sourceID)
 }
 
 // pruneGitHubCheckMarks drops the check and retention marks of sources that
@@ -228,7 +229,7 @@ func (s *Service) forgetGitHubSourceChecks(sourceID string) {
 // It reads the sources of every server, and only while there are marks.
 func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.AIServer) error {
 	s.storage.mu.Lock()
-	marks := len(s.storage.ghChecks) + len(s.storage.ghApplying) + len(s.storage.ghRetention)
+	marks := len(s.storage.ghChecks) + len(s.storage.ghApplying) + len(s.storage.ghRetention) + len(s.storage.ghRetentionGen)
 	s.storage.mu.Unlock()
 	if marks == 0 {
 		return nil
@@ -245,22 +246,21 @@ func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.A
 	}
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
-	for id := range s.storage.ghChecks {
-		if _, ok := exists[id]; !ok {
-			delete(s.storage.ghChecks, id)
-		}
-	}
-	for id := range s.storage.ghApplying {
-		if _, ok := exists[id]; !ok {
-			delete(s.storage.ghApplying, id)
-		}
-	}
-	for id := range s.storage.ghRetention {
-		if _, ok := exists[id]; !ok {
-			delete(s.storage.ghRetention, id)
-		}
-	}
+	dropMissingSources(s.storage.ghChecks, exists)
+	dropMissingSources(s.storage.ghApplying, exists)
+	dropMissingSources(s.storage.ghRetention, exists)
+	dropMissingSources(s.storage.ghRetentionGen, exists)
 	return nil
+}
+
+// dropMissingSources deletes the entries of marks whose source id is not in
+// exists.
+func dropMissingSources[V any](marks map[string]V, exists map[string]struct{}) {
+	for id := range marks {
+		if _, ok := exists[id]; !ok {
+			delete(marks, id)
+		}
+	}
 }
 
 // --- outcomes -------------------------------------------------------------------

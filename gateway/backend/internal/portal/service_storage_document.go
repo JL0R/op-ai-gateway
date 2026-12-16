@@ -643,12 +643,19 @@ type storageRuntime struct {
 	// every auto source is retained at the first pass. Guarded by mu.
 	ghRetention      map[string]ghRetentionMark
 	ghRetentionDirty map[string]struct{}
+	// ghRetentionGen is, per GitHub source, how often it changed in this
+	// process: a retention run writes its mark only if the generation it
+	// started with is still current (markGitHubRetention). Guarded by mu.
+	ghRetentionGen map[string]uint64
 	// installedMarks are, per AI server, when this process last stored its
-	// installed-package inventory and when a copy onto it last finished
-	// (installedMark); retention trusts only a fresh inventory newer than
-	// its copies. Memory only: after a restart no inventory counts until
-	// the server reports it again. Guarded by mu.
+	// installed-package inventory and the copies onto it reported done that
+	// no stored inventory settled yet (installedMark); retention trusts only
+	// a fresh inventory that settles them. installedEpoch counts the copies
+	// reported done: a retention run deletes only while it is unchanged
+	// since the run read the inventories. Memory only: after a restart no
+	// inventory counts until the server reports it again. Guarded by mu.
 	installedMarks map[string]installedMark
+	installedEpoch uint64
 	// ghSourceMu serializes the read-modify-write of GitHub source rows (an
 	// operator's change, a delete and the scheduler's outcome with its
 	// mark). Lock order: ghSourceMu, then mu; never taken with mu or
@@ -1203,7 +1210,7 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID && jr.Phase == transferPhaseDone {
 		// A copy cancelled or failed by the gateway that the target finished
 		// anyway: its inventory may not show the package yet.
-		s.noteInstalledCopy(job.TargetServerID, job.ID)
+		s.noteInstalledCopy(job.TargetServerID, job.ID, job.PackageID)
 	}
 	if lateIngestDone(job, serverID, jr) {
 		return s.removeLateIngest(ctx, job)

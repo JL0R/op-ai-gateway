@@ -1320,9 +1320,15 @@ keep it); a shared package needs more (below).
   an unchanged one every `system_report_interval`, 30 minutes by default), and every copy onto it
   reported `done` must be settled by a stored inventory: one that holds the copy (its rows'
   `install_job_id` is the copy job's id, so an inventory that arrived before the done report
-  settles it at once), or one stored more than 5 seconds after the done report that does not (the
-  package was removed again; the grace covers an inventory sampled just before the install). Until
-  then the done report may have run ahead of the inventory that shows the package. A failed or
+  settles it at once), one with a row of the copied package (an explicit copy of a shared package
+  an earlier copy installed reports `done` with the earlier record, so no row carries its job id;
+  the package is installed either way), or one stored more than 5 seconds after the done report
+  that does not (the package was removed again; the grace covers an inventory sampled just before
+  the install). Until then the done report may have run ahead of the inventory that shows the
+  package. A run reads a server's report time and its unsettled copies before its rows, so rows
+  older than the report time a copy is judged by never settle it; storing an inventory drops the
+  copies its time settles, and a copy older than twice the age limit is dropped when the next copy
+  is noted (an inventory that old is stale and blocks by itself). A failed or
   cancelled copy installed nothing (the agent undid it) and never blocks; one the agent finishes
   after the gateway gave up on it reports `done` late and counts like any done copy. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
@@ -1347,7 +1353,12 @@ keep it); a shared package needs more (below).
   under the catalog lock just before its delete (still not excluded, no job on it); a package the
   delete refuses then (`storage.package_busy`, among it a late extract result that may still change
   it, `storage.package_in_use`, or gone) is skipped for this run and logged, and the rest of the run
-  goes on. A store error fails the run, which the next pass repeats.
+  goes on. A copy reported `done` after the run read the inventories stops the run's remaining
+  deletes (the copied package may be among them, and the copy is noted before its job leaves the
+  active set, so it is either still busy at the re-check or seen here); the next pass runs it again.
+  A store error fails the run, which the next pass repeats. A change of the source while its run is
+  in flight keeps the source due: the run, working from the old row, does not write its mark over
+  the change.
 - **Source state precedence.** The source's `state` is shared with the scheduled check: a failed
   check (`rate_limited` or `error`) and a failing download (`error` with its code) come first and
   are never replaced by retention; `retention_blocked` is set only on a source without another
@@ -1393,7 +1404,8 @@ storage.invalid_limit`) lists the jobs of the server newest first, each with
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
 snapshot; a job the gateway created by itself has an empty `initiated_by` and the
 snapshot's `reason`: `auto_download` for a scheduled GitHub download and `retention` for a
-package delete of a source's automatic retention,
+package delete of a source's automatic retention, whose snapshot also lists the deleted package's
+`dependencies`, which releases them to retention's shared-package clean-up,
 [§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
 the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
