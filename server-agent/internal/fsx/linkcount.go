@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
 // Package fsx holds small filesystem helpers shared by the storage blob
 // store and AI-server dedup: hardlink counts, link-support detection and
 // the file-in-use check of a rename.
