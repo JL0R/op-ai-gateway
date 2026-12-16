@@ -29,18 +29,20 @@ const (
 	hfMaxRequestIDLen  = 128
 )
 
-// hfImportJob is one Hugging Face import of the document. The fields above
-// mu are set before the job is published and never change afterwards; the
-// ones below are guarded by mu.
-type hfImportJob struct {
+// importJob is one Hugging Face or GitHub import of the document: its files
+// are downloaded from src into staging, verified and installed. The fields
+// above mu are set before the job is published and never change afterwards;
+// the ones below are guarded by mu.
+type importJob struct {
 	jobID    string
-	spec     transfer.HFImport
-	pkg      transfer.PackageSpec // normalised: a model, files from the HF list
+	src      importSource
+	codes    importCodes
+	pkg      transfer.PackageSpec // normalised: a model from the HF list, or a GitHub asset's binary
 	root     *os.Root
 	rootDir  string
 	pkgDir   string
 	staging  string
-	files    []*hfFile
+	files    []*importFile
 	validJob bool
 	intent   *installIntent
 	ctx      context.Context
@@ -56,9 +58,46 @@ type hfImportJob struct {
 	gone    bool // left the document
 	running bool // the worker goroutine has not exited
 	removed bool // staging was removed (or handed to discardStaging)
+	// inspecting is the open archive of a running binary inspection; closing
+	// it (Close, the job leaving) aborts the inspection.
+	inspecting *os.File
 }
 
-type hfFile struct {
+// importSource is where an import's files come from.
+type importSource interface {
+	// download appends the rest of file f to dst, resuming where dst ends
+	// when the source allows it; a transient failure is a retryable
+	// fetchError and the caller resumes from dst.Offset().
+	download(ctx context.Context, f transfer.HFFileSpec, dst *resumable.File, progress func(int64)) error
+}
+
+// importCodes are the error codes and the hash mismatch message of an
+// import, per source.
+type importCodes struct {
+	download     downloadCodes
+	hashMismatch string
+	hashMsg      string // the message of a file whose SHA-256 differs from the expected one
+}
+
+var hfImportCodes = importCodes{
+	download:     hfDownloadCodes,
+	hashMismatch: errHFHashMismatch,
+	hashMsg:      "file content does not match its LFS SHA-256",
+}
+
+// hfSource downloads the files of one repository commit from Hugging Face.
+type hfSource struct {
+	c            *hfClient
+	repo, commit string
+}
+
+func (h hfSource) download(ctx context.Context, f transfer.HFFileSpec, dst *resumable.File, progress func(int64)) error {
+	return h.c.download(ctx, h.repo, h.commit, f, dst, progress)
+}
+
+// An importFile's spec is a Hugging Face file, or a GitHub asset as an
+// LFS-like one: its SHA-256 (GitHub's digest) known in advance, resumable.
+type importFile struct {
 	spec     transfer.HFFileSpec
 	staged   string // .staging/<job>/files/<index>
 	done     int64  // bytes on disk (mu)
@@ -66,54 +105,65 @@ type hfFile struct {
 	sum      string // SHA-256 once complete (mu)
 }
 
-// newHFImportJob validates spec and restores or creates its staging. It
-// returns a job that is queued (a worker downloads), installing with an
-// intent (a worker completes the interrupted install), done (a matching
-// manifest exists) or failed.
-func (s *Server) newHFImportJob(spec transfer.HFImport) *hfImportJob {
-	ctx, cancel := context.WithCancel(s.ctx)
-	j := &hfImportJob{jobID: spec.JobID, spec: spec, validJob: validID(spec.JobID), ctx: ctx, cancel: cancel, phase: transfer.PhaseQueued}
-	if f := s.validateHFImport(j); f != nil {
+// newHFImportJob validates spec and restores or creates its staging
+// (setupImport).
+func (s *Server) newHFImportJob(spec transfer.HFImport) *importJob {
+	j := s.newImportJob(spec.JobID, hfSource{c: s.hf, repo: spec.Repo, commit: spec.Commit}, hfImportCodes)
+	if f := s.validateHFImport(j, spec); f != nil {
 		j.phase, j.errCode, j.errMsg = transfer.PhaseFailed, f.code, f.msg
 		return j
 	}
+	s.setupImport(j)
+	return j
+}
+
+// newImportJob is a queued import job of src, not yet validated.
+func (s *Server) newImportJob(jobID string, src importSource, codes importCodes) *importJob {
+	ctx, cancel := context.WithCancel(s.ctx)
+	return &importJob{jobID: jobID, src: src, codes: codes, validJob: validID(jobID), ctx: ctx, cancel: cancel, phase: transfer.PhaseQueued}
+}
+
+// setupImport restores or creates a validated job's staging. It leaves the
+// job queued (a worker downloads), installing with an intent (a worker
+// completes the interrupted install), done (a matching manifest exists) or
+// failed.
+func (s *Server) setupImport(j *importJob) {
 	ij := j.installJob()
 	if done, f := s.matchingManifest(ij); f != nil {
-		s.failHFSetup(j, f)
-		return j
+		s.failImportSetup(j, f)
+		return
 	} else if done != nil {
 		j.phase, j.result = transfer.PhaseDone, done
-		return j
+		return
 	}
 	if in, f := s.loadIntent(ij); f != nil {
-		s.failHFSetup(j, f)
-		return j
+		s.failImportSetup(j, f)
+		return
 	} else if in != nil {
 		j.intent = in
 		for i, f := range j.files {
 			f.done, f.complete, f.sum = f.spec.Size, true, in.Files[i].SHA256
 		}
 		j.phase = transfer.PhaseInstalling
-		return j
+		return
 	}
 	if f := s.destinationFree(ij); f != nil {
-		s.failHFSetup(j, f)
-		return j
+		s.failImportSetup(j, f)
+		return
 	}
-	if f := s.restoreHFStaging(j); f != nil {
-		s.failHFSetup(j, f)
-		return j
+	if f := s.restoreImportStaging(j); f != nil {
+		s.failImportSetup(j, f)
+		return
 	}
 	if remaining := j.remainingLocked(); remaining > 0 {
-		if f := reserveFailure(s.space.Reserve(j.jobID, j.rootDir, remaining), errHFNoSpace, "import"); f != nil {
-			s.failHFSetup(j, f)
-			return j
+		if f := reserveFailure(s.space.Reserve(j.jobID, j.rootDir, remaining), j.codes.download.noSpace, "import"); f != nil {
+			s.failImportSetup(j, f)
+			return
 		}
 	}
-	return j
 }
 
-func (s *Server) failHFSetup(j *hfImportJob, f *jobFailure) {
+func (s *Server) failImportSetup(j *importJob, f *jobFailure) {
 	j.phase, j.errCode, j.errMsg = transfer.PhaseFailed, f.code, f.msg
 	s.space.Release(j.jobID)
 	if j.validJob && j.root != nil {
@@ -122,11 +172,11 @@ func (s *Server) failHFSetup(j *hfImportJob, f *jobFailure) {
 	j.removed = true
 }
 
-func (s *Server) validateHFImport(j *hfImportJob) *jobFailure {
-	if f := s.validateHFTarget(j); f != nil {
+func (s *Server) validateHFImport(j *importJob, h transfer.HFImport) *jobFailure {
+	if f := s.validateHFTarget(j, h); f != nil {
 		return f
 	}
-	h, p := j.spec, j.spec.Package
+	p := h.Package
 	if len(h.Files) == 0 || len(h.Files) > hfMaxImportFiles {
 		return hfInvalid("invalid number of files")
 	}
@@ -141,7 +191,7 @@ func (s *Server) validateHFImport(j *hfImportJob) *jobFailure {
 	j.pkg = transfer.PackageSpec{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name}
 	for i, f := range h.Files {
 		j.pkg.Files = append(j.pkg.Files, transfer.FileSpec{RelPath: f.RelPath, Size: f.Size})
-		j.files = append(j.files, &hfFile{spec: f, staged: j.staging + "/files/" + strconv.Itoa(i)})
+		j.files = append(j.files, &importFile{spec: f, staged: j.staging + "/files/" + strconv.Itoa(i)})
 	}
 	return nil
 }
@@ -152,11 +202,11 @@ func hfInvalid(msg string) *jobFailure { return &jobFailure{errHFInvalidRequest,
 // validateHFTarget checks the import's job id, repository, commit and
 // package coordinates and resolves its storage root, package directory and
 // staging directory into j.
-func (s *Server) validateHFTarget(j *hfImportJob) *jobFailure {
+func (s *Server) validateHFTarget(j *importJob, h transfer.HFImport) *jobFailure {
 	if !j.validJob {
 		return hfInvalid("invalid job id")
 	}
-	h, p := j.spec, j.spec.Package
+	p := h.Package
 	if !validHFRepo(h.Repo) || !validHFCommit(h.Commit) {
 		return &jobFailure{errHFInvalidRepo, "invalid repository or commit"}
 	}
@@ -222,10 +272,10 @@ func checkHFFile(f transfer.HFFileSpec) string {
 	return ""
 }
 
-// restoreHFStaging creates the staging directory and reads every file's
+// restoreImportStaging creates the staging directory and reads every file's
 // checkpoint. A complete file gets its sum.
-func (s *Server) restoreHFStaging(j *hfImportJob) *jobFailure {
-	ioFail := &jobFailure{errHFIOFailed, "staging could not be prepared"}
+func (s *Server) restoreImportStaging(j *importJob) *jobFailure {
+	ioFail := &jobFailure{j.codes.download.ioFailed, "staging could not be prepared"}
 	if err := j.root.MkdirAll(j.staging+"/files", 0o700); err != nil {
 		slog.Warn("storage: import staging failed", "job", j.jobID, "error", err)
 		return ioFail
@@ -254,10 +304,10 @@ func (s *Server) restoreHFStaging(j *hfImportJob) *jobFailure {
 // installJob snapshots the import for the shared install path. An LFS file's
 // SHA-256 is known in advance and pins the manifest; a non-LFS file's is
 // computed.
-func (j *hfImportJob) installJob() *installJob {
+func (j *importJob) installJob() *installJob {
 	ij := &installJob{
 		ctx: j.ctx, jobID: j.jobID, spec: j.pkg, root: j.root, pkgDir: j.pkgDir,
-		staging: j.staging, ioCode: errHFIOFailed, gone: j.isGone,
+		staging: j.staging, ioCode: j.codes.download.ioFailed, gone: j.isGone,
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -267,7 +317,7 @@ func (j *hfImportJob) installJob() *installJob {
 	return ij
 }
 
-func (j *hfImportJob) remainingLocked() int64 {
+func (j *importJob) remainingLocked() int64 {
 	var r int64
 	for _, f := range j.files {
 		r += f.spec.Size - f.done
@@ -275,18 +325,18 @@ func (j *hfImportJob) remainingLocked() int64 {
 	return r
 }
 
-func (j *hfImportJob) isGone() bool {
+func (j *importJob) isGone() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.gone
 }
 
-func (j *hfImportJob) needsWorker() bool {
+func (j *importJob) needsWorker() bool {
 	return j.phase == transfer.PhaseQueued || (j.phase == transfer.PhaseInstalling && j.intent != nil)
 }
 
 // fail records a terminal failure (a done or failed job stays as it is).
-func (j *hfImportJob) fail(code, msg string) {
+func (j *importJob) fail(code, msg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.phase == transfer.PhaseDone || j.phase == transfer.PhaseFailed {
@@ -295,7 +345,7 @@ func (j *hfImportJob) fail(code, msg string) {
 	j.phase, j.errCode, j.errMsg, j.current = transfer.PhaseFailed, code, msg, ""
 }
 
-func (j *hfImportJob) setPhase(p string) {
+func (j *importJob) setPhase(p string) {
 	j.mu.Lock()
 	j.phase = p
 	if p != transfer.PhaseTransferring {
@@ -306,7 +356,7 @@ func (j *hfImportJob) setPhase(p string) {
 
 // leave marks the job as gone from the document and aborts its worker. The
 // staging goes now when no worker runs, else when the worker exits.
-func (s *Server) leaveHFImport(j *hfImportJob) {
+func (s *Server) leaveImport(j *importJob) {
 	j.mu.Lock()
 	j.gone = true
 	rm := !j.running && !j.removed && j.validJob && j.root != nil
@@ -315,6 +365,7 @@ func (s *Server) leaveHFImport(j *hfImportJob) {
 	}
 	j.mu.Unlock()
 	j.cancel()
+	j.abortInspection()
 	s.space.Release(j.jobID)
 	if rm {
 		s.discardStaging(j.root, j.jobID)
@@ -323,7 +374,7 @@ func (s *Server) leaveHFImport(j *hfImportJob) {
 
 // exitWorker ends the worker; a terminal or leaving job's staging goes. After
 // Close aborted the worker the staging stays for the next start.
-func (s *Server) exitWorker(j *hfImportJob) {
+func (s *Server) exitWorker(j *importJob) {
 	j.cancel() // nothing runs on the job's context any more
 	j.mu.Lock()
 	j.running = false
@@ -340,7 +391,7 @@ func (s *Server) exitWorker(j *hfImportJob) {
 
 // spawnImport starts the worker of a job that needs one. Called before the
 // job is published; after Close started nothing is spawned.
-func (s *Server) spawnImport(j *hfImportJob) bool {
+func (s *Server) spawnImport(j *importJob) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing.Load() {
@@ -356,31 +407,19 @@ func (s *Server) spawnImport(j *hfImportJob) bool {
 // runImport downloads, verifies and installs one import. At most
 // MaxConcurrent imports transfer at once (the gateway queues; this is
 // defence in depth); completing an interrupted install needs no slot.
-func (s *Server) runImport(j *hfImportJob) {
+func (s *Server) runImport(j *importJob) {
 	defer s.wg.Done()
 	defer s.exitWorker(j)
+	var listing *pkgfmt.Listing
 	if j.intent == nil {
-		select {
-		case s.importSem <- struct{}{}:
-		case <-j.ctx.Done():
+		l, ok := s.fetchImport(j)
+		if !ok {
 			return
 		}
-		f := s.transferHF(j)
-		if f == nil {
-			f = s.verifyHF(j)
-		}
-		<-s.importSem
-		if j.ctx.Err() != nil || f == errAborted {
-			return // Close (staging kept) or the job left (staging goes)
-		}
-		if f != nil {
-			j.fail(f.code, f.msg)
-			s.space.Release(j.jobID)
-			return
-		}
+		listing = l
 	}
 	j.setPhase(transfer.PhaseInstalling)
-	res, f := s.finalizePackage(j.installJob(), nil, j.intent)
+	res, f := s.finalizePackage(j.installJob(), listing, j.intent)
 	if f == errSimulatedCrash || f == errAborted {
 		return
 	}
@@ -395,9 +434,86 @@ func (s *Server) runImport(j *hfImportJob) {
 	s.rescan()
 }
 
-// transferHF downloads every file not yet complete, retrying transient
+// fetchImport downloads and verifies a job's files, and inspects a binary
+// package's archive, holding an import slot. It reports false when the
+// worker is to stop: the job failed (recorded), or Close (staging kept) or
+// the job leaving (staging goes) aborted it.
+func (s *Server) fetchImport(j *importJob) (*pkgfmt.Listing, bool) {
+	select {
+	case s.importSem <- struct{}{}:
+	case <-j.ctx.Done():
+		return nil, false
+	}
+	f := s.transferImport(j)
+	if f == nil {
+		f = s.verifyImport(j)
+	}
+	var listing *pkgfmt.Listing
+	if f == nil && j.pkg.Kind == pkgfmt.KindBinary {
+		listing, f = s.inspectImport(j)
+	}
+	<-s.importSem
+	if j.ctx.Err() != nil || f == errAborted {
+		return nil, false
+	}
+	if f != nil {
+		j.fail(f.code, f.msg)
+		s.space.Release(j.jobID)
+		return nil, false
+	}
+	return listing, true
+}
+
+// inspectImport lists a binary package's verified archive (pkgfmt, the
+// same inspection as an upload's), so the result carries its entries. A
+// refused archive fails the job with the archive code.
+func (s *Server) inspectImport(j *importJob) (*pkgfmt.Listing, *jobFailure) {
+	f, err := j.root.Open(j.files[0].staged)
+	if err != nil {
+		slog.Warn("storage: import archive could not be opened", "job", j.jobID, "error", err)
+		return nil, &jobFailure{j.codes.download.ioFailed, "archive could not be read"}
+	}
+	j.mu.Lock()
+	if j.gone || j.ctx.Err() != nil {
+		j.mu.Unlock()
+		_ = f.Close()
+		return nil, errAborted
+	}
+	j.inspecting = f
+	j.mu.Unlock()
+	l, err := pkgfmt.InspectFile(f, j.pkg.ArchiveFormat, pkgfmt.DefaultLimits)
+	j.mu.Lock()
+	j.inspecting = nil
+	j.mu.Unlock()
+	_ = f.Close()
+	if j.ctx.Err() != nil {
+		return nil, errAborted
+	}
+	if err != nil {
+		var ae *pkgfmt.ArchiveError
+		if errors.As(err, &ae) {
+			return nil, &jobFailure{ae.Code, "archive refused: " + ae.Code}
+		}
+		slog.Warn("storage: import archive inspection failed", "job", j.jobID, "error", err)
+		return nil, &jobFailure{j.codes.download.ioFailed, "archive could not be read"}
+	}
+	return &l, nil
+}
+
+// abortInspection closes a running inspection's archive (Close, or the job
+// leaving the document), which makes the inspection fail at once.
+func (j *importJob) abortInspection() {
+	j.mu.Lock()
+	f := j.inspecting
+	j.mu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
+// transferImport downloads every file not yet complete, retrying transient
 // failures with backoff; each retry resumes from the file's checkpoint.
-func (s *Server) transferHF(j *hfImportJob) *jobFailure {
+func (s *Server) transferImport(j *importJob) *jobFailure {
 	j.setPhase(transfer.PhaseTransferring)
 	for _, f := range j.files {
 		j.mu.Lock()
@@ -406,18 +522,18 @@ func (s *Server) transferHF(j *hfImportJob) *jobFailure {
 		if complete {
 			continue
 		}
-		if fl := s.downloadHFFile(j, f); fl != nil {
+		if fl := s.downloadImportFile(j, f); fl != nil {
 			return fl
 		}
 	}
 	return nil
 }
 
-func (s *Server) downloadHFFile(j *hfImportJob, f *hfFile) *jobFailure {
+func (s *Server) downloadImportFile(j *importJob, f *importFile) *jobFailure {
 	rf, err := resumable.OpenIn(j.root, f.staged)
 	if err != nil {
 		slog.Warn("storage: import staging failed", "job", j.jobID, "error", err)
-		return &jobFailure{errHFIOFailed, "staging could not be opened"}
+		return &jobFailure{j.codes.download.ioFailed, "staging could not be opened"}
 	}
 	defer rf.Close()
 	start := s.opts.Now()
@@ -438,12 +554,12 @@ func (s *Server) downloadHFFile(j *hfImportJob, f *hfFile) *jobFailure {
 		return fl
 	}
 	if rf.Offset() != f.spec.Size {
-		return &jobFailure{errHFSizeMismatch, "file size differs from its listed size"}
+		return &jobFailure{j.codes.download.sizeMismatch, "file size differs from its listed size"}
 	}
 	sum := rf.Sum()
 	if f.spec.LFSSHA256 != "" && sum != f.spec.LFSSHA256 {
-		// Fail fast; verifyHF checks every file again.
-		return &jobFailure{errHFHashMismatch, "file content does not match its LFS SHA-256"}
+		// Fail fast; verifyImport checks every file again.
+		return &jobFailure{j.codes.hashMismatch, j.codes.hashMsg}
 	}
 	j.mu.Lock()
 	f.done, f.complete, f.sum = f.spec.Size, true, sum
@@ -453,57 +569,64 @@ func (s *Server) downloadHFFile(j *hfImportJob, f *hfFile) *jobFailure {
 
 // downloadWithRetries runs download attempts of f into rf until one
 // succeeds, a failure is final, the job is aborted, or hfMaxAttempts
-// consecutive attempts made no progress.
-func (s *Server) downloadWithRetries(j *hfImportJob, f *hfFile, rf *resumable.File, progress func(int64)) *jobFailure {
+// consecutive attempts made no progress. A free retry (a rate limit waiting
+// for its reset) is not counted as an attempt.
+func (s *Server) downloadWithRetries(j *importJob, f *importFile, rf *resumable.File, progress func(int64)) *jobFailure {
 	failures := 0
 	for {
 		before := rf.Offset()
-		err := s.hf.download(j.ctx, j.spec.Repo, j.spec.Commit, f.spec, rf, progress)
+		err := j.src.download(j.ctx, f.spec, rf, progress)
 		if err == nil {
 			return nil
 		}
-		he, fl := retryableHFFailure(j, rf, err)
+		he, fl := retryableImportFailure(j, rf, err)
 		if fl != nil {
 			return fl
 		}
 		if rf.Offset() > before {
 			failures = 0
 		}
-		failures++
+		if !he.free {
+			failures++
+		}
 		if failures >= hfMaxAttempts {
 			return &jobFailure{he.code, he.msg + " (retries exhausted)"}
 		}
-		if !s.waitHFRetry(j, failures, he) {
+		if !s.waitHFRetry(j, max(failures, 1), he) {
 			return errAborted
 		}
 	}
 }
 
-// retryableHFFailure classifies a failed download attempt: the retryable
-// hfError (with what arrived checkpointed), or the failure that ends the
-// download (an aborted job keeps what arrived for the next start).
-func retryableHFFailure(j *hfImportJob, rf *resumable.File, err error) (*hfError, *jobFailure) {
+// retryableImportFailure classifies a failed download attempt: the
+// retryable fetchError (with what arrived checkpointed), or the failure that
+// ends the download (an aborted job keeps what arrived for the next start).
+func retryableImportFailure(j *importJob, rf *resumable.File, err error) (*fetchError, *jobFailure) {
 	if j.ctx.Err() != nil {
 		_ = rf.Checkpoint() // keep what arrived for the next start
 		return nil, errAborted
 	}
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) {
-		return nil, &jobFailure{errHFIOFailed, "download failed"}
+		return nil, &jobFailure{j.codes.download.ioFailed, "download failed"}
 	}
 	if !he.retryable {
 		return nil, &jobFailure{he.code, he.msg}
 	}
 	if cerr := rf.Checkpoint(); cerr != nil {
-		wf := writeFailure(cerr)
+		wf := writeFailure(cerr, j.codes.download)
 		return nil, &jobFailure{wf.code, wf.msg}
 	}
 	return he, nil
 }
 
 // waitHFRetry waits before the n-th retry; false when the job ended first.
-func (s *Server) waitHFRetry(j *hfImportJob, n int, he *hfError) bool {
-	t := time.NewTimer(s.retryWait(n, he))
+func (s *Server) waitHFRetry(j *importJob, n int, he *fetchError) bool {
+	d := s.retryWait(n, he)
+	if h := s.opts.hooks.retryWait; h != nil {
+		d = h(d)
+	}
+	t := time.NewTimer(d)
 	select {
 	case <-t.C:
 		return true
@@ -514,10 +637,15 @@ func (s *Server) waitHFRetry(j *hfImportJob, n int, he *hfError) bool {
 }
 
 // retryWait is the wait before the n-th retry: the answer's Retry-After
-// (capped at hfRetryAfterMax) or an exponential backoff.
-func (s *Server) retryWait(n int, he *hfError) time.Duration {
+// (capped at the error's waitMax, else hfRetryAfterMax) or an exponential
+// backoff.
+func (s *Server) retryWait(n int, he *fetchError) time.Duration {
 	if he.retryAfter > 0 {
-		return min(he.retryAfter, hfRetryAfterMax)
+		limit := hfRetryAfterMax
+		if he.waitMax > 0 {
+			limit = he.waitMax
+		}
+		return min(he.retryAfter, limit)
 	}
 	return s.hfBackoff(n)
 }
@@ -530,10 +658,11 @@ func (s *Server) hfBackoff(n int) time.Duration {
 	return min(d, hfBackoffMax)
 }
 
-// verifyHF checks every file: an LFS file's SHA-256 against the LFS oid, a
-// non-LFS file's git blob id (SHA-1 over "blob <size>\0" + content) against
-// the listed one. The SHA-256 of every file is already known from staging.
-func (s *Server) verifyHF(j *hfImportJob) *jobFailure {
+// verifyImport checks every file: an LFS file's (or GitHub asset's) SHA-256
+// against the expected one, a non-LFS file's git blob id (SHA-1 over
+// "blob <size>\0" + content) against the listed one. The SHA-256 of every
+// file is already known from staging.
+func (s *Server) verifyImport(j *importJob) *jobFailure {
 	j.setPhase(transfer.PhaseVerifying)
 	for _, f := range j.files {
 		j.mu.Lock()
@@ -541,7 +670,7 @@ func (s *Server) verifyHF(j *hfImportJob) *jobFailure {
 		j.mu.Unlock()
 		if f.spec.LFSSHA256 != "" {
 			if sum != f.spec.LFSSHA256 {
-				return &jobFailure{errHFHashMismatch, "file content does not match its LFS SHA-256"}
+				return &jobFailure{j.codes.hashMismatch, j.codes.hashMsg}
 			}
 			continue
 		}
@@ -559,7 +688,7 @@ func (s *Server) verifyHF(j *hfImportJob) *jobFailure {
 	return nil
 }
 
-func (j *hfImportJob) report(now time.Time) transfer.JobReport {
+func (j *importJob) report(now time.Time) transfer.JobReport {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	r := transfer.JobReport{JobID: j.jobID, Phase: j.phase, CurrentFile: j.current}
@@ -583,17 +712,20 @@ func (j *hfImportJob) report(now time.Time) transfer.JobReport {
 	return r
 }
 
-// hfList is one list request of the document: run once, its result kept
-// until the request leaves the document.
-type hfList struct {
-	req    transfer.HFListRequest
+// listJob is one list request of the document (Hugging Face or GitHub):
+// run once, its result kept until the request leaves the document.
+type listJob[Req, Res any] struct {
+	req    Req
 	cancel context.CancelFunc
-	done   bool                  // s.mu
-	result transfer.HFListResult // s.mu
+	done   bool // s.mu
+	result Res  // s.mu
 }
 
-// validHFRequestID bounds a list request id (it is only a key and echoed).
-func validHFRequestID(id string) bool {
+// hfList is one Hugging Face list request.
+type hfList = listJob[transfer.HFListRequest, transfer.HFListResult]
+
+// validRequestID bounds a list request id (it is only a key and echoed).
+func validRequestID(id string) bool {
 	if id == "" || len(id) > hfMaxRequestIDLen {
 		return false
 	}
@@ -606,8 +738,10 @@ func validHFRequestID(id string) bool {
 }
 
 // spawnList runs one list request in the background, at most
-// hfMaxListsInFlight at once.
-func (s *Server) spawnList(ctx context.Context, l *hfList) {
+// hfMaxListsInFlight at once (Hugging Face and GitHub together). A run that
+// ends because ctx is done (the request left the document, or Close)
+// records nothing.
+func spawnList[Req, Res any](ctx context.Context, s *Server, l *listJob[Req, Res], run func(context.Context, Req) Res) {
 	if s.closing.Load() {
 		return
 	}
@@ -620,24 +754,9 @@ func (s *Server) spawnList(ctx context.Context, l *hfList) {
 			return
 		}
 		defer func() { <-s.listSem }()
-		res := transfer.HFListResult{RequestID: l.req.RequestID}
-		rev := l.req.Revision
-		if rev == "" {
-			rev = "main"
-		}
-		commit, files, truncated, err := s.hf.List(ctx, l.req.Repo, rev)
+		res := run(ctx, l.req)
 		if ctx.Err() != nil {
 			return // left the document or Close
-		}
-		if err != nil {
-			var he *hfError
-			if errors.As(err, &he) {
-				res.ErrorCode, res.ErrorMessage = he.code, he.msg
-			} else {
-				res.ErrorCode, res.ErrorMessage = errHFUnavailable, "hugging face could not be listed"
-			}
-		} else {
-			res.Commit, res.Files, res.Truncated = commit, files, truncated
 		}
 		s.mu.Lock()
 		l.done, l.result = true, res
@@ -645,36 +764,81 @@ func (s *Server) spawnList(ctx context.Context, l *hfList) {
 	}()
 }
 
-// applyHFListsLocked starts the list requests new in the document and forgets the
-// ones that left it (aborting a running one). Called with s.mu held.
-func (s *Server) applyHFListsLocked(reqs []transfer.HFListRequest) {
-	want := map[string]transfer.HFListRequest{}
+// applyListsLocked starts the list requests new in the document (first of
+// each valid id wins) and forgets the ones that left it (aborting a running
+// one). Called with s.mu held.
+func applyListsLocked[Req, Res any](s *Server, held map[string]*listJob[Req, Res], reqs []Req, id func(Req) string, run func(context.Context, Req) Res) {
+	want := map[string]Req{}
 	for _, r := range reqs {
-		if !validHFRequestID(r.RequestID) {
+		if !validRequestID(id(r)) {
 			continue
 		}
-		if _, dup := want[r.RequestID]; !dup {
-			want[r.RequestID] = r
+		if _, dup := want[id(r)]; !dup {
+			want[id(r)] = r
 		}
 	}
-	for id, l := range s.lists {
-		if _, ok := want[id]; !ok {
+	for k, l := range held {
+		if _, ok := want[k]; !ok {
 			l.cancel()
-			delete(s.lists, id)
+			delete(held, k)
 		}
 	}
 	ids := make([]string, 0, len(want))
-	for id := range want {
-		ids = append(ids, id)
+	for k := range want {
+		ids = append(ids, k)
 	}
 	sort.Strings(ids)
-	for _, id := range ids {
-		if _, held := s.lists[id]; held {
+	for _, k := range ids {
+		if _, ok := held[k]; ok {
 			continue
 		}
 		ctx, cancel := context.WithCancel(s.ctx)
-		l := &hfList{req: want[id], cancel: cancel}
-		s.lists[id] = l
-		s.spawnList(ctx, l)
+		l := &listJob[Req, Res]{req: want[k], cancel: cancel}
+		held[k] = l
+		spawnList(ctx, s, l, run)
 	}
+}
+
+// doneListResults returns the results of the finished list requests in
+// held, by id. Called with s.mu held.
+func doneListResults[Req, Res any](held map[string]*listJob[Req, Res]) []Res {
+	ids := make([]string, 0, len(held))
+	for k, l := range held {
+		if l.done {
+			ids = append(ids, k)
+		}
+	}
+	sort.Strings(ids)
+	out := make([]Res, 0, len(ids))
+	for _, k := range ids {
+		out = append(out, held[k].result)
+	}
+	return out
+}
+
+// runHFList resolves and lists one Hugging Face repository.
+func (s *Server) runHFList(ctx context.Context, req transfer.HFListRequest) transfer.HFListResult {
+	res := transfer.HFListResult{RequestID: req.RequestID}
+	rev := req.Revision
+	if rev == "" {
+		rev = "main"
+	}
+	commit, files, truncated, err := s.hf.List(ctx, req.Repo, rev)
+	if err != nil {
+		var he *fetchError
+		if errors.As(err, &he) {
+			res.ErrorCode, res.ErrorMessage = he.code, he.msg
+		} else {
+			res.ErrorCode, res.ErrorMessage = errHFUnavailable, "hugging face could not be listed"
+		}
+		return res
+	}
+	res.Commit, res.Files, res.Truncated = commit, files, truncated
+	return res
+}
+
+// applyHFListsLocked applies the document's Hugging Face list requests.
+// Called with s.mu held.
+func (s *Server) applyHFListsLocked(reqs []transfer.HFListRequest) {
+	applyListsLocked(s, s.lists, reqs, func(r transfer.HFListRequest) string { return r.RequestID }, s.runHFList)
 }

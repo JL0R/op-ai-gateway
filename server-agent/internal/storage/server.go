@@ -48,10 +48,13 @@ type Options struct {
 	ListenHost             string
 	ListenPort             int
 	HFTokenEnv, HFEndpoint string
-	MaxConcurrent          int
-	MaxTransferMbps        int
-	GetCertificate         func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	LeafLoaded             func() bool
+	// GitHubTokenEnv names the environment variable holding the optional
+	// GitHub token (empty = unauthenticated).
+	GitHubTokenEnv  string
+	MaxConcurrent   int
+	MaxTransferMbps int
+	GetCertificate  func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	LeafLoaded      func() bool
 	// ReloadLeaf re-reads the gateway-issued leaf from cert_dir; ReloadCert
 	// calls it first (nil = nothing to reload).
 	ReloadLeaf func() error
@@ -98,18 +101,20 @@ type Server struct {
 	ctx        context.Context
 	cancel     context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
 	hf         *hfClient
+	gh         *githubClient
 	importSem  chan struct{} // MaxConcurrent transferring imports
-	listSem    chan struct{} // hfMaxListsInFlight running list requests
+	listSem    chan struct{} // hfMaxListsInFlight running list requests (HF and GitHub)
 
 	mu        sync.Mutex
 	firstSet  bool                          // the first document has been applied
 	jobIDs    map[string]struct{}           // upload/import jobs of the last document
 	jobs      map[string]transfer.JobReport // delete outcomes of jobs still in the document
 	uploads   map[string]*uploadSession     // upload sessions of the document
-	imports   map[string]*hfImportJob       // Hugging Face imports of the document
+	imports   map[string]*importJob         // Hugging Face and GitHub imports of the document
 	deleting  map[string]struct{}           // deletes running in the background
 	deleteDoc map[string]struct{}           // delete job ids of the last document
 	lists     map[string]*hfList            // Hugging Face list requests of the document
+	ghLists   map[string]*ghList            // GitHub list requests of the document
 	grants    map[string]*copyGrant         // copy grants of the document
 	// extracts holds the extract outcomes the gateway has not acknowledged
 	// yet, extracting the extracts running in the background.
@@ -146,10 +151,11 @@ func New(opts Options) (*Server, error) {
 		jobIDs:     map[string]struct{}{},
 		jobs:       map[string]transfer.JobReport{},
 		uploads:    map[string]*uploadSession{},
-		imports:    map[string]*hfImportJob{},
+		imports:    map[string]*importJob{},
 		deleting:   map[string]struct{}{},
 		deleteDoc:  map[string]struct{}{},
 		lists:      map[string]*hfList{},
+		ghLists:    map[string]*ghList{},
 		grants:     map[string]*copyGrant{},
 		extracts:   map[string]transfer.JobReport{},
 		extracting: map[string]struct{}{},
@@ -159,6 +165,7 @@ func New(opts Options) (*Server, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 		hf:         newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
+		gh:         newGitHubClient(defaultGitHubAPI, opts.GitHubTokenEnv),
 		importSem:  make(chan struct{}, concurrent),
 		listSem:    make(chan struct{}, hfMaxListsInFlight),
 		stop:       make(chan struct{}),
@@ -168,10 +175,13 @@ func New(opts Options) (*Server, error) {
 		s.space = diskspace.NewReservations(opts.freeSpace, opts.volumeOf)
 	}
 	if n := opts.hooks.hfCheckpointEvery; n > 0 {
-		s.hf.checkpointEvery = n
+		s.hf.checkpointEvery, s.gh.checkpointEvery = n, n
 	}
 	if d := opts.hooks.hfIdle; d > 0 {
-		s.hf.idle = d
+		s.hf.idle, s.gh.idle = d, d
+	}
+	if h := opts.hooks.githubTransport; h != nil {
+		h(s.gh.tr)
 	}
 	if err := s.openRoots(); err != nil {
 		cancel()
@@ -301,9 +311,16 @@ func (s *Server) Close() {
 		for _, u := range s.uploads {
 			sessions = append(sessions, u)
 		}
+		imports := make([]*importJob, 0, len(s.imports))
+		for _, j := range s.imports {
+			imports = append(imports, j)
+		}
 		s.mu.Unlock()
 		for _, u := range sessions {
 			u.abortInspection()
+		}
+		for _, j := range imports {
+			j.abortInspection()
 		}
 		s.wg.Wait()
 		close(s.stop)
@@ -405,8 +422,9 @@ func (s *Server) Apply(doc transfer.Document) {
 	s.jobIDs = want
 	s.forgetDeleteOutcomesLocked(st.Deletes)
 	fresh, leaving, wantUp := s.diffUploadsLocked(st.Uploads)
-	freshHF, leavingHF := s.diffImportsLocked(st.HFImports, wantUp)
+	freshHF, leavingHF := s.diffImportsLocked(importSpecs(st), wantUp)
 	s.applyHFListsLocked(st.HFLists)
+	s.applyGitHubListsLocked(st.GitHubLists)
 	s.applyGrantsLocked(st.Grants)
 	s.startDeletesLocked(st.Deletes)
 	forget := s.applyExtractsLocked(st.Extracts, st.ExtractAcks)
@@ -417,7 +435,7 @@ func (s *Server) Apply(doc transfer.Document) {
 	s.cleanLeftStaging(first, want, prev, leaving, leavingHF)
 	s.endUploads(leaving)
 	for _, j := range leavingHF {
-		s.leaveHFImport(j)
+		s.leaveImport(j)
 		if j.root == nil {
 			s.removeStaging(j.jobID)
 		}
@@ -434,6 +452,9 @@ func documentJobIDs(st transfer.StorageSection) map[string]struct{} {
 	}
 	for _, h := range st.HFImports {
 		want[h.JobID] = struct{}{}
+	}
+	for _, g := range st.GitHubImports {
+		want[g.JobID] = struct{}{}
 	}
 	return want
 }
@@ -478,21 +499,40 @@ func (s *Server) diffUploadsLocked(uploads []transfer.UploadSession) (fresh []tr
 	return fresh, leaving, wantUp
 }
 
-// diffImportsLocked compares the document's Hugging Face imports (first of
-// each job id wins; an id that is an upload's is skipped) with the held ones:
-// it returns the new specs and the held imports that left (already removed
-// from s.imports). Called with s.mu held.
-func (s *Server) diffImportsLocked(imports []transfer.HFImport, wantUp map[string]struct{}) (fresh []transfer.HFImport, leaving []*hfImportJob) {
+// importSpec is one import of the document: a Hugging Face or a GitHub one.
+type importSpec struct {
+	jobID string
+	hf    *transfer.HFImport
+	gh    *transfer.GitHubImport
+}
+
+// importSpecs lists the document's imports, the Hugging Face ones first.
+func importSpecs(st transfer.StorageSection) []importSpec {
+	out := make([]importSpec, 0, len(st.HFImports)+len(st.GitHubImports))
+	for i := range st.HFImports {
+		out = append(out, importSpec{jobID: st.HFImports[i].JobID, hf: &st.HFImports[i]})
+	}
+	for i := range st.GitHubImports {
+		out = append(out, importSpec{jobID: st.GitHubImports[i].JobID, gh: &st.GitHubImports[i]})
+	}
+	return out
+}
+
+// diffImportsLocked compares the document's imports (first of each job id
+// wins; an id that is an upload's is skipped) with the held ones: it returns
+// the new specs and the held imports that left (already removed from
+// s.imports). Called with s.mu held.
+func (s *Server) diffImportsLocked(imports []importSpec, wantUp map[string]struct{}) (fresh []importSpec, leaving []*importJob) {
 	wantHF := map[string]struct{}{}
 	for _, h := range imports {
-		if _, dup := wantHF[h.JobID]; dup {
+		if _, dup := wantHF[h.jobID]; dup {
 			continue
 		}
-		if _, isUpload := wantUp[h.JobID]; isUpload {
+		if _, isUpload := wantUp[h.jobID]; isUpload {
 			continue // one job id is one job
 		}
-		wantHF[h.JobID] = struct{}{}
-		if _, held := s.imports[h.JobID]; !held {
+		wantHF[h.jobID] = struct{}{}
+		if _, held := s.imports[h.jobID]; !held {
 			fresh = append(fresh, h)
 		}
 	}
@@ -521,7 +561,7 @@ func (s *Server) startDeletesLocked(deletes []transfer.PackageDelete) {
 // staging not in want; a later one removes the staging of each job that left
 // the document, except a leaving session's or import's (that goes once
 // nothing runs on it).
-func (s *Server) cleanLeftStaging(first bool, want, prev map[string]struct{}, leaving []*uploadSession, leavingHF []*hfImportJob) {
+func (s *Server) cleanLeftStaging(first bool, want, prev map[string]struct{}, leaving []*uploadSession, leavingHF []*importJob) {
 	left := map[string]struct{}{}
 	for _, u := range leaving {
 		left[u.jobID] = struct{}{}
@@ -574,11 +614,16 @@ func (s *Server) startUploads(fresh []transfer.UploadSession) {
 	}
 }
 
-// startImports sets up and publishes the new Hugging Face imports, starting
-// a worker for each that needs one.
-func (s *Server) startImports(fresh []transfer.HFImport) {
+// startImports sets up and publishes the new imports, starting a worker for
+// each that needs one.
+func (s *Server) startImports(fresh []importSpec) {
 	for _, spec := range fresh {
-		j := s.newHFImportJob(spec)
+		var j *importJob
+		if spec.gh != nil {
+			j = s.newGitHubImportJob(*spec.gh)
+		} else {
+			j = s.newHFImportJob(*spec.hf)
+		}
 		start := j.needsWorker() && s.spawnImport(j)
 		s.mu.Lock()
 		s.imports[j.jobID] = j
@@ -633,16 +678,12 @@ func (s *Server) Report() transfer.Report {
 	for _, u := range s.uploads {
 		sessions = append(sessions, u)
 	}
-	imports := make([]*hfImportJob, 0, len(s.imports))
+	imports := make([]*importJob, 0, len(s.imports))
 	for _, j := range s.imports {
 		imports = append(imports, j)
 	}
-	var lists []transfer.HFListResult
-	for _, l := range s.lists {
-		if l.done {
-			lists = append(lists, l.result)
-		}
-	}
+	lists := doneListResults(s.lists)
+	ghLists := doneListResults(s.ghLists) // a done result never changes: bounded after unlock
 	s.mu.Unlock()
 	now := s.opts.Now()
 	for _, u := range sessions {
@@ -652,8 +693,14 @@ func (s *Server) Report() transfer.Report {
 		jobs = append(jobs, j.report(now))
 	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
-	sort.Slice(lists, func(i, k int) bool { return lists[i].RequestID < lists[k].RequestID })
-	return transfer.Report{Jobs: jobs, HFLists: lists}
+	r := transfer.Report{Jobs: jobs}
+	if len(lists) > 0 {
+		r.HFLists = lists
+	}
+	if len(ghLists) > 0 {
+		r.GitHubLists = boundGitHubListReport(ghLists)
+	}
+	return r
 }
 
 // runDelete removes one package; an unknown package id is done (idempotent).

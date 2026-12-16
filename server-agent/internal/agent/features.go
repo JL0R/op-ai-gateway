@@ -622,6 +622,20 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureSharedPackages, Since: sinceStorageVersions},
+	// storage_github: this storage server lists the releases of a GitHub
+	// repository (the document's storage.github_lists, answered in the
+	// report's github_lists) and downloads release assets as binary packages
+	// (storage.github_imports), each verified against GitHub's per-asset
+	// SHA-256 digest and inspected like an upload before it enters the
+	// content store. It talks only to GitHub's API and asset hosts, https
+	// only, without a proxy; the optional token is read from the variable
+	// storage_github_token_env names and never leaves the agent. Declared
+	// unconditionally like storage_role: whether a binaries directory is
+	// configured travels in Sample.Storage. The gateway sends GitHub lists
+	// and imports only to an agent declaring this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageGitHub, Since: sinceStorageVersions},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -635,6 +649,10 @@ const FeatureStorageContentStore = "storage_content_store"
 // FeatureSharedPackages names the storage_shared_packages feature (see its
 // registry entry): shared packages and dependencies on a copy target.
 const FeatureSharedPackages = "storage_shared_packages"
+
+// FeatureStorageGitHub names the storage_github feature (see its registry
+// entry): GitHub release listings and verified asset downloads.
+const FeatureStorageGitHub = "storage_github"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.

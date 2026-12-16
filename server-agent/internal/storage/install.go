@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -63,6 +64,12 @@ type testHooks struct {
 	crashAfterRename func(jobID string, i int) bool
 	// hfBackoff replaces the wait before the n-th retry of a download.
 	hfBackoff func(n int) time.Duration
+	// retryWait sees the wait computed before a download retry and returns
+	// the one to use.
+	retryWait func(d time.Duration) time.Duration
+	// githubTransport adjusts the GitHub client's transport (a host mapping
+	// to a test server).
+	githubTransport func(*http.Transport)
 	// hfCheckpointEvery replaces the checkpoint interval of downloads.
 	hfCheckpointEvery int64
 	// hfIdle replaces the idle read timeout of downloads.

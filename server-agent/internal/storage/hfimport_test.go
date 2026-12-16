@@ -291,7 +291,7 @@ func TestHFTokenNeverInReport(t *testing.T) {
 		return true
 	}
 	_, _, _, locErr := newHFClient(badLoc.srv.URL, "TEST_HF_TOKEN").List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(closedErr, &he) || he.code != errHFUnavailable || !errors.As(locErr, &he) || he.code != errHFUnavailable {
 		t.Fatalf("transport errors: %v / %v", closedErr, locErr)
 	}
@@ -411,7 +411,7 @@ func TestHFDownloadNeverWritesPastListedSize(t *testing.T) {
 	rf := openResumable(t, root, "f")
 	defer rf.Close()
 	err := c.download(context.Background(), stubRepo, stubCommit, f.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFSizeMismatch {
 		t.Fatalf("err %v", err)
 	}
@@ -481,7 +481,7 @@ func TestHFDownloadRestartsOn200AndForNonLFS(t *testing.T) {
 	_, _ = rf.Write(lfs.content[:100])
 	_ = rf.Checkpoint()
 	err := c.download(context.Background(), stubRepo, stubCommit, lfs.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || !he.retryable || rf.Offset() != 0 {
 		t.Fatalf("wrong Content-Range start: err %v, offset %d", err, rf.Offset())
 	}
@@ -512,7 +512,7 @@ func TestHFDownloadIdleTimeout(t *testing.T) {
 	rf := openResumable(t, root, "f")
 	defer rf.Close()
 	err := c.download(context.Background(), stubRepo, stubCommit, f.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || !he.retryable || he.code != errHFUnavailable || rf.Offset() != 100 {
 		t.Fatalf("err %v offset %d", err, rf.Offset())
 	}
@@ -529,16 +529,16 @@ func TestHFRetryAfterIsHonouredAndCapped(t *testing.T) {
 		t.Fatal("invalid values must be 0")
 	}
 	e := newUploadEnv(t)
-	if w := e.s.retryWait(1, &hfError{retryAfter: 24 * time.Hour}); w != hfRetryAfterMax {
+	if w := e.s.retryWait(1, &fetchError{retryAfter: 24 * time.Hour}); w != hfRetryAfterMax {
 		t.Fatalf("capped wait %v", w)
 	}
-	if w := e.s.retryWait(1, &hfError{retryAfter: 3 * time.Second}); w != 3*time.Second {
+	if w := e.s.retryWait(1, &fetchError{retryAfter: 3 * time.Second}); w != 3*time.Second {
 		t.Fatalf("retry-after wait %v", w)
 	}
-	if w := e.s.retryWait(3, &hfError{}); w != 4*time.Second {
+	if w := e.s.retryWait(3, &fetchError{}); w != 4*time.Second {
 		t.Fatalf("backoff wait %v", w)
 	}
-	if w := e.s.retryWait(30, &hfError{}); w != hfBackoffMax {
+	if w := e.s.retryWait(30, &fetchError{}); w != hfBackoffMax {
 		t.Fatalf("backoff cap %v", w)
 	}
 }

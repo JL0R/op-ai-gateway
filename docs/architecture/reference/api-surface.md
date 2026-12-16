@@ -2181,6 +2181,8 @@ gets `403 storage.manage_forbidden`
 | 400 | `storage.compare_invalid` | A compare of fewer than two or more than 16 packages, with a duplicate, an unknown package, one of another server, of mixed kinds, or not ready |
 | 400 | `storage.extract_invalid` | An extract that names not exactly one target, too few or too many packages or files (2 to 16 packages for a new shared package, 1 to 16 into an existing one), an unknown package (another server's included), a file not common to all packages, a binary's descriptor, a package left without a content of its own or without an entry point, install script or library directory its descriptor names, extracted libraries in more than 16 directories or below the archive root without a platform, bad coordinates for a new shared package, or an existing target that does not hold every file |
 | job error | `extract.failed`, `extract.files_missing`, `extract.no_space`, `extract.result_invalid` | An extract failed on the storage agent and was undone; a package holds only some of the files; not enough (or unknown) free space to repack; the done report does not match the job (gateway). Not HTTP statuses ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)) |
+| job and listing error | `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | A GitHub listing or release-asset download of the storage agent failed: an invalid repository or import field; a request or redirect outside the four allowed GitHub hosts (never sent); no such repository, release or asset; the token is invalid or has no access; GitHub's rate limit (the listing carries `rate_limit_reset`, a download waits until then instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects (not HTTP statuses; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
+| job error | `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | A GitHub import of an asset without a SHA-256 digest (refused before any request); the bytes do not hash to GitHub's digest; the body is longer or shorter than the asset's size; the storage volume is full; staging could not be written (not HTTP statuses) |
 | 400 | `storage.invalid_dependency` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies |
 | 409 | `storage.package_busy` | The package is being changed (a queued or running job, or `deleting`, or a late extract result may still change it) |
 | 409 | `storage.job_finished` | The job is already finished |
@@ -2686,7 +2688,10 @@ repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`), `del
 (`{job_id, package_id}`), `grants` (`{job_id, package_id, files, requester_addrs,
 secret_sha256, expires_at}`) and, only when not empty, `extracts` (`{job_id, shared, existing?,
 packages, files}`) and `extract_acks` (the finished extracts whose outcome the gateway settled,
-which the agent stops reporting; [Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)). A server that declared `storage_target` also gets
+which the agent stops reporting; [Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)), `github_lists` (`{id, repo}`) and
+`github_imports` (`{job_id, package_id, repo, tag, asset_id, asset_name, size, sha256, name,
+version, variant?, platform?, shared?}`; both only to an agent declaring `storage_github`,
+[Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)). A server that declared `storage_target` also gets
 `"target":{"copies":[{job_id, package, entries?, unpacked_bytes?, target?, source:{host, port, tls,
 server_name?}, secret, expires_at, dependencies?, as_dependency?}], "deletes":[{job_id, install_job_id}]}` (the running
 `delete_installed` jobs of the server; both arrays always present); a `package` is `{id, kind, category, name, version,
@@ -2728,7 +2733,9 @@ in its document cache. A document carries at most 64 prefill runs, 256 fills and
 
 **`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
 bytes_total, rate_bps, current_file?, error_code?, error_message?, result?}],
-"hf_lists":[{request_id, commit?, files?, truncated?, error_code?, error_message?}]}` (`phase`
+"hf_lists":[{request_id, commit?, files?, truncated?, error_code?, error_message?}],
+"github_lists":[{id, releases?:[{tag, published_at, prerelease?, assets:[{id, name, size,
+sha256?}], assets_truncated?}], truncated?, error_code?, error_message?, rate_limit_reset?}]}` (`phase`
 is `queued`, `transferring`, `verifying`, `extracting`, `installing`, `scripting` or the terminal
 `done`, `failed`, `cancelled`; a `result` is `{files, entries?, unpacked_bytes?, descriptor?,
 path?, snapshot_digest?, packages?}`, `packages` being an extract's `[{id, files, entries?,

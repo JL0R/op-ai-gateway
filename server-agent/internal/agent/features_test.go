@@ -1102,3 +1102,19 @@ func TestSharedPackagesFeature(t *testing.T) {
 		t.Error("not declared without a mirror role")
 	}
 }
+
+// TestStorageGitHubFeature pins storage_github: its wire literal, its Since
+// (0.34.0) and that it is declared unconditionally (whether a binaries
+// directory is configured travels in Sample.Storage, like storage_role).
+func TestStorageGitHubFeature(t *testing.T) {
+	if FeatureStorageGitHub != "storage_github" {
+		t.Fatalf("FeatureStorageGitHub = %q", FeatureStorageGitHub)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureStorageGitHub })
+	if i < 0 || Features[i].Since != "0.34.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false), FeatureStorageGitHub) {
+		t.Error("not declared without a mirror role")
+	}
+}

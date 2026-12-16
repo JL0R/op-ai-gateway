@@ -2,14 +2,15 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // Package transfer carries the gateway's per-agent transfer document: the
-// desired state of upload sessions, Hugging Face list requests, Hugging Face
-// imports and package deletes, copy grants, a copy target's copies and
-// installed-package deletes, and the mirror (what a storage server serves,
-// and what an AI server's forwarder routes). It is delivered like
-// the runtime-config document -- a WebSocket push, an HTTP poll backstop and an
-// on-disk cache -- and the agent reports progress and results upward in a
-// Report. This package only moves the document and the report; the consumers
-// that act on it (the storage server first) implement Consumer.
+// desired state of upload sessions, Hugging Face and GitHub list requests,
+// Hugging Face and GitHub imports and package deletes, copy grants, a copy
+// target's copies and installed-package deletes, and the mirror (what a
+// storage server serves, and what an AI server's forwarder routes). It is
+// delivered like the runtime-config document -- a WebSocket push, an HTTP
+// poll backstop and an on-disk cache -- and the agent reports progress and
+// results upward in a Report. This package only moves the document and the
+// report; the consumers that act on it (the storage server first) implement
+// Consumer.
 //
 // The JSON names below are a contract with the gateway, which mirrors them
 // byte for byte. Error messages that travel in a report are short English
@@ -76,6 +77,11 @@ type StorageSection struct {
 	// the agent stops reporting them (it keeps reporting a finished
 	// extract's outcome after its job left the document until then).
 	ExtractAcks []string `json:"extract_acks,omitempty"`
+	// GitHubLists ask for a repository's releases and GitHubImports download
+	// release assets as binary packages (both sent only to an agent
+	// declaring storage_github).
+	GitHubLists   []GitHubList   `json:"github_lists,omitempty"`
+	GitHubImports []GitHubImport `json:"github_imports,omitempty"`
 }
 
 // Extract asks the storage server to move the contents with the SHA-256 in
@@ -380,6 +386,34 @@ type HFFileSpec struct {
 	BlobID    string `json:"blob_id,omitempty"`
 }
 
+// GitHubList asks the storage server to list the releases of the GitHub
+// repository Repo ("owner/name"); ID keys the request and its result.
+type GitHubList struct {
+	ID   string `json:"id"`
+	Repo string `json:"repo"`
+}
+
+// GitHubImport is one GitHub release asset download: the asset (by id, with
+// its name, size and GitHub's SHA-256 digest from the listing) becomes the
+// binary package PackageID at name/version/variant/platform; its archive
+// format follows from the asset name (.zip or .tar.gz). Shared marks a
+// shared package. An asset without a digest is refused.
+type GitHubImport struct {
+	JobID     string `json:"job_id"`
+	PackageID string `json:"package_id"`
+	Repo      string `json:"repo"`
+	Tag       string `json:"tag"`
+	AssetID   int64  `json:"asset_id"`
+	AssetName string `json:"asset_name"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Variant   string `json:"variant,omitempty"`
+	Platform  string `json:"platform,omitempty"`
+	Shared    bool   `json:"shared,omitempty"`
+}
+
 // PackageDelete asks the storage server to remove an installed package.
 type PackageDelete struct {
 	JobID     string `json:"job_id"`
@@ -390,9 +424,10 @@ type PackageDelete struct {
 // (a terminal outcome is repeated until the job leaves it) and the results of
 // Hugging Face list requests.
 type Report struct {
-	Jobs    []JobReport    `json:"jobs"`
-	HFLists []HFListResult `json:"hf_lists,omitempty"`
-	Mirror  *MirrorReport  `json:"mirror,omitempty"`
+	Jobs        []JobReport        `json:"jobs"`
+	HFLists     []HFListResult     `json:"hf_lists,omitempty"`
+	GitHubLists []GitHubListResult `json:"github_lists,omitempty"`
+	Mirror      *MirrorReport      `json:"mirror,omitempty"`
 }
 
 // MirrorReport is the mirror's upward state: prefill runs, fills and cache
@@ -658,6 +693,74 @@ type HFListResult struct {
 	Truncated    bool         `json:"truncated,omitempty"`
 	ErrorCode    string       `json:"error_code,omitempty"`
 	ErrorMessage string       `json:"error_message,omitempty"`
+}
+
+// GitHubListResult is the outcome of one GitHubList: the releases, newest
+// first by publication (drafts never appear), or an error. Truncated marks a
+// result cut to MaxGitHubListResultBytes (its oldest releases dropped).
+// RateLimitReset is when GitHub's rate limit resets, on a github.rate_limited
+// result when GitHub said.
+type GitHubListResult struct {
+	ID             string          `json:"id"`
+	Releases       []GitHubRelease `json:"releases,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
+	ErrorCode      string          `json:"error_code,omitempty"`
+	ErrorMessage   string          `json:"error_message,omitempty"`
+	RateLimitReset *time.Time      `json:"rate_limit_reset,omitempty"`
+}
+
+// GitHubRelease is one release of a listing; AssetsTruncated marks a release
+// with more assets than the agent lists.
+type GitHubRelease struct {
+	Tag             string        `json:"tag"`
+	PublishedAt     time.Time     `json:"published_at"`
+	Prerelease      bool          `json:"prerelease,omitempty"`
+	Assets          []GitHubAsset `json:"assets"`
+	AssetsTruncated bool          `json:"assets_truncated,omitempty"`
+}
+
+// GitHubAsset is one release asset. SHA256 is GitHub's digest of it, empty
+// when GitHub has none (such an asset cannot be imported).
+type GitHubAsset struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// Bounds of GitHub listing results. A report travels as one frame of at
+// most gwapi.MaxWSFrameBytes (1 MiB): one result encodes within
+// MaxGitHubListResultBytes and the results of one report within
+// MaxGitHubListReportBytes (a result that does not fit waits for a later
+// report).
+const (
+	MaxGitHubListResultBytes = 128 << 10
+	MaxGitHubListReportBytes = 256 << 10
+)
+
+// BoundGitHubListResult cuts r to the longest leading run of releases (the
+// newest) whose result encodes within MaxGitHubListResultBytes, marking it
+// truncated. A result within the bound is returned unchanged.
+func BoundGitHubListResult(r GitHubListResult) GitHubListResult {
+	if EncodedLen(r) <= MaxGitHubListResultBytes {
+		return r
+	}
+	full := r.Releases
+	cut := func(n int) GitHubListResult {
+		c := r
+		c.Releases, c.Truncated = full[:n], true
+		return c
+	}
+	lo, hi := 0, len(full)-1 // the largest count that fits lies in [lo, hi]
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if EncodedLen(cut(mid)) <= MaxGitHubListResultBytes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return cut(lo)
 }
 
 // Consumer acts on the document and reports what it did. Apply is called with

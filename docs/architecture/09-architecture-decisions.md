@@ -17451,3 +17451,54 @@ window after such a failure answers busy for up to a minute, and after a gateway
 report.
 → [Storage Servers §7.2](cross-cutting/storage-servers.md#72-compare-and-extract),
 [ADR-152](#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links).
+
+## ADR-155 — Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256
+
+**Context:** llama.cpp and similar projects publish their builds as GitHub release assets, one archive per
+platform and backend, a new release several times a day, and mark every build a pre-release. Operators downloaded
+them by hand and uploaded them through the browser. A storage server can already import Hugging Face models itself
+(SS§11); release assets need the same, without letting an unverifiable archive into the catalog and without making
+the storage server a general web client.
+
+**Decision:**
+
+- **The storage agent talks to GitHub, the gateway does not.** Listings and downloads are entries of the transfer
+  document (`github_lists`, `github_imports`) with results in the report (ADR-133), like the Hugging Face import.
+  The agent lists a repository's newest releases (pre-releases included, drafts never, newest first by
+  `published_at`) and downloads one asset per job through the API's asset URL with `Range` resume.
+- **Every asset is verified by GitHub's own digest.** The asset's `digest` (`sha256:...`) from the listing travels
+  in the job; the download is the asset's expected SHA-256, like an LFS file's, and a mismatch is
+  `github.digest_mismatch`. An asset without a digest is refused before any byte is fetched
+  (`github.asset_no_digest`). A verified archive is inspected like an upload's and enters the content store
+  (ADR-152) as a binary package at its version, variant and platform path (ADR-151).
+- **A closed outbound policy.** https only, TLS 1.2 or later, never an environment proxy, only `api.github.com`,
+  `github.com`, `release-assets.githubusercontent.com` and `objects.githubusercontent.com` on the default port, at
+  most 5 redirects; any other target, also as a redirect, is `github.host_not_allowed` and is never contacted.
+- **An optional token that never leaves the storage server.** It is read at every request from the variable
+  `storage_github_token_env` names (file and environment only) and sent only to `api.github.com` and `github.com`;
+  the asset hosts, which get signed URLs, never see it. Without a token the agent is unauthenticated (60 API
+  requests per hour), which a listing per check interval and one API request per download fit.
+- **A rate limit waits, it does not fail.** A 403 or 429 with an exhausted limit (or a `Retry-After`) is
+  `github.rate_limited` with the reset time: a listing reports it with `rate_limit_reset`, a download waits until the
+  reset (at most 65 minutes per wait) without counting a failed attempt.
+- **Bounded results.** A listing asks for 20 releases and lists at most 100 uploaded assets per release; one result
+  encodes within 128 KiB (oldest releases dropped, `truncated`) and the results of one report within 256 KiB, so a
+  report stays within one WebSocket frame.
+
+**Rejected:**
+
+- *Downloading on the gateway and uploading to the storage server:* the gateway never holds package bytes (ADR-134).
+- *Accepting assets without a digest, or with a hash typed by the operator:* the catalog would hold archives whose
+  origin nobody can check; a missing digest is a reason not to import, not to trust.
+- *The Hugging Face client's policy (any redirect host, without the token once the host differs):* that endpoint
+  is configurable and trusted configuration; GitHub's hosts are fixed and known, so an allowlist closes the client
+  to everything else.
+- *Following `browser_download_url`:* it needs the tag and the asset name in the URL; the API asset URL needs only
+  the asset id and answers private repositories with the token.
+
+**Consequence:** A storage server needs outbound https to four GitHub hosts and nothing else for this feature. A
+GitHub Enterprise host or another forge is not supported. A token in the environment of the storage agent is
+visible to that host's administrators, like the Hugging Face token. The agent declares `storage_github` (0.34.0);
+the gateway sends GitHub entries only to an agent that declares it.
+→ [Storage Servers §11.1](cross-cutting/storage-servers.md#111-github-releases),
+[ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands).

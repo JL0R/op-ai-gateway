@@ -624,14 +624,16 @@ import (
 //
 // 0.33.1 -> 0.34.0 is the single bump for package versions, binary variants
 // and platforms in the storage catalog. MINOR: agent.Features gains
-// storage_versions, storage_content_store and storage_shared_packages,
-// declared unconditionally; a copy target installs shared packages once
-// below .shared and keeps them while a dependant needs them; the
-// storage layout, the install layout and the installed inventory gain
+// storage_versions, storage_content_store, storage_shared_packages and
+// storage_github, declared unconditionally; a copy target installs shared
+// packages once below .shared and keeps them while a dependant needs them;
+// the storage layout, the install layout and the installed inventory gain
 // version, variant and platform segments, and the gateway delivers such a
 // package only to an agent that declares storage_versions; the storage
 // server keeps byte-identical files once (a content store of hard links,
-// existing packages adopted into it after start).
+// existing packages adopted into it after start) and lists GitHub releases
+// and downloads their assets, verified by GitHub's SHA-256 digest (new
+// setting storage_github_token_env).
 const Version = "0.34.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged

@@ -420,6 +420,13 @@ export function buildServerAgentConfig(
   // Credentials, a query or a fragment in the URL are refused.
   "storage_hf_endpoint": "https://huggingface.co",
 
+  // NAME of the environment variable holding the optional GitHub token for
+  // release listings and asset downloads (never the token itself). File or
+  // environment only (OP_AGENT_STORAGE_GITHUB_TOKEN_ENV), no flag. Empty (the
+  // default) means no token: GitHub is used unauthenticated (60 requests per
+  // hour).
+  "storage_github_token_env": "",
+
   // Maximum parallel storage transfers. File or environment only
   // (OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS), no flag. Default 2 when
   // absent; valid 1..16 (an explicit 0 is refused).

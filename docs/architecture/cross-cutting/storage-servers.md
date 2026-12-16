@@ -273,7 +273,8 @@ environment only (no flag form):
 | `storage_listen_port` | `OP_AGENT_STORAGE_LISTEN_PORT` | Its TCP port, 1 to 65535 | `8700` |
 | `storage_hf_token_env` | `OP_AGENT_STORAGE_HF_TOKEN_ENV` | The **name** of the environment variable that holds the Hugging Face token (`[A-Za-z_][A-Za-z0-9_]*`); the token itself is never configured | unset |
 | `storage_hf_endpoint` | `OP_AGENT_STORAGE_HF_ENDPOINT` | Hugging Face base URL: absolute `http(s)`, no credentials, query or fragment | `https://huggingface.co` |
-| `storage_max_concurrent_transfers` | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | Hugging Face imports and served copies counted at the source, and copies pulled at a target, at once; 1 to 16 | `2` |
+| `storage_github_token_env` | `OP_AGENT_STORAGE_GITHUB_TOKEN_ENV` | The **name** of the environment variable that holds the optional GitHub token ([§11.1](#111-github-releases); `[A-Za-z_][A-Za-z0-9_]*`); the token itself is never configured, and without it GitHub is used unauthenticated | unset |
+| `storage_max_concurrent_transfers` | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | Hugging Face and GitHub imports and served copies counted at the source, and copies pulled at a target, at once; 1 to 16 | `2` |
 | `storage_max_transfer_mbps` | `OP_AGENT_STORAGE_MAX_TRANSFER_MBPS` | Aggregate rate cap in Mbit/s, `0` = unlimited | `0` |
 
 An explicit `0` for the port or the concurrency is a startup error.
@@ -804,8 +805,8 @@ The agent keeps the document it applied (or its cache) on every status but `200`
 `503` changes nothing on the agent.
 
 **The document** is `{etag, storage?, target?}`. `storage` is present only while the
-server carries the `storage` role and holds the arrays below (`extracts` and `extract_acks` only
-when not empty):
+server carries the `storage` role and holds the arrays below (`extracts`, `extract_acks`,
+`github_lists` and `github_imports` only when not empty):
 
 | Array | Entry |
 |---|---|
@@ -816,6 +817,8 @@ when not empty):
 | `grants` | `{job_id, package_id, files[], requester_addrs[], secret_sha256, expires_at}`: a running copy the storage listener serves ([§16](#16-copy-jobs)); `files` is the gateway manifest (`rel_path`, `size`, `sha256`) and only the secret's hash travels |
 | `extracts` | `{job_id, shared, existing?, packages[], files[], library_dirs?}`: an extract into the shared package `shared` (a package spec with its planned files; `existing: true` when it is already ready), `packages` the package ids, `files` the extracted SHA-256 and `library_dirs` the planned library directories of a new binary shared package's descriptor ([§7.2](#72-compare-and-extract)) |
 | `extract_acks` | job ids, sorted: finished extracts whose outcome the gateway has settled; the agent stops reporting them ([§7.2](#72-compare-and-extract)) |
+| `github_lists` | `{id, repo}`: a GitHub repository whose releases to list ([§11.1](#111-github-releases)) |
+| `github_imports` | `{job_id, package_id, repo, tag, asset_id, asset_name, size, sha256, name, version, variant?, platform?, shared?}`: one GitHub release asset to download as a binary package ([§11.1](#111-github-releases)) |
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
@@ -864,7 +867,7 @@ storage agent carry only a hash and are cached as they are.
 
 **The report** goes upward as the WebSocket frame `transfer_report` or, for a POST
 transport, `POST /api/agent/v1/transfer-report`, the same payload: `{jobs[],
-hf_lists?[]}`. The agent posts it every second while it has anything to say, and, once it has
+hf_lists?[], github_lists?[]}` (GitHub listing results, [§11.1](#111-github-releases)). The agent posts it every second while it has anything to say, and, once it has
 applied a document, an empty report (`{"jobs":[]}`) when it has said nothing for a minute, so
 the gateway learns that it holds no outcome of a job the gateway finished
 ([§7.2](#72-compare-and-extract)). Each
@@ -1073,6 +1076,56 @@ removal). Install is the same intent-and-rename path as an upload.
   a next page on another scheme or host than the endpoint is refused. A mirror that
   passes an upstream `Link` through (pointing at the original host) is therefore
   unsupported for repositories longer than one page.
+
+
+### 11.1 GitHub releases
+
+A storage agent that declares `storage_github` lists the releases of a GitHub repository and
+downloads release assets as binary packages, verified by GitHub's per-asset SHA-256
+([ADR-155](../09-architecture-decisions.md#adr-155--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)).
+Both are transfer-document entries with results in the report (§8), sent only to an agent that
+declares the feature; the gateway side (sources, listings, the asset picker) and the portal build on
+them.
+
+**Outbound policy.** The agent talks only to `api.github.com`, `github.com`,
+`release-assets.githubusercontent.com` and `objects.githubusercontent.com`, https on the default port,
+TLS 1.2 or later, never through an environment proxy, without transparent compression, following at
+most 5 redirects. A request or a redirect to anything else is `github.host_not_allowed` and is never
+sent. The optional token is read at every request from the environment variable named by
+`storage_github_token_env` (file and environment only, `[A-Za-z_][A-Za-z0-9_]*`) and sent as
+`Authorization: Bearer` only to `api.github.com` and `github.com`; it is dropped on every other host,
+also after a redirect, and never logged, reported or put on a command line. Without one the agent is
+unauthenticated (GitHub allows 60 API requests per hour).
+
+**Listing.** A `github_lists` entry `{id, repo}` (`owner/name`) makes the agent fetch
+`/repos/{owner}/{name}/releases?per_page=20` once (at most two listings, Hugging Face ones included,
+run at a time) and keep the result until the entry leaves the document. The result `{id, releases[],
+truncated?, error_code?, error_message?, rate_limit_reset?}` lists the releases newest first by
+`published_at` (ties: the larger tag first), pre-releases included and drafts never; each release is
+`{tag, published_at, prerelease?, assets[], assets_truncated?}` with at most 100 assets in the state
+`uploaded`, each `{id, name, size, sha256?}`, where `sha256` is GitHub's `digest` when it is
+`sha256:<64 hex>` and absent otherwise. A result encodes within 128 KiB (its oldest releases dropped,
+`truncated`), and the GitHub results of one report within 256 KiB (a result that does not fit waits for
+a later report). A failed listing keeps one of `github.invalid_request` (the repository is not
+`owner/name` in GitHub's alphabet), `github.not_found`, `github.unauthorized`, `github.rate_limited`,
+`github.unavailable`, `github.bad_response` or `github.host_not_allowed`; a rate-limited one carries the
+reset time when GitHub sent it (`x-ratelimit-reset`, or `Retry-After` for a secondary limit).
+
+**Import.** A `github_imports` entry `{job_id, package_id, repo, tag, asset_id, asset_name, size,
+sha256, name, version, variant?, platform?, shared?}` is one job. The asset name must end in `.zip` or
+`.tar.gz` (the archive format); the package is a binary at
+`binaries/<name>/<version><ext>` or `binaries/<name>/<version>/<platform|_>/<variant|_><ext>`
+(ADR-151). An entry without `sha256` fails at once with `github.asset_no_digest`, before any request;
+any other invalid field is `github.invalid_request`. The agent downloads
+`/repos/{owner}/{name}/releases/assets/{asset_id}` with `Accept: application/octet-stream`, which
+redirects to an asset host; the download resumes with `Range` like a Hugging Face file (checkpointed
+hash state, retries with backoff, `github.size_mismatch` for a body longer or shorter than `size`,
+`github.no_space` and `github.io_failed` locally). The bytes must hash to `sha256`, else
+`github.digest_mismatch`. The verified archive is inspected like an upload's ([§14](#14-archive-compatibility),
+an `archive.*` code on refusal), so the done result carries `entries` with per-entry SHA-256 and the
+descriptor, and it is installed through the same intent, content store and manifest as every other
+ingest. A rate-limited download waits until the reset time (at most 65 minutes per wait) without
+counting as a failed attempt; any other transient failure counts like a Hugging Face one.
 
 ## 12. Ingest jobs, progress and history
 
@@ -2585,6 +2638,8 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.agent_too_old` | job error (gateway, `storage_extract`) | The storage agent withdrew `storage_content_store` while the extract ran ([§7.2](#72-compare-and-extract)) |
 | `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and the agent completes or undoes the extract at its next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
+| `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | listing result and job error (storage agent, GitHub) | An invalid repository or import field; a request or redirect outside the allowed GitHub hosts, never sent; no such repository, release or asset; an invalid token or no access; GitHub's rate limit (a listing carries `rate_limit_reset`; a download waits instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects ([§11.1](#111-github-releases)) |
+| `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | job error (storage agent, GitHub import) | The asset has no SHA-256 digest on GitHub (refused before any request); the bytes do not hash to the digest; the body is longer or shorter than the asset's size; the volume is full; staging could not be written ([§11.1](#111-github-releases)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |

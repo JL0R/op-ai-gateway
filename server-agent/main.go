@@ -433,6 +433,7 @@ func main() {
 			ListenPort:      cfg.StorageListenPort,
 			HFTokenEnv:      cfg.StorageHFTokenEnv,
 			HFEndpoint:      cfg.StorageHFEndpoint,
+			GitHubTokenEnv:  cfg.StorageGitHubTokenEnv,
 			MaxConcurrent:   cfg.StorageMaxConcurrentTransfers,
 			MaxTransferMbps: cfg.StorageMaxTransferMbps,
 			GetCertificate:  getCert,

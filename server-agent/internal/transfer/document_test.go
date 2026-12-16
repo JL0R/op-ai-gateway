@@ -6,8 +6,10 @@ package transfer
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestScriptedJobReportWire pins the wire names a scripted install adds: the
@@ -440,5 +442,83 @@ func TestExtractWire(t *testing.T) {
 	raw, _ = json.Marshal(StorageSection{})
 	if strings.Contains(string(raw), "extract_acks") {
 		t.Fatalf("an empty ack list travels: %s", raw)
+	}
+}
+
+// TestGitHubWire pins the wire names of a GitHub listing request, a GitHub
+// import and a listing result, exactly as the gateway reads and writes them.
+func TestGitHubWire(t *testing.T) {
+	raw := `{"etag":"g","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],` +
+		`"github_lists":[{"id":"l1","repo":"ggml-org/llama.cpp"}],` +
+		`"github_imports":[{"job_id":"sjb_1","package_id":"spk_1","repo":"ggml-org/llama.cpp","tag":"b13335","asset_id":42,` +
+		`"asset_name":"llama-b13335-bin-win-cuda-12.4-x64.zip","size":7,"sha256":"ab","name":"llama","version":"b13335",` +
+		`"variant":"cuda-12.4","platform":"windows-x86_64","shared":true}]}}`
+	doc, err := parseDocument([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := GitHubImport{
+		JobID: "sjb_1", PackageID: "spk_1", Repo: "ggml-org/llama.cpp", Tag: "b13335", AssetID: 42,
+		AssetName: "llama-b13335-bin-win-cuda-12.4-x64.zip", Size: 7, SHA256: "ab", Name: "llama", Version: "b13335",
+		Variant: "cuda-12.4", Platform: "windows-x86_64", Shared: true,
+	}
+	st := doc.Storage
+	if len(st.GitHubLists) != 1 || st.GitHubLists[0] != (GitHubList{ID: "l1", Repo: "ggml-org/llama.cpp"}) ||
+		len(st.GitHubImports) != 1 || st.GitHubImports[0] != want {
+		t.Fatalf("storage = %+v", st)
+	}
+	reset := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	published := time.Date(2026, 12, 15, 9, 30, 0, 0, time.UTC)
+	out, err := json.Marshal(Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{
+		{ID: "l1", Releases: []GitHubRelease{{
+			Tag: "b1", PublishedAt: published, Prerelease: true, AssetsTruncated: true,
+			Assets: []GitHubAsset{{ID: 42, Name: "a.zip", Size: 7, SHA256: "ab"}},
+		}}, Truncated: true},
+		{ID: "l2", ErrorCode: "github.rate_limited", ErrorMessage: "m", RateLimitReset: &reset},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `{"jobs":[],"github_lists":[` +
+		`{"id":"l1","releases":[{"tag":"b1","published_at":"2026-12-15T09:30:00Z","prerelease":true,"assets":[{"id":42,"name":"a.zip","size":7,"sha256":"ab"}],"assets_truncated":true}],"truncated":true},` +
+		`{"id":"l2","error_code":"github.rate_limited","error_message":"m","rate_limit_reset":"2026-12-16T10:00:00Z"}]}`
+	if string(out) != wantJSON {
+		t.Fatalf("report =\n%s\nwant\n%s", out, wantJSON)
+	}
+	absent, _ := json.Marshal(StorageSection{})
+	if strings.Contains(string(absent), "github") {
+		t.Fatalf("an empty section carries github lists: %s", absent)
+	}
+}
+
+// TestBoundGitHubListResult keeps a result within the bound by dropping its
+// oldest releases (the tail), marking it truncated; one within the bound is
+// unchanged.
+func TestBoundGitHubListResult(t *testing.T) {
+	rel := func(tag string) GitHubRelease {
+		as := make([]GitHubAsset, 40)
+		for i := range as {
+			as[i] = GitHubAsset{ID: int64(i + 1), Name: strings.Repeat("n", 60) + ".zip", Size: 1 << 30, SHA256: strings.Repeat("a", 64)}
+		}
+		return GitHubRelease{Tag: tag, Assets: as}
+	}
+	small := GitHubListResult{ID: "l", Releases: []GitHubRelease{rel("b2"), rel("b1")}}
+	if got := BoundGitHubListResult(small); got.Truncated || len(got.Releases) != 2 {
+		t.Fatalf("small result changed: truncated=%v releases=%d", got.Truncated, len(got.Releases))
+	}
+	big := GitHubListResult{ID: "l"}
+	for i := 100; i > 0; i-- {
+		big.Releases = append(big.Releases, rel("b"+strconv.Itoa(i)))
+	}
+	got := BoundGitHubListResult(big)
+	if !got.Truncated || len(got.Releases) == 0 || len(got.Releases) >= 100 || got.Releases[0].Tag != "b100" {
+		t.Fatalf("big result: truncated=%v releases=%d", got.Truncated, len(got.Releases))
+	}
+	if n := EncodedLen(got); n > MaxGitHubListResultBytes {
+		t.Fatalf("bounded result encodes to %d bytes", n)
+	}
+	got.Releases = append(got.Releases, big.Releases[len(got.Releases)])
+	if EncodedLen(got) <= MaxGitHubListResultBytes {
+		t.Fatal("not the longest leading run of releases")
 	}
 }
