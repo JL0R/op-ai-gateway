@@ -464,11 +464,12 @@ func (s *Service) RequestHFListing(ctx context.Context, principal auth.Token, se
 // hfMaxPendingListingsPerServer pending per server, at most
 // hfMaxCachedListings in all (the oldest answered listings make room first).
 // The expired listings it prunes first leave their documents: those of
-// other servers are republished here, l's own by the caller.
+// other servers are republished here, l's own by the caller once l is added
+// (and here when it is refused, as nothing else would republish it).
 func (s *Service) addHFListing(l *hfListing, now time.Time) error {
 	changed, err := s.cacheHFListing(l, now)
 	for id := range changed {
-		if id != l.serverID {
+		if id != l.serverID || err != nil {
 			s.transferDocumentChanged(id)
 		}
 	}

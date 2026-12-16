@@ -1144,13 +1144,18 @@ stored in lower case (GitHub's names are case-insensitive, so two spellings are 
 never changes after create; `mode` is `manual` (the default), `notify` or `auto`; the interval is 900
 to 604800 seconds (default 21600); `keep_versions` 1 to 50 (default 3); `tracked` at most 64 entries
 `{pattern, name, variant, platform, shared}`, each pattern a distinct asset name and the coordinates
-valid package coordinates. Anything else is `400 storage.github_source_invalid` naming the field; a
+valid package coordinates. A tracked entry must resolve without operator input: its pattern holds
+`{build}` exactly once, and the pattern with a build in its place must give a `complete` guess (see
+the asset guess below) whose version is that build and whose name, variant, platform and shared flag
+are the entry's; for llama.cpp the asset `llama-b13335-bin-win-cuda-12.4-x64.zip` is tracked as that
+name with `{build}` in place of `b13335`, with `llama`, `cuda-12.4` and `windows-x86_64`. A runtime asset such as `cudart-llama-bin-…` (its name holds no build) and any
+asset of a repository without a parser cannot be tracked; an automatic download attaches the runtime
+as a dependency instead. Anything else is `400 storage.github_source_invalid` naming the field; a
 second source for the same repository is `409 storage.github_source_exists`, an unknown one `404
 storage.github_source_not_found`, more than 64 sources per server `400 storage.github_source_invalid`.
 Creating a source needs an agent that declares `storage_github` (`409 storage.agent_too_old`
 otherwise); listing, changing and deleting one do not. A source also carries `state`, `error` (a
-code), `available_tag` and `last_checked_at`, which the scheduled check sets; this section only stores
-them.
+code), `available_tag` and `last_checked_at`, which the scheduled check sets (below).
 
 **The gateway: listings.** `POST .../github/listings {repo}` (manage gate, `storage_github` required,
 the role effective with a binaries directory) answers `201` with `{request_id, state, repo, error_code, rate_limit_reset,
@@ -1216,6 +1221,54 @@ released at once. This view is in memory only and is relearned from the next rep
 restart. A GitHub import whose agent stops declaring `storage_github` fails with
 `storage.agent_too_old` instead of being sent.
 
+**The gateway: scheduled checks (`notify`, `auto`).** A gateway loop runs every minute
+(`RunGitHubSourceChecks`) while the storage module is on. A source is **due** when its mode is
+`notify` or `auto`, it tracks at least one asset, `check_interval_seconds` have passed since its
+`last_checked_at` (never checked: at once) and since a failed check (below), and no list request of its
+own is outstanding; only sources of servers whose agent declares `storage_github`, with the role
+effective and a binaries directory, are checked. A due source gets a list request through the same
+machinery as an operator's listing (the document's `github_lists`, the 10-minute expiry), with two
+limits so operators are never starved: the scheduler fills at most half of a server's 8 pending
+requests (4) and never pushes an answered listing out of the 64-entry cache; when there is no room
+it skips the rest of the server's sources for this pass and asks again on the next, without touching
+their state. An unanswered request that expires is simply asked again. The agent's answer is applied
+when its report arrives; it never stays in the cache.
+
+- **A failed listing** sets `state` to `rate_limited` (for `github.rate_limited`) or `error` (any other
+  `github.*` code), `error` to the code, and creates no job; `last_checked_at` and `available_tag`
+  stay. The source is checked again one interval later, or at GitHub's reset time when that is later.
+  This retry time lives in the gateway's memory: after a restart a failed source is checked once at
+  once.
+- **A ready listing** is judged per tracked asset: the asset of a release matches when its name is
+  the pattern with a non-empty build in place of `{build}` and parses to the entry's coordinates at
+  that build. The **newest** release carrying a match (by `published_at`, ties by the larger tag in
+  byte order, the agent's order) is the candidate; older releases are never considered, so turning
+  `auto` on never backfills and the first check takes only the newest release. The candidate is
+  **new** unless a package of the server with source `github`, the source's repository and the
+  entry's name, variant and platform, in any state but `failed`, has the candidate's tag or a release
+  at least as new (`gh_published_at`, a missing one counting as the oldest; ties by tag). An imported
+  package counts from the moment it is created (`ingesting`), so the next check does not fetch it
+  again; a failed one does not, so a failed download is tried again at the next check. A release
+  imported by hand counts like an automatic one.
+- **`notify`** sets `available_tag` to the newest new candidate's tag, or clears it when there is
+  none (so the notice disappears at the first check after the release was downloaded).
+- **`auto`** imports the new candidates, one import per release, through the gates, validation and
+  admission of `POST .../github/imports` (the same planning, space check, collision rules, server
+  cap and dependency order): each asset at its guess, with the suggested dependencies the picker
+  would tick in advance (a ready shared package of the catalog by id, otherwise the release's
+  runtime asset, imported at its guess in the same request). The jobs have no initiating user
+  (`initiated_by` is empty) and carry `"reason": "auto_download"` in their package snapshot
+  ([§12](#12-ingest-jobs-progress-and-history)). An import that is refused (`storage.package_exists`,
+  `storage.github_import_invalid`, `storage.space_insufficient` and the other admission codes)
+  creates nothing and sets `state` `error` with that code, retried one interval later like a failed
+  listing; imports of other releases made before it in the same check stay. `available_tag` is
+  cleared.
+- **A successful check** (notify, or auto with every import created or nothing new) clears `state` and
+  `error` and sets `last_checked_at`, which is persisted, so a gateway restart does not check every
+  source at once. A check whose catalog read fails changes nothing and is retried one interval
+  later. A source switched to `manual` or deleted while its request was outstanding ignores the
+  answer.
+
 **The portal.** The catalog view of a storage server shows a **GitHub sources** section to a caller
 with the manage right when the agent declares `storage_github` (the status' `github`). It adds a
 repository (only the repository: a source added there is `manual` with the defaults) and removes one
@@ -1246,7 +1299,8 @@ survives the package. `GET /api/portal/storage-servers/{id}/jobs?active=1&limit=
 storage.invalid_limit`) lists the jobs of the server newest first, each with
 `id`, `kind`, `state`, `initiated_by(_name)`, `source_server_id`,
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
-snapshot), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
+snapshot; a job the gateway created by itself has an empty `initiated_by` and the snapshot's
+`reason`, `auto_download` for a scheduled GitHub download, [§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
 the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
 package deletes, and the copies it serves. Jobs that only **target** the server are AI-side
@@ -2680,6 +2734,17 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   snapshot is in its directory. The delete removed the package's own entries and kept the rest;
   remove the leftovers on the host and run the delete again.
 
+- **Scheduled GitHub checks and GitHub's rate limit.** Without a token a storage server may make
+  60 GitHub API requests per hour, and every scheduled check is one listing. Many `notify` or `auto`
+  sources with short intervals on one server can exhaust it; the sources then show `rate_limited`
+  and are retried an interval later (or at the reset). Set `storage_github_token_env` on such a
+  server or lengthen the intervals ([§11.1](#111-github-releases)).
+- **Deleting the newest automatic download fetches it again.** "New" is judged against the
+  catalog: after the newest package of a tracked asset is deleted (or failed), the next check of an
+  `auto` source finds its release newer than what is left and downloads it again. Switch the source
+  to `manual` or `notify` first to keep it gone. An automatic download whose key an uploaded or
+  extracted package already holds is refused and the source shows `storage.package_exists`.
+
 ## 22. Failure and restart behaviour
 
 | Event | What happens |
@@ -2692,6 +2757,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
+| Gateway restart with scheduled GitHub checks outstanding | The outstanding list requests are gone; a due source asks again on the scheduler's next pass. `last_checked_at` is persisted, so sources checked recently are not asked again; a source whose last check failed is checked once at once ([§11.1](#111-github-releases)) |
 | Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages, a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
 | A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
@@ -2747,11 +2813,12 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
 | `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | listing result and job error (storage agent, GitHub) | An invalid repository or import field; a request or redirect outside the allowed GitHub hosts, never sent; no such repository, release or asset; an invalid token or no access; GitHub's rate limit (a listing carries `rate_limit_reset`; a download waits instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects ([§11.1](#111-github-releases)) |
 | `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | job error (storage agent, GitHub import) | The asset has no SHA-256 digest on GitHub (refused before any request); the bytes do not hash to the digest; the body is longer or shorter than the asset's size; the volume is full; staging could not be written ([§11.1](#111-github-releases)) |
-| `storage.github_source_invalid` (400), `storage.github_source_not_found` (404), `storage.github_source_exists` (409) | `github/sources`, `github/listings` | A source or listing request fails validation (the message names the field: a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry, more than 64 sources); an unknown source of the server; a second source for the repository ([§11.1](#111-github-releases)) |
+| `storage.github_source_invalid` (400), `storage.github_source_not_found` (404), `storage.github_source_exists` (409) | `github/sources`, `github/listings` | A source or listing request fails validation (the message names the field: a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry or one whose guess is not complete, more than 64 sources); an unknown source of the server; a second source for the repository ([§11.1](#111-github-releases)) |
 | `storage.github_listing_expired` (410), `storage.github_listing_not_ready` (409), `storage.github_listing_limit` (429) | `github/listings`, `github/imports` | The listing is unknown or expired; it is pending or failed at import time; too many pending or cached listings ([§11.1](#111-github-releases)) |
 | `storage.github_import_invalid` (400) | `github/imports` | The import fails validation (the message names the field): a tag that is not a release of the listing, no or too many assets, an asset chosen twice, one that is not importable, bad coordinates, two assets of one package key or a bad dependency on an asset of the request ([§11.1](#111-github-releases)) |
 | `storage.agent_too_old` (409) | `github/sources` (create), `github/listings`, `github/imports` | The storage agent does not declare `storage_github` (the message says so); as a job error (gateway, `github_import`) the agent withdrew it before the import was sent ([§11.1](#111-github-releases)) |
 | `storage.invalid_dependency` | job error (gateway, `github_import`) | A shared package the import depends on could not be imported, or no longer is a valid dependency when the import starts ([§11.1](#111-github-releases)) |
+| `github.*` listing codes; `storage.package_exists`, `storage.package_not_found`, `storage.package_busy`, `storage.github_import_invalid`, `storage.invalid_dependency`, `storage.invalid_platform`, `storage.agent_too_old`, `storage.dir_not_configured`, `storage.space_unknown`, `storage.space_insufficient` | a source's `error` (scheduled check) | The source's last check failed: its listing failed (`state` `rate_limited` for `github.rate_limited`, `error` otherwise) or the automatic download was refused (`state` `error`); no job was created ([§11.1](#111-github-releases)) |
 | `github.result_mismatch` | job error (gateway, `github_import`) | The done report does not match the asset the job asked for ([§11.1](#111-github-releases)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |

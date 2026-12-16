@@ -2759,6 +2759,18 @@ func (_d *APIWithTracing) RotateToken(ctx context.Context, t1 auth.Token, s1 str
 	return _d.API.RotateToken(ctx, t1, s1, r1)
 }
 
+func (_d *APIWithTracing) RunGitHubSourceChecks(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RunGitHubSourceChecks")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RunGitHubSourceChecks(ctx, t1)
+}
+
 func (_d *APIWithTracing) RuntimeWarnings(ctx context.Context, t1 auth.Token, s1 string) (sa1 []string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RuntimeWarnings")
 	defer span.End()

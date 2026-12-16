@@ -70,6 +70,7 @@ type API interface {
 	RequestGitHubListing(context.Context, auth.Token, string, GitHubListingRequest) (GitHubListingDTO, error)
 	GitHubListing(context.Context, auth.Token, string, string) (GitHubListingDTO, error)
 	CreateGitHubImport(context.Context, auth.Token, string, GitHubImportRequest) ([]StorageJobDTO, error)
+	RunGitHubSourceChecks(context.Context, time.Time) error
 	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
 	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
 	MirrorTypes(context.Context, auth.Token) ([]MirrorTypeDTO, error)

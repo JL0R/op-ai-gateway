@@ -2294,8 +2294,11 @@ Bodies:
 - **GitHub source** `GET`/`POST .../github/sources`, `PUT .../github/sources/{sid}`: request
   `{repo, mode, check_interval_seconds, keep_versions, tracked:[{pattern, name, variant, platform,
   shared}]}` (`repo` on create only; zero values and an empty mode take the defaults 21600, 3,
-  `manual`); answer `{id, repo, mode, check_interval_seconds, keep_versions, tracked, state, error,
-  available_tag, last_checked_at, created_at}`.
+  `manual`; a tracked entry needs a `complete` guess with `{build}` in place of the build); answer
+  `{id, repo, mode, check_interval_seconds, keep_versions, tracked, state, error, available_tag,
+  last_checked_at, created_at}`, where `state` is empty, `rate_limited` or `error`, `error` the failed
+  check's code and `available_tag` the newest new release of a `notify` source (all set by the
+  scheduled check, [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)).
 - **GitHub listing** `POST`/`GET .../github/listings`: request `{repo}`; answer `{request_id, state,
   repo, error_code, rate_limit_reset, truncated, releases:[{tag, published_at, prerelease,
   assets_truncated, assets:[{id, name, size, sha256, importable, guess:{name, version, variant,

@@ -50,6 +50,10 @@ const (
 	// sources and a source's tracked assets.
 	githubMaxSourcesPerServer = 64
 	githubMaxTracked          = 64
+	// githubMaxScheduledPendingPerServer is the share of a server's pending
+	// list requests the scheduled checks may take; the rest stays free for
+	// operators.
+	githubMaxScheduledPendingPerServer = githubMaxPendingListingsPerServer / 2
 	// Source defaults and bounds.
 	githubDefaultCheckInterval = 21600
 	githubMinCheckInterval     = 900
@@ -300,6 +304,9 @@ func (s *Service) CreateGitHubSource(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return GitHubSourceDTO{}, err
 	}
+	if err := validateGitHubTrackGuesses(req.Repo, req.Tracked); err != nil {
+		return GitHubSourceDTO{}, err
+	}
 	if err := s.requireStorageGitHub(srv.ID); err != nil {
 		return GitHubSourceDTO{}, err
 	}
@@ -326,7 +333,8 @@ func (s *Service) CreateGitHubSource(ctx context.Context, principal auth.Token, 
 
 // UpdateGitHubSource changes a source's mode, interval, versions kept and
 // tracked assets (manage gate); the repository and the scheduler's state
-// stay.
+// stay. Every tracked asset must be one whose guess is complete
+// (validateGitHubTrackGuesses).
 func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, serverID, sourceID string, req GitHubSourceRequest) (GitHubSourceDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
@@ -336,8 +344,13 @@ func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return GitHubSourceDTO{}, err
 	}
+	s.storage.ghSourceMu.Lock()
+	defer s.storage.ghSourceMu.Unlock()
 	src, err := s.githubSourceOf(ctx, srv.ID, sourceID)
 	if err != nil {
+		return GitHubSourceDTO{}, err
+	}
+	if err := validateGitHubTrackGuesses(src.Repo, req.Tracked); err != nil {
 		return GitHubSourceDTO{}, err
 	}
 	src.Mode, src.CheckIntervalSeconds, src.KeepVersions = req.Mode, req.CheckIntervalSeconds, req.KeepVersions
@@ -357,7 +370,11 @@ func (s *Service) DeleteGitHubSource(ctx context.Context, principal auth.Token, 
 	if _, err := s.githubSourceOf(ctx, srv.ID, sourceID); err != nil {
 		return err
 	}
-	return mapGitHubSourceErr(s.routes.DeleteGitHubSource(ctx, sourceID))
+	if err := s.routes.DeleteGitHubSource(ctx, sourceID); err != nil {
+		return mapGitHubSourceErr(err)
+	}
+	s.forgetGitHubSourceRetry(sourceID)
+	return nil
 }
 
 // githubSourceOf returns serverID's source sourceID.
@@ -440,9 +457,12 @@ type GitHubDependencyDTO struct {
 }
 
 // ghListing is one cached list request and, once the agent answered, its
-// result. Entries are replaced, never changed in place.
+// result. Entries are replaced, never changed in place. sourceID is set on
+// a scheduled check's request (service_storage_github_schedule.go): its
+// result is applied to the source and never cached as answered.
 type ghListing struct {
 	id, serverID, repo, state string
+	sourceID                  string
 	releases                  []AgentGitHubReleaseDTO
 	truncated                 bool
 	errorCode                 string
@@ -606,12 +626,16 @@ func (s *Service) GitHubListing(ctx context.Context, principal auth.Token, serve
 // addGitHubListing caches a new pending listing within the bounds: at most
 // githubMaxPendingListingsPerServer pending per server and
 // githubMaxCachedListings in all (the oldest answered listings make room).
+// A scheduled check's request (l.sourceID set) takes at most
+// githubMaxScheduledPendingPerServer of the server's pending slots and never
+// pushes an answered listing out, so operator requests are never starved.
 // The expired listings it prunes first leave their documents: those of
-// other servers are republished here, l's own by the caller.
+// other servers are republished here, l's own by the caller once l is added
+// (and here when it is refused, as nothing else would republish it).
 func (s *Service) addGitHubListing(l *ghListing, now time.Time) error {
 	changed, err := s.cacheGitHubListing(l, now)
 	for id := range changed {
-		if id != l.serverID {
+		if id != l.serverID || err != nil {
 			s.transferDocumentChanged(id)
 		}
 	}
@@ -633,7 +657,11 @@ func (s *Service) cacheGitHubListing(l *ghListing, now time.Time) (map[string]st
 			pending++
 		}
 	}
-	if pending >= githubMaxPendingListingsPerServer {
+	limit, scheduled := githubMaxPendingListingsPerServer, l.sourceID != ""
+	if scheduled {
+		limit = githubMaxScheduledPendingPerServer
+	}
+	if pending >= limit || (scheduled && len(s.storage.ghListings) >= githubMaxCachedListings) {
 		return changed, ErrStorageGitHubListingLimit
 	}
 	for len(s.storage.ghListings) >= githubMaxCachedListings {
@@ -722,29 +750,44 @@ func (s *Service) githubListingOf(serverID, id string) (ghListing, bool) {
 // only from the server whose document carried the request and only while
 // the request is pending: recording takes the request out of the document,
 // which is republished at once, so the agent (which repeats a finished
-// listing in every report until its entry is gone) stops sending it.
-func (s *Service) recordGitHubListResults(serverID string, results []AgentGitHubListResult) {
+// listing in every report until its entry is gone) stops sending it. The
+// result of a scheduled check is applied to its source afterwards
+// (applyGitHubCheck), unbound from the report's cancellation.
+func (s *Service) recordGitHubListResults(ctx context.Context, serverID string, results []AgentGitHubListResult) {
 	changed := false
+	var checks []ghListing
 	for _, res := range results {
-		if s.recordGitHubListResult(serverID, res) {
-			changed = true
+		ok, check := s.recordGitHubListResult(serverID, res)
+		changed = changed || ok
+		if check != nil {
+			checks = append(checks, *check)
 		}
 	}
 	if changed {
 		s.transferDocumentChanged(serverID)
 	}
+	for _, l := range checks {
+		s.applyGitHubCheck(context.WithoutCancel(ctx), l)
+	}
 }
 
-func (s *Service) recordGitHubListResult(serverID string, res AgentGitHubListResult) bool {
+// recordGitHubListResult records one result; check is the judged listing of
+// a scheduled check, which leaves the cache at once instead of being kept
+// as an answered listing.
+func (s *Service) recordGitHubListResult(serverID string, res AgentGitHubListResult) (recorded bool, check *ghListing) {
 	next := judgeGitHubListResult(res)
 	now := s.clock().UTC()
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
 	l, ok := s.storage.ghListings[res.ID]
 	if !ok || l.serverID != serverID || l.state != GitHubListingPending || !now.Before(l.expiresAt) {
-		return false
+		return false, nil
 	}
-	next.id, next.serverID, next.repo, next.createdAt = l.id, l.serverID, l.repo, l.createdAt
+	next.id, next.serverID, next.repo, next.sourceID, next.createdAt = l.id, l.serverID, l.repo, l.sourceID, l.createdAt
+	if next.sourceID != "" {
+		delete(s.storage.ghListings, res.ID)
+		return true, &next
+	}
 	// The listing stays importable for a full TTL after it arrived.
 	next.expiresAt = now.Add(githubListingTTL)
 	s.storage.ghListings[res.ID] = &next
@@ -755,7 +798,7 @@ func (s *Service) recordGitHubListResult(serverID string, res AgentGitHubListRes
 		}
 		delete(s.storage.ghListings, victim.id)
 	}
-	return true
+	return true, nil
 }
 
 // answeredGitHubListingsOfLocked counts serverID's answered listings. Call
@@ -955,36 +998,66 @@ func (s *Service) CreateGitHubImport(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.requireStorageGitHub(srv.ID); err != nil {
+	if err := s.githubImportGate(ctx, srv); err != nil {
 		return nil, err
-	}
-	if st := s.storageStatus(ctx, srv); !st.Effective || !st.BinariesDir {
-		return nil, ErrStorageDirNotConfigured
 	}
 	listing, rel, err := s.githubImportRelease(srv.ID, req)
 	if err != nil {
 		return nil, err
 	}
-	plans, err := planGitHubImport(rel, req.Assets)
+	jobs, err := s.importGitHubRelease(ctx, principal, srv.ID, listing.repo, rel, req.Assets, "")
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkGitHubImportAdmission(ctx, srv.ID, plans); err != nil {
-		return nil, err
+	return s.storageJobDTOs(ctx, jobs), nil
+}
+
+// githubImportGate is the server side of an import's admission: the agent
+// declares storage_github and the role is effective with a binaries
+// directory.
+func (s *Service) githubImportGate(ctx context.Context, srv routing.AIServer) error {
+	if err := s.requireStorageGitHub(srv.ID); err != nil {
+		return err
 	}
-	jobs, err := s.insertGitHubImports(ctx, principal, srv.ID, listing, rel, plans)
+	if st := s.storageStatus(ctx, srv); !st.Effective || !st.BinariesDir {
+		return ErrStorageDirNotConfigured
+	}
+	return nil
+}
+
+// importGitHubRelease plans, admits and creates the import of choices from
+// release rel of repo (the path of an operator's import and of an automatic
+// download alike), releases the server's queued jobs and returns the jobs
+// as they are then. reason goes into every job's snapshot ("" for an
+// operator's import).
+func (s *Service) importGitHubRelease(ctx context.Context, principal auth.Token, serverID, repo string, rel AgentGitHubReleaseDTO, choices []GitHubAssetChoice, reason string) ([]routing.StorageJob, error) {
+	plans, err := planGitHubImport(rel, choices)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), srv.ID); err != nil {
-		slog.Warn("storage github import: releasing queued jobs failed", "server_id", srv.ID, "err", err)
+	if err := s.checkGitHubImportAdmission(ctx, serverID, plans); err != nil {
+		return nil, err
+	}
+	jobs, err := s.insertGitHubImports(ctx, principal, serverID, ghImportOrigin{repo: repo, rel: rel, reason: reason}, plans)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), serverID); err != nil {
+		slog.Warn("storage github import: releasing queued jobs failed", "server_id", serverID, "err", err)
 	}
 	for i, j := range jobs {
 		if cur, err := s.routes.StorageJob(ctx, j.ID); err == nil {
 			jobs[i] = cur
 		}
 	}
-	return s.storageJobDTOs(ctx, jobs), nil
+	return jobs, nil
+}
+
+// ghImportOrigin is where an import's assets come from and why.
+type ghImportOrigin struct {
+	repo   string
+	rel    AgentGitHubReleaseDTO
+	reason string
 }
 
 // githubImportRelease resolves the request's ready listing and release.
@@ -1155,7 +1228,7 @@ func (s *Service) checkExistingSharedDeps(ctx context.Context, pkg routing.Stora
 // insertGitHubImports creates the packages and queued jobs of an import
 // under catalogMu: every package key is checked first (the upload rules),
 // so a refused request creates nothing.
-func (s *Service) insertGitHubImports(ctx context.Context, principal auth.Token, serverID string, listing ghListing, rel AgentGitHubReleaseDTO, plans []ghImportPlan) ([]routing.StorageJob, error) {
+func (s *Service) insertGitHubImports(ctx context.Context, principal auth.Token, serverID string, origin ghImportOrigin, plans []ghImportPlan) ([]routing.StorageJob, error) {
 	pkgIDs := make(map[int64]string, len(plans))
 	jobIDs := make(map[int64]string, len(plans))
 	for i := range plans {
@@ -1172,7 +1245,7 @@ func (s *Service) insertGitHubImports(ctx context.Context, principal auth.Token,
 	records := make([]routing.StoragePackage, 0, len(plans))
 	jobs := make([]routing.StorageJob, 0, len(plans))
 	for _, p := range plans {
-		pkg, job, err := githubImportRecords(principal, serverID, listing.repo, rel, p, pkgIDs, jobIDs, now)
+		pkg, job, err := githubImportRecords(principal, serverID, origin, p, pkgIDs, jobIDs, now)
 		if err != nil {
 			return nil, err
 		}
@@ -1192,9 +1265,10 @@ func (s *Service) insertGitHubImports(ctx context.Context, principal auth.Token,
 // githubImportRecords builds the ingesting package and the queued
 // github_import job of one planned asset: the asset's GitHub SHA-256 is the
 // archive's expected hash (recordIngestOutcome checks the outcome against
-// it), the dependencies are recorded in the snapshot.
-func githubImportRecords(principal auth.Token, serverID, repo string, rel AgentGitHubReleaseDTO, p ghImportPlan, pkgIDs, jobIDs map[int64]string, now time.Time) (routing.StoragePackage, routing.StorageJob, error) {
-	c := p.choice
+// it), the dependencies and the origin's reason are recorded in the
+// snapshot.
+func githubImportRecords(principal auth.Token, serverID string, origin ghImportOrigin, p ghImportPlan, pkgIDs, jobIDs map[int64]string, now time.Time) (routing.StoragePackage, routing.StorageJob, error) {
+	c, repo, rel := p.choice, origin.repo, origin.rel
 	var published *time.Time // NULL when the release has no publication time
 	if !rel.PublishedAt.IsZero() {
 		t := rel.PublishedAt
@@ -1212,7 +1286,7 @@ func githubImportRecords(principal auth.Token, serverID, repo string, rel AgentG
 		ArchiveFormat: pkg.ArchiveFormat, Shared: pkg.Shared,
 		Files:  []StorageSnapshotFile{{RelPath: p.rel, Size: p.asset.Size, SHA256: p.asset.SHA256}},
 		GHRepo: repo, GHTag: rel.Tag, GHAssetID: p.asset.ID, GHAssetName: p.asset.Name,
-		Dependencies: slices.Clone(c.DependsOnSharedIDs),
+		Dependencies: slices.Clone(c.DependsOnSharedIDs), Reason: origin.reason,
 	}
 	for _, id := range c.DependsOnAssetIDs {
 		snap.Dependencies = append(snap.Dependencies, pkgIDs[id])

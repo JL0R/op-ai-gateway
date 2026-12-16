@@ -568,6 +568,10 @@ type StorageJobSnapshot struct {
 	GHTag       string `json:"gh_tag,omitempty"`
 	GHAssetID   int64  `json:"gh_asset_id,omitempty"`
 	GHAssetName string `json:"gh_asset_name,omitempty"`
+	// Reason is why the gateway created the job by itself: auto_download
+	// for a GitHub import of a source in mode auto. Additive; absent on a
+	// job an operator created.
+	Reason string `json:"reason,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -622,6 +626,14 @@ type storageRuntime struct {
 	// (they hold no import slot on the agent). Guarded by mu.
 	ghListings    map[string]*ghListing
 	ghRateLimited map[string]struct{}
+	// ghRetryAt is, per GitHub source, when a scheduled check that failed
+	// may run again (memory only: after a restart a failed source is
+	// checked once at once). Guarded by mu.
+	ghRetryAt map[string]time.Time
+	// ghSourceMu serializes the read-modify-write of GitHub source rows (an
+	// operator's change and the scheduler's outcome). Taken alone, never
+	// with mu or catalogMu held.
+	ghSourceMu sync.Mutex
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
 	hfListings map[string]*hfListing
@@ -1102,7 +1114,7 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 	}
 	s.pruneExtractAcks(serverID, reported)
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
-	s.recordGitHubListResults(serverID, rep.GitHubLists)
+	s.recordGitHubListResults(ctx, serverID, rep.GitHubLists)
 	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
 	// runs, fills and cache deletes of the server's document.
 	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
