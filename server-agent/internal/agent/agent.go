@@ -638,7 +638,17 @@ import (
 // setting storage_github_token_env). It also adds the conditional feature
 // install_dedup_hardlinks, declared only while the agent-local opt-in
 // install_dedup_hardlinks (file or environment, off by default) is on.
-const Version = "0.34.0"
+//
+// 0.34.0 -> 0.34.1 is the single bump for the storage follow-ups of issues
+// #496 and #497. PATCH: bugfixes an operator and the gateway observe -- a
+// shutdown no longer fails the recovery of an interrupted install
+// (upload.io_failed) or an extract (storage.aborted, extract.failed); the job
+// reports nothing and runs again after the restart. A storage server no
+// longer hashes a deduplicated blob under its install lock (only one that
+// appeared or changed in between), and a cancelled verify of a snapshot
+// package stops within one read in its tree check too. No agent.Features
+// entry is added.
+const Version = "0.34.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
