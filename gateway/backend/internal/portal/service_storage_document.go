@@ -1251,18 +1251,23 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 // noteLateCopyReport feeds retention a report of the target for a copy the
 // gateway already finished. Done: a copy cancelled or failed by the gateway
 // that the target finished anyway, whose inventory may not show the package
-// yet. A phase that is not terminal while the gateway cancelled or failed
-// the copy: the agent still runs it, so its unsure note is kept fresh
-// (noteGivenUpCopyRunning).
+// yet. For a copy the gateway cancelled or failed, a phase that is not
+// terminal means the agent still runs it, so its unsure note is kept fresh
+// (noteGivenUpCopyRunning); a failed or cancelled means the agent undid it,
+// so its unsure note goes (dropGivenUpCopyNote).
 func (s *Service) noteLateCopyReport(job routing.StorageJob, phase string) {
 	if phase == transferPhaseDone {
 		s.noteInstalledCopy(job, false)
 		return
 	}
-	if _, terminal := reportedJobState(phase); !terminal &&
-		(job.State == routing.StorageJobCancelled || job.State == routing.StorageJobFailed) {
-		s.noteGivenUpCopyRunning(job)
+	if job.State != routing.StorageJobCancelled && job.State != routing.StorageJobFailed {
+		return
 	}
+	if _, terminal := reportedJobState(phase); terminal {
+		s.dropGivenUpCopyNote(job)
+		return
+	}
+	s.noteGivenUpCopyRunning(job)
 }
 
 // reportedJobState maps a terminal report phase to its job state; any other

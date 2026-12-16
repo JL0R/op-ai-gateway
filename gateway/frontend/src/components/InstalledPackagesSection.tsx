@@ -25,6 +25,7 @@ import { formatBytes, formatDiskBytes } from './shared/formatBytes';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Panel } from './shared/Panel';
+import { storagePackageLabel } from './storagePackageName';
 
 // While a delete or a verify is active the list is polled once a second.
 export const INSTALLED_POLL_MS = 1000;
@@ -221,11 +222,10 @@ function StateChangedHint({ p, t }: Readonly<{ p: InstalledPackage; t: Translati
   );
 }
 
+// The category (when set) in front of the label the other storage views show.
 function packageName(p: InstalledPackage | InstalledDependency): string {
   const category = p.category ? `${p.category}/` : '';
-  const version = p.version ? ` ${p.version}` : '';
-  const variant = p.variant ? ` (${p.variant})` : '';
-  return `${category}${p.name}${version}${variant}`;
+  return `${category}${storagePackageLabel(p)}`;
 }
 
 // Shared state under the name: the shared badge, how a shared package is held

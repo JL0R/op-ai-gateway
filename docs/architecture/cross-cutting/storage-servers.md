@@ -603,7 +603,9 @@ is not on that list: the agent also reports it for an archive it refused before 
 anything, so a gateway-side descriptor rejection whose clean-up delete failed is replaced like
 a file-less package.) A key whose package is
 `deleting` is `409 storage.package_busy`. A binary of another key that records the same
-archive path (a descriptor platform changes a package's key but not its path) refuses an
+archive path (a descriptor platform changes a package's key but not its path), shared or not
+(the storage server's layout ignores the shared flag, so a shared and a plain binary of one
+name, version, variant and platform share one path), refuses an
 upload or import too, before anything is sent: `409 storage.package_exists`, or
 `409 storage.package_busy` while it is being deleted; a `failed` one whose files are not on
 disk does not count.
@@ -708,7 +710,12 @@ shared package every package may depend on ([§7.1](#71-shared-packages)) that *
 every file**: a ready shared package never changes content, so a content it lacks needs a new
 shared package. It is also refused while the storage server's newest inventory in this gateway
 process lacks one of its catalogued files or reports one at another size (before its row turns
-`missing`): the packages' own copies would be released onto files that may not be there. A new one is created `ingesting` (source `extract`, shared) under the operator's
+`missing`): the packages' own copies would be released onto files that may not be there. A
+target that inventory does not list at all has not been judged by it yet and is accepted, as
+before the first inventory: a shared package that just turned ready through its transfer report
+is absent from an inventory stored earlier (a verdict drawn from an inventory without it would
+have turned it `missing`), and the agent hashes an existing target's files before it changes
+anything. A new one is created `ingesting` (source `extract`, shared) under the operator's
 name, version, variant and platform (for a model, also a category; a model names no platform;
 the platform must suit every binary package), its files are the extracted contents at the first
 package's paths (a model) or one archive of the first package's format (a binary), and its key
@@ -1405,8 +1412,9 @@ keep it); a shared package needs more (below).
   without it ends the protection). Each later report in which the target still shows the copy
   running moves that point on (the 5 seconds then count from the newest such report), and a copy
   an inventory had already settled is noted again. If the agent finishes it, its late `done` turns
-  it into a done copy; a cancel that races the `done` report never turns a done copy back into an
-  unsure one. Residual: an agent that keeps running a given-up copy without reporting it (a long
+  it into a done copy; a late `failed` or `cancelled` (the agent undid it) drops its unsure note
+  at once instead of waiting for an inventory, and never touches a done note; a cancel that races
+  the `done` report never turns a done copy back into an unsure one. Residual: an agent that keeps running a given-up copy without reporting it (a long
   silence) is protected only until the first inventory stored more than 5 seconds after its last
   report. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
