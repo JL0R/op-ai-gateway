@@ -1158,25 +1158,73 @@ func TestUploadDedupHashRunsOutsideTheInstallLock(t *testing.T) {
 	}
 }
 
+// interruptedDedupInstall installs job-1 (data) and then leaves job-2
+// interrupted after its first file moved into place: its second file holds
+// job-1's bytes and is still staged, so the recovery after the restart
+// places it as a dedup hit. It returns job-2's session.
+func interruptedDedupInstall(t *testing.T, bin, mod string, data []byte) transfer.UploadSession {
+	t.Helper()
+	e := newUploadEnvAt(t, bin, mod, nil)
+	applyUploads(e.s, "e1", dedupSession("job-1", data))
+	put(t, e.s, "job-1", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+	sess := modelSession("job-2", map[string][]byte{"a.gguf": []byte("own bytes"), "b.gguf": data}, []string{"a.gguf", "b.gguf"}, true)
+	sess.Package.Name = "qwen-job-2"
+	var crashed atomic.Bool
+	e.s.opts.hooks.crashAfterRename = func(_ string, i int) bool {
+		if i != 0 {
+			return false
+		}
+		crashed.Store(true)
+		return true
+	}
+	applyUploads(e.s, "e2", dedupSession("job-1", data), sess)
+	put(t, e.s, "job-2", 0, 0, []byte("own bytes"), testSecret)
+	put(t, e.s, "job-2", 1, 0, data, testSecret)
+	waitFor(t, crashed.Load)
+	e.s.Close()
+	if !exists(filepath.Join(mod, stagingDirName, "job-2", intentFileName)) {
+		t.Fatal("the simulated crash left no install intent")
+	}
+	return sess
+}
+
 // A shutdown while a dedup hit is hashed leaves the job to resume: it is
 // not failed as an I/O error, and the restart completes it. "before the
 // lock" stops the hash before the install lock; "under the lock" stops the
 // hash Place repeats under it because the blob changed after the first.
+// The recovery cases do the same for the recovery of an interrupted
+// install, whose dedup hit is hashed before the lock as well.
 func TestUploadShutdownDuringDedupHashResumes(t *testing.T) {
-	for _, name := range []string{"before the lock", "under the lock"} {
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		recovery, underLock bool
+	}{
+		{"before the lock", false, false},
+		{"under the lock", false, true},
+		{"recovery, before the lock", true, false},
+		{"recovery, under the lock", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			bin, mod := t.TempDir(), t.TempDir()
-			e := newUploadEnvAt(t, bin, mod, nil)
 			data := []byte("shared model bytes")
-			applyUploads(e.s, "e1", dedupSession("job-1", data))
-			put(t, e.s, "job-1", 0, 0, data, testSecret)
-			waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+			var sess transfer.UploadSession
+			if c.recovery {
+				sess = interruptedDedupInstall(t, bin, mod, data)
+			}
+			e := newUploadEnvAt(t, bin, mod, nil)
+			if !c.recovery {
+				applyUploads(e.s, "e1", dedupSession("job-1", data))
+				put(t, e.s, "job-1", 0, 0, data, testSecret)
+				waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+				sess = dedupSession("job-2", data)
+			}
 
 			blob := filepath.Join(mod, filepath.FromSlash(blobRel(sha(data))))
 			calls := 0
 			e.s.modBlobs.beforeHash = func() {
 				calls++
-				if name == "under the lock" && calls == 1 {
+				if c.underLock && calls == 1 {
 					// Same bytes, another file: the first hash cannot vouch for it.
 					_ = os.Remove(blob)
 					_ = os.WriteFile(blob, data, 0o444)
@@ -1184,9 +1232,10 @@ func TestUploadShutdownDuringDedupHashResumes(t *testing.T) {
 				}
 				e.s.cancel()
 			}
-			sess := dedupSession("job-2", data)
 			applyUploads(e.s, "e2", dedupSession("job-1", data), sess)
-			put(t, e.s, "job-2", 0, 0, data, testSecret)
+			if !c.recovery {
+				put(t, e.s, "job-2", 0, 0, data, testSecret)
+			}
 			waitFor(t, func() bool { return e.s.ctx.Err() != nil })
 			e.s.Close()
 			if j, _ := jobReport(e.s, "job-2"); j.Phase == transfer.PhaseFailed {
@@ -1199,5 +1248,123 @@ func TestUploadShutdownDuringDedupHashResumes(t *testing.T) {
 				t.Fatalf("after the restart: %+v", j)
 			}
 		})
+	}
+}
+
+// lockProbe counts the hashes of a present blob (beforeHash) and how many of
+// them ran while the server's install lock was free.
+type lockProbe struct{ hashes, lockFree atomic.Int32 }
+
+func probeBlobHashes(s *Server, b *blobStore) *lockProbe {
+	p := &lockProbe{}
+	b.beforeHash = func() {
+		p.hashes.Add(1)
+		got := make(chan struct{})
+		go s.installLocked(func() { close(got) })
+		select {
+		case <-got:
+			p.lockFree.Add(1)
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return p
+}
+
+func (p *lockProbe) underLock() int32 { return p.hashes.Load() - p.lockFree.Load() }
+
+// A damaged blob of the staged file's size is hashed once, before the
+// install lock; Place replaces it without reading it again.
+func TestUploadDamagedBlobIsHashedOnceWithoutTheLock(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("shared model bytes")
+	applyUploads(e.s, "e1", dedupSession("job-1", data))
+	put(t, e.s, "job-1", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+	replaceKeepingStat(t, filepath.Join(e.mod, filepath.FromSlash(blobRel(sha(data)))), flipped(data))
+
+	p := probeBlobHashes(e.s, e.s.modBlobs)
+	applyUploads(e.s, "e2", dedupSession("job-1", data), dedupSession("job-2", data))
+	put(t, e.s, "job-2", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-2", transfer.PhaseDone)
+	if p.hashes.Load() != 1 || p.underLock() != 0 {
+		t.Fatalf("hashes %d, %d under the install lock; want 1 hash without the lock", p.hashes.Load(), p.underLock())
+	}
+	if got := readBytes(t, filepath.Join(e.mod, "chat", "qwen-job-2", "a.gguf")); !bytes.Equal(got, data) {
+		t.Fatalf("installed bytes %q, want %q", got, data)
+	}
+}
+
+// A package that lists the same bytes twice links the blob its first file
+// created without hashing it under the install lock.
+func TestUploadSameBytesTwiceHashesNoBlobUnderTheLock(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("twin bytes")
+	sess := modelSession("job-t", map[string][]byte{"a.gguf": data, "b.gguf": data}, []string{"a.gguf", "b.gguf"}, true)
+	p := probeBlobHashes(e.s, e.s.modBlobs)
+	applyUploads(e.s, "e1", sess)
+	put(t, e.s, "job-t", 0, 0, data, testSecret)
+	put(t, e.s, "job-t", 1, 0, data, testSecret)
+	waitPhase(t, e.s, "job-t", transfer.PhaseDone)
+	if p.underLock() != 0 {
+		t.Fatalf("hashes %d, %d under the install lock; want none under the lock", p.hashes.Load(), p.underLock())
+	}
+	if !e.s.modBlobs.linksWork() {
+		return
+	}
+	a := mustStat(t, filepath.Join(e.mod, "chat", "qwen", "a.gguf"))
+	b := mustStat(t, filepath.Join(e.mod, "chat", "qwen", "b.gguf"))
+	if !os.SameFile(a, b) {
+		t.Fatal("the two files do not link one blob")
+	}
+}
+
+// The recovery of an interrupted install hashes its dedup hit before the
+// install lock, like a new install.
+func TestUploadRecoveryDedupHashRunsOutsideTheInstallLock(t *testing.T) {
+	bin, mod := t.TempDir(), t.TempDir()
+	data := []byte("shared model bytes")
+	sess := interruptedDedupInstall(t, bin, mod, data)
+	e := newUploadEnvAt(t, bin, mod, nil)
+	p := probeBlobHashes(e.s, e.s.modBlobs)
+	applyUploads(e.s, "e2", dedupSession("job-1", data), sess)
+	if j := waitPhase(t, e.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+		t.Fatalf("recovery: %+v", j)
+	}
+	if p.hashes.Load() != 1 || p.underLock() != 0 {
+		t.Fatalf("hashes %d, %d under the install lock; want 1 hash without the lock", p.hashes.Load(), p.underLock())
+	}
+	if !e.s.modBlobs.linksWork() {
+		return
+	}
+	a := mustStat(t, filepath.Join(mod, "chat", "qwen-job-1", "a.gguf"))
+	b := mustStat(t, filepath.Join(mod, "chat", "qwen-job-2", "b.gguf"))
+	if !os.SameFile(a, b) {
+		t.Fatal("the recovered file does not link the stored blob")
+	}
+}
+
+// An install whose place another job took after its setup is refused
+// before any dedup hash: the refusal costs no read of the blob.
+func TestUploadLateRefusalHashesNoBlob(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("shared model bytes")
+	first := dedupSession("job-0", data)
+	applyUploads(e.s, "e1", first)
+	put(t, e.s, "job-0", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-0", transfer.PhaseDone)
+
+	s1, s2 := dedupSession("job-1", data), dedupSession("job-2", data)
+	s1.Package.Name, s2.Package.Name = "qwen-race", "qwen-race"
+	applyUploads(e.s, "e2", first, s1, s2)
+	put(t, e.s, "job-1", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+
+	p := probeBlobHashes(e.s, e.s.modBlobs)
+	put(t, e.s, "job-2", 0, 0, data, testSecret)
+	if j := waitPhase(t, e.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed); j.ErrorCode != errPackagePathExists {
+		t.Fatalf("the second install into one place = %+v, want %s", j, errPackagePathExists)
+	}
+	if p.hashes.Load() != 0 {
+		t.Fatalf("the refused install hashed the blob %d times", p.hashes.Load())
 	}
 }

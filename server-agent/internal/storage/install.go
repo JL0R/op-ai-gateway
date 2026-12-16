@@ -130,9 +130,9 @@ type installFile struct {
 	size     int64
 	sum      string // computed SHA-256 (once complete)
 	expected string // SHA-256 the file must have ("" = none known in advance)
-	// verified is the present blob of sum, hashed before the install lock
-	// (blobStore.VerifyBlob; nil: none, or it did not hold sum).
-	verified os.FileInfo
+	// verified is what the hash of the present blob of sum found before the
+	// install lock (blobStore.VerifyBlob; zero: nothing was read).
+	verified blobCheck
 }
 
 // installLocked runs fn while holding the server-wide install lock. Every
@@ -150,13 +150,18 @@ func (s *Server) installLocked(fn func()) {
 // writes its manifest, or completes an install interrupted after its intent
 // was written. It takes the install lock; uploads and imports share it, so
 // both go through the same destination checks, intent, renames and manifest.
-// The blobs a new install deduplicates against are hashed before that
-// (verifyBlobs), so their read holds no other install, delete or extract.
+// The blobs an install or a recovery deduplicates against are hashed before
+// that (verifyBlobs), so their read holds no other install, delete or
+// extract; a new install first runs its refusal checks without the lock
+// (installRefusal), so a place taken since the job's setup costs no read.
 func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent *installIntent) (res *transfer.JobResult, f *jobFailure) {
 	if intent == nil {
-		if f := s.verifyBlobs(j); f != nil {
+		if f := s.installRefusal(j); f != nil {
 			return nil, f
 		}
+	}
+	if f := s.verifyBlobs(j, intent); f != nil {
+		return nil, f
 	}
 	s.installLocked(func() {
 		if intent != nil {
@@ -169,13 +174,24 @@ func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent 
 }
 
 // verifyBlobs hashes the present blob of every staged file's SHA-256
-// (blobStore.VerifyBlob) and keeps the result for moveStagedIntoPlace. A
-// shutdown during a hash returns errAborted: nothing moved yet, and the job
-// finalizes again after the restart.
-func (s *Server) verifyBlobs(j *installJob) *jobFailure {
+// (blobStore.VerifyBlob) and keeps the result for moveStagedIntoPlace, or,
+// completing an interrupted install (intent set), for moveRecovered: there
+// the SHA-256 is the intent's, and a file whose destination exists already
+// is adopted, not placed, so its blob is not read. A shutdown during a hash
+// returns errAborted: nothing moved yet, and the job finalizes again after
+// the restart.
+func (s *Server) verifyBlobs(j *installJob, intent *installIntent) *jobFailure {
 	blobs := s.blobsFor(j.root)
+	dests := j.dests()
 	for i := range j.files {
-		v, err := blobs.VerifyBlob(j.files[i].staged, j.files[i].sum)
+		sum := j.files[i].sum
+		if intent != nil {
+			if _, err := j.root.Lstat(dests[i]); err == nil {
+				continue
+			}
+			sum = intent.Files[i].SHA256
+		}
+		v, err := blobs.VerifyBlob(j.files[i].staged, sum)
 		if err != nil {
 			return errAborted
 		}
@@ -369,21 +385,30 @@ func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
 	return in, nil
 }
 
+// installRefusal checks that a new install may go ahead: the job is still in
+// the document, no manifest exists for its package id and its place in the
+// layout is free (destinationFree). install runs it under the install lock;
+// finalizePackage runs it once before, without the lock, so that a refused
+// install does not hash a blob first.
+func (s *Server) installRefusal(j *installJob) *jobFailure {
+	if j.gone() {
+		return j.ioFail("the job left the document")
+	}
+	if _, ok, err := readCatalogEntry(j.root, j.spec.ID); err != nil || ok {
+		return &jobFailure{errPackagePathExists, "a package with this id is installed"}
+	}
+	return s.destinationFree(j)
+}
+
 // install writes the intent, moves every staged file to its place and writes
 // the manifest; on a failure it moves back what it moved and drops the
 // intent. Runs under installLocked.
 func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobResult, *jobFailure) {
 	ioFail := j.ioFail("the package could not be moved into place")
-	if j.gone() {
-		return nil, j.ioFail("the job left the document")
-	}
-	root := j.root
-	if _, ok, err := readCatalogEntry(root, j.spec.ID); err != nil || ok {
-		return nil, &jobFailure{errPackagePathExists, "a package with this id is installed"}
-	}
-	if f := s.destinationFree(j); f != nil {
+	if f := s.installRefusal(j); f != nil {
 		return nil, f
 	}
+	root := j.root
 	if h := s.opts.hooks.afterDestCheck; h != nil {
 		h(j.jobID)
 	}
@@ -417,20 +442,24 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 // moveStagedIntoPlace places every staged file at its destination through
 // the root's content store (blobStore.Place: a link to the blob of the
 // file's agent-computed SHA-256, or a regular file where links do not work),
-// creating the directories on the way, and returns the indexes it moved. On a failure
-// it rolls back what it moved (see rollbackInstall) and returns ioFail; a
-// simulated crash returns errSimulatedCrash and a shutdown during a blob's
-// hash errAborted, both without a rollback (the intent is written: the
-// restart completes the install from it).
+// creating the directories on the way, and returns the indexes it moved. A
+// file of bytes an earlier file of the job already linked links that blob
+// without hashing it (placedBlobs). On a failure it rolls back what it moved
+// (see rollbackInstall) and returns ioFail; a simulated crash returns
+// errSimulatedCrash and a shutdown during a blob's hash errAborted, both
+// without a rollback (the intent is written: the restart completes the
+// install from it).
 func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobFailure) ([]int, *jobFailure) {
 	root := j.root
+	blobs := s.blobsFor(root)
+	placed := placedBlobs{}
 	var moved []int
 	for i, f := range j.files {
 		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
 			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
-		if err := s.blobsFor(root).PlaceVerified(f.staged, dests[i], f.sum, f.verified); err != nil {
+		if err := blobs.PlaceVerified(f.staged, dests[i], f.sum, placed.check(f.sum, f.verified)); err != nil {
 			if errors.Is(err, errBlobSimulatedCrash) {
 				return nil, errSimulatedCrash
 			}
@@ -441,6 +470,7 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
+		placed.note(blobs, dests[i], f.sum)
 		moved = append(moved, i)
 		if h := s.opts.hooks.crashAfterRename; h != nil && h(j.jobID, i) {
 			return nil, errSimulatedCrash
@@ -590,9 +620,14 @@ func checkRecoveredStaging(j *installJob, f installFile, want string) *jobFailur
 // moveRecovered places the staged files marked in move at their
 // destinations through the content store, with the SHA-256 the intent
 // recorded and recoverFile verified; a file whose staged copy is gone is
-// linked from its blob.
+// linked from its blob. A present blob was hashed before the install lock
+// (verifyBlobs), and one this recovery linked already is not hashed again
+// (placedBlobs). A shutdown during a blob's hash (one that appeared or
+// changed since) returns errAborted: the intent stays, and the restart
+// recovers again.
 func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *installIntent, ioFail *jobFailure) *jobFailure {
 	blobs := s.blobsFor(j.root)
+	placed := placedBlobs{}
 	for i, f := range j.files {
 		if !move[i] {
 			continue
@@ -600,10 +635,15 @@ func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *i
 		if err := j.root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
 			return ioFail
 		}
-		if err := blobs.Place(f.staged, dests[i], in.Files[i].SHA256); err != nil {
+		sum := in.Files[i].SHA256
+		if err := blobs.PlaceVerified(f.staged, dests[i], sum, placed.check(sum, f.verified)); err != nil {
+			if s.ctx.Err() != nil {
+				return errAborted
+			}
 			slog.Warn("storage: completing an interrupted install failed", "job", j.jobID, "error", err)
 			return ioFail
 		}
+		placed.note(blobs, dests[i], sum)
 	}
 	return nil
 }

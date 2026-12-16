@@ -493,14 +493,20 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   package path is linked and the staged file dropped afterwards. A blob is written once and
   never opened for writing again; a package path is never truncated. A file of one package
   that appears twice in it links one blob twice. A present blob of the staged file's size is
-  hashed before it is linked: an install hashes it before it takes the server's install lock
-  (an extract while it prepares, before its commit), so other installs, deletes, extract commits
-  and the adopt pass do not wait for the read, and under the lock only checks that the blob is
-  still the same file (identity, size and modification time); a blob that appeared or changed in
-  between is hashed there. A dedup hit costs one read of the file. A shutdown during that hash
-  leaves the job to resume after the restart (before the lock nothing moved; under it the intent
-  completes the install), never fails it. The recovery of an interrupted install checks its
-  files under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
+  hashed before it is linked: an install, and the recovery of an interrupted one, hash it before
+  they take the server's install lock (an extract while it prepares, before its commit), so other
+  installs, deletes, extract commits and the adopt pass do not wait for the read. A new install
+  first runs its refusal checks (the package id, its place in the layout) without the lock too,
+  so a place another job took since the setup costs no read. Under the lock the agent only checks
+  that the blob is still the file that read saw (identity, size and modification time), whether
+  the read found its bytes intact or damaged; a file whose bytes an earlier file of the same
+  locked step linked already (a package that lists one file twice, two byte-identical repacked
+  archives of an extract) links that blob without a read. Only a blob that appeared or changed in
+  between is hashed under the lock. A dedup hit costs one read of the file. A shutdown during
+  that hash leaves the job to resume after the restart (before the lock nothing moved; under it
+  the intent completes the install), never fails it; an extract stopped by a shutdown reports no
+  failure either ([§7.2](#72-compare-and-extract)). The recovery of an interrupted install checks
+  its staged files and existing destinations under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
   damaged: it is replaced by the staged file (logged as a warning) and the package path links
   the replacement, so a package path always holds the bytes its manifest records; packages
   still linking the old inode keep it, and the inventory reports a size mismatch
@@ -757,7 +763,10 @@ undoes every step (`extract.failed`, the packages unchanged); an undo that fails
 more at once, and when that fails too the message says so and the agent completes or undoes it at
 its next start. A crash is rolled forward at the next start when every manifest is already new
 (the completed extract's done outcome is then kept and reported like a timely one), and rolled
-back otherwise. A completed extract keeps its done outcome before it removes its intent, so a
+back otherwise. A shutdown fails no extract: one stopped while it prepares reports nothing
+(nothing changed; its staging goes), one stopped during its commit keeps its intent as a crash
+would and is rolled forward or back at the next start; until the agent exits it stays reported
+installing, and the entry, still in the document, then runs again. A completed extract keeps its done outcome before it removes its intent, so a
 restart at any step reports it. A package that holds none of the files while the shared package exists is
 a finished extract, so a re-delivered entry reports done again; a package holding some of them
 is refused (`extract.files_missing`). The done result carries `packages[]`, `{id, files[],
