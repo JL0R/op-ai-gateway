@@ -524,6 +524,9 @@ func (s *Server) verifyExistingShared(p *extractPlan) *jobFailure {
 // hashMatches hashes the root-relative file rel afresh: it must hold sum,
 // else the extract fails with msg (errAborted when the server closes).
 func (s *Server) hashMatches(p *extractPlan, rel, sum, msg string) *jobFailure {
+	if h := s.opts.hooks.beforeExtractHash; h != nil {
+		h(rel)
+	}
 	got, err := hashFile(s.ctx, p.root, rel, sha256.New())
 	if s.ctx.Err() != nil {
 		return errAborted

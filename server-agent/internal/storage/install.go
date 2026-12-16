@@ -94,6 +94,9 @@ type testHooks struct {
 	extractFault func(step string) error
 	// extractUndoFault, when set, fails an extract undo attempt (tests only).
 	extractUndoFault func() error
+	// beforeExtractHash runs before an extract hashes a file it relies on
+	// (hashMatches: a link source, an existing shared package's file).
+	beforeExtractHash func(rel string)
 }
 
 // jobFailure is a job-level failure: an error code and a short English

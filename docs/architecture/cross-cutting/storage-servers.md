@@ -499,7 +499,9 @@ The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisio
   first runs its refusal checks (the package id, its place in the layout) without the lock too,
   so a place another job took since the setup costs no read. Under the lock the agent only checks
   that the blob is still the file that read saw (identity, size and modification time), whether
-  the read found its bytes intact or damaged; a file whose bytes an earlier file of the same
+  the read found its bytes intact or damaged. A blob that read could not read (an I/O error) is no
+  damaged blob: it is read again under the lock, and when that fails too the install fails as an
+  I/O error and the blob stays as it is; a file whose bytes an earlier file of the same
   locked step linked already (a package that lists one file twice, two byte-identical repacked
   archives of an extract) links that blob without a read. Only a blob that appeared or changed in
   between is hashed under the lock. A dedup hit costs one read of the file. A shutdown during
@@ -3205,6 +3207,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Agent crash between a delete and its blob sweep | The sweep at start removes the blobs no package links any more ([§7](#7-the-storage-catalog)) |
 | Agent stop or crash during the adopt pass | Every package path still holds its bytes; the next start removes a leftover `<file>.op-adopt` link and continues the pass, hashing only the files not yet adopted ([§7](#7-the-storage-catalog)) |
 | Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
+| Agent stopped cleanly during an extract | No failure is reported; the extract stays reported installing until the agent exits. Stopped while it prepares: nothing changed and its staging is removed; stopped during its commit: its intent stays and is recovered at start like a crash's. The entry, still in the document, then runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
 | Gateway restart and GitHub retention | The retention marks and the inventory times are memory only: every `auto` source is retained at the first pass, and nothing is deleted until every copy target has reported its installed packages to this process; meanwhile the source shows `retention_blocked` ([§11.1](#111-github-releases)) |

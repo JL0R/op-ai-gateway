@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1271,6 +1272,62 @@ func probeBlobHashes(s *Server, b *blobStore) *lockProbe {
 }
 
 func (p *lockProbe) underLock() int32 { return p.hashes.Load() - p.lockFree.Load() }
+
+// A blob that cannot be read is no damaged blob: it is read again under the
+// install lock and linked when that read works ("once"); when it fails again
+// the install fails as an I/O error ("persistent"). Either way the blob is
+// never replaced.
+func TestUploadUnreadableBlobIsNotReplaced(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs file modes that deny the owner reading")
+	}
+	for _, persistent := range []bool{false, true} {
+		name := "once"
+		if persistent {
+			name = "persistent"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newUploadEnv(t)
+			data := []byte("shared model bytes")
+			applyUploads(e.s, "e1", dedupSession("job-1", data))
+			put(t, e.s, "job-1", 0, 0, data, testSecret)
+			waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+			blob := filepath.Join(e.mod, filepath.FromSlash(blobRel(sha(data))))
+			mode := mustStat(t, blob).Mode().Perm()
+			t.Cleanup(func() { _ = os.Chmod(blob, mode) })
+			calls := 0
+			e.s.modBlobs.beforeHash = func() {
+				calls++
+				if calls == 1 || persistent {
+					_ = os.Chmod(blob, 0)
+					return
+				}
+				_ = os.Chmod(blob, mode)
+			}
+			applyUploads(e.s, "e2", dedupSession("job-1", data), dedupSession("job-2", data))
+			put(t, e.s, "job-2", 0, 0, data, testSecret)
+			j := waitPhase(t, e.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed)
+			_ = os.Chmod(blob, mode)
+			want := transfer.PhaseDone
+			if persistent {
+				want = transfer.PhaseFailed
+			}
+			if j.Phase != want || (persistent && j.ErrorCode != errUploadIOFailed) {
+				t.Fatalf("report %+v, want phase %s", j, want)
+			}
+			if calls != 2 {
+				t.Fatalf("the blob was read %d times, want 2 (before and under the lock)", calls)
+			}
+			first := mustStat(t, filepath.Join(e.mod, "chat", "qwen-job-1", "a.gguf"))
+			if !os.SameFile(first, mustStat(t, blob)) {
+				t.Fatal("an unreadable blob was replaced")
+			}
+			if !persistent && e.s.modBlobs.linksWork() && !os.SameFile(first, mustStat(t, filepath.Join(e.mod, "chat", "qwen-job-2", "a.gguf"))) {
+				t.Fatal("the second install does not link the stored blob")
+			}
+		})
+	}
+}
 
 // A damaged blob of the staged file's size is hashed once, before the
 // install lock; Place replaces it without reading it again.

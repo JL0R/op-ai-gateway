@@ -798,19 +798,21 @@ func dedupExtractEnv(t *testing.T) *extractEnv {
 }
 
 // An extract stopped by a shutdown, while it prepares or during its commit,
-// reports no failure: the restart completes or undoes a commit that was
-// stopped, and the extract runs again.
+// reports no failure: a stopped preparation removes its staging at once, a
+// stopped commit keeps its intent for the restart, which completes or undoes
+// it, and the extract runs again.
 func TestExtractStoppedByShutdownRunsAgain(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		setup func(t *testing.T) (*extractEnv, transfer.Extract)
+		name   string
+		commit bool
+		setup  func(t *testing.T) (*extractEnv, transfer.Extract)
 	}{
-		{"binary, while it prepares", func(t *testing.T) (*extractEnv, transfer.Extract) {
+		{"binary, while it prepares", false, func(t *testing.T) (*extractEnv, transfer.Extract) {
 			e := dedupExtractEnv(t)
 			e.s.binBlobs.beforeHash = e.s.cancel
 			return e, binaryExtract("sjb_x1")
 		}},
-		{"binary, during the commit", func(t *testing.T) (*extractEnv, transfer.Extract) {
+		{"binary, during the commit", true, func(t *testing.T) (*extractEnv, transfer.Extract) {
 			e := dedupExtractEnv(t)
 			repacked := readBytes(t, filepath.Join(e.bin, "llama", "b3.zip"))
 			blob := filepath.Join(e.bin, filepath.FromSlash(blobRel(sha(repacked))))
@@ -827,9 +829,9 @@ func TestExtractStoppedByShutdownRunsAgain(t *testing.T) {
 			}
 			return e, binaryExtract("sjb_x1")
 		}},
-		{"model, while it prepares", func(t *testing.T) (*extractEnv, transfer.Extract) {
+		{"model, while it prepares", false, func(t *testing.T) (*extractEnv, transfer.Extract) {
 			e := modelExtractEnv(t, nil)
-			e.s.cancel()
+			e.s.opts.hooks.beforeExtractHash = func(string) { e.s.cancel() }
 			return e, modelExtract("sjb_x1")
 		}},
 	} {
@@ -841,13 +843,24 @@ func TestExtractStoppedByShutdownRunsAgain(t *testing.T) {
 			if j, _ := jobReport(e.s, x.JobID); j.Phase == transfer.PhaseFailed {
 				t.Fatalf("the shutdown failed the extract: %+v", j)
 			}
+			dir := e.bin
+			if x.Shared.Kind == pkgfmt.KindModel {
+				dir = e.mod
+			}
+			staging := filepath.Join(dir, stagingDirName, extractStagingPrefix+x.JobID)
+			if hasIntent := exists(filepath.Join(staging, extractIntentName)); hasIntent != c.commit {
+				t.Fatalf("intent after the stop = %v, want %v", hasIntent, c.commit)
+			}
+			if !c.commit && exists(staging) {
+				t.Fatal("a stopped preparation left its staging")
+			}
 			e.reopen(nil)
 			if rep := e.extract(x); rep.Phase != transfer.PhaseDone {
 				t.Fatalf("after the restart: %+v", rep)
 			}
-			dir, root := e.bin, e.s.bin
+			root := e.s.bin
 			if x.Shared.Kind == pkgfmt.KindModel {
-				dir, root = e.mod, e.s.mod
+				root = e.s.mod
 			}
 			for _, id := range append([]string{x.Shared.ID}, x.Packages...) {
 				e.verifies(root, dir, id)
