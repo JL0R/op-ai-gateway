@@ -5225,9 +5225,10 @@ const de = {
   githubColShared: 'Gemeinsam',
   githubNotImportable:
     'Nur .zip- und .tar.gz-Assets mit Größe und SHA-256-Digest lassen sich importieren.',
-  githubIncomplete: 'Paketname und Variante eintragen',
+  githubFixFields: 'Die markierten Felder ausfüllen oder korrigieren',
   githubDependencies: 'Abhängigkeiten',
   githubDependencyImported: 'wird mit heruntergeladen',
+  githubDependencyNotShared: 'erst als gemeinsames Paket markieren',
   githubImportStart: 'Herunterladen',
   githubNoAssetChosen: 'Wähle mindestens ein Asset.',
   githubNoReleases: 'Das Repository hat keine Releases.',
@@ -10556,9 +10557,10 @@ const en: PortalMessages = {
   githubColShared: 'Shared',
   githubNotImportable:
     'Only .zip and .tar.gz assets with a size and a SHA-256 digest can be imported.',
-  githubIncomplete: 'Enter the package name and variant',
+  githubFixFields: 'Fill in or correct the highlighted fields',
   githubDependencies: 'Dependencies',
   githubDependencyImported: 'downloaded with it',
+  githubDependencyNotShared: 'mark it as a shared package first',
   githubImportStart: 'Download',
   githubNoAssetChosen: 'Choose at least one asset.',
   githubNoReleases: 'The repository has no releases.',

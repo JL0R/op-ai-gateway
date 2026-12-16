@@ -219,14 +219,17 @@ function ListingFailure({ listing, t }: Readonly<{ listing: GitHubListing; t: Tr
   );
 }
 
+// Refusals whose message names the field or the dependency at fault.
+const DETAILED_IMPORT_CODES: ReadonlySet<string> = new Set([
+  'storage.github_import_invalid',
+  'storage.invalid_dependency',
+  'storage.invalid_platform',
+]);
+
 // A refused import: the code's label, and the message where it names the field.
 function importErrorText(err: unknown, t: Translation): string {
   const msg = formatPortalError(err, t);
-  if (
-    err instanceof PortalApiError &&
-    err.code === 'storage.github_import_invalid' &&
-    err.message
-  ) {
+  if (err instanceof PortalApiError && DETAILED_IMPORT_CODES.has(err.code) && err.message) {
     return `${msg} (${err.message})`;
   }
   return msg;

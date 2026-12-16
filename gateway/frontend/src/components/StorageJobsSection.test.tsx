@@ -481,6 +481,10 @@ describe('StorageJobsSection', () => {
     );
     const row = await screen.findByTestId('storage-active-job-j1');
     expect(row).toHaveTextContent(t.storageJobWaitingGitHubRateLimit);
-    expect(row).not.toHaveTextContent(t.githubRateLimitResetAt(''));
+    // No reset line at all: not even its fixed wording (an unparsable time
+    // would still render it).
+    const resetPrefix = t.githubRateLimitResetAt('\u0000').split('\u0000')[0];
+    expect(resetPrefix.length).toBeGreaterThan(5);
+    expect(row).not.toHaveTextContent(resetPrefix);
   });
 });

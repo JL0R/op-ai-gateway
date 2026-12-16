@@ -261,9 +261,20 @@ describe('GitHubImportDialog', () => {
     const { api } = setup();
     await screen.findByText(CUDA);
     pick(CUDA);
-    fireEvent.click(screen.getByRole('checkbox', { name: `${t.githubColShared}: ${CUDART}` }));
+    const cudartShared = screen.getByRole('checkbox', { name: `${t.githubColShared}: ${CUDART}` });
+    fireEvent.click(cudartShared);
     const deps = screen.getByRole('group', { name: `${t.githubDependencies}: ${CUDA}` });
-    expect(within(deps).getByRole('checkbox', { name: CUDART })).not.toBeChecked();
+    // The dependency cannot be ticked while its target is not shared, and says why.
+    const dep = within(deps).getByRole('checkbox', { name: CUDART });
+    expect(dep).not.toBeChecked();
+    expect(dep).toBeDisabled();
+    expect(within(deps).getByText(t.githubDependencyNotShared)).toBeInTheDocument();
+    // Marking the target shared again restores the ticked dependency.
+    fireEvent.click(cudartShared);
+    expect(within(deps).getByRole('checkbox', { name: CUDART })).toBeChecked();
+    expect(within(deps).getByRole('checkbox', { name: CUDART })).toBeEnabled();
+    expect(within(deps).queryByText(t.githubDependencyNotShared)).toBeNull();
+    fireEvent.click(cudartShared);
     fireEvent.click(submit());
     await waitFor(() => expect(api.createGitHubImport).toHaveBeenCalled());
     const body = (api.createGitHubImport.mock.calls[0] as unknown[])[1] as {
@@ -320,10 +331,18 @@ describe('GitHubImportDialog', () => {
     await screen.findByText(ODD);
     pick(ODD);
     expect(submit()).toBeDisabled();
+    expect(screen.getByText(t.githubFixFields)).toBeInTheDocument();
     fireEvent.change(field(t.githubColName, ODD), { target: { value: 'odd' } });
     expect(submit()).toBeDisabled();
+    expect(screen.getByText(t.githubFixFields)).toBeInTheDocument();
     fireEvent.change(field(t.githubColVariant, ODD), { target: { value: 'cpu' } });
     expect(submit()).toBeEnabled();
+    expect(screen.queryByText(t.githubFixFields)).toBeNull();
+    // A missing version is named by the same hint.
+    fireEvent.change(field(t.githubColVersion, ODD), { target: { value: '' } });
+    expect(submit()).toBeDisabled();
+    expect(screen.getByText(t.githubFixFields)).toBeInTheDocument();
+    fireEvent.change(field(t.githubColVersion, ODD), { target: { value: 'b4500' } });
     fireEvent.change(field(t.githubColPlatform, ODD), { target: { value: 'linux-x86_64' } });
     fireEvent.click(submit());
     await waitFor(() =>
@@ -344,6 +363,19 @@ describe('GitHubImportDialog', () => {
         ],
       }),
     );
+  });
+
+  it('asks for no variant on an agent without versions, and none for a complete guess', async () => {
+    setup({}, { ...status, versions: false });
+    await screen.findByText(ODD);
+    pick(CUDA);
+    expect(screen.queryByText(t.githubFixFields)).toBeNull();
+    pick(ODD);
+    // Only the empty name is missing: there is no variant to enter.
+    expect(screen.getByText(t.githubFixFields)).toBeInTheDocument();
+    fireEvent.change(field(t.githubColName, ODD), { target: { value: 'odd' } });
+    expect(screen.queryByText(t.githubFixFields)).toBeNull();
+    expect(submit()).toBeEnabled();
   });
 
   it('submits a complete variant-less build without a variant', async () => {
@@ -449,5 +481,19 @@ describe('GitHubImportDialog', () => {
       ),
     ).toBeInTheDocument();
     expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['storage.invalid_dependency', 'the shared package is for another platform'],
+    ['storage.invalid_platform', 'the platform must be one of linux-x86_64'],
+  ])('appends the message of a %s refusal', async (code, message) => {
+    const err = new PortalApiError(400, code, message);
+    setup({ createGitHubImport: vi.fn(async () => Promise.reject(err)) });
+    await screen.findByText(UBUNTU);
+    pick(UBUNTU);
+    fireEvent.click(submit());
+    expect(
+      await screen.findByText(new RegExp(`^${code}: .+ \\(${message}\\)$`)),
+    ).toBeInTheDocument();
   });
 });

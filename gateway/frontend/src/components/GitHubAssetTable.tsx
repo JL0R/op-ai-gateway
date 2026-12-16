@@ -23,7 +23,13 @@ import type { Translation } from './shared/types';
 import { formatBytes } from './shared/formatBytes';
 import { STORAGE_PLATFORMS, safeSegment } from './storagePackageName';
 import { sharedPackageLabel } from './StorageDependenciesDialog';
-import { depKey, variantRequired, type AssetEdit, type AssetEdits } from './githubAssetEdits';
+import {
+  depKey,
+  editValid,
+  variantRequired,
+  type AssetEdit,
+  type AssetEdits,
+} from './githubAssetEdits';
 
 type Features = Pick<StorageAgentStatus, 'versions' | 'shared_packages'>;
 
@@ -43,7 +49,7 @@ export type GitHubAssetTableProps = Readonly<{
   t: Translation;
 }>;
 
-type RowProps = Omit<GitHubAssetTableProps, 'release' | 'edits'> & {
+type RowProps = Omit<GitHubAssetTableProps, 'release'> & {
   asset: GitHubAsset;
   edit: AssetEdit | undefined;
   release: GitHubRelease;
@@ -169,11 +175,57 @@ function dependencyLabel(key: string, release: GitHubRelease, packages: StorageP
   return p ? sharedPackageLabel(p) : id;
 }
 
+// One suggested dependency. A release asset the operator has not marked
+// shared cannot be depended on: its box is disabled with a hint until the
+// asset's shared flag is set again.
+function DependencyOption({
+  label,
+  isAsset,
+  ticked,
+  blocked,
+  disabled,
+  onToggle,
+  t,
+}: Readonly<{
+  label: string;
+  isAsset: boolean;
+  ticked: boolean;
+  blocked: boolean;
+  disabled: boolean;
+  onToggle: (on: boolean) => void;
+  t: Translation;
+}>) {
+  let hint = '';
+  if (blocked) hint = t.githubDependencyNotShared;
+  else if (isAsset) hint = t.githubDependencyImported;
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+      <FormControlLabel
+        disabled={disabled || blocked}
+        control={
+          <Checkbox
+            size="small"
+            checked={ticked && !blocked}
+            onChange={(e) => onToggle(e.target.checked)}
+          />
+        }
+        label={label}
+      />
+      {hint && (
+        <Typography variant="caption" color={blocked ? 'warning.main' : 'text.secondary'}>
+          {hint}
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
 // The suggested dependencies of a chosen package; a ticked asset is chosen
 // with it.
 function DependencyRow({
   asset,
   edit,
+  edits,
   release,
   depTargets,
   packages,
@@ -183,8 +235,7 @@ function DependencyRow({
   t,
 }: Readonly<RowProps & { edit: AssetEdit }>) {
   const keys = asset.suggested_dependencies.map(depKey);
-  const ticked = (key: string) =>
-    edit.deps.includes(key) && (!key.startsWith('a:') || depTargets.includes(Number(key.slice(2))));
+  const assetId = (key: string) => (key.startsWith('a:') ? Number(key.slice(2)) : 0);
   return (
     <TableRow>
       <TableCell colSpan={columnCount(status)} sx={{ pl: 6 }}>
@@ -192,26 +243,21 @@ function DependencyRow({
           <Typography variant="caption" component="div">
             {t.githubDependencies}
           </Typography>
-          {keys.map((key) => (
-            <Box key={key} sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-              <FormControlLabel
-                disabled={disabled}
-                control={
-                  <Checkbox
-                    size="small"
-                    checked={ticked(key)}
-                    onChange={(e) => onToggleDep(asset.id, key, e.target.checked)}
-                  />
-                }
+          {keys.map((key) => {
+            const id = assetId(key);
+            return (
+              <DependencyOption
+                key={key}
                 label={dependencyLabel(key, release, packages)}
+                isAsset={id !== 0}
+                ticked={edit.deps.includes(key) && (id === 0 || depTargets.includes(id))}
+                blocked={id !== 0 && edits[id]?.shared === false}
+                disabled={disabled}
+                onToggle={(on) => onToggleDep(asset.id, key, on)}
+                t={t}
               />
-              {key.startsWith('a:') && (
-                <Typography variant="caption" color="text.secondary">
-                  {t.githubDependencyImported}
-                </Typography>
-              )}
-            </Box>
-          ))}
+            );
+          })}
         </Box>
       </TableCell>
     </TableRow>
@@ -248,9 +294,9 @@ function AssetRow(props: Readonly<RowProps>) {
           <Typography variant="caption" component="div">
             {formatBytes(asset.size)}
           </Typography>
-          {isChosen && !asset.guess.complete && (
+          {isChosen && edit && !editValid(asset, edit, status.versions) && (
             <Typography variant="caption" component="div" color="warning.main">
-              {t.githubIncomplete}
+              {t.githubFixFields}
             </Typography>
           )}
         </TableCell>

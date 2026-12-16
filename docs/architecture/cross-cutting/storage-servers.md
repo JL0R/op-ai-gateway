@@ -1228,7 +1228,8 @@ can be sent; a complete guess without a variant (a CPU build such as `ubuntu-x64
 variant and platform show only when the agent declares `storage_versions`, the shared flag and the
 suggested dependencies only with `storage_shared_packages`. The suggestions are ticked in advance;
 ticking a suggested asset of the release ticks that asset for import too, and a dependency on an
-asset that is not imported as a shared package is dropped from the request. The jobs view labels a
+asset that is not imported as a shared package is dropped from the request (its box is disabled,
+with a hint, while that asset's shared flag is cleared). The jobs view labels a
 `github_import` whose progress is `queued` with the reason `github.rate_limited` as waiting for the
 GitHub rate limit, with `reset_at` in local time when present.
 
