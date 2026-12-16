@@ -8,6 +8,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,17 @@ func TestGitHubSourceValidation(t *testing.T) {
 	}
 	if _, err := svc.CreateGitHubSource(ctx, f.owner, f.st.ID, GitHubSourceRequest{Repo: ghRepo}); !errors.Is(err, ErrStorageGitHubSourceExists) {
 		t.Fatalf("second source for the repository = %v", err)
+	}
+	// GitHub names are case-insensitive: another spelling is the same source.
+	if _, err := svc.CreateGitHubSource(ctx, f.owner, f.st.ID, GitHubSourceRequest{Repo: "GGML-org/Llama.CPP"}); !errors.Is(err, ErrStorageGitHubSourceExists) {
+		t.Fatalf("second source for the repository in other case = %v", err)
+	}
+	mixed, err := svc.CreateGitHubSource(ctx, f.owner, f.st.ID, GitHubSourceRequest{Repo: "Some-Owner/Some.Repo"})
+	if err != nil || mixed.Repo != "some-owner/some.repo" {
+		t.Fatalf("mixed-case source = %+v, %v (stored in lower case)", mixed, err)
+	}
+	if err := svc.DeleteGitHubSource(ctx, f.owner, f.st.ID, mixed.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	bad := []GitHubSourceRequest{
@@ -592,5 +604,229 @@ func TestGitHubImportWithdrawnFeatureFails(t *testing.T) {
 	}
 	if j := f.jobState(t, jobs[0].ID); j.State != routing.StorageJobFailed || j.ErrorCode != ErrStorageAgentTooOld.Error() {
 		t.Fatalf("job = %+v", j)
+	}
+}
+
+// TestGitHubListingRepoIsLowerCase: a listing asks for, and records, the
+// repository in lower case, so an import's gh_repo matches its source.
+func TestGitHubListingRepoIsLowerCase(t *testing.T) {
+	f := newGitHubFixture(t)
+	dto, err := f.e.svc.RequestGitHubListing(f.e.ctx, f.owner, f.st.ID, GitHubListingRequest{Repo: "GGML-org/Llama.cpp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Repo != ghRepo {
+		t.Fatalf("listing repo = %q", dto.Repo)
+	}
+	if lists := f.doc(t).GitHubLists; len(lists) != 1 || lists[0].Repo != ghRepo {
+		t.Fatalf("document list requests = %+v", lists)
+	}
+}
+
+// TestGitHubImportDependenciesRecordedOnlyWhenStarting: a dependant that is
+// ready to start but held back by the server's cap records nothing; its
+// dependencies are written when it passes the cap and starts.
+func TestGitHubImportDependenciesRecordedOnlyWhenStarting(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.caps(StorageCaps{BinariesDir: true, ModelsDir: true, ListenPort: 7443, Listening: true, MaxConcurrentTransfers: 1})
+	rid := f.readyGitHubListing(t)
+	f.tick()
+	f.readySharedRuntime(t, "spk_rt", routing.StorageSourceUpload)
+	first, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{
+		{AssetID: 3, Name: "llama", Version: "b13335", Variant: "vulkan", Platform: "linux-x86_64"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice := cudaChoice()
+	choice.DependsOnAssetIDs, choice.DependsOnSharedIDs = nil, []string{"spk_rt"}
+	dep, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{choice}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0].State != routing.StorageJobRunning || dep[0].State != routing.StorageJobQueued {
+		t.Fatalf("states = %s %s", first[0].State, dep[0].State)
+	}
+	for range 3 {
+		svc.SweepStorageJobs(ctx, f.e.now, nil)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, dep[0].PackageID); len(pkg.Deps) != 0 {
+		t.Fatalf("dependencies recorded while held back by the cap: %v", pkg.Deps)
+	}
+	f.reportJob(t, AgentTransferJobReport{JobID: first[0].ID, Phase: transferPhaseFailed, ErrorCode: "github.unavailable"})
+	if j := f.jobState(t, dep[0].ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("dependant after the slot freed = %+v", j)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, dep[0].PackageID); !reflect.DeepEqual(pkg.Deps, []string{"spk_rt"}) {
+		t.Fatalf("dependencies at the start = %v", pkg.Deps)
+	}
+}
+
+// readySharedRuntime creates the ready shared package cudart-llama
+// 12.4/cuda-12.4/windows-x86_64 with source src.
+func (f uploadFixture) readySharedRuntime(t *testing.T, id, src string) {
+	t.Helper()
+	p := routing.StoragePackage{
+		ID: id, ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "cudart-llama", Version: "12.4", Variant: "cuda-12.4",
+		Platform: "windows-x86_64", Source: src, ArchiveFormat: routing.StorageArchiveZip, State: routing.StoragePackageIngesting,
+		Shared: true, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.routes.SetStoragePackageReady(f.e.ctx, id, routing.StoragePackageContent{Platform: "windows-x86_64", Files: []routing.StoragePackageFile{fileOf("12.4/windows-x86_64/cuda-12.4.zip", 50)}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestGitHubListingSuggestsUploadedSharedPackage: an uploaded shared
+// package with the coordinates of a release's runtime asset is suggested
+// instead of the asset (whose import would collide with it), and an import
+// that depends on it succeeds.
+func TestGitHubListingSuggestsUploadedSharedPackage(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.readySharedRuntime(t, "spk_up", routing.StorageSourceUpload)
+	rid := f.readyGitHubListing(t)
+	l, err := svc.GitHubListing(ctx, f.owner, f.st.ID, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []GitHubDependencyDTO
+	for _, a := range l.Releases[0].Assets {
+		if a.ID == 1 {
+			got = a.SuggestedDependencies
+		}
+	}
+	if !reflect.DeepEqual(got, []GitHubDependencyDTO{{SharedID: "spk_up"}}) {
+		t.Fatalf("CUDA build suggests %+v, want the uploaded runtime", got)
+	}
+	choice := cudaChoice()
+	choice.DependsOnAssetIDs, choice.DependsOnSharedIDs = nil, []string{"spk_up"}
+	jobs, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{choice}})
+	if err != nil {
+		t.Fatalf("import with the suggested dependency = %v", err)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, jobs[0].PackageID); jobs[0].State != routing.StorageJobRunning || !reflect.DeepEqual(pkg.Deps, []string{"spk_up"}) {
+		t.Fatalf("job %+v, package %+v", jobs[0], pkg)
+	}
+	// An uploaded shared package of other coordinates is no fallback
+	// suggestion for a release without a runtime asset.
+	rel := ghRelease()
+	rel.Tag, rel.Assets = "b13336", []AgentGitHubAssetDTO{{ID: 11, Name: "llama-b13336-bin-win-cuda-12.4-x64.zip", Size: 100, SHA256: hexOf("b")}}
+	rid2 := f.ghListing(t)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid2, Releases: []AgentGitHubReleaseDTO{rel}})
+	l2, err := svc.GitHubListing(ctx, f.owner, f.st.ID, rid2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l2.Releases[0].Assets[0].SuggestedDependencies; len(got) != 0 {
+		t.Fatalf("release without a runtime suggests %+v (the fallback is the repository's own imports)", got)
+	}
+}
+
+// TestListingRequestRepublishesOtherServersExpiredRequests: a new list
+// request prunes the expired ones, and a server that lost a pending request
+// that way gets its document republished, for GitHub and Hugging Face.
+func TestListingRequestRepublishesOtherServersExpiredRequests(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	past := f.e.now.Add(-time.Hour)
+	svc.storage.mu.Lock()
+	svc.storage.ghListings = map[string]*ghListing{"ghl_old": {id: "ghl_old", serverID: "srv_gh", repo: ghRepo, state: GitHubListingPending, createdAt: past, expiresAt: past}}
+	svc.storage.hfListings = map[string]*hfListing{"hfl_old": {requestID: "hfl_old", serverID: "srv_hf", repo: "o/r", state: HFListingPending, createdAt: past, expiresAt: past}}
+	svc.storage.mu.Unlock()
+	f.changed = nil
+	if _, err := svc.RequestGitHubListing(ctx, f.owner, f.st.ID, GitHubListingRequest{Repo: ghRepo}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.changed, "srv_gh") || !slices.Contains(f.changed, f.st.ID) {
+		t.Fatalf("GitHub: republished %v, want srv_gh and the requesting server", f.changed)
+	}
+	f.changed = nil
+	if _, err := svc.RequestHFListing(ctx, f.owner, f.st.ID, HFListingRequest{Repo: "o/r"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.changed, "srv_hf") || !slices.Contains(f.changed, f.st.ID) {
+		t.Fatalf("Hugging Face: republished %v, want srv_hf and the requesting server", f.changed)
+	}
+}
+
+// TestGitHubImportWithoutPublicationTime: a release without a publication
+// time leaves gh_published_at NULL rather than the zero time.
+func TestGitHubImportWithoutPublicationTime(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	rel := ghRelease()
+	rel.PublishedAt = time.Time{}
+	rid := f.ghListing(t)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: []AgentGitHubReleaseDTO{rel}})
+	jobs, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{cudartChoice()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg, _ := f.e.routes.StoragePackage(ctx, jobs[0].PackageID); pkg.GHPublishedAt != nil || pkg.GHTag != "b13335" {
+		t.Fatalf("package = %+v, want no publication time", pkg)
+	}
+}
+
+// TestGitHubImportDependencyOrderSurvivesRestart: after a gateway restart
+// (the in-memory runtime gone, only the store left) a queued dependant
+// still waits for its dependency's job, starts once that is done, and fails
+// with storage.invalid_dependency when it fails.
+func TestGitHubImportDependencyOrderSurvivesRestart(t *testing.T) {
+	for _, outcome := range []string{transferPhaseDone, transferPhaseFailed} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newGitHubFixture(t)
+			svc, ctx := f.e.svc, f.e.ctx
+			rid := f.readyGitHubListing(t)
+			jobs, err := svc.CreateGitHubImport(ctx, f.owner, f.st.ID, GitHubImportRequest{RequestID: rid, Tag: "b13335", Assets: []GitHubAssetChoice{cudaChoice(), cudartChoice()}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cudart, llama := jobs[0], jobs[1]
+			svc.storage = storageRuntime{processStart: f.e.now} // a gateway restart
+			svc.SweepStorageJobs(ctx, f.e.now, nil)
+			if j := f.jobState(t, llama.ID); j.State != routing.StorageJobQueued {
+				t.Fatalf("dependant after the restart = %+v, want queued behind its runtime", j)
+			}
+			if outcome == transferPhaseDone {
+				f.reportJob(t, ghDone(cudart.ID, "12.4/windows-x86_64/cuda-12.4.zip", 50, hexOf("2")))
+				j := f.jobState(t, llama.ID)
+				pkg, _ := f.e.routes.StoragePackage(ctx, llama.PackageID)
+				if j.State != routing.StorageJobRunning || !reflect.DeepEqual(pkg.Deps, []string{cudart.PackageID}) {
+					t.Fatalf("dependant after its runtime is ready = %+v, deps %v", j, pkg.Deps)
+				}
+				return
+			}
+			f.reportJob(t, AgentTransferJobReport{JobID: cudart.ID, Phase: transferPhaseFailed, ErrorCode: "github.digest_mismatch"})
+			if j := f.jobState(t, llama.ID); j.State != routing.StorageJobFailed || j.ErrorCode != ErrStorageInvalidDependency.Error() {
+				t.Fatalf("dependant after its runtime failed = %+v", j)
+			}
+		})
+	}
+}
+
+// TestGitHubListingResultTooLarge: a result that encodes larger than the
+// agent's bound fails as github.bad_response.
+func TestGitHubListingResultTooLarge(t *testing.T) {
+	f := newGitHubFixture(t)
+	rid := f.ghListing(t)
+	var releases []AgentGitHubReleaseDTO
+	for r := range 6 {
+		rel := AgentGitHubReleaseDTO{Tag: "b" + strconv.Itoa(r), PublishedAt: f.e.now}
+		for a := range githubMaxReleaseAssets {
+			rel.Assets = append(rel.Assets, AgentGitHubAssetDTO{ID: int64(a + 1), Name: strings.Repeat("x", 240) + strconv.Itoa(a) + ".zip", Size: 1, SHA256: hexOf("1")})
+		}
+		releases = append(releases, rel)
+	}
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: releases})
+	l, err := f.e.svc.GitHubListing(f.e.ctx, f.owner, f.st.ID, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.State != GitHubListingFailed || l.ErrorCode != storageErrGitHubBadResponse {
+		t.Fatalf("oversized listing = %s %s", l.State, l.ErrorCode)
 	}
 }

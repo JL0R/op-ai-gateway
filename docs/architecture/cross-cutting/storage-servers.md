@@ -1139,7 +1139,8 @@ informational: the asset is fetched by its id and verified by its digest, not ch
 `PUT|DELETE .../github/sources/{sid}` (manage gate, like the Hugging Face endpoints) keep the
 repositories a server follows in `storage_github_sources` (one row per server and repository, removed
 with the server; [data model](../reference/data-model.md)). A source is `{repo, mode,
-check_interval_seconds, keep_versions, tracked[]}`: `repo` is `owner/name` in GitHub's alphabet and
+check_interval_seconds, keep_versions, tracked[]}`: `repo` is `owner/name` in GitHub's alphabet,
+stored in lower case (GitHub's names are case-insensitive, so two spellings are one source) and
 never changes after create; `mode` is `manual` (the default), `notify` or `auto`; the interval is 900
 to 604800 seconds (default 21600); `keep_versions` 1 to 50 (default 3); `tracked` at most 64 entries
 `{pattern, name, variant, platform, shared}`, each pattern a distinct asset name and the coordinates
@@ -1153,7 +1154,8 @@ them.
 
 **The gateway: listings.** `POST .../github/listings {repo}` (manage gate, `storage_github` required,
 the role effective with a binaries directory) answers `201` with `{request_id, state, repo, error_code, rate_limit_reset,
-truncated, releases[]}`; the id is `ghl_` plus 32 hex digits. The request is cached **in the gateway's
+truncated, releases[]}`; the id is `ghl_` plus 32 hex digits and the repository is lower-cased like a
+source's. The request is cached **in the gateway's
 memory** for 10 minutes and put into the document of the server (only an agent that declares
 `storage_github` gets `github_lists`); the browser polls `GET .../github/listings/{rid}` (`no-store`).
 The first result the agent reports for a request answers it, removes it from the document and pushes
@@ -1161,7 +1163,7 @@ the document; at most 8 listings per server are pending, 64 are cached overall a
 server are kept (its oldest answered listing makes room), with `410 storage.github_listing_expired`,
 `409 storage.github_listing_not_ready` and `429 storage.github_listing_limit` like a Hugging Face
 listing. The GitHub results of a report count against the same limit of 64 list results per report as
-the Hugging Face ones. The gateway validates a result (at most 100 releases with distinct valid tags,
+the Hugging Face ones. The gateway validates a result (within the agent's 128 KiB per result, at most 100 releases with distinct valid tags,
 at most 100 assets each with a distinct positive id, a valid name, a size within the upload bound and a
 `sha256` of 64 lowercase hex digits or none) and fails an unusable one as `github.bad_response`. Each asset of a ready listing is
 shown with `importable` (a GitHub SHA-256, a size and a `.zip` or `.tar.gz` name; nothing else can be
@@ -1177,16 +1179,18 @@ result is one of the platforms of [§7](#7-the-storage-catalog); any other combi
 macOS x64) leaves the platform empty and the guess `complete: false`. Any other asset of the repository
 is guessed as `llama` at the tag, and an asset of another repository as the repository name at the tag,
 each only where the result is a valid segment. A suggested dependency is a shared asset of the same
-release with the same variant and platform (`asset_id`), or, when the catalog already holds that
-package or another ready shared package of the repository with the same variant and platform, that
-package (`shared_id`).
+release with the same variant and platform (`asset_id`), or, when the catalog already holds a ready
+shared package with that asset's name, version, variant and platform from any source (an upload or an
+extract too, which importing the asset again would collide with), that package (`shared_id`). A
+release without such an asset suggests the ready shared packages imported from the repository with
+the same variant and platform.
 
 **The gateway: imports.** `POST .../github/imports {request_id, tag, assets[]}` (manage gate,
 `storage_github` required, `storage_versions` for a variant or platform, a binaries directory; `201`
 with the jobs) imports 1 to 100 importable assets of one release of a ready listing, each
 `{asset_id, name, version, variant, platform, shared, depends_on_asset_ids, depends_on_shared_ids}`, as
 binary packages: source `github`, the repository, tag and publication time of the release on the
-package (`gh_repo`, `gh_tag`, `gh_published_at`), one archive file at the binary path with GitHub's
+package (`gh_repo`, `gh_tag`, `gh_published_at`, null when the release has no publication time), one archive file at the binary path with GitHub's
 SHA-256 as its expected hash, and a queued `github_import` job each, shared assets first. Two choices
 of the same package key, an asset chosen twice, or a dependency that is not another shared asset of the
 request with a compatible platform is `400 storage.github_import_invalid` or `400
@@ -1201,8 +1205,9 @@ snapshot like a Hugging Face import's (the expected hash is GitHub's digest, a m
 asset's job is done: the job snapshot records the dependency packages and their jobs, so the order
 survives a gateway restart. While a dependency job is queued or running the import stays queued; when
 one fails, is cancelled or is gone, the import and its package fail with `storage.invalid_dependency`.
-When the import starts, its dependencies are checked again and recorded on the package; a failed import
-clears them, so a failed package holds no dependency.
+When the import passes the server's cap and starts, its dependencies are checked again and recorded on
+the package (a release pass that holds it back writes nothing); a failed import clears them, so a
+failed package holds no dependency.
 
 **Slots.** GitHub imports share the server's import cap with Hugging Face imports
 (`storage_max_concurrent_transfers`); a running import whose newest report is `queued` with

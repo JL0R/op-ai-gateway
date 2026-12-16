@@ -620,18 +620,15 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 	if st.srcRunning[j.SourceServerID] >= srcLimit {
 		return false, nil
 	}
-	var expiresAt *time.Time
 	now := s.clock().UTC()
-	if j.Kind == routing.StorageJobCopy {
-		tgtLimit, err := cachedStorageCap(ctx, st.tgtCaps, j.TargetServerID, s.storageInstallCap)
-		if err != nil {
+	expiresAt, ok, err := s.copyTargetAdmits(ctx, j, st, now)
+	if err != nil || !ok {
+		return false, err
+	}
+	if j.Kind == routing.StorageJobGitHubImport {
+		if ok, err := s.recordGitHubImportStart(ctx, j); err != nil || !ok {
 			return false, err
 		}
-		if st.tgtRunning[j.TargetServerID] >= tgtLimit {
-			return false, nil
-		}
-		exp := now.Add(CopyGrantTTL)
-		expiresAt = &exp
 	}
 	err = s.routes.StartStorageJob(ctx, j.ID, now, expiresAt)
 	if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -647,10 +644,28 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 	return true, nil
 }
 
+// copyTargetAdmits reports whether a queued copy's target is below its
+// install cap and returns the copy's grant expiry; every other kind is
+// admitted without an expiry.
+func (s *Service) copyTargetAdmits(ctx context.Context, j routing.StorageJob, st *storageStartState, now time.Time) (*time.Time, bool, error) {
+	if j.Kind != routing.StorageJobCopy {
+		return nil, true, nil
+	}
+	tgtLimit, err := cachedStorageCap(ctx, st.tgtCaps, j.TargetServerID, s.storageInstallCap)
+	if err != nil {
+		return nil, false, err
+	}
+	if st.tgtRunning[j.TargetServerID] >= tgtLimit {
+		return nil, false, nil
+	}
+	exp := now.Add(CopyGrantTTL)
+	return &exp, true, nil
+}
+
 // queuedJobDependenciesReady reports whether a queued job's dependencies
 // let it start: a copy's (copyDependenciesReady) and a GitHub import's
-// (githubImportDependenciesReady); every other kind has none. Call with
-// catalogMu held.
+// (githubImportDependenciesReady); every other kind has none. It runs
+// before the cap check and records nothing. Call with catalogMu held.
 func (s *Service) queuedJobDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
 	switch j.Kind {
 	case routing.StorageJobCopy:

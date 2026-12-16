@@ -463,26 +463,39 @@ func (s *Service) RequestHFListing(ctx context.Context, principal auth.Token, se
 // addHFListing caches a new pending listing within the bounds: at most
 // hfMaxPendingListingsPerServer pending per server, at most
 // hfMaxCachedListings in all (the oldest answered listings make room first).
+// The expired listings it prunes first leave their documents: those of
+// other servers are republished here, l's own by the caller.
 func (s *Service) addHFListing(l *hfListing, now time.Time) error {
+	changed, err := s.cacheHFListing(l, now)
+	for id := range changed {
+		if id != l.serverID {
+			s.transferDocumentChanged(id)
+		}
+	}
+	return err
+}
+
+// cacheHFListing is addHFListing under storageRuntime.mu; it returns the
+// servers that lost an expired pending request.
+func (s *Service) cacheHFListing(l *hfListing, now time.Time) (map[string]struct{}, error) {
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
 	if s.storage.hfListings == nil {
 		s.storage.hfListings = map[string]*hfListing{}
 	}
-	// Expired pending requests leave the document with the push that follows.
-	s.pruneHFListingsLocked(now)
+	changed := s.pruneHFListingsLocked(now)
 	if s.pendingListingsOfLocked(l.serverID) >= hfMaxPendingListingsPerServer {
-		return ErrStorageHFListingLimit
+		return changed, ErrStorageHFListingLimit
 	}
 	for len(s.storage.hfListings) >= hfMaxCachedListings {
 		oldest := s.oldestAnsweredListingLocked("", func(*hfListing) bool { return true })
 		if oldest == nil {
-			return ErrStorageHFListingLimit
+			return changed, ErrStorageHFListingLimit
 		}
 		delete(s.storage.hfListings, oldest.requestID)
 	}
 	s.storage.hfListings[l.requestID] = l
-	return nil
+	return changed, nil
 }
 
 // pendingListingsOfLocked counts serverID's pending listings. Call with

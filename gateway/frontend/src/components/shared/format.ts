@@ -163,6 +163,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'storage.upload_failed': 'errorStorageUploadFailed',
   'storage.catalog_failed': 'errorStorageCatalogFailed',
   'storage.hf_failed': 'errorStorageHFFailed',
+  'storage.github_failed': 'errorStorageGitHubFailed',
   'storage.installed_failed': 'errorStorageInstalledFailed',
   'storage.job_failed': 'errorStorageJobFailed',
   'storage.invalid_limit': 'errorStorageInvalidLimit',

@@ -30,8 +30,13 @@ const (
 	// one storage server (the agent runs two listings at a time).
 	githubMaxPendingListingsPerServer = 8
 	// githubMaxCachedListings bounds the GitHub listings held in memory over
-	// all servers (a ready one is at most 128 KiB as the agent sent it).
+	// all servers (a ready one is at most githubMaxListResultBytes as the
+	// agent sent it: a larger result is refused at ingest).
 	githubMaxCachedListings = 64
+	// githubMaxListResultBytes is the agent's bound on one encoded list
+	// result (transfer.MaxGitHubListResultBytes, mirrored); the gateway
+	// fails a result that encodes larger as github.bad_response.
+	githubMaxListResultBytes = 128 << 10
 	// githubMaxAnsweredListingsPerServer bounds the answered listings one
 	// server keeps: its own oldest makes room first.
 	githubMaxAnsweredListingsPerServer = 4
@@ -115,6 +120,14 @@ var (
 func validGitHubRepo(repo string) bool {
 	owner, name, ok := strings.Cut(repo, "/")
 	return ok && githubOwnerRE.MatchString(owner) && githubNameRE.MatchString(name) && name != "." && name != ".."
+}
+
+// normalizeGitHubRepo is the stored form of a valid repository: lower case,
+// because GitHub's owner and repository names are case-insensitive, so
+// ggml-org/llama.cpp and GGML-org/llama.cpp are one source, one listing
+// repository and one gh_repo.
+func normalizeGitHubRepo(repo string) string {
+	return strings.ToLower(repo)
 }
 
 // validGitHubText reports whether s is a usable tag or asset name: 1..255
@@ -282,6 +295,7 @@ func (s *Service) CreateGitHubSource(ctx context.Context, principal auth.Token, 
 	if !validGitHubRepo(req.Repo) {
 		return GitHubSourceDTO{}, storageGitHubSourceInvalid("repo must be owner/name in GitHub's alphabet")
 	}
+	req.Repo = normalizeGitHubRepo(req.Repo)
 	req, err = normalizeGitHubSource(req)
 	if err != nil {
 		return GitHubSourceDTO{}, err
@@ -453,20 +467,21 @@ func githubListingDTO(l ghListing, catalog []routing.StoragePackage) GitHubListi
 		RequestID: l.id, State: l.state, Repo: l.repo, ErrorCode: l.errorCode, RateLimitReset: l.rateLimitReset,
 		Truncated: l.truncated, Releases: make([]GitHubReleaseDTO, 0, len(l.releases)),
 	}
-	shared := githubSharedPackages(catalog, l.repo)
+	shared := githubSharedPackages(catalog)
 	for _, r := range l.releases {
 		dto.Releases = append(dto.Releases, githubReleaseDTO(l.repo, r, shared))
 	}
 	return dto
 }
 
-// githubSharedPackages are the ready shared binary packages of catalog that
-// were imported from repo with a variant and a platform.
-func githubSharedPackages(catalog []routing.StoragePackage, repo string) []routing.StoragePackage {
+// githubSharedPackages are the ready shared binary packages of catalog, of
+// any source: an uploaded or extracted runtime with an asset's coordinates
+// is as good a dependency as an imported one, and importing the asset
+// again would collide with it.
+func githubSharedPackages(catalog []routing.StoragePackage) []routing.StoragePackage {
 	var out []routing.StoragePackage
 	for _, p := range catalog {
-		if p.Shared && p.Kind == routing.StorageKindBinary && p.State == routing.StoragePackageReady &&
-			p.Source == routing.StorageSourceGitHub && p.GHRepo == repo && p.Variant != "" && p.Platform != "" {
+		if p.Shared && p.Kind == routing.StorageKindBinary && p.State == routing.StoragePackageReady {
 			out = append(out, p)
 		}
 	}
@@ -485,7 +500,7 @@ func githubReleaseDTO(repo string, r AgentGitHubReleaseDTO, shared []routing.Sto
 		})
 	}
 	for i := range dto.Assets {
-		dto.Assets[i].SuggestedDependencies = githubSuggestedDependencies(dto.Assets[i], dto.Assets, shared)
+		dto.Assets[i].SuggestedDependencies = githubSuggestedDependencies(repo, dto.Assets[i], dto.Assets, shared)
 	}
 	return dto
 }
@@ -493,11 +508,12 @@ func githubReleaseDTO(repo string, r AgentGitHubReleaseDTO, shared []routing.Sto
 // githubSuggestedDependencies suggests, for a complete non-shared guess with
 // a variant, the shared assets of the same release with the same variant
 // and platform (the cudart of a CUDA build); where the catalog already holds
-// such an asset's package, that package instead (importing it again would
-// collide). Without a matching asset in the release, the existing shared
-// packages imported from the repository with that variant and platform are
+// a shared package with such an asset's name, version, variant and platform
+// (from any source), that package instead (importing the asset again would
+// collide). Without a matching asset in the release, the shared packages
+// imported from the repository with that variant and platform are
 // suggested.
-func githubSuggestedDependencies(a GitHubAssetDTO, assets []GitHubAssetDTO, shared []routing.StoragePackage) []GitHubDependencyDTO {
+func githubSuggestedDependencies(repo string, a GitHubAssetDTO, assets []GitHubAssetDTO, shared []routing.StoragePackage) []GitHubDependencyDTO {
 	out := []GitHubDependencyDTO{}
 	g := a.Guess
 	if g.Shared || g.Variant == "" || g.Platform == "" {
@@ -517,7 +533,7 @@ func githubSuggestedDependencies(a GitHubAssetDTO, assets []GitHubAssetDTO, shar
 		return out
 	}
 	for _, p := range shared {
-		if p.Variant == g.Variant && p.Platform == g.Platform {
+		if p.Source == routing.StorageSourceGitHub && p.GHRepo == repo && p.Variant == g.Variant && p.Platform == g.Platform {
 			out = append(out, GitHubDependencyDTO{SharedID: p.ID})
 		}
 	}
@@ -547,6 +563,7 @@ func (s *Service) RequestGitHubListing(ctx context.Context, principal auth.Token
 	if !validGitHubRepo(req.Repo) {
 		return GitHubListingDTO{}, storageGitHubSourceInvalid("repo must be owner/name in GitHub's alphabet")
 	}
+	req.Repo = normalizeGitHubRepo(req.Repo)
 	if err := s.requireStorageGitHub(srv.ID); err != nil {
 		return GitHubListingDTO{}, err
 	}
@@ -589,13 +606,27 @@ func (s *Service) GitHubListing(ctx context.Context, principal auth.Token, serve
 // addGitHubListing caches a new pending listing within the bounds: at most
 // githubMaxPendingListingsPerServer pending per server and
 // githubMaxCachedListings in all (the oldest answered listings make room).
+// The expired listings it prunes first leave their documents: those of
+// other servers are republished here, l's own by the caller.
 func (s *Service) addGitHubListing(l *ghListing, now time.Time) error {
+	changed, err := s.cacheGitHubListing(l, now)
+	for id := range changed {
+		if id != l.serverID {
+			s.transferDocumentChanged(id)
+		}
+	}
+	return err
+}
+
+// cacheGitHubListing is addGitHubListing under storageRuntime.mu; it
+// returns the servers that lost an expired pending request.
+func (s *Service) cacheGitHubListing(l *ghListing, now time.Time) (map[string]struct{}, error) {
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
 	if s.storage.ghListings == nil {
 		s.storage.ghListings = map[string]*ghListing{}
 	}
-	s.pruneGitHubListingsLocked(now)
+	changed := s.pruneGitHubListingsLocked(now)
 	pending := 0
 	for _, e := range s.storage.ghListings {
 		if e.serverID == l.serverID && e.state == GitHubListingPending {
@@ -603,17 +634,17 @@ func (s *Service) addGitHubListing(l *ghListing, now time.Time) error {
 		}
 	}
 	if pending >= githubMaxPendingListingsPerServer {
-		return ErrStorageGitHubListingLimit
+		return changed, ErrStorageGitHubListingLimit
 	}
 	for len(s.storage.ghListings) >= githubMaxCachedListings {
 		oldest := s.oldestAnsweredGitHubListingLocked("", "")
 		if oldest == nil {
-			return ErrStorageGitHubListingLimit
+			return changed, ErrStorageGitHubListingLimit
 		}
 		delete(s.storage.ghListings, oldest.id)
 	}
 	s.storage.ghListings[l.id] = l
-	return nil
+	return changed, nil
 }
 
 // oldestAnsweredGitHubListingLocked is the oldest answered listing other
@@ -743,8 +774,13 @@ func (s *Service) answeredGitHubListingsOfLocked(serverID string) int {
 // (identity and expiry are the caller's). A failure keeps a known code (and
 // the reset time of a rate limit); a success must list at most
 // githubMaxListingReleases well-formed releases, else the listing fails
-// with github.bad_response.
+// with github.bad_response. A result that encodes larger than the agent's
+// bound (githubMaxListResultBytes) fails the same way.
 func judgeGitHubListResult(res AgentGitHubListResult) ghListing {
+	if raw, err := json.Marshal(res); err != nil || len(raw) > githubMaxListResultBytes {
+		slog.Warn("storage github listing: result too large", "request_id", res.ID, "bytes", len(raw))
+		return ghListing{state: GitHubListingFailed, errorCode: storageErrGitHubBadResponse}
+	}
 	if res.ErrorCode != "" {
 		l := ghListing{state: GitHubListingFailed, errorCode: res.ErrorCode}
 		if !slices.Contains(githubListCodes, l.errorCode) {
@@ -1159,11 +1195,15 @@ func (s *Service) insertGitHubImports(ctx context.Context, principal auth.Token,
 // it), the dependencies are recorded in the snapshot.
 func githubImportRecords(principal auth.Token, serverID, repo string, rel AgentGitHubReleaseDTO, p ghImportPlan, pkgIDs, jobIDs map[int64]string, now time.Time) (routing.StoragePackage, routing.StorageJob, error) {
 	c := p.choice
-	published := rel.PublishedAt
+	var published *time.Time // NULL when the release has no publication time
+	if !rel.PublishedAt.IsZero() {
+		t := rel.PublishedAt
+		published = &t
+	}
 	pkg := routing.StoragePackage{
 		ID: p.pkgID, ServerID: serverID, Kind: routing.StorageKindBinary, Name: c.Name, Version: c.Version,
 		Variant: c.Variant, Platform: c.Platform, ArchiveFormat: p.format, Source: routing.StorageSourceGitHub,
-		GHRepo: repo, GHTag: rel.Tag, GHPublishedAt: &published, State: routing.StoragePackageIngesting, Shared: c.Shared,
+		GHRepo: repo, GHTag: rel.Tag, GHPublishedAt: published, State: routing.StoragePackageIngesting, Shared: c.Shared,
 		CreatedBy: principal.UserID, SizeBytes: p.asset.Size, CreatedAt: now, UpdatedAt: now,
 		Files: []routing.StoragePackageFile{{RelPath: p.rel, Size: p.asset.Size}},
 	}
@@ -1193,15 +1233,16 @@ func githubImportRecords(principal auth.Token, serverID, repo string, rel AgentG
 }
 
 // githubImportDependenciesReady reports whether a queued GitHub import may
-// start. The imports of the same request that create shared packages it
-// depends on (snapshot DependencyJobs) must be done: while one is queued or
-// running it waits (false, nil); when one failed, was cancelled or is gone
-// the import fails with storage.invalid_dependency. Once they are done, the
-// dependencies (snapshot Dependencies) are checked like
-// SetStoragePackageDependencies and recorded on the package before it
-// starts, so they are persisted in the store and survive a restart (the
-// intent itself lives in the job's snapshot). An unreadable snapshot fails
-// the import with job.snapshot_invalid. Call with catalogMu held.
+// start as far as its dependencies go; it records nothing. The imports of
+// the same request that create shared packages it depends on (snapshot
+// DependencyJobs) must be done: while one is queued or running it waits
+// (false, nil); when one failed, was cancelled or is gone the import fails
+// with storage.invalid_dependency. An unreadable snapshot fails the import
+// with job.snapshot_invalid. The dependencies themselves are recorded only
+// once the import has passed the server's cap (recordGitHubImportStart), so
+// a release pass that leaves it queued writes nothing. The intent lives in
+// the job's snapshot, so the order survives a restart. Call with catalogMu
+// held.
 func (s *Service) githubImportDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
 	snap, ok := parseStorageSnapshot(j)
 	if !ok {
@@ -1214,13 +1255,28 @@ func (s *Service) githubImportDependenciesReady(ctx context.Context, j routing.S
 	if failed {
 		return false, s.failQueuedIngestLocked(ctx, j, ErrStorageInvalidDependency.Error(), "a shared package this package depends on could not be imported")
 	}
+	return true, nil
+}
+
+// recordGitHubImportStart checks the dependencies (snapshot Dependencies) of
+// a GitHub import that is about to start, like
+// SetStoragePackageDependencies, and records them on its package, so they
+// are persisted before the agent gets the job. A dependency that is no
+// longer valid fails the import with storage.invalid_dependency (false,
+// nil). Call with catalogMu held, right before StartStorageJob.
+func (s *Service) recordGitHubImportStart(ctx context.Context, j routing.StorageJob) (bool, error) {
+	snap, ok := parseStorageSnapshot(j)
+	if !ok {
+		return false, s.failQueuedIngestLocked(ctx, j, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+	}
 	if len(snap.Dependencies) == 0 {
 		return true, nil
 	}
-	if msg, err := s.recordGitHubImportDeps(ctx, j, snap.Dependencies); err != nil || msg != "" {
-		if err != nil {
-			return false, err
-		}
+	msg, err := s.recordGitHubImportDeps(ctx, j, snap.Dependencies)
+	if err != nil {
+		return false, err
+	}
+	if msg != "" {
 		return false, s.failQueuedIngestLocked(ctx, j, ErrStorageInvalidDependency.Error(), msg)
 	}
 	return true, nil
@@ -1312,6 +1368,13 @@ func (s *Service) addGitHubImportSectionJob(ctx context.Context, sec *AgentStora
 		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
 		return s.dispatchStorageOutcome(ctx, job, out)
 	}
+	// featureWithdrawn, not the strict agentHas the list requests use: a
+	// running import only exists because the agent declared storage_github
+	// when it was created (create, list and import all require it), so it
+	// fails only once the agent's features are known and lack it, never
+	// while they are still unknown (right after a gateway restart). An
+	// agent without the feature would ignore the field anyway; copies and
+	// extracts follow the same rule.
 	if s.featureWithdrawn(job.SourceServerID, AgentFeatureStorageGitHub) {
 		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: ErrStorageAgentTooOld.Error(), ErrorMessage: "the storage server's agent no longer declares GitHub releases"}
 		return s.dispatchStorageOutcome(ctx, job, out)
