@@ -463,7 +463,7 @@ anything reads the expansion. A failure of the own package refuses the waiting i
 `not_permitted` with the opt-in refusal (no code), a failure of a dependency with
 `runtime.dependency_mismatch`; a WSL spec is never resolved
 ([Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in),
-[ADR-153](../09-architecture-decisions.md#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
+[ADR-154](../09-architecture-decisions.md#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
 
 **Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
 ledger's entry points under the install binaries directory, and the `wsl://` entry points of
@@ -7708,19 +7708,19 @@ for the whole branch.** `agent.Features` gained `storage_versions`, `storage_con
 `storage_shared_packages` and `storage_github` (§7, all declared unconditionally, constant
 `sinceStorageVersions`); a storage server lists GitHub releases and downloads release assets,
 verified by GitHub's per-asset SHA-256, with the new setting `storage_github_token_env`
-([ADR-155](../09-architecture-decisions.md#adr-155--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)); a
+([ADR-156](../09-architecture-decisions.md#adr-156--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)); a
 copy target installs shared packages once below `.shared/`, admits a dependant only once its
 shared dependencies are installed and removes a shared package installed only as a dependency
 with its last dependant; the storage server keeps
 byte-identical files once in a per-volume content store of hard links and adopts existing
 packages into it in the background after start
-([ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)); the storage layout, the install layout and the installed
+([ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)); the storage layout, the install layout and the installed
 inventory gained version, variant and platform segments, and `installed_packages[].variant` joins
 the telemetry sample. The gateway gained migration 140 (`server_installed_packages.variant`) and
 delivers a package with a variant, a versioned model or a binary whose platform is not from a
 descriptor only to an agent declaring `storage_versions` (else `copy.agent_too_old`), so no
 upgrade order is needed and a legacy package reaches every agent unchanged
-([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)).
+([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

@@ -274,7 +274,7 @@ and stores identical bytes once: implicitly by content everywhere it is safe, an
    switched on (optional re-link pass, off by default).
 
 Each phase lands as its own commit series with tests; docs (SS chapters, data model, API surface,
-config reference, error codes, ADRs from ADR-151 on) are updated in the phase that changes them.
+config reference, error codes, ADRs from ADR-152 on) are updated in the phase that changes them.
 
 ## 8. Left to the builder
 

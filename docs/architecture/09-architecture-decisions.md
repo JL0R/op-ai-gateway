@@ -15662,7 +15662,7 @@ instead of the archive file list, and its deletion follows the snapshot. "Before
 now means "on an off-loop result no older than 30 s plus the entry-point check in the start's
 own turn"; the rest of the decision stands.
 
-**Amended by [ADR-153](#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)
+**Amended by [ADR-154](#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)
 (shared packages).** Before any start of a ledger file, however the binary was permitted (the opt-in or an exact
 `runtime_allowed_binaries` entry that points into the install directory), the whole package is re-verified, and "the
 whole package" now includes every shared package the started binary's package depends on: each is re-verified with
@@ -17224,7 +17224,7 @@ feature flag: the field and its meaning, the process's resident RAM, are unchang
 → [Agent-Managed Model Runtime §3.9](cross-cutting/agent-runtime-manager.md#39-the-windows-process-tree-process_tree),
 [Risks](11-risks-and-technical-debt.md).
 
-## ADR-151 — Packages carry version, variant and platform; set fields add path segments that never nest
+## ADR-152 — Packages carry version, variant and platform; set fields add path segments that never nest
 
 **Context:** The storage catalog keyed a package by kind, category, name and version, with the version empty for
 a model, and a binary's platform lived only in its descriptor. Two builds of one server binary (a Vulkan and a
@@ -17256,11 +17256,11 @@ path, which the older agent does not see in its inventory.
 → [Storage Servers §16.1](cross-cutting/storage-servers.md#161-creating-copies),
 [Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
 
-## ADR-152 — Storage servers keep a per-volume content store of hard links
+## ADR-153 — Storage servers keep a per-volume content store of hard links
 
 **Context:** A storage server keeps many packages that share byte-identical files: the same `cudart` archive in
 every CUDA build of a binary, the same tokenizer and config files in every quantization of a model, and with
-versions and variants ([ADR-151](#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest))
+versions and variants ([ADR-152](#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest))
 the number of such packages grows. Each was stored in full.
 
 **Decision:** Each storage directory gets a content store `.blobs/sha256/<aa>/<sha256>`, one per `os.Root`, so
@@ -17294,7 +17294,7 @@ pass has finished, older packages keep their own copies.
 → [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog),
 [Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
 
-## ADR-153 — Dependants start with their shared libraries on the library path, re-verified like the binary
+## ADR-154 — Dependants start with their shared libraries on the library path, re-verified like the binary
 
 **Context:** A shared package (a CUDA runtime, installed once below `<install_binaries_dir>/.shared/`) is useless
 unless the binary that depends on it loads its libraries: a llama.cpp CUDA build looks for `cudart64_12.dll` in its
@@ -17385,10 +17385,10 @@ entitlement ignores it. The verify-to-exec window of ADR-137 applies to shared p
 [Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
 
-## ADR-154 — Extraction creates shared packages; shared packages never change content
+## ADR-155 — Extraction creates shared packages; shared packages never change content
 
 **Context:** Several packages on one storage server often carry the same contents: two quantisations of a model
-with one projector, CUDA builds of llama.cpp with one runtime. ADR-152 already stores byte-identical files once, but
+with one projector, CUDA builds of llama.cpp with one runtime. ADR-153 already stores byte-identical files once, but
 every package still lists, copies and installs the shared content itself, and an AI server keeps a copy per package.
 Moving the content into a shared package (§7.1) that the others depend on removes that, but a shared package is
 installed once and used by every dependant, so a change of its content would change packages that never asked for it.
@@ -17409,7 +17409,7 @@ installed once and used by every dependant, so a change of its content would cha
 - **A binary shared package says where its libraries are.** It inherits the packages' common platform and carries a
   descriptor whose `library_dirs` are the directories below the archive root of every entry holding an extracted
   content (at most 16; the root itself is always on the path), because a dependant's library path holds only the
-  shared package's root and those directories (ADR-153). The gateway plans them and the job carries them; the agent
+  shared package's root and those directories (ADR-154). The gateway plans them and the job carries them; the agent
   derives its own by the same rule and refuses a difference before changing anything, so a result is never refused
   for a descriptor the gateway could have predicted. Extracted libraries below the root without a platform, in more
   directories or in one `library_dirs` cannot name are refused, as is taking an entry point, install script or
@@ -17450,9 +17450,9 @@ package or the shared package deleted meanwhile, a package being deleted) is log
 window after such a failure answers busy for up to a minute, and after a gateway restart until the server's first
 report.
 → [Storage Servers §7.2](cross-cutting/storage-servers.md#72-compare-and-extract),
-[ADR-152](#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links).
+[ADR-153](#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links).
 
-## ADR-155 — Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256
+## ADR-156 — Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256
 
 **Context:** llama.cpp and similar projects publish their builds as GitHub release assets, one archive per
 platform and backend, a new release several times a day, and mark every build a pre-release. Operators downloaded
@@ -17470,7 +17470,7 @@ the storage server a general web client.
   in the job; the download is the asset's expected SHA-256, like an LFS file's, and a mismatch is
   `github.digest_mismatch`. An asset without a digest is refused before any byte is fetched
   (`github.asset_no_digest`). A verified archive is inspected like an upload's and enters the content store
-  (ADR-152) as a binary package at its version, variant and platform path (ADR-151).
+  (ADR-153) as a binary package at its version, variant and platform path (ADR-152).
 - **A closed outbound policy.** https only, TLS 1.2 or later, never an environment proxy, only `api.github.com`,
   `github.com`, `release-assets.githubusercontent.com` and `objects.githubusercontent.com` on the default port, at
   most 5 redirects; any other target, also as a redirect, is `github.host_not_allowed` and is never contacted.

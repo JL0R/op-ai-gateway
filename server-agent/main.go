@@ -819,7 +819,7 @@ func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimec
 // dependencyResolver is the local policy's Dependencies: the ledger whenever
 // it opened, independent of runtime_allow_installed_binaries (a start of an
 // installed package's file gets its verified shared libraries however the
-// binary was permitted, ADR-153); an untyped nil otherwise, never a typed-nil
+// binary was permitted, ADR-154); an untyped nil otherwise, never a typed-nil
 // interface.
 func dependencyResolver(ledger *install.Ledger) runtimectl.DependencyResolver {
 	if ledger == nil {

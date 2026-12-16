@@ -103,11 +103,11 @@ The whole feature ships behind named feature flags ([Agent runtime §7](agent-ru
 an older agent declares none of them and is delivered nothing, so it is byte-identical on the
 wire and the portal hides what it cannot do. `storage_versions` (agent 0.34.0) gates the packages
 that carry a version, a variant or a platform at paths of their own
-([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)):
+([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)):
 a copy of one onto an agent without it is `copy.agent_too_old`, and a legacy package stays
 deliverable to every agent exactly as before. `storage_content_store` (agent 0.34.0) states that
 the storage server keeps byte-identical files once, in a content store of hard links
-([§7](#7-the-storage-catalog), [ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)),
+([§7](#7-the-storage-catalog), [ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)),
 and gates the extract into a shared package ([§7.2](#72-compare-and-extract)). `storage_shared_packages` (agent 0.34.0) gates shared
 packages and their dependants on a copy target ([§7.1](#71-shared-packages),
 [§16.4](#164-the-target-pulls-verifies-and-installs)). The security model as a whole is summarized in
@@ -472,7 +472,7 @@ package path, and nothing lists the storage directory itself (the catalog reads 
 nesting checks read the manifests, a model's ownership walk reads only its own directory).
 Every package path of the table above is a **hard link** to its blob; binaries stay one
 archive, so dedup works on whole archives (the identical `cudart` zip of every build).
-The agent declares `storage_content_store` ([ADR-152](../09-architecture-decisions.md#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links)).
+The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)).
 
 - **Placing a file** (the install of [§10](#10-chunked-uploads) and [§11](#11-hugging-face-import), and
   the recovery of an interrupted one) uses the SHA-256 the agent computed itself over the
@@ -656,7 +656,7 @@ message names the reason: too few or too many, a duplicate, an unknown package, 
 mixed kinds, a package that is not ready).
 
 **Extract** moves contents several packages hold into one shared package, which they then
-depend on ([ADR-154](../09-architecture-decisions.md#adr-154--extraction-creates-shared-packages-shared-packages-never-change-content)).
+depend on ([ADR-155](../09-architecture-decisions.md#adr-155--extraction-creates-shared-packages-shared-packages-never-change-content)).
 `POST /api/portal/storage-servers/{id}/extract` (manage gate) takes `{"package_ids":[ids],
 "files":[sha256], "existing_shared_id"?, "new"?: {name, version, variant, platform, category}}`
 and answers the created `storage_extract` job ([§12](#12-ingest-jobs-progress-and-history)).
@@ -1082,7 +1082,7 @@ removal). Install is the same intent-and-rename path as an upload.
 
 A storage agent that declares `storage_github` lists the releases of a GitHub repository and
 downloads release assets as binary packages, verified by GitHub's per-asset SHA-256
-([ADR-155](../09-architecture-decisions.md#adr-155--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)).
+([ADR-156](../09-architecture-decisions.md#adr-156--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)).
 Both are transfer-document entries with results in the report (§8), sent only to an agent that
 declares the feature; the gateway side (sources, listings, the asset picker) and the portal build on
 them.
@@ -1116,7 +1116,7 @@ rate-limited listing carries the reset time when GitHub sent it (`x-ratelimit-re
 sha256, name, version, variant?, platform?, shared?}` is one job. The asset name must end in `.zip` or
 `.tar.gz` (the archive format); the package is a binary at
 `binaries/<name>/<version><ext>` or `binaries/<name>/<version>/<platform|_>/<variant|_><ext>`
-(ADR-151). An entry without `sha256` fails at once with `github.asset_no_digest`, before any request;
+(ADR-152). An entry without `sha256` fails at once with `github.asset_no_digest`, before any request;
 any other invalid field is `github.invalid_request`. The agent downloads
 `/repos/{owner}/{name}/releases/assets/{asset_id}` with `Accept: application/octet-stream`, which
 redirects to an asset host; the download resumes with `Range` like a Hugging Face file (checkpointed
@@ -2176,7 +2176,7 @@ the background re-verification, not by this start. The waiting instance's admiss
 running, so a request that triggers a slow first full verification of a large cold package can
 time out; the next one finds the cache warm.
 
-**Shared libraries of a dependant** ([ADR-153](../09-architecture-decisions.md#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
+**Shared libraries of a dependant** ([ADR-154](../09-architecture-decisions.md#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
 The scope is **any start of a ledger file**, however the binary was permitted: the local policy
 gets the ledger as its dependency resolver whenever the ledger opened, with or without the opt-in,
 so an exact `runtime_allowed_binaries` entry that points into an installed package is covered as
@@ -2911,7 +2911,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `archive.platform_conflict` | ingest and job error (gateway) | The descriptor's platform makes the package's key equal to another package's; the package is removed from the storage server ([§7](#7-the-storage-catalog)) |
 | `storage.target_nested` | job error (agent) | A model's directory lies inside, or would contain, another catalogued model's directory on the storage server ([§7](#7-the-storage-catalog)); nothing is written |
 | `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
-| `storage.agent_too_old` (409) | `uploads`, `hf/imports`, `extract` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-151](../09-architecture-decisions.md#adr-151--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)). On `extract` also a storage agent without `storage_content_store` (the message says so) ([§7.2](#72-compare-and-extract)) |
+| `storage.agent_too_old` (409) | `uploads`, `hf/imports`, `extract` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)). On `extract` also a storage agent without `storage_content_store` (the message says so) ([§7.2](#72-compare-and-extract)) |
 | `storage.agent_too_old` | job error (gateway, `storage_extract`) | The storage agent withdrew `storage_content_store` while the extract ran ([§7.2](#72-compare-and-extract)) |
 | `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and the agent completes or undoes the extract at its next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
 | `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |

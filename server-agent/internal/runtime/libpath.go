@@ -17,7 +17,7 @@ import (
 
 // Shared libraries of a started binary (storage-servers section 18): a
 // binary whose package depends on shared packages (the install ledger's
-// dependencies, ADR-153) starts with their library directories prepended to
+// dependencies, ADR-154) starts with their library directories prepended to
 // the platform's library search path. The directories come from the
 // operator-side DependencyResolver (the install ledger, which re-verifies
 // each shared package for the start); the gateway can name none of them.

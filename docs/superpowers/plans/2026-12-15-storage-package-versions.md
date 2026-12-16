@@ -16,7 +16,7 @@
 - Commit messages, code comments and docs in English; no `Co-Authored-By` trailer and no mention of Claude or AI anywhere.
 - Never cite `docs/superpowers` from a tracked file outside `docs/superpowers/` (scripts/check-docs.sh check 6). Remove `docs/superpowers/` before opening the PR.
 - New migrations are appended to `var migrations` in `gateway/backend/internal/store/migrate.go` (latest shipped: 138). Never edit a shipped migration. This plan uses 139–142.
-- New ADRs start at **ADR-151** in `docs/architecture/09-architecture-decisions.md`; amend ADR-133/137/139 with "Amended by" blocks where they change.
+- New ADRs start at **ADR-152** in `docs/architecture/09-architecture-decisions.md`; amend ADR-133/137/139 with "Amended by" blocks where they change.
 - Agent `Version` becomes `"0.34.0"` (`server-agent/internal/agent/agent.go:618`, doc comment explains the bump); every new feature flag has `Since: "0.34.0"` (const `sinceStorageVersions`).
 - New agent feature names (declared by the agent): `storage_versions`, `storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks`, `installed_verify`. The gateway delivers an entry that needs one only to an agent declaring it; the portal hides what a server cannot do.
 - Platform vocabulary is exactly `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64`, `''` = unknown (pkgfmt consts). Reserved empty path segment is `_` (not a valid variant or platform value).
@@ -145,7 +145,7 @@ Nesting: admission and the final rename refuse a final path inside, or containin
 **Files:**
 - Modify: `gateway/backend/internal/portal/service_storage_copies.go` (`copyPackageVerdict`: platform check also for a non-descriptor platform), `service_installed_packages.go` (`installedCopyVerdict` key includes `Variant`), `gateway/backend/internal/routing/installed_packages.go` (`InstalledPackage.Variant`), `gateway/backend/internal/gateway/agent_ingest_installed.go`, `service_storage_document.go` (`AgentFeatureStorageVersions = "storage_versions"`; a package with non-empty variant, a versioned model or a non-descriptor platform is delivered only to agents declaring it, else copy verdict `copy.agent_too_old` — reuse the existing too-old reason), `server-agent/internal/agent/features.go` (`FeatureStorageVersions`, `sinceStorageVersions = "0.34.0"`; the existing reason for an agent lacking a feature is reused — look it up next to `CopyReasonCollision`), `server-agent/internal/agent/agent.go` (`Version = "0.34.0"`)
 - Test: `service_storage_copies_test.go`, `service_installed_packages_test.go`, `service_storage_document_test.go`, `server-agent/internal/agent/features_test.go`
-- Docs: SS§16.1 verdict table, SS intro feature-flag paragraph, ADR-151 "Packages carry version, variant and platform; set fields add path segments that never nest" (new)
+- Docs: SS§16.1 verdict table, SS intro feature-flag paragraph, ADR-152 "Packages carry version, variant and platform; set fields add path segments that never nest" (new)
 
 **Interfaces:**
 - Consumes: Tasks 2–5.
@@ -215,7 +215,7 @@ Blobs are written once, never opened for writing again; a placed final file is n
 **Files:**
 - Modify: `server-agent/internal/storage/server.go` (start-up pass after `openStorageRoot`), `blobs.go` (`func (b *blobStore) Adopt(finalRel, sha256 string) error`: blob absent → `root.Link(finalRel, blob)`; blob present and a different inode → link blob to `finalRel + ".op-adopt"` then rename over `finalRel`), `server-agent/internal/agent/features.go` (`FeatureStorageContentStore`)
 - Test: `blobs_test.go`, `server_test.go`
-- Docs: SS§7 (`.blobs/`), SS§4 directories, SS§13 drift note (mtime refresh), ADR-152 "Storage servers keep a per-volume content store of hard links" 
+- Docs: SS§7 (`.blobs/`), SS§4 directories, SS§13 drift note (mtime refresh), ADR-153 "Storage servers keep a per-volume content store of hard links" 
 
 **Interfaces:**
 - Consumes: Task 9.
@@ -281,7 +281,7 @@ Copy semantics: for each dependency not installed on the target (installed inven
 - Modify: `server-agent/internal/pkgfmt/descriptor.go` (`Descriptor.LibraryDirs []string` json `library_dirs`, each a `ValidRelPath`), `install/ledger.go` (`func (l *Ledger) LibraryDirs(binary string) ([]string, error)`), `runtime/policy_local.go` (new interface + use in the start path), `runtime/manager.go` (apply before `cmd.Env = env`), `server-agent/main.go` (wire the ledger as `DependencyResolver` whenever it opened, independent of `runtime_allow_installed_binaries`)
 - Create: `server-agent/internal/runtime/libpath.go`, `libpath_test.go`
 - Test: `install/ledger_test.go`, `runtime/policy_local_test.go`
-- Docs: SS§18 (scope: any start of a ledger file), SS§20.1 (`library_dirs`), security chapter (C5/C6), ADR-153 "Dependants start with their shared libraries on the library path, re-verified like the binary", amend ADR-137
+- Docs: SS§18 (scope: any start of a ledger file), SS§20.1 (`library_dirs`), security chapter (C5/C6), ADR-154 "Dependants start with their shared libraries on the library path, re-verified like the binary", amend ADR-137
 
 **Interfaces:**
 - Consumes: Task 13 records.
@@ -322,7 +322,7 @@ Copy semantics: for each dependency not installed on the target (installed inven
 **Files:**
 - Create: `portal/service_storage_extract.go` (+ test), `server-agent/internal/storage/extract.go` (+ test)
 - Modify: `routing/storage_catalog.go` (job kind `StorageJobExtract = "storage_extract"`), `portal/service_storage_document.go` (`AgentStorageSectionDTO.Extracts []AgentExtractDTO`), `server-agent/internal/transfer/document.go` (`StorageSection.Extracts []Extract`), `server-agent/internal/storage/server.go` (`Apply` runs extracts), `server-agent/internal/pkgfmt/` (a `Repack(src, dst, drop map[string]bool) (Listing, error)` helper for zip and tar.gz), endpoints (`POST /api/portal/storage-servers/{id}/extract`)
-- Docs: SS §7.2, SS§12 job kinds, SS§23, api-surface.md, ADR-154 "Extraction creates shared packages; shared packages never change content" 
+- Docs: SS §7.2, SS§12 job kinds, SS§23, api-surface.md, ADR-155 "Extraction creates shared packages; shared packages never change content" 
 
 **Interfaces:**
 - Consumes: Tasks 9, 11, 16.
@@ -348,7 +348,7 @@ Copy semantics: for each dependency not installed on the target (installed inven
 **Files:**
 - Create: `server-agent/internal/storage/github.go`, `githubimport.go`, tests
 - Modify: `server-agent/internal/transfer/document.go` (`StorageSection.GitHubLists []GitHubList{ID, Repo string}`, `StorageSection.GitHubImports []GitHubImport{JobID, PackageID, Repo, Tag string; AssetID int64; AssetName string; Size int64; SHA256, Name, Version, Variant, Platform string; Shared bool}`; reports carry listings), `server-agent/internal/config/config.go` (`StorageGitHubTokenEnv`, file `storage_github_token_env`, env `OP_AGENT_STORAGE_GITHUB_TOKEN_ENV`, validated like `storageHFTokenEnvRE`), `server-agent/internal/agent/features.go` (`FeatureStorageGitHub`)
-- Docs: config-env.md row (no flag form), SS new §11.1 "GitHub releases", SS§23, ADR-155 "Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256"
+- Docs: config-env.md row (no flag form), SS new §11.1 "GitHub releases", SS§23, ADR-156 "Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256"
 
 **Interfaces:**
 - Produces: `func newGitHubClient(apiBase, tokenEnv string) *githubClient` (apiBase fixed `https://api.github.com` in production, overridable in tests); `func (c *githubClient) ListReleases(ctx context.Context, repo string, limit int) ([]ghRelease, error)` (`/repos/{owner}/{repo}/releases?per_page=…`, pre-releases included, newest first by `published_at`); `ghRelease{Tag string; PublishedAt time.Time; Prerelease bool; Assets []ghAsset}`, `ghAsset{ID int64; Name string; Size int64; SHA256 string /* from "digest": "sha256:…", '' if absent */}`; downloads with Range resume like `downloadHFFile`. Codes: `github.host_not_allowed`, `github.asset_no_digest` (import of an asset without digest), `github.digest_mismatch`, `github.rate_limited` (403/429 with `x-ratelimit-remaining: 0`; carries the reset time), `github.not_found`.
@@ -436,7 +436,7 @@ Copy semantics: for each dependency not installed on the target (installed inven
 **Files:**
 - Create: `server-agent/internal/install/blobs.go`, `blobs_test.go`
 - Modify: `install/finalize.go` (after verification and before/at the final rename: adopt each file when `Options.DedupHardlinks` and the package has no install script and the target is not WSL), `install/installer.go` (`RecordFile.Linked bool`), `install/ledger.go` (`checkInstalled`: a file with link count > 1 is accepted only when `Linked` is set and its link count equals 1 + the number of recorded `Linked` paths across records with the same SHA-256 and mode; otherwise refused as today), `install/delete.go` (`removeRecordedFile` unlinks; sweep store entries with link count 1), archtest (`internal/install` → `internal/fsx`)
-- Docs: SS§17, SS§18, security chapter (residual risk for models, spec C4), ADR-156 "AI servers may hardlink identical installed files under a local opt-in", amend ADR-137 and ADR-139
+- Docs: SS§17, SS§18, security chapter (residual risk for models, spec C4), ADR-157 "AI servers may hardlink identical installed files under a local opt-in", amend ADR-137 and ADR-139
 
 **Interfaces:**
 - Consumes: `fsx` (Task 8), `Options.DedupHardlinks` (Task 25).

@@ -1637,7 +1637,7 @@ func (l *Ledger) ClearAsDependency(jobID string) error {
 // wired in main whenever the ledger opened), asked before every start of a
 // ledger file (InstalledFile): it re-verifies the started binary's whole
 // package and every shared package that package depends on, and returns the
-// shared packages' library directories (spec C5/C6, ADR-153).
+// shared packages' library directories (spec C5/C6, ADR-154).
 //
 // binary is a file of a ledger record when it is an absolute, clean path
 // strictly inside the directory of a committed native binary record that is
