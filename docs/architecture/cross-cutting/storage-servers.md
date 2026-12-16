@@ -1791,11 +1791,17 @@ instance takes only the answer of a resolve that began no earlier than its wait 
 resolve): the instances already waiting when a resolve begins share it, a burst instance included,
 while an instance that begins waiting while a resolve of its binary is already running waits for
 the next one, which begins as soon as the running one answers. A wait begins when the instance is
-first held for the resolve and lasts until the instance takes an answer, is refused, or nothing
-wants it up any more (its last request withdrawn, timed out or failed); re-asks during the wait (a
-new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keep its
-place. A stale answer, OK or failure, therefore never decides a wait that began after the files
-were read, and routine traffic cannot push a waiting start back. No result outlives the start it was resolved for: every start of a ledger file re-runs
+first held for the resolve. It ends when the instance takes an answer, is refused, or nothing wants
+it up any more: no queued request and no pin, `force_running` or `min_instances` floor, however that
+came about (a request withdrawn, timed out or failed, an Apply withdrawing the floor); the agent
+ends such waits after every event it handles. While a wait lasts, a re-ask (a new request for the
+instance, which joins its wait, or a release, exit or Apply elsewhere) keeps its generation. A
+stale answer, OK or failure, therefore never decides a wait that began after the files were read,
+and routine traffic cannot push a waiting start back. An answer spent on an admission that then
+evicts is not carried over the eviction: when the victim exits, the beneficiary, asked first, waits
+for a fresh resolve, and keeps first refusal on the freed capacity meanwhile: no other start, the
+victim's included, is admitted until the beneficiary's wait ends, and the starts held for it are
+then asked again. No result outlives the start it was resolved for: every start of a ledger file re-runs
 it, and what repeated starts save is exactly what the installed-binary check saves, the hash
 cache keyed by file identity, size, mtime and ctime, so a file whose identity changed is hashed
 again. Cost per start: on a warm cache a `stat` per file and a directory read per directory of the

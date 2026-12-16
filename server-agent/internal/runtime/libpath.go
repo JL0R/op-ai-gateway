@@ -377,6 +377,90 @@ func endDependencyWait(st *specState) {
 	st.depsGen = 0
 }
 
+// endUnwantedDependencyWaits is the structural end of a dependency wait: it
+// ends the wait of every instance nothing wants up any more (no queued
+// request, no pin, force_running or min_instances floor). The owner calls it
+// after every event it handles and applyConfig before its start loop, so no
+// path that drops an instance's wantedness without asking it again -- an
+// Apply withdrawing a floor among them -- can leave an old tag for a later
+// wait to inherit.
+func (o *owner) endUnwantedDependencyWaits() {
+	for _, st := range o.specs {
+		if (st.waitingOnDeps || st.depsGen != 0) && !o.wantsUp(st) {
+			endDependencyWait(st)
+		}
+	}
+}
+
+// heldForFirstClaim is admitAndStart's step after heldForDependencies and
+// reports whether it held st back. A victim that exited for an eviction
+// keeps naming in drainedFor the beneficiaries left waiting for their
+// dependency resolve (onProcExited). Until those waits end, the freed
+// capacity is theirs: every other start waits, the victim's own included,
+// queued, state untouched, nothing evicted -- the first refusal drainedFor
+// gives a beneficiary that starts at once, extended over its resolve. Once
+// the last claim is gone, however its wait ended, the owner wakes the held
+// starts (wakeFirstClaimHeld). A beneficiary named in a claim is never held
+// by one.
+func (o *owner) heldForFirstClaim(st *specState, specID string) bool {
+	named := o.namedInFirstClaim(st)
+	claimed := o.pruneFirstClaims()
+	if !claimed || (named && len(st.drainedFor) == 0) {
+		return false
+	}
+	o.firstClaimHeld = true
+	st.decidedTurn = 0
+	slog.Debug("runtime: instance waits while an eviction's beneficiary verifies its installed package", "spec", specID)
+	return true
+}
+
+// namedInFirstClaim reports whether a stopped victim's drainedFor names st.
+func (o *owner) namedInFirstClaim(st *specState) bool {
+	for _, v := range o.specs {
+		if v.proc != nil {
+			continue
+		}
+		for _, id := range v.drainedFor {
+			if o.specs[id] == st {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pruneFirstClaims drops from every stopped victim's drainedFor the
+// beneficiaries no longer waiting for their dependency resolve, and reports
+// whether any claim is left.
+func (o *owner) pruneFirstClaims() bool {
+	left := false
+	for _, v := range o.specs {
+		if v.proc != nil || len(v.drainedFor) == 0 {
+			continue
+		}
+		var kept []string
+		for _, id := range v.drainedFor {
+			if b := o.specs[id]; b != nil && b.waitingOnDeps {
+				kept = append(kept, id)
+			}
+		}
+		v.drainedFor = kept
+		left = left || len(kept) > 0
+	}
+	return left
+}
+
+// wakeFirstClaimHeld re-asks, through the ordinary admission wake, the
+// starts a first claim held back, once no claim is left. The owner calls it
+// after every event it handles; a no-op unless heldForFirstClaim held one.
+func (o *owner) wakeFirstClaimHeld() {
+	if !o.firstClaimHeld || o.closing || o.pruneFirstClaims() {
+		return
+	}
+	o.firstClaimHeld = false
+	o.wakeAdmissionCandidates()
+}
+
 // refuseDependencyWaiters is handleDependenciesResolved's failure path:
 // every instance waits selects stops waiting, and each one still wanted up
 // is refused with dependencyRefusal's verdict.

@@ -2804,6 +2804,10 @@ func TestSpecEnvOverridesMirrorEnv(t *testing.T) {
 type fakeResolver struct {
 	mu        sync.Mutex
 	notLedger bool
+	// onlyLedger, when set, is the one binary InstalledFile knows.
+	onlyLedger string
+	// blockFrom, when above 1, lets the calls before it pass the block.
+	blockFrom int
 	lookups   int
 	dirs      []string
 	err       error
@@ -2811,10 +2815,13 @@ type fakeResolver struct {
 	block     chan struct{}
 }
 
-func (r *fakeResolver) InstalledFile(string) bool {
+func (r *fakeResolver) InstalledFile(binary string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.lookups++
+	if r.onlyLedger != "" {
+		return binary == r.onlyLedger
+	}
 	return !r.notLedger
 }
 
@@ -2831,6 +2838,9 @@ func (r *fakeResolver) LibraryDirs(string) ([]string, error) {
 	r.mu.Lock()
 	r.calls++
 	block := r.block
+	if r.calls < r.blockFrom {
+		block = nil
+	}
 	dirs, err := slices.Clone(r.dirs), r.err
 	r.mu.Unlock()
 	if block != nil {
@@ -3213,6 +3223,116 @@ func TestDependencyResolveWithdrawnWaitEndsItsTag(t *testing.T) {
 	}
 	if n := r.callCount(); n != 2 {
 		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveWithdrawnFloorEndsItsWait: an Apply that withdraws
+// the pin of an instance waiting on resolve R ends that wait, so the Apply
+// that restores the pin begins a new one: after a change, R's OK does not
+// start it -- a fresh resolve sees the change and refuses it.
+func TestDependencyResolveWithdrawnFloorEndsItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	block := make(chan struct{})
+	r := &fakeResolver{block: block}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	pinned := baseSpec("spec-a", "model-a")
+	pinned.Pinned = true
+	unpinned := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{pinned}})
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 1 })
+	m.Apply(Config{Specs: []Spec{unpinned}})
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	held := r.lookupCount()
+	m.Apply(Config{Specs: []Spec{pinned}})
+	waitUntil(t, 5*time.Second, "the restored pin to wait", func() bool { return r.lookupCount() > held })
+	close(block)
+	waitUntil(t, 5*time.Second, "the restored pin's answer", func() bool {
+		st := statusFor(m, "spec-a")
+		return st != nil && (st.State == StateRunning || st.State == StateStarting || st.State == StateNotPermitted)
+	})
+	st := statusFor(m, "spec-a")
+	if st.State != StateNotPermitted || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("status = %+v, want not_permitted with %s (never running on R's answer)", st, codeDependencyMismatch)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveBeneficiaryKeepsFirstClaim: a beneficiary (a ledger
+// file with dependencies) evicts an idle victim. The victim exits while the
+// beneficiary's fresh resolve -- its earlier answer was spent on the
+// admission that evicted -- is blocked, and a request for the victim is
+// queued: the victim must not start again before that resolve answers; on
+// the answer the beneficiary starts.
+func TestDependencyResolveBeneficiaryKeepsFirstClaim(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	dir := t.TempDir()
+	victimBin := filepath.Join(dir, "victim-server")
+	raw, err := os.ReadFile(stubchildPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(victimBin, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeResolver{onlyLedger: stubchildPath}
+	policy := LocalPolicy{AllowedBinaries: []string{stubchildPath, victimBin}, Dependencies: r}
+	m := newTestManager(t, policy)
+	specs := knownDemandSpecs("a", "b")
+	invocations := filepath.Join(dir, "victim.log")
+	specs[1].Binary = victimBin
+	specs[1].Args = stubArgs(0, 0, 0, invocations)
+	m.Apply(Config{Specs: specs})
+
+	if err := ensure(t, m, "model-b"); err != nil { // the victim runs, idle
+		t.Fatalf("EnsureRunning(model-b): %v", err)
+	}
+	block := make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
+	beneficiary := make(chan error, 1)
+	go func() { beneficiary <- ensure(t, m, "model-a") }()
+	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return r.callCount() == 2 })
+	if st := statusFor(m, "spec-b"); st == nil || st.State != StateStopped {
+		t.Fatalf("victim status = %+v, want stopped (evicted)", st)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	victim := make(chan error, 1)
+	asked := r.lookupCount()
+	go func() {
+		_, done, err := m.EnsureRunning(ctx, "model-b")
+		if err == nil {
+			done()
+		}
+		victim <- err
+	}()
+	// The victim's admission asks the resolver's lookup (it is no ledger
+	// file) before the first claim can hold it: proof the request arrived.
+	waitUntil(t, 5*time.Second, "the victim's request to be admitted", func() bool { return r.lookupCount() > asked })
+
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if n := countInvocations(t, invocations); n != 1 {
+			t.Fatalf("victim started %d times while the beneficiary's resolve ran, want 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(block)
+	if err := <-beneficiary; err != nil {
+		t.Fatalf("beneficiary = %v, want a start once its resolve answered", err)
+	}
+	cancel()
+	select {
+	case <-victim:
+	case <-time.After(10 * time.Second):
 	}
 }
 

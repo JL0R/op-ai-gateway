@@ -17337,10 +17337,15 @@ finds instead.
   in flight per binary; the instance waits before admission, queued and nothing evicted. Each resolve has a generation,
   and an instance takes only the answer of a resolve that began no earlier than its wait: the instances already waiting
   when it begins share it, a burst instance included, and an instance that begins waiting while one is running waits
-  for the next generation, requested as soon as the running one answers, so a stale OK or failure never decides it. The
-  wait lasts from the first hold until the instance takes an answer, is refused or nothing wants it up any more; a
-  re-ask during it (a new request for the instance, which joins the wait, a release, exit or Apply elsewhere) keeps its
-  generation, so routine traffic cannot starve the start. A result is handed only to the admission its own wake
+  for the next generation, requested as soon as the running one answers, so a stale OK or failure never decides it. A
+  wait begins at the instance's first hold for the resolve and ends when it takes an answer, is refused, or nothing
+  wants it up any more (no queued request and no pin, `force_running` or `min_instances` floor, however that came
+  about, an Apply withdrawing the floor included; the agent ends such waits after every event it handles). A re-ask
+  during the wait (a new request for the instance, which joins the wait, a release, exit or Apply elsewhere) keeps its
+  generation, so routine traffic cannot starve the start. An answer spent on an admission that then evicts is not
+  carried over the eviction: when the victim exits the beneficiary, asked first, waits for a fresh resolve and keeps
+  the first refusal on the freed capacity meanwhile; no other start, the victim's included, is admitted until the
+  beneficiary's wait ends, and the held starts are then asked again. A result is handed only to the admission its own wake
   triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
   ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
   re-hash that a changed file would need. A failure refuses every waiting instance.

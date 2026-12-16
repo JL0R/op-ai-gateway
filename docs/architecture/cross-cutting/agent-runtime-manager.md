@@ -435,10 +435,17 @@ package it depends on. The result is handed only to the admission its wake trigg
 only the answer of a resolve that began no earlier than its wait (`depsGen`, a generation per
 resolve): those already waiting when a resolve begins share it, a burst instance included, and one
 that begins waiting while a resolve runs is answered by the next, which the running one's answer
-requests at once. `admitAndStart` captures `waitingOnDeps` before it clears the wait flags, so a
-re-ask of an instance still waiting (a new request, a release, exit or Apply) keeps its tag; the
-wait and its tag end when the answer is taken or refuses it, when `noteWaitEnded` finds nothing
-wanting the instance up, or when a request arrives for an instance nothing wanted up before it. `startProcess`
+requests at once. A wait begins at the instance's first hold for the resolve. `admitAndStart`
+captures `waitingOnDeps` before it clears the wait flags, so a re-ask of an instance still waiting
+(a new request, a release, exit or Apply) keeps its tag. The wait and its tag end when the answer is
+taken or refuses it, or when nothing wants the instance up any more (no queued request and no pin,
+`force_running` or `min_instances` floor): `endUnwantedDependencyWaits` runs after every event the
+owner handles and in `applyConfig` before its start loop, and `noteWaitEnded` and `handleEnsure`
+end it on their own paths too. An answer spent on an admission that then evicts is not carried over
+the eviction. When the victim exits, `onProcExited` asks the beneficiaries first and keeps on the
+stopped victim's `drainedFor` those left waiting for a fresh resolve; `heldForFirstClaim` holds
+every other start, the victim's included, until those waits end, and `wakeFirstClaimHeld` asks the
+held starts again once no claim is left. `startProcess`
 then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
 anything reads the expansion. A failure of the own package refuses the waiting instances
 `not_permitted` with the opt-in refusal (no code), a failure of a dependency with

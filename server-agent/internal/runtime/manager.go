@@ -1770,7 +1770,9 @@ type specState struct {
 	// drain-stopped for -- set by admitAndStart when Admit picks this spec
 	// as an eviction victim, consumed by onProcExited, and empty for every
 	// other kind of stop (idle unload, config removal, force_stopped,
-	// shutdown).
+	// shutdown). On the stopped victim it keeps naming the beneficiaries
+	// that onProcExited's asks left waiting for their dependency resolve,
+	// until those waits end (heldForFirstClaim prunes it).
 	//
 	// It exists to give the beneficiary first refusal on the slot its own
 	// eviction just freed. Without it the victim re-admits itself first
@@ -1920,6 +1922,10 @@ type owner struct {
 	// resolve of a binary always has a higher generation).
 	depsInFlight map[string]uint64
 	depsGen      uint64
+	// firstClaimHeld is true while heldForFirstClaim may have held a start
+	// back for an eviction beneficiary's resolve; wakeFirstClaimHeld wakes
+	// them once no claim is left.
+	firstClaimHeld bool
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -2030,6 +2036,12 @@ func (o *owner) run() {
 		if o.stopped {
 			return
 		}
+		// Whatever the event changed, no dependency wait outlives the
+		// instance's being wanted up (endUnwantedDependencyWaits), and the
+		// starts a first claim held go on once it is gone
+		// (wakeFirstClaimHeld).
+		o.endUnwantedDependencyWaits()
+		o.wakeFirstClaimHeld()
 	}
 }
 
@@ -2284,6 +2296,10 @@ func (o *owner) applyConfig(cfg Config) {
 	// The protected floor: instances 1..P-1 always exist (the start loop below
 	// brings them up).
 	o.ensureProtectedFloor()
+	// A pin, force_running or min_instances slot this document withdrew ends
+	// the dependency wait of an instance nothing else wants up, before the
+	// start loop below re-asks anything (endUnwantedDependencyWaits).
+	o.endUnwantedDependencyWaits()
 
 	// Retained output follows the SPEC, so a spec the operator deleted takes
 	// its history with it: there is no row left in the portal to open a log
@@ -3679,6 +3695,12 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// off-owner re-verification of that package and its shared packages,
 	// whatever permitted the binary (heldForDependencies).
 	if o.heldForDependencies(st, specID, wasWaitingOnDeps) {
+		return
+	}
+	// The beneficiary of an eviction whose victim has exited keeps first
+	// refusal on the freed capacity while its own dependency resolve runs:
+	// no other start may take it first (heldForFirstClaim).
+	if o.heldForFirstClaim(st, specID) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that
@@ -5729,7 +5751,9 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 	// Whoever this generation was evicted FOR gets its admission attempt
 	// before this spec may re-admit itself -- see specState.drainedFor.
 	// Consumed unconditionally: the claim belongs to THIS generation's exit,
-	// and a later drain records its own beneficiaries.
+	// and a later drain records its own beneficiaries. Only the beneficiaries
+	// still waiting for their dependency resolve after being asked are put
+	// back below (heldForFirstClaim prunes the rest).
 	drainedFor := st.drainedFor
 	st.drainedFor = nil
 	// I4 fix: classify by whether THIS GENERATION ever passed a health
@@ -5842,6 +5866,11 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 			for _, id := range drainedFor {
 				o.reask(id)
 			}
+			// A beneficiary those asks left waiting for its dependency
+			// resolve keeps its first refusal until that resolve answers:
+			// the claim stays recorded on this stopped victim, and every
+			// other start is held meanwhile (heldForFirstClaim).
+			st.drainedFor = drainedFor
 			// For a burst instance with nobody waiting this is also where it
 			// is retired (admitAndStart's deferred retireIfSpent).
 			o.admitAndStart(st.spec.ID)
