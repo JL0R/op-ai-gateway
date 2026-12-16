@@ -86,7 +86,9 @@ func (l *Ledger) VerifyContent(ctx context.Context, jobID string, progress func(
 		return ContentVerdict{}, nil
 	}
 	if progress == nil {
-		progress = func(int64) {}
+		progress = func(int64) {
+			// No caller listens: progress reports are dropped.
+		}
 	}
 	var v ContentVerdict
 	var err error

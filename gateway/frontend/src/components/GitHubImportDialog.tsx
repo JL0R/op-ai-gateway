@@ -91,8 +91,10 @@ async function pollListing(
   signal: AbortSignal,
 ): Promise<GitHubListing | 'timeout' | null> {
   let current = await api.requestGitHubListing(serverId, { repo });
-  for (let polls = 0; current.state === 'pending'; polls++) {
+  let polls = 0;
+  while (current.state === 'pending') {
     if (polls >= GITHUB_POLL_MAX) return 'timeout';
+    polls++;
     await wait(GITHUB_POLL_MS, signal);
     if (signal.aborted) return null;
     current = await api.getGitHubListing(serverId, current.request_id);

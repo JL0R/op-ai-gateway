@@ -779,7 +779,7 @@ func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, sr
 		res.ErrorCode = verdict.Reason
 		return res, nil
 	}
-	links, depJobs, code, err := s.dependencyJobs(ctx, principal, src, dst, view, ref.Target, deps, active)
+	links, depJobs, code, err := s.dependencyJobs(ctx, depRoute{principal, src, dst, view, ref.Target}, deps, active)
 	if err != nil || code != "" {
 		// The dependency jobs queued so far are kept and released.
 		s.copyFailure(&res, code, err, fail)
@@ -850,6 +850,15 @@ func (s *Service) copyDependencies(ctx context.Context, pkg copyPackage) ([]copy
 	return out, nil
 }
 
+// depRoute is where dependencyJobs copies to: who asks, the source and target
+// servers, the target's view and the target location.
+type depRoute struct {
+	principal auth.Token
+	src, dst  routing.AIServer
+	view      copyTargetView
+	target    string
+}
+
 // dependencyJobs makes sure every dependency is on its way to the target: one
 // already installed there (same key and digest) needs nothing, one being
 // copied is waited for, any other gets a copy job of its own, marked
@@ -857,13 +866,13 @@ func (s *Service) copyDependencies(ctx context.Context, pkg copyPackage) ([]copy
 // dependant). It returns the links for the dependant's job and the jobs it
 // created (also when it stops early). A dependency the target cannot take
 // refuses the dependant with that dependency's reason code.
-func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src, dst routing.AIServer, view copyTargetView, target string, deps []copyPackage, active []routing.StorageJob) (copyLinks, []routing.StorageJob, string, error) {
+func (s *Service) dependencyJobs(ctx context.Context, rt depRoute, deps []copyPackage, active []routing.StorageJob) (copyLinks, []routing.StorageJob, string, error) {
 	var links copyLinks
 	var created []routing.StorageJob
 	for _, dep := range deps {
 		links.ids = append(links.ids, dep.ID)
 		links.refs = append(links.refs, dependencyRef(dep.StoragePackage))
-		link, err := s.linkDependency(ctx, principal, src, dst, view, target, dep, active)
+		link, err := s.linkDependency(ctx, rt, dep, active)
 		if link.created {
 			created = append(created, link.job)
 		}
@@ -892,7 +901,8 @@ type dependencyLink struct {
 // a delete of one of its dependants is active there: the agent removes it
 // with its last dependant, so the dependant gets a copy job for it (which
 // the agent reports done at once when the package is still installed).
-func (s *Service) linkDependency(ctx context.Context, principal auth.Token, src, dst routing.AIServer, view copyTargetView, target string, dep copyPackage, active []routing.StorageJob) (dependencyLink, error) {
+func (s *Service) linkDependency(ctx context.Context, rt depRoute, dep copyPackage, active []routing.StorageJob) (dependencyLink, error) {
+	principal, src, dst, view, target := rt.principal, rt.src, rt.dst, rt.view, rt.target
 	verdict, err := s.copyVerdict(ctx, src, dst, view, target, dep, active)
 	if err != nil {
 		return dependencyLink{}, err
@@ -1163,7 +1173,7 @@ func (s *Service) withdrawnFeatureVerdict(dstID string, job routing.StorageJob, 
 func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d copyDelivery, code, msg string, sourceSide bool, err error) {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return d, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable", false, nil
+		return d, StorageErrSnapshotInvalid, msgSnapshotUnreadable, false, nil
 	}
 	if job.ExpiresAt == nil {
 		return d, CopyErrGrantExpired, "the copy has no expiry", false, nil
@@ -1463,7 +1473,7 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return "the job's package snapshot is unreadable"
+		return msgSnapshotUnreadable
 	}
 	if res == nil {
 		return "the target reported no result"

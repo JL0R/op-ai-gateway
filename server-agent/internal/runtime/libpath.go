@@ -217,7 +217,9 @@ type cmdDependenciesResolved struct {
 	err  error
 }
 
-func (cmdDependenciesResolved) isCommand() {}
+func (cmdDependenciesResolved) isCommand() {
+	// Marker method: it only makes the type a command.
+}
 
 // dependencyResult is a successful resolve handed to the instances that
 // waited for it (specState.depsReady), for the one admission its answer
@@ -525,7 +527,9 @@ const firstClaimSlack = 5 * time.Millisecond
 // cmdFirstClaimBound is the first-claim timer's wake (armFirstClaimTimer).
 type cmdFirstClaimBound struct{}
 
-func (cmdFirstClaimBound) isCommand() {}
+func (cmdFirstClaimBound) isCommand() {
+	// Marker method: it only makes the type a command.
+}
 
 // refuseDependencyWaiters is handleDependenciesResolved's failure path:
 // every instance waits selects stops waiting, and each one still wanted up

@@ -69,7 +69,7 @@ func (s *Server) validateGitHubImport(j *importJob, g transfer.GitHubImport) *jo
 	}
 	rootName, pkgDir, err := packageDir(pkgfmt.KindBinary, "", g.Name, g.Version, g.Variant)
 	if err != nil {
-		return ghInvalid("invalid package coordinates")
+		return ghInvalid(msgInvalidCoordinates)
 	}
 	root, dir := s.rootFor(rootName)
 	if root == nil {
@@ -133,11 +133,11 @@ func ghArchiveRel(g transfer.GitHubImport, format string) (string, *jobFailure) 
 	}
 	full, err := archiveRel(g.Name, g.Version, g.Variant, g.Platform, pkgfmt.ArchiveExt(format))
 	if err != nil {
-		return "", ghInvalid("invalid package coordinates")
+		return "", ghInvalid(msgInvalidCoordinates)
 	}
 	rel := strings.TrimPrefix(full, rootBinaries+"/"+g.Name+"/")
 	if !validBinaryArchiveRel(g.Version, format, rel) {
-		return "", ghInvalid("invalid package coordinates")
+		return "", ghInvalid(msgInvalidCoordinates)
 	}
 	return rel, nil
 }
@@ -178,3 +178,7 @@ func (s *Server) runGitHubList(ctx context.Context, req transfer.GitHubList) tra
 func (s *Server) applyGitHubListsLocked(reqs []transfer.GitHubList) {
 	applyListsLocked(s, s.ghLists, reqs, func(r transfer.GitHubList) string { return r.ID }, s.runGitHubList)
 }
+
+// msgInvalidCoordinates is the refusal message for a package whose owner,
+// name or version does not parse.
+const msgInvalidCoordinates = "invalid package coordinates"

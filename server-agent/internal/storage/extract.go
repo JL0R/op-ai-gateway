@@ -510,7 +510,7 @@ func (s *Server) verifyExistingShared(p *extractPlan) *jobFailure {
 func (s *Server) hashMatches(p *extractPlan, rel, sum, msg string) *jobFailure {
 	got, err := hashFile(s.ctx, p.root, rel, sha256.New())
 	if s.ctx.Err() != nil {
-		return &jobFailure{errAborted.code, "the extract was stopped"}
+		return &jobFailure{errAborted.code, msgExtractStopped}
 	}
 	if err != nil || got != sum {
 		return extractFail(msg)
@@ -534,7 +534,7 @@ func (s *Server) prepareBinaryExtract(p *extractPlan) *jobFailure {
 			return f
 		}
 		if s.ctx.Err() != nil {
-			return &jobFailure{errAborted.code, "the extract was stopped"}
+			return &jobFailure{errAborted.code, msgExtractStopped}
 		}
 	}
 	if !p.x.Existing {
@@ -549,7 +549,7 @@ func (s *Server) prepareBinaryExtract(p *extractPlan) *jobFailure {
 // SHA-256 (blobStore.VerifyBlob) for the commit, which places them under the
 // install lock (see finalizePackage).
 func (s *Server) verifyExtractBlobs(p *extractPlan) *jobFailure {
-	stopped := &jobFailure{errAborted.code, "the extract was stopped"}
+	stopped := &jobFailure{errAborted.code, msgExtractStopped}
 	p.stagedVerified = make([]os.FileInfo, len(p.staged))
 	for i, staged := range p.staged {
 		v, err := p.blobs.VerifyBlob(staged, p.originals[i].New.Files[0].SHA256)
@@ -1342,3 +1342,7 @@ func (s *Server) extractReportsLocked() []transfer.JobReport {
 	}
 	return out
 }
+
+// msgExtractStopped is the failure message of an extract stopped by a server
+// close or an abort.
+const msgExtractStopped = "the extract was stopped"

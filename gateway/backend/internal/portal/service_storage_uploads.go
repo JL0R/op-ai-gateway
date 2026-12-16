@@ -994,7 +994,7 @@ func (s *Service) removeRejectedIngestLocked(ctx context.Context, job routing.St
 func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return "the job's package snapshot is unreadable"
+		return msgSnapshotUnreadable
 	}
 	if res == nil {
 		return "the agent reported no files"

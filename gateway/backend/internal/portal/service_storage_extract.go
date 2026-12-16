@@ -608,7 +608,7 @@ func fillExtractJob(job *routing.StorageJob, shared routing.StoragePackage, in e
 func (s *Service) addExtractSectionJob(ctx context.Context, sec *AgentStorageSectionDTO, job routing.StorageJob) error {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok || len(snap.ExtractPackages) == 0 {
-		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: msgSnapshotUnreadable}
 		return s.dispatchStorageOutcome(ctx, job, out)
 	}
 	if s.featureWithdrawn(job.SourceServerID, AgentFeatureStorageContentStore) {
@@ -673,7 +673,7 @@ func (s *Service) settleExtractLocked(ctx context.Context, job routing.StorageJo
 	}
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		*out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		*out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: msgSnapshotUnreadable}
 		return nil
 	}
 	if out.State == routing.StorageJobDone {

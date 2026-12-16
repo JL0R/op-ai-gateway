@@ -689,7 +689,7 @@ func (s *Service) queuedJobDependenciesReady(ctx context.Context, j routing.Stor
 func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
 	snap, ok := parseStorageSnapshot(j)
 	if !ok {
-		return false, s.failQueuedCopy(ctx, j, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		return false, s.failQueuedCopy(ctx, j, StorageErrSnapshotInvalid, msgSnapshotUnreadable)
 	}
 	if len(snap.DependencyJobs) == 0 {
 		return true, nil

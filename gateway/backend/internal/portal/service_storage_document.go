@@ -981,7 +981,7 @@ func (s *Service) addIngestSectionJob(ctx context.Context, sec *AgentStorageSect
 		// Snapshots are immutable, so this job was never deliverable:
 		// fail it rather than leave it running, and keep deriving.
 		slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
-		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: msgSnapshotUnreadable}
 		return s.dispatchStorageOutcome(ctx, job, out)
 	}
 	if job.Kind != routing.StorageJobUpload {
@@ -1449,7 +1449,7 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 // the job passes.
 func (s *Service) sweepRunningVerdict(ctx context.Context, job routing.StorageJob, now time.Time) (out storageOutcome, ok, done bool) {
 	if isInstalledJobKind(job.Kind) && installedJobIDOf(job) == "" {
-		out, ok = sweepFail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		out, ok = sweepFail(StorageErrSnapshotInvalid, msgSnapshotUnreadable)
 		return out, ok, true
 	}
 	if job.Kind != routing.StorageJobCopy {
@@ -1832,3 +1832,7 @@ type StorageJobProgressDTO struct {
 	// the agent's report); absent otherwise.
 	ResetAt *time.Time `json:"reset_at,omitempty"`
 }
+
+// msgSnapshotUnreadable is the error message of a job whose package snapshot
+// cannot be parsed (StorageErrSnapshotInvalid).
+const msgSnapshotUnreadable = "the job's package snapshot is unreadable"

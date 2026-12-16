@@ -1373,7 +1373,7 @@ func githubImportRecords(principal auth.Token, serverID string, origin ghImportO
 func (s *Service) githubImportDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
 	snap, ok := parseStorageSnapshot(j)
 	if !ok {
-		return false, s.failQueuedIngestLocked(ctx, j, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		return false, s.failQueuedIngestLocked(ctx, j, StorageErrSnapshotInvalid, msgSnapshotUnreadable)
 	}
 	waiting, failed, err := s.dependencyJobsState(ctx, snap.DependencyJobs)
 	if err != nil || waiting {
@@ -1394,7 +1394,7 @@ func (s *Service) githubImportDependenciesReady(ctx context.Context, j routing.S
 func (s *Service) recordGitHubImportStart(ctx context.Context, j routing.StorageJob) (bool, error) {
 	snap, ok := parseStorageSnapshot(j)
 	if !ok {
-		return false, s.failQueuedIngestLocked(ctx, j, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+		return false, s.failQueuedIngestLocked(ctx, j, StorageErrSnapshotInvalid, msgSnapshotUnreadable)
 	}
 	if len(snap.Dependencies) == 0 {
 		return true, nil
@@ -1492,7 +1492,7 @@ func (s *Service) failQueuedIngestLocked(ctx context.Context, j routing.StorageJ
 func (s *Service) addGitHubImportSectionJob(ctx context.Context, sec *AgentStorageSectionDTO, job routing.StorageJob) error {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok || len(snap.Files) != 1 {
-		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: msgSnapshotUnreadable}
 		return s.dispatchStorageOutcome(ctx, job, out)
 	}
 	// featureWithdrawn, not the strict agentHas the list requests use: a

@@ -588,7 +588,7 @@ func TestDependencyQueuedByAnotherRequestIsLinked(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := f.target()
-	links, created, code, err := svc.dependencyJobs(ctx, f.owner, f.server(), dst, svc.copyTargetView(ctx, dst), "native", deps, nil)
+	links, created, code, err := svc.dependencyJobs(ctx, depRoute{f.owner, f.server(), dst, svc.copyTargetView(ctx, dst), "native"}, deps, nil)
 	if err != nil || code != "" || len(created) != 0 || len(links.jobs) != 1 {
 		t.Fatalf("links = %+v created = %+v code = %q err = %v", links, created, code, err)
 	}
