@@ -1547,6 +1547,19 @@ type specState struct {
 	verifiedOK    bool
 	verifyRetried bool
 
+	// waitingOnDeps is true while this native instance is held back because
+	// its binary's shared libraries have no fresh resolve (heldForDependencies):
+	// the resolve, which re-verifies every shared package the binary depends
+	// on, runs off the owner (requestDependencies), and its answer re-asks
+	// exactly these instances or, if it failed, refuses them
+	// (handleDependenciesResolved). admitAndStart rewrites it on every
+	// verdict, like waitingOnVerify.
+	waitingOnDeps bool
+	// libDirs are the shared library directories the start decided by this
+	// admission injects (heldForDependencies sets them on every pass, nil for
+	// none; startProcess reads them in the same turn).
+	libDirs []string
+
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
 	// verdict -- and 0 once a later ask only held it back behind a lower
@@ -1888,6 +1901,12 @@ type owner struct {
 	// whose off-owner verification is running, so a burst of starts verifies
 	// each once (requestInstalledVerify).
 	installedVerifyInFlight map[string]bool
+	// depsInFlight names the binaries whose off-owner dependency resolve is
+	// running (requestDependencies), so a burst of starts resolves each once;
+	// depsResolved keeps each binary's last successful resolve, used while
+	// it is at most installedVerifyFreshness old (heldForDependencies).
+	depsInFlight map[string]bool
+	depsResolved map[string]dependencyResult
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -2037,6 +2056,8 @@ func (o *owner) handle(cmd command) {
 		o.handleWSLUIDResolved(c)
 	case cmdInstalledVerified:
 		o.handleInstalledVerified(c)
+	case cmdDependenciesResolved:
+		o.handleDependenciesResolved(c)
 	case cmdStatus:
 		c.reply <- o.snapshotStatus()
 	case cmdLoadedModels:
@@ -3585,6 +3606,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	st.waitingOnSibling = false
 	st.waitingOnWSLUID = false
 	st.waitingOnVerify = false
+	st.waitingOnDeps = false
 	// The claimed member blocking this admission is decided afresh on every ask
 	// and recorded once, on the way out, so a wait that stays blocked by the
 	// same member does not ring the transitions doorbell on every re-ask.
@@ -3629,6 +3651,12 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	st.verifyRetried = false
 	if err != nil {
 		o.setNotPermitted(st, err.Error())
+		return
+	}
+	// A native start of a binary whose package depends on shared packages
+	// waits for their off-owner re-verification, whatever permitted the
+	// binary (heldForDependencies).
+	if o.heldForDependencies(st, specID) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that
@@ -5066,6 +5094,10 @@ func (o *owner) startProcess(st *specState) {
 		o.refuseExpansion(st, err)
 		return
 	}
+	// The verified shared library dirs of this admission, before anything
+	// reads ex: the exec, the reported command and the log masker all see
+	// the environment that runs.
+	ex = injectStartLibraryDirs(ex, spec, st.libDirs)
 
 	// Provision the spec's config files BEFORE anything is exec'd: the child
 	// reads them at startup, so they must already exist, complete, with the real

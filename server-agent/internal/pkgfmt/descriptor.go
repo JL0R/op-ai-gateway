@@ -16,6 +16,7 @@ const DescriptorName = "op-package.json"
 const (
 	maxDescriptorBytes = 64 << 10
 	maxEntrypoints     = 16
+	maxLibraryDirs     = 16
 )
 
 // CodeDescriptorInvalid refuses a malformed or inconsistent op-package.json.
@@ -27,6 +28,12 @@ type Descriptor struct {
 	InstallScript string   `json:"install_script,omitempty"`
 	Entrypoints   []string `json:"entrypoints,omitempty"`
 	Network       bool     `json:"network,omitempty"`
+	// LibraryDirs are directories below the package root (each a
+	// ValidRelPath, at most maxLibraryDirs, distinct) that hold shared
+	// libraries. Only a shared package's list is read: a dependant starts
+	// with the shared package's root and these directories on its library
+	// search path (PATH, LD_LIBRARY_PATH or DYLD_LIBRARY_PATH).
+	LibraryDirs []string `json:"library_dirs,omitempty"`
 }
 
 func descriptorErr(detail string) error {
@@ -75,7 +82,30 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 			return Descriptor{}, descriptorErr("entrypoint is not a valid relative path")
 		}
 	}
+	if err := checkLibraryDirs(d.LibraryDirs); err != nil {
+		return Descriptor{}, err
+	}
 	return d, nil
+}
+
+// checkLibraryDirs checks the shape of library_dirs: at most
+// maxLibraryDirs distinct ValidRelPath entries (no dot segment, no
+// separator character of any library path list).
+func checkLibraryDirs(dirs []string) error {
+	if len(dirs) > maxLibraryDirs {
+		return descriptorErr("too many library_dirs")
+	}
+	seen := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		if !ValidRelPath(d) {
+			return descriptorErr("library_dirs entry is not a valid relative path")
+		}
+		if _, dup := seen[d]; dup {
+			return descriptorErr("library_dirs lists a directory twice")
+		}
+		seen[d] = struct{}{}
+	}
+	return nil
 }
 
 // ValidDescriptorPath reports whether p is acceptable as a descriptor's
@@ -96,7 +126,9 @@ func validDescriptorPath(p string) bool {
 
 // CheckAgainst checks the descriptor against the archive's entries: the
 // install script must be a regular file; without a script every entry point
-// must be an executable file (for windows, a .exe file counts as executable).
+// must be an executable file (for windows, a .exe file counts as executable)
+// and every library dir a directory of the archive (an explicit directory
+// entry or the parent of an entry). A script may create its library dirs.
 func (d Descriptor) CheckAgainst(entries []Entry) error {
 	byPath := make(map[string]Entry, len(entries))
 	for _, e := range entries {
@@ -113,7 +145,27 @@ func (d Descriptor) CheckAgainst(entries []Entry) error {
 			return descriptorErr("entrypoint is not an executable file of the archive")
 		}
 	}
+	for _, dir := range d.LibraryDirs {
+		if !archiveHasDir(entries, byPath, dir) {
+			return descriptorErr("library_dirs entry is not a directory of the archive")
+		}
+	}
 	return nil
+}
+
+// archiveHasDir reports whether dir is a directory of the archive: an
+// explicit directory entry, or a prefix of an entry's path.
+func archiveHasDir(entries []Entry, byPath map[string]Entry, dir string) bool {
+	if e, ok := byPath[dir]; ok {
+		return e.Dir
+	}
+	prefix := dir + "/"
+	for _, e := range entries {
+		if strings.HasPrefix(e.Path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // HostPlatform maps GOOS/GOARCH to a descriptor platform, "" when unknown.

@@ -480,6 +480,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'runtime.cluster_not_ready': 'errorRuntimeClusterNotReady',
   'runtime.instance_busy': 'errorRuntimeInstanceBusy',
   'runtime.cache_purge_failed': 'errorRuntimeCachePurgeFailed',
+  'runtime.dependency_mismatch': 'errorRuntimeDependencyMismatch',
   'limit.validation_failed': 'errorLimitValidationFailed',
   'limit.user_not_found': 'errorLimitUserNotFound',
   'group.not_found': 'errorGroupNotFound',

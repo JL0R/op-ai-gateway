@@ -1360,6 +1360,8 @@ const clusterWireCodes = [
   'runtime.cluster_not_ready',
   'runtime.instance_busy',
   'runtime.cache_purge_failed',
+  // A shared package of an installed binary missing or changed at start.
+  'runtime.dependency_mismatch',
   // System settings.
   'settings.netbird_direct_cluster_exists',
 ] as const;

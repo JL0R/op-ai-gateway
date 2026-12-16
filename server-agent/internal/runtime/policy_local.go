@@ -425,6 +425,14 @@ type LocalPolicy struct {
 	// verification on a cache miss) and asks Permit again
 	// (requestInstalledVerify).
 	InstalledBinaries InstalledBinaryVerifier
+	// Dependencies, when non-nil, resolves the shared library directories of
+	// every native start's binary (DependencyResolver): the install ledger,
+	// wired in main whenever it opened, independent of
+	// runtime_allow_installed_binaries -- an exact allowlist entry that points
+	// into an installed package gets its shared libraries too. nil (the
+	// default, and never a typed-nil interface) starts every binary with its
+	// environment as before. Same operator-only provenance as the allowlists.
+	Dependencies DependencyResolver
 	// now is Permit's clock for installedVerifyFreshness; nil is time.Now.
 	// Tests set it.
 	now func() time.Time
@@ -504,6 +512,25 @@ type InstalledBinaryVerifier interface {
 	CheckInstalledEntrypoint(path string) (installed bool, verifiedAt time.Time, err error)
 	VerifyInstalledWSL(distro, path string) (installed bool, err error)
 	CheckInstalledWSLWarm(distro, path string) (installed bool, verifiedAt time.Time, err error)
+}
+
+// DependencyResolver answers, for the binary a native start is about to
+// exec, the shared library directories to put on its library search path
+// (PATH on Windows, LD_LIBRARY_PATH on Linux, DYLD_LIBRARY_PATH on macOS;
+// injectLibraryDirs). It is implemented by *install.Ledger (wired in main;
+// this package does not import install).
+//
+// LibraryDirs returns nil, nil when binary is no file of an installed
+// package with dependencies: the start keeps its environment. Otherwise it
+// re-verifies every shared package the binary's package depends on against
+// the ledger and returns their directories (absolute, clean, below the
+// install directories' .shared tree), or an error when one is missing or
+// changed; the error may carry a failure class through a ReasonClass()
+// string method and never holds a path the runtime would show. A resolve
+// may hash whole packages, so the manager calls it off its event loop only
+// (requestDependencies), and it must be safe for concurrent use.
+type DependencyResolver interface {
+	LibraryDirs(binary string) ([]string, error)
 }
 
 // isVerificationCold reports whether err is the verifier's cold answer.

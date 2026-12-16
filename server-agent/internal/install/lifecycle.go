@@ -42,6 +42,10 @@ const (
 	// CodeDependenciesUnsupported: a shared package, or a copy with
 	// dependencies, into a WSL target (the gateway never sends one).
 	CodeDependenciesUnsupported = "install.dependencies_unsupported"
+	// CodeDependencyMismatch: a shared package the started binary's package
+	// depends on is not installed any more, or failed its re-verification
+	// (Ledger.LibraryDirs); the runtime refuses the start with it.
+	CodeDependencyMismatch = "runtime.dependency_mismatch"
 )
 
 // jobState is one copy job of the current document on this installer. Its

@@ -343,3 +343,21 @@ func TestPermitInstalledBinaryWorkDirRules(t *testing.T) {
 	replaceFile(t, e.lib, []byte("libggml-EVIL!"))
 	mustRefuseInstalled(t, e, permitAfterWindow(p, runtimectl.Spec{Binary: e.exe, WorkDir: e.pkg}), "file changed")
 }
+
+// TestDependencyResolverWiring: main wires the ledger as the dependency
+// resolver whenever it opened -- the installed-binary opt-in plays no part
+// -- and an untyped nil without one; through the wiring, a file of a package
+// with no dependencies resolves to nothing.
+func TestDependencyResolverWiring(t *testing.T) {
+	e := newInstalledEnv(t)
+	r := dependencyResolver(e.ledger)
+	if r == nil {
+		t.Fatal("an opened ledger is not wired as the dependency resolver")
+	}
+	if dirs, err := r.LibraryDirs(e.exe); dirs != nil || err != nil {
+		t.Fatalf("LibraryDirs of a package without dependencies = %v, %v; want nil, nil", dirs, err)
+	}
+	if r := dependencyResolver(nil); r != nil {
+		t.Fatalf("no ledger: a typed-nil resolver (%T)", r)
+	}
+}

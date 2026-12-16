@@ -1752,6 +1752,40 @@ the background re-verification, not by this start. The waiting instance's admiss
 running, so a request that triggers a slow first full verification of a large cold package can
 time out; the next one finds the cache warm.
 
+**Shared libraries of a dependant** ([ADR-153](../09-architecture-decisions.md#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
+The scope is **any start of a ledger file**, however the binary was permitted: the local policy
+gets the ledger as its dependency resolver whenever the ledger opened, with or without the opt-in,
+so an exact `runtime_allowed_binaries` entry that points into an installed package is covered as
+well. Before every native start the runtime asks `Ledger.LibraryDirs` for the binary. A binary
+that lies inside the directory of a committed native binary record with dependencies
+([§7.1](#71-shared-packages)) is resolved; any other (not inside a record, a record without
+dependencies, a record being deleted, a WSL spec, which never gets shared packages) starts with its
+environment unchanged. For each dependency the committed native shared record that satisfies it
+(same key and digest, not being deleted) is verified exactly like a started package above (real
+directories, no unlisted entry, every file's size and SHA-256 through the same hash cache, a
+snapshot package against its snapshot), and its directories are collected: the shared package's
+root, then each of its descriptor's `library_dirs` ([§20.1](#201-what-the-descriptor-limits)),
+which must be a real directory below the root (no symlinked component). Every directory is
+absolute, clean and strictly below `<install_binaries_dir>/.shared/`; the runtime additionally
+refuses one that is not absolute and clean or contains the list separator. The directories are
+prepended to `PATH` on Windows (the key matched case-insensitively, its spelling kept),
+`LD_LIBRARY_PATH` on Linux and `DYLD_LIBRARY_PATH` on macOS, the existing value (the agent's, or the
+spec's own `LD_LIBRARY_PATH`) kept after them, a directory already present not added again and no
+trailing separator after an empty value. The reported command and the log masking see the
+injected environment; the agent logs the injected directories, never the variable's value. A
+dependency that is missing, being deleted or fails verification refuses the start `not_permitted`
+with code `runtime.dependency_mismatch` and `runtime: a shared package the binary depends on failed
+verification (runtime.dependency_mismatch): <class>` (the classes above, never a path). The resolve
+runs off the event loop like the installed-binary check (one goroutine per binary, the instance
+waiting before admission, a burst instance refused with no capacity), and a successful resolve lets
+starts of that binary go for 30 s after it ended. Cost: on a warm cache a `stat` per file and a
+directory read per directory of each shared package, on a cold one their bytes; the prewarm keeps
+shared packages hot, also those whose descriptor declares no entry points. A dependant's own package
+is verified as above only on the opt-in path; under an exact allowlist entry that entry is the
+operator's trust, as before. Windows searches `PATH` after the application and system directories,
+so a same-named DLL there still loads first; macOS drops `DYLD_LIBRARY_PATH` when the entry point is
+a script run through a protected system interpreter.
+
 **What verification does not defend against: other writers of the install directory.** The
 check before every start sees the disk as it is at that moment. A local account that can write
 into the install binaries directory could replace a verified file after the check and before the
@@ -1979,6 +2013,15 @@ serves display and copy-target matching only. The agent checks the platform only
 package; a script-less package's platform is matched by the gateway ([§16.1](#161-creating-copies)).
 `network` is informational: the portal shows it, nothing enforces it, and a script may use the
 network.
+
+`library_dirs` lists up to 16 distinct relative directories (each a safe relative path: 1 to 8
+segments of `[A-Za-z0-9._-]`, no leading dot) that hold a package's shared libraries. Without a
+script each must be a directory of the archive (an explicit entry or the parent of one); a script
+may create it. The agent reads it only from a **shared** package's record: a dependant starts with
+the shared package's root and these directories on its library search path
+([§18](#18-installed-binaries-the-local-opt-in)), and a listed directory that is missing or not a
+real directory at start refuses that start (`runtime.dependency_mismatch`). The gateway's copy of
+the shape rules accepts the field too.
 
 ### 20.2 The scripted install, natively
 
@@ -2360,6 +2403,7 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `install.dependency_pending` | `error_code` of a `queued` copy report (target), never a failure | A shared package the copy depends on is not installed yet; the copy starts once it is ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on was deleted while it ran; checked under the install lock right before the record is begun, nothing is installed ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | `install.dependencies_unsupported` | job error (target, WSL copy) | A shared package or a dependant into a WSL target, which the gateway already refuses with `copy.dependencies_unsupported` ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `runtime.dependency_mismatch` | runtime status `last_error.code` (agent), `not_permitted` | A shared package the started binary's package depends on is not installed, is being deleted, or failed its re-verification at start; the message names the failure class, never a path ([§18](#18-installed-binaries-the-local-opt-in)) |
 | `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.scripts_not_allowed`, `install.platform_mismatch`, `install.script_root_refused` | job error (target, copy) | The script opt-in is off (or scripts never run here, natively on Windows); the descriptor's platform is not the target's; the agent runs as uid 0, or `runtime_wsl_user` is refused ([§20.2](#202-the-scripted-install-natively)) |
 | `install.script_failed`, `install.script_timeout`, `install.script_interrupted`, `install.entrypoint_missing`, `install.snapshot_too_large` | job error (target, copy) | The script failed to start, exited non-zero or left a special file; it ran past `install_script_timeout`; the agent crashed while it ran; an entry point is not an executable regular file of the result; more than 200,000 entries |

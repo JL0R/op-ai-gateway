@@ -169,3 +169,66 @@ func TestInspectCapturesDescriptor(t *testing.T) {
 		})
 	}
 }
+
+// TestParseDescriptorLibraryDirs: library_dirs lists at most
+// maxLibraryDirs distinct relative directories, each a ValidRelPath.
+func TestParseDescriptorLibraryDirs(t *testing.T) {
+	d, err := ParseDescriptor([]byte(`{"platform":"windows-x86_64","library_dirs":["bin","lib/x64"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"bin", "lib/x64"}; !reflect.DeepEqual(d.LibraryDirs, want) {
+		t.Fatalf("LibraryDirs = %v, want %v", d.LibraryDirs, want)
+	}
+	dirs := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = `"d` + strings.Repeat("x", i+1) + `"`
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	for name, body := range map[string]string{
+		"dotdot":         `{"platform":"linux-x86_64","library_dirs":["../lib"]}`,
+		"absolute":       `{"platform":"linux-x86_64","library_dirs":["/lib"]}`,
+		"dot":            `{"platform":"linux-x86_64","library_dirs":["."]}`,
+		"empty":          `{"platform":"linux-x86_64","library_dirs":[""]}`,
+		"hidden segment": `{"platform":"linux-x86_64","library_dirs":["lib/.hidden"]}`,
+		"backslash":      `{"platform":"windows-x86_64","library_dirs":["lib\\x64"]}`,
+		"separator":      `{"platform":"linux-x86_64","library_dirs":["a:b"]}`,
+		"trailing slash": `{"platform":"linux-x86_64","library_dirs":["lib/"]}`,
+		"duplicate":      `{"platform":"linux-x86_64","library_dirs":["lib","lib"]}`,
+		"17 dirs":        `{"platform":"linux-x86_64","library_dirs":` + dirs(17) + `}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseDescriptor([]byte(body))
+			wantCode(t, err, CodeDescriptorInvalid)
+		})
+	}
+	if _, err := ParseDescriptor([]byte(`{"platform":"linux-x86_64","library_dirs":` + dirs(16) + `}`)); err != nil {
+		t.Fatalf("16 library dirs: %v", err)
+	}
+}
+
+// TestDescriptorCheckAgainstLibraryDirs: without a script each library dir
+// must be a directory of the archive (an explicit entry or the parent of
+// one); a script may create it.
+func TestDescriptorCheckAgainstLibraryDirs(t *testing.T) {
+	entries := []Entry{
+		{Path: "install.sh"},
+		{Path: "bin", Dir: true},
+		{Path: "lib/x64/cudart64_12.dll"},
+		{Path: "readme.txt"},
+	}
+	for _, dir := range []string{"bin", "lib", "lib/x64"} {
+		if err := (Descriptor{Platform: PlatformWindowsX8664, LibraryDirs: []string{dir}}).CheckAgainst(entries); err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+	}
+	for _, dir := range []string{"missing", "readme.txt", "lib/x6", "lib/x64/cudart64_12.dll"} {
+		wantCode(t, Descriptor{Platform: PlatformWindowsX8664, LibraryDirs: []string{dir}}.CheckAgainst(entries), CodeDescriptorInvalid)
+	}
+	scripted := Descriptor{Platform: PlatformLinuxX8664, InstallScript: "install.sh", Entrypoints: []string{"x"}, LibraryDirs: []string{"made/by/script"}}
+	if err := scripted.CheckAgainst(entries); err != nil {
+		t.Fatalf("scripted: %v", err)
+	}
+}

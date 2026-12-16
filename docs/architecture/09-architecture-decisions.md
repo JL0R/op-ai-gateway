@@ -15662,6 +15662,12 @@ instead of the archive file list, and its deletion follows the snapshot. "Before
 now means "on an off-loop result no older than 30 s plus the entry-point check in the start's
 own turn"; the rest of the decision stands.
 
+**Amended by [ADR-153](#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)
+(shared packages).** "The whole package" now includes every shared package the started binary's package depends on:
+before any start of a ledger file, however the binary was permitted, each is re-verified with the same checks and
+hash cache and its directories are put on the library search path; a missing or changed one refuses the start with
+`runtime.dependency_mismatch`.
+
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
@@ -17285,3 +17291,63 @@ and a copy target verifies every SHA-256, so such a change fails a copy instead 
 pass has finished, older packages keep their own copies.
 → [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog),
 [Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-153 — Dependants start with their shared libraries on the library path, re-verified like the binary
+
+**Context:** A shared package (a CUDA runtime, installed once below `<install_binaries_dir>/.shared/`) is useless
+unless the binary that depends on it loads its libraries: a llama.cpp CUDA build looks for `cudart64_12.dll` in its
+application directory, the system directories and `PATH` on Windows, and through `RUNPATH` and `LD_LIBRARY_PATH` on
+Linux. ADR-137 verifies the binary's own package before every start, but a library loaded from elsewhere runs
+unverified, and a dependant whose shared package was changed or removed would load whatever the host's search path
+finds instead.
+
+**Decision:**
+
+- **Scope: any start of a ledger file.** Before every native start the runtime asks the install ledger
+  (`runtime.DependencyResolver`, wired whenever the ledger opened, independent of
+  `runtime_allow_installed_binaries`) for the binary's library directories. A binary that lies inside the directory of
+  a committed native binary record with dependencies gets them; any other binary (not installed, no dependencies, a
+  record being deleted) gets nothing and starts with its environment as before. An exact `runtime_allowed_binaries`
+  entry that points into an installed package is covered like the opt-in path. WSL specs are never resolved: WSL
+  targets get no shared packages.
+- **Re-verified like the binary.** For each dependency, the committed native shared record that satisfies it is
+  checked exactly as ADR-137 checks a started package: every directory down to it real, no unlisted entry, every
+  file of the recorded size and SHA-256 (a snapshot package against its snapshot), through the same hash cache keyed
+  by file identity, size, mtime and, on Linux and macOS, ctime. The prewarm goroutine keeps shared packages hot, also
+  those whose descriptor declares no entry points. A dependency that is missing, being deleted, changed or not
+  shaped as below refuses the start `not_permitted` with `runtime.dependency_mismatch` and the failure class, never a
+  path.
+- **What is injected.** The shared package's root, then each directory its descriptor lists in `library_dirs`
+  (relative, at most 16, each a real directory below the root, no symlinked component), every one absolute, clean and
+  strictly below `<install_binaries_dir>/.shared/`; the runtime refuses a directory that is not absolute and clean or
+  holds the list separator. They are prepended to `PATH` (Windows, key matched case-insensitively and its spelling
+  kept), `LD_LIBRARY_PATH` (Linux) or `DYLD_LIBRARY_PATH` (macOS), the existing value kept after them, a directory
+  already present not added twice. The start's reported command and log masking see the injected environment; the
+  directories are logged, never the variable's value.
+- **Off the event loop.** The resolve may hash whole shared packages, so it runs on a goroutine, one per binary
+  however many instances wait; the instance waits before admission, queued and nothing evicted, and a burst instance
+  is refused with no capacity while it runs. A successful resolve lets starts of that binary go for 30 s after it
+  ended, the window of the binary's own verification (ADR-139); a failure refuses every waiting instance.
+
+**Rejected:**
+
+- **Hard links of the shared files into each dependant's directory:** they work only on the same volume, change the
+  dependant's verified tree, and are not available where the hardlink mode is off.
+- **Injecting without verification:** a changed or planted DLL in a shared package would load under the dependant's
+  verification, the very lever ADR-137 closes for the package's own directory.
+- **Resolving on the event loop:** a cold-cache start of a dependant hashes hundreds of megabytes of CUDA libraries;
+  every other client of the runtime would wait (the stall ADR-139 removed).
+- **Only under the installed-binary opt-in:** an operator who allowlists an installed binary by hand would get a
+  dependant that cannot find its libraries, or finds other ones on the host.
+
+**Consequence:** A dependant finds its verified shared libraries without an allowlist edit or a system-wide `PATH`
+change, and a changed or removed shared package refuses its next start instead of loading other DLLs. The cost is one
+extra off-loop step per start: stat calls and directory reads over each shared package on a warm cache, its bytes on
+a cold one (the prewarm keeps it warm). `PATH` comes after the application and system directories in the Windows
+DLL search order, so a same-named DLL in either still wins; macOS strips `DYLD_LIBRARY_PATH` when the entry point is
+a script run through a system interpreter. A change within the 30 s window is caught by the next start's resolve and
+the verify-to-exec window of ADR-137 applies to shared packages alike. A dependant's own package is verified by
+ADR-137 only on the opt-in path; under an exact allowlist entry the entry is the operator's trust, as before.
+→ [Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
+[Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
+[Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).

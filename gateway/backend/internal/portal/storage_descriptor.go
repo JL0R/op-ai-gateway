@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"op-ai-gateway/internal/routing"
 	"path"
 	"slices"
 	"strings"
@@ -22,6 +23,7 @@ import (
 const (
 	maxDescriptorBytes       = 64 << 10
 	maxDescriptorEntrypoints = 16
+	maxDescriptorLibraryDirs = 16
 	maxDescriptorPathLen     = 4096
 	maxDescriptorPathDepth   = 64
 	descriptorPlatformWin    = "windows-x86_64"
@@ -35,6 +37,9 @@ type storageDescriptor struct {
 	InstallScript string   `json:"install_script,omitempty"`
 	Entrypoints   []string `json:"entrypoints,omitempty"`
 	Network       bool     `json:"network,omitempty"`
+	// LibraryDirs are a shared package's library directories below its root
+	// (the agent puts them on a dependant's library search path).
+	LibraryDirs []string `json:"library_dirs,omitempty"`
 }
 
 var errDescriptorInvalid = errors.New("storage: descriptor is invalid")
@@ -72,7 +77,26 @@ func parseStorageDescriptor(b []byte) (storageDescriptor, error) {
 			return storageDescriptor{}, errDescriptorInvalid
 		}
 	}
+	if !validLibraryDirs(d.LibraryDirs) {
+		return storageDescriptor{}, errDescriptorInvalid
+	}
 	return d, nil
+}
+
+// validLibraryDirs mirrors pkgfmt's library_dirs rule: at most
+// maxDescriptorLibraryDirs distinct safe relative paths.
+func validLibraryDirs(dirs []string) bool {
+	if len(dirs) > maxDescriptorLibraryDirs {
+		return false
+	}
+	seen := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		if _, dup := seen[d]; dup || !routing.ValidStorageRelPath(d) {
+			return false
+		}
+		seen[d] = struct{}{}
+	}
+	return true
 }
 
 // validDescriptorPath mirrors pkgfmt's archive name rules plus: relative,

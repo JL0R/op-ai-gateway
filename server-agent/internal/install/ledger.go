@@ -875,6 +875,7 @@ func cloneRecord(r Record) Record {
 	if r.Descriptor != nil {
 		d := *r.Descriptor
 		d.Entrypoints = append([]string(nil), d.Entrypoints...)
+		d.LibraryDirs = append([]string(nil), d.LibraryDirs...)
 		r.Descriptor = &d
 	}
 	return r
@@ -1632,6 +1633,143 @@ func (l *Ledger) ClearAsDependency(jobID string) error {
 	})
 }
 
+// LibraryDirs is the runtime's dependency resolver (runtime.DependencyResolver,
+// wired in main whenever the ledger opened): the library directories of the
+// shared packages the started binary's package depends on, each re-verified
+// for this start.
+//
+// binary is a file of a ledger record when it is an absolute, clean path
+// strictly inside the directory of a committed native binary record (records
+// never nest, so at most one matches) -- any file of the package, not only
+// an entry point, so an exact runtime_allowed_binaries entry that points
+// into the package is covered as well as the installed-binary opt-in.
+// Anything else is nil, nil and the start keeps its environment: a path
+// outside every record, a record without dependencies, a record a delete has
+// marked (MarkDeleting), a WSL record's Linux path (WSL targets get no
+// shared packages).
+//
+// For each dependency, in order, the committed native shared binary record
+// that satisfies it and is not marked deleting is verified exactly like a
+// started package (verifyPackage with hashing: the directories down to it
+// real, no unlisted entry, every file of the recorded size and SHA-256 --
+// through the hash cache keyed by file identity, size, mtime and, on Linux
+// and macOS, ctime -- or a snapshot record against its snapshot), and its
+// directories are collected: its root, then each of its descriptor's
+// library_dirs, which must be a real directory (no symlinked component)
+// below the root. Every directory is absolute, clean and strictly below
+// <binaries dir>/.shared. A dependency that is not installed, not verified
+// or not shaped so is an *Error with CodeDependencyMismatch wrapping the
+// failure class (ErrInstalledFileMissing, ErrInstalledFileChanged,
+// ErrInstalledUnexpectedFile), never a path.
+//
+// On a cold cache it hashes every file of each shared package, so the
+// runtime calls it off its event loop; on a warm one it costs stat calls and
+// directory reads.
+func (l *Ledger) LibraryDirs(binary string) ([]string, error) {
+	deps, ok := l.dependenciesOf(binary)
+	if !ok {
+		return nil, nil
+	}
+	var dirs []string
+	for _, d := range deps {
+		if !d.found {
+			return nil, dependencyMismatch(ErrInstalledFileMissing)
+		}
+		if err := l.verifyPackage(d.rec, true); err != nil {
+			return nil, dependencyMismatch(err)
+		}
+		own, err := l.sharedLibraryDirs(d.rec)
+		if err != nil {
+			return nil, dependencyMismatch(err)
+		}
+		dirs = append(dirs, own...)
+	}
+	return dirs, nil
+}
+
+// resolvedDependency is one dependency of a started package: the shared
+// record that satisfies it, if one is installed (found).
+type resolvedDependency struct {
+	rec   Record
+	found bool
+}
+
+// dependenciesOf finds the committed native binary record binary lies
+// strictly inside (LibraryDirs) and resolves its dependencies to committed
+// shared records; ok is false when there is no such record, it has no
+// dependencies or a delete has marked it.
+func (l *Ledger) dependenciesOf(binary string) (deps []resolvedDependency, ok bool) {
+	if !canonicalAbs(binary) || !pathStrictlyWithin(binary, l.binDir, l.fold) {
+		return nil, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, r := range l.records {
+		if r.Target != "" || r.Kind != pkgfmt.KindBinary || !pathStrictlyWithin(binary, r.Path, l.fold) {
+			continue
+		}
+		if _, marked := l.deleting[r.JobID]; marked || len(r.Dependencies) == 0 {
+			return nil, false
+		}
+		deps = make([]resolvedDependency, len(r.Dependencies))
+		for i, ref := range r.Dependencies {
+			deps[i] = l.sharedForLocked(ref)
+		}
+		return deps, true
+	}
+	return nil, false
+}
+
+// sharedForLocked returns the committed native shared binary record that
+// satisfies ref and is not marked deleting. Caller holds mu.
+func (l *Ledger) sharedForLocked(ref DependencyRef) resolvedDependency {
+	for _, r := range l.records {
+		if _, marked := l.deleting[r.JobID]; !marked && r.Kind == pkgfmt.KindBinary && r.satisfies(ref) {
+			return resolvedDependency{rec: cloneRecord(r), found: true}
+		}
+	}
+	return resolvedDependency{}
+}
+
+// sharedLibraryDirs returns the library directories of the shared record sh:
+// its root, then each of its descriptor's library_dirs. The root must be
+// canonical and strictly below <binaries dir>/.shared; each library dir a
+// valid relative path whose every component below the root is a real
+// directory (a snapshot package may hold symlinks, and a symlinked library
+// dir could point anywhere).
+func (l *Ledger) sharedLibraryDirs(sh Record) ([]string, error) {
+	if !canonicalAbs(sh.Path) || !pathStrictlyWithin(sh.Path, filepath.Join(l.binDir, sharedDir), l.fold) {
+		return nil, ErrInstalledUnexpectedFile
+	}
+	dirs := []string{sh.Path}
+	if sh.Descriptor == nil {
+		return dirs, nil
+	}
+	for _, d := range sh.Descriptor.LibraryDirs {
+		if !pkgfmt.ValidRelPath(d) {
+			return nil, ErrInstalledUnexpectedFile
+		}
+		rel := filepath.FromSlash(d)
+		if err := checkRealDirs(sh.Path, rel); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, filepath.Join(sh.Path, rel))
+	}
+	return dirs, nil
+}
+
+// dependencyMismatch is LibraryDirs' refusal: CodeDependencyMismatch
+// wrapping err's failure class when it is one of the typed verification
+// failures, ErrInstalledFileChanged otherwise, so no wording that could
+// hold a path reaches the runtime.
+func dependencyMismatch(err error) error {
+	var ve *verifyError
+	if !errors.As(err, &ve) {
+		ve = ErrInstalledFileChanged.(*verifyError)
+	}
+	return &Error{Code: CodeDependencyMismatch, Err: ve}
+}
+
 // Records returns a copy of the committed records, native and WSL (Target
 // "wsl:<distro>", Path a Linux path in that distro), sorted by InstalledAt.
 func (l *Ledger) Records() []Record {
@@ -1916,9 +2054,21 @@ func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
 	if !os.SameFile(pfi, rfi) {
 		return nil, errNotInstalled // a different file under a name that only folds onto the record
 	}
+	return pfi, l.verifyPackage(rec, hash)
+}
+
+// verifyPackage checks a committed native record's package: a snapshot
+// record's tree against its snapshot (verifySnapshotRecord), any other's
+// against its file list (checkTree, then every listed file's size and
+// SHA-256). With hash, a file whose hash the cache does not cover as it is
+// now is hashed (and cached); without, it is ErrVerificationCold. It is the
+// package check of a start: of the binary's own package
+// (VerifyInstalledBinary) and of each shared package it depends on
+// (LibraryDirs).
+func (l *Ledger) verifyPackage(rec Record, hash bool) error {
 	if rec.SnapshotDigest != "" {
 		if !hash {
-			return pfi, l.verifySnapshotRecord(context.Background(), rec, false)
+			return l.verifySnapshotRecord(context.Background(), rec, false)
 		}
 		// A start's full verification is a re-verification too: it stores
 		// the state, and the digest when the tree verified (a failure stops
@@ -1926,10 +2076,10 @@ func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
 		at := time.Now()
 		err := l.verifySnapshotRecord(context.Background(), rec, true)
 		l.storeVerification(rec, at, err, rec.SnapshotDigest, err == nil)
-		return pfi, err
+		return err
 	}
 	if err := l.checkTree(rec); err != nil {
-		return pfi, err
+		return err
 	}
 	mode := checkWarm
 	if hash {
@@ -1937,10 +2087,10 @@ func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
 	}
 	for _, f := range rec.Files {
 		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, mode, nil); err != nil {
-			return pfi, err
+			return err
 		}
 	}
-	return pfi, nil
+	return nil
 }
 
 // verifySnapshotRecord checks a committed snapshot record's tree: every
@@ -2068,15 +2218,17 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 // (CheckInstalledBinaryWarm) hits. Snapshot records are left to Reverify,
 // which verifies their trees through the snapshot cache and so warms it (the
 // prewarm loop runs both). Model records are never hashed here: nothing
-// consults them, nor is a record whose descriptor declares no entry points:
-// nothing of it can start. Failures are ignored; verification reports them.
+// consults them, nor is a record whose descriptor declares no entry points
+// (nothing of it can start) unless it is a shared package, which every start
+// of a dependant re-verifies (LibraryDirs). Failures are ignored;
+// verification reports them.
 // A cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
 		if rec.Target != "" || rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
 			continue
 		}
-		if rec.Descriptor != nil && len(rec.Descriptor.Entrypoints) == 0 {
+		if rec.Descriptor != nil && len(rec.Descriptor.Entrypoints) == 0 && !rec.Shared {
 			continue
 		}
 		for _, f := range rec.Files {

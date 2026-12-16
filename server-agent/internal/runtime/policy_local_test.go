@@ -2796,3 +2796,216 @@ func TestSpecEnvOverridesMirrorEnv(t *testing.T) {
 		}
 	}
 }
+
+// fakeResolver is a DependencyResolver: it answers dirs and err for every
+// binary, counts its calls, and waits for block (when set) before
+// answering.
+type fakeResolver struct {
+	mu    sync.Mutex
+	dirs  []string
+	err   error
+	calls int
+	block chan struct{}
+}
+
+func (r *fakeResolver) LibraryDirs(string) ([]string, error) {
+	r.mu.Lock()
+	r.calls++
+	block := r.block
+	r.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.dirs), r.err
+}
+
+func (r *fakeResolver) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// libEnvSpec is baseSpec whose child records what it received for this
+// host's library path variable in envLog.
+func libEnvSpec(id, model, envLog string) Spec {
+	s := baseSpec(id, model)
+	name, _ := libraryPathVar(runtime.GOOS)
+	s.Args = visibleDevicesStubArgs(envLog, name)
+	return s
+}
+
+// TestStartInjectsDependencyDirsWithoutOptIn: an allowlisted binary (the
+// installed-binary opt-in off) whose resolver names shared library dirs
+// starts with them prepended to the library path variable, the spec's own
+// value kept after them; a binary the resolver knows nothing of (nil, nil)
+// starts with its environment untouched.
+func TestStartInjectsDependencyDirsWithoutOptIn(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	shared := t.TempDir()
+	dirA, dirB := filepath.Join(shared, "cudart", "12.4"), filepath.Join(shared, "cublas", "12.4", "lib")
+	r := &fakeResolver{dirs: []string{dirA, dirB}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	name, sep := libraryPathVar(runtime.GOOS)
+
+	logs := t.TempDir()
+	withDeps := libEnvSpec("spec-a", "model-a", filepath.Join(logs, "a"))
+	withDeps.Env = map[string]string{name: "/opt/keep"}
+	m.Apply(Config{Specs: []Spec{withDeps}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if got, want := readEnvLog(t, filepath.Join(logs, "a")), "set:"+dirA+sep+dirB+sep+"/opt/keep"; got != want {
+		t.Fatalf("child %s = %q, want %q", name, got, want)
+	}
+	if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
+		t.Fatalf("status = %+v, want running", st)
+	}
+
+	// A resolve is kept per binary for installedVerifyFreshness, so the
+	// binary the resolver knows nothing of starts on a manager of its own.
+	plainPolicy := allowlistPolicy()
+	plainPolicy.Dependencies = &fakeResolver{}
+	m = newTestManager(t, plainPolicy)
+	plain := libEnvSpec("spec-b", "model-b", filepath.Join(logs, "b"))
+	m.Apply(Config{Specs: []Spec{plain}})
+	if err := ensure(t, m, "model-b"); err != nil {
+		t.Fatalf("EnsureRunning(plain): %v", err)
+	}
+	if got := readEnvLog(t, filepath.Join(logs, "b")); got != "unset" {
+		t.Fatalf("child %s = %q, want unset (no dependencies, no injection)", name, got)
+	}
+}
+
+// dependencyMismatchRefusal is the refusal of a start whose shared package
+// changed: the code and the class, never a path.
+const dependencyMismatchRefusal = "runtime: a shared package the binary depends on failed verification (runtime.dependency_mismatch): file changed"
+
+// TestStartRefusedOnDependencyMismatch: a resolver failure refuses the
+// start not_permitted with runtime.dependency_mismatch, naming the failure
+// class and no path; so does a resolver answer that is not an absolute,
+// clean directory list.
+func TestStartRefusedOnDependencyMismatch(t *testing.T) {
+	skipOnWindows(t)
+	cases := map[string]struct {
+		r    *fakeResolver
+		want string
+	}{
+		"changed dependency": {&fakeResolver{err: classErr{"changed: /srv/ai/binaries/.shared/cudart/12.4/cudart.so", "file changed"}}, dependencyMismatchRefusal},
+		"relative dir":       {&fakeResolver{dirs: []string{"lib"}}, "runtime: a shared package the binary depends on failed verification (runtime.dependency_mismatch): unexpected file"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			shrinkTimings(t)
+			policy := allowlistPolicy()
+			policy.Dependencies = c.r
+			m := newTestManager(t, policy)
+			m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+			if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+				t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+			}
+			st := statusFor(m, "spec-a")
+			if st == nil || st.State != StateNotPermitted || st.LastError == nil {
+				t.Fatalf("status = %+v, want not_permitted", st)
+			}
+			if st.LastError.Code != codeDependencyMismatch || st.LastError.Message != c.want {
+				t.Fatalf("last error = %+v, want code %s and %q", st.LastError, codeDependencyMismatch, c.want)
+			}
+		})
+	}
+}
+
+// TestDependencyResolveOffLoop: the resolver (which may hash a whole shared
+// package) runs off the event loop -- Status answers while it blocks -- and
+// instances waiting on one binary share a single resolve.
+func TestDependencyResolveOffLoop(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	block := make(chan struct{})
+	r := &fakeResolver{block: block}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a"), baseSpec("spec-b", "model-b")}})
+	errs := make(chan error, 2)
+	for _, model := range []string{"model-a", "model-b"} {
+		go func() { errs <- ensure(t, m, model) }()
+	}
+	waitUntil(t, 5*time.Second, "the resolve to start", func() bool { return r.callCount() == 1 })
+	done := make(chan struct{})
+	go func() { _ = m.Status(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Status blocked while a dependency resolve ran")
+	}
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("EnsureRunning: %v", err)
+		}
+	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves = %d, want 1 (shared by both instances)", n)
+	}
+}
+
+// TestResolvesDependencies: only a native spec under a configured resolver
+// resolves dependencies; a WSL spec never does (WSL targets get no shared
+// packages).
+func TestResolvesDependencies(t *testing.T) {
+	native := Spec{Binary: "/srv/ai/binaries/llama/b1/llama-server"}
+	wsl := Spec{Binary: "/srv/ai/binaries/vllm/v1/bin/vllm", Execution: &Execution{Mode: ExecutionModeWSL, WSL: &WSLExecution{Distro: "Ubuntu"}}}
+	if !wsl.IsWSL() {
+		t.Fatal("fixture is not a WSL spec")
+	}
+	r := &fakeResolver{}
+	if !(LocalPolicy{Dependencies: r}).resolvesDependencies(native) {
+		t.Fatal("a native spec does not resolve its dependencies")
+	}
+	if (LocalPolicy{Dependencies: r}).resolvesDependencies(wsl) {
+		t.Fatal("a WSL spec resolves dependencies")
+	}
+	if (LocalPolicy{}).resolvesDependencies(native) {
+		t.Fatal("no resolver, yet dependencies are resolved")
+	}
+}
+
+// TestDependencyResolveFreshness: a successful resolve lets starts of the
+// binary go for installedVerifyFreshness (the window of the binary's own
+// verification); the first start after it resolves again.
+func TestDependencyResolveFreshness(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	clock := newFakeClock()
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	policy.now = clock.Now
+	m := newTestManager(t, policy)
+	spec := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	clock.Advance(installedVerifyFreshness - time.Second)
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("fresh start: %v", err)
+	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves after a start within the window = %d, want 1", n)
+	}
+	clock.Advance(2 * time.Second)
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("stale start: %v", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves after the window = %d, want 2", n)
+	}
+}

@@ -2886,6 +2886,8 @@ const de = {
     'Der Cluster-Head startet nur über den Cluster-Start; die Mitglieder sind noch nicht bereit.',
   errorRuntimeInstanceBusy: 'Die Instanz ist beschäftigt und wird jetzt nicht gestoppt.',
   errorRuntimeCachePurgeFailed: 'Der RPC-Cache des Mitglieds konnte nicht geleert werden.',
+  errorRuntimeDependencyMismatch:
+    'Ein gemeinsam genutztes Paket, das dieses Binary braucht, fehlt oder wurde verändert; der Start wurde verweigert.',
   clusterWarnRpcDevicesNotFirst: 'Die RPC-Geräte stehen nicht an erster Stelle der Geräteliste.',
   clusterWarnMmdevMissing:
     'Für den Multimodal-Projektor ist kein Gerät gesetzt (--mmproj-device fehlt).',
@@ -8158,6 +8160,8 @@ const en: PortalMessages = {
     'The cluster head only starts through a cluster start; the members are not ready yet.',
   errorRuntimeInstanceBusy: 'The instance is busy and is not stopped right now.',
   errorRuntimeCachePurgeFailed: "The member's RPC cache could not be purged.",
+  errorRuntimeDependencyMismatch:
+    'A shared package this binary needs is missing or changed; the start was refused.',
   clusterWarnRpcDevicesNotFirst: 'The RPC devices are not first in the device list.',
   clusterWarnMmdevMissing:
     'No device is set for the multimodal projector (--mmproj-device is missing).',

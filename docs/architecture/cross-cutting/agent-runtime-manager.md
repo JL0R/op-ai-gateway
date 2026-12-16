@@ -424,6 +424,18 @@ next start's check and by the background re-verification, not by this start. The
 instance's admission timeout keeps running, so a slow first verification of a large cold package
 can time the request out; the next one finds the cache warm.
 
+**Shared libraries (`LocalPolicy.Dependencies`).** Independent of the opt-in, main wires the
+ledger as the policy's `DependencyResolver` whenever it opened. After `Permit` lets a native start
+through, `heldForDependencies` (`libpath.go`) holds it the same way (`waitingOnDeps`) until an
+off-owner `LibraryDirs` for its binary, at most one per binary, has re-verified every shared
+package the binary's package depends on; a result is used for 30 s after it ended. `startProcess`
+then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
+anything reads the expansion; a failure refuses the waiting instances `not_permitted` with
+`runtime.dependency_mismatch`. A binary that is no file of an installed package with dependencies
+is resolved to nothing and keeps its environment; a WSL spec is never resolved
+([Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in),
+[ADR-153](../09-architecture-decisions.md#adr-153--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
+
 **Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
 ledger's entry points under the install binaries directory, and the `wsl://` entry points of
 packages installed in a distro (see [Binary inventory](#binary-inventory)).

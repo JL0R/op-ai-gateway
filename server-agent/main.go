@@ -195,6 +195,7 @@ func main() {
 		AllowedLogDirs:    cfg.RuntimeAllowedLogDirs,
 		AllowBinaryDirs:   cfg.RuntimeAllowBinaryDirs,
 		InstalledBinaries: installedBinaryVerifier(cfg, ledger),
+		Dependencies:      dependencyResolver(ledger),
 		WSL: runtimectl.WSLPolicy{
 			Exe:  cfg.RuntimeWSLExe,
 			User: cfg.RuntimeWSLUser,
@@ -809,6 +810,18 @@ func wslInstallTargets(cfg config.Config) map[string]*install.WSLTarget {
 // call). Nothing the gateway sends reaches this decision (ADR-024).
 func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
 	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
+		return nil
+	}
+	return ledger
+}
+
+// dependencyResolver is the local policy's Dependencies: the ledger whenever
+// it opened, independent of runtime_allow_installed_binaries (a start of an
+// installed package's file gets its verified shared libraries however the
+// binary was permitted, ADR-153); an untyped nil otherwise, never a typed-nil
+// interface.
+func dependencyResolver(ledger *install.Ledger) runtimectl.DependencyResolver {
+	if ledger == nil {
 		return nil
 	}
 	return ledger
