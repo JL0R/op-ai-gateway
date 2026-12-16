@@ -228,6 +228,10 @@ type AgentCopyJobDTO struct {
 	// agent): it admits the copy only once a committed shared record with
 	// equal coordinates and digest exists for each.
 	Dependencies []AgentDependencyRef `json:"dependencies,omitempty"`
+	// AsDependency marks the copy of a shared package the gateway created
+	// only because a dependant needs it (dependencyJobs): the agent removes
+	// such a package again once its last dependant is deleted.
+	AsDependency bool `json:"as_dependency,omitempty"`
 }
 
 // AgentDependencyRef names a shared package an agent must have installed: the
@@ -419,6 +423,10 @@ type StorageJobSnapshot struct {
 	// DependencyRefs are the same dependencies by key and digest as the agent
 	// entry lists them.
 	DependencyRefs []AgentDependencyRef `json:"dependency_refs,omitempty"`
+	// AsDependency marks a copy of a shared package created only for a
+	// dependant (the agent entry's as_dependency). Additive; absent on every
+	// other job.
+	AsDependency bool `json:"as_dependency,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`

@@ -760,10 +760,13 @@ func (s *Service) copyFailure(res *CopyJobResultDTO, code string, err error, fai
 
 // copyLinks are the dependencies of a copy job: the shared package ids it
 // depends on and the jobs onto the same target that install the missing ones.
+// asDependency marks the job itself as a dependency job (dependencyJobs): its
+// snapshot and agent entry carry as_dependency.
 type copyLinks struct {
-	ids  []string
-	jobs []string
-	refs []AgentDependencyRef
+	ids          []string
+	jobs         []string
+	refs         []AgentDependencyRef
+	asDependency bool
 }
 
 // dependencyRef is the agent-facing reference to a shared package: its key and
@@ -799,10 +802,11 @@ func (s *Service) copyDependencies(ctx context.Context, pkg copyPackage) ([]copy
 
 // dependencyJobs makes sure every dependency is on its way to the target: one
 // already installed there (same key and digest) needs nothing, one being
-// copied is waited for, any other gets a copy job of its own. It returns the
-// links for the dependant's job and the jobs it created (also when it stops
-// early). A dependency the target cannot take refuses the dependant with that
-// dependency's reason code.
+// copied is waited for, any other gets a copy job of its own, marked
+// as_dependency (the agent removes such a shared package again with its last
+// dependant). It returns the links for the dependant's job and the jobs it
+// created (also when it stops early). A dependency the target cannot take
+// refuses the dependant with that dependency's reason code.
 func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src, dst routing.AIServer, view copyTargetView, target string, deps []copyPackage, active []routing.StorageJob) (copyLinks, []routing.StorageJob, string, error) {
 	var links copyLinks
 	var created []routing.StorageJob
@@ -824,7 +828,7 @@ func (s *Service) dependencyJobs(ctx context.Context, principal auth.Token, src,
 		case !verdict.Eligible:
 			return links, created, verdict.Reason, nil
 		}
-		job, code, err := s.insertCopyJob(ctx, principal, src, dst, target, dep.StoragePackage, copyLinks{})
+		job, code, err := s.insertCopyJob(ctx, principal, src, dst, target, dep.StoragePackage, copyLinks{asDependency: true})
 		if code == CopyReasonAlreadyRunning && err == nil {
 			// Another request queued the dependency since the verdict: wait for
 			// that job like for one seen before.
@@ -950,6 +954,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	}
 	snap.DependencyJobs = slices.Clone(links.jobs)
 	snap.DependencyRefs = slices.Clone(links.refs)
+	snap.AsDependency = links.asDependency
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return routing.StorageJob{}, "", err
@@ -1094,6 +1099,7 @@ func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 		JobID: job.ID, Package: spec, Entries: d.snap.Entries, UnpackedBytes: d.snap.UnpackedBytes,
 		Source: AgentSourceEndpointDTO{Host: d.path.Host, Port: d.path.Port, TLS: d.path.TLS, ServerName: d.path.ServerName},
 		Secret: d.secret, ExpiresAt: d.expires, Dependencies: slices.Clone(d.snap.DependencyRefs),
+		AsDependency: d.snap.AsDependency,
 	}
 	if t := routing.StorageJobInstallTarget(job.InstallTarget); t != routing.StorageInstallTargetNative {
 		e.Target = t

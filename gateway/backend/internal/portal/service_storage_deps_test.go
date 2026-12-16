@@ -252,15 +252,19 @@ func TestCopyAddsMissingDependencyJobs(t *testing.T) {
 	if !reflect.DeepEqual(snap.Dependencies, []string{"spk_sh"}) || !reflect.DeepEqual(snap.DependencyJobs, []string{jobs[0].ID}) || !snap.NeedsSharedPackages {
 		t.Fatalf("dependant snapshot = %+v", snap)
 	}
-	if dep := f.snapshot(jobs[0]); !dep.Shared || !dep.NeedsSharedPackages || len(dep.Dependencies) != 0 {
+	if dep := f.snapshot(jobs[0]); !dep.Shared || !dep.NeedsSharedPackages || len(dep.Dependencies) != 0 || !dep.AsDependency {
 		t.Fatalf("dependency snapshot = %+v", dep)
+	}
+	if snap.AsDependency {
+		t.Fatal("the dependant's own job is marked as a dependency")
 	}
 	// The dependency starts; the dependant waits until it is done.
 	if jobs[0].State != routing.StorageJobRunning || jobs[1].State != routing.StorageJobQueued {
 		t.Fatalf("states = %s, %s", jobs[0].State, jobs[1].State)
 	}
 	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
-	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].Package.ID != "spk_sh" || !doc.Target.Copies[0].Package.Shared {
+	if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 || doc.Target.Copies[0].Package.ID != "spk_sh" ||
+		!doc.Target.Copies[0].Package.Shared || !doc.Target.Copies[0].AsDependency {
 		t.Fatalf("document while the dependency runs = %+v, %v", doc.Target, err)
 	}
 
@@ -279,7 +283,7 @@ func TestCopyAddsMissingDependencyJobs(t *testing.T) {
 	}
 	shPkg, _ := f.e.routes.StoragePackage(ctx, "spk_sh")
 	wantRef := AgentDependencyRef{Kind: shPkg.Kind, Category: shPkg.Category, Name: shPkg.Name, Version: shPkg.Version, Variant: shPkg.Variant, Digest: catalogPackageDigest(shPkg.Files)}
-	if e := doc.Target.Copies[0]; e.Package.ID != "spk_dep" || e.Package.Shared || !reflect.DeepEqual(e.Dependencies, []AgentDependencyRef{wantRef}) {
+	if e := doc.Target.Copies[0]; e.Package.ID != "spk_dep" || e.Package.Shared || e.AsDependency || !reflect.DeepEqual(e.Dependencies, []AgentDependencyRef{wantRef}) {
 		t.Fatalf("dependant entry = %+v", e)
 	}
 }
@@ -373,6 +377,9 @@ func TestCopyReusesActiveDependencyJob(t *testing.T) {
 	}
 	if snap := f.snapshot(jobs[1]); !reflect.DeepEqual(snap.DependencyJobs, []string{first[0].Job.ID}) {
 		t.Fatalf("dependant waits on %v, want %s", snap.DependencyJobs, first[0].Job.ID)
+	}
+	if f.snapshot(jobs[0]).AsDependency {
+		t.Fatal("an explicitly requested shared copy is marked as a dependency")
 	}
 }
 
