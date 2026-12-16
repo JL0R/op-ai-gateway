@@ -1179,7 +1179,10 @@ target the agent's own admission check is the guard (`install.target_exists`,
 SHA-256 over `rel_path NUL sha256 LF` for every file of the package, sorted by `rel_path`
 (ties by hash); for a binary the files are its one archive, for a model its files. Neither
 refusal creates a job. An equal digest anywhere among the rows at those coordinates wins over a
-collision.
+collision. Only rows of the package's own sharedness count (`shared` equal): a shared package
+installs below `.shared/` and a plain one does not, so a plain row with a shared package's
+coordinates and digest neither makes it present (its dependants would wait for it forever) nor
+collides with it, and the agent likewise satisfies a dependency only with a shared record.
 
 **Keep as an installed package.** A shared package the agent holds only as a dependency
 (`shared` and `as_dependency` in its inventory row) disappears with its last dependant
@@ -1446,7 +1449,10 @@ admitted at once (validation, final path, space) but **not started** while any r
 a committed shared record with equal kind, category, name, version, variant and digest that is
 not being deleted: it reports `queued` with `error_code` `install.dependency_pending` (a reason,
 never a failure; the gateway treats any non-terminal phase as progress) and starts as soon as the
-dependency commits. Under the install lock, right before its `Begin`, the dependencies are
+dependency commits. The scheduler and the report never ask the ledger under the installer's
+state lock (the ledger may be writing its file): the job's readiness is cached, computed at
+admission and refreshed outside that lock on every ledger change (committed set or deleting
+mark) and after every document. Under the install lock, right before its `Begin`, the dependencies are
 checked again: one deleted since the job started fails it `install.dependency_missing` with
 nothing installed. From its `Begin` on the pending record counts as a dependant, so a delete of
 the shared package refuses ([§19](#19-installed-packages-and-their-deletion)). The record keeps
@@ -1454,7 +1460,7 @@ the references (`Dependencies`). Defensively the agent refuses what the gateway 
 shared package or a dependant into a WSL target (`install.dependencies_unsupported`), either
 without a ledger (`install.ledger_unavailable`), and an inconsistent entry (`as_dependency`
 without `shared`, a shared package with dependencies, more than 32, repeated or malformed
-references: `copy.invalid_job`).
+references, a binary reference with a category: `copy.invalid_job`).
 
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
 `installing`, `scripting` (a scripted package), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
@@ -1797,9 +1803,11 @@ digits, a target that is neither `native` nor `wsl:<distro>`, a malformed `verif
 unknown state, a class outside the allowlist, a class with `ok`, no time), a path that is not
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
 than 4096 bytes, a repeated job id, `shared` or `as_dependency` outside a native target,
-`as_dependency` without `shared`, more than 32 dependencies, or a dependency that is not a valid
-reference: kind `binary` or `model`, a safe name, safe version and variant segments, a valid
-category if any, a 64-hex digest; a missing target is native); it clamps negative counts to 0 and
+`as_dependency` without `shared`, dependencies on a shared package, more than 32 or repeated
+dependencies, or a dependency the agent's ledger would not accept: kind `binary` or `model`, a
+safe name, a 64-hex digest, a variant that is empty or a safe segment other than `_`; a binary
+without a category and with a version, a model with a valid category and a version under a
+variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
 ([migration 129](../reference/data-model.md#4-migration-history-142-migrations)) wholesale. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
@@ -1856,10 +1864,13 @@ with `install.target_exists`.
    turn of the runtime's event loop and the question is answered on that loop, so a start either
    happened before the answer (it is in the list) or comes after the mark (it is refused). A
    match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
-   `install.package_in_use`; nothing is touched. A **shared** package that another committed or
-   pending record depends on (by key and digest) is refused the same way before the runtime is
-   asked: a dependant's `Begin` happens under the same install lock, after its dependencies were
-   checked again, so no dependant can appear between this check and the removal.
+   `install.package_in_use`; nothing is touched. A **shared** package that another committed,
+   pending or dormant record depends on (by key and digest), or that a **live** dependant copy
+   needs (admitted, queued or running, not yet recorded: the installer keeps their references in
+   a registry under a leaf lock from admission until the job ends or leaves the document), is
+   refused the same way before the runtime is asked: a dependant's `Begin` happens under the same
+   install lock, after its dependencies were checked again, so no dependant can appear between
+   this check and the removal.
 3. Otherwise the agent recomputes the package path from the record's validated segments and
    requires it to equal the recorded path exactly (a mismatch is `copy.invalid_job`). Through the
    install directory's `os.Root`, every component of the package path must be present under its
@@ -1879,13 +1890,15 @@ with `install.target_exists`.
 4. The ledger record is removed **last** (which clears the mark); a failure there is
    `install.record_failed` with the files gone, and a re-run is idempotent. Then `done`.
 5. Still under the install lock, every shared package the deleted package depended on that was
-   installed **only as a dependency** (`AsDependency`) and now has no dependant left, committed or
-   pending, is deleted the same way (steps 2 to 4, with the same in-use check). A failure there is
+   installed **only as a dependency** (`AsDependency`) and now has no dependant left (no
+   committed, pending or dormant record and no live dependant copy, as in step 2), is deleted the
+   same way (steps 2 to 4, with the same in-use check). A failure there is
    logged with the shared package's install job id and code, leaves it installed and listed (an
    operator deletes it later) and never fails the dependant's delete. A shared package installed
    on its own, or whose `AsDependency` an explicit copy cleared, stays. An auto-installed shared
    package whose dependant never installed (its copy failed) has no dependant to trigger this and
-   stays until it is deleted.
+   stays until it is deleted. The same holds after a crash between the dependant's record removal
+   and this step: the `AsDependency` package stays installed until it is deleted.
 
 A shared package lies below `.shared/`; its delete prunes the empty parents up to and including
 `.shared` itself (never the install directory).

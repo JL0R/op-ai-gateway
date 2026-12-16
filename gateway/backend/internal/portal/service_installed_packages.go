@@ -83,7 +83,11 @@ func (s *Service) installedCopyVerdict(ctx context.Context, dst routing.AIServer
 	}
 	digest := catalogPackageDigest(pkg.Files)
 	for _, r := range rows {
-		if routing.StorageJobInstallTarget(r.Target) != target ||
+		// A shared package installs below .shared and a plain one does
+		// not: a row of the other sharedness is another place, never
+		// present, a keep or a collision (the agent matches a dependency
+		// only against a shared record, too).
+		if routing.StorageJobInstallTarget(r.Target) != target || r.Shared != pkg.Shared ||
 			r.Kind != pkg.Kind || r.Category != pkg.Category || r.Name != pkg.Name || r.Version != pkg.Version || r.Variant != pkg.Variant {
 			continue
 		}

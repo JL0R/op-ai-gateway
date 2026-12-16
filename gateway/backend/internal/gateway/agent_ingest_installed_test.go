@@ -270,9 +270,27 @@ func TestIngestInstalledPackagesCarriesSharedFields(t *testing.T) {
 	}
 	tooMany := with("sjb_b4", `"dependencies":[`+strings.Join(many, ",")+`]`)
 	wslShared := strings.Replace(with("sjb_b5", `"shared":true`), `"path":"/opt/bin/llama"`, `"path":"/opt/bin/llama","target":"wsl:Ubuntu"`, 1)
-	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join([]string{sh, dep, badSeg, badHex, badKind, tooMany, wslShared}, ",")+`]`)
+	// The agent's ledger rules: a shared package has no dependencies, no
+	// reference twice, a binary reference has no category and a version, a
+	// model reference a category and a version under its variant, a variant
+	// is never the reserved "_".
+	sharedWithDeps := with("sjb_b6", `"shared":true,"dependencies":[`+ref("cudart", digest)+`]`)
+	dupRefs := with("sjb_b7", `"dependencies":[`+ref("cudart", digest)+","+ref("cudart", digest)+`]`)
+	binCategory := with("sjb_b8", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"category":""`, `"category":"chat"`, 1)+`]`)
+	binNoVersion := with("sjb_b9", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"version":"b1"`, `"version":""`, 1)+`]`)
+	reservedVariant := with("sjb_ba", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"cuda-12.4"`, `"_"`, 1)+`]`)
+	model := func(category, version, variant string) string {
+		return `{"kind":"model","category":"` + category + `","name":"mmproj","version":"` + version + `","variant":"` + variant + `","digest":"` + digest + `"}`
+	}
+	modelNoCategory := with("sjb_bb", `"dependencies":[`+model("", "1", "")+`]`)
+	modelVariantNoVersion := with("sjb_bc", `"dependencies":[`+model("chat", "", "f16")+`]`)
+	modelDep := with("sjb_md", `"dependencies":[`+model("chat", "1", "f16")+`]`)
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join([]string{
+		sh, dep, badSeg, badHex, badKind, tooMany, wslShared,
+		sharedWithDeps, dupRefs, binCategory, binNoVersion, reservedVariant, modelNoCategory, modelVariantNoVersion, modelDep,
+	}, ",")+`]`)
 	rows, err := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
-	if err != nil || len(rows) != 2 {
+	if err != nil || len(rows) != 3 {
 		t.Fatalf("rows = %+v, %v", rows, err)
 	}
 	by := map[string]int{}

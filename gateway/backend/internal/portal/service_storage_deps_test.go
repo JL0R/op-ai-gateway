@@ -295,7 +295,7 @@ func TestCopySkipsInstalledDependency(t *testing.T) {
 	sh, _ := f.e.routes.StoragePackage(ctx, "spk_sh")
 	row := routing.InstalledPackage{
 		InstallJobID: "sjb_old", PackageID: sh.ID, Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version,
-		Digest: catalogPackageDigest(sh.Files), Path: "/install/shared/x", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+		Digest: catalogPackageDigest(sh.Files), Path: "/install/.shared/x", Files: 1, Bytes: 10, InstalledAt: f.e.now, Shared: true,
 	}
 	if err := f.e.routes.ReplaceInstalledPackages(ctx, f.ai.ID, []routing.InstalledPackage{row}); err != nil {
 		t.Fatal(err)
@@ -338,7 +338,7 @@ func TestCopyInstalledDependencyUnderAnotherPackageID(t *testing.T) {
 	sh, _ := f.e.routes.StoragePackage(ctx, "spk_sh")
 	row := routing.InstalledPackage{
 		InstallJobID: "sjb_old", PackageID: "spk_from_another_server", Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version,
-		Digest: catalogPackageDigest(sh.Files), Path: "/install/shared/x", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+		Digest: catalogPackageDigest(sh.Files), Path: "/install/.shared/x", Files: 1, Bytes: 10, InstalledAt: f.e.now, Shared: true,
 	}
 	if err := f.e.routes.ReplaceInstalledPackages(ctx, f.ai.ID, []routing.InstalledPackage{row}); err != nil {
 		t.Fatal(err)
@@ -796,4 +796,55 @@ func TestExplicitCopyWhileDependencyJobRuns(t *testing.T) {
 			t.Fatalf("explicit entry = %+v", e)
 		}
 	}
+}
+
+// installRow records package id as installed on the AI target with the
+// given shared marks (at a path that fits them).
+func (f depsFixture) installRow(id string, shared, asDependency bool) {
+	f.e.t.Helper()
+	p, _ := f.e.routes.StoragePackage(f.e.ctx, id)
+	path := "/models/chat/" + p.Name + "/1"
+	if shared {
+		path = "/models/.shared/chat/" + p.Name + "/1"
+	}
+	row := routing.InstalledPackage{
+		InstallJobID: "sjb_row_" + id, PackageID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version,
+		Digest: catalogPackageDigest(p.Files), Path: path, Files: 1, Bytes: 10, InstalledAt: f.e.now,
+		Shared: shared, AsDependency: asDependency,
+	}
+	if err := f.e.routes.ReplaceInstalledPackages(f.e.ctx, f.ai.ID, []routing.InstalledPackage{row}); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// TestInstalledVerdictMatchesSharedness: a shared package and a plain one
+// install at different places (below .shared or not), so an installed row
+// only counts for a package of the same sharedness: a plain row with a
+// shared package's key and digest neither makes the shared package present
+// (its dependants would wait for it forever) nor collides with it, and a
+// shared dependency row never makes a plain package's copy a keep copy.
+func TestInstalledVerdictMatchesSharedness(t *testing.T) {
+	t.Run("plain row, shared package", func(t *testing.T) {
+		f := newDepsFixture(t)
+		f.setDeps("spk_dep", "spk_sh")
+		f.installRow("spk_sh", false, false)
+		if v := f.verdictOf("spk_sh"); v.Keep || v.Reason == CopyReasonAlreadyPresent || v.Reason == CopyReasonCollision {
+			t.Fatalf("verdict = %+v, want the shared package judged without the plain row", v)
+		}
+		if res := f.copyTo("spk_dep"); len(res) != 1 || res[0].Job == nil {
+			t.Fatalf("dependant copy = %+v", res)
+		}
+		jobs := f.jobsOn(f.ai.ID)
+		if len(jobs) != 2 || jobs[0].PackageID != "spk_sh" || !f.snapshot(jobs[0]).AsDependency {
+			t.Fatalf("jobs = %+v, want a dependency job for the shared package", jobs)
+		}
+	})
+	t.Run("shared dependency row, plain package", func(t *testing.T) {
+		f := newDepsFixture(t)
+		f.mk("spk_plain", func(*routing.StoragePackage) {})
+		f.installRow("spk_plain", true, true)
+		if v := f.verdictOf("spk_plain"); v.Keep || v.Reason == CopyReasonAlreadyPresent || v.Reason == CopyReasonCollision {
+			t.Fatalf("verdict = %+v, want the plain package judged without the shared row", v)
+		}
+	})
 }

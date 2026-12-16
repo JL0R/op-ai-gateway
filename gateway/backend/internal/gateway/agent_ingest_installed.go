@@ -154,38 +154,47 @@ func validInstalledPackage(p agentInstalledPackage) bool {
 // validInstalledSharedFields reports whether p's shared-package fields are
 // well-formed: none of them outside the native target (the agent installs
 // shared packages and dependants natively only), as_dependency only on a
-// shared package, and at most maxInstalledDependencies references, each with
-// a known kind, safe name, version and variant segments, a valid category
-// when set and a 64-hex-digit digest.
+// shared package, no dependencies on a shared package, and at most
+// maxInstalledDependencies distinct references, each valid
+// (validInstalledDependency): the agent ledger's own rules.
 func validInstalledSharedFields(p agentInstalledPackage, target string) bool {
 	if !p.Shared && !p.AsDependency && len(p.Dependencies) == 0 {
 		return true
 	}
-	if target != routing.StorageInstallTargetNative || (p.AsDependency && !p.Shared) || len(p.Dependencies) > maxInstalledDependencies {
+	if target != routing.StorageInstallTargetNative || (p.AsDependency && !p.Shared) ||
+		(p.Shared && len(p.Dependencies) > 0) || len(p.Dependencies) > maxInstalledDependencies {
 		return false
 	}
+	seen := make(map[routing.InstalledDependency]struct{}, len(p.Dependencies))
 	for _, d := range p.Dependencies {
-		if !validInstalledDependency(d) {
+		if _, dup := seen[d]; dup || !validInstalledDependency(d) {
 			return false
 		}
+		seen[d] = struct{}{}
 	}
 	return true
 }
 
-// validInstalledDependency reports whether d is a well-formed reference.
+// validInstalledDependency reports whether d is a reference the agent's
+// ledger accepts: a known kind, a safe name, a 64-hex-digit digest and a
+// variant that is empty or a safe segment other than the reserved "_"; a
+// binary has no category and a version, a model a valid category and, under
+// a variant, a version.
 func validInstalledDependency(d routing.InstalledDependency) bool {
-	if d.Kind != routing.StorageKindBinary && d.Kind != routing.StorageKindModel {
+	if !routing.ValidStorageSegment(d.Name) || !installedHexDigest(d.Digest) ||
+		(d.Variant != "" && (d.Variant == "_" || !routing.ValidStorageSegment(d.Variant))) {
 		return false
 	}
-	if !routing.ValidStorageSegment(d.Name) || !installedHexDigest(d.Digest) {
-		return false
-	}
-	for _, seg := range []string{d.Version, d.Variant} {
-		if seg != "" && !routing.ValidStorageSegment(seg) {
-			return false
+	switch d.Kind {
+	case routing.StorageKindBinary:
+		return d.Category == "" && routing.ValidStorageSegment(d.Version)
+	case routing.StorageKindModel:
+		if d.Version == "" {
+			return d.Variant == "" && routing.ValidStorageCategory(d.Category)
 		}
+		return routing.ValidStorageSegment(d.Version) && routing.ValidStorageCategory(d.Category)
 	}
-	return d.Category == "" || routing.ValidStorageCategory(d.Category)
+	return false
 }
 
 // installedHexDigest reports whether d is 64 lowercase hex characters.

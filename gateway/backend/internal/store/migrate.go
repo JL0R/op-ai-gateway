@@ -6117,8 +6117,8 @@ func migration141Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // migration142Up adds the shared-package fields of the installed-package
 // inventory (the agent's installed_packages[].shared, .as_dependency and
 // .dependencies): two integer booleans like the rest of the schema and the
-// dependencies as the JSON array of their key-and-digest references, ”
-// for none. Every existing row is a plain package.
+// dependencies as the JSON array of their key-and-digest references, the
+// empty string for none. Every existing row is a plain package.
 func migration142Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	for _, col := range []string{
 		"shared integer not null default 0",

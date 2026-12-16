@@ -110,7 +110,7 @@ func (s *SQLStore) InstalledPackages(ctx context.Context, serverID string) ([]ro
 }
 
 // encodeInstalledDependencies is the dependencies column: the JSON array of
-// the references, ” for none.
+// the references, the empty string for none.
 func encodeInstalledDependencies(deps []routing.InstalledDependency) (string, error) {
 	if len(deps) == 0 {
 		return "", nil
@@ -122,8 +122,8 @@ func encodeInstalledDependencies(deps []routing.InstalledDependency) (string, er
 	return string(raw), nil
 }
 
-// decodeInstalledDependencies reads the dependencies column back: nil for ”
-// and for a value that does not parse (the field is display and verdict
+// decodeInstalledDependencies reads the dependencies column back: nil for
+// the empty string and for a value that does not parse (the field is display and verdict
 // input only; the agent's ledger stays authoritative).
 func decodeInstalledDependencies(col string) []routing.InstalledDependency {
 	if col == "" {
