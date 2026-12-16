@@ -34,6 +34,7 @@ const KIND_LABEL: Record<string, MessageKey> = {
   hf_import: 'storageJobKindHFImport',
   storage_delete: 'storageJobKindStorageDelete',
   copy: 'storageJobKindCopy',
+  storage_extract: 'storageJobKindExtract',
   delete_installed: 'storageJobKindInstalledDelete',
 };
 const STATE_LABEL: Record<string, MessageKey> = {

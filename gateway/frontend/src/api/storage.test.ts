@@ -54,6 +54,33 @@ describe('storage routes', () => {
     ]);
   });
 
+  it('posts the compare and extract requests with the documented bodies', async () => {
+    const fetcher = vi
+      .fn()
+      .mockImplementation(async (url: string) =>
+        json(url.endsWith('/compare') ? { common: [] } : { id: 'j1' }),
+      );
+    const api = createPortalApi(fetcher);
+    expect(await api.compareStoragePackages('s/1', ['a', 'b'])).toEqual({ common: [] });
+    await api.extractToSharedPackage('s1', {
+      package_ids: ['a', 'b'],
+      files: ['f'],
+      existing_shared_id: 'sh',
+    });
+    expect(fetcher.mock.calls.map((c) => [c[1].method, c[0], c[1].body])).toEqual([
+      [
+        'POST',
+        '/api/portal/storage-servers/s%2F1/compare',
+        JSON.stringify({ package_ids: ['a', 'b'] }),
+      ],
+      [
+        'POST',
+        '/api/portal/storage-servers/s1/extract',
+        JSON.stringify({ package_ids: ['a', 'b'], files: ['f'], existing_shared_id: 'sh' }),
+      ],
+    ]);
+  });
+
   it('posts the copy targets, never the legacy target_server_ids', async () => {
     const fetcher = vi.fn().mockResolvedValue(json({ data: [] }));
     await createPortalApi(fetcher).createCopyJobs('s1', 'p1', [

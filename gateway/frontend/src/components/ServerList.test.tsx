@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ServerList } from './ServerList';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages } from '../i18n';
-import { PortalApiError, type StoragePackage } from '../api';
+import { PortalApiError, type StorageJob, type StoragePackage } from '../api';
 import type {
   AdminGroupCandidate,
   CreateServerRequest,
@@ -386,6 +386,8 @@ function baseServerListApi(): ServerListApi {
     runtimeWarnings: vi.fn(async () => ({ warnings: [] })),
     serverAdminGroupCandidates: vi.fn(async () => []),
     setStoragePackageDependencies: vi.fn(async () => ({}) as StoragePackage),
+    compareStoragePackages: vi.fn(async () => ({ common: [] })),
+    extractToSharedPackage: vi.fn(async () => ({}) as StorageJob),
     getStorageCatalog: vi.fn(async () => ({
       packages: [],
       can_manage: false,

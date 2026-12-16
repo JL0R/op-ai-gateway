@@ -5214,6 +5214,25 @@ const de = {
   storageJobKindHFImport: 'Hugging-Face-Import',
   storageJobKindStorageDelete: 'Paket löschen',
   storageJobKindCopy: 'Kopieren',
+  storageJobKindExtract: 'Auslagern',
+  storageCompareAction: 'Vergleichen',
+  storageCompareSelect: 'Zum Vergleich auswählen',
+  storageCompareTitle: 'Pakete vergleichen',
+  storageCompareNoCommon: 'Die Pakete haben keine gemeinsamen Dateien',
+  storageCompareCommon: 'Gemeinsame Dateien',
+  storageCompareClose: 'Schließen',
+  storageExtractIntro:
+    'Die gewählten Dateien kommen in ein gemeinsames Paket; jedes Paket hängt danach davon ab',
+  storageExtractTarget: 'Ziel',
+  storageExtractTargetNew: 'Neues gemeinsames Paket',
+  storageExtractNoExisting: 'Kein gemeinsames Paket enthält alle gewählten Dateien',
+  storageExtractPlatformInherit: 'Von den Paketen übernehmen',
+  storageExtractStart: 'Auslagern starten',
+  storageSuggestionUse: 'Gemeinsames Paket verwenden',
+  storageSuggestionText: (n: number, label: string) =>
+    n === 1
+      ? `1 Datei ist schon im gemeinsamen Paket ${label}`
+      : `${n} Dateien sind schon im gemeinsamen Paket ${label}`,
   storageJobKindInstalledDelete: 'Installation löschen',
   storageJobStateQueued: 'Wartet',
   storageJobStateRunning: 'Läuft',
@@ -10465,6 +10484,25 @@ const en: PortalMessages = {
   storageJobKindHFImport: 'Hugging Face import',
   storageJobKindStorageDelete: 'Delete package',
   storageJobKindCopy: 'Copy',
+  storageJobKindExtract: 'Extract',
+  storageCompareAction: 'Compare',
+  storageCompareSelect: 'Select for comparison',
+  storageCompareTitle: 'Compare packages',
+  storageCompareNoCommon: 'The packages have no files in common',
+  storageCompareCommon: 'Common files',
+  storageCompareClose: 'Close',
+  storageExtractIntro:
+    'The chosen files move into a shared package; every package then depends on it',
+  storageExtractTarget: 'Target',
+  storageExtractTargetNew: 'New shared package',
+  storageExtractNoExisting: 'No shared package holds all the chosen files',
+  storageExtractPlatformInherit: 'Inherit from the packages',
+  storageExtractStart: 'Start extract',
+  storageSuggestionUse: 'Use shared package',
+  storageSuggestionText: (n: number, label: string) =>
+    n === 1
+      ? `1 file is already in the shared package ${label}`
+      : `${n} files are already in the shared package ${label}`,
   storageJobKindInstalledDelete: 'Delete installation',
   storageJobStateQueued: 'Queued',
   storageJobStateRunning: 'Running',

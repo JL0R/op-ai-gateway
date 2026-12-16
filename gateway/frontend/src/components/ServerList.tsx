@@ -477,6 +477,8 @@ export function ServerList({
     | 'listCopyTargets'
     | 'createCopyJobs'
     | 'setStoragePackageDependencies'
+    | 'compareStoragePackages'
+    | 'extractToSharedPackage'
     | 'serverAvailability'
     | 'serverHardware'
     // Storage mirror (storage-role and AI-role server sub-views).

@@ -6,6 +6,7 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Chip,
   Stack,
   Table,
@@ -32,6 +33,7 @@ import { ConfirmDialog } from './shared/ConfirmDialog';
 import { CopyPackageDialog } from './CopyPackageDialog';
 import { HFImportDialog, type HFImportDialogProps } from './HFImportDialog';
 import { StorageUploadDialog, type StorageUploadDialogProps } from './StorageUploadDialog';
+import { StorageCompareDialog } from './StorageCompareDialog';
 import { StorageDependenciesDialog, sharedPackageLabel } from './StorageDependenciesDialog';
 import { STORAGE_CATEGORY_LABEL } from './storagePackageName';
 
@@ -67,6 +69,8 @@ export type StorageCatalogSectionProps = Readonly<{
     | 'listCopyTargets'
     | 'createCopyJobs'
     | 'setStoragePackageDependencies'
+    | 'compareStoragePackages'
+    | 'extractToSharedPackage'
   >;
   server: PortalServer;
   // Passed through to the dialogs so tests can inject fakes.
@@ -138,6 +142,53 @@ function SharedInfo({
   );
 }
 
+// The compare rules: 2 to 16 packages of one kind, all ready.
+const MAX_COMPARE = 16;
+function comparable(sel: StoragePackage[]): boolean {
+  return (
+    sel.length >= 2 &&
+    sel.length <= MAX_COMPARE &&
+    sel.every((p) => p.state === 'ready' && p.kind === sel[0].kind)
+  );
+}
+
+// "N files already in shared package X" with the action that extracts the
+// package's copies into it; only for who may manage and an agent that can.
+function SuggestionBanner({
+  p,
+  all,
+  onUse,
+  t,
+}: Readonly<{
+  p: StoragePackage;
+  all: StoragePackage[];
+  onUse: (p: StoragePackage, sharedId: string, files: string[]) => void;
+  t: Translation;
+}>) {
+  return (
+    <>
+      {p.shared_suggestions.map((s) => {
+        const target = all.find((x) => x.id === s.shared_id);
+        if (!target) return null;
+        return (
+          <Stack key={s.shared_id} direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <Typography variant="caption">
+              {t.storageSuggestionText(s.files.length, sharedPackageLabel(target))}
+            </Typography>
+            <Button
+              size="small"
+              aria-label={`${t.storageSuggestionUse} ${p.name}`}
+              onClick={() => onUse(p, s.shared_id, s.files)}
+            >
+              {t.storageSuggestionUse}
+            </Button>
+          </Stack>
+        );
+      })}
+    </>
+  );
+}
+
 // The server refuses a dependency edit on a package being ingested or deleted.
 function depsEditable(p: StoragePackage): boolean {
   return p.state !== 'ingesting' && p.state !== 'deleting';
@@ -184,6 +235,8 @@ export function StorageCatalogSection({
   const [deleting, setDeleting] = useState<StoragePackage | null>(null);
   const [copying, setCopying] = useState<StoragePackage | null>(null);
   const [editingDeps, setEditingDeps] = useState<StoragePackage | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [comparing, setComparing] = useState<StoragePackage[] | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -233,12 +286,33 @@ export function StorageCatalogSection({
     }
   };
 
+  const extractSuggestion = async (p: StoragePackage, sharedId: string, files: string[]) => {
+    try {
+      await api.extractToSharedPackage(server.id, {
+        package_ids: [p.id],
+        files,
+        existing_shared_id: sharedId,
+      });
+      await load();
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    }
+  };
+
+  const toggleSelected = (id: string) =>
+    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
   const toggle = (id: string) =>
     setExpanded((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   const status = catalog?.status;
   const canManage = catalog?.can_manage ?? false;
   const packages = catalog?.packages ?? [];
+  // Extract and the suggestions need the manage right and an agent that holds
+  // shared packages (it declares the content store with them; the server's
+  // refusal covers a gateway that withdrew it).
+  const canExtract = canManage && !!status?.shared_packages;
+  const picked = packages.filter((p) => selected.includes(p.id));
   const sorted = [...packages].sort(comparePackages);
   const binaries = sorted.filter((p) => p.kind === 'binary');
   const models = sorted.filter((p) => p.kind === 'model');
@@ -263,8 +337,28 @@ export function StorageCatalogSection({
     return [
       <TableRow key={p.id}>
         <TableCell>
-          {p.name}
+          <Stack direction="row" sx={{ alignItems: 'center' }}>
+            {p.state === 'ready' && (
+              <Checkbox
+                size="small"
+                checked={selected.includes(p.id)}
+                onChange={() => toggleSelected(p.id)}
+                slotProps={{
+                  input: { 'aria-label': `${t.storageCompareSelect} ${p.name}` },
+                }}
+              />
+            )}
+            <span>{p.name}</span>
+          </Stack>
           <SharedInfo p={p} all={packages} t={t} />
+          {canExtract && p.state === 'ready' && !p.shared && (
+            <SuggestionBanner
+              p={p}
+              all={packages}
+              onUse={(pk, id, files) => void extractSuggestion(pk, id, files)}
+              t={t}
+            />
+          )}
         </TableCell>
         <TableCell>{p.version}</TableCell>
         <TableCell>{p.variant}</TableCell>
@@ -378,6 +472,15 @@ export function StorageCatalogSection({
                 label={status.hf_token_configured ? t.storageHFTokenYes : t.storageHFTokenNo}
               />
             )}
+            {packages.length > 1 && (
+              <Button
+                size="small"
+                disabled={!comparable(picked)}
+                onClick={() => setComparing(picked)}
+              >
+                {t.storageCompareAction}
+              </Button>
+            )}
             <Button size="small" onClick={() => void load()}>
               {t.storageCatalogRefresh}
             </Button>
@@ -470,6 +573,23 @@ export function StorageCatalogSection({
           open
           onClose={() => setCopying(null)}
           onDone={() => void load()}
+          t={t}
+          api={api}
+        />
+      )}
+      {comparing && (
+        <StorageCompareDialog
+          serverId={server.id}
+          packages={comparing}
+          candidates={packages}
+          canExtract={canExtract}
+          versions={status?.versions ?? false}
+          open
+          onClose={() => setComparing(null)}
+          onDone={() => {
+            setSelected([]);
+            void load();
+          }}
           t={t}
           api={api}
         />

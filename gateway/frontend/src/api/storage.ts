@@ -96,6 +96,36 @@ export interface StorageAgentStatus {
   shared_packages: boolean;
 }
 
+// One content (by SHA-256) every compared package holds; paths maps each
+// package id to the path of that content in it.
+export interface StorageCommonFile {
+  sha256: string;
+  size: number;
+  paths: Record<string, string>;
+}
+
+export interface StorageCompare {
+  common: StorageCommonFile[];
+}
+
+// The coordinates of the shared package an extract creates. Category is a
+// model's, platform a binary's ('' inherits the packages' common one).
+export interface NewSharedPackage {
+  name: string;
+  version: string;
+  variant: string;
+  platform: string;
+  category: string;
+}
+
+// Exactly one of existing_shared_id and new is sent.
+export interface ExtractRequest {
+  package_ids: string[];
+  files: string[];
+  existing_shared_id?: string;
+  new?: NewSharedPackage;
+}
+
 export interface StorageCatalog {
   packages: StoragePackage[];
   can_manage: boolean;
@@ -353,6 +383,13 @@ export function storageApi(fetcher: Fetcher) {
         `${base(serverId)}/packages/${encodeURIComponent(packageId)}/dependencies`,
         { method: 'PUT', body: { dependencies } },
       ),
+    compareStoragePackages: (serverId: string, packageIds: string[]) =>
+      request<StorageCompare>(fetcher, `${base(serverId)}/compare`, {
+        method: 'POST',
+        body: { package_ids: packageIds },
+      }),
+    extractToSharedPackage: (serverId: string, body: ExtractRequest) =>
+      request<StorageJob>(fetcher, `${base(serverId)}/extract`, { method: 'POST', body }),
     createStorageUpload: (serverId: string, body: StorageUploadRequest) =>
       request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
     getStorageUploadStatus: (serverId: string, jobId: string, signal?: AbortSignal) =>

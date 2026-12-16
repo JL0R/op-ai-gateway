@@ -234,6 +234,24 @@ describe('StorageJobsSection', () => {
     await waitFor(() => expect(waits).toEqual([1000, 2000, 4000, 5000, 5000]));
   });
 
+  it('labels an extract job', async () => {
+    const active = [job({ kind: 'storage_extract', progress })];
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? active.splice(0, active.length) : [],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobKindExtract);
+  });
+
   it('lists the copy jobs onto an AI server in the server scope and lets the viewer cancel', async () => {
     const copy = job({
       id: 'c1',

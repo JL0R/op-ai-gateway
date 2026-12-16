@@ -499,4 +499,93 @@ describe('StorageCatalogSection', () => {
       expect(setStoragePackageDependencies).toHaveBeenCalledWith('srv_1', 'p1', ['sh1']),
     );
   });
+
+  it('compares the selected packages, for readers too', async () => {
+    const compareStoragePackages = vi.fn(async () => ({
+      common: [
+        { sha256: 'ab'.repeat(32), size: 5, paths: { p1: 'mmproj.gguf', p2: 'mmproj.gguf' } },
+      ],
+    }));
+    renderIt(
+      catalog({
+        can_manage: false,
+        packages: [pkg({ id: 'p1', name: 'qwen' }), pkg({ id: 'p2', name: 'llava' })],
+      }),
+      { compareStoragePackages },
+    );
+    const compareBtn = await screen.findByRole('button', { name: t.storageCompareAction });
+    expect(compareBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: `${t.storageCompareSelect} qwen` }));
+    expect(compareBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: `${t.storageCompareSelect} llava` }));
+    expect(compareBtn).toBeEnabled();
+    fireEvent.click(compareBtn);
+    await waitFor(() => expect(compareStoragePackages).toHaveBeenCalledWith('srv_1', ['p1', 'p2']));
+    const dlg = await screen.findByRole('dialog');
+    expect(await within(dlg).findByText('mmproj.gguf')).toBeInTheDocument();
+    expect(within(dlg).queryByRole('button', { name: t.storageExtractStart })).toBeNull();
+  });
+
+  it('does not compare packages of different kinds', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'p1', name: 'qwen' }),
+          pkg({ id: 'p2', name: 'llama', kind: 'binary', category: '' }),
+        ],
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole('checkbox', { name: `${t.storageCompareSelect} qwen` }),
+    );
+    fireEvent.click(screen.getByRole('checkbox', { name: `${t.storageCompareSelect} llama` }));
+    expect(screen.getByRole('button', { name: t.storageCompareAction })).toBeDisabled();
+  });
+
+  it('offers a suggested shared package and extracts into it', async () => {
+    const extractToSharedPackage = vi.fn(async () => ({}));
+    const api = renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'sh', name: 'mmproj', shared: true }),
+          pkg({
+            id: 'p1',
+            name: 'qwen',
+            shared_suggestions: [{ shared_id: 'sh', files: ['ab'.repeat(32), 'cd'.repeat(32)] }],
+          }),
+        ],
+      }),
+      { extractToSharedPackage },
+    );
+    expect(await screen.findByText(t.storageSuggestionText(2, 'mmproj'))).toBeInTheDocument();
+    const loads = api.getStorageCatalog.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: `${t.storageSuggestionUse} qwen` }));
+    await waitFor(() =>
+      expect(extractToSharedPackage).toHaveBeenCalledWith('srv_1', {
+        package_ids: ['p1'],
+        files: ['ab'.repeat(32), 'cd'.repeat(32)],
+        existing_shared_id: 'sh',
+      }),
+    );
+    await waitFor(() => expect(api.getStorageCatalog.mock.calls.length).toBeGreaterThan(loads));
+  });
+
+  it('hides the suggestion without the manage right or shared package support', async () => {
+    const packages = [
+      pkg({ id: 'sh', name: 'mmproj', shared: true }),
+      pkg({
+        id: 'p1',
+        name: 'qwen',
+        shared_suggestions: [{ shared_id: 'sh', files: ['ab'.repeat(32)] }],
+      }),
+    ];
+    renderIt(catalog({ packages, can_manage: false }));
+    await screen.findByText('qwen');
+    expect(screen.queryByText(t.storageSuggestionText(1, 'mmproj'))).toBeNull();
+    cleanup();
+    const base = catalog({ packages });
+    renderIt({ ...base, status: { ...base.status, shared_packages: false } });
+    await screen.findByText('qwen');
+    expect(screen.queryByText(t.storageSuggestionText(1, 'mmproj'))).toBeNull();
+  });
 });
