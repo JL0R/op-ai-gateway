@@ -18,7 +18,7 @@ import {
   Typography,
 } from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import type { InstalledPackage, InstalledPackages, PerfDisk } from '../api';
+import type { InstalledDependency, InstalledPackage, InstalledPackages, PerfDisk } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes, formatDiskBytes } from './shared/formatBytes';
@@ -26,7 +26,7 @@ import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { Panel } from './shared/Panel';
 
-// While a delete is active the list is polled once a second.
+// While a delete or a verify is active the list is polled once a second.
 export const INSTALLED_POLL_MS = 1000;
 // After a failed fetch the wait doubles (1 s, 2 s, 4 s ...) up to this.
 export const INSTALLED_POLL_MAX_MS = 5000;
@@ -36,7 +36,10 @@ export const INSTALLED_GONE_MAX_POLLS = 120;
 
 export type InstalledPackagesSectionProps = Readonly<{
   t: Translation;
-  api: Pick<PortalApi, 'listInstalledPackages' | 'deleteInstalledPackage'> &
+  api: Pick<
+    PortalApi,
+    'listInstalledPackages' | 'deleteInstalledPackage' | 'verifyInstalledPackage'
+  > &
     Partial<Pick<PortalApi, 'serverPerfHistory'>>;
   serverId: string;
   // Replaceable in tests (the poll wait); rejects when the signal aborts.
@@ -52,6 +55,34 @@ function deleteActive(p: InstalledPackage): boolean {
 function deleteSettledBad(p: InstalledPackage): boolean {
   const s = p.delete_job?.state;
   return s === 'failed' || s === 'cancelled';
+}
+
+// The agent reports a running verify as verifying; the job is running.
+function verifyActive(p: InstalledPackage): boolean {
+  const s = p.verify_job?.state;
+  return s === 'queued' || s === 'running';
+}
+
+// A delete or a verify of the package is active.
+function jobActive(p: InstalledPackage): boolean {
+  return deleteActive(p) || verifyActive(p);
+}
+
+// The verify line of the status cell: running, verified unchanged (with when
+// it finished), cancelled (by an operator or by a delete of the package), a
+// mismatch with the differing path relative to the package root, or another
+// failure with its label; '' without a verify.
+function verifyStatus(p: InstalledPackage, t: Translation): string {
+  const j = p.verify_job;
+  if (!j) return '';
+  if (verifyActive(p)) return t.installedPackagesVerifying;
+  if (j.state === 'done') return t.installedPackagesVerified(formatDate(j.finished_at ?? '', ''));
+  if (j.state === 'cancelled') return t.installedPackagesVerifyCancelled;
+  if (j.error_code === 'install.verify_mismatch') {
+    return t.installedPackagesVerifyMismatch(j.error_message);
+  }
+  const msg = j.error_code ? formatChatRunErrorCode(j.error_code, t) : j.error_message;
+  return msg ? `${t.installedPackagesVerifyFailed}: ${msg}` : t.installedPackagesVerifyFailed;
 }
 
 // A delete finished (done) whose row has not gone yet: the next telemetry
@@ -88,19 +119,19 @@ type PollDeps = {
 type PollState = { failures: number; goneWaits: number };
 type PollStep = { stop: boolean; delay: number };
 
-// Whether another poll is due after a successful fetch: while a delete is
-// active (or a finished delete's row has not gone yet). Forgets the deleted
-// ids whose row is gone.
+// Whether another poll is due after a successful fetch: while a delete or a
+// verify is active (or a finished delete's row has not gone yet). Forgets the
+// deleted ids whose row is gone.
 function pollAgain(res: InstalledPackages, deleted: Set<string>, st: PollState): boolean {
   const listed = new Set(res.packages.map((p) => p.install_job_id));
   for (const id of deleted) if (!listed.has(id)) deleted.delete(id);
   const pending = res.packages.some(
-    (p) => deleteActive(p) || (deleted.has(p.install_job_id) && !deleteSettledBad(p)),
+    (p) => jobActive(p) || (deleted.has(p.install_job_id) && !deleteSettledBad(p)),
   );
   if (!pending) return false;
-  // An active delete polls without limit; only the wait for a vanished
-  // row is bounded.
-  return res.packages.some(deleteActive) || ++st.goneWaits <= INSTALLED_GONE_MAX_POLLS;
+  // An active delete or verify polls without limit; only the wait for a
+  // vanished row is bounded.
+  return res.packages.some(jobActive) || ++st.goneWaits <= INSTALLED_GONE_MAX_POLLS;
 }
 
 // One fetch of the poll loop: stop, or the wait before the next fetch (a
@@ -190,10 +221,90 @@ function StateChangedHint({ p, t }: Readonly<{ p: InstalledPackage; t: Translati
   );
 }
 
-function packageName(p: InstalledPackage): string {
+function packageName(p: InstalledPackage | InstalledDependency): string {
   const category = p.category ? `${p.category}/` : '';
   const version = p.version ? ` ${p.version}` : '';
-  return `${category}${p.name}${version}`;
+  const variant = p.variant ? ` (${p.variant})` : '';
+  return `${category}${p.name}${version}${variant}`;
+}
+
+// Shared state under the name: the shared badge, how a shared package is held
+// (only as a dependency, or kept because it was copied explicitly) and the
+// shared packages the package depends on.
+function SharedInfo({ p, t }: Readonly<{ p: InstalledPackage; t: Translation }>) {
+  const deps = p.dependencies ?? [];
+  return (
+    <>
+      {p.shared && (
+        <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <Chip size="small" color="info" label={t.installedPackagesShared} />
+          {p.as_dependency ? (
+            <Tooltip title={t.installedPackagesAsDependencyHint}>
+              <Chip size="small" variant="outlined" label={t.installedPackagesAsDependency} />
+            </Tooltip>
+          ) : (
+            <Tooltip title={t.installedPackagesKeptHint}>
+              <Chip size="small" variant="outlined" label={t.installedPackagesKept} />
+            </Tooltip>
+          )}
+        </Stack>
+      )}
+      {deps.length > 0 && (
+        <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
+          {`${t.installedPackagesDependsOn}: ${deps.map(packageName).join(', ')}`}
+        </Typography>
+      )}
+    </>
+  );
+}
+
+// The row's actions: Verify (only for an agent that can verify) and Delete,
+// both disabled while a delete is active or a finished one's row waits to
+// vanish (busy), and while a verify of the package runs (Delete is held until
+// the verify stopped, so it never races the agent's reading of the files).
+function RowActions({
+  p,
+  t,
+  busy,
+  canVerify,
+  onVerify,
+  onDelete,
+}: Readonly<{
+  p: InstalledPackage;
+  t: Translation;
+  busy: boolean;
+  canVerify: boolean;
+  onVerify: () => void;
+  onDelete: () => void;
+}>) {
+  const name = packageName(p);
+  return (
+    <>
+      {canVerify && (
+        <Tooltip title={t.installedPackagesVerifyHint}>
+          <span>
+            <Button
+              size="small"
+              disabled={busy || verifyActive(p)}
+              aria-label={`${t.installedPackagesVerify}: ${name}`}
+              onClick={onVerify}
+            >
+              {t.installedPackagesVerify}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+      <Button
+        size="small"
+        color="error"
+        disabled={busy || verifyActive(p)}
+        aria-label={`${t.installedPackagesDelete}: ${name}`}
+        onClick={onDelete}
+      >
+        {t.installedPackagesDelete}
+      </Button>
+    </>
+  );
 }
 
 export function InstalledPackagesSection({
@@ -273,6 +384,19 @@ export function InstalledPackagesSection({
     setKick((k) => k + 1);
   }, [api, deleting, serverId]);
 
+  const startVerify = useCallback(
+    async (p: InstalledPackage) => {
+      setActionError('');
+      try {
+        await api.verifyInstalledPackage(serverId, p.install_job_id);
+      } catch (err) {
+        setActionError(formatPortalError(err, tRef.current));
+      }
+      setKick((k) => k + 1);
+    },
+    [api, serverId],
+  );
+
   const pkgName = packageName;
 
   const status = (p: InstalledPackage) => {
@@ -341,12 +465,16 @@ export function InstalledPackagesSection({
                   // waits to vanish (it would only answer not-found).
                   const busy =
                     deleteActive(p) || deleteDone(p, deletedRef.current.has(p.install_job_id));
+                  const verifyLine = verifyStatus(p, t);
                   return (
                     <TableRow key={p.install_job_id} data-testid={`installed-${p.install_job_id}`}>
                       <TableCell>{kindLabel(t, p.kind)}</TableCell>
                       <TableCell>{p.category}</TableCell>
-                      <TableCell>{p.name}</TableCell>
-                      <TableCell>{p.version}</TableCell>
+                      <TableCell>
+                        {p.name}
+                        <SharedInfo p={p} t={t} />
+                      </TableCell>
+                      <TableCell>{p.variant ? `${p.version} (${p.variant})` : p.version}</TableCell>
                       <TableCell>{formatBytes(p.bytes)}</TableCell>
                       <TableCell>{formatDate(p.installed_at, '')}</TableCell>
                       <TableCell>{targetLabel(t, p.target)}</TableCell>
@@ -388,19 +516,33 @@ export function InstalledPackagesSection({
                               />
                             </Tooltip>
                           )}
+                          {p.installed_earlier && (
+                            <Tooltip title={t.installedPackagesEarlierContentHint}>
+                              <Chip
+                                size="small"
+                                color="info"
+                                variant="outlined"
+                                label={t.installedPackagesEarlierContent}
+                              />
+                            </Tooltip>
+                          )}
                           {status(p)}
+                          {verifyLine && (
+                            <Typography variant="body2" sx={{ wordBreak: 'break-all' }}>
+                              {verifyLine}
+                            </Typography>
+                          )}
                         </Stack>
                       </TableCell>
                       <TableCell>
-                        <Button
-                          size="small"
-                          color="error"
-                          disabled={busy}
-                          aria-label={`${t.installedPackagesDelete}: ${pkgName(p)}`}
-                          onClick={() => setDeleting(p)}
-                        >
-                          {t.installedPackagesDelete}
-                        </Button>
+                        <RowActions
+                          p={p}
+                          t={t}
+                          busy={busy}
+                          canVerify={data.verify_supported === true}
+                          onVerify={() => void startVerify(p)}
+                          onDelete={() => setDeleting(p)}
+                        />
                       </TableCell>
                     </TableRow>
                   );

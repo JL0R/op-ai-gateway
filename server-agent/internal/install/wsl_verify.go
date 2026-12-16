@@ -284,6 +284,12 @@ func (l *Ledger) noteWSLVerdict(jobID string, began time.Time, verified bool) {
 // without a verdict (errWSLCheckUnavailable) drops the fresh results and
 // stores no state. A ctx that ended stores nothing and returns its error.
 func (l *Ledger) verifyWSLRecord(ctx context.Context, rec Record, boot bool) error {
+	return l.verifyWSLRecordWith(ctx, rec, boot, false)
+}
+
+// verifyWSLRecordWith is verifyWSLRecord; with full no hash cache is handed
+// to the helper, so it hashes every file (an on-demand verify).
+func (l *Ledger) verifyWSLRecordWith(ctx context.Context, rec Record, boot, full bool) error {
 	c := l.wslChecker()
 	if c == nil {
 		l.dropFresh(rec.JobID)
@@ -299,7 +305,11 @@ func (l *Ledger) verifyWSLRecord(ctx context.Context, rec Record, boot bool) err
 	}
 	gen := l.freshGenOf(rec.JobID)
 	at := time.Now()
-	ans, err := c.checkWSLRecord(ctx, rec, snap, l.wslStatsOf(rec.JobID), boot)
+	var stats []StatKey
+	if !full {
+		stats = l.wslStatsOf(rec.JobID)
+	}
+	ans, err := c.checkWSLRecord(ctx, rec, snap, stats, boot)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

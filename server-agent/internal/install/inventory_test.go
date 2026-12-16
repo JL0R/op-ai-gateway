@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"op-ai-server-agent/internal/sample"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -79,4 +80,47 @@ func TestInventoryV2Fields(t *testing.T) {
 			t.Fatalf("plain entry beside a snapshot record = %+v", p)
 		}
 	})
+}
+
+func TestInventoryReportsVariant(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	rec := versionedModelRecord(t, e, "j-var", "chat", "qwen", "v2", "q4")
+	rec.Version, rec.Variant = "v2", "q4"
+	must(t, led.Add(rec))
+	in := ledgerInstaller(t, e, led, nil)
+	if got := inventoryEntry(t, in, "j-var"); got.Variant != "q4" || got.Version != "v2" {
+		t.Fatalf("entry = %+v", got)
+	}
+}
+
+// TestInventoryReportsSharedAndDeps: a shared package's entry carries
+// shared (and as_dependency when installed only for a dependant), a
+// dependant's its dependencies by key and digest; a plain entry carries
+// none of them.
+func TestInventoryReportsSharedAndDeps(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	plain := binaryRecordAt(t, e, "j-plain", "llama", "b2")
+	for _, r := range []Record{sh, dep, plain} {
+		must(t, led.Add(r))
+	}
+	in := ledgerInstaller(t, e, led, nil)
+
+	if got := inventoryEntry(t, in, "j-sh"); !got.Shared || !got.AsDependency || len(got.Dependencies) != 0 {
+		t.Fatalf("shared entry = %+v", got)
+	}
+	want := []sample.InstalledDependency{{Kind: "binary", Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: sh.Digest}}
+	if got := inventoryEntry(t, in, "j-dep"); got.Shared || got.AsDependency || !reflect.DeepEqual(got.Dependencies, want) {
+		t.Fatalf("dependant entry = %+v", got)
+	}
+	raw, err := json.Marshal(inventoryEntry(t, in, "j-plain"))
+	must(t, err)
+	if strings.Contains(string(raw), `"shared"`) || strings.Contains(string(raw), `"dependencies"`) || strings.Contains(string(raw), `"as_dependency"`) {
+		t.Fatalf("plain entry carries shared fields: %s", raw)
+	}
 }

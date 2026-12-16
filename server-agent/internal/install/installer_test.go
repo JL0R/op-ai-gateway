@@ -17,10 +17,12 @@ import (
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -989,5 +991,224 @@ func TestCapsReportScriptSettings(t *testing.T) {
 			t.Errorf("%s: caps = %+v, want allow_scripts %v", name, caps, c.want)
 		}
 		in.Close()
+	}
+}
+
+// sharedCopy is binaryCopy of the shared package cudart b1 cuda-12.4.
+func sharedCopy(t *testing.T, srv *httptest.Server, id string, archive []byte) transfer.CopyJob {
+	t.Helper()
+	c := binaryCopy(t, srv, id, archive)
+	c.Package.Name, c.Package.Version, c.Package.Variant, c.Package.Shared = "cudart", "b1", "cuda-12.4", true
+	return c
+}
+
+// refOfCopy is the reference a dependant's entry carries for the package of
+// copy c: its key and package digest.
+func refOfCopy(c transfer.CopyJob) transfer.DependencyRef {
+	d := make([]pkgfmt.FileDigest, len(c.Package.Files))
+	for i, f := range c.Package.Files {
+		d[i] = pkgfmt.FileDigest{RelPath: f.RelPath, SHA256: f.SHA256}
+	}
+	p := c.Package
+	return transfer.DependencyRef{Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Digest: pkgfmt.PackageDigest(d)}
+}
+
+// TestSharedPackageInstallsBelowShared: a shared package lands below the
+// install dir's .shared directory and its record carries Shared and
+// AsDependency; a WSL target refuses shared packages and dependants, and an
+// installer without a ledger refuses both.
+func TestSharedPackageInstallsBelowShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-s", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := ledgerInstaller(t, e, led, nil)
+	c := sharedCopy(t, srv, "job-s", archive)
+	c.AsDependency = true
+	in.Apply(docOf(c))
+	r := waitPhase(t, in, "job-s", transfer.PhaseDone)
+
+	final := filepath.Join(e.bins, ".shared", "cudart", "b1", "cuda-12.4")
+	if r.Result == nil || r.Result.Path != final || !exists(filepath.Join(final, "lib", "libggml.so")) {
+		t.Fatalf("result = %+v", r.Result)
+	}
+	rec, ok := led.Committed("job-s")
+	if !ok || !rec.Shared || !rec.AsDependency || rec.Path != final || len(rec.Dependencies) != 0 {
+		t.Fatalf("record = %+v (%v)", rec, ok)
+	}
+
+	t.Run("a WSL target refuses shared packages and dependants", func(t *testing.T) {
+		target := &WSLTarget{Distro: testDistro, Root: "/srv/ai", Helper: "/opt/op/op-ai-server-agent", Exe: "wsl.exe", User: "ai"}
+		in, _ := newLifecycle(t, Options{Ledger: newFakeLedger(), WSLTargets: map[string]*WSLTarget{testDistro: target}})
+		sh := sharedCopy(t, srv, "job-ws", archive)
+		dep := binaryCopy(t, srv, "job-wd", archive)
+		sh.Target, dep.Target = "wsl:"+testDistro, "wsl:"+testDistro
+		dep.Dependencies = []transfer.DependencyRef{refOfCopy(c)}
+		in.Apply(docOf(sh, dep))
+		for _, id := range []string{"job-ws", "job-wd"} {
+			if r := waitPhase(t, in, id, transfer.PhaseFailed); r.ErrorCode != CodeDependenciesUnsupported {
+				t.Fatalf("%s = %+v", id, r)
+			}
+		}
+	})
+	t.Run("no ledger, no shared packages or dependants", func(t *testing.T) {
+		in, _ := newLifecycle(t, Options{})
+		dep := binaryCopy(t, srv, "job-nd", archive)
+		dep.Dependencies = []transfer.DependencyRef{refOfCopy(c)}
+		in.Apply(docOf(sharedCopy(t, srv, "job-ns", archive), dep))
+		for _, id := range []string{"job-ns", "job-nd"} {
+			if r := waitPhase(t, in, id, transfer.PhaseFailed); r.ErrorCode != CodeLedgerUnavailable {
+				t.Fatalf("%s = %+v", id, r)
+			}
+		}
+	})
+	t.Run("malformed shared entries", func(t *testing.T) {
+		in, _ := newLifecycle(t, Options{Ledger: newFakeLedger()})
+		withDeps := sharedCopy(t, srv, "job-m1", archive)
+		withDeps.Dependencies = []transfer.DependencyRef{refOfCopy(c)}
+		notShared := binaryCopy(t, srv, "job-m2", archive)
+		notShared.AsDependency = true
+		badRef := binaryCopy(t, srv, "job-m3", archive)
+		ref := refOfCopy(c)
+		ref.Digest = "d"
+		badRef.Dependencies = []transfer.DependencyRef{ref}
+		in.Apply(docOf(withDeps, notShared, badRef))
+		for _, id := range []string{"job-m1", "job-m2", "job-m3"} {
+			if r := waitPhase(t, in, id, transfer.PhaseFailed); r.ErrorCode != CodeInvalidJob {
+				t.Fatalf("%s = %+v", id, r)
+			}
+		}
+	})
+}
+
+// TestDependantWaitsForDependency: a dependant stays queued (reason
+// install.dependency_pending, nothing pulled) while a copy of the document
+// installs its shared package, until a committed shared record with equal
+// key and digest exists; then it installs and records its dependencies. A
+// reference that no record and no copy of the document satisfies (another
+// digest) fails at once with install.dependency_missing.
+func TestDependantWaitsForDependency(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	for _, id := range []string{"job-s", "job-d", "job-x"} {
+		src.set(id, archive)
+	}
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := ledgerInstaller(t, e, led, nil)
+	sh := sharedCopy(t, srv, "job-s", archive)
+	sh.AsDependency = true
+	dep := binaryCopy(t, srv, "job-d", archive)
+	dep.Dependencies = []transfer.DependencyRef{refOfCopy(sh)}
+	other := binaryCopy(t, srv, "job-x", archive)
+	other.Package.Version = "b6200"
+	wrong := refOfCopy(sh)
+	wrong.Digest = sha([]byte("another content"))
+	other.Dependencies = []transfer.DependencyRef{wrong}
+
+	release := src.hold("job-s")
+	in.Apply(docOf(dep, other, sh))
+	waitPhase(t, in, "job-s", transfer.PhaseTransferring)
+	if r := waitPhase(t, in, "job-d", transfer.PhaseQueued); r.ErrorCode != CodeDependencyPending || r.ErrorMessage == "" {
+		t.Fatalf("waiting dependant = %+v", r)
+	}
+	if r := waitPhase(t, in, "job-x", transfer.PhaseFailed); r.ErrorCode != CodeDependencyMissing {
+		t.Fatalf("a dependant of another digest = %+v", r)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if r, _ := jobReport(in, "job-d"); r.Phase != transfer.PhaseQueued || r.BytesDone != 0 || len(src.seenRanges()) != 1 {
+		t.Fatalf("the dependant did not wait: %+v, requests %v", r, src.seenRanges())
+	}
+
+	release()
+	waitPhase(t, in, "job-s", transfer.PhaseDone)
+	waitPhase(t, in, "job-d", transfer.PhaseDone)
+	rec, ok := led.Committed("job-d")
+	want := []DependencyRef{{Kind: pkgfmt.KindBinary, Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: refOfCopy(sh).Digest}}
+	if !ok || rec.Shared || rec.AsDependency || !reflect.DeepEqual(rec.Dependencies, want) {
+		t.Fatalf("dependant record = %+v (%v)", rec, ok)
+	}
+}
+
+// TestDependencyGoneBeforeInstallFails: the dependencies are checked again
+// under the install lock right before the record is begun; a shared record
+// removed while the dependant was pulling fails it install.dependency_missing
+// with nothing installed.
+func TestDependencyGoneBeforeInstallFails(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-s", archive)
+	src.set("job-d", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := ledgerInstaller(t, e, led, nil)
+	sh := sharedCopy(t, srv, "job-s", archive)
+	in.Apply(docOf(sh))
+	waitPhase(t, in, "job-s", transfer.PhaseDone)
+
+	release := src.hold("job-d")
+	dep := binaryCopy(t, srv, "job-d", archive)
+	dep.Dependencies = []transfer.DependencyRef{refOfCopy(sh)}
+	in.Apply(docOf(sh, dep))
+	waitPhase(t, in, "job-d", transfer.PhaseTransferring)
+	must(t, led.Remove("job-s"))
+	release()
+	if r := waitPhase(t, in, "job-d", transfer.PhaseFailed); r.ErrorCode != CodeDependencyMissing {
+		t.Fatalf("dependant = %+v", r)
+	}
+	if exists(filepath.Join(e.bins, "llama.cpp", "b6100")) || led.Pending("job-d") {
+		t.Fatal("the dependant was installed without its dependency")
+	}
+}
+
+// blockingDepsLedger is a Ledger whose DependenciesInstalled, once armed,
+// waits until release is closed.
+type blockingDepsLedger struct {
+	*Ledger
+	armed   atomic.Bool
+	release chan struct{}
+}
+
+func (l *blockingDepsLedger) DependenciesInstalled(refs []DependencyRef) bool {
+	if l.armed.Load() {
+		<-l.release
+	}
+	return l.Ledger.DependenciesInstalled(refs)
+}
+
+// TestReportNeverWaitsForTheLedger: the ledger's lock is a leaf the installer
+// never takes under mu, so a ledger busy writing its file holds up neither
+// Report nor the scheduler: a waiting dependant's readiness is cached and
+// refreshed outside mu.
+func TestReportNeverWaitsForTheLedger(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-s", archive)
+	e := newLedgerEnv(t)
+	led := &blockingDepsLedger{Ledger: e.open(t), release: make(chan struct{})}
+	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: led})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.Close)
+	t.Cleanup(func() { close(led.release) }) // runs before Close
+	sh := sharedCopy(t, srv, "job-s", archive)
+	dep := binaryCopy(t, srv, "job-d", archive)
+	dep.Dependencies = []transfer.DependencyRef{refOfCopy(sh)}
+	src.hold("job-s") // the shared package's copy never ends: job-d waits
+	in.Apply(docOf(dep, sh))
+	waitPhase(t, in, "job-d", transfer.PhaseQueued)
+
+	led.armed.Store(true)
+	done := make(chan transfer.Report, 1)
+	go func() { done <- in.Report() }()
+	select {
+	case rep := <-done:
+		if len(rep.Jobs) != 2 || rep.Jobs[0].JobID != "job-d" || rep.Jobs[0].ErrorCode != CodeDependencyPending {
+			t.Fatalf("report = %+v", rep.Jobs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Report waited for the ledger")
 	}
 }

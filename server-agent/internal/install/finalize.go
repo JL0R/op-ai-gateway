@@ -398,7 +398,22 @@ func SealAndSnapshot(abs string, entrypoints []string, cache *StatCache) ([]Snap
 // install.target_exists. The ledger is called under installMu only (never
 // under mu); Begin and Commit validate and write the ledger file but hash
 // nothing. A scripted package goes through installScripted instead.
+//
+// With install_dedup_hardlinks (dedupApplies) every file is recorded Linked
+// at Begin, and between the rename and Commit each file at its final path is
+// adopted into the store (dedupLocked); a file that stayed plain has its
+// flag cleared (SetLinked) before Commit. A crash in between leaves the
+// pending record and a complete tree (Adopt never removes a package file
+// before its replacement is in place): the next OpenLedger sets each Linked
+// flag from the disk and commits it.
 func (in *Installer) install(ctx context.Context, st *jobState, tree string, files []RecordFile, desc *pkgfmt.Descriptor) (string, error) {
+	dedup := in.dedupApplies(st)
+	var trust entryTrust
+	if dedup {
+		// Hash the present store entries for this job now, outside installMu.
+		trust = in.blobs[st.kind].Prepare(files)
+		files = withLinked(files)
+	}
 	in.installMu.Lock()
 	defer in.installMu.Unlock()
 	m, abs, err := in.moveLocked(ctx, st, tree, files, desc, "")
@@ -411,7 +426,13 @@ func (in *Installer) install(ctx context.Context, st *jobState, tree string, fil
 		m.rollback()
 		return "", err
 	}
+	if dedup {
+		if err := in.dedupLocked(st, m, files, trust); err != nil {
+			return "", err
+		}
+	}
 	if err := m.commit(); err != nil {
+		in.unshare(st, files)
 		m.rollback()
 		return "", &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
@@ -434,8 +455,14 @@ func (in *Installer) moveLocked(ctx context.Context, st *jobState, tree string, 
 	} else if exists {
 		return nil, "", &Error{Code: CodeTargetExists}
 	}
+	if !in.depsReady(st) {
+		// A shared package it depends on was deleted since the job started;
+		// under installMu no delete runs now, and a delete of a shared
+		// package counts this job's pending record from Begin on.
+		return nil, "", &Error{Code: CodeDependencyMissing}
+	}
 	abs := filepath.Join(st.dir, filepath.FromSlash(st.finalRel))
-	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel)}
+	m := &finalMove{root: root, led: in.opts.Ledger, jobID: st.id, tree: tree, finalRel: st.finalRel, parent: path.Dir(st.finalRel), keep: nativeKeep(st.kind, st.job.spec.Package.Shared)}
 	if err := in.beginRecord(st, abs, files, desc, phase); err != nil {
 		return nil, "", err
 	}
@@ -575,21 +602,21 @@ func (in *Installer) beginRecord(st *jobState, abs string, files []RecordFile, d
 		return nil
 	}
 	j := st.job
-	digests := make([]pkgfmt.FileDigest, len(j.spec.Package.Files))
-	for i, f := range j.spec.Package.Files {
-		digests[i] = pkgfmt.FileDigest{RelPath: f.RelPath, SHA256: f.SHA256}
-	}
 	pkg := j.spec.Package
 	rec := Record{
 		JobID: st.id, PackageID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category,
-		Name: pkg.Name, Version: pkg.Version, Digest: pkgfmt.PackageDigest(digests),
+		Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant, Digest: manifestDigest(pkg.Files),
 		Path: abs, Files: files, InstalledAt: in.opts.Now(),
 		Descriptor: desc, Phase: phase,
+		Shared: pkg.Shared, AsDependency: pkg.Shared && j.spec.AsDependency, Dependencies: st.deps,
 	}
 	if st.wsl != nil {
 		rec.Target = wslTargetName(st.wsl)
 	}
 	if err := led.Begin(rec); err != nil {
+		if errors.Is(err, ErrLedgerNested) {
+			return &Error{Code: CodeTargetNested}
+		}
 		return &Error{Code: CodeRecordFailed, Err: errors.New("the installation could not be recorded")}
 	}
 	return nil
@@ -605,6 +632,7 @@ type finalMove struct {
 	finalRel      string
 	parent        string
 	parentExisted bool
+	keep          int // leading segments of parent that are layout, never pruned
 }
 
 // abort drops the pending ledger record.
@@ -619,6 +647,7 @@ func (m *finalMove) abort() {
 func (m *finalMove) dropParent() {
 	if !m.parentExisted {
 		_ = m.root.Remove(m.parent) // only if still empty
+		pruneParents(m.root, m.parent, m.keep)
 	}
 }
 

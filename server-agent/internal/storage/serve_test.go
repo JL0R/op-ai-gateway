@@ -417,3 +417,34 @@ func TestServeGrantChangesDoNotDeadlockWithHashMisses(t *testing.T) {
 		t.Fatal("deadlock between Apply and hash cache misses")
 	}
 }
+
+// A binary installed before versions and variants (binaries/<name>/<version>.zip)
+// is still located for a grant and still deletable.
+func TestServeLegacyBinaryUnchanged(t *testing.T) {
+	s, bin, _ := newTestServer(t)
+	data := []byte("zip")
+	p := filepath.Join(bin, "llama", "b1.zip")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(p)
+	ent := catalogEntry{
+		ID: "bl1", Kind: "binary", Name: "llama", Version: "b1", ArchiveFormat: "zip",
+		Files: []catalogFile{{RelPath: "b1.zip", Size: int64(len(data)), SHA256: hexSum(data), MTimeNS: fi.ModTime().UnixNano()}},
+	}
+	if err := writeCatalogEntry(s.bin, ent); err != nil {
+		t.Fatal(err)
+	}
+	spec := transfer.FileSpec{RelPath: "b1.zip", Size: int64(len(data)), SHA256: hexSum(data)}
+	root, rel, cf := s.grantFileTarget(ent, spec)
+	if root == nil || rel != "llama/b1.zip" || cf == nil {
+		t.Fatalf("grant target: %v %q %v", root != nil, rel, cf)
+	}
+	applyDelete(t, s, "job-del", "bl1")
+	if exists(p) {
+		t.Fatal("legacy binary not deleted")
+	}
+}

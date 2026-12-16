@@ -37,6 +37,14 @@ const AgentFeatureStorageTarget = "storage_target"
 // known yet counts as not declaring it.
 const AgentFeatureInstalledBinaries = "runtime_installed_binaries"
 
+// AgentFeatureInstalledVerify is the feature an agent declares (since agent
+// 0.34.0) when it answers the target section's verifies: it re-hashes every
+// file of one installed package against its install ledger and reports done
+// or install.verify_mismatch. A verify is created (and so delivered) only for
+// an agent that declares it, besides runtime_installed_binaries and
+// storage_target (ErrInstalledVerifyUnsupported otherwise).
+const AgentFeatureInstalledVerify = "installed_verify"
+
 // AgentFeatureInstallScripts is the feature an agent declares when it runs a
 // binary package's install script (op-package.json install_script). A script
 // package is offered to and copied onto only such an agent: an older one
@@ -76,6 +84,35 @@ const AgentFeatureMirrorOCIPorts = "mirror_oci_ports"
 // declaring it gets sync and sync_peers in its source specs, and only a peer
 // declaring it is listed as a sync peer.
 const AgentFeatureMirrorSync = "mirror_sync"
+
+// AgentFeatureStorageVersions is the feature an agent declares (since agent
+// 0.34.0) when it stores and installs packages with a version, a variant or a
+// platform at paths of their own. A package with a variant, a model with a
+// version or a binary whose platform did not come from a descriptor is
+// delivered only to an agent that declares it (copy.agent_too_old otherwise);
+// a legacy package stays deliverable to every agent.
+const AgentFeatureStorageVersions = "storage_versions"
+
+// AgentFeatureSharedPackages is the feature an agent declares (since agent
+// 0.34.0) when it installs shared packages below its shared directory and
+// admits a package only once the shared packages it depends on are installed.
+// A copy of a shared package or of a package with dependencies goes only to an
+// agent that declares it (copy.agent_too_old otherwise).
+const AgentFeatureSharedPackages = "storage_shared_packages"
+
+// AgentFeatureStorageContentStore is the feature an agent declares (since
+// agent 0.34.0) when its storage directories keep every package file as a
+// link into a content store. An extract job (ExtractToSharedPackage) is
+// created and delivered only for a storage server whose agent declares it
+// (storage.agent_too_old otherwise).
+const AgentFeatureStorageContentStore = "storage_content_store"
+
+// AgentFeatureStorageGitHub is the feature an agent declares (since agent
+// 0.34.0) when it lists GitHub releases and downloads release assets
+// (storage.github_lists, storage.github_imports). Listings and imports are
+// created and delivered only for a storage server whose agent declares it
+// (storage.agent_too_old otherwise).
+const AgentFeatureStorageGitHub = "storage_github"
 
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
@@ -167,6 +204,58 @@ type AgentStorageSectionDTO struct {
 	// (mirrorServeSection); absent while it serves no source and has no
 	// mirror work.
 	Mirror *AgentMirrorServeSectionDTO `json:"mirror,omitempty"`
+	// Extracts move files common to several packages into a shared package;
+	// absent when there are none (an agent before 0.34.0 never gets one).
+	Extracts []AgentExtractDTO `json:"extracts,omitempty"`
+	// ExtractAcks are the extract jobs whose outcome the gateway settled,
+	// sorted: the agent stops reporting them (it reports a finished
+	// extract's outcome until then, also after the job left Extracts).
+	ExtractAcks []string `json:"extract_acks,omitempty"`
+	// GitHubLists ask for a repository's releases and GitHubImports download
+	// release assets as binary packages; absent when there are none, and
+	// only ever sent to an agent declaring storage_github.
+	GitHubLists   []AgentGitHubListDTO   `json:"github_lists,omitempty"`
+	GitHubImports []AgentGitHubImportDTO `json:"github_imports,omitempty"`
+}
+
+// AgentGitHubListDTO asks the storage server to list the releases of the
+// GitHub repository Repo ("owner/name"); ID keys the request and its result.
+type AgentGitHubListDTO struct {
+	ID   string `json:"id"`
+	Repo string `json:"repo"`
+}
+
+// AgentGitHubImportDTO is one GitHub release asset download: the asset (by
+// id, with its name, size and GitHub's SHA-256 digest from the listing)
+// becomes the binary package PackageID at name/version/variant/platform.
+type AgentGitHubImportDTO struct {
+	JobID     string `json:"job_id"`
+	PackageID string `json:"package_id"`
+	Repo      string `json:"repo"`
+	Tag       string `json:"tag"`
+	AssetID   int64  `json:"asset_id"`
+	AssetName string `json:"asset_name"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Variant   string `json:"variant,omitempty"`
+	Platform  string `json:"platform,omitempty"`
+	Shared    bool   `json:"shared,omitempty"`
+}
+
+// AgentExtractDTO asks the storage server to move the contents with the
+// SHA-256 in Files out of every package in Packages and into the shared
+// package Shared. Existing marks a shared package that already holds every
+// file; otherwise Shared is created (a model's files name each content's
+// rel_path, size and SHA-256; a binary's single file its archive's rel_path).
+type AgentExtractDTO struct {
+	JobID       string              `json:"job_id"`
+	Shared      AgentPackageSpecDTO `json:"shared"`
+	Existing    bool                `json:"existing,omitempty"`
+	Packages    []string            `json:"packages"`
+	Files       []string            `json:"files"`
+	LibraryDirs []string            `json:"library_dirs,omitempty"`
 }
 
 // AgentCopyGrantDTO lets one copy job read a package's files from a storage
@@ -180,10 +269,21 @@ type AgentCopyGrantDTO struct {
 	ExpiresAt      time.Time          `json:"expires_at"`
 }
 
-// AgentTargetSectionDTO is what a copy target has to pull and install.
+// AgentTargetSectionDTO is what a copy target has to pull and install, which
+// installed packages it deletes and which it verifies.
 type AgentTargetSectionDTO struct {
-	Copies  []AgentCopyJobDTO         `json:"copies"`
-	Deletes []AgentInstalledDeleteDTO `json:"deletes"`
+	Copies   []AgentCopyJobDTO         `json:"copies"`
+	Deletes  []AgentInstalledDeleteDTO `json:"deletes"`
+	Verifies []AgentInstalledVerifyDTO `json:"verifies"`
+}
+
+// AgentInstalledVerifyDTO asks a target agent to re-hash every file of one
+// package it installed against its install ledger: InstallJobID names the
+// copy job that installed it (the ledger key), JobID is the installed_verify
+// job whose outcome the agent reports.
+type AgentInstalledVerifyDTO struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
 }
 
 // AgentInstalledDeleteDTO asks a target agent to remove one package it
@@ -208,6 +308,27 @@ type AgentCopyJobDTO struct {
 	// host, "wsl:<distro>" for one of its WSL install roots (only for an
 	// agent that declares AgentFeatureInstallWSLTargets).
 	Target string `json:"target,omitempty"`
+	// Dependencies are the shared packages the package depends on, by key and
+	// digest (package ids are per storage server and mean nothing to the
+	// agent): it admits the copy only once a committed shared record with
+	// equal coordinates and digest exists for each.
+	Dependencies []AgentDependencyRef `json:"dependencies,omitempty"`
+	// AsDependency marks the copy of a shared package the gateway created
+	// only because a dependant needs it (dependencyJobs): the agent removes
+	// such a package again once its last dependant is deleted.
+	AsDependency bool `json:"as_dependency,omitempty"`
+}
+
+// AgentDependencyRef names a shared package an agent must have installed: the
+// package key and its digest (catalogPackageDigest, equal to the agent's
+// package digest and install record digest).
+type AgentDependencyRef struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // AgentSourceEndpointDTO is where the storage server's listener is reached.
@@ -225,8 +346,13 @@ type AgentPackageSpecDTO struct {
 	Category      string             `json:"category"`
 	Name          string             `json:"name"`
 	Version       string             `json:"version"`
+	Variant       string             `json:"variant"`
+	Platform      string             `json:"platform"`
 	ArchiveFormat string             `json:"archive_format"`
 	Files         []AgentFileSpecDTO `json:"files"`
+	// Shared marks a shared package: an agent installs it below its shared
+	// directory.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // AgentFileSpecDTO is one file of a package.
@@ -279,9 +405,10 @@ type AgentPackageDeleteDTO struct {
 // its document, the results of Hugging Face list requests and the mirror's
 // state.
 type AgentTransferReport struct {
-	Jobs    []AgentTransferJobReport `json:"jobs"`
-	HFLists []AgentHFListResult      `json:"hf_lists,omitempty"`
-	Mirror  *AgentMirrorReport       `json:"mirror,omitempty"`
+	Jobs        []AgentTransferJobReport `json:"jobs"`
+	HFLists     []AgentHFListResult      `json:"hf_lists,omitempty"`
+	GitHubLists []AgentGitHubListResult  `json:"github_lists,omitempty"`
+	Mirror      *AgentMirrorReport       `json:"mirror,omitempty"`
 }
 
 // AgentTransferJobReport is one job's progress or outcome.
@@ -313,6 +440,20 @@ type AgentTransferJobResult struct {
 	// SnapshotDigest is the digest over the sealed tree of a scripted
 	// install; a copy's done result keeps it (recordCopyOutcome).
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Packages are the packages an extract job changed or created, as they
+	// are now.
+	Packages []AgentPackageResultDTO `json:"packages,omitempty"`
+}
+
+// AgentPackageResultDTO is one package of an extract job's result: its files
+// and, for a binary, its archive manifest and unpacked size.
+type AgentPackageResultDTO struct {
+	ID            string             `json:"id"`
+	Files         []AgentFileSpecDTO `json:"files"`
+	Entries       json.RawMessage    `json:"entries,omitempty"`
+	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
+	// Descriptor is a binary package's op-package.json after the extract.
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
 }
 
 // AgentHFListResult is the outcome of one Hugging Face list request.
@@ -323,6 +464,36 @@ type AgentHFListResult struct {
 	Truncated    bool                 `json:"truncated,omitempty"`
 	ErrorCode    string               `json:"error_code,omitempty"`
 	ErrorMessage string               `json:"error_message,omitempty"`
+}
+
+// AgentGitHubListResult is the outcome of one GitHub list request: the
+// releases newest first, or an error; RateLimitReset is when GitHub's rate
+// limit resets, on a github.rate_limited result when GitHub said.
+type AgentGitHubListResult struct {
+	ID             string                  `json:"id"`
+	Releases       []AgentGitHubReleaseDTO `json:"releases,omitempty"`
+	Truncated      bool                    `json:"truncated,omitempty"`
+	ErrorCode      string                  `json:"error_code,omitempty"`
+	ErrorMessage   string                  `json:"error_message,omitempty"`
+	RateLimitReset *time.Time              `json:"rate_limit_reset,omitempty"`
+}
+
+// AgentGitHubReleaseDTO is one release of a listing.
+type AgentGitHubReleaseDTO struct {
+	Tag             string                `json:"tag"`
+	PublishedAt     time.Time             `json:"published_at"`
+	Prerelease      bool                  `json:"prerelease,omitempty"`
+	Assets          []AgentGitHubAssetDTO `json:"assets"`
+	AssetsTruncated bool                  `json:"assets_truncated,omitempty"`
+}
+
+// AgentGitHubAssetDTO is one release asset; SHA256 is GitHub's digest of it,
+// empty when GitHub has none.
+type AgentGitHubAssetDTO struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 // Job phases an agent reports (server-agent/internal/transfer PhaseDone ...).
@@ -344,6 +515,8 @@ type StorageJobSnapshot struct {
 	Category      string                `json:"category,omitempty"`
 	Name          string                `json:"name"`
 	Version       string                `json:"version,omitempty"`
+	Variant       string                `json:"variant,omitempty"`
+	Platform      string                `json:"platform,omitempty"`
 	ArchiveFormat string                `json:"archive_format,omitempty"`
 	Files         []StorageSnapshotFile `json:"files"`
 	HFRepo        string                `json:"hf_repo,omitempty"`
@@ -360,6 +533,32 @@ type StorageJobSnapshot struct {
 	// install script: delivery checks that the target agent still declares
 	// install_scripts. Additive; absent on every other job.
 	InstallScript bool `json:"install_script,omitempty"`
+	// NeedsStorageVersions marks a copy of a package that needs an agent
+	// declaring storage_versions (needsStorageVersions): delivery checks that
+	// the target agent still declares it. Additive; absent on every other
+	// job.
+	NeedsStorageVersions bool `json:"needs_storage_versions,omitempty"`
+	// Shared marks the package as a shared package (also on its upload or
+	// import). NeedsSharedPackages marks a copy of a shared package or of one
+	// with dependencies (needsSharedPackages): delivery checks that the target
+	// agent still declares storage_shared_packages. Dependencies are the ids of
+	// the shared packages a copy's package depends on, DependencyJobs the copy
+	// jobs onto the same target that install the missing ones: the copy starts
+	// only once they are done and fails with copy.dependency_failed when one
+	// is not. A retention delete lists in Dependencies the shared packages
+	// the deleted package depended on (retentionReleasedShared). Additive;
+	// absent on every other job.
+	Shared              bool     `json:"shared,omitempty"`
+	NeedsSharedPackages bool     `json:"needs_shared_packages,omitempty"`
+	Dependencies        []string `json:"dependencies,omitempty"`
+	DependencyJobs      []string `json:"dependency_jobs,omitempty"`
+	// DependencyRefs are the same dependencies by key and digest as the agent
+	// entry lists them.
+	DependencyRefs []AgentDependencyRef `json:"dependency_refs,omitempty"`
+	// AsDependency marks a copy of a shared package created only for a
+	// dependant (the agent entry's as_dependency). Additive; absent on every
+	// other job.
+	AsDependency bool `json:"as_dependency,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -367,6 +566,34 @@ type StorageJobSnapshot struct {
 	// installed package of (the agent's ledger key). Additive; absent on every
 	// other job.
 	InstallJobID string `json:"install_job_id,omitempty"`
+	// ExtractPackages are the packages an extract job takes files out of,
+	// ExtractFiles the SHA-256 of those files, and ExtractExisting marks a
+	// shared package that existed before (the snapshot is the shared package
+	// either way). Additive; absent on every other job.
+	ExtractPackages []string `json:"extract_packages,omitempty"`
+	ExtractFiles    []string `json:"extract_files,omitempty"`
+	ExtractExisting bool     `json:"extract_existing,omitempty"`
+	// ExtractLibraryDirs are the library_dirs a new binary shared package's
+	// descriptor must list (the directories of the extracted files below
+	// the archive root); the descriptor is expected exactly when the
+	// snapshot names a platform.
+	ExtractLibraryDirs []string `json:"extract_library_dirs,omitempty"`
+	// GHRepo, GHTag, GHAssetID and GHAssetName are the release asset a
+	// github_import job downloads (its single file carries the asset's size
+	// and GitHub's SHA-256). Such a job reuses Dependencies (every shared
+	// package the imported package will depend on) and DependencyJobs (the
+	// imports of the same request that create some of them): it starts only
+	// once those are done and then records the dependencies
+	// (githubImportDependenciesReady). Additive; absent on every other job.
+	GHRepo      string `json:"gh_repo,omitempty"`
+	GHTag       string `json:"gh_tag,omitempty"`
+	GHAssetID   int64  `json:"gh_asset_id,omitempty"`
+	GHAssetName string `json:"gh_asset_name,omitempty"`
+	// Reason is why the gateway created the job by itself: auto_download
+	// for a GitHub import of a source in mode auto, retention for a package
+	// delete of its retention. Additive; absent on a job an operator
+	// created.
+	Reason string `json:"reason,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -415,6 +642,44 @@ type storageRuntime struct {
 	// copy (a copy past its pull keeps its entry without a source,
 	// copyPastPull). Guarded by mu.
 	copyPhase map[string]string
+	// ghListings are the GitHub list requests and their results by id, kept
+	// for githubListingTTL (service_storage_github.go), and ghRateLimited
+	// the running GitHub imports whose newest report is a rate-limit wait
+	// (they hold no import slot on the agent). Guarded by mu.
+	ghListings    map[string]*ghListing
+	ghRateLimited map[string]struct{}
+	// ghChecks are, per GitHub source, this process's newest finished
+	// scheduled check (ghCheckMark), and ghApplying the sources whose answer
+	// is being applied right now: both keep a pass from asking again before
+	// the outcome is written (memory only: after a restart the persisted
+	// last_checked_at decides). Guarded by mu.
+	ghChecks   map[string]ghCheckMark
+	ghApplying map[string]struct{}
+	// ghRetention is, per auto source, this process's newest retention run
+	// (ghRetentionMark), and ghRetentionDirty the storage servers a job of
+	// which finished since their sources' last run: both decide when the
+	// next run is due (githubRetentionDue). Memory only: after a restart
+	// every auto source is retained at the first pass. Guarded by mu.
+	ghRetention      map[string]ghRetentionMark
+	ghRetentionDirty map[string]struct{}
+	// ghRetentionGen is, per GitHub source, how often it changed in this
+	// process: a retention run writes its mark only if the generation it
+	// started with is still current (markGitHubRetention). Guarded by mu.
+	ghRetentionGen map[string]uint64
+	// installedMarks are, per AI server, when this process last stored its
+	// installed-package inventory and the copies onto it reported done that
+	// no stored inventory settled yet (installedMark); retention trusts only
+	// a fresh inventory that settles them. installedEpoch counts the copies
+	// reported done: a retention run deletes only while it is unchanged
+	// since the run read the inventories. Memory only: after a restart no
+	// inventory counts until the server reports it again. Guarded by mu.
+	installedMarks map[string]installedMark
+	installedEpoch uint64
+	// ghSourceMu serializes the read-modify-write of GitHub source rows (an
+	// operator's change, a delete and the scheduler's outcome with its
+	// mark). Lock order: ghSourceMu, then mu; never taken with mu or
+	// catalogMu held.
+	ghSourceMu sync.Mutex
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.
 	hfListings map[string]*hfListing
@@ -422,6 +687,33 @@ type storageRuntime struct {
 	// id, kept for mirrorCacheListTTL (service_mirror_cache_list.go).
 	// Guarded by mu.
 	cacheListings map[string]*mirrorCacheListing
+	// extractAcks are, per server, the finished extract jobs whose outcome
+	// the agent still reports and the gateway has settled: the document
+	// lists them (extract_acks) until the agent's report drops them.
+	// Memory only: after a restart the agent's repeated report is
+	// acknowledged again. Guarded by mu.
+	extractAcks map[string]map[string]struct{}
+	// lateExtracts are, per server, the extracts this process failed itself
+	// (lateExtractRepairable) by job id, with the time they were noted, and
+	// transferReports the newest transfer report of each server ingested
+	// without error: a delete of a late extract's packages waits until a
+	// report settles it (lateExtractHolds). Memory only: after a restart
+	// every late extract counts until the server's first report. Guarded by
+	// mu.
+	lateExtracts    map[string]map[string]time.Time
+	transferReports map[string]transferReportMark
+	// lateExtractHistory is, per server, the ids of the extracts in its job
+	// history a late result could still repair, read once per process
+	// (lateExtractHistoryIDs) for the deletes before the server's first
+	// report. Guarded by mu.
+	lateExtractHistory map[string][]string
+}
+
+// transferReportMark is a transfer report ingested without error: when its
+// ingest began and the jobs it reported in a phase that is not terminal.
+type transferReportMark struct {
+	at      time.Time
+	running map[string]struct{}
 }
 
 // StorageCaps is the storage-role capability document an agent reports in its
@@ -641,6 +933,10 @@ func (s *Service) storageSection(ctx context.Context, serverID string, now time.
 	if reqs := s.pendingHFListRequests(serverID); len(reqs) > 0 {
 		sec.HFLists = append(sec.HFLists, reqs...)
 	}
+	if s.agentHas(serverID, AgentFeatureStorageGitHub) {
+		sec.GitHubLists = s.pendingGitHubListRequests(serverID)
+	}
+	sec.ExtractAcks = s.extractAcksOf(serverID)
 	return sec, held, nil
 }
 
@@ -652,6 +948,10 @@ func (s *Service) addStorageSectionJob(ctx context.Context, sec *AgentStorageSec
 		return false, s.addIngestSectionJob(ctx, sec, job)
 	case routing.StorageJobStorageDelete:
 		sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
+	case routing.StorageJobExtract:
+		return false, s.addExtractSectionJob(ctx, sec, job)
+	case routing.StorageJobGitHubImport:
+		return false, s.addGitHubImportSectionJob(ctx, sec, job)
 	case routing.StorageJobCopy:
 		res, err := s.deriveCopyGraced(ctx, job, now)
 		if err != nil {
@@ -681,7 +981,7 @@ func (s *Service) addIngestSectionJob(ctx context.Context, sec *AgentStorageSect
 		// Snapshots are immutable, so this job was never deliverable:
 		// fail it rather than leave it running, and keep deriving.
 		slog.Error("failing storage job with an unreadable snapshot", "job_id", job.ID, "code", StorageErrSnapshotInvalid)
-		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: "the job's package snapshot is unreadable"}
+		out := storageOutcome{State: routing.StorageJobFailed, ErrorCode: StorageErrSnapshotInvalid, ErrorMessage: msgSnapshotUnreadable}
 		return s.dispatchStorageOutcome(ctx, job, out)
 	}
 	if job.Kind != routing.StorageJobUpload {
@@ -719,7 +1019,8 @@ func packageSpecOf(job routing.StorageJob, snap StorageJobSnapshot) AgentPackage
 	}
 	return AgentPackageSpecDTO{
 		ID: id, Kind: snap.Kind, Category: snap.Category, Name: snap.Name,
-		Version: snap.Version, ArchiveFormat: snap.ArchiveFormat, Files: files,
+		Version: snap.Version, Variant: snap.Variant, Platform: snap.Platform,
+		ArchiveFormat: snap.ArchiveFormat, Files: files, Shared: snap.Shared,
 	}
 }
 
@@ -764,9 +1065,9 @@ func hfImportEntry(job routing.StorageJob, snap StorageJobSnapshot) AgentHFImpor
 // a copy.
 func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
 	switch job.Kind {
-	case routing.StorageJobCopy, routing.StorageJobInstalledDelete:
+	case routing.StorageJobCopy, routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
 		return job.TargetServerID == serverID
-	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete:
+	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobGitHubImport, routing.StorageJobStorageDelete, routing.StorageJobExtract:
 		return job.SourceServerID == serverID
 	}
 	return false
@@ -783,6 +1084,11 @@ type storageOutcome struct {
 	// they are written with the job's outcome (FinishStorageCopyJob).
 	ScriptLog      string
 	SnapshotDigest string
+	// gatewaySide marks an outcome the gateway decided itself (the sweeper)
+	// rather than one an agent reported: a running
+	// copy failed this way may still finish on its agent
+	// (noteRetentionOutcome).
+	gatewaySide bool
 }
 
 func (o storageOutcome) resultJSON() string {
@@ -844,9 +1150,16 @@ func clampText(s string, n int) string {
 // error other than "job not found" is returned so the agent, which keeps
 // reporting a terminal outcome, retries.
 func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep AgentTransferReport) ([]AgentTransferJobReport, error) {
+	began := s.clock().UTC()
 	var firstErr error
 	var accepted []AgentTransferJobReport
+	reported := make(map[string]struct{}, len(rep.Jobs))
+	running := map[string]struct{}{}
 	for _, jr := range rep.Jobs {
+		reported[jr.JobID] = struct{}{}
+		if _, terminal := reportedJobState(jr.Phase); !terminal {
+			running[jr.JobID] = struct{}{}
+		}
 		ok, err := s.ingestReportedJob(ctx, serverID, jr)
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -855,11 +1168,16 @@ func (s *Service) RecordTransferReport(ctx context.Context, serverID string, rep
 			accepted = append(accepted, jr)
 		}
 	}
+	s.pruneExtractAcks(serverID, reported)
 	s.recordHFListResults(ctx, serverID, rep.HFLists)
+	s.recordGitHubListResults(ctx, serverID, rep.GitHubLists)
 	// rep.Mirror (bounded by the gateway's ingest) reports the prefill
 	// runs, fills and cache deletes of the server's document.
 	if err := s.recordMirrorReport(ctx, serverID, rep.Mirror); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if firstErr == nil {
+		s.markTransferReport(serverID, began, running)
 	}
 	return accepted, firstErr
 }
@@ -876,18 +1194,15 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 		return false, err
 	}
 	if job.State != routing.StorageJobRunning || !StorageJobReportedBy(job, serverID) {
-		if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
-			slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
-		}
-		if lateIngestDone(job, serverID, jr) {
-			return false, s.removeLateIngest(ctx, job)
-		}
-		return false, nil
+		return false, s.ingestFinishedJobReport(ctx, serverID, job, jr)
 	}
 	state, terminal := reportedJobState(jr.Phase)
 	if !terminal {
-		if job.Kind == routing.StorageJobCopy {
+		switch job.Kind {
+		case routing.StorageJobCopy:
 			s.noteCopyPhase(job.ID, jr.Phase)
+		case routing.StorageJobGitHubImport:
+			s.noteGitHubRateLimit(ctx, job, jr)
 		}
 		return true, nil
 	}
@@ -903,7 +1218,51 @@ func (s *Service) ingestReportedJob(ctx context.Context, serverID string, jr Age
 	if state == routing.StorageJobFailed && out.ErrorCode == "" {
 		out.ErrorCode = storageErrJobFailed
 	}
-	return true, s.dispatchStorageOutcome(ctx, job, out)
+	if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
+		return true, err
+	}
+	if job.Kind == routing.StorageJobExtract {
+		s.ackExtract(serverID, job.ID)
+	}
+	return true, nil
+}
+
+// ingestFinishedJobReport handles a report entry for a job that is not
+// running or not this server's to report: a late done of an upload or
+// import starts its removal (lateIngestDone), a finished extract's outcome
+// is settled late and acknowledged (settleLateExtract); anything else is
+// dropped.
+func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, job routing.StorageJob, jr AgentTransferJobReport) error {
+	if job.Kind == routing.StorageJobCopy && job.TargetServerID != serverID && !routing.IsTerminalStorageJobState(job.State) {
+		slog.Debug("storage: ignoring a copy report from a server that is not its target", "job_id", job.ID, "server_id", serverID)
+	}
+	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID {
+		s.noteLateCopyReport(job, jr.Phase)
+	}
+	if lateIngestDone(job, serverID, jr) {
+		return s.removeLateIngest(ctx, job)
+	}
+	if job.Kind == routing.StorageJobExtract && StorageJobReportedBy(job, serverID) && routing.IsTerminalStorageJobState(job.State) {
+		return s.settleLateExtract(ctx, serverID, job, jr)
+	}
+	return nil
+}
+
+// noteLateCopyReport feeds retention a report of the target for a copy the
+// gateway already finished. Done: a copy cancelled or failed by the gateway
+// that the target finished anyway, whose inventory may not show the package
+// yet. A phase that is not terminal while the gateway cancelled or failed
+// the copy: the agent still runs it, so its unsure note is kept fresh
+// (noteGivenUpCopyRunning).
+func (s *Service) noteLateCopyReport(job routing.StorageJob, phase string) {
+	if phase == transferPhaseDone {
+		s.noteInstalledCopy(job, false)
+		return
+	}
+	if _, terminal := reportedJobState(phase); !terminal &&
+		(job.State == routing.StorageJobCancelled || job.State == routing.StorageJobFailed) {
+		s.noteGivenUpCopyRunning(job)
+	}
 }
 
 // reportedJobState maps a terminal report phase to its job state; any other
@@ -925,20 +1284,29 @@ func reportedJobState(phase string) (string, bool) {
 // delete handler in service_storage_catalog.go, the copy handler in
 // service_storage_copies.go), then releases the queued jobs of the job's
 // source (and a copy's target): a finished job may have freed a slot. A failed
-// release is logged; the sweeper retries it.
+// release is logged; the sweeper retries it. Retention learns of every
+// outcome first (noteRetentionOutcome).
 func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+	// Before the handler: a copy may have installed its package even when
+	// recording the outcome fails.
+	s.noteRetentionOutcome(job, out)
 	var err error
 	switch job.Kind {
 	case routing.StorageJobUpload:
 		err = s.recordUploadOutcome(ctx, job, out)
 	case routing.StorageJobHFImport:
 		err = s.recordHFImportOutcome(ctx, job, out)
+	case routing.StorageJobGitHubImport:
+		s.forgetGitHubRateLimit(job.ID)
+		err = s.recordIngestOutcome(ctx, job, out, StorageErrGitHubResultMismatch)
 	case routing.StorageJobStorageDelete:
 		err = s.recordStorageDeleteOutcome(ctx, job, out)
 	case routing.StorageJobCopy:
 		err = s.recordCopyOutcome(ctx, job, out)
-	case routing.StorageJobInstalledDelete:
-		err = s.recordInstalledDeleteOutcome(ctx, job, out)
+	case routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
+		err = s.recordInstalledJobOutcome(ctx, job, out)
+	case routing.StorageJobExtract:
+		err = s.recordExtractOutcome(ctx, job, out)
 	default:
 		return nil
 	}
@@ -999,6 +1367,7 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 			running[job.ID] = struct{}{}
 		}
 		if out, ok := s.sweepVerdict(ctx, job, now, lastReport, gone); ok {
+			out.gatewaySide = true
 			if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
 				slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
 			}
@@ -1007,6 +1376,8 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 	s.pruneUploadChunks(running)
 	s.releaseAllQueuedStorageJobs(ctx, jobs)
 	s.pruneHFListings()
+	s.pruneGitHubListings()
+	s.pruneGitHubRateLimits(running)
 	s.pruneMirrorCacheListings()
 }
 
@@ -1073,12 +1444,12 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 }
 
 // sweepRunningVerdict applies the checks of a running job that do not depend
-// on silence: an installed delete without its id, and a copy whose grant
+// on silence: an installed delete or verify without its id, and a copy whose grant
 // expired or whose path or secret can no longer be derived. done is false when
 // the job passes.
 func (s *Service) sweepRunningVerdict(ctx context.Context, job routing.StorageJob, now time.Time) (out storageOutcome, ok, done bool) {
-	if job.Kind == routing.StorageJobInstalledDelete && installedDeleteIDOf(job) == "" {
-		out, ok = sweepFail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
+	if isInstalledJobKind(job.Kind) && installedJobIDOf(job) == "" {
+		out, ok = sweepFail(StorageErrSnapshotInvalid, msgSnapshotUnreadable)
 		return out, ok, true
 	}
 	if job.Kind != routing.StorageJobCopy {
@@ -1388,6 +1759,17 @@ type StorageAgentStatusDTO struct {
 	ListenPort             int  `json:"listen_port"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+	// Versions: the agent declares storage_versions, so a package with a
+	// model version, a variant or a platform can be stored on it. The portal
+	// hides those fields when it is false.
+	Versions bool `json:"versions"`
+	// SharedPackages: the agent declares storage_shared_packages, so a shared
+	// package and dependencies can be stored on it. The portal hides the
+	// shared option and the dependency editor when it is false.
+	SharedPackages bool `json:"shared_packages"`
+	// GitHub: the agent declares storage_github, so releases can be listed
+	// and assets imported. The portal hides the GitHub sources when false.
+	GitHub bool `json:"github"`
 }
 
 // storageStatus derives srv's storage status from the declared features and
@@ -1409,6 +1791,9 @@ func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (S
 		return st, nil
 	}
 	st.Declared = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureStorageRole)
+	st.Versions = s.storageAgentHasVersions(srv.ID)
+	st.SharedPackages = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureSharedPackages)
+	st.GitHub = s.agentHas(srv.ID, AgentFeatureStorageGitHub)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
 		return st, err
@@ -1438,4 +1823,16 @@ type StorageJobProgressDTO struct {
 	ETASeconds  *int64    `json:"eta_seconds"`
 	CurrentFile string    `json:"current_file,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// Reason is why a queued job waits (install.dependency_pending: a copy
+	// queued for a shared package it depends on); empty otherwise. It is not
+	// an error: the job's error_code stays empty until it fails.
+	Reason string `json:"reason,omitempty"`
+	// ResetAt is when a GitHub import waiting with the reason
+	// github.rate_limited continues (GitHub's rate-limit reset, parsed from
+	// the agent's report); absent otherwise.
+	ResetAt *time.Time `json:"reset_at,omitempty"`
 }
+
+// msgSnapshotUnreadable is the error message of a job whose package snapshot
+// cannot be parsed (StorageErrSnapshotInvalid).
+const msgSnapshotUnreadable = "the job's package snapshot is unreadable"

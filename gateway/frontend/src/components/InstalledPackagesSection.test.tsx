@@ -21,6 +21,7 @@ const pkg = (over: Partial<InstalledPackage> = {}): InstalledPackage => ({
   category: '',
   name: 'llama-server',
   version: 'b4000',
+  variant: '',
   digest: 'abc',
   path: '/opt/install/bin/llama-server/b4000/llama-server',
   files: 3,
@@ -54,6 +55,7 @@ function setup(over: Record<string, unknown> = {}, sleep = noSleep) {
   const api = {
     listInstalledPackages: vi.fn(async () => list()),
     deleteInstalledPackage: vi.fn(async () => job()),
+    verifyInstalledPackage: vi.fn(async () => job({ id: 'vj1', kind: 'installed_verify' })),
     ...over,
   };
   render(<InstalledPackagesSection t={t} api={api as never} serverId="s1" sleep={sleep} />);
@@ -68,6 +70,13 @@ describe('InstalledPackagesSection', () => {
     ).toBeTruthy();
     expect(screen.getByText('b4000')).toBeTruthy();
     expect(screen.queryByText(t.installedPackagesOptInBanner)).toBeNull();
+  });
+
+  it('shows the variant next to the version', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () => list({ packages: [pkg({ variant: 'cuda-12.4' })] })),
+    });
+    expect(await screen.findByText('b4000 (cuda-12.4)')).toBeTruthy();
   });
 
   it('copies the path to the clipboard', async () => {
@@ -265,6 +274,16 @@ describe('InstalledPackagesSection', () => {
     expect(screen.queryByText(t.installedPackagesStateChanged)).toBeNull();
   });
 
+  it('marks a package installed from an earlier content of its catalog package', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({ packages: [pkg({ installed_earlier: true }), pkg({ install_job_id: 'sjb_2' })] }),
+      ),
+    });
+    const marks = await screen.findAllByText(t.installedPackagesEarlierContent);
+    expect(marks).toHaveLength(1);
+  });
+
   it('marks a package whose verification failed, with the class and since when in its tooltip', async () => {
     const at = '2026-12-05T08:00:00Z';
     setup({
@@ -330,5 +349,191 @@ describe('InstalledPackagesSection', () => {
     });
     fireEvent.mouseOver(await screen.findByText(t.installedPackagesStateChanged));
     expect(await screen.findByRole('tooltip')).toHaveTextContent('brand new');
+  });
+
+  it('shows a shared model with its path, copy button and as-dependency state', async () => {
+    const path = '/opt/install/.shared/models/mmproj/v1/mmproj.gguf';
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              kind: 'model',
+              category: 'chat',
+              name: 'mmproj',
+              version: 'v1',
+              path,
+              shared: true,
+              as_dependency: true,
+            }),
+          ],
+        }),
+      ),
+    });
+    expect(await screen.findByText(path)).toBeTruthy();
+    expect(screen.getByText(t.installedPackagesShared)).toBeTruthy();
+    expect(screen.getByText(t.installedPackagesAsDependency)).toBeTruthy();
+    expect(screen.queryByText(t.installedPackagesKept)).toBeNull();
+    expect(
+      screen.getByRole('button', { name: new RegExp(t.installedPackagesCopyPath) }),
+    ).toBeTruthy();
+  });
+
+  it('shows a shared package that was copied explicitly as kept', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({ packages: [pkg({ shared: true, as_dependency: false })] }),
+      ),
+    });
+    expect(await screen.findByText(t.installedPackagesKept)).toBeTruthy();
+    expect(screen.queryByText(t.installedPackagesAsDependency)).toBeNull();
+  });
+
+  it('lists the dependencies of an installed package', async () => {
+    setup({
+      listInstalledPackages: vi.fn(async () =>
+        list({
+          packages: [
+            pkg({
+              dependencies: [
+                {
+                  kind: 'model',
+                  category: 'chat',
+                  name: 'mmproj',
+                  version: 'v1',
+                  variant: 'f16',
+                  digest: 'd',
+                },
+              ],
+            }),
+          ],
+        }),
+      ),
+    });
+    expect(
+      await screen.findByText(`${t.installedPackagesDependsOn}: chat/mmproj v1 (f16)`),
+    ).toBeTruthy();
+  });
+
+  describe('verify', () => {
+    const verifyJob = (over: Partial<StorageJob> = {}) =>
+      job({ id: 'vj1', kind: 'installed_verify', ...over });
+
+    it('offers Verify only when the agent can verify', async () => {
+      setup();
+      await screen.findByText('b4000');
+      expect(screen.queryByRole('button', { name: /^Prüfen: / })).toBeNull();
+    });
+
+    it('posts a verify, polls while it runs (Delete held) and shows the result', async () => {
+      const finished = '2026-12-16T09:00:00Z';
+      const fn = vi
+        .fn()
+        .mockResolvedValueOnce(list({ verify_supported: true }))
+        .mockResolvedValueOnce(
+          list({ verify_supported: true, packages: [pkg({ verify_job: verifyJob() })] }),
+        )
+        .mockResolvedValue(
+          list({
+            verify_supported: true,
+            packages: [pkg({ verify_job: verifyJob({ state: 'done', finished_at: finished }) })],
+          }),
+        );
+      // The wait after the running verify is held so its state can be seen.
+      let release: () => void = () => undefined;
+      let held = false;
+      const sleep = () => {
+        if (held) return Promise.resolve();
+        held = true;
+        return new Promise<void>((r) => {
+          release = r;
+        });
+      };
+      const api = setup({ listInstalledPackages: fn }, sleep);
+      fireEvent.click(await screen.findByRole('button', { name: /^Prüfen: / }));
+      await waitFor(() => expect(api.verifyInstalledPackage).toHaveBeenCalledWith('s1', 'ij1'));
+      expect(await screen.findByText(t.installedPackagesVerifying)).toBeTruthy();
+      const busy = screen.getByRole('button', { name: /^Prüfen: / }) as HTMLButtonElement;
+      expect(busy.disabled).toBe(true);
+      const del = () => screen.getByRole('button', { name: /^Löschen: / }) as HTMLButtonElement;
+      expect(del().disabled).toBe(true);
+      release();
+      expect(
+        await screen.findByText(t.installedPackagesVerified(formatDate(finished, ''))),
+      ).toBeTruthy();
+      expect(fn).toHaveBeenCalledTimes(3);
+      expect(del().disabled).toBe(false);
+    });
+
+    it('shows a mismatch with the relative path', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [
+              pkg({
+                verify_job: verifyJob({
+                  state: 'failed',
+                  error_code: 'install.verify_mismatch',
+                  error_message: 'sub/b.gguf',
+                }),
+              }),
+            ],
+          }),
+        ),
+      });
+      expect(await screen.findByText(t.installedPackagesVerifyMismatch('sub/b.gguf'))).toBeTruthy();
+    });
+
+    it('shows another verify failure with its label', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [
+              pkg({
+                verify_job: verifyJob({
+                  state: 'failed',
+                  error_code: 'install.package_not_installed',
+                }),
+              }),
+            ],
+          }),
+        ),
+      });
+      expect(
+        await screen.findByText(
+          `${t.installedPackagesVerifyFailed}: ${t.errorInstallPackageNotInstalled}`,
+        ),
+      ).toBeTruthy();
+    });
+
+    it('shows a cancelled verify as cancelled, not failed', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [pkg({ verify_job: verifyJob({ state: 'cancelled' }) })],
+          }),
+        ),
+      });
+      expect(await screen.findByText(t.installedPackagesVerifyCancelled)).toBeTruthy();
+      expect(screen.queryByText(t.installedPackagesVerifyFailed)).toBeNull();
+    });
+
+    it('shows a verify API error', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () => list({ verify_supported: true })),
+        verifyInstalledPackage: vi.fn(async () => {
+          throw new PortalApiError(409, 'storage.installed_verify_unsupported', 'x');
+        }),
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /^Prüfen: / }));
+      expect(
+        await screen.findByText(
+          `storage.installed_verify_unsupported: ${t.errorStorageInstalledVerifyUnsupported}`,
+        ),
+      ).toBeTruthy();
+    });
   });
 });

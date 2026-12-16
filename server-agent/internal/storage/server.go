@@ -4,7 +4,8 @@
 // Package storage is the storage-server role of the agent: it keeps binaries
 // as <binaries_dir>/<name>/<version>.<zip|tar.gz> and models as
 // <models_dir>/<category>/<name>/<rel_path>, with a local manifest per package
-// under .catalog and per-job staging under .staging. It consumes the
+// under .catalog, per-job staging under .staging and a content store under
+// .blobs that every package file is hard-linked into (blobStore). It consumes the
 // gateway's transfer document (transfer.Consumer). Every filesystem operation
 // below a storage directory goes through an os.Root opened once in New, and
 // every path is computed from validated segments, never taken from a document.
@@ -47,10 +48,13 @@ type Options struct {
 	ListenHost             string
 	ListenPort             int
 	HFTokenEnv, HFEndpoint string
-	MaxConcurrent          int
-	MaxTransferMbps        int
-	GetCertificate         func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	LeafLoaded             func() bool
+	// GitHubTokenEnv names the environment variable holding the optional
+	// GitHub token (empty = unauthenticated).
+	GitHubTokenEnv  string
+	MaxConcurrent   int
+	MaxTransferMbps int
+	GetCertificate  func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	LeafLoaded      func() bool
 	// ReloadLeaf re-reads the gateway-issued leaf from cert_dir; ReloadCert
 	// calls it first (nil = nothing to reload).
 	ReloadLeaf func() error
@@ -76,6 +80,10 @@ type Server struct {
 	opts Options
 	bin  *os.Root
 	mod  *os.Root
+	// binBlobs and modBlobs are the content stores of bin and mod (nil when
+	// that directory is not configured).
+	binBlobs *blobStore
+	modBlobs *blobStore
 
 	listening atomic.Bool
 	tlsMode   atomic.Bool // new connections are served TLS (a leaf is loaded)
@@ -89,23 +97,29 @@ type Server struct {
 	hashMu     sync.Mutex   // hashes; lock order: mu, then hashMu
 	hashes     map[hashKey]*hashEntry
 	closing    atomic.Bool
-	wg         sync.WaitGroup // finalize, import, list, delete and discard goroutines
+	wg         sync.WaitGroup // finalize, import, list, delete, discard, adopt and extract goroutines
 	ctx        context.Context
 	cancel     context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
 	hf         *hfClient
+	gh         *githubClient
 	importSem  chan struct{} // MaxConcurrent transferring imports
-	listSem    chan struct{} // hfMaxListsInFlight running list requests
+	listSem    chan struct{} // hfMaxListsInFlight running list requests (HF and GitHub)
 
 	mu        sync.Mutex
 	firstSet  bool                          // the first document has been applied
 	jobIDs    map[string]struct{}           // upload/import jobs of the last document
 	jobs      map[string]transfer.JobReport // delete outcomes of jobs still in the document
 	uploads   map[string]*uploadSession     // upload sessions of the document
-	imports   map[string]*hfImportJob       // Hugging Face imports of the document
+	imports   map[string]*importJob         // Hugging Face and GitHub imports of the document
 	deleting  map[string]struct{}           // deletes running in the background
 	deleteDoc map[string]struct{}           // delete job ids of the last document
 	lists     map[string]*hfList            // Hugging Face list requests of the document
+	ghLists   map[string]*ghList            // GitHub list requests of the document
 	grants    map[string]*copyGrant         // copy grants of the document
+	// extracts holds the extract outcomes the gateway has not acknowledged
+	// yet, extracting the extracts running in the background.
+	extracts   map[string]transfer.JobReport
+	extracting map[string]struct{}
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -123,7 +137,9 @@ type Server struct {
 var _ transfer.Consumer = (*Server)(nil)
 
 // New opens the configured storage directories (creating them and their
-// .staging and .catalog), scans the manifests and starts the periodic rescan.
+// .staging and .catalog), scans the manifests, starts the periodic rescan and
+// starts adopting pre-existing package files into the content store in the
+// background (adoptCatalog).
 func New(opts Options) (*Server, error) {
 	if opts.BinariesDir == "" && opts.ModelsDir == "" {
 		return nil, errors.New("storage: no storage directory configured")
@@ -131,41 +147,55 @@ func New(opts Options) (*Server, error) {
 	opts, concurrent := withServerDefaults(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:      opts,
-		jobIDs:    map[string]struct{}{},
-		jobs:      map[string]transfer.JobReport{},
-		uploads:   map[string]*uploadSession{},
-		imports:   map[string]*hfImportJob{},
-		deleting:  map[string]struct{}{},
-		deleteDoc: map[string]struct{}{},
-		lists:     map[string]*hfList{},
-		grants:    map[string]*copyGrant{},
-		hashes:    map[hashKey]*hashEntry{},
-		limiter:   newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
-		space:     opts.Reservations,
-		ctx:       ctx,
-		cancel:    cancel,
-		hf:        newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
-		importSem: make(chan struct{}, concurrent),
-		listSem:   make(chan struct{}, hfMaxListsInFlight),
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
+		opts:       opts,
+		jobIDs:     map[string]struct{}{},
+		jobs:       map[string]transfer.JobReport{},
+		uploads:    map[string]*uploadSession{},
+		imports:    map[string]*importJob{},
+		deleting:   map[string]struct{}{},
+		deleteDoc:  map[string]struct{}{},
+		lists:      map[string]*hfList{},
+		ghLists:    map[string]*ghList{},
+		grants:     map[string]*copyGrant{},
+		extracts:   map[string]transfer.JobReport{},
+		extracting: map[string]struct{}{},
+		hashes:     map[hashKey]*hashEntry{},
+		limiter:    newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
+		space:      opts.Reservations,
+		ctx:        ctx,
+		cancel:     cancel,
+		hf:         newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
+		gh:         newGitHubClient(defaultGitHubAPI, opts.GitHubTokenEnv),
+		importSem:  make(chan struct{}, concurrent),
+		listSem:    make(chan struct{}, hfMaxListsInFlight),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	if s.space == nil {
 		s.space = diskspace.NewReservations(opts.freeSpace, opts.volumeOf)
 	}
 	if n := opts.hooks.hfCheckpointEvery; n > 0 {
-		s.hf.checkpointEvery = n
+		s.hf.checkpointEvery, s.gh.checkpointEvery = n, n
 	}
 	if d := opts.hooks.hfIdle; d > 0 {
-		s.hf.idle = d
+		s.hf.idle, s.gh.idle = d, d
+	}
+	if h := opts.hooks.githubTransport; h != nil {
+		h(s.gh.tr)
 	}
 	if err := s.openRoots(); err != nil {
 		cancel()
 		return nil, err
 	}
+	// An extract interrupted during its commit is completed or undone
+	// before the sweep, which would otherwise take blobs it still needs.
+	s.recoverExtracts()
+	for _, root := range s.roots() {
+		s.sweepBlobs(root)
+	}
 	s.rescan()
 	go s.rescanLoop()
+	s.startAdopt()
 	return s, nil
 }
 
@@ -196,6 +226,8 @@ func (s *Server) openRoots() error {
 		if s.bin, err = openStorageRoot(s.opts.BinariesDir); err != nil {
 			return err
 		}
+		s.binBlobs = newBlobStore(s.bin)
+		s.binBlobs.ctx = s.ctx
 	}
 	if s.opts.ModelsDir != "" {
 		if s.mod, err = openStorageRoot(s.opts.ModelsDir); err != nil {
@@ -204,8 +236,48 @@ func (s *Server) openRoots() error {
 			}
 			return err
 		}
+		s.modBlobs = newBlobStore(s.mod)
+		s.modBlobs.ctx = s.ctx
 	}
 	return nil
+}
+
+// blobsFor returns the content store of a configured root.
+func (s *Server) blobsFor(root *os.Root) *blobStore {
+	if root == s.mod && s.mod != nil {
+		return s.modBlobs
+	}
+	return s.binBlobs
+}
+
+// sweepBlobs removes the blobs of root that no package links any more: at
+// start (a stop between a delete and its sweep, or during a rollback) and
+// after a discarded partial install. A failure is logged; the next sweep
+// retries.
+func (s *Server) sweepBlobs(root *os.Root) {
+	removed, err := s.blobsFor(root).Sweep()
+	if err != nil {
+		slog.Warn("storage: sweeping unreferenced blobs failed", "error", err)
+	}
+	if removed > 0 {
+		slog.Debug("storage: removed unreferenced blobs", "count", removed)
+	}
+}
+
+// sweepReleasedBlobs sweeps the blobs of a deleted package's files (the
+// manifest's SHA-256), so a delete costs its own files, not the whole store.
+func (s *Server) sweepReleasedBlobs(root *os.Root, e catalogEntry) {
+	sums := make([]string, 0, len(e.Files))
+	for _, f := range e.Files {
+		sums = append(sums, f.SHA256)
+	}
+	removed, err := s.blobsFor(root).SweepSums(sums)
+	if err != nil {
+		slog.Warn("storage: sweeping a deleted package's blobs failed", "package", e.ID, "error", err)
+	}
+	if removed > 0 {
+		slog.Debug("storage: removed unreferenced blobs", "package", e.ID, "count", removed)
+	}
 }
 
 func openStorageRoot(dir string) (*os.Root, error) {
@@ -241,9 +313,16 @@ func (s *Server) Close() {
 		for _, u := range s.uploads {
 			sessions = append(sessions, u)
 		}
+		imports := make([]*importJob, 0, len(s.imports))
+		for _, j := range s.imports {
+			imports = append(imports, j)
+		}
 		s.mu.Unlock()
 		for _, u := range sessions {
 			u.abortInspection()
+		}
+		for _, j := range imports {
+			j.abortInspection()
 		}
 		s.wg.Wait()
 		close(s.stop)
@@ -345,16 +424,20 @@ func (s *Server) Apply(doc transfer.Document) {
 	s.jobIDs = want
 	s.forgetDeleteOutcomesLocked(st.Deletes)
 	fresh, leaving, wantUp := s.diffUploadsLocked(st.Uploads)
-	freshHF, leavingHF := s.diffImportsLocked(st.HFImports, wantUp)
+	freshHF, leavingHF := s.diffImportsLocked(importSpecs(st), wantUp)
 	s.applyHFListsLocked(st.HFLists)
+	s.applyGitHubListsLocked(st.GitHubLists)
 	s.applyGrantsLocked(st.Grants)
 	s.startDeletesLocked(st.Deletes)
+	forget := s.applyExtractsLocked(st.Extracts, st.ExtractAcks)
 	s.mu.Unlock()
+
+	s.forgetExtractOutcomes(forget)
 
 	s.cleanLeftStaging(first, want, prev, leaving, leavingHF)
 	s.endUploads(leaving)
 	for _, j := range leavingHF {
-		s.leaveHFImport(j)
+		s.leaveImport(j)
 		if j.root == nil {
 			s.removeStaging(j.jobID)
 		}
@@ -371,6 +454,9 @@ func documentJobIDs(st transfer.StorageSection) map[string]struct{} {
 	}
 	for _, h := range st.HFImports {
 		want[h.JobID] = struct{}{}
+	}
+	for _, g := range st.GitHubImports {
+		want[g.JobID] = struct{}{}
 	}
 	return want
 }
@@ -415,21 +501,40 @@ func (s *Server) diffUploadsLocked(uploads []transfer.UploadSession) (fresh []tr
 	return fresh, leaving, wantUp
 }
 
-// diffImportsLocked compares the document's Hugging Face imports (first of
-// each job id wins; an id that is an upload's is skipped) with the held ones:
-// it returns the new specs and the held imports that left (already removed
-// from s.imports). Called with s.mu held.
-func (s *Server) diffImportsLocked(imports []transfer.HFImport, wantUp map[string]struct{}) (fresh []transfer.HFImport, leaving []*hfImportJob) {
+// importSpec is one import of the document: a Hugging Face or a GitHub one.
+type importSpec struct {
+	jobID string
+	hf    *transfer.HFImport
+	gh    *transfer.GitHubImport
+}
+
+// importSpecs lists the document's imports, the Hugging Face ones first.
+func importSpecs(st transfer.StorageSection) []importSpec {
+	out := make([]importSpec, 0, len(st.HFImports)+len(st.GitHubImports))
+	for i := range st.HFImports {
+		out = append(out, importSpec{jobID: st.HFImports[i].JobID, hf: &st.HFImports[i]})
+	}
+	for i := range st.GitHubImports {
+		out = append(out, importSpec{jobID: st.GitHubImports[i].JobID, gh: &st.GitHubImports[i]})
+	}
+	return out
+}
+
+// diffImportsLocked compares the document's imports (first of each job id
+// wins; an id that is an upload's is skipped) with the held ones: it returns
+// the new specs and the held imports that left (already removed from
+// s.imports). Called with s.mu held.
+func (s *Server) diffImportsLocked(imports []importSpec, wantUp map[string]struct{}) (fresh []importSpec, leaving []*importJob) {
 	wantHF := map[string]struct{}{}
 	for _, h := range imports {
-		if _, dup := wantHF[h.JobID]; dup {
+		if _, dup := wantHF[h.jobID]; dup {
 			continue
 		}
-		if _, isUpload := wantUp[h.JobID]; isUpload {
+		if _, isUpload := wantUp[h.jobID]; isUpload {
 			continue // one job id is one job
 		}
-		wantHF[h.JobID] = struct{}{}
-		if _, held := s.imports[h.JobID]; !held {
+		wantHF[h.jobID] = struct{}{}
+		if _, held := s.imports[h.jobID]; !held {
 			fresh = append(fresh, h)
 		}
 	}
@@ -458,7 +563,7 @@ func (s *Server) startDeletesLocked(deletes []transfer.PackageDelete) {
 // staging not in want; a later one removes the staging of each job that left
 // the document, except a leaving session's or import's (that goes once
 // nothing runs on it).
-func (s *Server) cleanLeftStaging(first bool, want, prev map[string]struct{}, leaving []*uploadSession, leavingHF []*hfImportJob) {
+func (s *Server) cleanLeftStaging(first bool, want, prev map[string]struct{}, leaving []*uploadSession, leavingHF []*importJob) {
 	left := map[string]struct{}{}
 	for _, u := range leaving {
 		left[u.jobID] = struct{}{}
@@ -511,11 +616,16 @@ func (s *Server) startUploads(fresh []transfer.UploadSession) {
 	}
 }
 
-// startImports sets up and publishes the new Hugging Face imports, starting
-// a worker for each that needs one.
-func (s *Server) startImports(fresh []transfer.HFImport) {
+// startImports sets up and publishes the new imports, starting a worker for
+// each that needs one.
+func (s *Server) startImports(fresh []importSpec) {
 	for _, spec := range fresh {
-		j := s.newHFImportJob(spec)
+		var j *importJob
+		if spec.gh != nil {
+			j = s.newGitHubImportJob(*spec.gh)
+		} else {
+			j = s.newHFImportJob(*spec.hf)
+		}
 		start := j.needsWorker() && s.spawnImport(j)
 		s.mu.Lock()
 		s.imports[j.jobID] = j
@@ -565,20 +675,17 @@ func (s *Server) Report() transfer.Report {
 			jobs = append(jobs, transfer.JobReport{JobID: id, Phase: transfer.PhaseQueued})
 		}
 	}
+	jobs = append(jobs, s.extractReportsLocked()...)
 	sessions := make([]*uploadSession, 0, len(s.uploads))
 	for _, u := range s.uploads {
 		sessions = append(sessions, u)
 	}
-	imports := make([]*hfImportJob, 0, len(s.imports))
+	imports := make([]*importJob, 0, len(s.imports))
 	for _, j := range s.imports {
 		imports = append(imports, j)
 	}
-	var lists []transfer.HFListResult
-	for _, l := range s.lists {
-		if l.done {
-			lists = append(lists, l.result)
-		}
-	}
+	lists := doneListResults(s.lists)
+	ghLists := doneListResults(s.ghLists)
 	s.mu.Unlock()
 	now := s.opts.Now()
 	for _, u := range sessions {
@@ -588,8 +695,16 @@ func (s *Server) Report() transfer.Report {
 		jobs = append(jobs, j.report(now))
 	}
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
-	sort.Slice(lists, func(i, k int) bool { return lists[i].RequestID < lists[k].RequestID })
-	return transfer.Report{Jobs: jobs, HFLists: lists}
+	r := transfer.Report{Jobs: jobs}
+	if len(lists) > 0 {
+		r.HFLists = lists
+	}
+	if len(ghLists) > 0 {
+		// Bounded per report by the transfer driver, which merges every
+		// consumer's results (transfer.BoundGitHubListReport).
+		r.GitHubLists = ghLists
+	}
+	return r
 }
 
 // runDelete removes one package; an unknown package id is done (idempotent).
@@ -609,25 +724,35 @@ func (s *Server) runDelete(d transfer.PackageDelete) transfer.JobReport {
 		if !ok {
 			continue
 		}
-		if err := deletePackage(root, name, e); err != nil {
+		if err := deletePackage(root, s.blobsFor(root), name, e); err != nil {
 			slog.Warn("storage: package delete failed", "package", d.PackageID, "error", err)
 			return fail("delete failed")
 		}
+		s.sweepReleasedBlobs(root, e)
 		return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
 	}
 	return transfer.JobReport{JobID: d.JobID, Phase: transfer.PhaseDone}
 }
 
-// deletePackage removes exactly the manifest's files, then empty directories up
-// to and including the package directory, then the manifest. A foreign file
-// keeps its directory (and everything above it) in place.
-func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
+// deletePackage removes exactly the manifest's files (unlinking them from
+// their blobs; the caller sweeps the blobs left without a link) and the
+// temporary links an interrupted adopt pass left next to them, then empty
+// directories up to and including the package directory, then the manifest.
+// A foreign file keeps its directory (and everything above it) in place.
+func deletePackage(root *os.Root, blobs *blobStore, rootName string, e catalogEntry) error {
 	pkgDir, rels, err := deletableFiles(rootName, e)
 	if err != nil {
 		return err
 	}
 	for _, rel := range rels {
-		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := blobs.Release(rel); err != nil {
+			return err
+		}
+	}
+	// A temporary link an interrupted adopt pass left would keep the
+	// package directory.
+	for _, tmp := range adoptLeftovers(rels) {
+		if err := blobs.Release(tmp); err != nil {
 			return err
 		}
 	}
@@ -646,7 +771,7 @@ func deletePackage(root *os.Root, rootName string, e catalogEntry) error {
 // with a safe layout (a binary package: exactly its one archive file) and
 // returns its package directory and file paths; errUnsafePackage otherwise.
 func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []string, _ error) {
-	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || name != rootName {
+	if name, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant); err != nil || name != rootName {
 		return "", nil, errUnsafePackage
 	}
 	pkgDir, rels, ok := e.fileRels()
@@ -655,8 +780,7 @@ func deletableFiles(rootName string, e catalogEntry) (pkgDir string, rels []stri
 	}
 	if e.Kind == pkgfmt.KindBinary {
 		// A binary package is exactly one archive file.
-		fn, err := archiveFileName(e.Version, e.ArchiveFormat)
-		if err != nil || len(e.Files) != 1 || e.Files[0].RelPath != fn {
+		if len(e.Files) != 1 || !validBinaryArchiveRel(e.Version, e.ArchiveFormat, e.Files[0].RelPath) {
 			return "", nil, errUnsafePackage
 		}
 	}
@@ -734,7 +858,7 @@ func (s *Server) rescan() {
 	inv := []sample.StoragePackageInventory{}
 	for name, root := range s.roots() {
 		for _, e := range listCatalog(root) {
-			if pn, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version); err != nil || pn != name {
+			if pn, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant); err != nil || pn != name {
 				continue
 			}
 			inv = append(inv, inventoryOf(root, e))

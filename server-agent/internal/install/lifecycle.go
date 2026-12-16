@@ -30,6 +30,22 @@ const (
 	// determined (statfs failed or did not answer in time).
 	CodeSpaceUnknown = "install.space_unknown"
 	CodeRecordFailed = "install.record_failed"
+	// CodeTargetNested: the final path lies inside, or would contain, the
+	// directory of another recorded package (equal is CodeTargetExists).
+	CodeTargetNested = "install.target_nested"
+	// CodeDependencyPending is the reason a queued copy reports while a
+	// shared package it depends on is not installed yet (never a failure).
+	CodeDependencyPending = "install.dependency_pending"
+	// CodeDependencyMissing: a shared package the copy depends on was no
+	// longer installed when the copy was about to be recorded.
+	CodeDependencyMissing = "install.dependency_missing"
+	// CodeDependenciesUnsupported: a shared package, or a copy with
+	// dependencies, into a WSL target (the gateway never sends one).
+	CodeDependenciesUnsupported = "install.dependencies_unsupported"
+	// CodeDependencyMismatch: a shared package the started binary's package
+	// depends on is not installed any more, or failed its re-verification
+	// (Ledger.LibraryDirs); the runtime refuses the start with it.
+	CodeDependencyMismatch = "runtime.dependency_mismatch"
 )
 
 // jobState is one copy job of the current document on this installer. Its
@@ -46,6 +62,14 @@ type jobState struct {
 	dir      string         // absolute install dir of the kind (staging; natively also the final place)
 	finalRel string         // final directory inside dir, or inside the WSL root (binaries/... or models/...)
 	resKey   string         // space reservation key; "" = none held
+	// deps are the shared packages the job depends on (the entry's
+	// dependencies): it is not started while one is not installed
+	// (depsReady), and they are checked again before its record is begun.
+	deps []DependencyRef
+	// depsOK caches whether deps are installed (guarded by mu): computed at
+	// admission and by refreshDeps, both outside mu, because the scheduler
+	// and Report run under mu and never call the ledger there.
+	depsOK bool
 
 	// A job into a WSL target (finalize_wsl.go): wsl is the target (nil
 	// natively), wslKey its Options.WSLTargets key, wslAbs the final Linux
@@ -123,8 +147,9 @@ func (in *Installer) RefreshWSLTargets(ctx context.Context) {
 
 var _ transfer.Consumer = (*Installer)(nil)
 
-// Apply adopts a transfer document's target section: its copies (below) and
-// its installed-package deletes (applyDeletesLocked). A job that left the
+// Apply adopts a transfer document's target section: its copies (below), its
+// installed-package deletes (applyDeletesLocked) and verifies
+// (applyVerifiesLocked). A job that left the
 // document is cancelled, its worker awaited, its staging removed and its
 // reservation released (in the background). A new job is admitted:
 // validated, its final path checked absent and its space reserved; at most
@@ -138,8 +163,9 @@ func (in *Installer) Apply(doc transfer.Document) {
 
 	var copies []transfer.CopyJob
 	var deletes []transfer.InstalledDelete
+	var verifies []transfer.InstalledVerify
 	if doc.Target != nil {
-		copies, deletes = doc.Target.Copies, doc.Target.Deletes
+		copies, deletes, verifies = doc.Target.Copies, doc.Target.Deletes, doc.Target.Verifies
 	}
 	want, order := dedupeCopies(copies)
 
@@ -156,21 +182,27 @@ func (in *Installer) Apply(doc transfer.Document) {
 			in.removeLocked(st)
 		}
 	}
+	fresh := in.freshCopiesLocked(want, order)
+	// Before any delete of this document runs: the new copies' shared
+	// packages stay until their admission counts them (freshDeps), a
+	// package one of the copies installs stays too (docShared), and a
+	// dependency one of the copies installs is worth waiting for.
+	in.provides = sharedRefs(want)
+	in.setDocShared(in.provides)
+	in.setFreshDeps(fresh)
 	in.applyDeletesLocked(deletes, want)
-	var fresh []transfer.CopyJob
-	for _, id := range order {
-		if st, ok := in.jobs[id]; ok {
-			refreshLocked(st, want[id])
-			continue
-		}
-		fresh = append(fresh, want[id])
-	}
+	in.applyVerifiesLocked(verifies, func(id string) bool {
+		_, isCopy := want[id]
+		_, isDelete := in.deletes[id]
+		return isCopy || isDelete
+	})
 	in.mu.Unlock()
 
 	if first {
 		in.sweepOrphans(want)
 	}
 	admitted := in.admitAll(fresh)
+	in.setFreshDeps(nil)
 
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -193,6 +225,20 @@ func dedupeCopies(copies []transfer.CopyJob) (map[string]transfer.CopyJob, []str
 	return want, order
 }
 
+// freshCopiesLocked refreshes the jobs the document keeps (refreshLocked)
+// and returns its new copies in document order. Caller holds mu.
+func (in *Installer) freshCopiesLocked(want map[string]transfer.CopyJob, order []string) []transfer.CopyJob {
+	var fresh []transfer.CopyJob
+	for _, id := range order {
+		if st, ok := in.jobs[id]; ok {
+			refreshLocked(st, want[id])
+			continue
+		}
+		fresh = append(fresh, want[id])
+	}
+	return fresh
+}
+
 // admitAll admits the new jobs in order, each with the next sequence number.
 // Admission does I/O (stat, free-space lookup) and runs without mu.
 func (in *Installer) admitAll(fresh []transfer.CopyJob) []*jobState {
@@ -213,6 +259,7 @@ func (in *Installer) admitAll(fresh []transfer.CopyJob) []*jobState {
 func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 	for _, st := range admitted {
 		if in.closed {
+			in.dropLive(st)
 			in.release(st)
 			continue
 		}
@@ -221,6 +268,9 @@ func (in *Installer) publishAdmittedLocked(admitted []*jobState) {
 		}
 		in.jobs[st.id] = st
 	}
+	// A dependency may have been installed between a job's admission and
+	// its publication: refresh the cached readiness.
+	in.kickDeps()
 }
 
 // refreshLocked adopts the fields of a job's entry that may change while the
@@ -253,9 +303,14 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 	j.spec.Secret = spec.Secret
 }
 
-// admit validates spec, checks that its final path is absent and reserves its
-// space. A refused job is returned terminal (failed), with its staging
-// removed.
+// admit validates spec (its shared fields with checkSharedSpec), checks that
+// its final path is absent and reserves its space. A job with dependencies
+// is admitted at once but not started before they are installed
+// (startableLocked; it reports queued with install.dependency_pending),
+// unless one of them is neither installed nor installed by a copy of the
+// document (missingDependency): nothing would ever install it, so the job
+// fails install.dependency_missing. A refused job is returned terminal
+// (failed), with its staging removed.
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
 	finish := func(r transfer.JobReport) *jobState { return in.finishAdmit(st, r) }
@@ -271,10 +326,17 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	if err != nil {
 		return fail(err)
 	}
+	if err := in.checkSharedSpec(spec, wt != nil); err != nil {
+		return fail(err)
+	}
 	if wt != nil {
 		return in.admitWSL(st, j, spec, key, wt)
 	}
-	dir, rel, err := in.finalPath(nil, spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	st.deps = dependencyRefs(spec.Dependencies)
+	if in.missingDependency(st.deps) {
+		return fail(&Error{Code: CodeDependencyMissing})
+	}
+	dir, rel, err := in.finalPath(nil, placeOf(spec.Package))
 	if err != nil {
 		return fail(err)
 	}
@@ -291,21 +353,51 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		// retry.
 		return fail(&Error{Code: CodeScriptInterrupted})
 	}
-	exists, err := pathExists(j.root, rel)
-	if err != nil {
-		return fail(&Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")})
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if in.nestedAtAdmission(spec.JobID, "", abs) {
+		return fail(&Error{Code: CodeTargetNested})
 	}
-	if exists {
-		if r, ok := in.committedResult(spec, filepath.Join(dir, filepath.FromSlash(rel)), ""); ok {
-			return finish(r)
-		}
-		return fail(&Error{Code: CodeTargetExists})
+	if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
+		return finish(r)
 	}
 	if err := in.reserveCopy(st, j, spec, dir, st.unpacked); err != nil {
 		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
+	st.depsOK = in.depsReady(st)
+	in.addLive(st)
 	return st
+}
+
+// existingFinal decides a native job whose final path rel (abs) may already
+// exist. taken=false: the path is absent and admission goes on. Otherwise r
+// is the job's outcome: done when the path holds this very job's committed
+// install (committedResult) or, for a shared package, the same package
+// installed once by an earlier job (adoptShared); install.target_exists for
+// anything else; copy.io_failed when the path could not be checked.
+func (in *Installer) existingFinal(spec transfer.CopyJob, root *os.Root, rel, abs string) (r transfer.JobReport, taken bool) {
+	exists, err := pathExists(root, rel)
+	if err != nil {
+		return failedReport(spec.JobID, &Error{Code: CodeIOFailed, Err: errors.New("final path could not be checked")}), true
+	}
+	if !exists {
+		return transfer.JobReport{}, false
+	}
+	if r, ok := in.committedResult(spec, abs, ""); ok {
+		return r, true
+	}
+	if r, ok := in.adoptShared(spec, abs); ok {
+		return r, true
+	}
+	return failedReport(spec.JobID, &Error{Code: CodeTargetExists}), true
+}
+
+// nestedAtAdmission reports whether abs (on target "" or "wsl:<distro>") lies
+// strictly inside, or strictly around, the directory of another job's
+// recorded package, committed or pending. An equal path is not nesting: it
+// keeps the re-install and collision handling of install.target_exists.
+func (in *Installer) nestedAtAdmission(jobID, target, abs string) bool {
+	return in.opts.Ledger != nil && in.opts.Ledger.Nested(jobID, target, abs)
 }
 
 // finishAdmit makes st terminal with report r and removes its staging --
@@ -367,6 +459,12 @@ func (in *Installer) committedResult(spec transfer.CopyJob, final, target string
 	if !ok || rec.Path != final || rec.Target != target || rec.Kind != spec.Package.Kind {
 		return transfer.JobReport{}, false
 	}
+	return recordDone(spec, rec), true
+}
+
+// recordDone is the done report of spec's job for the installed record rec:
+// rec's path and files, and its snapshot digest for a scripted install.
+func recordDone(spec transfer.CopyJob, rec Record) transfer.JobReport {
 	var total int64
 	for _, f := range spec.Package.Files {
 		total += f.Size
@@ -378,7 +476,7 @@ func (in *Installer) committedResult(spec transfer.CopyJob, final, target string
 	return transfer.JobReport{
 		JobID: spec.JobID, Phase: transfer.PhaseDone, BytesDone: total, BytesTotal: total,
 		Result: &transfer.JobResult{Path: rec.Path, Files: files, SnapshotDigest: rec.SnapshotDigest},
-	}, true
+	}
 }
 
 // padded is n plus diskspace.SafetyMargin(n) (0 stays 0). A job holds its
@@ -392,39 +490,101 @@ func padded(n int64) int64 {
 	return n + diskspace.SafetyMargin(n)
 }
 
+// placeSpec is the coordinates a package's final directory is computed from.
+// Platform adds no segment on an AI server (one platform per install dir);
+// Shared puts the package below the install dir's .shared directory.
+type placeSpec struct {
+	Kind, Category, Name, Version, Variant string
+	Shared                                 bool
+}
+
+// placeOf is the placeSpec of a document package.
+func placeOf(p transfer.PackageSpec) placeSpec {
+	return placeSpec{Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Shared: p.Shared}
+}
+
+// placeOfRecord is the placeSpec of a ledger record.
+func placeOfRecord(r Record) placeSpec {
+	return placeSpec{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Shared: r.Shared}
+}
+
 // finalPath computes a package's final directory from validated segments and
 // the local config. Natively (t nil) a binary goes to
-// <binaries dir>/<name>/<version>, a model to <models dir>/<category>/<name>;
-// in the WSL target t to <root>/binaries/<name>/<version> or
-// <root>/models/<category>/<name>. dirRoot is the absolute install dir (the
-// WSL root) and rel the slash-separated directory inside it. Either way the
-// kind needs its native install dir (it stages every job of the kind).
-func (in *Installer) finalPath(t *WSLTarget, kind, category, name, version string) (dirRoot, rel string, err error) {
+// <binaries dir>/<name>/<version>[/<variant>], a model to
+// <models dir>/<category>/<name>[/<version>[/<variant>]], a shared package
+// to the same tail below <dir>/.shared; in the WSL target t to
+// <root>/binaries/... or <root>/models/... with the same tail (a WSL target
+// takes no shared package: install.dependencies_unsupported). A model
+// variant requires a version. dirRoot is the absolute install dir (the WSL
+// root) and rel the slash-separated directory inside it. Either way the kind
+// needs its native install dir (it stages every job of the kind).
+func (in *Installer) finalPath(t *WSLTarget, p placeSpec) (dirRoot, rel string, err error) {
+	kind := p.Kind
 	switch kind {
 	case pkgfmt.KindBinary:
-		if !pkgfmt.ValidSegment(name) || !pkgfmt.ValidSegment(version) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid binary name or version")}
-		}
-		dirRoot, rel = in.opts.BinariesDir, path.Join(name, version)
+		dirRoot, rel = in.opts.BinariesDir, binaryRel(p)
 	case pkgfmt.KindModel:
-		if !pkgfmt.ValidCategory(category) || !pkgfmt.ValidSegment(name) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid model category or name")}
-		}
-		dirRoot, rel = in.opts.ModelsDir, path.Join(category, name)
+		dirRoot, rel = in.opts.ModelsDir, modelRel(p)
 	default:
 		return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
+	}
+	if rel == "" {
+		return "", "", &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid %s name, category, version or variant", kind)}
 	}
 	if dirRoot == "" || in.roots[kind] == nil {
 		return "", "", &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", kind)}
 	}
-	if t != nil {
-		sub := "binaries"
-		if kind == pkgfmt.KindModel {
-			sub = "models"
-		}
-		return t.Root, path.Join(sub, rel), nil
+	return placeIn(t, dirRoot, kind, rel, p.Shared)
+}
+
+// binaryRel is a binary's directory <name>/<version>[/<variant>] below the
+// binaries dir, "" when a segment is invalid.
+func binaryRel(p placeSpec) string {
+	if !pkgfmt.ValidSegment(p.Name) || !pkgfmt.ValidSegment(p.Version) || (p.Variant != "" && !pkgfmt.ValidVariant(p.Variant)) {
+		return ""
 	}
-	return dirRoot, rel, nil
+	return joinSegments(p.Name, p.Version, p.Variant)
+}
+
+// modelRel is a model's directory <category>/<name>[/<version>[/<variant>]]
+// below the models dir, "" when a segment is invalid or a variant has no
+// version.
+func modelRel(p placeSpec) string {
+	if !pkgfmt.ValidCategory(p.Category) || !pkgfmt.ValidSegment(p.Name) ||
+		(p.Version != "" && !pkgfmt.ValidSegment(p.Version)) ||
+		(p.Variant != "" && (!pkgfmt.ValidVariant(p.Variant) || p.Version == "")) {
+		return ""
+	}
+	return joinSegments(p.Category, p.Name, p.Version, p.Variant)
+}
+
+// placeIn is finalPath's result for the package directory rel of kind:
+// below <dirRoot>/.shared for a shared package (never in a WSL target:
+// install.dependencies_unsupported), below <root>/binaries or <root>/models
+// of the WSL target t, else below dirRoot.
+func placeIn(t *WSLTarget, dirRoot, kind, rel string, shared bool) (string, string, error) {
+	switch {
+	case shared && t != nil:
+		return "", "", &Error{Code: CodeDependenciesUnsupported, Err: errors.New("a WSL target takes no shared package")}
+	case shared:
+		return dirRoot, path.Join(sharedDir, rel), nil
+	case t == nil:
+		return dirRoot, rel, nil
+	case kind == pkgfmt.KindModel:
+		return t.Root, path.Join("models", rel), nil
+	}
+	return t.Root, path.Join("binaries", rel), nil
+}
+
+// joinSegments joins the non-empty segments with "/".
+func joinSegments(segs ...string) string {
+	kept := make([]string, 0, len(segs))
+	for _, s := range segs {
+		if s != "" {
+			kept = append(kept, s)
+		}
+	}
+	return path.Join(kept...)
 }
 
 // parseEntries decodes a binary job's archive listing and returns the bytes
@@ -508,7 +668,7 @@ func (in *Installer) scheduleLocked() {
 	for in.running < in.opts.MaxConcurrent {
 		var next *jobState
 		for _, st := range in.jobs {
-			if st.job == nil || st.done != nil || st.terminal != nil || st.blocked || !st.job.Runnable() {
+			if !in.startableLocked(st) {
 				continue
 			}
 			if next == nil || st.seq < next.seq {
@@ -526,6 +686,18 @@ func (in *Installer) scheduleLocked() {
 	}
 }
 
+// startableLocked reports whether st is an admitted job that may start now:
+// not started, not finished, not blocked by a pending removal, runnable (it
+// has its secret) and with every dependency installed, as last cached
+// (depsOK; the worker checks again under installMu before its Begin). Called
+// with in.mu held; never asks the ledger.
+func (in *Installer) startableLocked(st *jobState) bool {
+	if st.job == nil || st.done != nil || st.terminal != nil || st.blocked || !st.job.Runnable() {
+		return false
+	}
+	return len(st.deps) == 0 || st.depsOK
+}
+
 // work runs one job to its outcome. A finished job (done or failed) has its
 // staging removed and its reservation released here; a cancelled one leaves
 // both to the removal cleanup (job left the document) or keeps them for the
@@ -535,6 +707,7 @@ func (in *Installer) work(ctx context.Context, st *jobState) {
 	rep, err := in.runJob(ctx, st)
 	cancelled := err != nil && ctx.Err() != nil
 	if !cancelled {
+		in.dropLive(st) // done: its record (if any) now counts instead
 		if err != nil {
 			rep = failedReport(st.id, err)
 		}
@@ -558,6 +731,7 @@ func (in *Installer) work(ctx context.Context, st *jobState) {
 // reservation released. A job admitted again under the same id stays blocked
 // until then.
 func (in *Installer) removeLocked(st *jobState) {
+	in.dropLive(st)
 	if st.cancel != nil {
 		st.cancel()
 	}
@@ -631,7 +805,8 @@ func (in *Installer) sweepOrphans(want map[string]transfer.CopyJob) {
 
 // Report returns one entry per job of the current document: live progress
 // while it is queued or running, its outcome once finished (repeated until
-// the job leaves the document). A delete reports queued until it finished.
+// the job leaves the document). A delete reports queued until it finished, a
+// verify verifying with the bytes checked so far.
 func (in *Installer) Report() transfer.Report {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -643,7 +818,7 @@ func (in *Installer) Report() transfer.Report {
 			continue
 		}
 		p := st.job.Report()
-		jobs = append(jobs, transfer.JobReport{
+		r := transfer.JobReport{
 			JobID:       st.id,
 			Phase:       p.Phase,
 			BytesDone:   p.BytesDone,
@@ -651,7 +826,13 @@ func (in *Installer) Report() transfer.Report {
 			RateBPS:     int64(p.RateBps),
 			CurrentFile: p.File,
 			ScriptLog:   st.job.scriptLog(),
-		})
+		}
+		if st.done == nil && len(st.deps) > 0 && !st.depsOK {
+			// Queued for a dependency: the reason travels with the queued
+			// phase (the gateway treats it as progress, never a failure).
+			r.ErrorCode, r.ErrorMessage = CodeDependencyPending, MessageFor(CodeDependencyPending)
+		}
+		jobs = append(jobs, r)
 	}
 	for _, d := range in.deletes {
 		if d.terminal != nil {
@@ -660,6 +841,7 @@ func (in *Installer) Report() transfer.Report {
 		}
 		jobs = append(jobs, transfer.JobReport{JobID: d.id, Phase: transfer.PhaseQueued})
 	}
+	jobs = in.verifyReportsLocked(jobs)
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
 	return transfer.Report{Jobs: jobs}
 }
@@ -681,42 +863,48 @@ func failedReport(id string, err error) transfer.JobReport {
 }
 
 var codeMessages = map[string]string{
-	CodeRefused:              "the storage server refused the copy",
-	CodeGrantExpired:         "the copy grant expired",
-	CodeSourceChanged:        "the package changed on the storage server",
-	CodeSourceUnreach:        "the storage server was not reachable",
-	CodePlaintextRefused:     "plaintext copy source is neither mesh nor loopback",
-	CodeTLSFailed:            "the storage server certificate could not be verified",
-	CodeSizeMismatch:         "a file size did not match the manifest",
-	CodeHashMismatch:         "a file did not match the manifest checksum",
-	CodeSecretMissing:        "the copy secret is not available",
-	CodeBadResponse:          "the storage server sent an unexpected response",
-	CodeIOFailed:             "a local file operation failed",
-	CodeInvalidJob:           "the copy job is invalid",
-	CodeKindNotConfigured:    "no install directory is configured for this package kind",
-	CodeTargetExists:         "the install path already exists",
-	CodeNoSpace:              "not enough free space in the install directory",
-	CodeSpaceUnknown:         "the free space of the install directory could not be determined",
-	CodeRecordFailed:         "the installation could not be recorded",
-	CodePackageInUse:         "a runtime instance runs a binary of the installed package",
-	CodeLedgerUnavailable:    "the install ledger is not available",
-	CodePackageChanged:       "the installed package holds entries it did not install; they were kept",
-	CodeScriptsNotAllowed:    "install scripts are not allowed on this server",
-	CodePlatformMismatch:     "the package is built for another platform",
-	CodeScriptFailed:         "the install script failed",
-	CodeScriptTimeout:        "the install script timed out",
-	CodeScriptInterrupted:    "the install script was interrupted by an agent restart",
-	CodeEntrypointMissing:    "an entry point is not an executable file of the installed package",
-	CodeSnapshotTooLarge:     "the installed package has too many entries",
-	CodeScriptRootRefused:    "install scripts never run while the agent runs as root",
-	CodeWSLHelperUnavailable: "the WSL install helper is not available",
-	CodeWSLTargetUnknown:     "the WSL install target is not configured on this server",
-	CodeHelperBadPath:        "a path argument of the install helper is not valid",
-	CodeHelperBadArgs:        "the install helper arguments are not valid",
-	CodeHelperRootRefused:    "the install helper never runs as root",
-	CodeHelperProtocol:       "the install helper input is malformed",
-	CodeHelperRootMissing:    "the install root is not a directory",
-	CodeHelperCancelled:      "the install helper command was cancelled",
+	CodeRefused:                 "the storage server refused the copy",
+	CodeGrantExpired:            "the copy grant expired",
+	CodeSourceChanged:           "the package changed on the storage server",
+	CodeSourceUnreach:           "the storage server was not reachable",
+	CodePlaintextRefused:        "plaintext copy source is neither mesh nor loopback",
+	CodeTLSFailed:               "the storage server certificate could not be verified",
+	CodeSizeMismatch:            "a file size did not match the manifest",
+	CodeHashMismatch:            "a file did not match the manifest checksum",
+	CodeSecretMissing:           "the copy secret is not available",
+	CodeBadResponse:             "the storage server sent an unexpected response",
+	CodeIOFailed:                "a local file operation failed",
+	CodeInvalidJob:              "the copy job is invalid",
+	CodeKindNotConfigured:       "no install directory is configured for this package kind",
+	CodeTargetExists:            "the install path already exists",
+	CodeTargetNested:            "the install path lies inside or around another installed package",
+	CodeNoSpace:                 "not enough free space in the install directory",
+	CodeSpaceUnknown:            "the free space of the install directory could not be determined",
+	CodeRecordFailed:            "the installation could not be recorded",
+	CodePackageInUse:            "the installed package is in use: a runtime instance runs a binary of it, or another installed package depends on it",
+	CodeDependencyPending:       "waiting for a shared package this package depends on to be installed",
+	CodeDependencyMissing:       "a shared package this package depends on is not installed",
+	CodeDependenciesUnsupported: "shared packages and dependencies are not supported on a WSL target",
+	CodeLedgerUnavailable:       "the install ledger is not available",
+	CodePackageChanged:          "the installed package holds entries it did not install; they were kept",
+	CodeScriptsNotAllowed:       "install scripts are not allowed on this server",
+	CodePlatformMismatch:        "the package is built for another platform",
+	CodeScriptFailed:            "the install script failed",
+	CodeScriptTimeout:           "the install script timed out",
+	CodeScriptInterrupted:       "the install script was interrupted by an agent restart",
+	CodeEntrypointMissing:       "an entry point is not an executable file of the installed package",
+	CodeSnapshotTooLarge:        "the installed package has too many entries",
+	CodeScriptRootRefused:       "install scripts never run while the agent runs as root",
+	CodeWSLHelperUnavailable:    "the WSL install helper is not available",
+	CodeWSLTargetUnknown:        "the WSL install target is not configured on this server",
+	CodeHelperBadPath:           "a path argument of the install helper is not valid",
+	CodeHelperBadArgs:           "the install helper arguments are not valid",
+	CodeHelperRootRefused:       "the install helper never runs as root",
+	CodeHelperProtocol:          "the install helper input is malformed",
+	CodeHelperRootMissing:       "the install root is not a directory",
+	CodeHelperCancelled:         "the install helper command was cancelled",
+	CodeVerifyMismatch:          "the installed package does not match its install ledger",
+	CodePackageNotInstalled:     "the package is not installed",
 }
 
 // MessageFor is the fixed English message of a copy, install or archive

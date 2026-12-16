@@ -307,7 +307,8 @@ for byte ([§3.12](#312-the-maven-adapter), [§3.13](#313-the-conda-adapter)).
   The gateway stores only the name, and shows it only to the storage server's managers. The name
   must start with **`OP_MIRROR_CRED_`**: the gateway chooses the variable and the base URL, so
   without a namespace a gateway administrator could make the agent send its own secrets
-  (`OP_AGENT_*`) or the variable `storage_hf_token_env` names to a host of their choice. The
+  (`OP_AGENT_*`) or the variables `storage_hf_token_env` and `storage_github_token_env` name to a
+  host of their choice. The
   gateway refuses any other name (`400 mirror.config_invalid`, naming the field), and the agent
   refuses it on its own: it sends no credential and logs one warning naming the variable, never
   a value.

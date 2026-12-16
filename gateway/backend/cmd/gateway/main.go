@@ -512,6 +512,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	// silent and uploads that stopped receiving chunks. Joined at cleanup like
 	// the other loops.
 	cancelStorageSweeper := startCancellable(srv.StartStorageSweeper)
+	// Start the GitHub source scheduler: every minute it asks the storage
+	// agents for listings of the sources in mode notify or auto whose check
+	// is due; the answers are applied as the agents report them.
+	cancelGitHubChecks := startGitHubSourceCheckLoop(srv.Portal, githubSourceCheckInterval)
 	// Start the cluster reconciler: the members-first start of every pinned or
 	// force_running llama.cpp RPC cluster head, at boot (the immediate pass),
 	// on every pushed runtime document and exited head (the trigger), and on
@@ -528,6 +532,7 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		stopScheduler()
 		cancelEnergy()
 		cancelStorageSweeper()
+		cancelGitHubChecks()
 		cancelClusters()
 		// The server's lifetime is cancelled before this cleanup runs (main
 		// defers cancelBase after cleanup, so it runs first), which ends every

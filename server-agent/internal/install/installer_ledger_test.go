@@ -4,12 +4,14 @@
 package install
 
 import (
+	"context"
 	"encoding/json"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +57,21 @@ func (l *fakeLedger) Commit(id string) error {
 	return nil
 }
 
+func (l *fakeLedger) SetLinked(id string, linked []string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.pend[id]
+	if !ok {
+		return ErrLedgerNotPending
+	}
+	r.Files = append([]RecordFile(nil), r.Files...)
+	for i := range r.Files {
+		r.Files[i].Linked = slices.Contains(linked, r.Files[i].RelPath)
+	}
+	l.pend[id] = r
+	return nil
+}
+
 func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -66,6 +83,8 @@ func (l *fakeLedger) SetSnapshot(id string, entries []SnapshotEntry) error {
 	l.pend[id] = r
 	return nil
 }
+
+func (l *fakeLedger) Nested(string, string, string) bool { return false }
 
 func (l *fakeLedger) ReconciledAtOpen() map[string]ReconcileOutcome { return nil }
 
@@ -119,6 +138,41 @@ func (l *fakeLedger) SetWSLStats(string, []StatKey) {}
 func (l *fakeLedger) MarkDeleting(string) {}
 
 func (l *fakeLedger) ClearDeleting(string) {}
+
+func (l *fakeLedger) DependenciesInstalled(refs []DependencyRef) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, ref := range refs {
+		found := false
+		for _, r := range l.recs {
+			found = found || r.satisfies(ref)
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *fakeLedger) HasDependants(string) bool { return false }
+
+func (l *fakeLedger) ClearAsDependency(id string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r, ok := l.recs[id]; ok {
+		r.AsDependency = false
+		l.recs[id] = r
+	}
+	return nil
+}
+
+// VerifyContent finds a committed record's content unchanged.
+func (l *fakeLedger) VerifyContent(_ context.Context, id string, _ func(int64)) (ContentVerdict, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.recs[id]
+	return ContentVerdict{Installed: ok}, nil
+}
 
 func (l *fakeLedger) Pending(id string) bool {
 	l.mu.Lock()
@@ -320,8 +374,8 @@ func TestDeleteInstalledRefusesInUse(t *testing.T) {
 	if exists(rec.Path) {
 		t.Fatal("the package directory survived a delete")
 	}
-	if !exists(filepath.Join(e.bins, "llama")) {
-		t.Fatal("a directory above the package path was removed")
+	if exists(filepath.Join(e.bins, "llama")) || !exists(e.bins) {
+		t.Fatal("the empty parent must go, the install dir must stay")
 	}
 	if _, ok := led.Committed("job-1"); ok {
 		t.Fatal("record kept after a delete")

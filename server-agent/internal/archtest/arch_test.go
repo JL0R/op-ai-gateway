@@ -111,6 +111,7 @@ var allowedDeps = map[string][]string{
 		"internal/wslentry",
 	},
 	"internal/diskspace": {},
+	"internal/fsx":       {},
 	"internal/gwapi":     {},
 	"internal/helper":    {"internal/collector", "internal/sample"},
 	"internal/hostpower": {"internal/collector"},
@@ -120,6 +121,7 @@ var allowedDeps = map[string][]string{
 	},
 	"internal/install": {
 		"internal/diskspace",
+		"internal/fsx",
 		"internal/mirror/clientcfg",
 		"internal/pkgfmt",
 		"internal/resumable",
@@ -219,6 +221,7 @@ var allowedDeps = map[string][]string{
 	"internal/sample": {},
 	"internal/storage": {
 		"internal/diskspace",
+		"internal/fsx",
 		"internal/pkgfmt",
 		"internal/resumable",
 		"internal/sample",

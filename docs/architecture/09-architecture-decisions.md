@@ -658,7 +658,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -718,7 +718,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -887,7 +887,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1099,7 +1099,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1314,7 +1314,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-138-migrations),
+[§4](reference/data-model.md#4-migration-history-144-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1540,7 +1540,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-138-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-144-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1687,7 +1687,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-138-migrations),
+[§4](reference/data-model.md#4-migration-history-144-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3663,7 +3663,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3903,7 +3903,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4935,7 +4935,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5063,7 +5063,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5216,7 +5216,7 @@ grant, the co-manager reach and the member view never apply to it.
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7730,7 +7730,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7953,7 +7953,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-138-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-144-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8094,7 +8094,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8358,7 +8358,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-138-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-144-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12234,7 +12234,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13715,7 +13715,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-138-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-144-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13764,7 +13764,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-138-migrations).
+  [Data model](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14491,7 +14491,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-138-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-144-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14578,7 +14578,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-138-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14677,7 +14677,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-144-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14810,7 +14810,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14880,7 +14880,7 @@ share above, a Copilot row without a stated cost included.
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -14998,7 +14998,7 @@ value would refuse on a figure that may itself be off.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15107,7 +15107,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15139,7 +15139,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15217,7 +15217,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-138-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-144-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15254,7 +15254,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-138-migrations),
+[Data Model](reference/data-model.md#4-migration-history-144-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -15662,6 +15662,20 @@ instead of the archive file list, and its deletion follows the snapshot. "Before
 now means "on an off-loop result no older than 30 s plus the entry-point check in the start's
 own turn"; the rest of the decision stands.
 
+**Amended by [ADR-154](#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)
+(shared packages).** Before any start of a ledger file, however the binary was permitted (the opt-in or an exact
+`runtime_allowed_binaries` entry that points into the install directory), the whole package is re-verified, and "the
+whole package" now includes every shared package the started binary's package depends on: each is re-verified with
+the same checks and hash cache, with no result reused across starts, and its directories are put on the library
+search path. A changed own package refuses the start with this decision's refusal (no code), a missing or changed
+shared package with `runtime.dependency_mismatch`.
+
+**Amended by [ADR-157](#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)
+(hardlinked installs).** "The same file as recorded" stays, but a recorded file may now have more than one hard link
+if and only if it is recorded `Linked`, is the inode of its store entry, and every other link is a recorded `Linked`
+path of the same bytes and mode (or the store's own temporary link); any other extra link fails the package with
+the new class `extra link`, with the opt-in for hard links on or off.
+
 → [Storage Servers §17-§20](cross-cutting/storage-servers.md#17-the-install-ledger),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
@@ -15827,6 +15841,11 @@ the protocol check and the reported helper status are the hook. Amends ADR-137 (
 hash on the event loop is gone); builds on ADR-024, ADR-101 and
 [ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands)
 to ADR-137.
+
+**Amended by [ADR-157](#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)
+(hardlinked installs).** A package whose descriptor names an install script, and every package in a WSL target, is
+never linked into the install-side content store: their trees stay exactly what the script left, sealed and
+snapshotted, and a snapshot or WSL record never marks a file `Linked`.
 
 → [Storage Servers §20](cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots),
 [Agent-Managed Model Runtime §3.1.4](cross-cutting/agent-runtime-manager.md#314-runtime_allow_installed_binaries-installed-binaries-under-the-local-opt-in)
@@ -16636,7 +16655,7 @@ Enterprise Server and data-residency tenants are out of scope.
 [§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
 [§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
 [§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations) (migration 136),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations) (migration 136),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).
 
@@ -16711,7 +16730,7 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 → [Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch),
 [Storage Mirror §2](cross-cutting/storage-mirror.md#2-local-hard-switches),
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
-[Data Model §4](reference/data-model.md#4-migration-history-138-migrations) (migration 137),
+[Data Model §4](reference/data-model.md#4-migration-history-144-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
 
@@ -17215,3 +17234,375 @@ feature flag: the field and its meaning, the process's resident RAM, are unchang
   and arm64, and the figure has not yet been compared against Task Manager.
 → [Agent-Managed Model Runtime §3.9](cross-cutting/agent-runtime-manager.md#39-the-windows-process-tree-process_tree),
 [Risks](11-risks-and-technical-debt.md).
+
+## ADR-152 — Packages carry version, variant and platform; set fields add path segments that never nest
+
+**Context:** The storage catalog keyed a package by kind, category, name and version, with the version empty for
+a model, and a binary's platform lived only in its descriptor. Two builds of one server binary (a Vulkan and a
+CUDA build) and two quantizations of one model could not coexist on a storage server or on an AI server, and a
+binary uploaded without a descriptor had no platform for the copy verdicts to check.
+
+**Decision:** A package carries `version`, `variant` and `platform` as columns of its own (migration 139 adds the
+variant and widens the unique key to kind, category, name, version, variant and platform; migration 140 adds the
+variant to the installed inventory). A field that is set adds one path segment, and the segments never nest into a
+shape another field could also produce: binaries live at `binaries/<name>/<version>/<platform|_>/<variant|_><ext>`
+on a storage server and install to `<name>/<version>[/<variant>]`; models live at
+`<category>/<name>[/<version>[/<variant>]]`. A binary's recorded `rel_path` is the truth for where its file is. The
+copy verdicts judge the platform of a binary without a descriptor too (`copy.platform_mismatch`; a WSL target stays
+reserved for a package with a descriptor), and the installed check keys on the variant, so `llama/b1/vulkan` and
+`llama/b1/cuda-12.4` coexist. Agent 0.34.0 declares `storage_versions`; a package with a variant, a model with a
+version or a binary whose platform is not from a descriptor is delivered only to an agent declaring it and is
+otherwise `copy.agent_too_old`. A legacy package (all three empty) stays deliverable to every agent unchanged.
+
+**Rejected:**
+
+- **Fold the variant into the name** (`llama-vulkan`): the catalog could not group the builds of one binary and the
+  descriptor and runtime references would have to parse names.
+- **Gate every package on the feature:** an unchanged legacy package would stop reaching an older agent for no
+  reason, which forces an upgrade order the rest of the storage feature avoids.
+
+**Consequence:** Older agents keep receiving exactly the packages they can place; the portal shows the refusal as
+`copy.agent_too_old` until the agent is upgraded. A downgrade after a versioned install leaves the package at its
+path, which the older agent does not see in its inventory.
+→ [Storage Servers §16.1](cross-cutting/storage-servers.md#161-creating-copies),
+[Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-153 — Storage servers keep a per-volume content store of hard links
+
+**Context:** A storage server keeps many packages that share byte-identical files: the same `cudart` archive in
+every CUDA build of a binary, the same tokenizer and config files in every quantization of a model, and with
+versions and variants ([ADR-152](#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest))
+the number of such packages grows. Each was stored in full.
+
+**Decision:** Each storage directory gets a content store `.blobs/sha256/<aa>/<sha256>`, one per `os.Root`, so
+binaries and models on different volumes have one each. Every package path is a hard link to the blob of the
+SHA-256 the agent computed itself over the verified bytes; a blob is written once and never opened for writing
+again. A delete unlinks the package's files and sweeps the blobs left without a link; a blob an install intent names
+is kept for its recovery. Where a link fails because the volume has no hardlinks, or the blob reached its link limit,
+the package path holds a plain file as before, and only that file loses its dedup. Packages stored before the store
+existed are adopted after every start by a background pass that hashes each catalogued file, adopts the files that
+match their manifest one at a time under the install lock (a link of the file as the blob, or a link to the blob
+renamed over the file), refreshes the manifest's mtime of a replaced file, and is idempotent and resumable. Agent
+0.34.0 declares `storage_content_store`.
+
+**Rejected:**
+
+- **Symlinks into a store:** the agent never creates symlinks, and `os.Root` follows them inside the root; a
+  package file would become a path that a copy, a delete or an inventory stat resolves elsewhere.
+- **Reflinks (copy-on-write clones):** only some filesystems have them (Btrfs, XFS, APFS, ReFS) and Go has no
+  portable call; hard links work on every filesystem the storage role supports, with the plain file as fallback.
+- **A store across volumes, or files referenced from a database:** a hard link cannot cross a volume, and a
+  reference table would make every serve, copy and delete depend on a second source of truth that can drift from
+  the disk.
+- **Migrating existing packages during start-up, before serving:** hashing a storage server of large models takes
+  hours, during which the server would serve nothing.
+
+**Consequence:** Identical files cost their space once per volume; logical sizes, the inventory and the drift
+judgement are unchanged, while free space and disk telemetry read the volume. A blob shares its inode with every
+package that links it, so a write that bypasses the agent changes all of them; serving re-hashes on a changed mtime
+and a copy target verifies every SHA-256, so such a change fails a copy instead of spreading. Until the first adopt
+pass has finished, older packages keep their own copies.
+→ [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog),
+[Agent runtime §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation).
+
+## ADR-154 — Dependants start with their shared libraries on the library path, re-verified like the binary
+
+**Context:** A shared package (a CUDA runtime, installed once below `<install_binaries_dir>/.shared/`) is useless
+unless the binary that depends on it loads its libraries: a llama.cpp CUDA build looks for `cudart64_12.dll` in its
+application directory, the system directories and `PATH` on Windows, and through `RUNPATH` and `LD_LIBRARY_PATH` on
+Linux. ADR-137 verifies the binary's own package before every start, but a library loaded from elsewhere runs
+unverified, and a dependant whose shared package was changed or removed would load whatever the host's search path
+finds instead.
+
+**Decision:**
+
+- **Scope: any start of a ledger file.** Before every native start the runtime asks the install ledger
+  (`runtime.DependencyResolver`, wired whenever the ledger opened, independent of
+  `runtime_allow_installed_binaries`) whether the binary lies inside the directory of a committed native binary
+  record not being deleted, an in-memory lookup with no disk access; any other binary pays only that lookup and starts
+  with its environment as before. For a ledger file the runtime asks for its library directories. An exact
+  `runtime_allowed_binaries` entry that points into an installed package is covered like the opt-in path. WSL specs
+  are never resolved: WSL targets get no shared packages. Only the canonical path below
+  `install_binaries_dir` is recognised; an allowlist entry spelled differently (an unclean path, a symlink, a
+  Windows 8.3 short name) behaves as before this decision, unverified and without injection.
+- **The dependant's own package first.** The resolve re-verifies the started binary's whole package exactly as
+  ADR-137 does, on every ledger-file start whatever permitted it; a failure refuses the start with
+  `runtime: installed package failed verification at start: <class>` (no code). Unlike ADR-137's refusal it names no
+  setting: the resolve runs whether the opt-in or an exact allowlist entry permitted the start. A record without
+  dependencies then starts with its environment unchanged.
+- **Re-verified like the binary.** For each dependency, the committed native shared record that satisfies it is
+  checked exactly as ADR-137 checks a started package: every directory down to it real, no unlisted entry, every
+  file of the recorded size and SHA-256 (a snapshot package against its snapshot), through the same hash cache keyed
+  by file identity, size, mtime and, on Linux and macOS, ctime. The prewarm goroutine keeps shared packages hot, also
+  those whose descriptor declares no entry points. A dependency that is missing, being deleted, changed or not
+  shaped as below refuses the start `not_permitted` with `runtime.dependency_mismatch` and the failure class, never a
+  path.
+- **What is injected.** The shared package's root, then each directory its descriptor lists in `library_dirs`
+  (relative, at most 16, each a real directory below the root, no symlinked component), every one absolute, clean and
+  strictly below `<install_binaries_dir>/.shared/`; the runtime refuses a directory that is not absolute and clean or
+  holds the list separator. They are prepended to `PATH` (Windows, key matched case-insensitively and its spelling
+  kept), `LD_LIBRARY_PATH` (Linux) or `DYLD_LIBRARY_PATH` (macOS), the existing value kept after them, a directory
+  already present not added twice. The start's reported command and log masking see the injected environment; the
+  directories are logged, never the variable's value.
+- **Off the event loop, once per start.** The resolve may hash whole packages, so it runs on a goroutine, at most one
+  in flight per binary; the instance waits before admission, queued and nothing evicted. Each resolve has a generation,
+  and an instance takes only the answer of a resolve that began no earlier than its wait: the instances already waiting
+  when it begins share it, a burst instance included, and an instance that begins waiting while one is running waits
+  for the next generation, requested as soon as the running one answers, so a stale OK or failure never decides it. A
+  wait begins when the instance is first held for the resolve. It ends when the instance takes an answer, is refused, or
+  nothing wants it up any more: no queued request and no pin, `force_running` or `min_instances` floor (for a cluster
+  head: no queued cluster start), however that came about (a request withdrawn, timed out or failed, an Apply
+  withdrawing the floor or removing the instance); the agent ends such waits after every event it handles. While a wait
+  lasts, a re-ask (a new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keeps
+  its generation. An answer spent on an admission that then evicts is not carried over the eviction: when the victim
+  exits, the beneficiary is asked first, waits for a fresh resolve and holds first refusal on the freed capacity for
+  that one wait: no other start, the victim's included, is admitted while it lasts. The claim is the wait's: it ends
+  with it, however the wait ends, is never carried into a later wait of the beneficiary, and ends at the latest 30 s
+  after the exit if the resolve has not answered by then; the starts held for it are then asked again. The claim is
+  bounded rather than narrowed to the starts that would take the beneficiary's capacity: narrowing would need a second
+  admission decision per held start, against the beneficiary's demand on every axis Admit weighs (RAM, VRAM per GPU,
+  siblings, grace), duplicating the policy and liable to drift from it, while the bound keeps one flag per beneficiary
+  and makes the worst case for an unrelated start a constant. A result is handed only to the admission its own wake
+  triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
+  ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
+  re-hash that a changed file would need. A failure refuses every waiting instance.
+
+**Rejected:**
+
+- **Hard links of the shared files into each dependant's directory:** they work only on the same volume, change the
+  dependant's verified tree, and are not available where the hardlink mode is off.
+- **Injecting without verification:** a changed or planted DLL in a shared package would load under the dependant's
+  verification, the very lever ADR-137 closes for the package's own directory.
+- **Resolving on the event loop:** a cold-cache start of a dependant hashes hundreds of megabytes of CUDA libraries;
+  every other client of the runtime would wait (the stall ADR-139 removed).
+- **Only under the installed-binary opt-in:** an operator who allowlists an installed binary by hand would get a
+  dependant that cannot find its libraries, or finds other ones on the host, and its own package would start
+  unverified.
+- **Reusing a successful resolve for a time window:** a file changed within the window would start without the
+  re-hash its new identity calls for, a weaker check than the hash cache's identity rule.
+
+**Consequence:** A dependant finds its verified shared libraries without an allowlist edit or a system-wide `PATH`
+change, and a changed or removed shared package, or a changed own package under an exact allowlist entry, refuses
+its next start instead of loading other code. The cost is one extra off-loop step per ledger-file start: stat calls
+and directory reads over the dependant's package and each shared package on a warm cache, their bytes on a cold one
+(the prewarm keeps them warm); on the opt-in path the own package is checked twice, the second time on a warm cache.
+A non-ledger binary pays one in-memory lookup. `PATH` comes after the application and system directories in the
+Windows DLL search order, so a same-named DLL in either still wins. Under SafeDllSearchMode the current directory (the
+spec's `work_dir`) also comes before `PATH`. A process that uses `SetDefaultDllDirectories` or
+`LOAD_LIBRARY_SEARCH_*` never consults `PATH`. macOS strips `DYLD_LIBRARY_PATH` when the entry point is a script run
+through a system interpreter, and a hardened-runtime binary without the `allow-dyld-environment-variables`
+entitlement ignores it. The verify-to-exec window of ADR-137 applies to shared packages alike.
+→ [Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
+[Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
+[Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
+
+## ADR-155 — Extraction creates shared packages; shared packages never change content
+
+**Context:** Several packages on one storage server often carry the same contents: two quantisations of a model
+with one projector, CUDA builds of llama.cpp with one runtime. ADR-153 already stores byte-identical files once, but
+every package still lists, copies and installs the shared content itself, and an AI server keeps a copy per package.
+Moving the content into a shared package (§7.1) that the others depend on removes that, but a shared package is
+installed once and used by every dependant, so a change of its content would change packages that never asked for it.
+
+**Decision:**
+
+- **One job moves contents out.** `POST .../extract` names the packages, the contents (by SHA-256) they all hold and
+  exactly one target. Every package keeps at least one content of its own; a binary's descriptor never moves.
+- **A ready shared package is never changed.** An existing target must already hold every extracted content; it only
+  gains dependants. A content it lacks needs a new shared package, created under the operator's name, version,
+  variant and platform. The gateway never adds content to an existing shared package, so what a dependant installed
+  is what every other dependant of that version installed.
+- **Relink models, repack binaries, on the storage server.** A model content becomes one more hard link to its
+  content-store blob, so nothing is copied; a binary's archive is rewritten without the extracted entries (zip entries
+  copied without recompression) and the shared archive is built from the first package's entries. The new package
+  files get new digests, which the content history records, and a repacked archive file keeps its first ingest digest
+  as `upstream_sha256`.
+- **A binary shared package says where its libraries are.** It inherits the packages' common platform and carries a
+  descriptor whose `library_dirs` are the directories below the archive root of every entry holding an extracted
+  content (at most 16; the root itself is always on the path), because a dependant's library path holds only the
+  shared package's root and those directories (ADR-154). The gateway plans them and the job carries them; the agent
+  derives its own by the same rule and refuses a difference before changing anything, so a result is never refused
+  for a descriptor the gateway could have predicted. Extracted libraries below the root without a platform, in more
+  directories or in one `library_dirs` cannot name are refused, as is taking an entry point, install script or
+  library directory a package's own descriptor needs, and an existing binary target must hold the files on its own
+  library path.
+- **All or nothing, across crashes.** The agent writes an intent file before the first layout change, swaps archives
+  and manifests under its install lock, and releases old model paths only after every manifest is new; a failure
+  undoes every step, and a crash is rolled forward when every manifest is already new and rolled back otherwise; the
+  done outcome is kept on disk before the intent goes, also on a roll-forward. The gateway accepts a done result only
+  when it matches the job, and an extract cannot be cancelled.
+- **A late result still settles the catalog.** The agent reports a finished extract's outcome, kept on disk across
+  restarts, until the transfer document acknowledges it (`extract_acks`). A done result for an extract the gateway
+  failed itself (agent silence, a withdrawn feature) is applied when it matches the job, as a timely one would have
+  been; until then the failed new shared package counts as possibly on disk, so an upload of its key cannot replace
+  it, and neither it nor a package of the extract can be deleted until the storage server has reported after the
+  failure without the job still running (that report carries any kept outcome, settled first). An agent with
+  nothing to report sends an empty report once a minute, so the wait ends.
+
+**Rejected:**
+
+- *Growing an existing shared package by the missing contents:* it changes the content of an installed package under
+  every dependant, and a dependant installed before the change could no longer be told from one installed after it.
+- *Copying model files into the shared package:* it doubles the bytes until the originals are released, and the
+  content store already holds the bytes once.
+- *Rebuilding archives on the gateway:* the gateway never holds package bytes (ADR-134).
+- *Dropping an outcome once its job left the document:* after a partition the gateway has failed the job while the
+  disk holds the new layout, and nothing would bring the catalog back in line; the packages would stay missing.
+- *Letting a delete of a swept extract's packages through at once:* the delete reaches the agent with the same
+  document, and the late result then finds its shared package gone: the only copy of the extracted files is
+  deleted while the packages no longer hold them.
+
+**Consequence:** Packages change content once, through a job, and their history says so; a copy target that holds an
+earlier content of a package sees it as installed earlier, not as a collision. The extract needs a storage agent that
+declares `storage_content_store`, and, while it runs, its packages and target refuse a delete, a dependency change, a
+copy and another extract, and an inventory leaves them alone. A job the gateway failed but the agent completed stays
+failed in the history while its packages show the extract's result. A late result that no longer matches the job (a
+package or the shared package deleted meanwhile, a package being deleted) is logged and left alone. A delete in the
+window after such a failure answers busy for up to a minute, and after a gateway restart until the server's first
+report.
+→ [Storage Servers §7.2](cross-cutting/storage-servers.md#72-compare-and-extract),
+[ADR-153](#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links).
+
+## ADR-156 — Storage servers fetch GitHub release assets, verified by GitHub's per-asset SHA-256
+
+**Context:** llama.cpp and similar projects publish their builds as GitHub release assets, one archive per
+platform and backend, a new release several times a day, and mark every build a pre-release. Operators downloaded
+them by hand and uploaded them through the browser. A storage server can already import Hugging Face models itself
+(SS§11); release assets need the same, without letting an unverifiable archive into the catalog and without making
+the storage server a general web client.
+
+**Decision:**
+
+- **The storage agent talks to GitHub, the gateway does not.** Listings and downloads are entries of the transfer
+  document (`github_lists`, `github_imports`) with results in the report (ADR-133), like the Hugging Face import.
+  The agent lists a repository's newest releases (pre-releases included, drafts never, newest first by
+  `published_at`) and downloads one asset per job through the API's asset URL with `Range` resume.
+- **Every asset is verified by GitHub's own digest.** The asset's `digest` (`sha256:...`) from the listing travels
+  in the job; the download is the asset's expected SHA-256, like an LFS file's, and a mismatch is
+  `github.digest_mismatch`. An asset without a digest is refused before any byte is fetched
+  (`github.asset_no_digest`). A verified archive is inspected like an upload's and enters the content store
+  (ADR-153) as a binary package at its version, variant and platform path (ADR-152).
+- **A closed outbound policy.** https only, TLS 1.2 or later, never an environment proxy, only `api.github.com`,
+  `github.com`, `release-assets.githubusercontent.com` and `objects.githubusercontent.com` on the default port, at
+  most 5 redirects; any other target, also as a redirect, is `github.host_not_allowed` and is never contacted.
+- **An optional token that never leaves the storage server.** It is read at every request from the variable
+  `storage_github_token_env` names (file and environment only) and sent only to `api.github.com` and `github.com`;
+  the asset hosts, which get signed URLs, never see it. Without a token the agent is unauthenticated (60 API
+  requests per hour), which a listing per check interval and one API request per download fit.
+- **A rate limit waits, it does not fail.** Any 429, and a 403 with an exhausted limit (or a `Retry-After`), is
+  `github.rate_limited`, with the reset time when GitHub sends one: a listing reports it with `rate_limit_reset`; a
+  download waits until the reset (at most 65 minutes per wait, 24 hours in total per worker run, so a restart of the
+  agent or of the download starts the budget anew) without counting a failed attempt, gives its import slot back
+  meanwhile so other imports run, and reports `queued` with the reason `github.rate_limited` (the reset time in its
+  message) until it holds a slot again; the gateway does not count such an import as running. A 429 without a reset
+  time is an ordinary counted retry.
+- **Bounded results.** A listing asks for 20 releases and lists at most 100 uploaded assets per release; one result
+  encodes within 128 KiB (oldest releases dropped, `truncated`) and the results of one report within 256 KiB, so a
+  report stays within one WebSocket frame.
+
+**Rejected:**
+
+- *Downloading on the gateway and uploading to the storage server:* the gateway never holds package bytes (ADR-134).
+- *Accepting assets without a digest, or with a hash typed by the operator:* the catalog would hold archives whose
+  origin nobody can check; a missing digest is a reason not to import, not to trust.
+- *The Hugging Face client's policy (any redirect host, without the token once the host differs):* that endpoint
+  is configurable and trusted configuration; GitHub's hosts are fixed and known, so an allowlist closes the client
+  to everything else.
+- *Following `browser_download_url`:* it needs the tag and the asset name in the URL; the API asset URL needs only
+  the asset id and answers private repositories with the token.
+
+**Consequence:** A storage server needs outbound https to four GitHub hosts and nothing else for this feature. A
+GitHub Enterprise host or another forge is not supported. A token in the environment of the storage agent is
+visible to that host's administrators, like the Hugging Face token. The agent declares `storage_github` (0.34.0);
+the gateway sends GitHub entries only to an agent that declares it.
+→ [Storage Servers §11.1](cross-cutting/storage-servers.md#111-github-releases),
+[ADR-133](#adr-133--storage-jobs-are-desired-state-entries-of-a-per-agent-transfer-document-results-are-reported-upward-never-commands).
+
+## ADR-157 — AI servers may hardlink identical installed files under a local opt-in
+
+**Context:** The storage server stores byte-identical files once
+([ADR-153](#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)), but binaries travel as whole
+archives, so on an AI server every llama.cpp build extracts its own copy of the same `ggml-cuda.dll` and CUDA
+runtime, and the same GGUF installed under two names takes its size twice. Shared packages
+([ADR-154](#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary))
+save that space only where someone extracted one. The user wanted dedup on AI servers too, selectable per server:
+mode A (hard links) or mode B (off; libraries still stored once as shared packages, found through `PATH` or
+`LD_LIBRARY_PATH`). Hard links change a security rule: a file reachable under more than one path, and one inode
+whose bytes several packages rely on.
+
+**Decision:**
+
+- **A local opt-in, nothing else.** `install_dedup_hardlinks` (file or environment only, default off) is mode A.
+  Nothing the gateway sends can turn it on ([ADR-024](#adr-024--managed-runtime-the-gateway-specifies-the-launch-the-ai-server-permits-it));
+  the agent only declares the feature so the portal can show it.
+- **A content store per install root.** `<install dir>/.blobs/sha256/<aa>/<sha256>-x|-r`, one per install directory
+  (binaries and models each have one, an install directory shared by both kinds one), so a link never crosses a
+  volume the agent chose. The mode is part of the entry: an executable and a plain copy of the same bytes never share
+  an inode. Entries are read-only (mode `0555`/`0444`; on Windows the read-only attribute).
+- **What is linked.** Every file of a native package without an install script, models included, after the
+  package's own verification: between the rename onto the final path and Commit, under the install lock. Never a
+  WSL target, never a package whose descriptor names an install script (its tree is the script's, sealed and
+  snapshotted), never across volumes: where a link fails because links are unsupported between the two paths, an
+  entry is at its link limit, or a rename over the file is refused because the file is in use (Windows), the file
+  stays a plain file recorded without `Linked`, and the install succeeds.
+- **The file becomes the entry; a present entry is checked first.** An absent entry is created by linking the
+  verified file into the store (the file never leaves its path), then made read-only. A present entry is hashed
+  against its name for this install (before the install lock, never trusted from an earlier install), linked to a
+  temporary name inside the store and
+  renamed over the file, so the package path always names a complete file. A present entry of other bytes is
+  replaced by the verified file.
+- **The ledger's link rule.** A recorded file (`RecordFile.Linked`) of one link passes as before. A file of more than
+  one link passes only when it is recorded `Linked`, it is the inode of its store entry, and its link count is exactly
+  1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode below the same install directory, in
+  committed, pending and dormant records, that are this inode now and are reached through real directories (plus the
+  store's temporary adopt link in the instant it exists). Anything else, a hard link the agent did not make, fails
+  the package with its own class, `extra link`. This holds for plain packages, shared packages and dependencies
+  alike, and with the opt-in off too. Counting the recorded paths that link the inode now keeps an install or delete
+  of a sibling in flight from refusing a package; the count is read again after counting and taken once more when a
+  sibling moved it, so a foreign link cannot hide behind a sibling's link change within one check (only behind
+  changes that exactly balance between the two reads). A pending record whose tree links entries but does not verify
+  at open is kept dormant, so its links keep counting; each recorded path counts once, and a record at a place that a
+  record of another job already holds, earlier in the order committed, pending, dormant, dormant pending (a dormant
+  record where the same version was installed again, above all), not at all. Such a record never starts and is no
+  dependant.
+- **Crash safety.** Begin records every file `Linked`; a file that stayed plain has its flag cleared before Commit.
+  A crash in between leaves the pending record and a complete tree; the next open sets each flag from the disk (a
+  file is `Linked` exactly when it is its entry's inode), verifies and commits as before. A leftover temporary link
+  is removed at the installer's start. A package file never exists only in the store.
+- **Delete unlinks, the sweep reclaims.** A delete removes the package's paths only, never truncating or writing;
+  then the store's entries with link count 1 (no package uses them) are removed, and the kept ones made read-only
+  again. A rollback before Commit unshares first, so staging never holds an inode another package links.
+
+**Rejected:**
+
+- *Mode A on every server:* it changes a security rule on hosts whose operator never asked for it.
+- *Only mode B:* it gives up "automatic on AI servers too".
+- *Copy-on-write clones (reflinks):* filesystem-specific (Btrfs, XFS, APFS, ReFS), absent on NTFS and ext4.
+- *A store across volumes, or symlinks:* a hard link cannot cross a volume, and a symlink is exactly the alias the
+  ledger refuses.
+- *Linking scripted packages:* their trees are written by a script and sealed; a link would let the script reach
+  another package's inode.
+- *Counting every recorded path regardless of the disk:* a sibling install or delete in flight would refuse an
+  unrelated package for that moment without adding protection against a foreign link.
+
+**Consequence:** A write that bypasses the read-only bit (a process of the agent's account, or an administrator)
+changes every package sharing the inode instead of one. Binaries are re-hashed before every start, so a changed
+entry refuses the start of every package sharing it; models are not hashed at start (as in mode B), so the effect of
+such a write on model files widens from one package to every package sharing the inode: the operator accepts that by
+switching the opt-in on. Nothing re-hashes a model file automatically after its install; the operator-triggered
+**Verify** action of an installed package (agent feature `installed_verify`) re-hashes every file of it, models
+included, against the ledger in both modes, without trusting the hash cache, and names the first mismatching path
+relative to the package root ([Storage Servers §19.1](cross-cutting/storage-servers.md#191-verifying-an-installed-package-on-demand)). Linking
+changes a file's inode change time, so a sibling's cached hash goes cold once and is re-hashed. The installed
+inventory still counts each package's bytes in full. A ledger holding a `Linked` file cannot be read by an agent
+older than the one that introduced it (the strict parse rejects the field), so delete linked packages before a
+downgrade. **On upgrade**, the link rule applies to packages installed before it, opt-in or not: a listed file with a
+hard link made outside the agent (`cp -al`, `hardlink`, `jdupes -L`, `rdfind`, `fsutil hardlink`) refuses its package
+as `extra link` until the extra link is removed or replaced by a copy (Storage Servers §21). On Windows a file shared
+with a running instance of another package cannot be unlinked, so deleting a package that shares it waits for that
+instance (`copy.io_failed`, record kept). Amends [ADR-137](#adr-137--installed-binaries-run-only-under-the-agent-local-opt-in-bound-to-the-ledger-hashes-of-the-whole-package-and-re-verified-before-every-start)
+and [ADR-139](#adr-139--install-packages-run-an-sh-script-at-the-final-path-under-a-local-opt-in-are-sealed-and-snapshotted-and-are-verified-off-the-event-loop-wsl-targets-use-the-linux-agent-binary-as-a-stateless-helper);
+builds on ADR-153.
+→ [Storage Servers §17](cross-cutting/storage-servers.md#17-the-install-ledger) and
+[§18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
+[Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).

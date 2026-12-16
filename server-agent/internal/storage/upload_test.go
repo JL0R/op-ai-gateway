@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -539,13 +540,14 @@ func TestUploadInvalidSessionSpecs(t *testing.T) {
 			u.Package.Files = []transfer.FileSpec{{RelPath: "lib", Size: 1}, {RelPath: "LIB/x", Size: 1}}
 			u.ExpectedSHA256 = nil
 		},
-		"bad secret hash":    func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
-		"bad expected hash":  func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
-		"stray expected":     func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
-		"zero size":          func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
-		"bad package id":     func(u *transfer.UploadSession) { u.Package.ID = "../p" },
-		"unknown category":   func(u *transfer.UploadSession) { u.Package.Category = "music" },
-		"model with version": func(u *transfer.UploadSession) { u.Package.Version = "v1" },
+		"bad secret hash":         func(u *transfer.UploadSession) { u.SecretSHA256 = "zz" },
+		"bad expected hash":       func(u *transfer.UploadSession) { u.ExpectedSHA256["a"] = "ABC" },
+		"stray expected":          func(u *transfer.UploadSession) { u.ExpectedSHA256["b"] = sha(nil) },
+		"zero size":               func(u *transfer.UploadSession) { u.Package.Files[0].Size = 0 },
+		"bad package id":          func(u *transfer.UploadSession) { u.Package.ID = "../p" },
+		"unknown category":        func(u *transfer.UploadSession) { u.Package.Category = "music" },
+		"variant without version": func(u *transfer.UploadSession) { u.Package.Variant = "Q8_0" },
+		"model with platform":     func(u *transfer.UploadSession) { u.Package.Platform = "linux-x86_64" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1008,5 +1010,194 @@ func TestUploadReportsDescriptorAndReReportCarriesIt(t *testing.T) {
 	u := e.s.newUploadSession(binarySession("job-d", archive))
 	if u.state != uploadDone || !reflect.DeepEqual(u.result.Descriptor, want) {
 		t.Fatalf("re-report: state %v result %+v", u.state, u.result)
+	}
+}
+
+func TestUploadRefusesNestedModel(t *testing.T) {
+	e := newUploadEnv(t)
+	// An existing legacy model chat/qwen (no version) with its manifest.
+	write(t, filepath.Join(e.mod, "chat", "qwen", "a.gguf"), 1)
+	if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_old", Kind: "model", Category: "chat", Name: "qwen", Files: []catalogFile{{RelPath: "a.gguf", Size: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	sess := modelSession("job-n", map[string][]byte{"a": []byte("x")}, []string{"a"}, false)
+	sess.Package.Version = "v2"
+	applyUploads(e.s, "e1", sess)
+	if j, _ := jobReport(e.s, "job-n"); j.Phase != transfer.PhaseFailed || j.ErrorCode != CodeTargetNested {
+		t.Fatalf("report: %+v", j)
+	}
+	if exists(filepath.Join(e.mod, "chat", "qwen", "v2")) {
+		t.Fatal("nested directory created")
+	}
+
+	// A sibling whose name only shares a string prefix does not nest.
+	sib := modelSession("job-s", map[string][]byte{"a": []byte("x")}, []string{"a"}, false)
+	sib.Package.Name = "qwen2"
+	applyUploads(e.s, "e2", sib)
+	if j, _ := jobReport(e.s, "job-s"); j.Phase == transfer.PhaseFailed {
+		t.Fatalf("sibling refused: %+v", j)
+	}
+}
+
+func TestUploadVersionedModelAndBinaryVariant(t *testing.T) {
+	e := newUploadEnv(t)
+	files := map[string][]byte{"a.gguf": []byte("xyz")}
+	m := modelSession("job-m", files, []string{"a.gguf"}, true)
+	m.Package.Version, m.Package.Variant = "v2", "Q8_0"
+	applyUploads(e.s, "e1", m)
+	if r := put(t, e.s, "job-m", 0, 0, files["a.gguf"], testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-m", transfer.PhaseDone)
+	if !exists(filepath.Join(e.mod, "chat", "qwen", "v2", "Q8_0", "a.gguf")) {
+		t.Fatal("versioned model not at its layout path")
+	}
+
+	archive := zipOf(t, map[string]string{"f": "x"})
+	b := binarySession("job-b", archive)
+	b.Package.Variant, b.Package.Platform = "cuda-12.4", "windows-x86_64"
+	rel := "b1/windows-x86_64/cuda-12.4.zip"
+	b.Package.Files[0].RelPath = rel
+	b.ExpectedSHA256 = map[string]string{rel: sha(archive)}
+	applyUploads(e.s, "e2", b)
+	if r := put(t, e.s, "job-b", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-b", transfer.PhaseDone)
+	if !exists(filepath.Join(e.bin, "llama", "b1", "windows-x86_64", "cuda-12.4.zip")) {
+		t.Fatal("variant binary not at its layout path")
+	}
+	m2, ok, _ := readCatalogEntry(e.s.bin, "spk_job-b")
+	if !ok || m2.Variant != "cuda-12.4" || m2.Platform != "windows-x86_64" {
+		t.Fatalf("manifest: %+v", m2)
+	}
+	applyDelete(t, e.s, "job-del", "spk_job-b")
+	if exists(filepath.Join(e.bin, "llama", "b1", "windows-x86_64", "cuda-12.4.zip")) {
+		t.Fatal("variant binary not deletable")
+	}
+}
+
+// A binary copied from a package whose descriptor overrode the platform
+// arrives with the new platform but the legacy rel_path.
+func TestUploadBinaryWithOverriddenPlatformAcceptsRecordedPath(t *testing.T) {
+	e := newUploadEnv(t)
+	archive := zipOf(t, map[string]string{"f": "x"})
+	b := binarySession("job-o", archive)
+	b.Package.Platform = "linux-x86_64"
+	applyUploads(e.s, "e1", b)
+	if r := put(t, e.s, "job-o", 0, 0, archive, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-o", transfer.PhaseDone)
+	if !exists(filepath.Join(e.bin, "llama", "b1.zip")) {
+		t.Fatal("archive not at its recorded path")
+	}
+}
+
+// TestUploadManifestOfAnotherVariantIsAConflict: a manifest under the
+// session's package id is "this job, completed before a restart" only when
+// it describes the same package, its variant and platform included; one of
+// another variant is a conflict, never done.
+func TestUploadManifestOfAnotherVariantIsAConflict(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("weights")
+	first := modelSession("job-a", map[string][]byte{"a.gguf": data}, []string{"a.gguf"}, true)
+	first.Package.Version = "1"
+	applyUploads(e.s, "e1", first)
+	if r := put(t, e.s, "job-a", 0, 0, data, testSecret); r.status != 200 {
+		t.Fatalf("put: %+v", r)
+	}
+	waitPhase(t, e.s, "job-a", transfer.PhaseDone)
+
+	other := first
+	other.JobID, other.Package.Variant = "job-b", "q8"
+	applyUploads(e.s, "e2", other)
+	if j := waitPhase(t, e.s, "job-b", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseFailed || j.ErrorCode != errPackagePathExists {
+		t.Fatalf("a manifest of another variant = %+v, want %s", j, errPackagePathExists)
+	}
+}
+
+// dedupSession is a model session for the bytes of another package under a
+// name of its own, so its install is a dedup hit on the stored blob.
+func dedupSession(job string, data []byte) transfer.UploadSession {
+	sess := modelSession(job, map[string][]byte{"a.gguf": data}, []string{"a.gguf"}, true)
+	sess.Package.Name = "qwen-" + job
+	return sess
+}
+
+// A dedup hit hashes the present blob before the install lock: another
+// install, delete or extract commit is not held for the read.
+func TestUploadDedupHashRunsOutsideTheInstallLock(t *testing.T) {
+	e := newUploadEnv(t)
+	data := []byte("shared model bytes")
+	applyUploads(e.s, "e1", dedupSession("job-1", data))
+	put(t, e.s, "job-1", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+
+	var hashes, lockFree atomic.Int32
+	e.s.modBlobs.beforeHash = func() {
+		hashes.Add(1)
+		got := make(chan struct{})
+		go e.s.installLocked(func() { close(got) })
+		select {
+		case <-got:
+			lockFree.Add(1)
+		case <-time.After(5 * time.Second):
+		}
+	}
+	applyUploads(e.s, "e2", dedupSession("job-1", data), dedupSession("job-2", data))
+	put(t, e.s, "job-2", 0, 0, data, testSecret)
+	waitPhase(t, e.s, "job-2", transfer.PhaseDone)
+	if hashes.Load() != 1 || lockFree.Load() != 1 {
+		t.Fatalf("hashes %d, with the install lock free %d; want 1 hash without the lock", hashes.Load(), lockFree.Load())
+	}
+	a, _ := os.Stat(filepath.Join(e.mod, "chat", "qwen-job-1", "a.gguf"))
+	b, _ := os.Stat(filepath.Join(e.mod, "chat", "qwen-job-2", "a.gguf"))
+	if a == nil || b == nil || !os.SameFile(a, b) {
+		t.Fatal("the second install does not link the stored blob")
+	}
+}
+
+// A shutdown while a dedup hit is hashed leaves the job to resume: it is
+// not failed as an I/O error, and the restart completes it. "before the
+// lock" stops the hash before the install lock; "under the lock" stops the
+// hash Place repeats under it because the blob changed after the first.
+func TestUploadShutdownDuringDedupHashResumes(t *testing.T) {
+	for _, name := range []string{"before the lock", "under the lock"} {
+		t.Run(name, func(t *testing.T) {
+			bin, mod := t.TempDir(), t.TempDir()
+			e := newUploadEnvAt(t, bin, mod, nil)
+			data := []byte("shared model bytes")
+			applyUploads(e.s, "e1", dedupSession("job-1", data))
+			put(t, e.s, "job-1", 0, 0, data, testSecret)
+			waitPhase(t, e.s, "job-1", transfer.PhaseDone)
+
+			blob := filepath.Join(mod, filepath.FromSlash(blobRel(sha(data))))
+			calls := 0
+			e.s.modBlobs.beforeHash = func() {
+				calls++
+				if name == "under the lock" && calls == 1 {
+					// Same bytes, another file: the first hash cannot vouch for it.
+					_ = os.Remove(blob)
+					_ = os.WriteFile(blob, data, 0o444)
+					return
+				}
+				e.s.cancel()
+			}
+			sess := dedupSession("job-2", data)
+			applyUploads(e.s, "e2", dedupSession("job-1", data), sess)
+			put(t, e.s, "job-2", 0, 0, data, testSecret)
+			waitFor(t, func() bool { return e.s.ctx.Err() != nil })
+			e.s.Close()
+			if j, _ := jobReport(e.s, "job-2"); j.Phase == transfer.PhaseFailed {
+				t.Fatalf("the shutdown failed the job: %+v", j)
+			}
+
+			e2 := newUploadEnvAt(t, bin, mod, nil)
+			applyUploads(e2.s, "e2", dedupSession("job-1", data), sess)
+			if j := waitPhase(t, e2.s, "job-2", transfer.PhaseDone, transfer.PhaseFailed); j.Phase != transfer.PhaseDone {
+				t.Fatalf("after the restart: %+v", j)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -87,6 +88,35 @@ func TestStorageCatalogEndpoint(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodDelete, base+"/packages/spk_1", nil, http.StatusConflict, nil)
 	doGroupReq(t, env.srv, env.owner, http.MethodDelete, base+"/packages/spk_nope", nil, http.StatusNotFound, nil)
 	doGroupReq(t, env.srv, env.viewer, http.MethodDelete, base+"/packages/spk_1", nil, http.StatusForbidden, nil)
+}
+
+func TestStoragePackageExcludeEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_1", routing.StoragePackageReady)
+	url := "/api/portal/storage-servers/" + env.storageServer + "/packages/spk_1/exclude-from-cleanup"
+
+	var dto portal.StoragePackageDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusOK, &dto)
+	if dto.ID != "spk_1" || !dto.ExcludeFromCleanup {
+		t.Fatalf("excluded package = %+v", dto)
+	}
+	var cat portal.StorageCatalogDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/storage-servers/"+env.storageServer+"/packages", nil, http.StatusOK, &cat)
+	if len(cat.Packages) != 1 || !cat.Packages[0].ExcludeFromCleanup {
+		t.Fatalf("catalog after the exclusion = %+v", cat.Packages)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, url, map[string]bool{"excluded": false}, http.StatusOK, &dto)
+	if dto.ExcludeFromCleanup {
+		t.Fatalf("lifted exclusion = %+v", dto)
+	}
+	rec := doGroupReqRecorder(t, env.srv, env.owner, http.MethodPut, url, map[string]string{})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "excluded") {
+		t.Fatalf("body without excluded = %d %s", rec.Code, rec.Body.String())
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]bool{"excluded": true}, http.StatusMethodNotAllowed, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, "/api/portal/storage-servers/"+env.storageServer+"/packages/spk_nope/exclude-from-cleanup", map[string]bool{"excluded": true}, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.other, http.MethodPut, url, map[string]bool{"excluded": true}, http.StatusNotFound, nil)
 }
 
 func TestStorageJobsEndpointOverlaysProgress(t *testing.T) {
@@ -523,5 +553,122 @@ func TestServerStorageJobsReducedWithoutSourceVisibility(t *testing.T) {
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/"+env.dualServer+"/storage-jobs", nil, http.StatusOK, &aiScope)
 	if len(aiScope.Data) != 1 || aiScope.Data[0].ID != "sjb_dual_in" || aiScope.Data[0].SourceServerID != "" {
 		t.Fatalf("dual server-scope jobs = %+v, want the incoming copy, reduced", aiScope.Data)
+	}
+}
+
+func TestStorageDependenciesEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	env.pkg(t, "spk_dep", routing.StoragePackageReady)
+	now := time.Now().UTC()
+	if err := env.srv.Routes.CreateStoragePackage(context.Background(), routing.StoragePackage{
+		ID: "spk_sh", ServerID: env.storageServer, Kind: routing.StorageKindModel, Category: "chat", Name: "mmproj", Shared: true,
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: now, UpdatedAt: now,
+		Files: []routing.StoragePackageFile{{RelPath: "p.gguf", Size: 4}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.pkg(t, "spk_plain", routing.StoragePackageReady)
+	base := "/api/portal/storage-servers/" + env.storageServer + "/packages/"
+
+	var dto portal.StoragePackageDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_sh"}}, http.StatusOK, &dto)
+	if len(dto.Dependencies) != 1 || dto.Dependencies[0] != "spk_sh" {
+		t.Fatalf("dto = %+v", dto)
+	}
+	var cat portal.StorageCatalogDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base[:len(base)-1], nil, http.StatusOK, &cat)
+	for _, p := range cat.Packages {
+		if p.ID == "spk_sh" && (!p.Shared || len(p.Dependants) != 1) {
+			t.Fatalf("shared dto = %+v", p)
+		}
+	}
+	// Refusals: not shared (400), unknown (404), viewer (403), method (405).
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_plain"}}, http.StatusBadRequest, &errBody)
+	if errBody.Error.Code != "storage.invalid_dependency" {
+		t.Fatalf("code = %q", errBody.Error.Code)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{"spk_nope"}}, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.viewer, http.MethodPut, base+"spk_dep/dependencies", map[string]any{"dependencies": []string{}}, http.StatusForbidden, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"spk_dep/dependencies", nil, http.StatusMethodNotAllowed, nil)
+	// Deleting the shared package while a dependant exists is a conflict.
+	doGroupReq(t, env.srv, env.owner, http.MethodDelete, base+"spk_sh", nil, http.StatusConflict, &errBody)
+	if errBody.Error.Code != "storage.package_in_use" {
+		t.Fatalf("delete code = %q", errBody.Error.Code)
+	}
+}
+
+func TestStorageCompareEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"spk_c1", "spk_c2"} {
+		if err := env.srv.Routes.CreateStoragePackage(context.Background(), routing.StoragePackage{
+			ID: id, ServerID: env.storageServer, Kind: routing.StorageKindModel, Category: "chat", Name: "n-" + id,
+			Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: now, UpdatedAt: now,
+			Files: []routing.StoragePackageFile{{RelPath: id + ".gguf", Size: 1, SHA256: strings.Repeat(id[len(id)-1:], 64)}, {RelPath: "mmproj.gguf", Size: 4, SHA256: strings.Repeat("9", 64)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	url := "/api/portal/storage-servers/" + env.storageServer + "/compare"
+	var got portal.StorageCompareDTO
+	// A viewer who may read the catalog may compare.
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, url, map[string]any{"package_ids": []string{"spk_c1", "spk_c2"}}, http.StatusOK, &got)
+	if len(got.Common) != 1 || got.Common[0].Paths["spk_c2"] != "mmproj.gguf" {
+		t.Fatalf("common = %+v", got.Common)
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, map[string]any{"package_ids": []string{"spk_c1"}}, http.StatusBadRequest, &errBody)
+	if errBody.Error.Code != "storage.compare_invalid" {
+		t.Fatalf("code = %q", errBody.Error.Code)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}
+
+func TestStorageExtractEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	url := "/api/portal/storage-servers/" + env.storageServer + "/extract"
+	body := map[string]any{
+		"package_ids": []string{"spk_c1", "spk_c2"}, "files": []string{strings.Repeat("9", 64)},
+		"new": map[string]any{"name": "proj", "version": "1", "category": "chat"},
+	}
+	var errBody struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	// Extracting is managing: a viewer may not.
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, url, body, http.StatusForbidden, nil)
+	// No agent declares a content store here: the refusal names the update.
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, body, http.StatusConflict, &errBody)
+	if errBody.Error.Code != "storage.agent_too_old" || !strings.Contains(errBody.Error.Message, "shared package") {
+		t.Fatalf("error = %+v", errBody.Error)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}
+
+// TestInvalidPlatformMessageNamesEveryPlatform pins that the
+// storage.invalid_platform message lists the platform vocabulary itself, so
+// it cannot drift from routing's list.
+func TestInvalidPlatformMessageNamesEveryPlatform(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writePortalStorageError(rec, portal.ErrStorageInvalidPlatform, "storage.failed")
+	body := rec.Body.String()
+	if rec.Code != http.StatusBadRequest || !strings.Contains(body, "storage.invalid_platform") {
+		t.Fatalf("response = %d %s", rec.Code, body)
+	}
+	for _, p := range routing.StoragePlatforms() {
+		if !strings.Contains(body, p) {
+			t.Fatalf("message %s does not name %s", body, p)
+		}
 	}
 }

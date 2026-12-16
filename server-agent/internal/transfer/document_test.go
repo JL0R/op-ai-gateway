@@ -6,8 +6,10 @@ package transfer
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestScriptedJobReportWire pins the wire names a scripted install adds: the
@@ -366,5 +368,157 @@ func TestMirrorSourceSpecSyncWire(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"name":"x","type":"pypi","future_field":1}`), &spec); err != nil {
 		t.Fatalf("unknown field: %v", err)
+	}
+}
+
+// TestCopyJobSharedWire pins the wire names of a shared package and a
+// dependant's copy entry, exactly as the gateway sends them: the package's
+// shared flag, the entry's as_dependency flag and its dependencies by key and
+// digest.
+func TestCopyJobSharedWire(t *testing.T) {
+	raw := `{"job_id":"j","package":{"id":"p","kind":"binary","name":"cudart","version":"b1","variant":"cuda-12.4","shared":true,"files":[]},` +
+		`"as_dependency":true,"dependencies":[{"kind":"binary","category":"","name":"cudart","version":"b1","variant":"cuda-12.4","digest":"ab"}]}`
+	var c CopyJob
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	want := DependencyRef{Kind: "binary", Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: "ab"}
+	if !c.Package.Shared || !c.AsDependency || len(c.Dependencies) != 1 || c.Dependencies[0] != want {
+		t.Fatalf("decoded = %+v", c)
+	}
+	out, _ := json.Marshal(CopyJob{JobID: "j"})
+	for _, k := range []string{"as_dependency", "dependencies", "shared"} {
+		if strings.Contains(string(out), k) {
+			t.Fatalf("an unset %s travels: %s", k, out)
+		}
+	}
+}
+
+// extractDoc is a storage section with one extract, the shape the gateway
+// sends to an agent declaring storage_content_store.
+const extractDoc = `{"etag":"x1","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],` +
+	`"extracts":[{"job_id":"sjb_x","shared":{"id":"spk_s","kind":"model","category":"chat","name":"proj","version":"1","variant":"","platform":"","archive_format":"",` +
+	`"files":[{"rel_path":"mmproj.gguf","size":3,"sha256":"aa"}],"shared":true},"packages":["spk_a","spk_b"],"files":["aa"]}]}}`
+
+// TestExtractWire round-trips an extract through parseDocument and
+// marshalDocument byte for byte, omits extracts when there are none, and pins
+// the result's package list.
+func TestExtractWire(t *testing.T) {
+	doc, err := parseDocument([]byte(extractDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := doc.Storage.Extracts
+	if len(x) != 1 || x[0].JobID != "sjb_x" || x[0].Shared.ID != "spk_s" || !x[0].Shared.Shared || x[0].Existing || len(x[0].Packages) != 2 || x[0].Files[0] != "aa" {
+		t.Fatalf("extracts = %+v", x)
+	}
+	raw, err := marshalDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != extractDoc {
+		t.Fatalf("round trip changed the document:\n got %s\nwant %s", raw, extractDoc)
+	}
+	raw, _ = json.Marshal(StorageSection{})
+	if strings.Contains(string(raw), "extracts") {
+		t.Fatalf("an empty extract list travels: %s", raw)
+	}
+	raw, _ = json.Marshal(JobResult{Packages: []PackageResult{{ID: "spk_a", Files: []FileSpec{{RelPath: "a", Size: 1, SHA256: "bb"}}, Entries: json.RawMessage(`[]`), UnpackedBytes: 4}}})
+	if want := `{"packages":[{"id":"spk_a","files":[{"rel_path":"a","size":1,"sha256":"bb"}],"entries":[],"unpacked_bytes":4}]}`; string(raw) != want {
+		t.Fatalf("result = %s, want %s", raw, want)
+	}
+	raw, _ = json.Marshal(PackageResult{ID: "spk_s", Files: []FileSpec{}, Descriptor: json.RawMessage(`{"platform":"linux-x86_64"}`)})
+	if want := `{"id":"spk_s","files":[],"descriptor":{"platform":"linux-x86_64"}}`; string(raw) != want {
+		t.Fatalf("shared result = %s, want %s", raw, want)
+	}
+	planned, err := parseDocument([]byte(`{"etag":"p","storage":{"extracts":[{"job_id":"sjb_y","shared":{"id":"spk_t","kind":"binary"},"packages":["spk_a"],"files":["aa"],"library_dirs":["build/bin","lib"]}]}}`))
+	if err != nil || planned.Storage == nil || len(planned.Storage.Extracts) != 1 || strings.Join(planned.Storage.Extracts[0].LibraryDirs, ",") != "build/bin,lib" {
+		t.Fatalf("planned library dirs = %+v, %v", planned.Storage, err)
+	}
+	acked, err := parseDocument([]byte(`{"etag":"a","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],"extract_acks":["sjb_x"]}}`))
+	if err != nil || acked.Storage == nil || len(acked.Storage.ExtractAcks) != 1 || acked.Storage.ExtractAcks[0] != "sjb_x" {
+		t.Fatalf("acks = %+v, %v", acked.Storage, err)
+	}
+	raw, _ = json.Marshal(StorageSection{})
+	if strings.Contains(string(raw), "extract_acks") {
+		t.Fatalf("an empty ack list travels: %s", raw)
+	}
+}
+
+// TestGitHubWire pins the wire names of a GitHub listing request, a GitHub
+// import and a listing result, exactly as the gateway reads and writes them.
+func TestGitHubWire(t *testing.T) {
+	raw := `{"etag":"g","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],` +
+		`"github_lists":[{"id":"l1","repo":"ggml-org/llama.cpp"}],` +
+		`"github_imports":[{"job_id":"sjb_1","package_id":"spk_1","repo":"ggml-org/llama.cpp","tag":"b13335","asset_id":42,` +
+		`"asset_name":"llama-b13335-bin-win-cuda-12.4-x64.zip","size":7,"sha256":"ab","name":"llama","version":"b13335",` +
+		`"variant":"cuda-12.4","platform":"windows-x86_64","shared":true}]}}`
+	doc, err := parseDocument([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := GitHubImport{
+		JobID: "sjb_1", PackageID: "spk_1", Repo: "ggml-org/llama.cpp", Tag: "b13335", AssetID: 42,
+		AssetName: "llama-b13335-bin-win-cuda-12.4-x64.zip", Size: 7, SHA256: "ab", Name: "llama", Version: "b13335",
+		Variant: "cuda-12.4", Platform: "windows-x86_64", Shared: true,
+	}
+	st := doc.Storage
+	if len(st.GitHubLists) != 1 || st.GitHubLists[0] != (GitHubList{ID: "l1", Repo: "ggml-org/llama.cpp"}) ||
+		len(st.GitHubImports) != 1 || st.GitHubImports[0] != want {
+		t.Fatalf("storage = %+v", st)
+	}
+	reset := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	published := time.Date(2026, 12, 15, 9, 30, 0, 0, time.UTC)
+	out, err := json.Marshal(Report{Jobs: []JobReport{}, GitHubLists: []GitHubListResult{
+		{ID: "l1", Releases: []GitHubRelease{{
+			Tag: "b1", PublishedAt: published, Prerelease: true, AssetsTruncated: true,
+			Assets: []GitHubAsset{{ID: 42, Name: "a.zip", Size: 7, SHA256: "ab"}},
+		}}, Truncated: true},
+		{ID: "l2", ErrorCode: "github.rate_limited", ErrorMessage: "m", RateLimitReset: &reset},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `{"jobs":[],"github_lists":[` +
+		`{"id":"l1","releases":[{"tag":"b1","published_at":"2026-12-15T09:30:00Z","prerelease":true,"assets":[{"id":42,"name":"a.zip","size":7,"sha256":"ab"}],"assets_truncated":true}],"truncated":true},` +
+		`{"id":"l2","error_code":"github.rate_limited","error_message":"m","rate_limit_reset":"2026-12-16T10:00:00Z"}]}`
+	if string(out) != wantJSON {
+		t.Fatalf("report =\n%s\nwant\n%s", out, wantJSON)
+	}
+	absent, _ := json.Marshal(StorageSection{})
+	if strings.Contains(string(absent), "github") {
+		t.Fatalf("an empty section carries github lists: %s", absent)
+	}
+}
+
+// TestBoundGitHubListResult keeps a result within the bound by dropping its
+// oldest releases (the tail), marking it truncated; one within the bound is
+// unchanged.
+func TestBoundGitHubListResult(t *testing.T) {
+	rel := func(tag string) GitHubRelease {
+		as := make([]GitHubAsset, 40)
+		for i := range as {
+			as[i] = GitHubAsset{ID: int64(i + 1), Name: strings.Repeat("n", 60) + ".zip", Size: 1 << 30, SHA256: strings.Repeat("a", 64)}
+		}
+		return GitHubRelease{Tag: tag, Assets: as}
+	}
+	small := GitHubListResult{ID: "l", Releases: []GitHubRelease{rel("b2"), rel("b1")}}
+	if got := BoundGitHubListResult(small); got.Truncated || len(got.Releases) != 2 {
+		t.Fatalf("small result changed: truncated=%v releases=%d", got.Truncated, len(got.Releases))
+	}
+	big := GitHubListResult{ID: "l"}
+	for i := 100; i > 0; i-- {
+		big.Releases = append(big.Releases, rel("b"+strconv.Itoa(i)))
+	}
+	got := BoundGitHubListResult(big)
+	if !got.Truncated || len(got.Releases) == 0 || len(got.Releases) >= 100 || got.Releases[0].Tag != "b100" {
+		t.Fatalf("big result: truncated=%v releases=%d", got.Truncated, len(got.Releases))
+	}
+	if n := EncodedLen(got); n > MaxGitHubListResultBytes {
+		t.Fatalf("bounded result encodes to %d bytes", n)
+	}
+	got.Releases = append(got.Releases, big.Releases[len(got.Releases)])
+	if EncodedLen(got) <= MaxGitHubListResultBytes {
+		t.Fatal("not the longest leading run of releases")
 	}
 }

@@ -3120,12 +3120,14 @@ paths:
         (upload or huggingface), hf_repo, hf_revision, state (ingesting, ready,
         failed, deleting, missing), error, size_bytes, unpacked_bytes, files
         (rel_path, size_bytes, sha256), entry_count, platform, install_script,
-        entrypoints, network and created_at; platform (empty for a legacy
+        entrypoints, network, shared, dependencies, dependants (arrays of
+        package ids) and created_at; platform (empty for a legacy
         binary and a model), install_script (boolean), entrypoints (always an
         array) and network come from the archive's op-package.json. status is
         {effective, declared, binaries_dir, models_dir, listening, tls,
         hf_token_configured, listen_port, max_concurrent_transfers,
-        max_transfer_mbps}. A caller who reaches the server only through a
+        max_transfer_mbps, versions}; versions is true when the agent declares
+        storage_versions. A caller who reaches the server only through a
         storage-access provision (a viewer) reads it too, with can_manage false
         and hf_token_configured hidden; anyone else gets 404 server.not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
@@ -3145,10 +3147,103 @@ paths:
         removed at once; any other removable package becomes deleting behind a
         storage_delete job the agent carries out. 403 storage.manage_forbidden
         for a viewer, 404 storage.package_not_found, 409 storage.package_busy
-        while a job runs on the package.
+        while a job runs on the package (or a late result of an extract the
+        gateway failed may still change it, until the storage server reports
+        after the failure), 409 storage.package_in_use for a shared package
+        other packages still depend on.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/dependencies:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the shared packages a package depends on
+      description: >
+        Body {dependencies: [package id]}, the complete set (empty clears it;
+        repeats collapse). Every entry must be a ready shared package of the
+        same storage server and kind, and of the same platform when both
+        packages state one; a shared package depends on nothing, else 400
+        storage.invalid_dependency. Answers 200 with the package (shared,
+        dependencies, dependants). 403 storage.manage_forbidden for a viewer,
+        404 storage.package_not_found (also an unknown dependency), 409
+        storage.package_busy while the package is ingesting or deleting.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/packages/{pkg}/exclude-from-cleanup:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: pkg, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Exclude a package from the automatic retention
+      description: >
+        Body {excluded: true|false} (required, else 400 request.invalid_json).
+        Marks the package as excluded from the automatic retention of the
+        storage server's GitHub sources in mode auto, or lifts the mark; any
+        package may carry it and an operator can still delete it. Answers 200
+        with the package (exclude_from_cleanup). 403 storage.manage_forbidden
+        for a viewer, 404 storage.package_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/storage-servers/{id}/compare:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Contents several packages share
+      description: >
+        Body {package_ids: [package id]}, 2 to 16 distinct ready packages of
+        this storage server and one kind. Answers 200 {common: [{sha256, size,
+        paths}]}, every content all the packages hold, paths mapping each
+        package id to the model file or archive entry holding it. The catalog
+        read gate applies (a viewer may compare). 400 storage.compare_invalid.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/extract:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Extract common files into a shared package
+      description: >
+        Body {package_ids: [package id], files: [sha256], existing_shared_id?,
+        new?: {name, version, variant, platform, category}} with exactly one
+        target. The files must be contents all the packages hold; each package
+        keeps one of its own. An existing shared package must already hold
+        every file (a ready shared package never changes content), otherwise a
+        new one is created ingesting. Answers 200 with the storage_extract job.
+        400 storage.extract_invalid (also an unknown package or target), 403
+        storage.manage_forbidden, 404 server.not_found, 409 storage.package_busy,
+        storage.package_exists or storage.agent_too_old (the storage agent does
+        not declare storage_content_store).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
@@ -3162,8 +3257,8 @@ paths:
         Answers {"data": [job]}. Query active=1 (or true) lists queued and
         running jobs only; limit defaults to 50 and is capped at 500 (a value
         that is not a non-negative integer is 400 storage.invalid_limit). A job
-        is {id, kind (upload, hf_import, storage_delete, copy; a delete_installed
-        job of an AI server never appears here), state (queued,
+        is {id, kind (upload, hf_import, storage_delete, copy, storage_extract; a delete_installed
+        or installed_verify job of an AI server never appears here), state (queued,
         running, done, failed, cancelled), initiated_by, initiated_by_name,
         source_server_id, target_server_id, package_id, error_code,
         error_message, package (the package snapshot), bytes_total, created_at,
@@ -3195,7 +3290,8 @@ paths:
         job.cancelled, a package being deleted returns to its prior state, and
         the agent drops the job and its staging. A copy may be cancelled by the
         source's storage manager or by anyone who passes authorizeServer on the
-        target. 409 storage.job_finished for a finished job; 404 server.not_found for an unknown job or one on a server
+        target. 409 storage.job_finished for a finished job, 409
+        storage.package_busy for a running extract; 404 server.not_found for an unknown job or one on a server
         the caller cannot see.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
@@ -3213,19 +3309,24 @@ paths:
       description: >
         Answers {"data": [{server_id, name, target, target_label, platform,
         platform_warning, eligible, reason, fits, free_bytes, required_bytes,
-        distro_stopped}]}: one row per copy target (native, plus wsl:<distro>
+        distro_stopped, keep}]}: one row per copy target (native, plus wsl:<distro>
         per WSL install root of an agent declaring install_wsl_targets) of
         every AI server the caller manages except the source. platform_warning
         marks a binary offered without a platform match (a legacy package, or
         a target that reports no platform); distro_stopped marks a WSL target
-        whose distro is stopped, which the copy starts. reason (when not
+        whose distro is stopped, which the copy starts; keep marks an eligible
+        target that holds the package only as a shared dependency (or has a
+        dependency job of it running), where the copy keeps it as an
+        installed package without a pull. reason (when not
         eligible) is, in this order, one of copy.target_not_configured,
         copy.kind_not_configured (a WSL target needs the native install
         directory of the kind too), copy.helper_unavailable,
-        copy.platform_mismatch, copy.scripts_unsupported (the agent does not
+        copy.platform_mismatch, copy.agent_too_old (the package needs
+        storage_versions, which the agent does not declare), copy.scripts_unsupported (the agent does not
         declare install_scripts), copy.scripts_not_allowed (the target's
         script opt-in is off), copy.already_present (the target's installed inventory holds, on that target, the same
-        kind, category, name and version with the same digest),
+        kind, category, name and version with the same digest, unless held only
+        as a shared dependency, then eligible with keep),
         copy.collision (same coordinates, different digest), copy.already_running,
         copy.no_network_path, copy.space_unknown or copy.space_insufficient;
         the two inventory verdicts apply only to a target whose agent declares
@@ -3256,11 +3357,13 @@ paths:
         [{target_server_id, target, job, error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
-        onto or that has no ai role, storage.package_not_ready, or
+        onto or that has no ai role, storage.package_not_ready,
+        storage.package_busy for a dependency an extract works on, or
         storage.copy_failed for a store error). A refused target does not stop
         the others. The job records the initiating user and is released to
         running while the source's imports plus copies and the target's copies
-        are below their caps.
+        are below their caps. A package an extract works on is 409
+        storage.package_busy for the whole request.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -3300,10 +3403,16 @@ paths:
       tags: [portal]
       summary: Packages the AI server's agent reports as installed
       description: >
-        Answers {supported, allow_installed_binaries, packages: [{install_job_id,
-        package_id, kind, category, name, version, digest, path, files, bytes,
+        Answers {supported, verify_supported, allow_installed_binaries, packages: [{install_job_id,
+        package_id, kind, category, name, version, variant, digest, path, files, bytes,
         installed_at, target, snapshot_digest, install_snapshot_digest,
-        state_changed, verification, delete_job}]}. target is native or
+        state_changed, verification, delete_job, verify_job, shared, as_dependency,
+        dependencies}]}. verify_supported is whether the agent also declares
+        installed_verify; verify_job is the running verify of the package, or
+        else its newest one whatever its outcome. shared marks a package installed below .shared,
+        as_dependency one held only as a dependency, dependencies (always an
+        array) the {kind, category, name, version, variant, digest} references
+        of a dependant. target is native or
         wsl:<distro>. For a package built by an install script,
         snapshot_digest is the digest the agent recomputed from the tree,
         install_snapshot_digest the one its install job recorded, verification
@@ -3348,6 +3457,34 @@ paths:
         '202': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/installed-packages/{installJobId}/verify:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: installJobId, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Verify an installed package against the agent's install ledger
+      description: >
+        Answers 202 with the running installed_verify job (no source server,
+        the AI server as target), or the verify already running for the
+        package. The rights and refusals are the delete's (authorizeServer, 404
+        server.not_found; 409 storage.installed_packages_unsupported; 404
+        storage.installed_package_not_found), plus 409
+        storage.installed_verify_unsupported unless the agent declares
+        installed_verify. The agent re-hashes every file of the package
+        (models included) against its ledger, never trusting its hash cache,
+        then runs the start check's tree check (no unlisted file, the link
+        rule), and ends the job done or failed install.verify_mismatch, whose
+        error_message is the mismatching recorded path relative to the
+        package root (empty for an unlisted file and for a package in a WSL
+        distro); install.package_not_installed when the ledger no longer
+        records the package. Creating a delete of the package cancels its
+        running verify.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/uploads:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -3355,13 +3492,16 @@ paths:
       tags: [portal]
       summary: Start a chunked upload into a storage server
       description: >
-        Body {kind (binary or model), category, name, version, archive_format
-        (zip or tar.gz, binaries only), files: [{rel_path, size,
+        Body {kind (binary or model), category, name, version, variant, platform, archive_format
+        (zip or tar.gz, binaries only), shared (optional boolean: a shared
+        package, never changed afterwards), files: [{rel_path, size,
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
-        {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid
-        or storage.version_not_allowed; 409 storage.dir_not_configured,
+        {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid,
+        storage.variant_requires_version or storage.invalid_platform; 409 storage.agent_too_old (the
+        request needs storage_versions, which the storage agent does not
+        declare), storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
         storage.no_secure_path, storage.package_exists, storage.package_busy or
         storage.secret_key_required; 502 storage.agent_unreachable.
@@ -3489,14 +3629,144 @@ paths:
       tags: [portal]
       summary: Import chosen files of a ready Hugging Face listing as a model
       description: >
-        Body {request_id, category, name, paths} (at most 4 MiB; 1 to 2000
+        Body {request_id, category, name, version, variant, paths, shared (optional boolean)} (at most 4 MiB; 1 to 2000
         paths of the listing, each keeping its repository path as rel_path).
         Answers 201 with the hf_import job, queued until the server is below
-        its import cap. 400 storage.hf_import_invalid, 409
+        its import cap. 400 storage.hf_import_invalid, 409 storage.agent_too_old,
         storage.hf_listing_not_ready, storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
         storage.package_exists or storage.package_busy, 410
         storage.hf_listing_expired.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/sources:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: List a storage server's GitHub release sources
+      description: >
+        Answers {data: [{id, repo, mode, check_interval_seconds, keep_versions,
+        tracked, state, error, available_tag, last_checked_at, created_at}]}.
+        403 storage.manage_forbidden for a viewer.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [portal]
+      summary: Create a GitHub release source
+      description: >
+        Body {repo, mode, check_interval_seconds, keep_versions, tracked}
+        (owner/name; mode manual, notify or auto; 900 to 604800 s; 1 to 50
+        versions kept; at most 64 tracked assets; zero values and an empty mode
+        take the defaults). Answers 201 with the source. 400
+        storage.github_source_invalid, 409 storage.github_source_exists or
+        storage.agent_too_old (the agent does not declare storage_github).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/sources/{sid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: sid, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Change a GitHub release source
+      description: >
+        Body {mode, check_interval_seconds, keep_versions, tracked}; the
+        repository never changes. Answers the source. 400
+        storage.github_source_invalid, 404 storage.github_source_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [portal]
+      summary: Delete a GitHub release source
+      description: >
+        Removes the source; the packages imported from it stay. 404
+        storage.github_source_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: No content (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/storage-servers/{id}/github/listings:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Ask a storage server to list a GitHub repository's releases
+      description: >
+        Body {repo} (owner/name). Answers 201 with the pending listing
+        {request_id, state, repo, error_code, rate_limit_reset, truncated,
+        releases}. The request is cached in gateway memory for 10 minutes. 400
+        storage.github_source_invalid, 409 storage.agent_too_old or
+        storage.dir_not_configured, 429 storage.github_listing_limit.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '429': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/listings/{rid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: rid, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Poll a GitHub listing
+      description: >
+        Cache-Control no-store. state is pending, ready or failed; a ready
+        listing carries releases [{tag, published_at, prerelease,
+        assets_truncated, assets [{id, name, size, sha256, importable, guess,
+        suggested_dependencies}]}], a failed one an error_code (github.*). 410
+        storage.github_listing_expired once the listing is unknown or past its
+        cache time.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/github/imports:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Import chosen assets of a GitHub release as binary packages
+      description: >
+        Body {request_id, tag, assets [{asset_id, name, version, variant,
+        platform, shared, depends_on_asset_ids, depends_on_shared_ids}]} (1 to
+        100 importable .zip or .tar.gz assets of one release of a ready
+        listing). Answers 201 with {data: [github_import jobs]}, shared assets
+        first; a package that depends on an asset of the request starts once
+        that asset is imported. 400 storage.github_import_invalid,
+        storage.invalid_dependency or storage.invalid_platform, 409
+        storage.agent_too_old, storage.github_listing_not_ready,
+        storage.dir_not_configured, storage.space_unknown,
+        storage.space_insufficient, storage.package_exists or
+        storage.package_busy, 410 storage.github_listing_expired.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -6781,8 +7051,9 @@ paths:
         server that declared storage_target also gets target {copies:
         [{job_id, package, entries, unpacked_bytes, source {host, port, tls,
         server_name}, secret, expires_at}], deletes: [{job_id,
-        install_job_id}]}, deletes being the running delete_installed jobs of
-        the server (both arrays always present). ETag-conditional;
+        install_job_id}], verifies: [{job_id, install_job_id}]}, deletes being
+        the running delete_installed jobs of the server and verifies its
+        running installed_verify jobs (all three arrays always present). ETag-conditional;
         the validator appears BOTH in the ETag header (quoted) and as an in-body
         etag field, because the same document is pushed as a transfer_config
         WebSocket frame. A failed derivation is a static 500

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"op-ai-server-agent/internal/wslentry"
 	"os"
@@ -41,6 +42,12 @@ type deleteState struct {
 	id           string
 	installJobID string
 	cancel       context.CancelFunc
+	// after holds the stopped channels of the verifies of the same package
+	// that ran when the delete was adopted: it starts once they ended.
+	after []<-chan struct{}
+	// stopped is closed when the worker ended (a verify of the same
+	// package waits for it).
+	stopped chan struct{}
 
 	terminal *transfer.JobReport
 }
@@ -48,9 +55,10 @@ type deleteState struct {
 // applyDeletesLocked adopts the document's delete entries: an entry that left
 // it is cancelled (a removal already under way still completes, see
 // runDelete) and forgotten; a new one starts at once. Delete jobs count
-// against no copy concurrency: they are a handful of unlinks. An id that is
-// also a copy job of the document is ignored (one id, one job). Caller holds
-// mu and applyMu.
+// against no copy concurrency: they are a handful of unlinks. A new delete
+// of a package a verify still reads waits for that verify to end
+// (verifyStopsLocked). An id that is also a copy job of the document is
+// ignored (one id, one job). Caller holds mu and applyMu.
 func (in *Installer) applyDeletesLocked(deletes []transfer.InstalledDelete, copies map[string]transfer.CopyJob) {
 	want := make(map[string]transfer.InstalledDelete, len(deletes))
 	order := make([]string, 0, len(deletes))
@@ -75,25 +83,33 @@ func (in *Installer) applyDeletesLocked(deletes []transfer.InstalledDelete, copi
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		st := &deleteState{id: id, installJobID: want[id].InstallJobID, cancel: cancel}
+		job := want[id].InstallJobID
+		st := &deleteState{id: id, installJobID: job, cancel: cancel, after: in.verifyStopsLocked(job), stopped: make(chan struct{})}
 		in.deletes[id] = st
 		in.wg.Add(1)
 		go in.deleteWorker(ctx, st)
 	}
 }
 
-// deleteWorker runs one delete and records its outcome while the entry is
-// still the document's. A cancelled delete reports nothing (the entry left
+// deleteWorker runs one delete, once the verifies it waits for ended, and
+// records its outcome while the entry is still the document's. A cancelled delete reports nothing (the entry left
 // the document, or Close).
 func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 	defer in.wg.Done()
-	rep, ok := in.runDelete(ctx, st)
+	defer close(st.stopped)
+	rep, ok := transfer.JobReport{}, false
+	if waitStopped(ctx, st.after) {
+		rep, ok = in.runDelete(ctx, st)
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	st.cancel()
 	if ok && in.deletes[st.id] == st {
 		st.terminal = &rep
 	}
+	// A refused delete cleared a deleting mark: a copy that waits for that
+	// shared package may start now.
+	in.scheduleLocked()
 }
 
 // runDelete removes the installed package the ledger records under the
@@ -107,7 +123,9 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //  2. the record is marked deleting: from here on the ledger answers
 //     "not installed" for its binaries, so the runtime's Permit refuses a
 //     start from the package and the inventory does not probe it;
-//  3. the runtime is asked which binaries are in use (BinariesInUse). Permit
+//  3. a shared record that another committed or pending record depends on
+//     is refused install.package_in_use, the mark cleared. Then the
+//     runtime is asked which binaries are in use (BinariesInUse). Permit
 //     and the exec of a start run in one turn of its event loop, and the
 //     query is answered on that loop, so every start either ran before the
 //     answer (and is in it) or comes after the mark (and is refused). Any
@@ -121,6 +139,11 @@ func (in *Installer) deleteWorker(ctx context.Context, st *deleteState) {
 //     record (last, so a failure leaves it deletable again; Remove clears the
 //     mark, a failure clears it here); done. A snapshot record follows its
 //     snapshot instead (removeSnapshotIn).
+//
+// After a successful delete, every shared record the package depended on
+// that was installed only as a dependency and has no dependant left is
+// deleted the same way (removeUnneededShared); a failure there is logged
+// and never fails this delete.
 //
 // A foreign file in the package survives, and with it every directory up to
 // the package path. For a snapshot record that fails the delete with
@@ -162,28 +185,49 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if !ok {
 		return done, true
 	}
-	led.MarkDeleting(st.installJobID)
+	if err := in.deleteLocked(rec); err != nil {
+		return failedReport(st.id, err), true
+	}
+	in.removeUnneededShared(rec)
+	return done, true
+}
+
+// deleteLocked runs steps 2 to 4 of runDelete for the native committed
+// record rec, under installMu: mark it deleting; refuse a shared record that
+// is still needed (hasDependants: a committed, pending or dormant record, a
+// live dependant copy, or a new copy of the document being applied depends
+// on it) and a package a running instance uses (install.package_in_use, the
+// mark cleared); remove its files and directories, then its record. Any
+// failure clears the mark and keeps the record.
+func (in *Installer) deleteLocked(rec Record) error {
+	led := in.opts.Ledger
+	led.MarkDeleting(rec.JobID)
+	if rec.Shared && in.hasDependants(rec) {
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodePackageInUse, Err: errors.New("another installed package depends on the shared package")}
+	}
 	var inUse []string
 	if f := in.opts.BinariesInUse; f != nil {
 		inUse = f()
 	}
 	var snap []SnapshotEntry
 	if rec.SnapshotDigest != "" {
-		snap, _ = led.Snapshot(st.installJobID)
+		snap, _ = led.Snapshot(rec.JobID)
 	}
 	if packageInUse(rec, snap, inUse) {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, &Error{Code: CodePackageInUse}), true
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodePackageInUse}
 	}
 	if err := in.removePackage(rec); err != nil {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, err), true
+		led.ClearDeleting(rec.JobID)
+		return err
 	}
-	if err := led.Remove(st.installJobID); err != nil {
-		led.ClearDeleting(st.installJobID)
-		return failedReport(st.id, &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}), true
+	if err := led.Remove(rec.JobID); err != nil {
+		led.ClearDeleting(rec.JobID)
+		return &Error{Code: CodeRecordFailed, Err: errors.New("the deletion could not be recorded")}
 	}
-	return done, true
+	in.sweepAfterDelete(rec)
+	return nil
 }
 
 // packageInUse reports whether a binary in inUse belongs to rec: any path
@@ -357,9 +401,9 @@ func (in *Installer) removePackage(rec Record) error {
 		return err
 	}
 	if rec.SnapshotDigest != "" {
-		return removeSnapshotIn(in.roots[rec.Kind], rel, snap, in.beforePackageOpen)
+		return removeSnapshotIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind, rec.Shared), snap, in.beforePackageOpen)
 	}
-	return removeArchiveIn(in.roots[rec.Kind], rel, rec.Files, in.beforePackageOpen)
+	return removeArchiveIn(in.roots[rec.Kind], rel, nativeKeep(rec.Kind, rec.Shared), rec.Files, in.beforePackageOpen)
 }
 
 // RemoveArchivePackage removes the package at rel (slash-separated) inside
@@ -372,14 +416,46 @@ func RemoveArchivePackage(root *os.Root, rel string, files []RecordFile) error {
 	if !localSlashRel(rel) {
 		return errBadPackagePath
 	}
-	return removeArchiveIn(root, rel, files, nil)
+	return removeArchiveIn(root, rel, wslKeep(rel), files, nil)
+}
+
+// nativeKeep is the number of leading segments of a native package path that
+// belong to the install layout and are never pruned: the model category. A
+// shared package keeps none: its parents below .shared, and .shared itself,
+// go once empty (the install dir itself is never pruned).
+func nativeKeep(kind string, shared bool) int {
+	if kind == pkgfmt.KindModel && !shared {
+		return 1
+	}
+	return 0
+}
+
+// wslKeep is nativeKeep for a path below a WSL root: "binaries" or
+// "models/<category>".
+func wslKeep(rel string) int {
+	if strings.HasPrefix(rel, "models/") {
+		return 2
+	}
+	return 1
+}
+
+// pruneParents removes the now-empty parent directories of rel (a package
+// directory already removed), nearest first, and stops at the first one that
+// is not empty or whose removal fails. The first keep segments are layout,
+// never removed, and neither is the root itself.
+func pruneParents(root *os.Root, rel string, keep int) {
+	for p := path.Dir(rel); p != "." && strings.Count(p, "/") >= keep; p = path.Dir(p) {
+		if root.Remove(p) != nil {
+			return
+		}
+	}
 }
 
 // removeArchiveIn is removePackage for a record without a snapshot: the
 // package directory rel inside root (openPackageIn), its listed files, then
 // its empty directories. hook runs right before the package is opened (a
 // test seam).
-func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func()) error {
+func removeArchiveIn(root *os.Root, rel string, keep int, files []RecordFile, hook func()) error {
 	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
@@ -394,6 +470,7 @@ func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func())
 	pruneEmptyDirs(pkg, ".", 0)
 	_ = pkg.Close()
 	_ = root.Remove(rel) // the package directory itself, only when empty
+	pruneParents(root, rel, keep)
 	if failed {
 		return &Error{Code: CodeIOFailed, Err: errors.New("an installed file could not be removed")}
 	}
@@ -404,7 +481,7 @@ func removeArchiveIn(root *os.Root, rel string, files []RecordFile, hook func())
 // (finalPath): it must name exactly rec.Path. rel is the path inside the
 // install dir's root.
 func (in *Installer) packageRel(rec Record) (string, error) {
-	dir, rel, err := in.finalPath(nil, rec.Kind, rec.Category, rec.Name, rec.Version)
+	dir, rel, err := in.finalPath(nil, placeOfRecord(rec))
 	if err != nil {
 		return "", err
 	}
@@ -460,7 +537,7 @@ func openPackageIn(root *os.Root, rel string, hook func()) (*os.Root, error) {
 // Anything left at the package path is foreign: install.package_changed
 // (copy.io_failed when a recorded entry could not be removed), and the
 // record stays, so the same delete runs again once the operator removed it.
-func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func()) error {
+func removeSnapshotIn(root *os.Root, rel string, keep int, snap []SnapshotEntry, hook func()) error {
 	pkg, err := openPackageIn(root, rel, hook)
 	if err != nil || pkg == nil {
 		return err
@@ -479,6 +556,7 @@ func removeSnapshotIn(root *os.Root, rel string, snap []SnapshotEntry, hook func
 	pruneEmptyDirs(pkg, ".", 0)
 	_ = pkg.Close()
 	_ = root.Remove(rel) // the package directory itself, only when empty
+	pruneParents(root, rel, keep)
 	switch _, err := root.Lstat(rel); {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
@@ -498,7 +576,7 @@ func RemoveSnapshotPackage(root *os.Root, rel string, entries []SnapshotEntry) e
 	if !localSlashRel(rel) {
 		return errBadPackagePath
 	}
-	return removeSnapshotIn(root, rel, entries, nil)
+	return removeSnapshotIn(root, rel, wslKeep(rel), entries, nil)
 }
 
 // unsealRoot gives every real directory of the tree inside pkg owner rwx

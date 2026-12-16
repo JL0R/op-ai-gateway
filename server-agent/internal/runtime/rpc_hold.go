@@ -479,9 +479,11 @@ func (o *owner) setAdmissionBlockedBy(st *specState, member string) {
 
 // noteWaitEnded drops st's blocking member once nothing wants st up any more:
 // its last waiter left, failed or was served, and no protected floor keeps it
-// waiting.
+// waiting. Its dependency wait ends with it (endDependencyWait), so a later
+// request starts a new wait with a new generation tag.
 func (o *owner) noteWaitEnded(st *specState) {
 	if !o.wantsUp(st) {
 		o.setAdmissionBlockedBy(st, "")
+		endDependencyWait(st)
 	}
 }

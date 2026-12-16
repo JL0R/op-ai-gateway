@@ -13,23 +13,29 @@ import (
 )
 
 const storagePackageColumns = `id, server_id, kind, category, name, version, archive_format, source, hf_repo, hf_revision,
-	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, created_at, updated_at`
+	state, error, entries_json, created_by, size_bytes, unpacked_bytes, descriptor_json, platform, variant, shared, gh_repo, gh_tag, gh_published_at, exclude_from_cleanup, created_at, updated_at`
 
 func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePackage, error) {
 	var p routing.StoragePackage
+	var published sql.NullTime
 	if err := row.Scan(&p.ID, &p.ServerID, &p.Kind, &p.Category, &p.Name, &p.Version, &p.ArchiveFormat, &p.Source,
 		&p.HFRepo, &p.HFRevision, &p.State, &p.Error, &p.EntriesJSON, &p.CreatedBy, &p.SizeBytes, &p.UnpackedBytes,
-		&p.DescriptorJSON, &p.Platform, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.DescriptorJSON, &p.Platform, &p.Variant, &p.Shared, &p.GHRepo, &p.GHTag, &published, &p.ExcludeFromCleanup,
+		&p.CreatedAt, &p.UpdatedAt); err != nil {
 		return routing.StoragePackage{}, err
 	}
 	p.CreatedAt, p.UpdatedAt = p.CreatedAt.UTC(), p.UpdatedAt.UTC()
+	if published.Valid {
+		t := published.Time.UTC()
+		p.GHPublishedAt = &t
+	}
 	return p, nil
 }
 
 func (s *SQLStore) insertStoragePackageFiles(ctx context.Context, tx *sql.Tx, id string, files []routing.StoragePackageFile) error {
 	for _, f := range files {
-		if _, err := s.execOn(ctx, tx, `insert into storage_package_files (package_id, rel_path, size, sha256, hf_path)
-			values (?, ?, ?, ?, ?)`, id, f.RelPath, f.Size, f.SHA256, f.HFPath); err != nil {
+		if _, err := s.execOn(ctx, tx, `insert into storage_package_files (package_id, rel_path, size, sha256, hf_path, upstream_sha256)
+			values (?, ?, ?, ?, ?, ?)`, id, f.RelPath, f.Size, f.SHA256, f.HFPath, f.UpstreamSHA256); err != nil {
 			return fmt.Errorf("insert storage package file: %w", err)
 		}
 	}
@@ -45,9 +51,10 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := s.execOn(ctx, tx, `insert into storage_packages (`+storagePackageColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.ServerID, p.Kind, p.Category, p.Name, p.Version, p.ArchiveFormat, p.Source, p.HFRepo, p.HFRevision,
-		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.CreatedAt, p.UpdatedAt); err != nil {
+		p.State, p.Error, p.EntriesJSON, p.CreatedBy, p.SizeBytes, p.UnpackedBytes, p.DescriptorJSON, p.Platform, p.Variant, boolInt(p.Shared),
+		p.GHRepo, p.GHTag, utcTimePtr(p.GHPublishedAt), boolInt(p.ExcludeFromCleanup), p.CreatedAt, p.UpdatedAt); err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return routing.ErrStoragePackageExists
 		}
@@ -63,7 +70,7 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 }
 
 func (s *SQLStore) storagePackageFiles(ctx context.Context, id string) ([]routing.StoragePackageFile, error) {
-	rows, err := s.query(ctx, `select rel_path, size, sha256, hf_path from storage_package_files
+	rows, err := s.query(ctx, `select rel_path, size, sha256, hf_path, upstream_sha256 from storage_package_files
 		where package_id = ? order by rel_path`, id)
 	if err != nil {
 		return nil, fmt.Errorf("list storage package files: %w", err)
@@ -72,7 +79,7 @@ func (s *SQLStore) storagePackageFiles(ctx context.Context, id string) ([]routin
 	var out []routing.StoragePackageFile
 	for rows.Next() {
 		var f routing.StoragePackageFile
-		if err := rows.Scan(&f.RelPath, &f.Size, &f.SHA256, &f.HFPath); err != nil {
+		if err := rows.Scan(&f.RelPath, &f.Size, &f.SHA256, &f.HFPath, &f.UpstreamSHA256); err != nil {
 			return nil, fmt.Errorf("scan storage package file: %w", err)
 		}
 		out = append(out, f)
@@ -94,6 +101,9 @@ func (s *SQLStore) StoragePackage(ctx context.Context, id string) (routing.Stora
 		return routing.StoragePackage{}, fmt.Errorf("get storage package: %w", err)
 	}
 	if p.Files, err = s.storagePackageFiles(ctx, id); err != nil {
+		return routing.StoragePackage{}, err
+	}
+	if p.Deps, err = s.storagePackageDeps(ctx, id); err != nil {
 		return routing.StoragePackage{}, err
 	}
 	return p, nil
@@ -122,15 +132,43 @@ func (s *SQLStore) StoragePackagesByServer(ctx context.Context, serverID string)
 	}
 	rows.Close()
 	routing.SortStoragePackages(out)
+	deps, err := s.storageDepsByServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
 	for i := range out {
 		if out[i].Files, err = s.storagePackageFiles(ctx, out[i].ID); err != nil {
 			return nil, err
 		}
+		out[i].Deps = routing.CleanStorageDepIDs(deps[out[i].ID])
 	}
 	return out, nil
 }
 
-// SetStoragePackageReady marks the package ready and replaces its file set.
+// storageDepsByServer reads the dependencies of every package of serverID in
+// one query, by package id (unsorted; nil for a package without any).
+func (s *SQLStore) storageDepsByServer(ctx context.Context, serverID string) (map[string][]string, error) {
+	rows, err := s.query(ctx, `select d.package_id, d.shared_package_id from storage_package_deps d
+		join storage_packages p on p.id = d.package_id where p.server_id = ?`, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("list storage package deps: %w", err)
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var pkgID, sharedID string
+		if err := rows.Scan(&pkgID, &sharedID); err != nil {
+			return nil, fmt.Errorf("scan storage package dep: %w", err)
+		}
+		out[pkgID] = append(out[pkgID], sharedID)
+	}
+	return out, rows.Err()
+}
+
+// SetStoragePackageReady marks the package ready, replaces its file set and
+// records the new content digest in its history.
+// A platform that makes the package's key equal to another package's is
+// ErrStoragePackageExists.
 func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c routing.StoragePackageContent) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -141,6 +179,10 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c rout
 		unpacked_bytes = ?, descriptor_json = ?, platform = ?, updated_at = ? where id = ?`,
 		routing.StoragePackageReady, c.EntriesJSON, c.SizeBytes, c.UnpackedBytes, c.DescriptorJSON, c.Platform, time.Now().UTC(), id)
 	if err != nil {
+		if s.dl.isUniqueViolation(err) {
+			// The reported platform made the package's key equal to another's.
+			return routing.ErrStoragePackageExists
+		}
 		return fmt.Errorf("update storage package: %w", err)
 	}
 	if err := requireAffectedAs(res, routing.ErrStoragePackageNotFound); err != nil {
@@ -151,6 +193,12 @@ func (s *SQLStore) SetStoragePackageReady(ctx context.Context, id string, c rout
 	}
 	if err := s.insertStoragePackageFiles(ctx, tx, id, c.Files); err != nil {
 		return err
+	}
+	// The content history grows in the same transaction, so no path that makes
+	// a package ready can lose its digest.
+	if _, err := s.execOn(ctx, tx, `insert into storage_package_contents (package_id, digest, created_at) values (?, ?, ?)
+		on conflict (package_id, digest) do nothing`, id, routing.StoragePackageDigest(c.Files), time.Now().UTC()); err != nil {
+		return fmt.Errorf("record storage package content: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit storage package ready: %w", err)
@@ -179,13 +227,127 @@ func (s *SQLStore) SetStoragePackageState(ctx context.Context, id, state, errMsg
 	return requireAffectedAs(res, routing.ErrStoragePackageNotFound)
 }
 
-// DeleteStoragePackage removes the package; its files cascade.
+// SetStoragePackageExcluded writes exclude_from_cleanup only.
+func (s *SQLStore) SetStoragePackageExcluded(ctx context.Context, id string, excluded bool) error {
+	res, err := s.exec(ctx, `update storage_packages set exclude_from_cleanup = ?, updated_at = ? where id = ?`,
+		boolInt(excluded), time.Now().UTC(), id)
+	if err != nil {
+		return fmt.Errorf("set storage package excluded: %w", err)
+	}
+	return requireAffectedAs(res, routing.ErrStoragePackageNotFound)
+}
+
+// DeleteStoragePackage removes the package; its files and its own
+// dependencies cascade. The shared_package_id foreign key has no cascade, so a
+// shared package that still has dependants is refused with
+// ErrStoragePackageHasDependants.
 func (s *SQLStore) DeleteStoragePackage(ctx context.Context, id string) error {
 	res, err := s.exec(ctx, `delete from storage_packages where id = ?`, id)
 	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.ErrStoragePackageHasDependants
+		}
 		return fmt.Errorf("delete storage package: %w", err)
 	}
 	return requireAffectedAs(res, routing.ErrStoragePackageNotFound)
+}
+
+// storagePackageDeps lists the shared packages id depends on, sorted by id in
+// byte order; nil when there are none.
+func (s *SQLStore) storagePackageDeps(ctx context.Context, id string) ([]string, error) {
+	return s.storageIDList(ctx, `select shared_package_id from storage_package_deps where package_id = ?`, id)
+}
+
+// StoragePackageDependants lists the ids of the packages depending on sharedID.
+func (s *SQLStore) StoragePackageDependants(ctx context.Context, sharedID string) ([]string, error) {
+	out, err := s.storageIDList(ctx, `select package_id from storage_package_deps where shared_package_id = ?`, sharedID)
+	if out == nil {
+		out = []string{}
+	}
+	return out, err
+}
+
+// StoragePackageContentDigests lists the package's content digests, sorted.
+func (s *SQLStore) StoragePackageContentDigests(ctx context.Context, packageID string) ([]string, error) {
+	out, err := s.storageIDList(ctx, `select digest from storage_package_contents where package_id = ? order by digest`, packageID)
+	if out == nil {
+		out = []string{}
+	}
+	return out, err
+}
+
+func (s *SQLStore) storageIDList(ctx context.Context, query, arg string) ([]string, error) {
+	rows, err := s.query(ctx, query, arg)
+	if err != nil {
+		return nil, fmt.Errorf("list storage package deps: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan storage package dep: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return routing.CleanStorageDepIDs(out), nil
+}
+
+// SetStoragePackageDeps replaces the package's dependency set in one
+// transaction after checking every entry.
+func (s *SQLStore) SetStoragePackageDeps(ctx context.Context, packageID string, sharedIDs []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("set storage package deps tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	pkg, err := s.storagePackageOn(ctx, tx, packageID)
+	if err != nil {
+		return err
+	}
+	ids := routing.CleanStorageDepIDs(sharedIDs)
+	for _, id := range ids {
+		dep, err := s.storagePackageOn(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := routing.CheckStorageDep(pkg, dep); err != nil {
+			return err
+		}
+	}
+	if _, err := s.execOn(ctx, tx, `delete from storage_package_deps where package_id = ?`, packageID); err != nil {
+		return fmt.Errorf("clear storage package deps: %w", err)
+	}
+	for _, id := range ids {
+		if _, err := s.execOn(ctx, tx, `insert into storage_package_deps (package_id, shared_package_id) values (?, ?)`, packageID, id); err != nil {
+			return fmt.Errorf("insert storage package dep: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		// The foreign keys are deferred (Postgres checks them here): a package
+		// deleted since the checks above is a dependency that does not exist.
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.ErrStoragePackageNotFound
+		}
+		return fmt.Errorf("commit storage package deps: %w", err)
+	}
+	return nil
+}
+
+// storagePackageOn reads the identity columns SetStoragePackageDeps checks.
+func (s *SQLStore) storagePackageOn(ctx context.Context, tx *sql.Tx, id string) (routing.StoragePackage, error) {
+	p := routing.StoragePackage{ID: id}
+	err := tx.QueryRowContext(ctx, s.dl.rebind(`select server_id, shared from storage_packages where id = ?`), id).Scan(&p.ServerID, &p.Shared)
+	if errors.Is(err, sql.ErrNoRows) {
+		return routing.StoragePackage{}, routing.ErrStoragePackageNotFound
+	}
+	if err != nil {
+		return routing.StoragePackage{}, fmt.Errorf("get storage package: %w", err)
+	}
+	return p, nil
 }
 
 const storageJobColumns = `id, kind, state, initiated_by, source_server_id, target_server_id, package_id, package_snapshot,
@@ -498,4 +660,11 @@ func (s *SQLStore) TransferCapabilities(ctx context.Context, serverID string) (r
 	c.MirrorJSON, c.MirrorClientJSON = mi.String, mc.String
 	c.UpdatedAt = c.UpdatedAt.UTC()
 	return c, true, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

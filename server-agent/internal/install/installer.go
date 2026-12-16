@@ -16,6 +16,7 @@
 package install
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -53,6 +54,9 @@ type Record struct {
 	Category  string
 	Name      string
 	Version   string
+	// Variant is the package variant ("" when it has none); it adds a path
+	// segment below the version.
+	Variant string `json:",omitempty"`
 	// Digest is pkgfmt.PackageDigest over the gateway manifest's files (the
 	// archive file for a binary).
 	Digest string
@@ -76,6 +80,37 @@ type Record struct {
 	// snapshot itself is kept in a file beside the ledger; a committed record
 	// with a digest is verified against it instead of against Files.
 	SnapshotDigest string `json:",omitempty"`
+	// Shared marks a shared package, installed once below the .shared
+	// directory of its kind's install dir (native only) and kept while any
+	// record depends on it. A shared record has no Dependencies.
+	Shared bool `json:",omitempty"`
+	// AsDependency marks a shared record installed only because a dependant
+	// needed it (the copy entry's as_dependency): it is removed again once
+	// its last dependant is deleted. An explicit copy of the same package
+	// clears it.
+	AsDependency bool `json:",omitempty"`
+	// Dependencies are the shared packages this package depends on, by key
+	// and digest (the copy entry's dependencies; native only).
+	Dependencies []DependencyRef `json:",omitempty"`
+}
+
+// DependencyRef names a shared package by its key and package digest: a
+// record satisfies it when it is a native shared record with exactly these
+// coordinates and Digest (Record.satisfies).
+type DependencyRef struct {
+	Kind     string
+	Category string `json:",omitempty"`
+	Name     string
+	Version  string `json:",omitempty"`
+	Variant  string `json:",omitempty"`
+	Digest   string
+}
+
+// satisfies reports whether r is a native shared record with exactly ref's
+// coordinates and digest.
+func (r Record) satisfies(ref DependencyRef) bool {
+	return r.Shared && r.Target == "" && r.Kind == ref.Kind && r.Category == ref.Category && r.Name == ref.Name &&
+		r.Version == ref.Version && r.Variant == ref.Variant && r.Digest == ref.Digest
 }
 
 // PhaseScripting is the pending phase of a scripted install: the tree was
@@ -89,6 +124,12 @@ type RecordFile struct {
 	Size       int64
 	SHA256     string
 	Executable bool
+	// Linked marks a file installed as a hard link to its store entry
+	// (install_dedup_hardlinks, blobs.go): only such a file may have more
+	// than one link, and only the entry and other recorded Linked paths of
+	// the same bytes and mode (Ledger.checkLinks). Native records without a
+	// snapshot only.
+	Linked bool `json:",omitempty"`
 }
 
 // Options configures an Installer. Empty BinariesDir or ModelsDir disables
@@ -170,8 +211,14 @@ type Options struct {
 	// scripts run as runtime_wsl_user inside the distro, never natively, so
 	// AllowScripts (off on Windows) does not apply to them.
 	WSLAllowScripts bool
-	RetryBudget     time.Duration
-	Now             func() time.Time
+	// DedupHardlinks is the effective install_dedup_hardlinks opt-in: on,
+	// the installed files of a native package without an install script
+	// become hard links into the content store of their install root
+	// (<dir>/.blobs, blobs.go), so identical files of different packages
+	// are stored once. WSL targets and scripted packages are never linked.
+	DedupHardlinks bool
+	RetryBudget    time.Duration
+	Now            func() time.Time
 }
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a
@@ -180,6 +227,10 @@ type Options struct {
 type PackageLedger interface {
 	// Begin persists r as pending before the rename onto the final path.
 	Begin(r Record) error
+	// SetLinked sets the Linked flag of jobID's pending record to exactly
+	// the files in linked (by rel path): an adopted install clears the flag
+	// of each file that stayed a plain file before its Commit.
+	SetLinked(jobID string, linked []string) error
 	// SetSnapshot records the snapshot of jobID's pending (scripting) record
 	// before its Commit.
 	SetSnapshot(jobID string, entries []SnapshotEntry) error
@@ -192,6 +243,11 @@ type PackageLedger interface {
 	// SettleWSL records the reconcile outcome of jobID's pending WSL record:
 	// committed, or dropped unless keep.
 	SettleWSL(jobID string, outcome ReconcileOutcome, keep bool) error
+	// Nested reports whether path on target ("" native, "wsl:<distro>") lies
+	// strictly inside, or strictly around, the directory of a committed or
+	// pending record of another job on that target. Equal paths are not
+	// nested (a conflict is Begin's to report).
+	Nested(jobID, target, path string) bool
 	// Commit turns jobID's pending record into a committed one.
 	Commit(jobID string) error
 	// Abort drops jobID's pending record (absent is not an error).
@@ -224,6 +280,19 @@ type PackageLedger interface {
 	// Subscribe returns a channel signalled when the committed set, a
 	// deleting mark or a snapshot record's verification state changes.
 	Subscribe() <-chan struct{}
+	// DependenciesInstalled reports whether every ref is satisfied by a
+	// committed record that is not marked deleting.
+	DependenciesInstalled(refs []DependencyRef) bool
+	// HasDependants reports whether another committed, pending or dormant
+	// record lists a dependency jobID's committed record satisfies.
+	HasDependants(jobID string) bool
+	// ClearAsDependency clears the AsDependency mark of jobID's committed
+	// record (absent, or not marked, is not an error).
+	ClearAsDependency(jobID string) error
+	// VerifyContent re-hashes every file of jobID's committed package
+	// against its record (an on-demand verify; progress gets the size of
+	// each entry checked).
+	VerifyContent(ctx context.Context, jobID string, progress func(int64)) (ContentVerdict, error)
 }
 
 var _ PackageLedger = (*Ledger)(nil)
@@ -232,6 +301,12 @@ var _ PackageLedger = (*Ledger)(nil)
 type Installer struct {
 	opts  Options
 	roots map[string]*os.Root // package kind -> install dir
+	// blobs is the content store of each install root (blobs.go), by
+	// package kind; used for adopting only under Options.DedupHardlinks,
+	// for sweeping after deletes always. Adopt, Unshare and Sweep run
+	// under installMu (or in New, before any job), so an install root
+	// shared by both kinds is never worked on twice at once.
+	blobs map[string]*installBlobs
 
 	// sleep waits for d or the context; tests replace it.
 	sleep func(c ctxDone, d time.Duration) error
@@ -299,37 +374,61 @@ type Installer struct {
 	// A WSL target's lock (wslLocks) comes before mu: it is never taken
 	// while holding mu.
 	//
+	// liveMu (a leaf) guards liveDeps: the dependencies of every admitted
+	// dependant copy that has not finished, by job state (addLive,
+	// dropLive). Its record does not exist yet, but it needs its shared
+	// packages as much as an installed dependant (hasDependants). It also
+	// guards freshDeps: the dependencies of the copies of the document being
+	// applied that are not admitted yet. Apply sets them before it adopts
+	// the document's deletes and clears them once those copies are admitted
+	// (counted in liveDeps from then on) or refused, so a delete of the same
+	// document never removes a shared package one of them needs. And it
+	// guards docShared: the package references of the current document's
+	// shared package copies (provides, readable under installMu), so a
+	// delete never auto-removes a package the document asks to install.
+	liveMu    sync.Mutex
+	liveDeps  map[*jobState][]DependencyRef
+	freshDeps []DependencyRef
+	docShared map[DependencyRef]struct{}
+	// provides (guarded by mu) holds the package references of the current
+	// document's shared package copies: a dependency one of them installs
+	// is worth waiting for (missingDependency).
+	provides map[DependencyRef]struct{}
+
+	// depsMu serialises refreshDeps (taken before mu, never under it or
+	// under installMu); depsKick asks watchDeps for a refresh, stop ends it.
+	depsMu   sync.Mutex
+	depsKick chan struct{}
+	stop     chan struct{}
+
+	// verifySlots caps the verifies that read packages at once
+	// (maxConcurrentVerifies); a verify holds a slot while it checks.
+	verifySlots chan struct{}
+
 	// mu guards everything below.
 	mu       sync.Mutex
 	jobs     map[string]*jobState     // copy jobs of the last document
 	deletes  map[string]*deleteState  // delete jobs of the last document
+	verifies map[string]*verifyState  // verify jobs of the last document
 	removing map[string]chan struct{} // job id -> closed when its removal cleanup ended
 	running  int                      // workers started and not yet ended
 	applied  bool                     // the first document has been applied
 	closed   bool                     // Close was called
 	seq      uint64                   // makes reservation keys unique per admission
+	// stopping holds the verifies that left the document (cancelled) and
+	// whose worker has not stopped yet: a delete of their package still
+	// waits for them (verifyStopsLocked).
+	stopping map[*verifyState]struct{}
 }
 
 // New opens the configured install dirs and creates their .staging dirs.
 func New(opts Options) (*Installer, error) {
-	if opts.RetryBudget <= 0 {
-		opts.RetryBudget = defaultRetryBudget
-	}
-	if opts.MaxConcurrent <= 0 {
-		opts.MaxConcurrent = defaultMaxConcurrent
-	}
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
-	if opts.ScriptTimeout <= 0 {
-		opts.ScriptTimeout = DefaultScriptTimeout
-	}
-	if opts.IsRoot == nil {
-		opts.IsRoot = defaultIsRoot
-	}
+	opts = withDefaults(opts)
 	in := &Installer{
-		opts: opts, roots: map[string]*os.Root{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
-		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+		opts: opts, roots: map[string]*os.Root{}, blobs: map[string]*installBlobs{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
+		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, verifies: map[string]*verifyState{}, stopping: map[*verifyState]struct{}{}, removing: map[string]chan struct{}{},
+		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
+		verifySlots: make(chan struct{}, maxConcurrentVerifies),
 	}
 	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
 	for d, t := range opts.WSLTargets {
@@ -351,16 +450,57 @@ func New(opts Options) (*Installer, error) {
 	} else if opts.Free != nil && opts.VolumeOf != nil {
 		in.reservations = diskspace.NewReservations(opts.Free, opts.VolumeOf)
 	}
-	for kind, dir := range map[string]string{pkgfmt.KindBinary: opts.BinariesDir, pkgfmt.KindModel: opts.ModelsDir} {
+	if err := in.openRoots(); err != nil {
+		in.Close()
+		return nil, err
+	}
+	in.startBlobs()
+	// The ledger checks its WSL records through the targets this installer
+	// owns (a start's verify, the re-verification while a distro runs).
+	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {
+		c.setWSLChecker(in)
+	}
+	if opts.Ledger != nil {
+		in.wg.Add(1)
+		go in.watchDeps(opts.Ledger.Subscribe())
+	}
+	return in, nil
+}
+
+// withDefaults fills the unset options with their defaults.
+func withDefaults(opts Options) Options {
+	if opts.RetryBudget <= 0 {
+		opts.RetryBudget = defaultRetryBudget
+	}
+	if opts.MaxConcurrent <= 0 {
+		opts.MaxConcurrent = defaultMaxConcurrent
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.ScriptTimeout <= 0 {
+		opts.ScriptTimeout = DefaultScriptTimeout
+	}
+	if opts.IsRoot == nil {
+		opts.IsRoot = defaultIsRoot
+	}
+	return opts
+}
+
+// openRoots opens each configured install dir (creating it and its
+// .staging), with its content store, and warns about a dir other accounts
+// may write to.
+func (in *Installer) openRoots() error {
+	for kind, dir := range map[string]string{pkgfmt.KindBinary: in.opts.BinariesDir, pkgfmt.KindModel: in.opts.ModelsDir} {
 		if dir == "" {
 			continue
 		}
 		r, err := openInstallRoot(dir)
 		if err != nil {
-			in.Close()
-			return nil, fmt.Errorf("install: open %s dir: %w", kind, err)
+			return fmt.Errorf("install: open %s dir: %w", kind, err)
 		}
 		in.roots[kind] = r
+		in.blobs[kind] = newInstallBlobs(r)
 		if writableByOthers(dir) {
 			// The setting, never the path: log lines may leave the host.
 			warnf("install: the install directory is writable by other accounts; "+
@@ -368,12 +508,7 @@ func New(opts Options) (*Installer, error) {
 				"setting", installDirSetting[kind])
 		}
 	}
-	// The ledger checks its WSL records through the targets this installer
-	// owns (a start's verify, the re-verification while a distro runs).
-	if c, ok := opts.Ledger.(interface{ setWSLChecker(wslChecker) }); ok && len(in.wslLocks) > 0 {
-		c.setWSLChecker(in)
-	}
-	return in, nil
+	return nil
 }
 
 // installDirSetting names each kind's install dir as the operator configures
@@ -424,6 +559,7 @@ func (in *Installer) Close() {
 		return
 	}
 	in.closed = true
+	close(in.stop)
 	for _, st := range in.jobs {
 		if st.cancel != nil {
 			st.cancel()
@@ -431,6 +567,9 @@ func (in *Installer) Close() {
 	}
 	for _, d := range in.deletes {
 		d.cancel()
+	}
+	for _, v := range in.verifies {
+		v.cancel()
 	}
 	in.mu.Unlock()
 	in.wg.Wait()

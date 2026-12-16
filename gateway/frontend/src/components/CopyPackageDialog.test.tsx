@@ -304,4 +304,31 @@ describe('CopyPackageDialog', () => {
       within(screen.getByTestId('copy-target-b')).queryByText(t.copyDialogPlatformWarning),
     ).toBeNull();
   });
+
+  it('lists the shared packages the copy installs too and the keep hint', async () => {
+    const deps = [{ id: 'sh', name: 'mmproj', version: 'v1', variant: 'f16' }] as StoragePackage[];
+    const api = {
+      listCopyTargets: vi.fn(async () => [
+        { ...targets[0], keep: true },
+        { ...targets[2], reason: 'copy.dependencies_unsupported' },
+      ]),
+      createCopyJobs: vi.fn(async () => []),
+    };
+    render(
+      <CopyPackageDialog
+        serverId="st1"
+        pkg={pkg}
+        dependencies={deps}
+        open
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+        t={t}
+        api={api as never}
+      />,
+    );
+    const box = await screen.findByTestId('copy-dependencies');
+    expect(within(box).getByText('mmproj v1 (f16)')).toBeInTheDocument();
+    expect(screen.getByText(t.copyDialogKeep)).toBeInTheDocument();
+    expect(screen.getByText(t.errorCopyDependenciesUnsupported)).toBeInTheDocument();
+  });
 });

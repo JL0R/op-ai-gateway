@@ -11,6 +11,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -303,6 +304,14 @@ type Config struct {
 	// default) refuses every scripted package. Same operator-only provenance
 	// as the runtime allowlists: file or environment only, no flag form.
 	InstallAllowScripts bool
+	// InstallDedupHardlinks is the operator's opt-in for installs with hard links:
+	// identical installed files of different packages may be stored once, as
+	// hard links into an agent-owned content store on the install volume.
+	// Off (the default), each installed package holds its own copy of every
+	// file. Same operator-only provenance as InstallAllowScripts:
+	// nothing the gateway sends can turn it on. File or environment only, no
+	// flag form.
+	InstallDedupHardlinks bool
 	// InstallScriptTimeout bounds one install script's run (default 2h,
 	// 1m..24h). File or environment only, no flag form.
 	InstallScriptTimeout time.Duration
@@ -320,13 +329,16 @@ type Config struct {
 	// StorageListenPort is its TCP port (default 8700). StorageHFTokenEnv
 	// names the environment variable holding the Hugging Face token (the
 	// token itself is never configured here). StorageHFEndpoint is the
-	// Hugging Face base URL. StorageMaxConcurrentTransfers bounds parallel
-	// transfers; StorageMaxTransferMbps caps their aggregate rate in Mbit/s
-	// (0 = unlimited). File or environment only, no flag form.
+	// Hugging Face base URL. StorageGitHubTokenEnv names the environment
+	// variable holding the optional GitHub token for release listings and
+	// asset downloads (unset = unauthenticated). StorageMaxConcurrentTransfers
+	// bounds parallel transfers; StorageMaxTransferMbps caps their aggregate
+	// rate in Mbit/s (0 = unlimited). File or environment only, no flag form.
 	StorageListen                 string
 	StorageListenPort             int
 	StorageHFTokenEnv             string
 	StorageHFEndpoint             string
+	StorageGitHubTokenEnv         string
 	StorageMaxConcurrentTransfers int
 	StorageMaxTransferMbps        int
 	// MirrorDir is the storage mirror's absolute store directory (empty =
@@ -613,14 +625,17 @@ type fileConfig struct {
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
-	InstallAllowScripts  *bool    `json:"install_allow_scripts"`
-	InstallScriptTimeout string   `json:"install_script_timeout"`
-	InstallWSLRoots      []string `json:"install_wsl_roots"`
-	InstallWSLHelpers    []string `json:"install_wsl_helpers"`
-	StorageListen        string   `json:"storage_listen"`
-	StorageListenPort    *int     `json:"storage_listen_port"`
-	StorageHFTokenEnv    string   `json:"storage_hf_token_env"`
-	StorageHFEndpoint    string   `json:"storage_hf_endpoint"`
+	InstallAllowScripts *bool `json:"install_allow_scripts"`
+	// InstallDedupHardlinks: a pointer bool for the same reason.
+	InstallDedupHardlinks *bool    `json:"install_dedup_hardlinks"`
+	InstallScriptTimeout  string   `json:"install_script_timeout"`
+	InstallWSLRoots       []string `json:"install_wsl_roots"`
+	InstallWSLHelpers     []string `json:"install_wsl_helpers"`
+	StorageListen         string   `json:"storage_listen"`
+	StorageListenPort     *int     `json:"storage_listen_port"`
+	StorageHFTokenEnv     string   `json:"storage_hf_token_env"`
+	StorageHFEndpoint     string   `json:"storage_hf_endpoint"`
+	StorageGitHubTokenEnv string   `json:"storage_github_token_env"`
 
 	StorageMaxConcurrentTransfers *int   `json:"storage_max_concurrent_transfers"`
 	StorageMaxTransferMbps        int    `json:"storage_max_transfer_mbps"`
@@ -790,6 +805,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
 		InstallAllowScripts:           resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
+		InstallDedupHardlinks:         resolveBool(false, false, getenv("OP_AGENT_INSTALL_DEDUP_HARDLINKS"), file.InstallDedupHardlinks),
 		InstallScriptTimeout:          installScriptTimeout,
 		InstallWSLRoots:               resolveStringList(getenv("OP_AGENT_INSTALL_WSL_ROOTS"), file.InstallWSLRoots),
 		InstallWSLHelpers:             resolveStringList(getenv("OP_AGENT_INSTALL_WSL_HELPERS"), file.InstallWSLHelpers),
@@ -797,6 +813,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
 		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
 		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
+		StorageGitHubTokenEnv:         resolveTrimmed(getenv("OP_AGENT_STORAGE_GITHUB_TOKEN_ENV"), file.StorageGitHubTokenEnv),
 		StorageMaxConcurrentTransfers: resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
 		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
 		MirrorDir:                     resolveTrimmed(getenv("OP_AGENT_MIRROR_DIR"), file.MirrorDir),
@@ -1484,7 +1501,23 @@ func resolveInstallScriptTimeout(envVal, fileVal string) (time.Duration, error) 
 	return d, nil
 }
 
+// storageHFTokenEnvRE is the shape of an environment variable name, for
+// storage_hf_token_env and storage_github_token_env.
 var storageHFTokenEnvRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validateStorageTokenEnvs checks storage_hf_token_env and
+// storage_github_token_env: each empty or an environment variable name.
+func (c Config) validateStorageTokenEnvs() error {
+	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
+		return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
+	}
+	// The value is never echoed: a token pasted here by mistake stays out of
+	// the logs.
+	if c.StorageGitHubTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageGitHubTokenEnv) {
+		return errors.New("storage_github_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)")
+	}
+	return nil
+}
 
 // StorageConfigured reports whether either storage directory is set.
 func (c Config) StorageConfigured() bool {
@@ -1802,8 +1835,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("mirror_client_oci_base_port must be 1024..65535, got %d", c.MirrorClientOCIBasePort)
 		}
 	}
-	if c.StorageHFTokenEnv != "" && !storageHFTokenEnvRE.MatchString(c.StorageHFTokenEnv) {
-		return fmt.Errorf("storage_hf_token_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), got %q", c.StorageHFTokenEnv)
+	if err := c.validateStorageTokenEnvs(); err != nil {
+		return err
 	}
 	// An empty endpoint means the default (Load fills it in).
 	if c.StorageHFEndpoint != "" {

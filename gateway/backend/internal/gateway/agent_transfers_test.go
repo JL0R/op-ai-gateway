@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
@@ -605,5 +606,27 @@ func TestValidTransferPhaseScripting(t *testing.T) {
 	}
 	if raw, _ := json.Marshal(p); strings.Contains(string(raw), "secret output") {
 		t.Fatalf("the progress overlay must not carry the script log: %s", raw)
+	}
+}
+
+// TestAgentTransferReportListCap: Hugging Face and GitHub list results share
+// the report's list-result cap.
+func TestAgentTransferReportListCap(t *testing.T) {
+	srv := NewTestServer()
+	srv.SetBaseContext(context.Background())
+	lists := func(n int, key string) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf(`{"%s":"l%d","error_code":"x"}`, key, i)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	within := `{"jobs":[],"hf_lists":` + lists(32, "request_id") + `,"github_lists":` + lists(32, "id") + `}`
+	if err := srv.ingestTransferReport(context.Background(), transfersServerID, json.RawMessage(within)); err != nil {
+		t.Fatalf("64 list results = %v", err)
+	}
+	over := `{"jobs":[],"hf_lists":` + lists(32, "request_id") + `,"github_lists":` + lists(33, "id") + `}`
+	if err := srv.ingestTransferReport(context.Background(), transfersServerID, json.RawMessage(over)); !errors.Is(err, errAgentTransferReportInvalid) {
+		t.Fatalf("65 list results = %v, want invalid", err)
 	}
 }

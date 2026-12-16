@@ -388,22 +388,32 @@ routing resolves it deterministically instead (first account in id order wins).
 | `/api/portal/model-groups`, `/model-groups/{id}` | GET/POST, GET/PUT/DELETE | **`admin`** | Model-group CRUD (global-admin capability) |
 | `/api/portal/model-settings/{name}` | PUT | **`admin`** | Set a model's visibility |
 | `/api/portal/servers`, `/servers/{id}[/...]` | GET/POST, GET/PATCH/DELETE + sub-paths (energy, admin-groups, applications, agent-token, resource-groups, models, certificate, https-switch-override, ping, rpc-members, binaries) | `gateway:use` + object-level ownership inside `portal.Service` | AI server CRUD and per-server management surface. The server document also carries the llama.cpp RPC cluster settings ([RPC clusters](#rpc-clusters) below): `lan_address` (`''` or an IPv4 literal, else `400 server.lan_address_invalid`; a manual address equal to the server's `netbird_ip` is refused with the same code, other 100.64.0.0/10 addresses stay allowed), `lan_source` (`auto`, `interface` or `manual`, else `400 server.lan_source_invalid`) and `lan_interface_id` (`interface` needs a non-empty id in the request or already stored, else `400 server.lan_interface_required`; the interface need not be reported right now). A save that sets a non-empty `lan_address` without `lan_source` selects `manual`; one that clears it without `lan_source` while the source is `manual` selects `auto`. Every server response carries `lan_source`, `lan_interface_id` and the derived `lan` object (`source`, `address`, `interface_id`, `interface_name`, `fallback`, `identity_ips`, `reported`, `keyed_ids`, `interfaces[]` of `id`, `id_kind`, `name`, `ipv4`, `virtual`, `preferred`; slices are `[]`, never `null`), `lan_address_changes` (always a list, newest first: the same in-memory record as a head's `cluster_status.address_changes`, from every cluster the server takes part in, each with `head_spec_id` and `head_name` — the head's gateway model name; both `''` when the caller may not see the head's runtime spec, so that head stays anonymous ("a cluster") —, `as_head` — the server is that cluster's head, so its identity changed, not a dial address —, `from`, `to`, `at` and `relaunched`; empty after a gateway restart), `lan_bind_only`, `rpc_member_enabled` and `rpc_allowed_head_groups` (admin-tier group ids, else `400 server.admin_group_invalid`; `[]` = the server's own admin groups), and read-only `netbird_ip` and `clock_offset_ms` (the agent's clock minus the gateway's at the latest sample, signed, `null` until reported). A DELETE of a server that is a member of a cluster head is `409 runtime.cluster_member_in_use`: remove the member from the head first, because the membership would otherwise vanish silently and shift the head's `RPC<n>` names |
-| `/api/portal/storage-servers` | GET | `gateway:use` | The storage-role servers the caller manages on the storage side (system: every server carrying the role), as the server list DTO. A server's DTO carries `roles` (`["ai"]`, `["storage"]` or `["ai","storage"]`; an older row reads `["ai"]`). [Storage Servers](../cross-cutting/storage-servers.md) **Gating:** the `/api/portal/storage-servers` subtree (this row included), `/api/portal/storage-jobs/{job}/cancel`, `/api/portal/servers/{id}/storage-jobs`, `/api/portal/servers/{id}/installed-packages` (list and delete) and the resource-group `storage-provisions` answer `409 storage.module_disabled` while the storage module is off ([Storage Servers §25](../cross-cutting/storage-servers.md#25-the-module-switch)); the mirror routes answer it too while storage is off, and `409 mirror.module_disabled` while only the mirror is off. |
-| `/api/portal/storage-servers/{id}/packages` | GET | `gateway:use` + storage read gate | The catalog `{packages, can_manage, status}` of a storage server; a viewer (storage-access provision) reads it too. [Storage catalog, uploads and Hugging Face import](#storage-catalog-uploads-and-hugging-face-import) |
-| `/api/portal/storage-servers/{id}/packages/{pkg}` | DELETE | `gateway:use` + storage right | Remove a package; answers the delete job (`200`). `404 storage.package_not_found`, `409 storage.package_busy` |
-| `/api/portal/storage-servers/{id}/jobs` | GET | `gateway:use` + storage right | The server's storage-side jobs newest first (those whose source it is: uploads, imports, package deletes and the copies it serves; a copy onto a dual-role server is listed only by its `servers/{id}/storage-jobs`), `{"data":[…]}`; query `active=1` (queued and running only) and `limit` (default 50, at most 500, else `400 storage.invalid_limit`); a running job carries `progress` |
-| `/api/portal/storage-jobs/{job}/cancel` | POST | `gateway:use` + storage right on the job's server (a copy: the source's storage manager, or `authorizeServer` on the target) | Cancel a queued or running job; `204`, `409 storage.job_finished` |
-| `/api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` | GET | `gateway:use` + storage read gate | The copy targets of every AI server the caller manages (`native`, plus `wsl:<distro>` per WSL install root of an agent declaring `install_wsl_targets`) with whether the package can be copied onto each: `{"data":[{server_id, name, target, target_label, platform, platform_warning, eligible, reason?, fits?, free_bytes?, required_bytes?, distro_stopped?}]}` ([Storage Servers §16.1](../cross-cutting/storage-servers.md#161-creating-copies)). `404`, `409 storage.package_not_ready` |
-| `/api/portal/storage-servers/{id}/packages/{pkg}/copies` | POST | `gateway:use` + storage read gate, and `authorizeServer` per target | Queue a copy per target: body `{"targets":[{server_id, target}]}` (`target` `native`, also when empty, or `wsl:<distro>`) or the older `{"target_server_ids":[…]}` (native), 1 to 32 after collapsing repeats; answers `200 {"data":[{target_server_id, target, job?, error_code?}]}`. `400 storage.copy_invalid` (also both fields at once), `404`, `409 storage.package_not_ready` |
+| `/api/portal/storage-servers` | GET | `gateway:use` | The storage-role servers the caller manages on the storage side (system: every server carrying the role), as the server list DTO. A server's DTO carries `roles` (`["ai"]`, `["storage"]` or `["ai","storage"]`; an older row reads `["ai"]`). [Storage Servers](../cross-cutting/storage-servers.md) **Gating:** the `/api/portal/storage-servers` subtree (this row included), `/api/portal/storage-jobs/{job}/cancel`, `/api/portal/servers/{id}/storage-jobs`, `/api/portal/servers/{id}/installed-packages` (list, delete and verify) and the resource-group `storage-provisions` answer `409 storage.module_disabled` while the storage module is off ([Storage Servers §25](../cross-cutting/storage-servers.md#25-the-module-switch)); the mirror routes answer it too while storage is off, and `409 mirror.module_disabled` while only the mirror is off. |
+| `/api/portal/storage-servers/{id}/packages` | GET | `gateway:use` + storage read gate | The catalog `{packages, can_manage, status}` of a storage server; a viewer (storage-access provision) reads it too; each package carries `shared_suggestions` ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)). [Storage catalog, uploads and Hugging Face import](#storage-catalog-uploads-and-hugging-face-import) |
+| `/api/portal/storage-servers/{id}/packages/{pkg}` | DELETE | `gateway:use` + storage right | Remove a package; answers the delete job (`200`). `404 storage.package_not_found`, `409 storage.package_busy` (also while a late result of an extract the gateway failed may still change it, until the storage server reports after the failure), `409 storage.package_in_use` (a shared package with dependants) |
+| `/api/portal/storage-servers/{id}/compare` | POST | `gateway:use` + storage catalog read | Compare packages: body `{"package_ids":[ids]}` (2 to 16 distinct ready packages of this server and one kind); answers `{"common":[{sha256, size, paths}]}`, the contents every package holds, `paths` mapping package id to its path (model file or archive entry). `400 storage.compare_invalid` ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)) |
+| `/api/portal/storage-servers/{id}/extract` | POST | `gateway:use` + storage right | Extract common files into a shared package: body `{"package_ids":[ids], "files":[sha256], "existing_shared_id"?, "new"?: {name, version, variant, platform, category}}` with exactly one target; answers the `storage_extract` job (`200`; a new shared package is created `ingesting` with source `extract`). `400 storage.extract_invalid` (also an unknown package or target), `403 storage.manage_forbidden`, `404 server.not_found`, `409 storage.package_busy`, `409 storage.package_exists`, `409 storage.agent_too_old` (no `storage_content_store`) ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)) |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/dependencies` | PUT | `gateway:use` + storage right | Replace the shared packages a package depends on: body `{"dependencies":[ids]}`; answers the package (`200`, with `shared`, `dependencies`, `dependants`). `400 storage.invalid_dependency`, `403 storage.manage_forbidden`, `404 storage.package_not_found`, `409 storage.package_busy` ([Storage Servers §7.1](../cross-cutting/storage-servers.md#71-shared-packages)) |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/exclude-from-cleanup` | PUT | `gateway:use` + storage right | Exclude a package from the automatic retention of GitHub sources, or lift the mark: body `{"excluded": true\|false}` (required, else `400 request.invalid_json`); answers the package (`200`, with `exclude_from_cleanup`). `403 storage.manage_forbidden`, `404 storage.package_not_found` ([Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
+| `/api/portal/storage-servers/{id}/jobs` | GET | `gateway:use` + storage right | The server's storage-side jobs newest first (those whose source it is: uploads, imports, package deletes and the copies it serves; a copy onto a dual-role server is listed only by its `servers/{id}/storage-jobs`), `{"data":[…]}`; query `active=1` (queued and running only) and `limit` (default 50, at most 500, else `400 storage.invalid_limit`); a running job carries `progress`; while a copy waits for a shared package it depends on, `progress.phase` is `queued` and `progress.reason` is `install.dependency_pending` (volatile, taken from the agent's queued report; absent otherwise; never an error, `error_code` stays empty) |
+| `/api/portal/storage-jobs/{job}/cancel` | POST | `gateway:use` + storage right on the job's server (a copy: the source's storage manager, or `authorizeServer` on the target) | Cancel a queued or running job; `204`, `409 storage.job_finished`, `409 storage.package_busy` (a running extract runs to its end) |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` | GET | `gateway:use` + storage read gate | The copy targets of every AI server the caller manages (`native`, plus `wsl:<distro>` per WSL install root of an agent declaring `install_wsl_targets`) with whether the package can be copied onto each: `{"data":[{server_id, name, target, target_label, platform, platform_warning, eligible, reason?, fits?, free_bytes?, required_bytes?, distro_stopped?, keep?}]}`, `keep` marking an eligible target that holds the package only as a dependency or has a dependency job of it running, where the copy keeps it as an installed package ([Storage Servers §16.1](../cross-cutting/storage-servers.md#161-creating-copies)). `404`, `409 storage.package_not_ready`; judges the package only, not its dependencies |
+| `/api/portal/storage-servers/{id}/packages/{pkg}/copies` | POST | `gateway:use` + storage read gate, and `authorizeServer` per target | Queue a copy per target: body `{"targets":[{server_id, target}]}` (`target` `native`, also when empty, or `wsl:<distro>`) or the older `{"target_server_ids":[…]}` (native), 1 to 32 after collapsing repeats; answers `200 {"data":[{target_server_id, target, job?, error_code?}]}`. `400 storage.copy_invalid` (also both fields at once), `404`, `409 storage.package_not_ready` (also when a shared package it depends on is not ready: the whole request is refused), `409 storage.package_busy` (an extract works on the package; a dependency an extract works on is `storage.package_busy` in that target's result) |
 | `/api/portal/servers/{id}/storage-jobs` | GET | `gateway:use` + `authorizeServer` | The copy jobs onto an AI server, newest first, `{"data":[…]}`; `active=1` and `limit` as for the storage list; a job whose source catalog the caller cannot see is reduced; a finished scripted copy carries its `script_log` |
-| `/api/portal/servers/{id}/installed-packages` | GET | `gateway:use` + `authorizeServer` | The packages the AI server's agent reports as installed: `{supported, allow_installed_binaries, packages}`, each package with its `target` and, for a snapshot package, the display-only witness (`snapshot_digest`, `install_snapshot_digest`, `verification`, `state_changed`) ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion)) |
-| `/api/portal/servers/{id}/installed-packages/{installJobId}` | DELETE | `gateway:use` + `authorizeServer`; the agent must declare `runtime_installed_binaries` and `storage_target` | Delete an installed package through the agent's ledger; `202` with the running `delete_installed` job. `404 storage.installed_package_not_found`, `409 storage.installed_packages_unsupported` |
+| `/api/portal/servers/{id}/installed-packages` | GET | `gateway:use` + `authorizeServer` | The packages the AI server's agent reports as installed: `{supported, verify_supported, allow_installed_binaries, packages}`, each package with its `target`, its `delete_job?` and `verify_job?` and, for a snapshot package, the display-only witness (`snapshot_digest`, `install_snapshot_digest`, `verification`, `state_changed`), and the shared-package fields `shared`, `as_dependency` and `dependencies` ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion)) |
+| `/api/portal/servers/{id}/installed-packages/{installJobId}` | DELETE | `gateway:use` + `authorizeServer`; the agent must declare `runtime_installed_binaries` and `storage_target` | Delete an installed package through the agent's ledger; `202` with the running `delete_installed` job (a running verify of the package is cancelled). `404 storage.installed_package_not_found`, `409 storage.installed_packages_unsupported` |
+| `/api/portal/servers/{id}/installed-packages/{installJobId}/verify` | POST | `gateway:use` + `authorizeServer`; the agent must declare `runtime_installed_binaries`, `storage_target` and `installed_verify` | Re-hash every file of an installed package against the agent's install ledger (on demand, never automatic); `202` with the running `installed_verify` job, or the one already running. `404 storage.installed_package_not_found`, `409 storage.installed_packages_unsupported`, `409 storage.installed_verify_unsupported` ([Storage Servers §19.1](../cross-cutting/storage-servers.md#191-verifying-an-installed-package-on-demand)) |
 | `/api/portal/storage-servers/{id}/uploads` | POST | `gateway:use` + storage right | Start a chunked upload; `201 {job_id, package_id, chunk_bytes, files}` |
 | `/api/portal/storage-servers/{id}/uploads/{job}` | GET | `gateway:use` + storage right | The agent's upload status (`no-store`), relayed from the listener |
 | `/api/portal/storage-servers/{id}/uploads/{job}/files/{index}` | PUT | `gateway:use` + storage right | Relay one chunk (`?offset=N`, a `Content-Length` of at most 8 MiB) to the storage listener; `{received_bytes, complete}` |
 | `/api/portal/storage-servers/{id}/hf/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a Hugging Face repository; `201`, the listing |
 | `/api/portal/storage-servers/{id}/hf/listings/{rid}` | GET | `gateway:use` + storage right | Poll a listing (`no-store`); `410 storage.hf_listing_expired` once gone |
 | `/api/portal/storage-servers/{id}/hf/imports` | POST | `gateway:use` + storage right | Import chosen files of a ready listing as a model; `201`, the job |
+| `/api/portal/storage-servers/{id}/github/sources` | GET, POST | `gateway:use` + storage right | List the server's GitHub release sources (`{"data":[…]}`) or create one (`201`, the source) |
+| `/api/portal/storage-servers/{id}/github/sources/{sid}` | PUT, DELETE | `gateway:use` + storage right | Change a source's mode, interval, versions kept and tracked assets (`200`), or delete it (`204`) |
+| `/api/portal/storage-servers/{id}/github/listings` | POST | `gateway:use` + storage right | Ask the storage server to list a GitHub repository's releases; `201`, the listing |
+| `/api/portal/storage-servers/{id}/github/listings/{rid}` | GET | `gateway:use` + storage right | Poll a GitHub listing (`no-store`); `410 storage.github_listing_expired` once gone |
+| `/api/portal/storage-servers/{id}/github/imports` | POST | `gateway:use` + storage right | Import chosen assets of one release of a ready listing as binary packages; `201`, `{"data":[jobs]}` |
 | `/api/portal/mirror/types` | GET | `gateway:use` + mirror read gate (system scope or a manager of a storage server) | The source types the storage servers report (the highest `adapter_version` per type): `{"data":[{type, adapter_version, tool, config_fields, target_fields, presets, primary?, unverified?, own_port?}]}` (today `pypi`, `huggingface`, `files`, `apt`, `oci`, `npm`, `maven`, `conda`); `primary` marks a type whose profile sources need exactly one primary, `unverified` a type that may store files without a published hash (only `files`), `own_port` a type whose profile sources get a gateway-assigned `port_offset` and a forwarder port of their own on the AI servers (only `oci`); a pypi descriptor of adapter version 1 reads as `primary` ([Storage Mirror §3.2](../cross-cutting/storage-mirror.md#32-source-types-and-the-pypi-adapter)) **Gating:** the mirror routes (`/api/portal/mirror/...`, `.../storage-servers/{id}/mirror...`, `.../servers/{id}/mirror...`) answer `409 storage.module_disabled` while storage is off and `409 mirror.module_disabled` while the mirror is off. |
 | `/api/portal/mirror/sources` | GET, POST | GET: mirror read gate; POST: `gateway:use`, system scope in the service | List the sources `{"data":[…]}` with the servers serving each (only the servers the caller may view, [Storage Mirror §12](../cross-cutting/storage-mirror.md#12-rights-and-the-portal)); create one (`201`, the source DTO), validated against the reported type descriptor (an `apt` `base_url` must not hold a comma, since the setup command joins `NAME=URL` pairs with commas); a redirect host is a bare host name or `*.<domain>` with a domain of at least two labels. The body's `sync` flag turns on sync between the storage servers serving the source ([Storage Mirror §3.14](../cross-cutting/storage-mirror.md#314-sync-between-storage-servers)) |
 | `/api/portal/mirror/sources/{id}` | PUT, DELETE | `gateway:use`, system scope in the service | Replace a source (`200`; the profiles holding it are checked again: `400 mirror.profile_conflict` naming the profile when one would break a profile rule, or when the type changes between one with `own_port` and one without; the profiles' port offsets are written after the source, so a failure there is a partial write whose documents are still published); delete it (`204`; `409 mirror.source_in_use` while a profile or storage server uses it). The body's `sync` flag turns sync between the storage servers serving the source on or off ([Storage Mirror §3.14](../cross-cutting/storage-mirror.md#314-sync-between-storage-servers)); a change republishes every mirror server's document |
@@ -2152,22 +2162,48 @@ one, is `404 server.not_found`; a viewer of a server (read gate only) who calls 
 gets `403 storage.manage_forbidden`
 ([Storage Servers §2](../cross-cutting/storage-servers.md#2-rights)). An error not named below is
 `500` with the route's default code (`storage.catalog_failed`, `storage.job_failed`,
-`storage.upload_failed`, `storage.hf_failed` or, for the copy routes, `storage.copy_failed`).
+`storage.upload_failed`, `storage.hf_failed`, `storage.github_failed` or, for the copy routes, `storage.copy_failed`).
 
 | Status | Code | When |
 |---|---|---|
 | 400 | `storage.upload_invalid` | The upload request fails validation (the message names the field) |
-| 400 | `storage.version_not_allowed` | A model package carries a version |
+| 400 | `storage.variant_requires_version` | A model package carries a variant but no version |
+| 400 | `storage.invalid_platform` | A binary's platform is none of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` |
 | 400 | `storage.hf_invalid_repo` | Repository or revision outside Hugging Face's alphabet |
-| 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, paths) |
+| 400 | `storage.hf_import_invalid` | The import request fails validation (category, name, version, variant, paths) |
 | 400 | `storage.invalid_limit` | `limit` is not a non-negative integer |
+| 400 | `storage.github_source_invalid` | A GitHub source or listing request fails validation (the message names the field): a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry, more than 64 sources per server |
+| 400 | `storage.github_import_invalid` | A GitHub import fails validation (the message names the field: tag, assets, coordinates, a duplicate package key, a dependency on an asset of the request) |
+| 404 | `storage.github_source_not_found` | No such GitHub source of the server |
+| 409 | `storage.github_source_exists` | The server already has a source for the repository |
+| 409 | `storage.github_listing_not_ready` | The GitHub listing is still pending or has failed |
+| 410 | `storage.github_listing_expired` | The GitHub listing is unknown, another server's or past its 10-minute cache |
+| 429 | `storage.github_listing_limit` | Too many pending or cached GitHub listings |
+| job error | `github.result_mismatch`, `storage.invalid_dependency`, `storage.agent_too_old` | A GitHub import's done report does not match the asset; a shared package it depends on could not be imported or is no valid dependency when it starts; the agent withdrew `storage_github` (gateway; not HTTP statuses; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
 | 403 | `storage.manage_forbidden` | A viewer attempts a manage action |
 | 404 | `storage.package_not_found`, `storage.upload_not_found` | No such package, or an upload job that does not exist, is not an upload or belongs to another server |
 | 408 | `storage.chunk_incomplete` | The chunk body stopped arriving (per-read deadline of 60 s) |
 | 409 | `storage.module_disabled` | The storage module is off (system setting `storage_enabled`), or its switch cannot be read: every route of this section, the installed-packages and storage-jobs routes, the resource-group storage provisions and the mirror routes below answer it, and so does adding the `storage` role to a server or creating one with it. The agent-facing routes do not |
 | 409 | `storage.module_in_use` | `PUT /api/system/settings` switching storage off while a storage job is queued or running |
-| 409 | `storage.package_exists` | A package of that key exists and is not `failed` |
-| 409 | `storage.package_busy` | The package is being changed (a queued or running job, or `deleting`) |
+| 409 | `storage.agent_too_old` | A GitHub source create, listing or import needs `storage_github`; an upload, Hugging Face or GitHub import needs `storage_versions` (a variant, a model with an explicit version, a binary with a platform) and the storage server's agent does not declare it; an extract needs `storage_content_store` (and, for a versioned new shared package, `storage_versions`) |
+| 409 | `storage.package_exists` | A package of that key exists and is not `failed` (or is `failed` with its files possibly still on disk), or a binary of another key records the same archive path |
+| job error | `archive.platform_conflict` | An upload's descriptor platform makes its key equal to another package's: the job fails and the package is removed from the storage server (not an HTTP status) |
+| job error | `install.dependency_missing`, `install.dependencies_unsupported` | A copy's shared dependency is not installed and no copy of the document installs it, or it was deleted while the copy ran; a shared package or a dependant onto a WSL target, which the gateway already refuses. `install.dependency_pending` is no error: it is the `error_code` of a `queued` copy report while a dependency is not installed yet (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |
+| runtime status | `runtime.dependency_mismatch` | The `last_error.code` of a `not_permitted` runtime row: a shared package the started binary's package depends on is not installed, is being deleted, or failed its re-verification at start (the message names the failure class, never a path; not an HTTP status; [Storage Servers §18](../cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in)) |
+| job error | `install.target_nested` | An install's final path on the AI server lies inside, or would contain, another recorded package's directory: the job fails and nothing is written (not an HTTP status; [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) |
+| job error | `storage.target_nested` | An upload's or import's model directory lies inside, or would contain, another catalogued model's directory on the storage server: the job fails and nothing is written (not an HTTP status) |
+| 409 | `storage.package_in_use` | `DELETE` of a shared package other packages still depend on |
+| 409 | `storage.installed_verify_unsupported` | A verify of an installed package for an agent that supports installed packages but does not declare `installed_verify` |
+| job error | `install.verify_mismatch`, `install.package_not_installed` | An `installed_verify` job: a recorded file of the installed package is missing or differs from the agent's install ledger, the package holds an unlisted file, or a file has a hard link the agent did not make, the job's `error_message` being the recorded path concerned relative to the package root (empty for an unlisted file, a package directory that is not a real directory and a package in a WSL distro, never an absolute path); the ledger records no such package any more (not HTTP statuses; [Storage Servers §19.1](../cross-cutting/storage-servers.md#191-verifying-an-installed-package-on-demand)) |
+| 400 | `storage.compare_invalid` | A compare of fewer than two or more than 16 packages, with a duplicate, an unknown package, one of another server, of mixed kinds, or not ready |
+| 400 | `storage.extract_invalid` | An extract that names not exactly one target, too few or too many packages or files (2 to 16 packages for a new shared package, 1 to 16 into an existing one), an unknown package (another server's included), a file not common to all packages, a binary's descriptor, a package left without a content of its own or without an entry point, install script or library directory its descriptor names, extracted libraries in more than 16 directories or below the archive root without a platform, bad coordinates for a new shared package, or an existing target that does not hold every file or whose files the storage server's newest inventory reports short |
+| job error | `extract.failed`, `extract.files_missing`, `extract.no_space`, `extract.result_invalid` | An extract failed on the storage agent and was undone; a package holds only some of the files; not enough (or unknown) free space to repack; the done report does not match the job (gateway). Not HTTP statuses ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)) |
+| job and listing error | `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | A GitHub listing or release-asset download of the storage agent failed: an invalid repository or import field; a request or redirect outside the four allowed GitHub hosts (never sent); no such repository, release or asset; the token is invalid or has no access; GitHub's rate limit (the listing carries `rate_limit_reset`, a download waits until then instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects (not HTTP statuses; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
+| job error | `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | A GitHub import of an asset without a SHA-256 digest (refused before any request); the bytes do not hash to GitHub's digest; the body is longer or shorter than the asset's size; the storage volume is full; staging could not be written (not HTTP statuses) |
+| job error | `copy.dependency_failed`, `job.snapshot_invalid` | The copy job of a dependency failed or was cancelled (or is gone), so the dependant's queued copy fails with it; a job whose package snapshot cannot be read is failed instead of delivered (gateway; not HTTP statuses; [Storage Servers §16.1](../cross-cutting/storage-servers.md#161-creating-copies)) |
+| source error | `storage.retention_blocked` | A GitHub source's `error` (with `state` `retention_blocked`): its automatic retention deletes nothing while an AI server that may hold installed packages has an unknown, stale or unsupported installed-package inventory (not an HTTP status; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)) |
+| 400 | `storage.invalid_dependency` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies |
+| 409 | `storage.package_busy` | The package is being changed (a queued or running job, or `deleting`, or a late extract result may still change it) |
 | 409 | `storage.job_finished` | The job is already finished |
 | 409 | `storage.dir_not_configured` | The storage role is not effective, or has no directory for the kind |
 | 409 | `storage.space_unknown`, `storage.space_insufficient` | No recent disk sample names the directory, or the files plus the margin do not fit |
@@ -2195,15 +2231,18 @@ the shape of a code (at most 64 bytes of lowercase letters, digits, `.` and `_`)
 Bodies:
 
 - **Catalog** `GET .../packages`: `{packages:[{id, kind, category, name, version,
-  archive_format, source, hf_repo, hf_revision, state, error, size_bytes, unpacked_bytes,
+  variant, archive_format, source, hf_repo, hf_revision, gh_repo, gh_tag, gh_published_at,
+  exclude_from_cleanup, state, error, size_bytes, unpacked_bytes,
   files:[{rel_path, size_bytes, sha256}], entry_count, platform, install_script, entrypoints,
   network, created_at}], can_manage, status:
   {effective, declared, binaries_dir, models_dir, listening, tls, hf_token_configured,
-  listen_port, max_concurrent_transfers, max_transfer_mbps}}`. `hf_token_configured` is
-  `false` for a viewer. `platform`, `install_script` (whether the archive's `op-package.json`
+  listen_port, max_concurrent_transfers, max_transfer_mbps, versions, shared_packages, github}}`. `hf_token_configured` is
+  `false` for a viewer; `versions` is whether the agent declares `storage_versions` (the portal hides
+  version, variant and platform fields for a server where it is `false`); `shared_packages` is whether it declares `storage_shared_packages` (the portal hides the shared option and the dependency editor when it is `false`). `github` is whether it declares `storage_github` (GitHub sources, listings and imports; [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)). `platform` is the package row's (the descriptor's once a binary is
+  ready, else the requested one); `install_script` (whether the archive's `op-package.json`
   names a script), `entrypoints` (always an array) and `network` come from the package's
-  descriptor; a legacy binary and every model have `platform` `""`, `install_script` and
-  `network` `false` and no entry points ([Storage Servers §7](../cross-cutting/storage-servers.md#7-the-storage-catalog)).
+  descriptor; a legacy binary and every model have `install_script` and
+  `network` `false` and no entry points, a model and a binary of unknown platform `platform` `""` ([Storage Servers §7](../cross-cutting/storage-servers.md#7-the-storage-catalog)).
 - **Job** (`DELETE` answer, `jobs`, `hf/imports`): `{id, kind, state, initiated_by,
   initiated_by_name, source_server_id, target_server_id, package_id, error_code,
   error_message, package, bytes_total, created_at, started_at, finished_at, install_target?,
@@ -2211,28 +2250,33 @@ Bodies:
   `script_log` the bounded output tail of a scripted copy's finished run, shown only to a caller
   who manages the target server (`authorizeServer`), never live,
   `progress` being `{phase, bytes_done, bytes_total, rate_bps, eta_seconds, current_file?,
-  updated_at}` and `package` the snapshot of the package at job creation.
+  updated_at, reset_at?}` (`reset_at` while a GitHub import waits for a rate-limit reset) and
+  `package` the snapshot of the package at job creation.
 - **Copy** `POST .../copies`: request `{targets:[{server_id, target}]}` or the older
   `{target_server_ids}`; each result is `{target_server_id, target, job?, error_code?}`, the `job`
   being a queued job (above) or `error_code` one of `copy.target_not_configured`,
-  `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`,
+  `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`,
   `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`,
-  `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`,
-  `copy.space_insufficient`, `server.not_found`, `storage.package_not_ready` or
+  `copy.collision`, `copy.installed_earlier`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`,
+  `copy.space_insufficient`, `copy.dependencies_unsupported`, `server.not_found`, `storage.package_not_ready` or
   `storage.copy_failed` (verdict order and meaning:
   [Storage Servers §16.1](../cross-cutting/storage-servers.md#161-creating-copies)). `GET
   .../copy-targets` carries the same codes as `reason`. A repeated target is collapsed into its
   first occurrence, not refused.
-  `copy.already_present` (same kind, category, name, version and digest installed) and
-  `copy.collision` (same coordinates, another digest) are judged only for a target whose agent
+  `copy.already_present` (same kind, category, name, version and digest installed, unless held
+  only as a shared dependency: then the target is eligible with `keep`) and
+  `copy.collision` (same coordinates, another digest) and `copy.installed_earlier` (the other digest is
+  one this catalog package had earlier) are judged only for a target whose agent
   declares `runtime_installed_binaries` and `storage_target`, on the same target; neither creates a job. A copy job's `package` snapshot of a binary also holds its archive `entries` and
   `unpacked_bytes`, and a script package's `install_script: true`; the reduced job of a caller who cannot see the source keeps only
   `package.{kind, category, name, version}` and a blank `source_server_id`, `package_id` and `error_message`
   ([Storage Servers §16.5](../cross-cutting/storage-servers.md#165-outcomes-cancel-and-progress)).
 - **Installed packages** `GET /api/portal/servers/{id}/installed-packages`: `{supported,
-  allow_installed_binaries, packages:[{install_job_id, package_id, kind, category, name,
+  verify_supported, allow_installed_binaries, packages:[{install_job_id, package_id, kind, category, name,
   version, digest, path, files, bytes, installed_at, target, snapshot_digest,
-  install_snapshot_digest, state_changed, verification?, delete_job?}]}`; `supported` is whether the
+  install_snapshot_digest, state_changed, installed_earlier, verification?, delete_job?, verify_job?, shared, as_dependency,
+  dependencies}]}` (`dependencies` always an array of `{kind, category, name, version, variant,
+  digest}`); `supported` is whether the
   agent declares `runtime_installed_binaries` and `storage_target`, `allow_installed_binaries`
   the agent-local opt-in as the agent reports it (display only), `path` the absolute installed
   path, `target` `native` or `wsl:<distro>`, `delete_job` (the job shape above) the running delete or else the newest failed or
@@ -2241,16 +2285,45 @@ Bodies:
   `install_snapshot_digest` the one the install job recorded (looked up only for a row with a
   witness), `verification` `{state: ok|failed, class?, at}` the agent's last re-verification
   (`at` since when that result holds), and `state_changed` true when it failed or both digests are
-  set and differ ([Storage Servers §20.5](../cross-cutting/storage-servers.md#205-re-verification-and-the-gateway-witness)). The `DELETE` answers a `delete_installed` job: no `source_server_id` or
+  set and differ ([Storage Servers §20.5](../cross-cutting/storage-servers.md#205-re-verification-and-the-gateway-witness)). `installed_earlier` is true when the row's digest is an earlier content of its catalog package ([Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)). The `DELETE` answers a `delete_installed` job: no `source_server_id` or
   `package_id`, the server as `target_server_id`, `package` holding kind, category, name, version
-  and `install_job_id`; its failure codes include `install.package_in_use` and
+  and `install_job_id`; its failure codes include `install.package_in_use` (also: another
+  installed package depends on the shared package) and
   `install.ledger_unavailable`, and for a snapshot package `install.package_changed`.
+  `verify_supported` is whether the agent also declares `installed_verify`; `verify_job` is the
+  running verify of the package or else its newest one, whatever its outcome. `POST
+  .../installed-packages/{installJobId}/verify` answers an `installed_verify` job of the same
+  shape as the delete's; it ends `done` (the package passes what a start checks, every model
+  hashed), `cancelled` (also when a delete of the package is created, which cancels its running
+  verify), or `failed` with `install.verify_mismatch` (its `error_message` the mismatching
+  recorded path relative to the package root, empty for an unlisted file and for a package in a
+  WSL distro), `install.package_not_installed`, `install.ledger_unavailable`,
+  `install.wsl_helper_unavailable` or `install.wsl_target_unknown`, or a sweeper code.
 - **Upload** `POST .../uploads`: request `{kind, category, name, version, archive_format,
   files:[{rel_path, size, expected_sha256}]}`.
 - **Listing** `POST`/`GET .../hf/listings`: request `{repo, revision}`; answer
   `{request_id, state, repo, revision, commit, error_code, files:[{path, size, lfs,
-  importable}], truncated}`. **Import** request `{request_id, category, name, paths}`
-  (body at most 4 MiB).
+  importable}], truncated}`. **Import** request `{request_id, category, name, version, variant, paths, shared?}` (`shared` makes the model a shared package, [Storage Servers §7.1](../cross-cutting/storage-servers.md#71-shared-packages))
+  (body at most 4 MiB). `version` is optional and defaults to the first 12 hex characters of the
+  resolved commit; `variant` is optional and needs a version (the default counts).
+- **GitHub source** `GET`/`POST .../github/sources`, `PUT .../github/sources/{sid}`: request
+  `{repo, mode, check_interval_seconds, keep_versions, tracked:[{pattern, name, variant, platform,
+  shared}]}` (`repo` on create only; zero values and an empty mode take the defaults 21600, 3,
+  `manual`; a tracked entry needs a `complete` guess with `{build}` in place of the build); answer
+  `{id, repo, mode, check_interval_seconds, keep_versions, tracked, state, error, available_tag,
+  last_checked_at, created_at}`, where `state` is empty, `rate_limited`, `error` or
+  `retention_blocked`, `error` the failed check's code (or `storage.retention_blocked` while an
+  `auto` source's retention waits for the AI servers' installed-package inventories) and
+  `available_tag` the newest new release of a `notify` source (all set by the scheduled check and
+  its retention, and cleared when the source is switched to `manual`; leaving `auto` clears
+  `retention_blocked`,
+  [Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)).
+- **GitHub listing** `POST`/`GET .../github/listings`: request `{repo}`; answer `{request_id, state,
+  repo, error_code, rate_limit_reset, truncated, releases:[{tag, published_at, prerelease,
+  assets_truncated, assets:[{id, name, size, sha256, importable, guess:{name, version, variant,
+  platform, shared, complete}, suggested_dependencies:[{asset_id?, shared_id?}]}]}]}`. **Import**
+  request `{request_id, tag, assets:[{asset_id, name, version, variant, platform, shared,
+  depends_on_asset_ids, depends_on_shared_ids}]}`.
 
 [Storage Servers §7-12 and §16](../cross-cutting/storage-servers.md#7-the-storage-catalog) describe what
 each route does.
@@ -2369,7 +2442,7 @@ Session-or-bearer, scope **`system`** (role `system_admin` + step-up elevation) 
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport). Among its optional blocks, `installed_packages` (agent feature `runtime_installed_binaries`) is a delta of the agent's install ledger like `binaries`: absent is unchanged, `[]` is none, each entry `{job_id, package_id, kind, category?, name, version?, digest, path, files, bytes, installed_at, target?, snapshot_digest?, verification?}`; the `install` block carries `allow_installed_binaries`, `platform`, `allow_scripts` and `targets` (agent 0.29.0: `[{target, platform, helper?, last_status?, allow_scripts?, total_bytes?, free_bytes?}]`, native first) ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion), [§20](../cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) |
+| `/api/agent/v1/telemetry` | POST | Ingest one telemetry sample (POST transport). Among its optional blocks, `installed_packages` (agent feature `runtime_installed_binaries`) is a delta of the agent's install ledger like `binaries`: absent is unchanged, `[]` is none, each entry `{job_id, package_id, kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target?, snapshot_digest?, verification?, shared?, as_dependency?, dependencies?}` (`dependencies` `[{kind, category, name, version, variant, digest}]`, agent 0.34.0); the `install` block carries `allow_installed_binaries`, `platform`, `allow_scripts` and `targets` (agent 0.29.0: `[{target, platform, helper?, last_status?, allow_scripts?, total_bytes?, free_bytes?}]`, native first) ([Storage Servers §19](../cross-cutting/storage-servers.md#19-installed-packages-and-their-deletion), [§20](../cross-cutting/storage-servers.md#20-install-packages-descriptor-scripts-and-snapshots)) |
 | `/api/agent/v1/stream` | GET (WebSocket upgrade) | Persistent telemetry stream (WebSocket transport) + server-pushed doorbells (e.g. certificate updates) |
 | `/api/agent/v1/system-report` | POST | Ingest the static hardware inventory report (per GPU `vendor`, `vram_measurable`, `vulkan_ordinal`, and `vulkan_device_count` and `gpu_legacy_vendor`, from an agent with `gpu_vendor_identity`; a report that carries vendors also drives the legacy-vendor backfill (every report rewrites the empty-vendor rows present at that moment), which uses the agent's `gpu_legacy_vendor` as is and, without it, never moves the stored vendor down the NVIDIA, AMD, Apple order, [GPU vendors](#gpu-vendors-on-gpu-rows)) |
 | `/api/agent/v1/certificate` | GET | Fetch the agent's current mesh leaf certificate (cert modes `files`/`proxy`) |
@@ -2660,12 +2733,20 @@ body. The server comes only from the agent token. The body is `{"etag":"…","st
 `storage` is absent for a server without the `storage` role and otherwise holds the arrays
 `uploads` (`{job_id, secret_sha256, package, expected_sha256?}`), `hf_lists` (`{request_id,
 repo, revision}`), `hf_imports` (`{job_id, package, repo, commit, files}`), `deletes`
-(`{job_id, package_id}`) and `grants` (`{job_id, package_id, files, requester_addrs,
-secret_sha256, expires_at}`). A server that declared `storage_target` also gets
+(`{job_id, package_id}`), `grants` (`{job_id, package_id, files, requester_addrs,
+secret_sha256, expires_at}`) and, only when not empty, `extracts` (`{job_id, shared, existing?,
+packages, files}`) and `extract_acks` (the finished extracts whose outcome the gateway settled,
+which the agent stops reporting; [Storage Servers §7.2](../cross-cutting/storage-servers.md#72-compare-and-extract)), `github_lists` (`{id, repo}`) and
+`github_imports` (`{job_id, package_id, repo, tag, asset_id, asset_name, size, sha256, name,
+version, variant?, platform?, shared?}`; both only to an agent declaring `storage_github`,
+[Storage Servers §11.1](../cross-cutting/storage-servers.md#111-github-releases)). A server that declared `storage_target` also gets
 `"target":{"copies":[{job_id, package, entries?, unpacked_bytes?, target?, source:{host, port, tls,
-server_name?}, secret, expires_at}], "deletes":[{job_id, install_job_id}]}` (the running
-`delete_installed` jobs of the server; both arrays always present); a `package` is `{id, kind, category, name, version,
-archive_format, files:[{rel_path, size, sha256?}]}` and a copy's `target` is
+server_name?}, secret, expires_at, dependencies?, as_dependency?}], "deletes":[{job_id, install_job_id}], "verifies":[{job_id, install_job_id}]}` (the running
+`delete_installed` and `installed_verify` jobs of the server; all three arrays always present); a `package` is `{id, kind, category, name, version,
+variant, platform, archive_format, files:[{rel_path, size, sha256?}], shared?}`, a copy's
+`dependencies` the shared packages its package depends on as `[{kind, category, name, version,
+variant, digest}]`, `as_dependency: true` marks a shared package's copy created only for a
+dependant (agent feature `storage_shared_packages`, [Storage Servers §16.4](../cross-cutting/storage-servers.md#164-the-target-pulls-verifies-and-installs)) and a copy's `target` is
 `wsl:<distro>` for a WSL copy (absent natively; sent only to an agent declaring
 `install_wsl_targets`). A copy past its pull is delivered from its last good derivation, or
 without a source, so it no longer needs one. A failed derivation is a static
@@ -2700,10 +2781,15 @@ in its document cache. A document carries at most 64 prefill runs, 256 fills and
 
 **`POST /api/agent/v1/transfer-report`** takes `{"jobs":[{job_id, phase, bytes_done,
 bytes_total, rate_bps, current_file?, error_code?, error_message?, result?}],
-"hf_lists":[{request_id, commit?, files?, truncated?, error_code?, error_message?}]}` (`phase`
+"hf_lists":[{request_id, commit?, files?, truncated?, error_code?, error_message?}],
+"github_lists":[{id, releases?:[{tag, published_at, prerelease?, assets:[{id, name, size,
+sha256?}], assets_truncated?}], truncated?, error_code?, error_message?, rate_limit_reset?}]}` (`phase`
 is `queued`, `transferring`, `verifying`, `extracting`, `installing`, `scripting` or the terminal
 `done`, `failed`, `cancelled`; a `result` is `{files, entries?, unpacked_bytes?, descriptor?,
-path?, snapshot_digest?}`; a job may carry `script_log`, the scripted copy's output tail, stored
+path?, snapshot_digest?, packages?}`, `packages` being an extract's `[{id, files, entries?,
+unpacked_bytes?, descriptor?}]`; an extract's outcome is reported until the document
+acknowledges it, and a late done result for an extract the gateway failed itself is settled when
+it matches the job; a job may carry `script_log`, the scripted copy's output tail, stored
 with the terminal outcome only and bounded on the gateway). It answers
 `200 {"accepted":true,"server_id":"<id>"}`, `400 agent.transfer_report_invalid` (undecodable,
 or more than 1024 jobs or 64 list results) and `500 agent.transfer_report_failed` (a store

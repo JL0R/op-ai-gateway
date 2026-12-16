@@ -2,14 +2,15 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // Package transfer carries the gateway's per-agent transfer document: the
-// desired state of upload sessions, Hugging Face list requests, Hugging Face
-// imports and package deletes, copy grants, a copy target's copies and
-// installed-package deletes, and the mirror (what a storage server serves,
-// and what an AI server's forwarder routes). It is delivered like
-// the runtime-config document -- a WebSocket push, an HTTP poll backstop and an
-// on-disk cache -- and the agent reports progress and results upward in a
-// Report. This package only moves the document and the report; the consumers
-// that act on it (the storage server first) implement Consumer.
+// desired state of upload sessions, Hugging Face and GitHub list requests,
+// Hugging Face and GitHub imports and package deletes, copy grants, a copy
+// target's copies and installed-package deletes, and the mirror (what a
+// storage server serves, and what an AI server's forwarder routes). It is
+// delivered like the runtime-config document -- a WebSocket push, an HTTP
+// poll backstop and an on-disk cache -- and the agent reports progress and
+// results upward in a Report. This package only moves the document and the
+// report; the consumers that act on it (the storage server first) implement
+// Consumer.
 //
 // The JSON names below are a contract with the gateway, which mirrors them
 // byte for byte. Error messages that travel in a report are short English
@@ -69,6 +70,40 @@ type StorageSection struct {
 	// Mirror is what this server's mirror serves and does; absent while the
 	// server serves no mirror source.
 	Mirror *MirrorServeSection `json:"mirror,omitempty"`
+	// Extracts move files common to several packages into a shared package
+	// (sent only to an agent declaring storage_content_store).
+	Extracts []Extract `json:"extracts,omitempty"`
+	// ExtractAcks are the extract jobs whose outcome the gateway settled:
+	// the agent stops reporting them (it keeps reporting a finished
+	// extract's outcome after its job left the document until then).
+	ExtractAcks []string `json:"extract_acks,omitempty"`
+	// GitHubLists ask for a repository's releases and GitHubImports download
+	// release assets as binary packages (both sent only to an agent
+	// declaring storage_github).
+	GitHubLists   []GitHubList   `json:"github_lists,omitempty"`
+	GitHubImports []GitHubImport `json:"github_imports,omitempty"`
+}
+
+// Extract asks the storage server to move the contents with the SHA-256 in
+// Files out of every package in Packages and into the shared package Shared:
+// model files are re-linked to their content-store blobs, archive entries are
+// repacked into new archives. Existing marks a shared package that already
+// holds every file (the originals only lose them); otherwise Shared is
+// created: a model's Files name each content's rel_path, size and SHA-256 in
+// it, a binary's single file names its archive's rel_path (its entries are
+// those of the first package's archive). LibraryDirs are the library
+// directories the gateway planned for a new binary shared package's
+// descriptor: every directory below the root that holds an extracted entry
+// of the first package (sorted, none for a model); the agent refuses the
+// extract before changing anything when its own differ. The job's result
+// lists every package it changed or created (JobResult.Packages).
+type Extract struct {
+	JobID       string      `json:"job_id"`
+	Shared      PackageSpec `json:"shared"`
+	Existing    bool        `json:"existing,omitempty"`
+	Packages    []string    `json:"packages"`
+	Files       []string    `json:"files"`
+	LibraryDirs []string    `json:"library_dirs,omitempty"`
 }
 
 // MirrorServeSection is a storage server's mirror: whether it may reach the
@@ -231,11 +266,14 @@ type CopyGrant struct {
 	ExpiresAt      time.Time  `json:"expires_at"`
 }
 
-// TargetSection is what a copy target has to pull and install, and which of
-// its installed packages it has to delete.
+// TargetSection is what a copy target has to pull and install, which of
+// its installed packages it has to delete, and which it has to verify.
 type TargetSection struct {
 	Copies  []CopyJob         `json:"copies"`
 	Deletes []InstalledDelete `json:"deletes"`
+	// Verifies are on-demand content checks of installed packages (only
+	// for an agent declaring installed_verify).
+	Verifies []InstalledVerify `json:"verifies"`
 }
 
 // InstalledDelete asks a copy target to delete the package it installed
@@ -243,6 +281,15 @@ type TargetSection struct {
 // directories its install ledger lists for that job, never while a runtime
 // instance runs one of its binaries.
 type InstalledDelete struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
+}
+
+// InstalledVerify asks a copy target to re-hash every file of the package it
+// installed through the copy job InstallJobID against its install ledger and
+// report done, or failed install.verify_mismatch naming the first
+// mismatching path relative to the package root.
+type InstalledVerify struct {
 	JobID        string `json:"job_id"`
 	InstallJobID string `json:"install_job_id"`
 }
@@ -263,6 +310,26 @@ type CopyJob struct {
 	// Target is where the package is installed: "" or "native" on this
 	// host, "wsl:<distro>" in one of its WSL install roots.
 	Target string `json:"target,omitempty"`
+	// Dependencies are the shared packages the package depends on, by key
+	// and digest (package ids are per storage server): the target admits
+	// the copy only once it holds a committed shared install with equal
+	// coordinates and digest for each.
+	Dependencies []DependencyRef `json:"dependencies,omitempty"`
+	// AsDependency marks the copy of a shared package the gateway created
+	// only because a dependant needs it: the target removes such a package
+	// again once its last dependant is deleted.
+	AsDependency bool `json:"as_dependency,omitempty"`
+}
+
+// DependencyRef names a shared package by its key and its package digest
+// (pkgfmt.PackageDigest over the package's manifest files).
+type DependencyRef struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // SourceEndpoint is where the storage server's listener is reached.
@@ -281,8 +348,13 @@ type PackageSpec struct {
 	Category      string     `json:"category"`
 	Name          string     `json:"name"`
 	Version       string     `json:"version"`
+	Variant       string     `json:"variant"`
+	Platform      string     `json:"platform"`
 	ArchiveFormat string     `json:"archive_format"`
 	Files         []FileSpec `json:"files"`
+	// Shared marks a shared package: a copy target installs it below the
+	// .shared directory of its install directory.
+	Shared bool `json:"shared,omitempty"`
 }
 
 // FileSpec is one file of a package. SHA256 is empty until it is known.
@@ -326,6 +398,35 @@ type HFFileSpec struct {
 	BlobID    string `json:"blob_id,omitempty"`
 }
 
+// GitHubList asks the storage server to list the releases of the GitHub
+// repository Repo ("owner/name"); ID keys the request and its result.
+type GitHubList struct {
+	ID   string `json:"id"`
+	Repo string `json:"repo"`
+}
+
+// GitHubImport is one GitHub release asset download: the asset (by id, with
+// its name, size and GitHub's SHA-256 digest from the listing) becomes the
+// binary package PackageID at name/version/variant/platform; its archive
+// format follows from the asset name (.zip or .tar.gz). Shared marks a
+// shared package. An asset without a digest is refused. Tag is
+// informational (the asset is fetched by id and verified by digest).
+type GitHubImport struct {
+	JobID     string `json:"job_id"`
+	PackageID string `json:"package_id"`
+	Repo      string `json:"repo"`
+	Tag       string `json:"tag"`
+	AssetID   int64  `json:"asset_id"`
+	AssetName string `json:"asset_name"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Variant   string `json:"variant,omitempty"`
+	Platform  string `json:"platform,omitempty"`
+	Shared    bool   `json:"shared,omitempty"`
+}
+
 // PackageDelete asks the storage server to remove an installed package.
 type PackageDelete struct {
 	JobID     string `json:"job_id"`
@@ -336,9 +437,10 @@ type PackageDelete struct {
 // (a terminal outcome is repeated until the job leaves it) and the results of
 // Hugging Face list requests.
 type Report struct {
-	Jobs    []JobReport    `json:"jobs"`
-	HFLists []HFListResult `json:"hf_lists,omitempty"`
-	Mirror  *MirrorReport  `json:"mirror,omitempty"`
+	Jobs        []JobReport        `json:"jobs"`
+	HFLists     []HFListResult     `json:"hf_lists,omitempty"`
+	GitHubLists []GitHubListResult `json:"github_lists,omitempty"`
+	Mirror      *MirrorReport      `json:"mirror,omitempty"`
 }
 
 // MirrorReport is the mirror's upward state: prefill runs, fills and cache
@@ -578,6 +680,22 @@ type JobResult struct {
 	// SnapshotDigest is the digest over the sealed tree of a scripted
 	// install (the install ledger's snapshot of it).
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Packages are the packages an extract job changed or created, with
+	// their files as they are now.
+	Packages []PackageResult `json:"packages,omitempty"`
+}
+
+// PackageResult is one package of an extract job's result: its files and,
+// for a binary, its archive manifest (the marshalled []pkgfmt.Entry, carried
+// raw) and unpacked size.
+type PackageResult struct {
+	ID            string          `json:"id"`
+	Files         []FileSpec      `json:"files"`
+	Entries       json.RawMessage `json:"entries,omitempty"`
+	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
+	// Descriptor is a binary package's op-package.json after the extract
+	// (a new shared package's is the one the extract wrote).
+	Descriptor json.RawMessage `json:"descriptor,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.
@@ -588,6 +706,94 @@ type HFListResult struct {
 	Truncated    bool         `json:"truncated,omitempty"`
 	ErrorCode    string       `json:"error_code,omitempty"`
 	ErrorMessage string       `json:"error_message,omitempty"`
+}
+
+// GitHubListResult is the outcome of one GitHubList: the releases, newest
+// first by publication (drafts never appear), or an error. Truncated marks a
+// result cut to MaxGitHubListResultBytes (its oldest releases dropped).
+// RateLimitReset is when GitHub's rate limit resets, on a github.rate_limited
+// result when GitHub said.
+type GitHubListResult struct {
+	ID             string          `json:"id"`
+	Releases       []GitHubRelease `json:"releases,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
+	ErrorCode      string          `json:"error_code,omitempty"`
+	ErrorMessage   string          `json:"error_message,omitempty"`
+	RateLimitReset *time.Time      `json:"rate_limit_reset,omitempty"`
+}
+
+// GitHubRelease is one release of a listing; AssetsTruncated marks a release
+// with more assets than the agent lists.
+type GitHubRelease struct {
+	Tag             string        `json:"tag"`
+	PublishedAt     time.Time     `json:"published_at"`
+	Prerelease      bool          `json:"prerelease,omitempty"`
+	Assets          []GitHubAsset `json:"assets"`
+	AssetsTruncated bool          `json:"assets_truncated,omitempty"`
+}
+
+// GitHubAsset is one release asset. SHA256 is GitHub's digest of it, empty
+// when GitHub has none (such an asset cannot be imported).
+type GitHubAsset struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256,omitempty"`
+}
+
+// Bounds of GitHub listing results. A report travels as one frame of at
+// most gwapi.MaxWSFrameBytes (1 MiB): one result encodes within
+// MaxGitHubListResultBytes and the results of one report within
+// MaxGitHubListReportBytes (a result that does not fit waits for a later
+// report).
+const (
+	MaxGitHubListResultBytes = 128 << 10
+	MaxGitHubListReportBytes = 256 << 10
+)
+
+// BoundGitHubListResult cuts r to the longest leading run of releases (the
+// newest) whose result encodes within MaxGitHubListResultBytes, marking it
+// truncated. A result within the bound is returned unchanged.
+func BoundGitHubListResult(r GitHubListResult) GitHubListResult {
+	if EncodedLen(r) <= MaxGitHubListResultBytes {
+		return r
+	}
+	full := r.Releases
+	cut := func(n int) GitHubListResult {
+		c := r
+		c.Releases, c.Truncated = full[:n], true
+		return c
+	}
+	lo, hi := 0, len(full)-1 // the largest count that fits lies in [lo, hi]
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if EncodedLen(cut(mid)) <= MaxGitHubListResultBytes {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return cut(lo)
+}
+
+// BoundGitHubListReport keeps the GitHub list results of one report, in
+// order, within MaxGitHubListReportBytes encoded. A result that does not fit
+// is left out of this report and goes in a later one, once the results
+// before it left the document (a listing result is repeated until then);
+// the first result always goes (BoundGitHubListResult keeps it below the
+// bound).
+func BoundGitHubListReport(list []GitHubListResult) []GitHubListResult {
+	out := make([]GitHubListResult, 0, len(list))
+	left := MaxGitHubListReportBytes
+	for i, r := range list {
+		n := EncodedLen(r)
+		if i > 0 && n > left {
+			continue
+		}
+		left -= n
+		out = append(out, r)
+	}
+	return out
 }
 
 // Consumer acts on the document and reports what it did. Apply is called with
@@ -617,6 +823,7 @@ func parseDocument(raw []byte) (Document, error) {
 	if t := doc.Target; t != nil {
 		t.Copies = orEmpty(t.Copies)
 		t.Deletes = orEmpty(t.Deletes)
+		t.Verifies = orEmpty(t.Verifies)
 	}
 	if c := doc.Mirror; c != nil {
 		c.Sources = normalizeRouteSources(c.Sources)

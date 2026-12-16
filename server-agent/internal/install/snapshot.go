@@ -442,8 +442,19 @@ func verifyEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache,
 // verifyFileEntry is verifyEntry for a recorded regular file: the node must
 // still be a regular file with the recorded permission bits, size and
 // SHA-256. The hash comes from cache while it holds; otherwise, without
-// hash, the result is ErrVerificationCold.
+// hash, the result is ErrVerificationCold, with hash the file is hashed
+// (hashFile).
 func verifyFileEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hash bool) error {
+	var hashPath func(string) (string, int64, error)
+	if hash {
+		hashPath = hashFile
+	}
+	return verifyFileEntryWith(p, e, fi, cache, hashPath)
+}
+
+// verifyFileEntryWith is verifyFileEntry hashing a cache miss with hashPath
+// (nil: ErrVerificationCold).
+func verifyFileEntryWith(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCache, hashPath func(string) (string, int64, error)) error {
 	m := fi.Mode()
 	if !m.IsRegular() || uint32(m.Perm()) != e.Mode || fi.Size() != e.Size {
 		return ErrInstalledFileChanged
@@ -454,10 +465,10 @@ func verifyFileEntry(p string, e SnapshotEntry, fi os.FileInfo, cache fileHashCa
 		}
 		return nil
 	}
-	if !hash {
+	if hashPath == nil {
 		return ErrVerificationCold
 	}
-	sum, n, err := hashFile(p)
+	sum, n, err := hashPath(p)
 	if err != nil || n != e.Size {
 		return ErrInstalledFileChanged
 	}

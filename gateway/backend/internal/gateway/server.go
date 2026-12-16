@@ -949,6 +949,16 @@ type Server struct {
 	vendorRefreshMu    sync.Mutex
 	vendorRefreshLocks map[string]*sync.Mutex
 
+	// installedWrites serializes the installed-package inventory write of one
+	// AI server (replace, then note with the portal) and remembers the time of
+	// the newest one, so an older report (an HTTP sample racing a WebSocket
+	// frame, or the old connection during a reconnect) never lands behind a
+	// newer one (writeBackInstalledPackages). Guarded by installedWritesMu,
+	// lazily created like vendorRefreshLocks; one small entry per AI server
+	// that reported an inventory to this process.
+	installedWritesMu sync.Mutex
+	installedWrites   map[string]*installedWrite
+
 	// copilotExchangeFailed is the per-account negative cache of the last failed
 	// (non-terminal) Copilot token exchange: each key (the account id, or
 	// copilotProxyBackoffKey) maps to the end of its backoff window. Guarded by

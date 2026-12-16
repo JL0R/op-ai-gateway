@@ -6,7 +6,13 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -73,6 +79,38 @@ func TestIngestInstalledPackagesDelta(t *testing.T) {
 	}
 }
 
+// installedNoteRecorder records the inventory notes the ingest hands the
+// portal.
+type installedNoteRecorder struct {
+	portal.API
+	notes []string
+}
+
+func (r *installedNoteRecorder) NoteInstalledPackagesReported(serverID string, _ time.Time) {
+	r.notes = append(r.notes, serverID)
+}
+
+// TestIngestInstalledPackagesNotesPortal pins that a stored inventory, an
+// empty one included, is noted with the portal (retention trusts only a
+// fresh inventory), and that a sample without the field or with an
+// oversized list notes nothing.
+func TestIngestInstalledPackagesNotesPortal(t *testing.T) {
+	srv := NewTestServer()
+	rec := &installedNoteRecorder{API: srv.Portal}
+	srv.Portal = rec
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+installedEntry("sjb_a", "llama")+`]`)
+	ingestInstalledSample(t, srv, ``)
+	ingestInstalledSample(t, srv, `,"installed_packages":[]`)
+	list := make([]string, maxInstalledPackagesPerSample+1)
+	for i := range list {
+		list[i] = installedEntry("sjb_"+strconv.Itoa(i), "llama")
+	}
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join(list, ",")+`]`)
+	if got := strings.Join(rec.notes, ","); got != transfersServerID+","+transfersServerID {
+		t.Fatalf("notes = %q, want two for %s", got, transfersServerID)
+	}
+}
+
 func TestIngestInstalledPackagesDropsInvalidEntries(t *testing.T) {
 	srv := NewTestServer()
 	digest := strings.Repeat("ab", 32)
@@ -109,6 +147,9 @@ func TestIngestInstalledPackagesDropsInvalidEntries(t *testing.T) {
 		delete(m, "installed_at")
 	})
 	add(func(m map[string]any) { m["job_id"] = "sjb_big"; m["files"] = int64(1) << 40 })
+	// The reserved variant "_", and a model variant without a version.
+	add(func(m map[string]any) { m["job_id"] = "sjb_us"; m["version"] = "v1"; m["variant"] = "_" })
+	add(func(m map[string]any) { m["job_id"] = "sjb_nv"; m["variant"] = "q4" })
 	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join(list, ",")+`]`)
 	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_big,sjb_neg,sjb_ok,sjb_unc,sjb_win" {
 		t.Fatalf("kept = %s, want only the valid entries", got)
@@ -228,5 +269,219 @@ func TestIngestInstalledWitnessFields(t *testing.T) {
 				t.Fatalf("failed = %+v", r)
 			}
 		}
+	}
+}
+
+// TestIngestInstalledPackagesCarriesVariant pins that the agent's variant
+// reaches the inventory row and that an unsafe one drops the entry.
+func TestIngestInstalledPackagesCarriesVariant(t *testing.T) {
+	srv := NewTestServer()
+	ok := strings.Replace(installedEntry("sjb_v", "llama"), `"version":"b1"`, `"version":"b1","variant":"cuda-12.4"`, 1)
+	bad := strings.Replace(installedEntry("sjb_x", "llama"), `"version":"b1"`, `"version":"b1","variant":"../x"`, 1)
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+ok+`,`+bad+`]`)
+	rows, err := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
+	if err != nil || len(rows) != 1 || rows[0].InstallJobID != "sjb_v" || rows[0].Variant != "cuda-12.4" {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+}
+
+// TestIngestInstalledPackagesCarriesSharedFields: shared, as_dependency and
+// the dependencies by key and digest reach the store; an entry with a
+// malformed dependency reference (not a safe segment, a digest that is not
+// hex, an unknown kind) or more than 32 references is dropped, as is a
+// shared entry outside the native target.
+func TestIngestInstalledPackagesCarriesSharedFields(t *testing.T) {
+	srv := NewTestServer()
+	digest := strings.Repeat("ab", 32)
+	ref := func(name, d string) string {
+		return `{"kind":"binary","category":"","name":"` + name + `","version":"b1","variant":"cuda-12.4","digest":"` + d + `"}`
+	}
+	with := func(job, extra string) string {
+		e := installedEntry(job, "llama")
+		return strings.TrimSuffix(e, "}") + "," + extra + "}"
+	}
+	sh := with("sjb_sh", `"shared":true,"as_dependency":true`)
+	dep := with("sjb_dep", `"dependencies":[`+ref("cudart", digest)+`]`)
+	badSeg := with("sjb_b1", `"dependencies":[`+ref("../x", digest)+`]`)
+	badHex := with("sjb_b2", `"dependencies":[`+ref("cudart", "XYZ")+`]`)
+	badKind := with("sjb_b3", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"binary"`, `"tool"`, 1)+`]`)
+	many := make([]string, 33)
+	for i := range many {
+		many[i] = ref("c"+strings.Repeat("x", i), digest)
+	}
+	tooMany := with("sjb_b4", `"dependencies":[`+strings.Join(many, ",")+`]`)
+	wslShared := strings.Replace(with("sjb_b5", `"shared":true`), `"path":"/opt/bin/llama"`, `"path":"/opt/bin/llama","target":"wsl:Ubuntu"`, 1)
+	// The agent's ledger rules: a shared package has no dependencies, no
+	// reference twice, a binary reference has no category and a version, a
+	// model reference a category and a version under its variant, a variant
+	// is never the reserved "_".
+	sharedWithDeps := with("sjb_b6", `"shared":true,"dependencies":[`+ref("cudart", digest)+`]`)
+	dupRefs := with("sjb_b7", `"dependencies":[`+ref("cudart", digest)+","+ref("cudart", digest)+`]`)
+	binCategory := with("sjb_b8", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"category":""`, `"category":"chat"`, 1)+`]`)
+	binNoVersion := with("sjb_b9", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"version":"b1"`, `"version":""`, 1)+`]`)
+	reservedVariant := with("sjb_ba", `"dependencies":[`+strings.Replace(ref("cudart", digest), `"cuda-12.4"`, `"_"`, 1)+`]`)
+	model := func(category, version, variant string) string {
+		return `{"kind":"model","category":"` + category + `","name":"mmproj","version":"` + version + `","variant":"` + variant + `","digest":"` + digest + `"}`
+	}
+	modelNoCategory := with("sjb_bb", `"dependencies":[`+model("", "1", "")+`]`)
+	modelVariantNoVersion := with("sjb_bc", `"dependencies":[`+model("chat", "", "f16")+`]`)
+	modelDep := with("sjb_md", `"dependencies":[`+model("chat", "1", "f16")+`]`)
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+strings.Join([]string{
+		sh, dep, badSeg, badHex, badKind, tooMany, wslShared,
+		sharedWithDeps, dupRefs, binCategory, binNoVersion, reservedVariant, modelNoCategory, modelVariantNoVersion, modelDep,
+	}, ",")+`]`)
+	rows, err := srv.Routes.InstalledPackages(context.Background(), transfersServerID)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	by := map[string]int{}
+	for i, r := range rows {
+		by[r.InstallJobID] = i
+	}
+	if r := rows[by["sjb_sh"]]; !r.Shared || !r.AsDependency || r.Dependencies != nil {
+		t.Fatalf("shared row = %+v", r)
+	}
+	r := rows[by["sjb_dep"]]
+	if r.Shared || r.AsDependency || len(r.Dependencies) != 1 || r.Dependencies[0].Name != "cudart" ||
+		r.Dependencies[0].Variant != "cuda-12.4" || r.Dependencies[0].Digest != digest {
+		t.Fatalf("dependant row = %+v", r)
+	}
+}
+
+// installedTimeRecorder records the report times of the inventory notes.
+type installedTimeRecorder struct {
+	portal.API
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func (r *installedTimeRecorder) NoteInstalledPackagesReported(_ string, at time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.times = append(r.times, at)
+}
+
+func (r *installedTimeRecorder) noted() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.times)
+}
+
+// installedEntries is a reported list with one entry of job.
+func installedEntries(t *testing.T, job string) *[]agentInstalledPackage {
+	t.Helper()
+	var list []agentInstalledPackage
+	if err := json.Unmarshal([]byte(`[`+installedEntry(job, "llama")+`]`), &list); err != nil {
+		t.Fatal(err)
+	}
+	return &list
+}
+
+// TestInstalledPackagesOlderReportIgnored pins that a report taken before
+// the newest stored inventory neither replaces it nor is noted: older rows
+// behind a newer report time would let retention trust an inventory that
+// misses a package.
+func TestInstalledPackagesOlderReportIgnored(t *testing.T) {
+	srv := NewTestServer()
+	rec := &installedTimeRecorder{API: srv.Portal}
+	srv.Portal = rec
+	t1 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Second)
+	srv.writeBackInstalledPackages(context.Background(), transfersServerID, installedEntries(t, "sjb_new"), t2)
+	srv.writeBackInstalledPackages(context.Background(), transfersServerID, installedEntries(t, "sjb_old"), t1)
+	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_new" {
+		t.Fatalf("inventory after an older report = %s, want sjb_new", got)
+	}
+	if got := rec.noted(); !slices.Equal(got, []time.Time{t2}) {
+		t.Fatalf("notes = %v, want only %v", got, t2)
+	}
+	// An equal or newer report still replaces.
+	srv.writeBackInstalledPackages(context.Background(), transfersServerID, installedEntries(t, "sjb_same"), t2)
+	if got := strings.Join(installedJobIDs(t, srv), ","); got != "sjb_same" {
+		t.Fatalf("inventory after an equal report = %s, want sjb_same", got)
+	}
+}
+
+// blockingInstalledStore holds the first inventory replace until released.
+type blockingInstalledStore struct {
+	routing.Store
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingInstalledStore) ReplaceInstalledPackages(ctx context.Context, serverID string, pkgs []routing.InstalledPackage) error {
+	if b.calls.Add(1) == 1 {
+		close(b.entered)
+		<-b.release
+	}
+	return b.Store.ReplaceInstalledPackages(ctx, serverID, pkgs)
+}
+
+// TestInstalledPackagesWritesSerialized pins that two inventory writes of
+// one server do not interleave: the second waits while the first replaces
+// and notes, then an older one is dropped and a newer one lands, in both
+// orders.
+func TestInstalledPackagesWritesSerialized(t *testing.T) {
+	t1 := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Second)
+	for _, tc := range []struct {
+		name                string
+		first, second       time.Time
+		wantJob             string
+		wantNotes           []time.Time
+		firstJob, secondJob string
+	}{
+		{name: "newer first", first: t2, second: t1, firstJob: "sjb_new", secondJob: "sjb_old", wantJob: "sjb_new", wantNotes: []time.Time{t2}},
+		{name: "older first", first: t1, second: t2, firstJob: "sjb_old", secondJob: "sjb_new", wantJob: "sjb_new", wantNotes: []time.Time{t1, t2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewTestServer()
+			rec := &installedTimeRecorder{API: srv.Portal}
+			srv.Portal = rec
+			store := &blockingInstalledStore{Store: srv.Routes, entered: make(chan struct{}), release: make(chan struct{})}
+			srv.Routes = store
+			first, second := installedEntries(t, tc.firstJob), installedEntries(t, tc.secondJob)
+			var wg sync.WaitGroup
+			wg.Go(func() { srv.writeBackInstalledPackages(context.Background(), transfersServerID, first, tc.first) })
+			<-store.entered
+			wg.Go(func() { srv.writeBackInstalledPackages(context.Background(), transfersServerID, second, tc.second) })
+			time.Sleep(100 * time.Millisecond)
+			if n := store.calls.Load(); n != 1 {
+				close(store.release)
+				wg.Wait()
+				t.Fatalf("replaces while the first write held its replace = %d, want 1", n)
+			}
+			close(store.release)
+			wg.Wait()
+			if got := strings.Join(installedJobIDs(t, srv), ","); got != tc.wantJob {
+				t.Fatalf("inventory = %s, want %s", got, tc.wantJob)
+			}
+			if got := rec.noted(); !slices.Equal(got, tc.wantNotes) {
+				t.Fatalf("notes = %v, want %v", got, tc.wantNotes)
+			}
+		})
+	}
+}
+
+// TestInstalledPackagesOrderedByMonotonicReceipt pins that a sample's
+// inventory write is ordered and noted by a receive time that keeps its
+// monotonic reading: a wall-clock step on the gateway host must not drop
+// every later inventory as older, nor let the portal's retention marks
+// compare it by wall time.
+func TestInstalledPackagesOrderedByMonotonicReceipt(t *testing.T) {
+	srv := NewTestServer()
+	rec := &installedTimeRecorder{API: srv.Portal}
+	srv.Portal = rec
+	ingestInstalledSample(t, srv, `,"installed_packages":[`+installedEntry("sjb_a", "llama")+`]`)
+	got := rec.noted()
+	if len(got) != 1 || !strings.Contains(got[0].String(), " m=") {
+		t.Fatalf("noted receive times = %v, want one with a monotonic reading", got)
+	}
+	w := srv.lockInstalledWrite(transfersServerID)
+	at := w.at
+	w.mu.Unlock()
+	if !strings.Contains(at.String(), " m=") {
+		t.Fatalf("stored write time %v has no monotonic reading", at)
 	}
 }

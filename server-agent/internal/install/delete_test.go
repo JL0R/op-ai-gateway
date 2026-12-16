@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // snapshotDeleteEnv is a scripted install committed through the real
@@ -93,8 +94,8 @@ func TestDeleteSnapshotPackage(t *testing.T) {
 	if exists(s.final) {
 		t.Fatal("the package directory survived the delete")
 	}
-	if !exists(filepath.Join(s.e.bins, "llama.cpp")) {
-		t.Fatal("a directory above the package path was removed")
+	if exists(filepath.Join(s.e.bins, "llama.cpp")) || !exists(s.e.bins) {
+		t.Fatal("the empty parent must go, the install dir must stay")
 	}
 	if b, err := os.ReadFile(victim); err != nil || string(b) != "victim" {
 		t.Fatalf("a delete followed a link out of the package: %q %v", b, err)
@@ -451,5 +452,377 @@ func TestDeleteWSLPackageInUse(t *testing.T) {
 	}
 	if exists(p.final) {
 		t.Fatal("the package survived its delete")
+	}
+}
+
+// deleteReport applies one installed-package delete and waits for its
+// outcome (done or failed).
+func deleteReport(t *testing.T, in *Installer, id, installJob string) transfer.JobReport {
+	t.Helper()
+	in.Apply(deleteDoc(transfer.InstalledDelete{JobID: id, InstallJobID: installJob}))
+	var r transfer.JobReport
+	waitFor(t, id+" outcome", func() bool {
+		var ok bool
+		r, ok = jobReport(in, id)
+		return ok && (r.Phase == transfer.PhaseDone || r.Phase == transfer.PhaseFailed)
+	})
+	return r
+}
+
+// TestDeleteSharedWithDependantRefused: a shared package with an installed
+// dependant is not deleted (install.package_in_use, nothing touched, the
+// mark cleared); once the dependant is gone it is.
+func TestDeleteSharedWithDependantRefused(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+
+	if r := deleteReport(t, in, "del-1", "j-sh"); r.Phase != transfer.PhaseFailed || r.ErrorCode != CodePackageInUse {
+		t.Fatalf("delete of a needed shared package = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the refused delete touched the shared package")
+	}
+	if !led.DependenciesInstalled([]DependencyRef{refOf(sh)}) {
+		t.Fatal("the refused delete left the deleting mark")
+	}
+	if r := deleteReport(t, in, "del-2", "j-dep"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok {
+		t.Fatal("an explicitly installed shared package was removed with its dependant")
+	}
+	if r := deleteReport(t, in, "del-3", "j-sh"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("delete of the unneeded shared package = %+v", r)
+	}
+	if exists(filepath.Join(e.bins, ".shared")) || !exists(e.bins) {
+		t.Fatal("the shared package's parents were not pruned up to the install dir")
+	}
+}
+
+// TestLastDependantRemovesAutoInstalledShared: a shared package installed
+// only as a dependency goes with its last dependant (files, parents and
+// record); one still needed, or not referenced at all, stays.
+func TestLastDependantRemovesAutoInstalledShared(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	unrelated := binaryRecordAt(t, e, "j-un", ".shared", "cudart", "b2")
+	unrelated.AsDependency = true
+	a := binaryRecordAt(t, e, "j-a", "llama", "b1")
+	b := binaryRecordAt(t, e, "j-b", "llama", "b2")
+	a.Dependencies = []DependencyRef{refOf(sh)}
+	b.Dependencies = []DependencyRef{refOf(sh)}
+	for _, r := range []Record{sh, unrelated, a, b} {
+		must(t, led.Add(r))
+	}
+	in := ledgerInstaller(t, e, led, nil)
+
+	if r := deleteReport(t, in, "del-a", "j-a"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("first dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the shared package went while a dependant remains")
+	}
+	if r := deleteReport(t, in, "del-b", "j-b"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("last dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); ok || exists(filepath.Join(e.bins, ".shared", "cudart", "b1")) {
+		t.Fatal("the auto-installed shared package survived its last dependant")
+	}
+	if _, ok := led.Committed("j-un"); !ok || !exists(filepath.Join(unrelated.Path, "lib.so")) {
+		t.Fatal("an unreferenced shared package was removed")
+	}
+}
+
+// TestExplicitlyInstalledSharedSurvivesDependantDelete: a shared package
+// installed on its own stays after its last dependant is deleted; an
+// explicit copy of a package installed as a dependency adopts that install
+// (done, at its path) and clears the mark, so it stays too.
+func TestExplicitlyInstalledSharedSurvivesDependantDelete(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+	if r := deleteReport(t, in, "del-1", "j-dep"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the explicitly installed shared package was removed")
+	}
+
+	t.Run("an explicit copy clears the mark", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		archive := tarGz(t)
+		src.set("job-s1", archive)
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		in := ledgerInstaller(t, e, led, nil)
+		first := sharedCopy(t, srv, "job-s1", archive)
+		first.AsDependency = true
+		in.Apply(docOf(first))
+		r1 := waitPhase(t, in, "job-s1", transfer.PhaseDone)
+		explicit := sharedCopy(t, srv, "job-s2", archive)
+		in.Apply(docOf(first, explicit))
+		r2 := waitPhase(t, in, "job-s2", transfer.PhaseDone)
+		if r2.Result == nil || r2.Result.Path != r1.Result.Path || len(r2.Result.Files) != len(r1.Result.Files) {
+			t.Fatalf("explicit copy = %+v", r2.Result)
+		}
+		if rec, ok := led.Committed("job-s1"); !ok || rec.AsDependency {
+			t.Fatalf("the adopted install = %+v (%v)", rec, ok)
+		}
+		if _, ok := led.Committed("job-s2"); ok {
+			t.Fatal("the explicit copy recorded a second install")
+		}
+		rec, _ := led.Committed("job-s1")
+		dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(rec)}
+		must(t, led.Add(dep))
+		if r := deleteReport(t, in, "del-2", "j-dep"); r.Phase != transfer.PhaseDone {
+			t.Fatalf("dependant delete = %+v", r)
+		}
+		if _, ok := led.Committed("job-s1"); !ok {
+			t.Fatal("the explicitly wanted shared package was removed with its dependant")
+		}
+	})
+}
+
+// TestLiveDependantKeepsShared: a dependant copy that is admitted but not yet
+// recorded (here pulling) needs its shared package as much as an installed
+// one: deleting the last installed dependant does not auto-remove the
+// package, an explicit delete of it is refused install.package_in_use, and
+// the dependant then installs and records it as its dependency.
+func TestLiveDependantKeepsShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-d2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+
+	release := src.hold("job-d2")
+	d2 := binaryCopy(t, srv, "job-d2", archive)
+	r := refOf(sh)
+	d2.Dependencies = []transfer.DependencyRef{{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}}
+	in.Apply(docOf(d2))
+	waitPhase(t, in, "job-d2", transfer.PhaseTransferring)
+
+	withDelete := func(id, installJob string) transfer.JobReport {
+		t.Helper()
+		in.Apply(transfer.Document{ETag: "e", Target: &transfer.TargetSection{
+			Copies:  []transfer.CopyJob{d2},
+			Deletes: []transfer.InstalledDelete{{JobID: id, InstallJobID: installJob}},
+		}})
+		var rep transfer.JobReport
+		waitFor(t, id+" outcome", func() bool {
+			var ok bool
+			rep, ok = jobReport(in, id)
+			return ok && (rep.Phase == transfer.PhaseDone || rep.Phase == transfer.PhaseFailed)
+		})
+		return rep
+	}
+	if rep := withDelete("del-dep", "j-dep"); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("dependant delete = %+v", rep)
+	}
+	if _, ok := led.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the shared package was auto-removed while a dependant copy was pulling")
+	}
+	if rep := withDelete("del-sh", "j-sh"); rep.Phase != transfer.PhaseFailed || rep.ErrorCode != CodePackageInUse {
+		t.Fatalf("explicit delete of a package a live copy needs = %+v", rep)
+	}
+	release()
+	waitPhase(t, in, "job-d2", transfer.PhaseDone)
+	if rec, ok := led.Committed("job-d2"); !ok || len(rec.Dependencies) != 1 {
+		t.Fatalf("dependant record = %+v (%v)", rec, ok)
+	}
+}
+
+// TestDependantOfRemovedSharedFailsFast: a dependant whose shared package
+// is not installed (here auto-removed with its last dependant before the
+// gateway saw it go) and that no copy of the document installs fails at
+// once with install.dependency_missing, pulling nothing, instead of
+// waiting for a package nothing will install.
+func TestDependantOfRemovedSharedFailsFast(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-d2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(sh))
+	must(t, led.Add(dep))
+	in := ledgerInstaller(t, e, led, nil)
+	if r := deleteReport(t, in, "del-1", "j-dep"); r.Phase != transfer.PhaseDone {
+		t.Fatalf("last dependant delete = %+v", r)
+	}
+	if _, ok := led.Committed("j-sh"); ok {
+		t.Fatal("the auto-installed shared package survived its last dependant")
+	}
+	d2 := binaryCopy(t, srv, "job-d2", archive)
+	r := refOf(sh)
+	d2.Dependencies = []transfer.DependencyRef{{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}}
+	in.Apply(docOf(d2))
+	if rep := waitPhase(t, in, "job-d2", transfer.PhaseFailed); rep.ErrorCode != CodeDependencyMissing {
+		t.Fatalf("dependant of a removed shared package = %+v", rep)
+	}
+	if len(src.seenRanges()) != 0 {
+		t.Fatalf("the dependant pulled: %v", src.seenRanges())
+	}
+}
+
+// slowAdmitLedger is a Ledger whose Nested, asked for job, first runs
+// hold: it stretches that job's admission.
+type slowAdmitLedger struct {
+	*Ledger
+	job  string
+	hold func()
+}
+
+func (l *slowAdmitLedger) Nested(jobID, target, abs string) bool {
+	if jobID == l.job {
+		l.hold()
+	}
+	return l.Ledger.Nested(jobID, target, abs)
+}
+
+// TestSameDocumentDependantKeepsShared: a document that deletes the last
+// installed dependant of an auto-installed shared package and brings a new
+// dependant of it keeps the package, however long the new copy's admission
+// takes: the document's copies protect their dependencies from the moment
+// it is applied, before any delete runs. The new dependant then installs.
+func TestSameDocumentDependantKeepsShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-d2", archive)
+	e := newLedgerEnv(t)
+	base := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, base.Add(sh))
+	must(t, base.Add(dep))
+	led := &slowAdmitLedger{Ledger: base, job: "job-d2"}
+	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: led})
+	must(t, err)
+	t.Cleanup(in.Close)
+	// The admission of job-d2 waits until the delete of the last installed
+	// dependant has run to its end (record gone, install lock free).
+	led.hold = func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, ok := base.Committed("j-dep"); !ok {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		in.installMu.Lock()
+		in.installMu.Unlock() //nolint:staticcheck // waits for the delete's critical section
+	}
+	d2 := binaryCopy(t, srv, "job-d2", archive)
+	r := refOf(sh)
+	d2.Dependencies = []transfer.DependencyRef{{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}}
+	in.Apply(transfer.Document{ETag: "e", Target: &transfer.TargetSection{
+		Copies:  []transfer.CopyJob{d2},
+		Deletes: []transfer.InstalledDelete{{JobID: "del-1", InstallJobID: "j-dep"}},
+	}})
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	waitPhase(t, in, "job-d2", transfer.PhaseDone)
+	if _, ok := base.Committed("j-sh"); !ok || !exists(filepath.Join(sh.Path, "lib.so")) {
+		t.Fatal("the shared package was removed although a copy of the same document depends on it")
+	}
+	if rec, ok := base.Committed("job-d2"); !ok || len(rec.Dependencies) != 1 {
+		t.Fatalf("dependant record = %+v (%v)", rec, ok)
+	}
+}
+
+// TestRunningDependantReportsNoDependencyReason: a delete that marks a
+// shared package while a dependant of it is already pulling (the delete is
+// then refused: the copy needs the package) neither fails the dependant nor
+// gives its running report the queued-only install.dependency_pending
+// reason: only a dependant that has not started is refreshed.
+func TestRunningDependantReportsNoDependencyReason(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-d2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	must(t, led.Add(sh))
+	in := ledgerInstaller(t, e, led, nil)
+	release := src.hold("job-d2")
+	d2 := binaryCopy(t, srv, "job-d2", archive)
+	r := refOf(sh)
+	d2.Dependencies = []transfer.DependencyRef{{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}}
+	in.Apply(docOf(d2))
+	waitPhase(t, in, "job-d2", transfer.PhaseTransferring)
+	led.MarkDeleting("j-sh")
+	in.refreshDeps()
+	if rep, _ := jobReport(in, "job-d2"); rep.Phase != transfer.PhaseTransferring || rep.ErrorCode != "" {
+		t.Fatalf("running dependant while its shared package is marked = %+v", rep)
+	}
+	led.ClearDeleting("j-sh")
+	release()
+	waitPhase(t, in, "job-d2", transfer.PhaseDone)
+}
+
+// TestDocumentSharedCopyKeepsShared: a document that deletes the last
+// dependant of an as-dependency shared package and also carries a copy of
+// that package (the gateway's dependency job for a dependant it releases
+// next) keeps the package installed, whichever of the delete and the copy's
+// admission runs first: the copy is answered with the installed package,
+// which the dependant then finds.
+func TestDocumentSharedCopyKeepsShared(t *testing.T) {
+	src, srv := newFakeSource(t)
+	archive := tarGz(t)
+	src.set("job-s1", archive)
+	src.set("job-s2", archive)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := ledgerInstaller(t, e, led, nil)
+	first := sharedCopy(t, srv, "job-s1", archive)
+	first.AsDependency = true
+	in.Apply(docOf(first))
+	waitPhase(t, in, "job-s1", transfer.PhaseDone)
+	rec, _ := led.Committed("job-s1")
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(rec)}
+	must(t, led.Add(dep))
+
+	again := sharedCopy(t, srv, "job-s2", archive)
+	again.AsDependency = true
+	in.Apply(transfer.Document{ETag: "e2", Target: &transfer.TargetSection{
+		Copies:  []transfer.CopyJob{again},
+		Deletes: []transfer.InstalledDelete{{JobID: "del-1", InstallJobID: "j-dep"}},
+	}})
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	waitFor(t, "job-s2 outcome", func() bool {
+		rep, ok := jobReport(in, "job-s2")
+		return ok && (rep.Phase == transfer.PhaseDone || rep.Phase == transfer.PhaseFailed)
+	})
+	if rep, _ := jobReport(in, "job-s2"); rep.Phase != transfer.PhaseDone {
+		t.Fatalf("shared copy = %+v", rep)
+	}
+	if _, ok := led.Committed("job-s1"); !ok || !exists(filepath.Join(rec.Path, filepath.FromSlash(rec.Files[0].RelPath))) {
+		t.Fatal("the shared package was removed although the document carries a copy of it")
 	}
 }

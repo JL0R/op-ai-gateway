@@ -46,7 +46,13 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'upload.io_failed': 'errorStorageUploadIoFailed',
   'upload.unauthorized': 'errorStorageUploadUnauthorized',
   'storage.upload_invalid': 'errorStorageUploadInvalid',
-  'storage.version_not_allowed': 'errorStorageVersionNotAllowed',
+  'storage.variant_requires_version': 'errorStorageVariantRequiresVersion',
+  'storage.invalid_platform': 'errorStorageInvalidPlatform',
+  'storage.target_nested': 'errorStorageTargetNested',
+  'install.target_nested': 'errorInstallTargetNested',
+  'storage.agent_too_old': 'errorStorageAgentTooOld',
+  'copy.agent_too_old': 'errorCopyAgentTooOld',
+  'archive.platform_conflict': 'errorArchivePlatformConflict',
   'storage.dir_not_configured': 'errorStorageDirNotConfigured',
   'storage.space_unknown': 'errorStorageSpaceUnknown',
   'storage.space_insufficient': 'errorStorageSpaceInsufficient',
@@ -78,6 +84,27 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'hf.io_failed': 'errorHFIoFailed',
   'hf.no_space': 'errorHFNoSpace',
   'hf.result_mismatch': 'errorHFResultMismatch',
+  'github.invalid_request': 'errorGitHubInvalidRequest',
+  'github.host_not_allowed': 'errorGitHubHostNotAllowed',
+  'github.not_found': 'errorGitHubNotFound',
+  'github.unauthorized': 'errorGitHubUnauthorized',
+  'github.rate_limited': 'errorGitHubRateLimited',
+  'github.unavailable': 'errorGitHubUnavailable',
+  'github.bad_response': 'errorGitHubBadResponse',
+  'github.asset_no_digest': 'errorGitHubAssetNoDigest',
+  'github.digest_mismatch': 'errorGitHubDigestMismatch',
+  'github.size_mismatch': 'errorGitHubSizeMismatch',
+  'github.io_failed': 'errorGitHubIoFailed',
+  'github.no_space': 'errorGitHubNoSpace',
+  'github.result_mismatch': 'errorGitHubResultMismatch',
+  'storage.github_source_invalid': 'errorStorageGitHubSourceInvalid',
+  'storage.github_source_not_found': 'errorStorageGitHubSourceNotFound',
+  'storage.github_source_exists': 'errorStorageGitHubSourceExists',
+  'storage.github_listing_expired': 'errorStorageGitHubListingExpired',
+  'storage.github_listing_not_ready': 'errorStorageGitHubListingNotReady',
+  'storage.github_listing_limit': 'errorStorageGitHubListingLimit',
+  'storage.github_import_invalid': 'errorStorageGitHubImportInvalid',
+  'storage.retention_blocked': 'errorStorageRetentionBlocked',
   'job.agent_silent': 'errorJobAgentSilent',
   'job.failed': 'errorJobFailed',
   'job.snapshot_invalid': 'errorJobSnapshotInvalid',
@@ -108,6 +135,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'copy.source_unreachable': 'errorCopySourceUnreachable',
   'copy.already_present': 'errorCopyAlreadyPresent',
   'copy.collision': 'errorCopyCollision',
+  'copy.installed_earlier': 'errorCopyInstalledEarlier',
   'copy.refused': 'errorCopyRefused',
   'copy.plaintext_refused': 'errorCopyPlaintextRefused',
   'copy.tls_verify_failed': 'errorCopyTlsVerifyFailed',
@@ -116,13 +144,30 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'install.no_space': 'errorInstallNoSpace',
   'install.space_unknown': 'errorInstallSpaceUnknown',
   'install.package_in_use': 'errorInstallPackageInUse',
+  'install.dependency_missing': 'errorInstallDependencyMissing',
+  'storage.package_in_use': 'errorStoragePackageInUse',
+  'storage.invalid_dependency': 'errorStorageInvalidDependency',
+  'storage.compare_invalid': 'errorStorageCompareInvalid',
+  'storage.extract_invalid': 'errorStorageExtractInvalid',
+  'extract.failed': 'errorExtractFailed',
+  'extract.files_missing': 'errorExtractFilesMissing',
+  'extract.no_space': 'errorExtractNoSpace',
+  'extract.result_invalid': 'errorExtractResultInvalid',
+  'copy.dependencies_unsupported': 'errorCopyDependenciesUnsupported',
+  'copy.dependency_failed': 'errorCopyDependencyFailed',
+  'install.dependency_pending': 'errorInstallDependencyPending',
+  'install.dependencies_unsupported': 'errorInstallDependenciesUnsupported',
   'install.ledger_unavailable': 'errorInstallLedgerUnavailable',
   'storage.installed_packages_unsupported': 'errorStorageInstalledPackagesUnsupported',
+  'storage.installed_verify_unsupported': 'errorStorageInstalledVerifyUnsupported',
+  'install.verify_mismatch': 'errorInstallVerifyMismatch',
+  'install.package_not_installed': 'errorInstallPackageNotInstalled',
   'storage.installed_package_not_found': 'errorStorageInstalledPackageNotFound',
   'storage.package_not_found': 'errorStoragePackageNotFound',
   'storage.upload_failed': 'errorStorageUploadFailed',
   'storage.catalog_failed': 'errorStorageCatalogFailed',
   'storage.hf_failed': 'errorStorageHFFailed',
+  'storage.github_failed': 'errorStorageGitHubFailed',
   'storage.installed_failed': 'errorStorageInstalledFailed',
   'storage.job_failed': 'errorStorageJobFailed',
   'storage.invalid_limit': 'errorStorageInvalidLimit',
@@ -472,6 +517,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'runtime.cluster_not_ready': 'errorRuntimeClusterNotReady',
   'runtime.instance_busy': 'errorRuntimeInstanceBusy',
   'runtime.cache_purge_failed': 'errorRuntimeCachePurgeFailed',
+  'runtime.dependency_mismatch': 'errorRuntimeDependencyMismatch',
   'limit.validation_failed': 'errorLimitValidationFailed',
   'limit.user_not_found': 'errorLimitUserNotFound',
   'group.not_found': 'errorGroupNotFound',
@@ -815,6 +861,29 @@ export function formatPortalError(err: unknown, t: Translation): string {
     return `${err.code}: ${t[labelKey]}${detail}`;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * formatPortalError plus, for the given codes, the server's message in
+ * parentheses: refusals whose message names the field or dependency at fault
+ * (an import, upload or extract the form let through). An unlabelled code
+ * already shows its message, so it is not repeated.
+ */
+export function formatPortalErrorWithDetail(
+  err: unknown,
+  t: Translation,
+  detailCodes: ReadonlySet<string>,
+): string {
+  const msg = formatPortalError(err, t);
+  if (
+    err instanceof PortalApiError &&
+    detailCodes.has(err.code) &&
+    errorLabelByCode[err.code] &&
+    err.message
+  ) {
+    return `${msg} (${err.message})`;
+  }
+  return msg;
 }
 
 /**

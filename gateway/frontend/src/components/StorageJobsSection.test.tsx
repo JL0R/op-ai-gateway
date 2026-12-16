@@ -234,6 +234,24 @@ describe('StorageJobsSection', () => {
     await waitFor(() => expect(waits).toEqual([1000, 2000, 4000, 5000, 5000]));
   });
 
+  it('labels an extract job', async () => {
+    const active = [job({ kind: 'storage_extract', progress })];
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? active.splice(0, active.length) : [],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobKindExtract);
+  });
+
   it('lists the copy jobs onto an AI server in the server scope and lets the viewer cancel', async () => {
     const copy = job({
       id: 'c1',
@@ -373,5 +391,184 @@ describe('StorageJobsSection', () => {
     expect(await screen.findByText('chat/qwen')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: t.storageJobShowScriptLog })).toBeNull();
     expect(screen.queryByText('secret output')).toBeNull();
+  });
+
+  it('labels a job with the variant and platform of its package', async () => {
+    const build = (id: string, variant: string) =>
+      job({
+        id,
+        kind: 'github_import',
+        package: { name: 'llama', version: 'b6000', variant, platform: 'windows-x86_64' },
+      });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [build('j1', 'cuda'), build('j2', 'vulkan')] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    expect(await screen.findByTestId('storage-active-job-j1')).toHaveTextContent(
+      'llama b6000 (cuda, windows-x86_64)',
+    );
+    expect(screen.getByTestId('storage-active-job-j2')).toHaveTextContent(
+      'llama b6000 (vulkan, windows-x86_64)',
+    );
+  });
+
+  it('shows the dependency wait reason of a queued active job', async () => {
+    const queued = job({
+      state: 'running',
+      progress: { ...progress, phase: 'queued', reason: 'install.dependency_pending' },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [queued] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobPhaseQueued);
+    expect(row).toHaveTextContent(t.errorInstallDependencyPending);
+  });
+
+  it('shows a GitHub import waiting for the rate limit with its reset time', async () => {
+    const reset = '2026-12-16T12:30:00Z';
+    const waiting = job({
+      kind: 'github_import',
+      state: 'running',
+      package: { name: 'llama', version: 'b4500' },
+      progress: {
+        ...progress,
+        phase: 'queued',
+        bytes_done: 0,
+        reason: 'github.rate_limited',
+        reset_at: reset,
+      },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [waiting] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(`${t.storageJobKindGitHubImport}: llama b4500`);
+    expect(row).toHaveTextContent(t.storageJobWaitingGitHubRateLimit);
+    expect(row).toHaveTextContent(t.githubRateLimitResetAt(new Date(reset).toLocaleString()));
+    // It reads as a rate-limit wait, not as a job that has not started.
+    expect(row).not.toHaveTextContent(`${t.storageJobPhaseQueued} ·`);
+  });
+
+  it('shows a rate-limit wait without a reset time when GitHub named none', async () => {
+    const waiting = job({
+      kind: 'github_import',
+      state: 'running',
+      progress: { ...progress, phase: 'queued', reason: 'github.rate_limited' },
+    });
+    render(
+      <StorageJobsSection
+        t={t}
+        api={
+          {
+            listStorageJobs: vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+              opts.active ? [waiting] : [],
+            ),
+            cancelStorageJob: vi.fn(),
+          } as never
+        }
+        serverId="srv_1"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    const row = await screen.findByTestId('storage-active-job-j1');
+    expect(row).toHaveTextContent(t.storageJobWaitingGitHubRateLimit);
+    // No reset line at all: not even its fixed wording (an unparsable time
+    // would still render it).
+    const resetPrefix = t.githubRateLimitResetAt('\u0000').split('\u0000')[0];
+    expect(resetPrefix.length).toBeGreaterThan(5);
+    expect(row).not.toHaveTextContent(resetPrefix);
+  });
+
+  it('labels the jobs the gateway created by itself with their reason', async () => {
+    const rows = [
+      job({
+        id: 'r1',
+        kind: 'storage_delete',
+        state: 'done',
+        initiated_by: '',
+        initiated_by_name: '',
+        package: { kind: 'binary', name: 'llama', version: 'b1', reason: 'retention' },
+      }),
+      job({
+        id: 'r2',
+        kind: 'github_import',
+        state: 'done',
+        initiated_by: '',
+        initiated_by_name: '',
+        package: { kind: 'binary', name: 'llama', version: 'b2', reason: 'auto_download' },
+      }),
+      job({ id: 'r3', kind: 'storage_delete', state: 'done', package: { name: 'qwen' } }),
+    ];
+    const active = [
+      job({
+        id: 'a1',
+        kind: 'github_import',
+        state: 'queued',
+        package: { name: 'llama', version: 'b3', reason: 'auto_download' },
+      }),
+    ];
+    const listStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? active : rows,
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="s"
+        scope="storage"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    expect(await screen.findByText(t.storageJobReasonRetention)).toBeInTheDocument();
+    const retention = screen.getByText(t.storageJobReasonRetention).closest('tr') as HTMLElement;
+    expect(retention).toHaveTextContent('llama b1');
+    const auto = screen.getAllByText(t.storageJobReasonAutoDownload);
+    // The history row and the active job.
+    expect(auto).toHaveLength(2);
+    expect(screen.getByTestId('storage-active-job-a1')).toHaveTextContent(
+      t.storageJobReasonAutoDownload,
+    );
+    const manual = screen.getByText('qwen').closest('tr') as HTMLElement;
+    expect(manual).not.toHaveTextContent(t.storageJobReasonRetention);
   });
 });

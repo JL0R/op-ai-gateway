@@ -291,7 +291,7 @@ func TestHFTokenNeverInReport(t *testing.T) {
 		return true
 	}
 	_, _, _, locErr := newHFClient(badLoc.srv.URL, "TEST_HF_TOKEN").List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(closedErr, &he) || he.code != errHFUnavailable || !errors.As(locErr, &he) || he.code != errHFUnavailable {
 		t.Fatalf("transport errors: %v / %v", closedErr, locErr)
 	}
@@ -330,22 +330,23 @@ func TestHFImportRefusesInvalidSpecs(t *testing.T) {
 		mut  func(*transfer.HFImport)
 		code string
 	}{
-		"model with a version": {func(h *transfer.HFImport) { h.Package.Version = "v1" }, errHFInvalidRequest},
-		"binary kind":          {func(h *transfer.HFImport) { h.Package.Kind = "binary"; h.Package.Version = "b1" }, errHFInvalidRequest},
-		"invalid job id":       {func(h *transfer.HFImport) { h.JobID = "../x" }, errHFInvalidRequest},
-		"invalid repo":         {func(h *transfer.HFImport) { h.Repo = "../../etc" }, errHFInvalidRepo},
-		"branch, not a commit": {func(h *transfer.HFImport) { h.Commit = "main" }, errHFInvalidRepo},
-		"no files":             {func(h *transfer.HFImport) { h.Files = nil }, errHFInvalidRequest},
-		"repo path with ..":    {func(h *transfer.HFImport) { h.Files[0].Path = "../a.gguf" }, errHFInvalidRequest},
-		"unsafe rel_path":      {func(h *transfer.HFImport) { h.Files[0].RelPath = "CON.gguf" }, errHFInvalidRequest},
-		"duplicate rel_path":   {func(h *transfer.HFImport) { h.Files[1].RelPath = "A.GGUF" }, errHFInvalidRequest},
-		"non-LFS without blob": {func(h *transfer.HFImport) { h.Files[1].BlobID = "" }, errHFInvalidRequest},
-		"malformed LFS sha":    {func(h *transfer.HFImport) { h.Files[0].LFSSHA256 = "XYZ" }, errHFInvalidRequest},
-		"negative size":        {func(h *transfer.HFImport) { h.Files[0].Size = -1 }, errHFInvalidRequest},
-		"package files differ": {func(h *transfer.HFImport) { h.Package.Files = []transfer.FileSpec{{RelPath: "x", Size: 1}} }, errHFInvalidRequest},
-		"category not in enum": {func(h *transfer.HFImport) { h.Package.Category = "music" }, errHFInvalidRequest},
-		"invalid package id":   {func(h *transfer.HFImport) { h.Package.ID = "SPK" }, errHFInvalidRequest},
-		"rel_path is also dir": {func(h *transfer.HFImport) { h.Files[1].RelPath = "a.gguf/b.txt" }, errHFInvalidRequest},
+		"variant without version": {func(h *transfer.HFImport) { h.Package.Variant = "Q8_0" }, errHFInvalidRequest},
+		"model with a platform":   {func(h *transfer.HFImport) { h.Package.Platform = "linux-x86_64" }, errHFInvalidRequest},
+		"binary kind":             {func(h *transfer.HFImport) { h.Package.Kind = "binary"; h.Package.Version = "b1" }, errHFInvalidRequest},
+		"invalid job id":          {func(h *transfer.HFImport) { h.JobID = "../x" }, errHFInvalidRequest},
+		"invalid repo":            {func(h *transfer.HFImport) { h.Repo = "../../etc" }, errHFInvalidRepo},
+		"branch, not a commit":    {func(h *transfer.HFImport) { h.Commit = "main" }, errHFInvalidRepo},
+		"no files":                {func(h *transfer.HFImport) { h.Files = nil }, errHFInvalidRequest},
+		"repo path with ..":       {func(h *transfer.HFImport) { h.Files[0].Path = "../a.gguf" }, errHFInvalidRequest},
+		"unsafe rel_path":         {func(h *transfer.HFImport) { h.Files[0].RelPath = "CON.gguf" }, errHFInvalidRequest},
+		"duplicate rel_path":      {func(h *transfer.HFImport) { h.Files[1].RelPath = "A.GGUF" }, errHFInvalidRequest},
+		"non-LFS without blob":    {func(h *transfer.HFImport) { h.Files[1].BlobID = "" }, errHFInvalidRequest},
+		"malformed LFS sha":       {func(h *transfer.HFImport) { h.Files[0].LFSSHA256 = "XYZ" }, errHFInvalidRequest},
+		"negative size":           {func(h *transfer.HFImport) { h.Files[0].Size = -1 }, errHFInvalidRequest},
+		"package files differ":    {func(h *transfer.HFImport) { h.Package.Files = []transfer.FileSpec{{RelPath: "x", Size: 1}} }, errHFInvalidRequest},
+		"category not in enum":    {func(h *transfer.HFImport) { h.Package.Category = "music" }, errHFInvalidRequest},
+		"invalid package id":      {func(h *transfer.HFImport) { h.Package.ID = "SPK" }, errHFInvalidRequest},
+		"rel_path is also dir":    {func(h *transfer.HFImport) { h.Files[1].RelPath = "a.gguf/b.txt" }, errHFInvalidRequest},
 		"package files matched": {func(h *transfer.HFImport) {
 			h.Package.Files = []transfer.FileSpec{{RelPath: "a.gguf", Size: 1}, {RelPath: "b.txt", Size: 1}}
 		}, ""},
@@ -410,7 +411,7 @@ func TestHFDownloadNeverWritesPastListedSize(t *testing.T) {
 	rf := openResumable(t, root, "f")
 	defer rf.Close()
 	err := c.download(context.Background(), stubRepo, stubCommit, f.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFSizeMismatch {
 		t.Fatalf("err %v", err)
 	}
@@ -480,7 +481,7 @@ func TestHFDownloadRestartsOn200AndForNonLFS(t *testing.T) {
 	_, _ = rf.Write(lfs.content[:100])
 	_ = rf.Checkpoint()
 	err := c.download(context.Background(), stubRepo, stubCommit, lfs.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || !he.retryable || rf.Offset() != 0 {
 		t.Fatalf("wrong Content-Range start: err %v, offset %d", err, rf.Offset())
 	}
@@ -511,7 +512,7 @@ func TestHFDownloadIdleTimeout(t *testing.T) {
 	rf := openResumable(t, root, "f")
 	defer rf.Close()
 	err := c.download(context.Background(), stubRepo, stubCommit, f.spec(), rf, func(int64) {})
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || !he.retryable || he.code != errHFUnavailable || rf.Offset() != 100 {
 		t.Fatalf("err %v offset %d", err, rf.Offset())
 	}
@@ -528,16 +529,16 @@ func TestHFRetryAfterIsHonouredAndCapped(t *testing.T) {
 		t.Fatal("invalid values must be 0")
 	}
 	e := newUploadEnv(t)
-	if w := e.s.retryWait(1, &hfError{retryAfter: 24 * time.Hour}); w != hfRetryAfterMax {
+	if w := e.s.retryWait(1, &fetchError{retryAfter: 24 * time.Hour}); w != hfRetryAfterMax {
 		t.Fatalf("capped wait %v", w)
 	}
-	if w := e.s.retryWait(1, &hfError{retryAfter: 3 * time.Second}); w != 3*time.Second {
+	if w := e.s.retryWait(1, &fetchError{retryAfter: 3 * time.Second}); w != 3*time.Second {
 		t.Fatalf("retry-after wait %v", w)
 	}
-	if w := e.s.retryWait(3, &hfError{}); w != 4*time.Second {
+	if w := e.s.retryWait(3, &fetchError{}); w != 4*time.Second {
 		t.Fatalf("backoff wait %v", w)
 	}
-	if w := e.s.retryWait(30, &hfError{}); w != hfBackoffMax {
+	if w := e.s.retryWait(30, &fetchError{}); w != hfBackoffMax {
 		t.Fatalf("backoff cap %v", w)
 	}
 }
@@ -945,5 +946,25 @@ func writeOrphanIntent(t *testing.T, e *uploadEnv, data []byte) {
 	}
 	if err := os.WriteFile(filepath.Join(e.mod, stagingDirName, "job-u", intentFileName), raw, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHFImportRefusesNestedModel(t *testing.T) {
+	f := stubFile{path: "a.gguf", content: []byte("a"), lfs: true}
+	st := newHFStub(t, f)
+	e := newHFEnv(t, st, nil)
+	write(t, filepath.Join(e.mod, "chat", "tiny", "a.gguf"), 1)
+	if err := writeCatalogEntry(e.s.mod, catalogEntry{ID: "spk_old", Kind: "model", Category: "chat", Name: "tiny", Files: []catalogFile{{RelPath: "a.gguf", Size: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	spec := hfImportSpec("job-n", f)
+	spec.Package.Version = "v2"
+	applyHF(e.s, "e1", []transfer.HFImport{spec})
+	j := waitPhase(t, e.s, spec.JobID, transfer.PhaseDone, transfer.PhaseFailed)
+	if j.Phase != transfer.PhaseFailed || j.ErrorCode != CodeTargetNested {
+		t.Fatalf("report: %+v", j)
+	}
+	if exists(filepath.Join(e.mod, "chat", "tiny", "v2")) {
+		t.Fatal("nested directory created")
 	}
 }

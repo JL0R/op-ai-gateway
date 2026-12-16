@@ -16,12 +16,13 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import type { StorageJob } from '../api';
+import type { StorageJob, StorageJobProgress } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
 import { Panel } from './shared/Panel';
+import { storagePackageLabel } from './storagePackageName';
 
 // Active jobs are polled once a second, only while any is active.
 export const JOBS_POLL_MS = 1000;
@@ -32,9 +33,12 @@ const PAGE = 50;
 const KIND_LABEL: Record<string, MessageKey> = {
   upload: 'storageJobKindUpload',
   hf_import: 'storageJobKindHFImport',
+  github_import: 'storageJobKindGitHubImport',
   storage_delete: 'storageJobKindStorageDelete',
   copy: 'storageJobKindCopy',
+  storage_extract: 'storageJobKindExtract',
   delete_installed: 'storageJobKindInstalledDelete',
+  installed_verify: 'storageJobKindInstalledVerify',
 };
 const STATE_LABEL: Record<string, MessageKey> = {
   queued: 'storageJobStateQueued',
@@ -42,6 +46,11 @@ const STATE_LABEL: Record<string, MessageKey> = {
   done: 'storageJobStateDone',
   failed: 'storageJobStateFailed',
   cancelled: 'storageJobStateCancelled',
+};
+// Why the gateway created a job by itself (the snapshot's reason).
+const REASON_LABEL: Record<string, MessageKey> = {
+  auto_download: 'storageJobReasonAutoDownload',
+  retention: 'storageJobReasonRetention',
 };
 const PHASE_LABEL: Record<string, MessageKey> = {
   queued: 'storageJobPhaseQueued',
@@ -68,18 +77,51 @@ export type StorageJobsSectionProps = Readonly<{
   canManage?: boolean;
 }>;
 
-// The package a job works on, from its snapshot (opaque JSON on the wire).
+// A snapshot field as a string ('' when absent or not a string).
+function snapshotString(o: Record<string, unknown>, key: string): string {
+  const v = o[key];
+  return typeof v === 'string' ? v : '';
+}
+
+// The package a job works on, from its snapshot (opaque JSON on the wire):
+// category, name, version, variant and platform, so the jobs of one name
+// (a GitHub import's assets, copies of two variants) read apart.
 function packageLabel(job: StorageJob): string {
   const p = job.package;
-  if (p && typeof p === 'object') {
-    const o = p as { name?: unknown; version?: unknown; category?: unknown };
-    if (typeof o.name === 'string' && o.name !== '') {
-      const extra = typeof o.version === 'string' && o.version !== '' ? ` ${o.version}` : '';
-      const cat = typeof o.category === 'string' && o.category !== '' ? `${o.category}/` : '';
-      return `${cat}${o.name}${extra}`;
-    }
-  }
-  return job.package_id;
+  if (!p || typeof p !== 'object') return job.package_id;
+  const o = p as Record<string, unknown>;
+  const name = snapshotString(o, 'name');
+  if (name === '') return job.package_id;
+  const category = snapshotString(o, 'category');
+  const label = storagePackageLabel({
+    name,
+    version: snapshotString(o, 'version'),
+    variant: snapshotString(o, 'variant'),
+    platform: snapshotString(o, 'platform'),
+  });
+  return category ? `${category}/${label}` : label;
+}
+
+// The label of the reason the job's snapshot carries (a scheduled GitHub
+// download, a retention delete); empty for a job an operator created.
+function jobReason(job: StorageJob, t: Translation): string {
+  const p = job.package;
+  if (!p || typeof p !== 'object') return '';
+  const reason = (p as { reason?: unknown }).reason;
+  if (typeof reason !== 'string' || reason === '') return '';
+  const key = REASON_LABEL[reason];
+  return key ? t[key] : reason;
+}
+
+// The reason below a job's kind, when it has one.
+function ReasonCaption({ job, t }: Readonly<{ job: StorageJob; t: Translation }>) {
+  const text = jobReason(job, t);
+  if (!text) return null;
+  return (
+    <Typography variant="caption" component="div" color="text.secondary">
+      {text}
+    </Typography>
+  );
 }
 
 // A copy into a WSL distro names it after the package; native adds nothing.
@@ -139,6 +181,34 @@ function ScriptLog({ job, t }: Readonly<{ job: StorageJob; t: Translation }>) {
 function label(map: Record<string, MessageKey>, key: string, t: Translation): string {
   const k = map[key];
   return k ? t[k] : key;
+}
+
+// The reason a GitHub import waits for GitHub's rate-limit reset.
+const REASON_GITHUB_RATE_LIMITED = 'github.rate_limited';
+
+// The phase as shown: a GitHub import waiting for a rate-limit reset reads as
+// that wait, not as a job that has not started.
+function phaseText(pr: StorageJobProgress, t: Translation): string {
+  if (pr.reason === REASON_GITHUB_RATE_LIMITED) return t.storageJobWaitingGitHubRateLimit;
+  return label(PHASE_LABEL, pr.phase, t);
+}
+
+// Why a queued job waits: the reason's label, or for a rate-limit wait (whose
+// phase already says so) the reset time when GitHub named one.
+function WaitReason({ pr, t }: Readonly<{ pr: StorageJobProgress; t: Translation }>) {
+  let text = '';
+  if (pr.reason === REASON_GITHUB_RATE_LIMITED) {
+    const at = formatDate(pr.reset_at, '');
+    if (at) text = t.githubRateLimitResetAt(at);
+  } else if (pr.reason) {
+    text = formatChatRunErrorCode(pr.reason, t);
+  }
+  if (!text) return null;
+  return (
+    <Typography variant="caption" component="div" color="text.secondary">
+      {text}
+    </Typography>
+  );
 }
 
 function formatEta(seconds: number): string {
@@ -371,7 +441,7 @@ export function StorageJobsSection({
                   />
                   {pr && (
                     <Typography variant="caption" component="div">
-                      {label(PHASE_LABEL, pr.phase, t)} · {formatBytes(pr.bytes_done)} /{' '}
+                      {phaseText(pr, t)} · {formatBytes(pr.bytes_done)} /{' '}
                       {formatBytes(pr.bytes_total)}
                       {pr.rate_bps > 0 ? ` · ${formatBytes(pr.rate_bps)}/s` : ''}
                       {pr.eta_seconds != null
@@ -380,6 +450,8 @@ export function StorageJobsSection({
                       {pr.current_file ? ` · ${pr.current_file}` : ''}
                     </Typography>
                   )}
+                  <ReasonCaption job={j} t={t} />
+                  {pr && <WaitReason pr={pr} t={t} />}
                   {canManage && <ScriptLog job={j} t={t} />}
                 </Box>
               );
@@ -407,7 +479,10 @@ export function StorageJobsSection({
               {history.map((j) => (
                 <Fragment key={j.id}>
                   <TableRow>
-                    <TableCell>{label(KIND_LABEL, j.kind, t)}</TableCell>
+                    <TableCell>
+                      {label(KIND_LABEL, j.kind, t)}
+                      <ReasonCaption job={j} t={t} />
+                    </TableCell>
                     <TableCell>
                       {packageLabel(j)}
                       {targetSuffix(j)}

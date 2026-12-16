@@ -14,6 +14,11 @@ import (
 
 func cloneStoragePackage(p StoragePackage) StoragePackage {
 	p.Files = slices.Clone(p.Files)
+	p.Deps = slices.Clone(p.Deps)
+	if p.GHPublishedAt != nil {
+		t := p.GHPublishedAt.UTC()
+		p.GHPublishedAt = &t
+	}
 	return p
 }
 
@@ -34,17 +39,19 @@ func cloneStorageJob(j StorageJob) StorageJob {
 }
 
 // CreateStoragePackage mirrors the unique key (server, kind, category, name,
-// version).
+// version, variant, platform).
 func (m *MemoryStore) CreateStoragePackage(_ context.Context, pkg StoragePackage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, p := range m.storagePackages {
-		if p.ID == pkg.ID || (p.ServerID == pkg.ServerID && p.Kind == pkg.Kind && p.Category == pkg.Category && p.Name == pkg.Name && p.Version == pkg.Version) {
+		if p.ID == pkg.ID || (p.ServerID == pkg.ServerID && p.Kind == pkg.Kind && p.Category == pkg.Category && p.Name == pkg.Name && p.Version == pkg.Version &&
+			p.Variant == pkg.Variant && p.Platform == pkg.Platform) {
 			return ErrStoragePackageExists
 		}
 	}
 	pkg.Files = sortStorageFiles(pkg.Files)
-	m.storagePackages[pkg.ID] = pkg
+	pkg.Deps = nil // only SetStoragePackageDeps writes dependencies
+	m.storagePackages[pkg.ID] = cloneStoragePackage(pkg)
 	return nil
 }
 
@@ -78,12 +85,22 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c Sto
 	if !ok {
 		return ErrStoragePackageNotFound
 	}
+	for _, o := range m.storagePackages {
+		if o.ID != id && o.ServerID == p.ServerID && o.Kind == p.Kind && o.Category == p.Category && o.Name == p.Name &&
+			o.Version == p.Version && o.Variant == p.Variant && o.Platform == c.Platform {
+			return ErrStoragePackageExists
+		}
+	}
 	p.State, p.Error = StoragePackageReady, ""
 	p.Files = sortStorageFiles(c.Files)
 	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = c.EntriesJSON, c.SizeBytes, c.UnpackedBytes
 	p.DescriptorJSON, p.Platform = c.DescriptorJSON, c.Platform
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
+	if m.storageContents[id] == nil {
+		m.storageContents[id] = map[string]struct{}{}
+	}
+	m.storageContents[id][StoragePackageDigest(c.Files)] = struct{}{}
 	return nil
 }
 
@@ -100,14 +117,85 @@ func (m *MemoryStore) SetStoragePackageState(_ context.Context, id, state, errMs
 	return nil
 }
 
+// SetStoragePackageExcluded mirrors the SQL update of exclude_from_cleanup.
+func (m *MemoryStore) SetStoragePackageExcluded(_ context.Context, id string, excluded bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[id]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	p.ExcludeFromCleanup = excluded
+	p.UpdatedAt = time.Now().UTC()
+	m.storagePackages[id] = p
+	return nil
+}
+
 func (m *MemoryStore) DeleteStoragePackage(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.storagePackages[id]; !ok {
 		return ErrStoragePackageNotFound
 	}
+	if len(m.dependantsLocked(id)) > 0 {
+		return ErrStoragePackageHasDependants
+	}
 	delete(m.storagePackages, id)
+	delete(m.storageContents, id)
 	return nil
+}
+
+// StoragePackageContentDigests lists the package's recorded digests, sorted.
+func (m *MemoryStore) StoragePackageContentDigests(_ context.Context, packageID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.storageContents[packageID]))
+	for d := range m.storageContents[packageID] {
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// SetStoragePackageDeps replaces the package's dependency set after checking
+// every entry, so a refused call leaves the old set.
+func (m *MemoryStore) SetStoragePackageDeps(_ context.Context, packageID string, sharedIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.storagePackages[packageID]
+	if !ok {
+		return ErrStoragePackageNotFound
+	}
+	ids := CleanStorageDepIDs(sharedIDs)
+	for _, id := range ids {
+		dep, ok := m.storagePackages[id]
+		if !ok {
+			return ErrStoragePackageNotFound
+		}
+		if err := CheckStorageDep(p, dep); err != nil {
+			return err
+		}
+	}
+	p.Deps = ids
+	m.storagePackages[packageID] = p
+	return nil
+}
+
+func (m *MemoryStore) StoragePackageDependants(_ context.Context, sharedID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.dependantsLocked(sharedID), nil
+}
+
+func (m *MemoryStore) dependantsLocked(sharedID string) []string {
+	out := make([]string, 0)
+	for id, p := range m.storagePackages {
+		if slices.Contains(p.Deps, sharedID) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (m *MemoryStore) CreateStorageJob(_ context.Context, job StorageJob) error {
@@ -330,9 +418,15 @@ func (m *MemoryStore) deleteStorageForServerLocked(serverID string) {
 	for id, p := range m.storagePackages {
 		if p.ServerID == serverID {
 			delete(m.storagePackages, id)
+			delete(m.storageContents, id)
 		}
 	}
 	delete(m.transferCaps, serverID)
+	for id, src := range m.githubSources {
+		if src.ServerID == serverID {
+			delete(m.githubSources, id)
+		}
+	}
 }
 
 // ReplaceInstalledPackages mirrors the SQL transaction: the server's rows
@@ -353,6 +447,7 @@ func (m *MemoryStore) ReplaceInstalledPackages(_ context.Context, serverID strin
 			at := p.VerifiedAt.UTC()
 			p.VerifiedAt = &at
 		}
+		p.Dependencies = cloneDependencies(p.Dependencies)
 		next[p.InstallJobID] = p
 	}
 	m.installedPackages[serverID] = next
@@ -369,8 +464,18 @@ func (m *MemoryStore) InstalledPackages(_ context.Context, serverID string) ([]I
 			at := *p.VerifiedAt // the caller must not alias the stored time
 			p.VerifiedAt = &at
 		}
+		p.Dependencies = cloneDependencies(p.Dependencies)
 		out = append(out, p)
 	}
 	SortInstalledPackages(out)
 	return out, nil
+}
+
+// cloneDependencies copies a dependency list (nil for none), so neither the
+// caller nor a reader aliases the stored one.
+func cloneDependencies(d []InstalledDependency) []InstalledDependency {
+	if len(d) == 0 {
+		return nil
+	}
+	return slices.Clone(d)
 }

@@ -487,7 +487,7 @@ func (s *Server) openMatching(ctx context.Context, job string, e catalogEntry, s
 // are invalid, no root serves it, no manifest file has the spec's rel_path,
 // the sizes differ or the spec carries no SHA-256.
 func (s *Server) grantFileTarget(e catalogEntry, spec transfer.FileSpec) (root *os.Root, rel string, cf *catalogFile) {
-	rootName, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version)
+	rootName, _, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant)
 	if err != nil {
 		return nil, "", nil
 	}

@@ -61,6 +61,10 @@ const sinceMirrorPhase3 = "0.32.0"
 // phase (optional sync between storage servers).
 const sinceMirrorPhase5 = "0.33.0"
 
+// sinceStorageVersions is the release that shipped versioned models, binary
+// variants and platforms in the storage layout.
+const sinceStorageVersions = "0.34.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -584,7 +588,100 @@ var Features = []Feature{
 	//
 	// Since is 0.33.0 (the storage-mirror phase 5 bump).
 	{Name: FeatureMirrorSync, Since: sinceMirrorPhase5},
+	// storage_versions: this agent stores and installs packages that carry a
+	// version, a variant or a platform at paths of their own (a storage
+	// server: binaries/<name>/<version>/<platform|_>/<variant|_><ext> and
+	// models <category>/<name>[/<version>[/<variant>]]; an AI server the
+	// matching install directories), reports the variant of an installed
+	// package in its inventory and checks a binary's platform against its
+	// host. An older agent cannot represent those paths, so the gateway
+	// delivers such a package only to an agent declaring this name and
+	// refuses the copy to any other (copy.agent_too_old).
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageVersions, Since: sinceStorageVersions},
+	// storage_content_store: this storage server keeps a content store per
+	// storage directory (.blobs/sha256/<aa>/<sha256>) and every package file
+	// is a hard link to its blob, so byte-identical files of different
+	// packages exist once on disk; packages from before the store are
+	// adopted into it in the background after start. The gateway gates the
+	// operations that rely on the store (moving common files into a shared
+	// package) on this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageContentStore, Since: sinceStorageVersions},
+	// storage_shared_packages: this agent installs a shared package (the
+	// copy entry's package.shared) once, below the .shared directory of its
+	// install directory, admits a package with dependencies (the entry's
+	// dependencies, by key and digest) only once each is installed, refuses
+	// deleting a shared package another installed package depends on and
+	// removes one installed only as a dependency (as_dependency) with its
+	// last dependant; its installed-package inventory carries shared and
+	// dependencies. The gateway delivers a shared package or a dependant
+	// only to an agent declaring this name (copy.agent_too_old otherwise).
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureSharedPackages, Since: sinceStorageVersions},
+	// storage_github: this storage server lists the releases of a GitHub
+	// repository (the document's storage.github_lists, answered in the
+	// report's github_lists) and downloads release assets as binary packages
+	// (storage.github_imports), each verified against GitHub's per-asset
+	// SHA-256 digest and inspected like an upload before it enters the
+	// content store. It talks only to GitHub's API and asset hosts, https
+	// only, without a proxy; the optional token is read from the variable
+	// storage_github_token_env names and never leaves the agent. Declared
+	// unconditionally like storage_role: whether a binaries directory is
+	// configured travels in Sample.Storage. The gateway sends GitHub lists
+	// and imports only to an agent declaring this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureStorageGitHub, Since: sinceStorageVersions},
+	// install_dedup_hardlinks: this agent stores identical installed files
+	// once, as hard links into an agent-owned content store on the install
+	// volume, because the operator turned on the local install_dedup_hardlinks
+	// setting. Declared only while it is on (like the mirror roles): the
+	// setting is file or environment only, so the name states a fact about
+	// this host that nothing the gateway sends can change, and the gateway
+	// can tell which AI servers install in hardlink mode.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureInstallDedupHardlinks, Since: sinceStorageVersions},
+	// installed_verify: this copy target answers the target section's
+	// verifies: an operator-triggered check that re-hashes every file of one
+	// installed package (models included, hard-linked or not) against its
+	// install ledger, off the runtime's event loop, and reports done or
+	// failed install.verify_mismatch naming the first mismatching path
+	// relative to the package root. Declared unconditionally (like
+	// storage_target, whose section carries it); the gateway creates and
+	// delivers a verify only for an agent declaring this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureInstalledVerify, Since: sinceStorageVersions},
 }
+
+// FeatureStorageVersions names the storage_versions feature (see its
+// registry entry): versioned models, binary variants and platforms.
+const FeatureStorageVersions = "storage_versions"
+
+// FeatureStorageContentStore names the storage_content_store feature (see
+// its registry entry): the storage server's per-directory content store.
+const FeatureStorageContentStore = "storage_content_store"
+
+// FeatureSharedPackages names the storage_shared_packages feature (see its
+// registry entry): shared packages and dependencies on a copy target.
+const FeatureSharedPackages = "storage_shared_packages"
+
+// FeatureStorageGitHub names the storage_github feature (see its registry
+// entry): GitHub release listings and verified asset downloads.
+const FeatureStorageGitHub = "storage_github"
+
+// FeatureInstallDedupHardlinks names the install_dedup_hardlinks feature (see
+// its registry entry): declared only while config.InstallDedupHardlinks.
+const FeatureInstallDedupHardlinks = "install_dedup_hardlinks"
+
+// FeatureInstalledVerify names the installed_verify feature (see its registry
+// entry): the on-demand verify of an installed package.
+const FeatureInstalledVerify = "installed_verify"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.
@@ -682,12 +779,13 @@ func FeatureNames() []string {
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
-// role. Every other registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client bool) []string {
+// role, install_dedup_hardlinks without the local opt-in. Every other
+// registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client, dedup bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
-		return (serveOnly && !serve) || (clientOnly && !client)
+		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup)
 	})
 }
 
@@ -695,7 +793,8 @@ func declaredFeatureNames(serve, client bool) []string {
 // ONCE at package initialization: Features is a compile-time registry and
 // the only per-host part is which of the conditional mirror features
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
-// mirror_client and mirror_oci_ports with the client role) are declared, so
+// mirror_client and mirror_oci_ports with the client role,
+// install_dedup_hardlinks with the hardlink opt-in) are declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
 // them.
@@ -751,15 +850,15 @@ func declaredFeatureNames(serve, client bool) []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [4]json.RawMessage) {
+var capabilitiesTemplates = func() (t [8]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0))
 	}
 	return t
 }()
 
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
-// mirror serve role, bit 1 the mirror client role.
+// mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -767,6 +866,9 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.MirrorClientEnabled() {
 		i |= 2
+	}
+	if cfg.InstallDedupHardlinks {
+		i |= 4
 	}
 	return i
 }

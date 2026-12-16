@@ -235,7 +235,8 @@ func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob)
 // cannot see (ErrServerNotFound). The job is finished as cancelled, the package
 // gets its post-cancel state, the server's queued jobs are released and the
 // source server's document is republished (the agent then drops the job). A
-// finished job is ErrStorageJobFinished.
+// finished job is ErrStorageJobFinished; an extract cannot be cancelled
+// (ErrStoragePackageBusy).
 func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jobID string) error {
 	job, err := s.routes.StorageJob(ctx, jobID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -247,7 +248,7 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	switch job.Kind {
 	case routing.StorageJobCopy:
 		err = s.authorizeCopyCancel(ctx, principal, job)
-	case routing.StorageJobInstalledDelete:
+	case routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
 		// No source: whoever manages the target may cancel.
 		_, err = s.authorizeServer(ctx, principal, job.TargetServerID)
 	default:
@@ -259,6 +260,15 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	if routing.IsTerminalStorageJobState(job.State) {
 		return routing.ErrStorageJobFinished
 	}
+	if job.Kind == routing.StorageJobExtract {
+		// An extract runs to its end on the agent (or is undone there); a
+		// cancel could not stop it and would leave the catalog behind the
+		// disk.
+		return ErrStoragePackageBusy
+	}
+	// A running copy may still finish on its agent: retention keeps its
+	// package as installed until an inventory settles it.
+	s.noteCopyGivenUp(job)
 	s.storage.catalogMu.Lock()
 	if err := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", ""); err != nil {
 		s.storage.catalogMu.Unlock()
@@ -284,7 +294,7 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 	switch job.Kind {
 	case routing.StorageJobStorageDelete:
 		return s.settleDeletePackage(ctx, job, false)
-	case routing.StorageJobUpload, routing.StorageJobHFImport:
+	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobGitHubImport:
 		pkg, err := s.routes.StoragePackage(ctx, job.PackageID)
 		if errors.Is(err, routing.ErrStoragePackageNotFound) {
 			return nil
@@ -295,9 +305,21 @@ func (s *Service) settleCancelledPackage(ctx context.Context, job routing.Storag
 		if pkg.State != routing.StoragePackageIngesting {
 			return nil
 		}
-		return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageFailed, StorageErrJobCancelled)
+		return s.failIngestPackage(ctx, pkg, StorageErrJobCancelled)
 	}
 	return nil
+}
+
+// isIngestJobKind reports whether kind is a job that brings a package into
+// the catalog: an upload or an import from Hugging Face or GitHub.
+func isIngestJobKind(kind string) bool {
+	return kind == routing.StorageJobUpload || kind == routing.StorageJobHFImport || kind == routing.StorageJobGitHubImport
+}
+
+// isImportJobKind reports whether kind is an agent-driven import (Hugging
+// Face or GitHub): it queues behind its storage server's import cap.
+func isImportJobKind(kind string) bool {
+	return kind == routing.StorageJobHFImport || kind == routing.StorageJobGitHubImport
 }
 
 // lateIngestDone reports whether jr is a done report for an upload or import
@@ -312,7 +334,7 @@ func lateIngestDone(job routing.StorageJob, serverID string, jr AgentTransferJob
 // finished itself while its agent may still have been working: cancelled, or
 // failed by the sweeper (job.agent_silent, upload.expired).
 func lateIngestState(job routing.StorageJob) bool {
-	if job.Kind != routing.StorageJobUpload && job.Kind != routing.StorageJobHFImport {
+	if !isIngestJobKind(job.Kind) {
 		return false
 	}
 	switch job.State {
@@ -427,7 +449,7 @@ func (s *Service) retryLateIngestMarkLocked(ctx context.Context, del routing.Sto
 	if err != nil {
 		return err
 	}
-	if (pkg.State != routing.StoragePackageFailed && pkg.State != routing.StoragePackageIngesting) || storageErrFilesOnDisk(pkg.Error) {
+	if (pkg.State != routing.StoragePackageFailed && pkg.State != routing.StoragePackageIngesting) || storagePackageFilesOnDisk(pkg) {
 		return nil
 	}
 	return s.routes.SetStoragePackageState(ctx, pkg.ID, routing.StoragePackageDeleting, StorageErrJobCancelledInstalled)
@@ -511,7 +533,7 @@ func (s *Service) startQueuedStorageJobsLocked(ctx context.Context, serverID str
 	}
 	st := &storageStartState{srcCaps: map[string]int{}, tgtCaps: map[string]int{}}
 	var queued []routing.StorageJob
-	st.srcRunning, st.tgtRunning, queued = tallyActiveStorageJobs(jobs, serverID)
+	st.srcRunning, st.tgtRunning, queued = tallyActiveStorageJobs(jobs, serverID, s.githubRateLimited)
 	var touched []string
 	for _, j := range queued { // ActiveStorageJobs is oldest first
 		started, err := s.startQueuedStorageJob(ctx, j, st)
@@ -541,15 +563,20 @@ type storageStartState struct {
 
 // tallyActiveStorageJobs counts the running imports and copies by source and
 // the running copies by target, and lists the queued imports and copies that
-// involve serverID (as its source, or for a copy its target).
-func tallyActiveStorageJobs(jobs []routing.StorageJob, serverID string) (srcRunning, tgtRunning map[string]int, queued []routing.StorageJob) {
+// involve serverID (as its source, or for a copy its target). A running job
+// waiting reports is not counted: a GitHub import waiting for a rate-limit
+// reset has given its import slot back on the agent.
+func tallyActiveStorageJobs(jobs []routing.StorageJob, serverID string, waiting func(jobID string) bool) (srcRunning, tgtRunning map[string]int, queued []routing.StorageJob) {
 	srcRunning, tgtRunning = map[string]int{}, map[string]int{}
 	for _, j := range jobs {
-		if j.Kind != routing.StorageJobHFImport && j.Kind != routing.StorageJobCopy {
+		if !isImportJobKind(j.Kind) && j.Kind != routing.StorageJobCopy {
 			continue
 		}
 		switch j.State {
 		case routing.StorageJobRunning:
+			if waiting(j.ID) {
+				continue
+			}
 			srcRunning[j.SourceServerID]++
 			if j.Kind == routing.StorageJobCopy {
 				tgtRunning[j.TargetServerID]++
@@ -586,6 +613,9 @@ func cachedStorageCap(ctx context.Context, cache map[string]int, id string, read
 // copy, its target) is below its cap, and counts it as running. A job
 // cancelled or started meanwhile is skipped (not started, no error).
 func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJob, st *storageStartState) (bool, error) {
+	if ready, err := s.queuedJobDependenciesReady(ctx, j); err != nil || !ready {
+		return false, err
+	}
 	srcLimit, err := cachedStorageCap(ctx, st.srcCaps, j.SourceServerID, s.storageImportCap)
 	if err != nil {
 		return false, err
@@ -593,18 +623,15 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 	if st.srcRunning[j.SourceServerID] >= srcLimit {
 		return false, nil
 	}
-	var expiresAt *time.Time
 	now := s.clock().UTC()
-	if j.Kind == routing.StorageJobCopy {
-		tgtLimit, err := cachedStorageCap(ctx, st.tgtCaps, j.TargetServerID, s.storageInstallCap)
-		if err != nil {
+	expiresAt, ok, err := s.copyTargetAdmits(ctx, j, st, now)
+	if err != nil || !ok {
+		return false, err
+	}
+	if j.Kind == routing.StorageJobGitHubImport {
+		if ok, err := s.recordGitHubImportStart(ctx, j); err != nil || !ok {
 			return false, err
 		}
-		if st.tgtRunning[j.TargetServerID] >= tgtLimit {
-			return false, nil
-		}
-		exp := now.Add(CopyGrantTTL)
-		expiresAt = &exp
 	}
 	err = s.routes.StartStorageJob(ctx, j.ID, now, expiresAt)
 	if errors.Is(err, routing.ErrStorageJobNotQueued) || errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -618,6 +645,83 @@ func (s *Service) startQueuedStorageJob(ctx context.Context, j routing.StorageJo
 		st.tgtRunning[j.TargetServerID]++
 	}
 	return true, nil
+}
+
+// copyTargetAdmits reports whether a queued copy's target is below its
+// install cap and returns the copy's grant expiry; every other kind is
+// admitted without an expiry.
+func (s *Service) copyTargetAdmits(ctx context.Context, j routing.StorageJob, st *storageStartState, now time.Time) (*time.Time, bool, error) {
+	if j.Kind != routing.StorageJobCopy {
+		return nil, true, nil
+	}
+	tgtLimit, err := cachedStorageCap(ctx, st.tgtCaps, j.TargetServerID, s.storageInstallCap)
+	if err != nil {
+		return nil, false, err
+	}
+	if st.tgtRunning[j.TargetServerID] >= tgtLimit {
+		return nil, false, nil
+	}
+	exp := now.Add(CopyGrantTTL)
+	return &exp, true, nil
+}
+
+// queuedJobDependenciesReady reports whether a queued job's dependencies
+// let it start: a copy's (copyDependenciesReady) and a GitHub import's
+// (githubImportDependenciesReady); every other kind has none. It runs
+// before the cap check and records nothing. Call with catalogMu held.
+func (s *Service) queuedJobDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
+	switch j.Kind {
+	case routing.StorageJobCopy:
+		return s.copyDependenciesReady(ctx, j)
+	case routing.StorageJobGitHubImport:
+		return s.githubImportDependenciesReady(ctx, j)
+	}
+	return true, nil
+}
+
+// copyDependenciesReady reports whether a queued copy may start: every copy
+// job that installs one of its dependencies (snapshot DependencyJobs) is done.
+// While one is still queued or running the copy waits (false, nil). When one
+// failed, was cancelled or is gone, the copy fails with
+// copy.dependency_failed and is not started (false, nil). A snapshot that does
+// not parse fails closed: the copy fails with job.snapshot_invalid, the code
+// deriveCopy gives a running one. Call with catalogMu held.
+func (s *Service) copyDependenciesReady(ctx context.Context, j routing.StorageJob) (bool, error) {
+	snap, ok := parseStorageSnapshot(j)
+	if !ok {
+		return false, s.failQueuedCopy(ctx, j, StorageErrSnapshotInvalid, msgSnapshotUnreadable)
+	}
+	if len(snap.DependencyJobs) == 0 {
+		return true, nil
+	}
+	waiting := false
+	for _, id := range snap.DependencyJobs {
+		dep, err := s.routes.StorageJob(ctx, id)
+		switch {
+		case errors.Is(err, routing.ErrStorageJobNotFound):
+			return false, s.failQueuedCopy(ctx, j, CopyReasonDependencyFailed, depFailedMsg)
+		case err != nil:
+			return false, err
+		case dep.State == routing.StorageJobDone:
+		case routing.IsTerminalStorageJobState(dep.State):
+			return false, s.failQueuedCopy(ctx, j, CopyReasonDependencyFailed, depFailedMsg)
+		default:
+			waiting = true
+		}
+	}
+	return !waiting, nil
+}
+
+const depFailedMsg = "a shared package this package depends on could not be installed"
+
+// failQueuedCopy finishes the queued copy j as failed with code (a job
+// finished meanwhile is left alone).
+func (s *Service) failQueuedCopy(ctx context.Context, j routing.StorageJob, code, msg string) error {
+	err := s.routes.FinishStorageJob(ctx, j.ID, routing.StorageJobFailed, s.clock().UTC(), code, msg, "")
+	if err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+		return err
+	}
+	return nil
 }
 
 // releaseAllQueuedStorageJobs runs releaseQueuedStorageJobs for every server

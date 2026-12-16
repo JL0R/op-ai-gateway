@@ -160,12 +160,18 @@ type HFFileDTO struct {
 }
 
 // CreateHFImportRequest imports the chosen files of a ready listing as the
-// model (Category, Name); each file keeps its repository path as rel_path.
+// model (Category, Name, Version, Variant); each file keeps its repository
+// path as rel_path. An empty Version defaults to the first 12 characters of the
+// listing's commit; a Variant needs the version (the default counts).
 type CreateHFImportRequest struct {
 	RequestID string   `json:"request_id"`
 	Category  string   `json:"category"`
 	Name      string   `json:"name"`
+	Version   string   `json:"version"`
+	Variant   string   `json:"variant"`
 	Paths     []string `json:"paths"`
+	// Shared makes the imported model a shared package.
+	Shared bool `json:"shared"`
 }
 
 // hfListing is one cached list request and, once the agent answered, its
@@ -457,26 +463,40 @@ func (s *Service) RequestHFListing(ctx context.Context, principal auth.Token, se
 // addHFListing caches a new pending listing within the bounds: at most
 // hfMaxPendingListingsPerServer pending per server, at most
 // hfMaxCachedListings in all (the oldest answered listings make room first).
+// The expired listings it prunes first leave their documents: those of
+// other servers are republished here, l's own by the caller once l is added
+// (and here when it is refused, as nothing else would republish it).
 func (s *Service) addHFListing(l *hfListing, now time.Time) error {
+	changed, err := s.cacheHFListing(l, now)
+	for id := range changed {
+		if id != l.serverID || err != nil {
+			s.transferDocumentChanged(id)
+		}
+	}
+	return err
+}
+
+// cacheHFListing is addHFListing under storageRuntime.mu; it returns the
+// servers that lost an expired pending request.
+func (s *Service) cacheHFListing(l *hfListing, now time.Time) (map[string]struct{}, error) {
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
 	if s.storage.hfListings == nil {
 		s.storage.hfListings = map[string]*hfListing{}
 	}
-	// Expired pending requests leave the document with the push that follows.
-	s.pruneHFListingsLocked(now)
+	changed := s.pruneHFListingsLocked(now)
 	if s.pendingListingsOfLocked(l.serverID) >= hfMaxPendingListingsPerServer {
-		return ErrStorageHFListingLimit
+		return changed, ErrStorageHFListingLimit
 	}
 	for len(s.storage.hfListings) >= hfMaxCachedListings {
 		oldest := s.oldestAnsweredListingLocked("", func(*hfListing) bool { return true })
 		if oldest == nil {
-			return ErrStorageHFListingLimit
+			return changed, ErrStorageHFListingLimit
 		}
 		delete(s.storage.hfListings, oldest.requestID)
 	}
 	s.storage.hfListings[l.requestID] = l
-	return nil
+	return changed, nil
 }
 
 // pendingListingsOfLocked counts serverID's pending listings. Call with
@@ -533,6 +553,9 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	if err := validateHFImportNaming(req); err != nil {
 		return StorageJobDTO{}, err
 	}
+	if err := s.checkStorageVersions(srv.ID, routing.StoragePackage{Kind: routing.StorageKindModel, Version: req.Version, Variant: req.Variant}); err != nil {
+		return StorageJobDTO{}, err
+	}
 	if st := s.storageStatus(ctx, srv); !st.Effective || !st.ModelsDir {
 		return StorageJobDTO{}, ErrStorageDirNotConfigured
 	}
@@ -556,7 +579,7 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	// not all pass against the same free bytes and fail late on the agent
 	// (hf.no_space). A running import's downloaded part is counted twice,
 	// which errs on the safe side.
-	pending, err := s.activeImportBytes(ctx, srv.ID)
+	pending, err := s.activeImportBytes(ctx, srv.ID, routing.StorageJobHFImport)
 	if err != nil {
 		return StorageJobDTO{}, err
 	}
@@ -581,13 +604,20 @@ func (s *Service) CreateHFImport(ctx context.Context, principal auth.Token, serv
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
 }
 
-// validateHFImportNaming checks the category and name of an import request.
+// validateHFImportNaming checks the category, name, version and variant of an
+// import request.
 func validateHFImportNaming(req CreateHFImportRequest) error {
 	if !routing.ValidStorageCategory(req.Category) {
 		return storageHFImportInvalid("category must be one of %s", strings.Join(routing.StorageModelCategories, ", "))
 	}
 	if !routing.ValidStorageSegment(req.Name) {
 		return storageHFImportInvalid("name must be a safe segment")
+	}
+	if req.Version != "" && !routing.ValidStorageSegment(req.Version) {
+		return storageHFImportInvalid("version must be a safe segment")
+	}
+	if err := validateStorageVariant(req.Variant); err != nil {
+		return storageHFImportInvalid("variant must be a safe segment other than _")
 	}
 	return nil
 }
@@ -597,14 +627,18 @@ func validateHFImportNaming(req CreateHFImportRequest) error {
 // outcome must report exactly it (recordIngestOutcome checks).
 func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportRequest, serverID string, listing hfListing, files []AgentHFFileSpecDTO, total int64) (routing.StoragePackage, routing.StorageJob, error) {
 	now := s.clock().UTC()
+	version := req.Version
+	if version == "" && s.storageAgentHasVersions(serverID) {
+		version = hfDefaultVersion(listing.commit)
+	}
 	pkg := routing.StoragePackage{
 		ID: "spk_" + compactRandomHex(16), ServerID: serverID, Kind: routing.StorageKindModel, Category: req.Category,
-		Name: req.Name, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
-		State: routing.StoragePackageIngesting, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
+		Name: req.Name, Version: version, Variant: req.Variant, Source: routing.StorageSourceHuggingFace, HFRepo: listing.repo, HFRevision: listing.commit,
+		State: routing.StoragePackageIngesting, Shared: req.Shared, CreatedBy: principal.UserID, SizeBytes: total, CreatedAt: now, UpdatedAt: now,
 	}
 	snap := StorageJobSnapshot{
-		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name,
-		Files: make([]StorageSnapshotFile, 0, len(files)), HFRepo: listing.repo, HFCommit: listing.commit, HFFiles: files,
+		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version, Variant: pkg.Variant,
+		Files: make([]StorageSnapshotFile, 0, len(files)), HFRepo: listing.repo, HFCommit: listing.commit, HFFiles: files, Shared: pkg.Shared,
 	}
 	for _, f := range files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, HFPath: f.Path})
@@ -622,6 +656,17 @@ func (s *Service) hfImportRecords(principal auth.Token, req CreateHFImportReques
 		PackageSnapshot: string(raw), BytesTotal: total, CreatedAt: now,
 	}
 	return pkg, job, nil
+}
+
+// hfDefaultVersion is the version an import without one gets: the first 12
+// characters of the resolved commit (the whole commit when it is shorter), on
+// a storage agent that declares storage_versions; without it the import stays
+// unversioned.
+func hfDefaultVersion(commit string) string {
+	if len(commit) > 12 {
+		return commit[:12]
+	}
+	return commit
 }
 
 // hfImportFiles resolves the chosen paths against the listing, ordered by
@@ -656,15 +701,16 @@ func hfImportFiles(listing hfListing, paths []string) ([]AgentHFFileSpecDTO, err
 }
 
 // activeImportBytes sums the BytesTotal of serverID's queued and running
-// Hugging Face imports.
-func (s *Service) activeImportBytes(ctx context.Context, serverID string) (int64, error) {
+// imports of kind (Hugging Face imports fill the models directory, GitHub
+// imports the binaries directory).
+func (s *Service) activeImportBytes(ctx context.Context, serverID, kind string) (int64, error) {
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return 0, err
 	}
 	var n int64
 	for _, j := range jobs {
-		if j.SourceServerID == serverID && j.Kind == routing.StorageJobHFImport {
+		if j.SourceServerID == serverID && j.Kind == kind {
 			n += j.BytesTotal
 		}
 	}

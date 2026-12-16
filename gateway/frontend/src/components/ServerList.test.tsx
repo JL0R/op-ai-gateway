@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ServerList } from './ServerList';
 import { ToastProvider } from './shared/ToastProvider';
 import { messages } from '../i18n';
-import { PortalApiError } from '../api';
+import { PortalApiError, type StorageJob, type StoragePackage } from '../api';
 import type {
   AdminGroupCandidate,
   CreateServerRequest,
@@ -385,6 +385,9 @@ function baseServerListApi(): ServerListApi {
     runtimeSpec: vi.fn(async () => defaultRuntimeSpec()),
     runtimeWarnings: vi.fn(async () => ({ warnings: [] })),
     serverAdminGroupCandidates: vi.fn(async () => []),
+    setStoragePackageDependencies: vi.fn(async () => ({}) as StoragePackage),
+    compareStoragePackages: vi.fn(async () => ({ common: [] })),
+    extractToSharedPackage: vi.fn(async () => ({}) as StorageJob),
     getStorageCatalog: vi.fn(async () => ({
       packages: [],
       can_manage: false,
@@ -399,6 +402,9 @@ function baseServerListApi(): ServerListApi {
         listen_port: 0,
         max_concurrent_transfers: 0,
         max_transfer_mbps: 0,
+        versions: true,
+        shared_packages: true,
+        github: false,
       },
     })),
     deleteStoragePackage: vi.fn(),
@@ -407,6 +413,14 @@ function baseServerListApi(): ServerListApi {
     requestHFListing: vi.fn(),
     getHFListing: vi.fn(),
     createHFImport: vi.fn(),
+    listGitHubSources: vi.fn(async () => []),
+    createGitHubSource: vi.fn(),
+    deleteGitHubSource: vi.fn(),
+    requestGitHubListing: vi.fn(),
+    getGitHubListing: vi.fn(),
+    createGitHubImport: vi.fn(),
+    updateGitHubSource: vi.fn(),
+    setStoragePackageExcluded: vi.fn(),
     listStorageJobs: vi.fn(async () => []),
     listServerStorageJobs: vi.fn(async () => []),
     listInstalledPackages: vi.fn(async () => ({
@@ -415,6 +429,7 @@ function baseServerListApi(): ServerListApi {
       packages: [],
     })),
     deleteInstalledPackage: vi.fn(),
+    verifyInstalledPackage: vi.fn(),
     listCopyTargets: vi.fn(async () => []),
     createCopyJobs: vi.fn(async () => []),
     getStorageMirror: vi.fn(),

@@ -2359,7 +2359,10 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	}
 	req.ServerID = serverID
 	slog.Debug("agent telemetry received", "server_id", serverID, "gpus", len(req.GPUs), "has_host", req.Host != nil)
-	now := time.Now().UTC()
+	// received keeps the monotonic reading that UTC strips: the installed
+	// inventory writes are ordered by it.
+	received := time.Now()
+	now := received.UTC()
 	// Parsed once and reused below at the AgentFeatures.Set call site (this
 	// sample's declared capability set) and here for the per-server metric
 	// aggregate -- see runtimeModelProbeFeature's doc for why this
@@ -2624,7 +2627,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	s.ingestStorageTelemetry(ctx, serverID, req)
 	// Best-effort replacement of the installed-package inventory; a no-op
 	// unless this sample carries the field.
-	s.writeBackInstalledPackages(ctx, serverID, req.InstalledPackages, now)
+	s.writeBackInstalledPackages(ctx, serverID, req.InstalledPackages, received)
 	// Best-effort write of the agent-reported LAN interfaces; notifies the
 	// server's clusters only when its effective LAN address changed.
 	s.writeBackLANInterfaces(ctx, serverID, req.Interfaces)

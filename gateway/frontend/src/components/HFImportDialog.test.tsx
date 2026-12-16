@@ -11,7 +11,7 @@ import type { HFListing, StorageAgentStatus } from '../api';
 const t = messages.de;
 afterEach(cleanup);
 
-const status = { models_dir: true, binaries_dir: true } as StorageAgentStatus;
+const status = { models_dir: true, binaries_dir: true, versions: true } as StorageAgentStatus;
 
 function listing(over: Partial<HFListing>): HFListing {
   return {
@@ -31,7 +31,7 @@ function listing(over: Partial<HFListing>): HFListing {
   };
 }
 
-function setup(over: Record<string, unknown> = {}) {
+function setup(over: Record<string, unknown> = {}, st: StorageAgentStatus = status) {
   const api = {
     requestHFListing: vi.fn(async () => listing({ state: 'pending', files: [] })),
     getHFListing: vi.fn(async () => listing({})),
@@ -43,7 +43,7 @@ function setup(over: Record<string, unknown> = {}) {
   const utils = render(
     <HFImportDialog
       serverId="srv_1"
-      status={status}
+      status={st}
       open
       onClose={vi.fn()}
       onDone={onDone}
@@ -79,10 +79,64 @@ describe('HFImportDialog', () => {
         request_id: 'req1',
         category: 'chat',
         name: 'My-Model',
+        version: 'c'.repeat(12),
+        variant: '',
         paths: ['b.gguf'],
       }),
     );
     expect(onDone).toHaveBeenCalled();
+  });
+
+  it('prefills the version with the 12-char commit and sends an edited version and variant', async () => {
+    const { api } = setup();
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    expect(screen.getByLabelText(t.hfVersion)).toHaveValue('c'.repeat(12));
+    fireEvent.change(screen.getByLabelText(t.hfVersion), { target: { value: 'r2' } });
+    fireEvent.change(screen.getByLabelText(t.hfVariant), { target: { value: 'Q4_K_M' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    fireEvent.click(screen.getByRole('button', { name: t.hfImportStart }));
+    await waitFor(() =>
+      expect(api.createHFImport).toHaveBeenCalledWith(
+        'srv_1',
+        expect.objectContaining({ version: 'r2', variant: 'Q4_K_M' }),
+      ),
+    );
+  });
+
+  it('keeps the variant disabled while the version is empty', async () => {
+    setup();
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    fireEvent.change(screen.getByLabelText(t.hfVersion), { target: { value: '' } });
+    expect(screen.getByLabelText(t.hfVariant)).toBeDisabled();
+  });
+
+  it('refuses the reserved variant _ like the server', async () => {
+    setup();
+    list();
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    const start = screen.getByRole('button', { name: t.hfImportStart });
+    expect(start).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(t.hfVariant), { target: { value: '_' } });
+    expect(start).toBeDisabled();
+    expect(screen.getByText(t.storageUploadErrVariant)).toBeInTheDocument();
+  });
+
+  it('hides version and variant and sends no commit for a server without version support', async () => {
+    const { api } = setup({}, { ...status, versions: false });
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    expect(screen.queryByLabelText(t.hfVersion)).toBeNull();
+    expect(screen.queryByLabelText(t.hfVariant)).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    fireEvent.click(screen.getByRole('button', { name: t.hfImportStart }));
+    await waitFor(() =>
+      expect(api.createHFImport).toHaveBeenCalledWith(
+        'srv_1',
+        expect.objectContaining({ version: '', variant: '' }),
+      ),
+    );
   });
 
   it('disables an unimportable file, so its path is never sent', async () => {
@@ -155,5 +209,25 @@ describe('HFImportDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: t.hfImportStart }));
     expect(await screen.findByText(new RegExp(t.errorStorageHFListingExpired))).toBeInTheDocument();
     expect(api.createHFImport).toHaveBeenCalled();
+  });
+
+  it('sends shared: true when the shared box is ticked and hides it without support', async () => {
+    const { api } = setup({}, { ...status, shared_packages: true });
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    fireEvent.click(screen.getByRole('checkbox', { name: t.storageUploadShared }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'a.gguf (1.00 KiB)' }));
+    fireEvent.click(screen.getByRole('button', { name: t.hfImportStart }));
+    await waitFor(() =>
+      expect(api.createHFImport).toHaveBeenCalledWith(
+        'srv_1',
+        expect.objectContaining({ shared: true }),
+      ),
+    );
+    cleanup();
+    setup();
+    list();
+    await screen.findByText('a.gguf (1.00 KiB)');
+    expect(screen.queryByRole('checkbox', { name: t.storageUploadShared })).toBeNull();
   });
 });

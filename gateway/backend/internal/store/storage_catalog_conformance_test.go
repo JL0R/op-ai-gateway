@@ -486,3 +486,311 @@ func TestConformanceStorageCatalogJobInstallTarget(t *testing.T) {
 		}
 	})
 }
+
+func TestStorageCatalogVariantKey(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		binary := func(id, variant, platform string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Kind, p.Category, p.Name, p.Version = routing.StorageKindBinary, "", "llama", "b13335"
+			p.Variant, p.Platform = variant, platform
+			return p
+		}
+		model := func(id, variant string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Name, p.Version, p.Variant = "qwen", "abc123def456", variant
+			return p
+		}
+		for _, p := range []routing.StoragePackage{
+			binary("pkg_cuda", "cuda-12.4", "linux-x86_64"),
+			binary("pkg_vulkan", "vulkan", "linux-x86_64"),
+			binary("pkg_cuda_win", "cuda-12.4", "windows-x86_64"),
+			model("pkg_q8", "Q8_0"),
+			model("pkg_bf16", "BF16"),
+		} {
+			if err := s.CreateStoragePackage(ctx, p); err != nil {
+				t.Fatalf("create %s: %v", p.ID, err)
+			}
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_cuda_dup", "cuda-12.4", "linux-x86_64")); !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("duplicate variant+platform = %v, want ErrStoragePackageExists", err)
+		}
+		if err := s.CreateStoragePackage(ctx, model("pkg_q8_dup", "Q8_0")); !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("duplicate model variant = %v, want ErrStoragePackageExists", err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_vulkan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Variant != "vulkan" {
+			t.Fatalf("variant = %q, want vulkan", got.Variant)
+		}
+	})
+}
+
+func TestStorageCatalogUnsetAndSetVariantCoexist(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		for _, c := range []struct{ id, variant string }{{"pkg_plain", ""}, {"pkg_vk", "vulkan"}} {
+			p := storageTestPackage(c.id, "srv_a", now)
+			p.Variant = c.variant
+			if err := s.CreateStoragePackage(ctx, p); err != nil {
+				t.Fatalf("create %s: %v", c.id, err)
+			}
+		}
+	})
+}
+
+func TestStoragePackageReadyPlatformCollision(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		binary := func(id, platform string) routing.StoragePackage {
+			p := storageTestPackage(id, "srv_a", now)
+			p.Kind, p.Category, p.Name, p.Version, p.Platform = routing.StorageKindBinary, "", "llama", "b1", platform
+			return p
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_taken", "linux-x86_64")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CreateStoragePackage(ctx, binary("pkg_new", "")); err != nil {
+			t.Fatal(err)
+		}
+		err := s.SetStoragePackageReady(ctx, "pkg_new", routing.StoragePackageContent{Platform: "linux-x86_64"})
+		if !errors.Is(err, routing.ErrStoragePackageExists) {
+			t.Fatalf("ready onto a taken key = %v, want ErrStoragePackageExists", err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_new")
+		if err != nil || got.State != routing.StoragePackageIngesting || got.Platform != "" {
+			t.Fatalf("package after the refused ready = %+v, %v", got, err)
+		}
+		if err := s.SetStoragePackageReady(ctx, "pkg_new", routing.StoragePackageContent{Platform: "darwin-arm64"}); err != nil {
+			t.Fatalf("ready onto a free key: %v", err)
+		}
+	})
+}
+
+// sharedTestPackage creates a ready package on srv_a; shared marks it as an
+// explicit shared package.
+func sharedTestPackage(ctx context.Context, t *testing.T, s routing.Store, id, serverID, name string, shared bool, now time.Time) {
+	t.Helper()
+	p := storageTestPackage(id, serverID, now)
+	p.Name, p.Shared = name, shared
+	if err := s.CreateStoragePackage(ctx, p); err != nil {
+		t.Fatalf("create %s: %v", id, err)
+	}
+}
+
+func TestStoragePackageDepsRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		sharedTestPackage(ctx, t, s, "pkg_main", "srv_a", "llama", false, now)
+		sharedTestPackage(ctx, t, s, "pkg_z", "srv_a", "zlib", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_a", "srv_a", "cudart", true, now)
+
+		sharedTestPackage(ctx, t, s, "pkg_b", "srv_a", "whisper", false, now)
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_z", "pkg_a", "pkg_z"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStoragePackageDeps(ctx, "pkg_b", []string{"pkg_a"}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"pkg_a", "pkg_z"}; !reflect.DeepEqual(got.Deps, want) {
+			t.Errorf("Deps = %v, want %v (sorted, deduplicated)", got.Deps, want)
+		}
+		if got.Shared {
+			t.Error("pkg_main Shared = true, want false")
+		}
+		list, err := s.StoragePackagesByServer(ctx, "srv_a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range list {
+			switch p.ID {
+			case "pkg_main":
+				if !reflect.DeepEqual(p.Deps, []string{"pkg_a", "pkg_z"}) {
+					t.Errorf("listed pkg_main Deps = %v", p.Deps)
+				}
+			case "pkg_b":
+				if !reflect.DeepEqual(p.Deps, []string{"pkg_a"}) {
+					t.Errorf("listed pkg_b Deps = %v", p.Deps)
+				}
+			case "pkg_a", "pkg_z":
+				if !p.Shared || len(p.Deps) != 0 {
+					t.Errorf("listed %s Shared = %v Deps = %v, want shared without deps", p.ID, p.Shared, p.Deps)
+				}
+			}
+		}
+
+		// The set is replaced, and an empty set clears it.
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_z"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.StoragePackage(ctx, "pkg_main"); !reflect.DeepEqual(got.Deps, []string{"pkg_z"}) {
+			t.Errorf("replaced Deps = %v, want [pkg_z]", got.Deps)
+		}
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.StoragePackage(ctx, "pkg_main"); len(got.Deps) != 0 {
+			t.Errorf("cleared Deps = %v, want none", got.Deps)
+		}
+		if err := s.SetStoragePackageDeps(ctx, "pkg_missing", nil); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+			t.Errorf("unknown package err = %v, want ErrStoragePackageNotFound", err)
+		}
+	})
+}
+
+func TestStoragePackageDepsRefused(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		storageTestServer(ctx, t, s, "srv_b", now)
+		sharedTestPackage(ctx, t, s, "pkg_main", "srv_a", "llama", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_plain", "srv_a", "plain", false, now)
+		sharedTestPackage(ctx, t, s, "pkg_other", "srv_b", "cudart", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_ok", "srv_a", "ok", true, now)
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_ok"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			name string
+			ids  []string
+			want error
+		}{
+			{"self", []string{"pkg_main"}, routing.ErrStoragePackageDepSelf},
+			{"not shared", []string{"pkg_plain"}, routing.ErrStoragePackageDepNotShared},
+			{"other server", []string{"pkg_other"}, routing.ErrStoragePackageDepOtherServer},
+			{"unknown", []string{"pkg_missing"}, routing.ErrStoragePackageNotFound},
+			{"valid one refused with the set", []string{"pkg_ok", "pkg_plain"}, routing.ErrStoragePackageDepNotShared},
+		} {
+			if err := s.SetStoragePackageDeps(ctx, "pkg_main", c.ids); !errors.Is(err, c.want) {
+				t.Errorf("%s: err = %v, want %v", c.name, err, c.want)
+			}
+		}
+		got, err := s.StoragePackage(ctx, "pkg_main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Deps, []string{"pkg_ok"}) {
+			t.Errorf("Deps after refused writes = %v, want the old set [pkg_ok]", got.Deps)
+		}
+	})
+}
+
+func TestStoragePackageDependants(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		sharedTestPackage(ctx, t, s, "pkg_cudart", "srv_a", "cudart", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_b", "srv_a", "b", false, now)
+		sharedTestPackage(ctx, t, s, "pkg_a", "srv_a", "a", false, now)
+		for _, id := range []string{"pkg_b", "pkg_a"} {
+			if err := s.SetStoragePackageDeps(ctx, id, []string{"pkg_cudart"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := s.StoragePackageDependants(ctx, "pkg_cudart")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"pkg_a", "pkg_b"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("dependants = %v, want %v", got, want)
+		}
+		if got, err = s.StoragePackageDependants(ctx, "pkg_a"); err != nil || len(got) != 0 {
+			t.Errorf("dependants of a package nobody needs = %v, %v; want none", got, err)
+		}
+	})
+}
+
+func TestDeletingDependantCascadesDeps(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		sharedTestPackage(ctx, t, s, "pkg_cudart", "srv_a", "cudart", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_main", "srv_a", "llama", false, now)
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_cudart"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteStoragePackage(ctx, "pkg_main"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.StoragePackageDependants(ctx, "pkg_cudart"); err != nil || len(got) != 0 {
+			t.Errorf("dependants after deleting the dependant = %v, %v; want none", got, err)
+		}
+		if err := s.DeleteStoragePackage(ctx, "pkg_cudart"); err != nil {
+			t.Errorf("delete shared once nobody depends on it: %v", err)
+		}
+	})
+}
+
+// A shared package that still has a dependant cannot be deleted: the foreign
+// key has no cascade on purpose, the portal maps the error.
+func TestDeletingSharedWithDependantFails(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		sharedTestPackage(ctx, t, s, "pkg_cudart", "srv_a", "cudart", true, now)
+		sharedTestPackage(ctx, t, s, "pkg_main", "srv_a", "llama", false, now)
+		if err := s.SetStoragePackageDeps(ctx, "pkg_main", []string{"pkg_cudart"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteStoragePackage(ctx, "pkg_cudart"); !errors.Is(err, routing.ErrStoragePackageHasDependants) {
+			t.Fatalf("deleting a shared package with a dependant = %v, want ErrStoragePackageHasDependants", err)
+		}
+		if _, err := s.StoragePackage(ctx, "pkg_cudart"); err != nil {
+			t.Errorf("shared package gone after the refused delete: %v", err)
+		}
+		if got, _ := s.StoragePackage(ctx, "pkg_main"); !reflect.DeepEqual(got.Deps, []string{"pkg_cudart"}) {
+			t.Errorf("dependant Deps = %v, want [pkg_cudart]", got.Deps)
+		}
+		// Deleting the whole server still works: package and dependant go together.
+		if err := s.DeleteAIServer(ctx, "srv_a"); err != nil {
+			t.Fatalf("delete server with a shared dependency: %v", err)
+		}
+	})
+}
+
+func TestStoragePackageExcludedRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_a", now)
+		pkg := storageTestPackage("pkg_1", "srv_a", now)
+		pkg.State = routing.StoragePackageReady
+		if err := s.CreateStoragePackage(ctx, pkg); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_1", true); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.StoragePackage(ctx, "pkg_1")
+		if err != nil || !got.ExcludeFromCleanup || got.State != routing.StoragePackageReady {
+			t.Fatalf("excluded package = %+v, %v", got, err)
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_1", false); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.StoragePackage(ctx, "pkg_1"); got.ExcludeFromCleanup {
+			t.Fatal("exclusion not lifted")
+		}
+		if err := s.SetStoragePackageExcluded(ctx, "pkg_nope", true); !errors.Is(err, routing.ErrStoragePackageNotFound) {
+			t.Fatalf("unknown package = %v", err)
+		}
+	})
+}

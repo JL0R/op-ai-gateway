@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
@@ -2794,5 +2795,850 @@ func TestSpecEnvOverridesMirrorEnv(t *testing.T) {
 		if slices.Contains(baseEnvNames, k) {
 			t.Errorf("%s is in baseEnvNames", k)
 		}
+	}
+}
+
+// fakeResolver is a DependencyResolver: every binary is a ledger file
+// unless notLedger is set (counted in lookups); LibraryDirs answers dirs and
+// err, counts its calls, and waits for block (when set) before answering.
+type fakeResolver struct {
+	mu        sync.Mutex
+	notLedger bool
+	// onlyLedger, when set, is the one binary InstalledFile knows.
+	onlyLedger string
+	// blockFrom, when above 1, lets the calls before it pass the block.
+	blockFrom int
+	lookups   int
+	dirs      []string
+	err       error
+	calls     int
+	block     chan struct{}
+}
+
+func (r *fakeResolver) InstalledFile(binary string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lookups++
+	if r.onlyLedger != "" {
+		return binary == r.onlyLedger
+	}
+	return !r.notLedger
+}
+
+func (r *fakeResolver) set(f func(r *fakeResolver)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f(r)
+}
+
+// LibraryDirs answers what the resolver held when the call began -- what a
+// real resolve reads from disk -- and then blocks on the block channel of
+// that moment, if any.
+func (r *fakeResolver) LibraryDirs(string) ([]string, error) {
+	r.mu.Lock()
+	r.calls++
+	block := r.block
+	if r.calls < r.blockFrom {
+		block = nil
+	}
+	dirs, err := slices.Clone(r.dirs), r.err
+	r.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	return dirs, err
+}
+
+func (r *fakeResolver) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func (r *fakeResolver) lookupCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lookups
+}
+
+// libEnvSpec is baseSpec whose child records what it received for this
+// host's library path variable in envLog.
+func libEnvSpec(id, model, envLog string) Spec {
+	s := baseSpec(id, model)
+	name, _ := libraryPathVar(runtime.GOOS)
+	s.Args = visibleDevicesStubArgs(envLog, name)
+	return s
+}
+
+// TestStartInjectsDependencyDirsWithoutOptIn: an allowlisted binary (the
+// installed-binary opt-in off) whose resolver names shared library dirs
+// starts with them prepended to the library path variable, the spec's own
+// value kept after them; a binary the resolver knows nothing of (nil, nil)
+// starts with its environment untouched.
+func TestStartInjectsDependencyDirsWithoutOptIn(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	shared := t.TempDir()
+	dirA, dirB := filepath.Join(shared, "cudart", "12.4"), filepath.Join(shared, "cublas", "12.4", "lib")
+	r := &fakeResolver{dirs: []string{dirA, dirB}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	name, sep := libraryPathVar(runtime.GOOS)
+
+	logs := t.TempDir()
+	withDeps := libEnvSpec("spec-a", "model-a", filepath.Join(logs, "a"))
+	withDeps.Env = map[string]string{name: "/opt/keep"}
+	m.Apply(Config{Specs: []Spec{withDeps}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if got, want := readEnvLog(t, filepath.Join(logs, "a")), "set:"+dirA+sep+dirB+sep+"/opt/keep"; got != want {
+		t.Fatalf("child %s = %q, want %q", name, got, want)
+	}
+	if st := statusFor(m, "spec-a"); st == nil || st.State != StateRunning {
+		t.Fatalf("status = %+v, want running", st)
+	}
+
+	// Every start resolves on its own, so the next start of the same binary
+	// sees the resolver's new answer: no dependencies, no injection.
+	r.set(func(r *fakeResolver) { r.dirs = nil })
+	plain := libEnvSpec("spec-b", "model-b", filepath.Join(logs, "b"))
+	m.Apply(Config{Specs: []Spec{withDeps, plain}})
+	if err := ensure(t, m, "model-b"); err != nil {
+		t.Fatalf("EnsureRunning(plain): %v", err)
+	}
+	if got := readEnvLog(t, filepath.Join(logs, "b")); got != "unset" {
+		t.Fatalf("child %s = %q, want unset (no dependencies, no injection)", name, got)
+	}
+}
+
+// dependencyMismatchRefusal is the refusal of a start whose shared package
+// changed: the code and the class, never a path.
+const dependencyMismatchRefusal = "runtime: a shared package the binary depends on failed verification (runtime.dependency_mismatch): file changed"
+
+// TestStartRefusedOnDependencyMismatch: a resolver failure refuses the
+// start not_permitted with runtime.dependency_mismatch, naming the failure
+// class and no path; so does a resolver answer that is not an absolute,
+// clean directory list.
+func TestStartRefusedOnDependencyMismatch(t *testing.T) {
+	skipOnWindows(t)
+	cases := map[string]struct {
+		r    *fakeResolver
+		want string
+	}{
+		"changed dependency": {&fakeResolver{err: dependencyCoded{classErr{"changed: /srv/ai/binaries/.shared/cudart/12.4/cudart.so", "file changed"}}}, dependencyMismatchRefusal},
+		"relative dir":       {&fakeResolver{dirs: []string{"lib"}}, "runtime: a shared package the binary depends on failed verification (runtime.dependency_mismatch): unexpected file"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			shrinkTimings(t)
+			policy := allowlistPolicy()
+			policy.Dependencies = c.r
+			m := newTestManager(t, policy)
+			m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+			if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+				t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+			}
+			st := statusFor(m, "spec-a")
+			if st == nil || st.State != StateNotPermitted || st.LastError == nil {
+				t.Fatalf("status = %+v, want not_permitted", st)
+			}
+			if st.LastError.Code != codeDependencyMismatch || st.LastError.Message != c.want {
+				t.Fatalf("last error = %+v, want code %s and %q", st.LastError, codeDependencyMismatch, c.want)
+			}
+		})
+	}
+}
+
+// TestDependencyResolveOffLoop: the resolver (which may hash whole
+// packages) runs off the event loop -- Status answers while it blocks -- and
+// instances waiting on one binary at the same time share the resolve in
+// flight (a later admission resolves again: every start verifies).
+func TestDependencyResolveOffLoop(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	block := make(chan struct{})
+	r := &fakeResolver{block: block}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a"), baseSpec("spec-b", "model-b")}})
+	errs := make(chan error, 2)
+	for _, model := range []string{"model-a", "model-b"} {
+		go func() { errs <- ensure(t, m, model) }()
+	}
+	waitUntil(t, 5*time.Second, "the resolve to start", func() bool { return r.callCount() == 1 })
+	done := make(chan struct{})
+	go func() { _ = m.Status(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Status blocked while a dependency resolve ran")
+	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves while one is in flight = %d, want 1 (shared by both waiting instances)", n)
+	}
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("EnsureRunning: %v", err)
+		}
+	}
+}
+
+// knownDemandSpecs are baseSpecs with a known RAM demand, so admission lets
+// them start side by side in one wake (no unknown-demand bootstrap wait).
+func knownDemandSpecs(ids ...string) []Spec {
+	var specs []Spec
+	for _, id := range ids {
+		s := baseSpec("spec-"+id, "model-"+id)
+		s.RAMMB = 64
+		specs = append(specs, s)
+	}
+	return specs
+}
+
+// startLateJoiner is the setup of the generation tests: model-a's start
+// begins a resolve of the shared binary, which blocks; then the resolver's
+// answer changes to change (what a later read of the disk would see) and
+// each of late begins its start while that first resolve still runs. With
+// cancelFirst, model-a's request is withdrawn before the release, so
+// nothing but the generation rule stands between a late start and the first
+// resolve's answer (model-a starting would hold the others back in this
+// test's admission). It returns the results of model-a's start and of each
+// late start, and the channel that releases the first resolve.
+func startLateJoiner(t *testing.T, r *fakeResolver, m *Manager, cancelFirst bool, change func(*fakeResolver), late ...string) (first chan error, joined []chan error, release chan struct{}) {
+	t.Helper()
+	release = make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = release })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	t.Cleanup(cancel)
+	first = make(chan error, 1)
+	go func() {
+		_, done, err := m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		first <- err
+	}()
+	waitUntil(t, 5*time.Second, "the first resolve to start", func() bool { return r.callCount() == 1 })
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		change(r)
+	})
+	for i, model := range late {
+		ch := make(chan error, 1)
+		joined = append(joined, ch)
+		go func() { ch <- ensure(t, m, model) }()
+		waitUntil(t, 5*time.Second, "the late start to wait", func() bool { return r.lookupCount() >= 2+i })
+	}
+	if cancelFirst {
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatalf("withdrawn first start = %v, want context.Canceled", err)
+		}
+		first <- nil
+		_ = m.Status() // the withdrawal reached the owner before the answer can
+	}
+	if n := r.callCount(); n != 1 {
+		t.Fatalf("resolves before the release = %d, want 1", n)
+	}
+	return first, joined, release
+}
+
+// TestDependencyResolveLateJoinerResolvesAgain: a start that begins while
+// a resolve of its binary already runs does not take that resolve's answer
+// -- the files may have changed after it read them. The first resolve
+// answers OK (its requester withdrew); the late start gets a resolve of its
+// own, which sees the change and refuses it.
+func TestDependencyResolveLateJoinerResolvesAgain(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b")})
+	first, joined, release := startLateJoiner(t, r, m, true, func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	}, "model-b")
+	close(release)
+	<-first
+	if err := <-joined[0]; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("late start = %v, want ErrNotPermitted from a fresh resolve", err)
+	}
+	if st := statusFor(m, "spec-b"); st == nil || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("late status = %+v, want code %s", st, codeDependencyMismatch)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveLateJoinerAfterFailure: the mirror case -- a stale
+// failure refuses only the start that waited for it; a start that began
+// while it ran gets a fresh resolve, which sees the repair and lets it
+// start.
+func TestDependencyResolveLateJoinerAfterFailure(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{err: dependencyCoded{classErr{"changed", "file changed"}}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b")})
+	first, joined, release := startLateJoiner(t, r, m, false, func(r *fakeResolver) { r.err = nil }, "model-b")
+	close(release)
+	if err := <-first; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("first start = %v, want ErrNotPermitted from the failure it waited for", err)
+	}
+	if err := <-joined[0]; err != nil {
+		t.Fatalf("late start = %v, want a start after the fresh resolve", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveGenerationSharesItsAnswer: every waiter of the
+// answered generation takes that answer. Two starts that begin while the
+// first resolve runs are both of the next generation: one fresh resolve
+// answers both of them (here with the change, refusing both), not the first
+// resolve's OK.
+func TestDependencyResolveGenerationSharesItsAnswer(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b", "c")})
+	first, joined, release := startLateJoiner(t, r, m, true, func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	}, "model-b", "model-c")
+	close(release)
+	<-first
+	for i, ch := range joined {
+		if err := <-ch; !errors.Is(err, ErrNotPermitted) {
+			t.Fatalf("late start %d = %v, want ErrNotPermitted from the shared second resolve", i, err)
+		}
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (one per generation)", n)
+	}
+}
+
+// TestDependencyResolveReaskKeepsItsWait: an instance waiting on resolve R
+// is re-asked while R runs -- by a new request for it and by the release of
+// a request on another spec -- and still takes R's answer: a continuing
+// wait keeps its generation, so routine re-asks cannot push its start back
+// and no extra resolve runs.
+func TestDependencyResolveReaskKeepsItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	// Co-resident, so spec-a's admission does not evict spec-b: the only
+	// thing between spec-a and its start is the resolve.
+	m.Apply(Config{Specs: knownDemandSpecs("a", "b"), Coresident: [][2]string{{"spec-a", "spec-b"}}})
+	if err := ensure(t, m, "model-b"); err != nil { // spec-b runs, for the release below
+		t.Fatalf("EnsureRunning(model-b): %v", err)
+	}
+	block := make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = block })
+	errs := make(chan error, 2)
+	go func() { errs <- ensure(t, m, "model-a") }()
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 2 })
+	r.set(func(r *fakeResolver) { r.block = nil })
+
+	held := r.lookupCount()
+	go func() { errs <- ensure(t, m, "model-a") }() // a new request re-asks the waiting instance
+	waitUntil(t, 5*time.Second, "the new request to re-ask it", func() bool { return r.lookupCount() > held })
+
+	held = r.lookupCount()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, release, err := m.EnsureRunning(ctx, "model-b")
+	if err != nil {
+		t.Fatalf("EnsureRunning(model-b) again: %v", err)
+	}
+	release() // a release on another spec re-asks the waiting instance
+	waitUntil(t, 5*time.Second, "the release to re-ask it", func() bool { return r.lookupCount() > held })
+
+	close(block)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("EnsureRunning(model-a) = %v, want the answer of R", err)
+		}
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (spec-b's and R; the re-asks start none)", n)
+	}
+}
+
+// TestDependencyResolveWithdrawnWaitEndsItsTag: an instance whose only
+// request is withdrawn while its resolve R runs ends its wait; a new
+// request for it, after a change and while R still runs, begins a new wait
+// and does not take R's answer -- a fresh resolve sees the change.
+func TestDependencyResolveWithdrawnWaitEndsItsTag(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: knownDemandSpecs("a")})
+	block := make(chan struct{})
+	r.set(func(r *fakeResolver) { r.block = block })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, done, err := m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		first <- err
+	}()
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 1 })
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("withdrawn request = %v, want context.Canceled", err)
+	}
+	_ = m.Status() // the withdrawal reached the owner
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	held := r.lookupCount()
+	again := make(chan error, 1)
+	go func() { again <- ensure(t, m, "model-a") }()
+	waitUntil(t, 5*time.Second, "the new request to wait", func() bool { return r.lookupCount() > held })
+	close(block)
+	if err := <-again; !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("new request = %v, want ErrNotPermitted from a fresh resolve, not R's OK", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveWithdrawnFloorEndsItsWait: an Apply that withdraws
+// the pin of an instance waiting on resolve R ends that wait, so the Apply
+// that restores the pin begins a new one: after a change, R's OK does not
+// start it -- a fresh resolve sees the change and refuses it.
+func TestDependencyResolveWithdrawnFloorEndsItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	block := make(chan struct{})
+	r := &fakeResolver{block: block}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	pinned := baseSpec("spec-a", "model-a")
+	pinned.Pinned = true
+	unpinned := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{pinned}})
+	waitUntil(t, 5*time.Second, "resolve R to start", func() bool { return r.callCount() == 1 })
+	m.Apply(Config{Specs: []Spec{unpinned}})
+	r.set(func(r *fakeResolver) {
+		r.block = nil
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	held := r.lookupCount()
+	m.Apply(Config{Specs: []Spec{pinned}})
+	waitUntil(t, 5*time.Second, "the restored pin to wait", func() bool { return r.lookupCount() > held })
+	close(block)
+	waitUntil(t, 5*time.Second, "the restored pin's answer", func() bool {
+		st := statusFor(m, "spec-a")
+		return st != nil && (st.State == StateRunning || st.State == StateStarting || st.State == StateNotPermitted)
+	})
+	st := statusFor(m, "spec-a")
+	if st.State != StateNotPermitted || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("status = %+v, want not_permitted with %s (never running on R's answer)", st, codeDependencyMismatch)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2", n)
+	}
+}
+
+// TestDependencyResolveBeneficiaryKeepsFirstClaim: a beneficiary (a ledger
+// file with dependencies) evicts an idle victim. The victim exits while the
+// beneficiary's fresh resolve -- its earlier answer was spent on the
+// admission that evicted -- is blocked, and a request for the victim is
+// queued: the victim must not start again before that resolve answers; on
+// the answer the beneficiary starts.
+func TestDependencyResolveBeneficiaryKeepsFirstClaim(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	if st := statusFor(h.m, "spec-b"); st == nil || st.State != StateStopped {
+		t.Fatalf("victim status = %+v, want stopped (evicted)", st)
+	}
+	victim, cancel := h.requestVictim(t)
+	defer cancel()
+	h.victimStaysDown(t, 300*time.Millisecond)
+	close(block)
+	if err := <-h.beneficiary; err != nil {
+		t.Fatalf("beneficiary = %v, want a start once its resolve answered", err)
+	}
+	cancel()
+	select {
+	case <-victim:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveBeneficiaryKeepsFirstClaimOverQueuedVictim is
+// TestDependencyResolveBeneficiaryKeepsFirstClaim with the victim's request
+// queued while the victim is still draining (a stubborn child holds the
+// drain open for the kill grace): the request is already queued when the
+// victim exits, and the victim still waits for the beneficiary's fresh
+// resolve.
+func TestDependencyResolveBeneficiaryKeepsFirstClaimOverQueuedVictim(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	setKillGrace(t, time.Second)
+	h := newFirstClaimHost(t, func(log string) []string { return append(stubArgs(0, 0, 0, log), "-ignore-sigterm") })
+	h.runVictimIdle(t)
+	block := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
+	go func() { h.beneficiary <- ensure(t, h.m, "model-a") }()
+	waitUntil(t, 5*time.Second, "the victim to drain for the beneficiary", func() bool {
+		st := statusFor(h.m, "spec-b")
+		return st != nil && st.State == StateDraining
+	})
+	victim, cancel := h.requestVictim(t)
+	defer cancel()
+	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return h.r.callCount() == 2 })
+	h.victimStaysDown(t, 300*time.Millisecond)
+	close(block)
+	if err := <-h.beneficiary; err != nil {
+		t.Fatalf("beneficiary = %v, want a start once its resolve answered", err)
+	}
+	cancel()
+	select {
+	case <-victim:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveFirstClaimEndsWithItsWait: the first claim lives
+// exactly as long as the one post-eviction wait it was granted for. The
+// beneficiary evicts the idle victim, its fresh resolve R blocks, its request
+// is withdrawn (the wait ends) and R is released. A new request for the
+// beneficiary then waits on a new resolve: no claim stands, so an unrelated
+// spec-c that fits starts at once instead of waiting for that resolve.
+func TestDependencyResolveFirstClaimEndsWithItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	h.cancelBeneficiary()
+	if err := <-h.beneficiary; !errors.Is(err, context.Canceled) {
+		t.Fatalf("withdrawn beneficiary = %v, want context.Canceled", err)
+	}
+	_ = h.m.Status() // the withdrawal reached the owner
+	again := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block = again })
+	close(block)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	late := make(chan error, 1)
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		late <- err
+	}()
+	waitUntil(t, 5*time.Second, "the beneficiary's new wait on a new resolve", func() bool { return h.r.callCount() == 3 })
+	if err := ensureWithin(t, h.m, "model-c", 3*time.Second); err != nil {
+		t.Fatalf("spec-c = %v, want a start at once: the ended wait's claim must not hold it", err)
+	}
+	close(again)
+	cancel()
+	select {
+	case <-late:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveFirstClaimIsBounded: a first claim whose resolve does
+// not answer within firstClaimBound ends, and the starts it held go on: the
+// victim starts again although the beneficiary's resolve is still blocked.
+func TestDependencyResolveFirstClaimIsBounded(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	setFirstClaimBound(t, 300*time.Millisecond)
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	victim, cancel := h.requestVictim(t)
+	defer cancel()
+	waitUntil(t, 5*time.Second, "the victim to start once the claim's bound passed", func() bool {
+		return countInvocations(t, h.invocations) == 2
+	})
+	if n := h.r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (the bound ends the claim, not the resolve)", n)
+	}
+	close(block)
+	cancel()
+	for _, ch := range []chan error{victim, h.beneficiary} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// firstClaimHost is the first-claim tests' host: spec-a, a ledger beneficiary
+// (the stub binary), and spec-b and spec-c, two non-ledger specs on a copy of
+// the stub binary, so neither resolves. The victim spec-b logs its
+// invocations.
+type firstClaimHost struct {
+	m           *Manager
+	r           *fakeResolver
+	invocations string
+	beneficiary chan error
+	cancelBen   context.CancelFunc
+}
+
+// newFirstClaimHost builds the host; victimArgs, when set, builds the
+// victim's args from its invocation log (default stubArgs).
+func newFirstClaimHost(t *testing.T, victimArgs func(log string) []string) *firstClaimHost {
+	t.Helper()
+	dir := t.TempDir()
+	otherBin := filepath.Join(dir, "other-server")
+	raw, err := os.ReadFile(stubchildPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherBin, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeResolver{onlyLedger: stubchildPath}
+	policy := LocalPolicy{AllowedBinaries: []string{stubchildPath, otherBin}, Dependencies: r}
+	m := newTestManager(t, policy)
+	specs := knownDemandSpecs("a", "b", "c")
+	invocations := filepath.Join(dir, "victim.log")
+	if victimArgs == nil {
+		victimArgs = func(log string) []string { return stubArgs(0, 0, 0, log) }
+	}
+	specs[1].Binary = otherBin
+	specs[1].Args = victimArgs(invocations)
+	specs[2].Binary = otherBin
+	m.Apply(Config{Specs: specs})
+	return &firstClaimHost{m: m, r: r, invocations: invocations, beneficiary: make(chan error, 1)}
+}
+
+func (h *firstClaimHost) runVictimIdle(t *testing.T) {
+	t.Helper()
+	if err := ensure(t, h.m, "model-b"); err != nil {
+		t.Fatalf("EnsureRunning(model-b): %v", err)
+	}
+}
+
+// evictAndBlockFreshResolve requests the beneficiary: its first resolve
+// passes, it evicts the idle victim, and its fresh resolve after the victim's
+// exit blocks on the returned channel.
+func (h *firstClaimHost) evictAndBlockFreshResolve(t *testing.T) chan struct{} {
+	t.Helper()
+	block := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	h.cancelBen = cancel
+	t.Cleanup(cancel)
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		h.beneficiary <- err
+	}()
+	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return h.r.callCount() == 2 })
+	return block
+}
+
+func (h *firstClaimHost) cancelBeneficiary() { h.cancelBen() }
+
+// requestVictim requests the victim and waits until its admission asked the
+// resolver's lookup (it is no ledger file), which happens before a first
+// claim can hold it: proof the request arrived.
+func (h *firstClaimHost) requestVictim(t *testing.T) (chan error, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	victim := make(chan error, 1)
+	asked := h.r.lookupCount()
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-b")
+		if err == nil {
+			done()
+		}
+		victim <- err
+	}()
+	waitUntil(t, 5*time.Second, "the victim's request to be admitted", func() bool { return h.r.lookupCount() > asked })
+	return victim, cancel
+}
+
+// victimStaysDown fails the test if the victim starts again within d.
+func (h *firstClaimHost) victimStaysDown(t *testing.T, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if n := countInvocations(t, h.invocations); n != 1 {
+			t.Fatalf("victim started %d times while the beneficiary's resolve ran, want 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestResolvesDependencies: only a native spec under a configured resolver
+// resolves dependencies; a WSL spec never does (WSL targets get no shared
+// packages).
+func TestResolvesDependencies(t *testing.T) {
+	native := Spec{Binary: "/srv/ai/binaries/llama/b1/llama-server"}
+	wsl := Spec{Binary: "/srv/ai/binaries/vllm/v1/bin/vllm", Execution: &Execution{Mode: ExecutionModeWSL, WSL: &WSLExecution{Distro: "Ubuntu"}}}
+	if !wsl.IsWSL() {
+		t.Fatal("fixture is not a WSL spec")
+	}
+	r := &fakeResolver{}
+	if !(LocalPolicy{Dependencies: r}).resolvesDependencies(native) {
+		t.Fatal("a native spec does not resolve its dependencies")
+	}
+	if (LocalPolicy{Dependencies: r}).resolvesDependencies(wsl) {
+		t.Fatal("a WSL spec resolves dependencies")
+	}
+	if (LocalPolicy{}).resolvesDependencies(native) {
+		t.Fatal("no resolver, yet dependencies are resolved")
+	}
+}
+
+// TestDependencyResolveEveryStart (ruling R18): every start of a ledger
+// file gets a resolve of its own -- no time window -- so a dependency that
+// changes between two starts refuses the second one at once.
+func TestDependencyResolveEveryStart(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	clock := newFakeClock()
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	policy.now = clock.Now
+	m := newTestManager(t, policy)
+	spec := baseSpec("spec-a", "model-a")
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if n := r.callCount(); n != 2 {
+		t.Fatalf("resolves for two starts = %d, want 2", n)
+	}
+	r.set(func(r *fakeResolver) {
+		r.err = dependencyCoded{classErr{"changed", "file changed"}}
+	})
+	restart(t, m, spec)
+	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("start right after the change = %v, want ErrNotPermitted", err)
+	}
+	if st := statusFor(m, "spec-a"); st == nil || st.LastError == nil || st.LastError.Code != codeDependencyMismatch {
+		t.Fatalf("status = %+v, want code %s", st, codeDependencyMismatch)
+	}
+}
+
+// dependencyCoded marks an error with the install ledger's dependency code
+// (install.Error.ErrorCode), as the ledger does for a shared package.
+type dependencyCoded struct{ error }
+
+func (dependencyCoded) ErrorCode() string { return codeDependencyMismatch }
+func (e dependencyCoded) Unwrap() error   { return e.error }
+
+// TestStartRefusedOnOwnPackageChange (ruling R18): an exact allowlist entry
+// into an installed package, the opt-in off, whose own package changed is
+// refused with the class and no code, not as a dependency mismatch, and the
+// refusal names no setting (the opt-in played no part).
+func TestStartRefusedOnOwnPackageChange(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{err: classErr{"changed: /srv/ai/binaries/llama/b1/llama-server", "file changed"}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	m.Apply(Config{Specs: []Spec{baseSpec("spec-a", "model-a")}})
+	if err := ensure(t, m, "model-a"); !errors.Is(err, ErrNotPermitted) {
+		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
+	}
+	st := statusFor(m, "spec-a")
+	const want = "runtime: installed package failed verification at start: file changed"
+	if st == nil || st.LastError == nil || st.LastError.Message != want || st.LastError.Code != "" {
+		t.Fatalf("status = %+v, want %q without a code", st, want)
+	}
+}
+
+// TestNonLedgerBinarySkipsResolve: a binary the resolver's cheap lookup
+// does not know starts at once, never resolved, its environment untouched.
+func TestNonLedgerBinarySkipsResolve(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{notLedger: true, dirs: []string{"/never"}}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	logs := t.TempDir()
+	m.Apply(Config{Specs: []Spec{libEnvSpec("spec-a", "model-a", filepath.Join(logs, "a"))}})
+	if err := ensure(t, m, "model-a"); err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if got := readEnvLog(t, filepath.Join(logs, "a")); got != "unset" {
+		t.Fatalf("child env = %q, want unset", got)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.calls != 0 || r.lookups == 0 {
+		t.Fatalf("lookups %d, resolves %d; want the lookup only", r.lookups, r.calls)
+	}
+}
+
+// TestDependencyResolveBurstWaitsForItsOwn: a burst instance of a ledger
+// file waits for its own start's resolve (there is no result to reuse) and
+// then starts.
+func TestDependencyResolveBurstWaitsForItsOwn(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	r := &fakeResolver{}
+	policy := allowlistPolicy()
+	policy.Dependencies = r
+	m := newTestManager(t, policy)
+	spec := baseSpec("S", "m")
+	spec.Replicable = true
+	spec.RAMMB = 64
+	m.Apply(Config{Specs: []Spec{spec}})
+	if err := ensure(t, m, "m#1"); err != nil {
+		t.Fatalf("EnsureRunning(m#1) = %v, want a start", err)
+	}
+	if r.callCount() == 0 {
+		t.Fatal("the burst start was not resolved")
+	}
+}
+
+// TestInstalledRefusalNamesExtraLink: the ledger's "extra link" class (a hard
+// link to an installed file the agent did not make) reaches the refusal text;
+// a class outside the allowlist still does not.
+func TestInstalledRefusalNamesExtraLink(t *testing.T) {
+	if got := InstalledVerifyRefusal(installedClass("extra link")).Error(); !strings.HasSuffix(got, ": extra link") {
+		t.Fatalf("refusal = %q, want the class extra link", got)
+	}
+	if got := InstalledVerifyRefusal(installedClass("/some/path")).Error(); !strings.HasSuffix(got, ": verification error") {
+		t.Fatalf("refusal = %q, want verification error", got)
 	}
 }

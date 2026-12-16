@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +39,12 @@ var (
 	// does not list (an extra file, a symlink, a special file), or a directory
 	// component down to the package is not a real directory.
 	ErrInstalledUnexpectedFile error = &verifyError{"an installed package holds an unexpected file", "unexpected file"}
+	// ErrInstalledExtraLink: a listed file has a hard link the agent did not
+	// make (ADR-157's link rule; checkLinks): created outside the agent, for
+	// example by cp -al, hardlink, jdupes -L, rdfind or fsutil hardlink.
+	// The extra link may lie anywhere on the volume, so nothing unexpected
+	// shows inside the package.
+	ErrInstalledExtraLink error = &verifyError{"an installed package file has a hard link the agent did not make", "extra link"}
 )
 
 // verifyError is a verification failure: a fixed message and its class.
@@ -88,6 +95,9 @@ var (
 	ErrLedgerRecordInvalid = errors.New("the install record is not valid for this agent")
 	// ErrLedgerConflict: another job already holds the job id or the path.
 	ErrLedgerConflict = errors.New("the install record conflicts with an existing one")
+	// ErrLedgerNested: the path lies inside, or around, the directory of
+	// another job's record on the same target.
+	ErrLedgerNested = errors.New("the install record nests with an existing one")
 	// ErrLedgerNotPending: Commit/Abort for a job that has no pending record.
 	ErrLedgerNotPending = errors.New("no pending install record for this job")
 )
@@ -210,8 +220,19 @@ type Ledger struct {
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
 	snapPrep map[string]*preparedSnapshot
-	changed  chan struct{}
-	subs     []chan struct{} // Subscribe's channels, signalled with changed
+	// treeless holds the job ids of dormant pending records without a tree
+	// of their own (reconcilePending): kept because their tree failed
+	// verification, or because a committed record holds their place. Such
+	// a record never starts, so it is no dependant (HasDependants).
+	treeless map[string]struct{}
+	// links holds the recorded Linked paths of the committed, pending and
+	// dormant native records by store entry (install dir, SHA-256, mode):
+	// the paths a store entry's links may be besides the entry itself
+	// (checkLinks). Rebuilt with every change (rebuildLocked). Each path
+	// counts once; a dormant record at a place a live one holds does not.
+	links   map[linkKey][]linkPath
+	changed chan struct{}
+	subs    []chan struct{} // Subscribe's channels, signalled with changed
 }
 
 // LedgerDirs are the install directories records are validated against.
@@ -234,7 +255,9 @@ const (
 	// was committed.
 	ReconcileCommitted ReconcileOutcome = "committed"
 	// ReconcileDropped: the record was dropped; the disk was left untouched
-	// (nothing at the final path, or a tree that did not verify).
+	// (nothing at the final path, or a tree that did not verify). A record
+	// whose tree links store entries (ADR-157) is kept dormant instead, so
+	// its paths keep counting for the link rule of its siblings.
 	ReconcileDropped ReconcileOutcome = "dropped"
 	// ReconcileInterrupted: a scripted install crashed while at its final
 	// path (phase scripting). Its tree was removed (or, if that failed, the
@@ -291,6 +314,8 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		wslStats:   map[string][]StatKey{},
 		wslFailed:  map[string]time.Time{},
 		snapPrep:   map[string]*preparedSnapshot{},
+		links:      map[linkKey][]linkPath{},
+		treeless:   map[string]struct{}{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -375,7 +400,9 @@ func (l *Ledger) loadSnapshots() {
 // pending. It reports whether a record was committed and whether anything
 // changed.
 func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, changed bool) {
-	pend := l.pending
+	pend := l.settledPending()
+	// The link rule of verifyTree counts the settled pending records' paths.
+	l.links = l.buildLinks(l.records, pend, l.dormant, l.dormantP)
 	l.pending = nil
 	for i, p := range pend {
 		if p.Target != "" {
@@ -383,11 +410,13 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 			continue
 		}
 		changed = true
-		if l.conflicts(p, l.records) {
+		switch {
+		case l.conflicts(p, l.records):
 			l.dormantP = append(l.dormantP, p)
-			continue
-		}
-		if p.Phase == PhaseScripting {
+			if l.placeTaken(p, l.records) {
+				l.treeless[p.JobID] = struct{}{}
+			}
+		case p.Phase == PhaseScripting:
 			others := append(append(append([]Record(nil), l.records...), l.dormant...), l.dormantP...)
 			others = append(append(others, pend[:i]...), pend[i+1:]...)
 			outcome, keep := l.removeInterrupted(p, others)
@@ -395,19 +424,51 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 			if keep {
 				l.pending = append(l.pending, p)
 			}
-			continue
+		default:
+			committed = l.reconcileVerified(p, seed) || committed
 		}
-		if l.verifyTree(p, seed) != nil {
-			l.reconciled[p.JobID] = ReconcileDropped
-			l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
-			continue
-		}
-		l.records = append(l.records, p)
-		l.reconciled[p.JobID] = ReconcileCommitted
-		committed = true
-		l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
 	}
 	return committed, changed
+}
+
+// settledPending returns the pending records, each native one with its
+// Linked flags settled from the disk (settleLinked), except one that
+// conflicts with a committed record: it goes dormant unchanged, since the
+// files at a place a committed record holds are that record's, never a
+// source for this one's flags.
+func (l *Ledger) settledPending() []Record {
+	pend := make([]Record, len(l.pending))
+	for i, p := range l.pending {
+		pend[i] = p
+		if !l.conflicts(p, l.records) {
+			pend[i] = l.settleLinked(p)
+		}
+	}
+	return pend
+}
+
+// reconcileVerified commits the native pending record p when its tree
+// verifies (its binary hashes go to seed) and reports whether it did. One
+// that does not verify is dropped, unless its tree links store entries:
+// that tree stays on the disk, so the record is kept dormant (treeless),
+// its paths keep counting for its siblings' link rule (buildLinks) and the
+// entries are not swept.
+func (l *Ledger) reconcileVerified(p Record, seed map[string]cacheEntry) bool {
+	if l.verifyTree(p, seed) != nil {
+		l.reconciled[p.JobID] = ReconcileDropped
+		if hasLinked(p.Files) {
+			l.dormantP = append(l.dormantP, p)
+			l.treeless[p.JobID] = struct{}{}
+			l.logf("install ledger: a pending install that could not be verified links store entries; kept dormant (job %s)", p.JobID)
+			return false
+		}
+		l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
+		return false
+	}
+	l.records = append(l.records, p)
+	l.reconciled[p.JobID] = ReconcileCommitted
+	l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
+	return true
 }
 
 // removeInterrupted removes the tree of a native pending scripting record p
@@ -465,6 +526,26 @@ func (l *Ledger) removeInterrupted(p Record, others []Record) (outcome Reconcile
 	}
 	l.logf("install ledger: removed the tree of an interrupted scripted install (job %s)", p.JobID)
 	return ReconcileInterrupted, false
+}
+
+// settleLinked returns the native pending record p with each Linked flag set
+// from the disk (a crash during an adopted install, ADR-157): a file is
+// Linked exactly when it is the inode of its store entry. Files never planned
+// as Linked stay plain; a WSL record has none.
+func (l *Ledger) settleLinked(p Record) Record {
+	if p.Target != "" || !hasLinked(p.Files) {
+		return p
+	}
+	p = cloneRecord(p)
+	for i, f := range p.Files {
+		if !f.Linked {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(p.Path, filepath.FromSlash(f.RelPath)))
+		ei, eerr := os.Lstat(l.storeEntryPath(p.Kind, f))
+		p.Files[i].Linked = err == nil && eerr == nil && fi.Mode().IsRegular() && os.SameFile(fi, ei)
+	}
+	return p
 }
 
 // nestsWithAny reports whether p's path equals, lies below or lies above the
@@ -588,6 +669,11 @@ func (l *Ledger) sanitize(in []Record, pending bool) (ok, dormant []Record) {
 	return ok, dormant
 }
 
+// placeTaken reports whether a record of set has r's target and path.
+func (l *Ledger) placeTaken(r Record, set []Record) bool {
+	return slices.ContainsFunc(set, func(o Record) bool { return l.placeKey(o) == l.placeKey(r) })
+}
+
 // conflicts reports whether r shares its job id or its target and path with
 // one of set.
 func (l *Ledger) conflicts(r Record, set []Record) bool {
@@ -597,6 +683,32 @@ func (l *Ledger) conflicts(r Record, set []Record) bool {
 		}
 	}
 	return false
+}
+
+// nestedWithin reports whether path on target lies strictly inside, or
+// strictly around, the directory of a record of set on the same target that
+// belongs to another job. An equal path is not nesting (conflicts reports
+// it).
+func (l *Ledger) nestedWithin(jobID, target, path string, set []Record) bool {
+	for _, o := range set {
+		if o.JobID == jobID || o.Target != target {
+			continue
+		}
+		if pathStrictlyWithin(o.Path, path, l.fold) || pathStrictlyWithin(path, o.Path, l.fold) {
+			return true
+		}
+	}
+	return false
+}
+
+// Nested reports whether path on target ("" native, "wsl:<distro>") lies
+// strictly inside, or strictly around, the directory of a committed or
+// pending record of another job on that target (the installer's admission
+// check; Begin enforces the same rule under the ledger lock).
+func (l *Ledger) Nested(jobID, target, path string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nestedWithin(jobID, target, path, l.records) || l.nestedWithin(jobID, target, path, l.pending)
 }
 
 // placeKey identifies where a record is installed: its target and its path
@@ -674,31 +786,83 @@ func (l *Ledger) validate(r Record, pending bool) error {
 	if err := validateV2Fields(r, pending); err != nil {
 		return err
 	}
+	if err := validateSharedFields(r); err != nil {
+		return err
+	}
 	return l.validateFiles(r)
 }
 
-// validatePlace checks the record's path against its target: natively a
-// canonical path at <binaries dir>/<name>/<version> or
-// <models dir>/<category>/<name>; in WSL a clean absolute Linux path at
-// <root>/binaries/<name>/<version> or <root>/models/<category>/<name> of the
-// distro's configured root. That is the only shape the installer computes.
-func (l *Ledger) validatePlace(r Record) error {
-	if r.Target == "" {
-		dir := l.nativeDir(r.Kind)
-		if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, dir, l.fold) {
-			return ErrLedgerRecordInvalid
-		}
-		// ASCII folding keeps byte lengths, so the remainder is a plain slice.
-		rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
-		if !validInstallShape(r.Kind, strings.Split(rel, string(filepath.Separator))) {
-			return ErrLedgerRecordInvalid
-		}
+// validateSharedFields checks Shared, AsDependency and Dependencies: all of
+// them only on a native record, AsDependency only on a shared record, no
+// dependencies on a shared record, and at most MaxDependencies well-formed,
+// distinct references (validDependencyRef).
+func validateSharedFields(r Record) error {
+	if !r.Shared && !r.AsDependency && len(r.Dependencies) == 0 {
 		return nil
 	}
+	if r.Target != "" || (r.AsDependency && !r.Shared) || (r.Shared && len(r.Dependencies) > 0) {
+		return ErrLedgerRecordInvalid
+	}
+	if !validDependencyRefs(r.Dependencies) {
+		return ErrLedgerRecordInvalid
+	}
+	return nil
+}
+
+// validatePlace checks the record's path against its target: natively a
+// canonical path inside the kind's install dir (validNativePlace); in WSL a
+// clean absolute Linux path below the distro's configured root
+// (validWSLPlace). Either way the path below the install dir must be a shape
+// the installer computes (validInstallShape), the only one finalPath yields.
+func (l *Ledger) validatePlace(r Record) error {
+	ok := false
+	if r.Target == "" {
+		ok = l.validNativePlace(r)
+	} else {
+		ok = l.validWSLPlace(r)
+	}
+	if !ok {
+		return ErrLedgerRecordInvalid
+	}
+	return nil
+}
+
+// validNativePlace reports whether a native record's path is canonical and
+// lies at <install dir of its kind>/<shape>, a shared record's at
+// <install dir>/.shared/<shape>.
+func (l *Ledger) validNativePlace(r Record) bool {
+	dir := l.nativeDir(r.Kind)
+	if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, dir, l.fold) {
+		return false
+	}
+	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+	segs, ok := stripSharedDir(strings.Split(rel, string(filepath.Separator)), r.Shared)
+	return ok && validInstallShape(r.Kind, segs)
+}
+
+// stripSharedDir drops the leading .shared segment of a shared record's
+// segments (which no package segment can name: ValidSegment refuses a
+// leading dot); ok is false when a shared record does not lie below it. The
+// segments of a record that is not shared pass unchanged.
+func stripSharedDir(segs []string, shared bool) ([]string, bool) {
+	if !shared {
+		return segs, true
+	}
+	if len(segs) < 2 || segs[0] != sharedDir {
+		return nil, false
+	}
+	return segs[1:], true
+}
+
+// validWSLPlace reports whether a WSL record's path is a clean absolute
+// Linux path at <root>/binaries/<shape> or <root>/models/<shape> of its
+// distro's configured root.
+func (l *Ledger) validWSLPlace(r Record) bool {
 	distro, ok := strings.CutPrefix(r.Target, wslTargetPrefix)
 	root, configured := l.wslRoots[distro]
 	if !ok || distro == "" || !configured || !linuxCanonicalAbs(r.Path) {
-		return ErrLedgerRecordInvalid
+		return false
 	}
 	var sub string
 	switch r.Kind {
@@ -707,29 +871,36 @@ func (l *Ledger) validatePlace(r Record) error {
 	case pkgfmt.KindModel:
 		sub = "models"
 	default:
-		return ErrLedgerRecordInvalid
+		return false
 	}
 	rest, ok := strings.CutPrefix(r.Path, path.Join(root, sub)+"/")
-	if !ok || !validInstallShape(r.Kind, strings.Split(rest, "/")) {
-		return ErrLedgerRecordInvalid
-	}
-	return nil
+	return ok && validInstallShape(r.Kind, strings.Split(rest, "/"))
 }
 
 // validInstallShape reports whether segs (the path below the install dir of
-// kind) is the shape the installer computes (finalPath): <name>/<version>
-// for a binary, <category>/<name> for a model.
+// kind) is a shape the installer computes (finalPath): <name>/<version> or
+// <name>/<version>/<variant> for a binary; <category>/<name>, with an
+// optional <version> and then an optional <variant>, for a model.
 func validInstallShape(kind string, segs []string) bool {
-	if len(segs) != 2 || !pkgfmt.ValidSegment(segs[1]) {
-		return false
-	}
+	var variantAt int
 	switch kind {
 	case pkgfmt.KindBinary:
-		return pkgfmt.ValidSegment(segs[0])
+		if len(segs) < 2 || len(segs) > 3 || !pkgfmt.ValidSegment(segs[0]) || !pkgfmt.ValidSegment(segs[1]) {
+			return false
+		}
+		variantAt = 2
 	case pkgfmt.KindModel:
-		return pkgfmt.ValidCategory(segs[0])
+		if len(segs) < 2 || len(segs) > 4 || !pkgfmt.ValidCategory(segs[0]) || !pkgfmt.ValidSegment(segs[1]) {
+			return false
+		}
+		if len(segs) > 2 && !pkgfmt.ValidSegment(segs[2]) {
+			return false
+		}
+		variantAt = 3
+	default:
+		return false
 	}
-	return false
+	return len(segs) <= variantAt || pkgfmt.ValidVariant(segs[variantAt])
 }
 
 // linuxCanonicalAbs reports whether p is an absolute, already clean Linux
@@ -769,9 +940,14 @@ func validateV2Fields(r Record, pending bool) error {
 	return nil
 }
 
-// validateFiles checks the shape of the record's files.
+// validateFiles checks the shape of the record's files, and that only a
+// native record without a snapshot or a pending phase marks a file Linked
+// (WSL targets and scripted packages are never linked).
 func (l *Ledger) validateFiles(r Record) error {
 	if !validRecordFiles(r.Kind, r.Files, l.fold) {
+		return ErrLedgerRecordInvalid
+	}
+	if hasLinked(r.Files) && (r.Target != "" || r.SnapshotDigest != "" || r.Phase != "") {
 		return ErrLedgerRecordInvalid
 	}
 	return nil
@@ -802,9 +978,11 @@ func validRecordFiles(kind string, files []RecordFile, fold bool) bool {
 
 func cloneRecord(r Record) Record {
 	r.Files = append([]RecordFile(nil), r.Files...)
+	r.Dependencies = append([]DependencyRef(nil), r.Dependencies...)
 	if r.Descriptor != nil {
 		d := *r.Descriptor
 		d.Entrypoints = append([]string(nil), d.Entrypoints...)
+		d.LibraryDirs = append([]string(nil), d.LibraryDirs...)
 		r.Descriptor = &d
 	}
 	return r
@@ -832,6 +1010,7 @@ func sortRecords(rs []Record) {
 // the fresh results to the indexed entry points and the helper caches to
 // the committed WSL records. Caller holds mu (or is the constructor).
 func (l *Ledger) rebuildLocked() {
+	l.links = l.buildLinks(l.records, l.pending, l.dormant, l.dormantP)
 	l.index = make(map[string]lookupEntry)
 	l.wslIndex = make(map[string]lookupEntry)
 	live := make(map[string]struct{})
@@ -1167,6 +1346,9 @@ func (l *Ledger) Begin(r Record) error {
 		if l.conflicts(r, rs) || l.conflicts(r, ps) {
 			return nil, nil, ErrLedgerConflict
 		}
+		if l.nestedWithin(r.JobID, r.Target, r.Path, rs) || l.nestedWithin(r.JobID, r.Target, r.Path, ps) {
+			return nil, nil, ErrLedgerNested
+		}
 		return rs, append(ps, r), nil
 	})
 }
@@ -1290,6 +1472,32 @@ func (l *Ledger) Commit(jobID string) error {
 			return nil, nil, ErrLedgerConflict
 		}
 		return append(rs, r), ps, nil
+	})
+}
+
+// SetLinked sets the Linked flag of the job's pending record to exactly the
+// files whose rel paths linked lists (an adopted install clears the flag of
+// each file that stayed a plain file, before its Commit). Only a pending
+// record is changed (ErrLedgerNotPending otherwise).
+func (l *Ledger) SetLinked(jobID string, linked []string) error {
+	set := make(map[string]struct{}, len(linked))
+	for _, rel := range linked {
+		set[rel] = struct{}{}
+	}
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+		i := slices.IndexFunc(ps, func(p Record) bool { return p.JobID == jobID })
+		if i < 0 {
+			return nil, nil, ErrLedgerNotPending
+		}
+		r := cloneRecord(ps[i])
+		for j := range r.Files {
+			_, r.Files[j].Linked = set[r.Files[j].RelPath]
+		}
+		if err := l.validate(r, true); err != nil {
+			return nil, nil, err
+		}
+		ps[i] = r
+		return rs, ps, nil
 	})
 }
 
@@ -1486,6 +1694,274 @@ func (l *Ledger) ClearDeleting(jobID string) {
 	}
 	delete(l.deleting, jobID)
 	l.notify()
+}
+
+// DependenciesInstalled reports whether every ref is satisfied by a
+// committed record (Record.satisfies: a native shared record with exactly
+// its key and digest) that is not marked deleting. A dependant is admitted
+// only while this holds; nil refs are always installed.
+func (l *Ledger) DependenciesInstalled(refs []DependencyRef) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, ref := range refs {
+		if !l.satisfiedLocked(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// satisfiedLocked reports whether a committed record not marked deleting
+// satisfies ref. Caller holds mu.
+func (l *Ledger) satisfiedLocked(ref DependencyRef) bool {
+	for _, r := range l.records {
+		if _, deleting := l.deleting[r.JobID]; !deleting && r.satisfies(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDependants reports whether jobID's committed record is a shared record
+// that another committed, pending or dormant record (one being deleted
+// included) lists as a dependency. A pending dependant counts: its install
+// already passed the dependency check and may commit any moment; a dormant
+// one counts too, so its package is not taken from under it while it is
+// kept for an operator to look at, except a dormant pending one without a
+// tree of its own (treeless): it never starts, and should it verify and
+// commit at a later open, its start fails the dependency check
+// (LibraryDirs) rather than run without the package.
+func (l *Ledger) HasDependants(jobID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i := slices.IndexFunc(l.records, func(r Record) bool { return r.JobID == jobID })
+	if i < 0 || !l.records[i].Shared {
+		return false
+	}
+	sh := l.records[i]
+	needs := func(o Record) bool { return o.JobID != jobID && slices.ContainsFunc(o.Dependencies, sh.satisfies) }
+	for _, set := range [][]Record{l.records, l.pending, l.dormant} {
+		if slices.ContainsFunc(set, needs) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(l.dormantP, func(o Record) bool {
+		_, treeless := l.treeless[o.JobID]
+		return !treeless && needs(o)
+	})
+}
+
+// ClearAsDependency clears the AsDependency mark of jobID's committed record,
+// persisted (an explicit copy of a package installed as a dependency: it is
+// now wanted on its own). Absent, or not marked, is not an error and writes
+// nothing.
+func (l *Ledger) ClearAsDependency(jobID string) error {
+	l.mu.Lock()
+	marked := slices.ContainsFunc(l.records, func(r Record) bool { return r.JobID == jobID && r.AsDependency })
+	l.mu.Unlock()
+	if !marked {
+		return nil
+	}
+	return l.mutate(jobID, func(rs, ps []Record) ([]Record, []Record, error) {
+		for i := range rs {
+			if rs[i].JobID == jobID {
+				rs[i].AsDependency = false
+			}
+		}
+		return rs, ps, nil
+	})
+}
+
+// LibraryDirs is the runtime's dependency resolver (runtime.DependencyResolver,
+// wired in main whenever the ledger opened), asked before every start of a
+// ledger file (InstalledFile): it re-verifies the started binary's whole
+// package and every shared package that package depends on, and returns the
+// shared packages' library directories (spec C5/C6, ADR-154).
+//
+// binary is a file of a ledger record when it is an absolute, clean path
+// strictly inside the directory of a committed native binary record that is
+// not marked deleting (records never nest, so at most one matches) -- any
+// file of the package, not only an entry point, so an exact
+// runtime_allowed_binaries entry that points into the package is covered as
+// well as the installed-binary opt-in. Anything else is nil, nil and the
+// start keeps its environment: a path outside every record, a record a
+// delete has marked (MarkDeleting), a WSL record's Linux path (WSL targets
+// get no shared packages).
+//
+// The record's own package is verified first, exactly like
+// VerifyInstalledBinary verifies a started package (verifyPackage with
+// hashing: the directories down to it real, no unlisted entry, every file of
+// the recorded size and SHA-256 through the hash cache keyed by file
+// identity, size, mtime and, on Linux and macOS, ctime, or a snapshot record
+// against its snapshot). Its failure is returned as that very typed failure
+// (ErrInstalledFileMissing, ErrInstalledFileChanged,
+// ErrInstalledUnexpectedFile), which the runtime reports as the opt-in path
+// does. A record without dependencies then answers nil, nil.
+//
+// Then, for each dependency in order, the committed native shared binary
+// record that satisfies it and is not marked deleting is verified the same
+// way and its directories are collected: its root, then each of its
+// descriptor's library_dirs, which must be a real directory (no symlinked
+// component) below the root. Every directory is absolute, clean and strictly
+// below <binaries dir>/.shared. A dependency that is not installed, not
+// verified or not shaped so is an *Error with CodeDependencyMismatch wrapping
+// the failure class, never a path.
+//
+// On a cold cache it hashes every file of these packages, so the runtime
+// calls it off its event loop; on a warm one it costs stat calls and
+// directory reads.
+func (l *Ledger) LibraryDirs(binary string) ([]string, error) {
+	rec, deps, ok := l.dependenciesOf(binary)
+	if !ok {
+		return nil, nil
+	}
+	if err := l.verifyPackage(rec, true); err != nil {
+		return nil, ownPackageFailure(err)
+	}
+	var dirs []string
+	for _, d := range deps {
+		if !d.found {
+			return nil, dependencyMismatch(ErrInstalledFileMissing)
+		}
+		if err := l.verifyPackage(d.rec, true); err != nil {
+			return nil, dependencyMismatch(err)
+		}
+		own, err := l.sharedLibraryDirs(d.rec)
+		if err != nil {
+			return nil, dependencyMismatch(err)
+		}
+		dirs = append(dirs, own...)
+	}
+	return dirs, nil
+}
+
+// InstalledFile reports whether binary is a file of a ledger record in
+// LibraryDirs' sense (inside a committed native binary record not marked
+// deleting). It reads the ledger in memory only, no file I/O, so the runtime
+// asks it on its event loop for every native start and resolves only a
+// ledger file off the loop.
+func (l *Ledger) InstalledFile(binary string) bool {
+	_, ok := l.fileRecord(binary)
+	return ok
+}
+
+// resolvedDependency is one dependency of a started package: the shared
+// record that satisfies it, if one is installed (found).
+type resolvedDependency struct {
+	rec   Record
+	found bool
+}
+
+// fileRecord returns a copy of the committed native binary record binary
+// lies strictly inside, unless a delete has marked it.
+func (l *Ledger) fileRecord(binary string) (Record, bool) {
+	if !canonicalAbs(binary) || !pathStrictlyWithin(binary, l.binDir, l.fold) {
+		return Record{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i, ok := l.fileRecordLocked(binary)
+	if !ok {
+		return Record{}, false
+	}
+	return cloneRecord(l.records[i]), true
+}
+
+// fileRecordLocked is fileRecord's lookup, the index into records. Caller
+// holds mu.
+func (l *Ledger) fileRecordLocked(binary string) (int, bool) {
+	for i, r := range l.records {
+		if r.Target != "" || r.Kind != pkgfmt.KindBinary || !pathStrictlyWithin(binary, r.Path, l.fold) {
+			continue
+		}
+		if _, marked := l.deleting[r.JobID]; marked {
+			return 0, false
+		}
+		return i, true
+	}
+	return 0, false
+}
+
+// dependenciesOf finds binary's record (fileRecord) and resolves its
+// dependencies to committed shared records, in one hold of the lock.
+func (l *Ledger) dependenciesOf(binary string) (rec Record, deps []resolvedDependency, ok bool) {
+	if !canonicalAbs(binary) || !pathStrictlyWithin(binary, l.binDir, l.fold) {
+		return Record{}, nil, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i, ok := l.fileRecordLocked(binary)
+	if !ok {
+		return Record{}, nil, false
+	}
+	rec = cloneRecord(l.records[i])
+	deps = make([]resolvedDependency, len(rec.Dependencies))
+	for j, ref := range rec.Dependencies {
+		deps[j] = l.sharedForLocked(ref)
+	}
+	return rec, deps, true
+}
+
+// sharedForLocked returns the committed native shared binary record that
+// satisfies ref and is not marked deleting. Caller holds mu. satisfies
+// itself requires Shared and Target == "" (a native shared record).
+func (l *Ledger) sharedForLocked(ref DependencyRef) resolvedDependency {
+	for _, r := range l.records {
+		if _, marked := l.deleting[r.JobID]; !marked && r.Kind == pkgfmt.KindBinary && r.satisfies(ref) {
+			return resolvedDependency{rec: cloneRecord(r), found: true}
+		}
+	}
+	return resolvedDependency{}
+}
+
+// sharedLibraryDirs returns the library directories of the shared record sh:
+// its root, then each of its descriptor's library_dirs. The root must be
+// canonical and strictly below <binaries dir>/.shared; each library dir a
+// valid relative path whose every component below the root is a real
+// directory (a snapshot package may hold symlinks, and a symlinked library
+// dir could point anywhere).
+func (l *Ledger) sharedLibraryDirs(sh Record) ([]string, error) {
+	if !canonicalAbs(sh.Path) || !pathStrictlyWithin(sh.Path, filepath.Join(l.binDir, sharedDir), l.fold) {
+		return nil, ErrInstalledUnexpectedFile
+	}
+	dirs := []string{sh.Path}
+	if sh.Descriptor == nil {
+		return dirs, nil
+	}
+	for _, d := range sh.Descriptor.LibraryDirs {
+		if !pkgfmt.ValidRelPath(d) {
+			return nil, ErrInstalledUnexpectedFile
+		}
+		rel := filepath.FromSlash(d)
+		if err := checkRealDirs(sh.Path, rel); err != nil {
+			return nil, err
+		}
+		dirs = append(dirs, filepath.Join(sh.Path, rel))
+	}
+	return dirs, nil
+}
+
+// ownPackageFailure is LibraryDirs' refusal for the started package itself:
+// err's typed verification failure, ErrInstalledFileChanged for anything
+// else, so no wording that could hold a path reaches the runtime.
+func ownPackageFailure(err error) error {
+	var ve *verifyError
+	if !errors.As(err, &ve) {
+		return ErrInstalledFileChanged
+	}
+	return ve
+}
+
+// dependencyMismatch is LibraryDirs' refusal: CodeDependencyMismatch
+// wrapping err's failure class when it is one of the typed verification
+// failures, ErrInstalledFileChanged otherwise, so no wording that could
+// hold a path reaches the runtime.
+func dependencyMismatch(err error) error {
+	var ve *verifyError
+	if !errors.As(err, &ve) {
+		ve = ErrInstalledFileChanged.(*verifyError)
+	}
+	return &Error{Code: CodeDependencyMismatch, Err: ve}
 }
 
 // Records returns a copy of the committed records, native and WSL (Target
@@ -1772,9 +2248,21 @@ func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
 	if !os.SameFile(pfi, rfi) {
 		return nil, errNotInstalled // a different file under a name that only folds onto the record
 	}
+	return pfi, l.verifyPackage(rec, hash)
+}
+
+// verifyPackage checks a committed native record's package: a snapshot
+// record's tree against its snapshot (verifySnapshotRecord), any other's
+// against its file list (checkTree, then every listed file's size and
+// SHA-256). With hash, a file whose hash the cache does not cover as it is
+// now is hashed (and cached); without, it is ErrVerificationCold. It is the
+// package check of a start: of the binary's own package
+// (VerifyInstalledBinary) and of each shared package it depends on
+// (LibraryDirs).
+func (l *Ledger) verifyPackage(rec Record, hash bool) error {
 	if rec.SnapshotDigest != "" {
 		if !hash {
-			return pfi, l.verifySnapshotRecord(context.Background(), rec, false)
+			return l.verifySnapshotRecord(context.Background(), rec, false)
 		}
 		// A start's full verification is a re-verification too: it stores
 		// the state, and the digest when the tree verified (a failure stops
@@ -1782,21 +2270,25 @@ func (l *Ledger) checkInstalled(path string, hash bool) (os.FileInfo, error) {
 		at := time.Now()
 		err := l.verifySnapshotRecord(context.Background(), rec, true)
 		l.storeVerification(rec, at, err, rec.SnapshotDigest, err == nil)
-		return pfi, err
+		return err
 	}
 	if err := l.checkTree(rec); err != nil {
-		return pfi, err
+		return err
 	}
 	mode := checkWarm
 	if hash {
 		mode = checkCached
 	}
 	for _, f := range rec.Files {
-		if err := l.checkFile(filepath.Join(rec.Path, filepath.FromSlash(f.RelPath)), f, mode, nil); err != nil {
-			return pfi, err
+		abs := filepath.Join(rec.Path, filepath.FromSlash(f.RelPath))
+		if err := l.checkFile(abs, f, mode, nil); err != nil {
+			return err
+		}
+		if err := l.checkLinks(rec, abs, f); err != nil {
+			return err
 		}
 	}
-	return pfi, nil
+	return nil
 }
 
 // verifySnapshotRecord checks a committed snapshot record's tree: every
@@ -1924,15 +2416,17 @@ func sameDirComponents(pa, ra string, pparts, rparts []string) (same bool, err e
 // (CheckInstalledBinaryWarm) hits. Snapshot records are left to Reverify,
 // which verifies their trees through the snapshot cache and so warms it (the
 // prewarm loop runs both). Model records are never hashed here: nothing
-// consults them, nor is a record whose descriptor declares no entry points:
-// nothing of it can start. Failures are ignored; verification reports them.
+// consults them, nor is a record whose descriptor declares no entry points
+// (nothing of it can start) unless it is a shared package, which every start
+// of a dependant re-verifies (LibraryDirs). Failures are ignored;
+// verification reports them.
 // A cancelled ctx stops it between files.
 func (l *Ledger) Prewarm(ctx context.Context) {
 	for _, rec := range l.Records() {
 		if rec.Target != "" || rec.Kind != pkgfmt.KindBinary || rec.SnapshotDigest != "" {
 			continue
 		}
-		if rec.Descriptor != nil && len(rec.Descriptor.Entrypoints) == 0 {
+		if rec.Descriptor != nil && len(rec.Descriptor.Entrypoints) == 0 && !rec.Shared {
 			continue
 		}
 		for _, f := range rec.Files {
@@ -1958,9 +2452,11 @@ const TargetNative = "native"
 const verificationClassOther = "verification error"
 
 // verificationClasses are the failure classes a verification result may
-// name: the same allowlist as the runtime's refusal message
-// (installedReasonClasses), so neither ever carries a verifier's own wording,
-// which could hold a path.
+// name: the runtime's refusal allowlist (installedReasonClasses), so neither
+// ever carries a verifier's own wording, which could hold a path, less
+// "extra link": stored results are those of snapshot records, which are never
+// linked and never take the link rule, and the gateway's allowlist of
+// reported classes does not carry it.
 var verificationClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
 
 // verificationClass maps a verification failure to its allowlisted class,
@@ -2038,11 +2534,29 @@ func (l *Ledger) reverifyNativeRecord(ctx context.Context, rec Record) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	// A verified tree seeds the fresh results of its entry points (a
-	// start within the runtime's freshness window needs no check of its
-	// own); a failed one drops them.
+	return l.storeTreeResult(ctx, rec, treeCheck{gen: gen, seen: seen, at: at}, err)
+}
+
+// treeCheck is what a full check of a snapshot record noted before it
+// began: the fresh-results generation and entry-point stats
+// (storeFresh) and its start.
+type treeCheck struct {
+	gen  uint64
+	seen map[string]os.FileInfo
+	at   time.Time
+}
+
+// storeTreeResult stores the result err of a full check of the snapshot
+// record rec (its whole tree against its snapshot, unlisted entries
+// included) the way Reverify does: a verified tree seeds the fresh results
+// of its entry points (a start within the runtime's freshness window needs
+// no check of its own) and stores ok with the record's own digest; a failed
+// one drops them and stores the failure with the digest recomputed from the
+// disk. It reports false when ctx was cancelled while the digest was taken
+// (nothing is stored then).
+func (l *Ledger) storeTreeResult(ctx context.Context, rec Record, c treeCheck, err error) bool {
 	if err == nil {
-		l.storeFresh(rec.JobID, gen, seen, at, time.Now())
+		l.storeFresh(rec.JobID, c.gen, c.seen, c.at, time.Now())
 	} else {
 		l.dropFresh(rec.JobID)
 	}
@@ -2053,7 +2567,7 @@ func (l *Ledger) reverifyNativeRecord(ctx context.Context, rec Record) bool {
 			return false
 		}
 	}
-	l.storeVerification(rec, at, err, digest, true)
+	l.storeVerification(rec, c.at, err, digest, true)
 	return true
 }
 
@@ -2160,7 +2674,11 @@ func (l *Ledger) verifyTree(r Record, seed map[string]cacheEntry) error {
 		into = seed
 	}
 	for _, f := range r.Files {
-		if err := l.checkFile(filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), f, checkUncached, into); err != nil {
+		abs := filepath.Join(r.Path, filepath.FromSlash(f.RelPath))
+		if err := l.checkFile(abs, f, checkUncached, into); err != nil {
+			return err
+		}
+		if err := l.checkLinks(r, abs, f); err != nil {
 			return err
 		}
 	}

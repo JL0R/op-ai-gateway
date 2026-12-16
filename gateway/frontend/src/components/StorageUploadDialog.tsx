@@ -6,10 +6,12 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   LinearProgress,
   MenuItem,
   Stack,
@@ -27,9 +29,16 @@ import {
   type StorageUploadRequest,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
-import { formatPortalError } from './shared/format';
+import { formatPortalErrorWithDetail } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
-import { STORAGE_CATEGORY_LABEL, packageNameFromArchive, safeSegment } from './storagePackageName';
+import {
+  STORAGE_CATEGORY_LABEL,
+  STORAGE_PLATFORMS,
+  packageNameFromArchive,
+  parseArchiveName,
+  safeSegment,
+  variantOk,
+} from './storagePackageName';
 
 const MAX_MODEL_FILES = 64;
 
@@ -100,6 +109,13 @@ type FormState = {
   kind: UploadKind;
   name: string;
   version: string;
+  variant: string;
+  platform: string;
+  // The storage server's agent holds a model version, a variant and a platform.
+  versions: boolean;
+  // The server's agent holds shared packages; the choice is then sent.
+  sharedPackages: boolean;
+  shared: boolean;
   category: StorageModelCategory;
   binaryFile: File | null;
   modelFiles: File[];
@@ -117,6 +133,12 @@ function uploadProblems(
     problems.push(...binaryFileProblems(t, form.binaryFile, archive, form.version));
   } else {
     problems.push(...modelFileProblems(t, form.modelFiles));
+  }
+  if (form.kind === 'model' && form.versions && form.version !== '' && !safeSegment(form.version)) {
+    problems.push(t.storageUploadErrModelVersion);
+  }
+  if (form.versions && !variantOk(form.variant)) {
+    problems.push(t.storageUploadErrVariant);
   }
   return problems;
 }
@@ -141,9 +163,13 @@ function buildUploadRequest(
     kind,
     category: kind === 'model' ? form.category : '',
     name: form.name,
-    // A model has no version; a binary's version is required.
-    version: kind === 'binary' ? form.version : '',
+    // A binary's version is required; a model's is optional and, like variant
+    // and platform, only sent to a server that can hold it.
+    version: kind === 'binary' || form.versions ? form.version : '',
+    variant: form.versions ? form.variant : '',
+    platform: kind === 'binary' && form.versions ? form.platform : '',
     archive_format: kind === 'binary' && archive ? archive.format : '',
+    ...(form.sharedPackages && form.shared ? { shared: true } : {}),
     files: list.map((f, i) => ({
       rel_path: f.name,
       size: f.size,
@@ -152,10 +178,14 @@ function buildUploadRequest(
   };
 }
 
-// The error line of a failed upload: the formatted error, its listener code
-// and the note that the job was cancelled once it existed.
+// The refusal whose message names the field at fault.
+const UPLOAD_DETAIL_CODES: ReadonlySet<string> = new Set(['storage.upload_invalid']);
+
+// The error line of a failed upload: the formatted error (with the field a
+// refusal names), its listener code and the note that the job was cancelled
+// once it existed.
 function uploadFailureMessage(err: unknown, t: Translation, jobStarted: boolean): string {
-  let msg = formatPortalError(err, t);
+  let msg = formatPortalErrorWithDetail(err, t, UPLOAD_DETAIL_CODES);
   if (err instanceof PortalApiError && err.errorCode) msg += ` (${err.errorCode})`;
   if (jobStarted) msg += ` ${t.storageUploadCancelledNote}`;
   return msg;
@@ -394,6 +424,9 @@ export function StorageUploadDialog({
   const [binaryFile, setBinaryFile] = useState<File | null>(null);
   const [name, setName] = useState('');
   const [version, setVersion] = useState('');
+  const [variant, setVariant] = useState('');
+  const [platform, setPlatform] = useState('');
+  const [shared, setShared] = useState(false);
   const [category, setCategory] = useState<StorageModelCategory>('chat');
   const [modelFiles, setModelFiles] = useState<File[]>([]);
   const [sha, setSha] = useState<string[]>([]);
@@ -413,6 +446,9 @@ export function StorageUploadDialog({
     setSha([]);
     setName('');
     setVersion('');
+    setVariant('');
+    setPlatform('');
+    setShared(false);
     setProgress([]);
     setRate(0);
     setError('');
@@ -421,7 +457,21 @@ export function StorageUploadDialog({
 
   const files = selectedFiles(kind, binaryFile, modelFiles);
   const archive = binaryFile ? packageNameFromArchive(binaryFile.name) : null;
-  const form: FormState = { kind, name, version, category, binaryFile, modelFiles, sha };
+  const versions = status.versions;
+  const form: FormState = {
+    kind,
+    name,
+    version,
+    variant,
+    platform,
+    versions,
+    sharedPackages: status.shared_packages,
+    shared,
+    category,
+    binaryFile,
+    modelFiles,
+    sha,
+  };
 
   const problems = uploadProblems(t, form, archive);
   const shaBad = files.some((_, i) => shaInvalid(sha[i]));
@@ -431,11 +481,20 @@ export function StorageUploadDialog({
     setBinaryFile(file);
     setSha([]);
     if (!file) return;
-    const parsed = packageNameFromArchive(file.name);
-    if (parsed) {
-      setName(parsed.name);
-      setVersion(parsed.version);
-    }
+    const parsed = versions ? parseArchiveName(file.name) : packageNameFromArchive(file.name);
+    if (!parsed) return;
+    setName(parsed.name);
+    setVersion(parsed.version);
+    // A server without version support has no variant or platform to store;
+    // the whole tail then stays in the version, as before.
+    setVariant('variant' in parsed ? parsed.variant : '');
+    setPlatform('platform' in parsed ? parsed.platform : '');
+  };
+
+  const changeVersion = (v: string) => {
+    setVersion(v);
+    // A model variant needs a version; emptying the version drops it.
+    if (kind === 'model' && v === '') setVariant('');
   };
 
   const start = async () => {
@@ -525,17 +584,7 @@ export function StorageUploadDialog({
             disabled={uploading}
             size="small"
           />
-          {kind === 'binary' ? (
-            <TextField
-              label={t.storageUploadVersion}
-              value={version}
-              onChange={(e) => setVersion(e.target.value)}
-              disabled={uploading}
-              size="small"
-              required
-              error={version !== '' && !safeSegment(version)}
-            />
-          ) : (
+          {kind === 'model' && (
             <TextField
               select
               label={t.storageUploadCategory}
@@ -550,6 +599,56 @@ export function StorageUploadDialog({
                 </MenuItem>
               ))}
             </TextField>
+          )}
+          {(kind === 'binary' || versions) && (
+            <TextField
+              label={t.storageUploadVersion}
+              value={version}
+              onChange={(e) => changeVersion(e.target.value)}
+              disabled={uploading}
+              size="small"
+              required={kind === 'binary'}
+              error={version !== '' && !safeSegment(version)}
+            />
+          )}
+          {versions && (
+            <TextField
+              label={t.storageUploadVariant}
+              value={variant}
+              onChange={(e) => setVariant(e.target.value)}
+              disabled={uploading || (kind === 'model' && version === '')}
+              size="small"
+              error={!variantOk(variant)}
+            />
+          )}
+          {versions && kind === 'binary' && (
+            <TextField
+              select
+              label={t.storageUploadPlatform}
+              value={platform}
+              onChange={(e) => setPlatform(e.target.value)}
+              disabled={uploading}
+              size="small"
+            >
+              <MenuItem value="">{t.storagePlatformUnknown}</MenuItem>
+              {STORAGE_PLATFORMS.map((p) => (
+                <MenuItem key={p} value={p}>
+                  {p}
+                </MenuItem>
+              ))}
+            </TextField>
+          )}
+          {status.shared_packages && (
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={shared}
+                  onChange={(e) => setShared(e.target.checked)}
+                  disabled={uploading}
+                />
+              }
+              label={t.storageUploadShared}
+            />
           )}
           {files.map((f, i) => (
             <UploadFileRow

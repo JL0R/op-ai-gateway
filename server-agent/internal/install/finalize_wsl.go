@@ -153,7 +153,7 @@ func (in *Installer) admitWSL(st *jobState, j *copyJob, spec transfer.CopyJob, k
 	if in.opts.Ledger == nil {
 		return fail(&Error{Code: CodeLedgerUnavailable, Err: errors.New("a WSL install needs the install ledger")})
 	}
-	root, rel, err := in.finalPath(t, spec.Package.Kind, spec.Package.Category, spec.Package.Name, spec.Package.Version)
+	root, rel, err := in.finalPath(t, placeOf(spec.Package))
 	if err != nil {
 		return fail(err)
 	}
@@ -170,6 +170,9 @@ func (in *Installer) admitWSL(st *jobState, j *copyJob, spec transfer.CopyJob, k
 	}
 	if r, ok := in.committedResult(spec, abs, wslTargetName(t)); ok {
 		return finish(r)
+	}
+	if in.nestedAtAdmission(spec.JobID, wslTargetName(t), abs) {
+		return fail(&Error{Code: CodeTargetNested})
 	}
 	dir := in.opts.installDirOf(spec.Package.Kind)
 	if err := in.reserveCopy(st, j, spec, dir, 0); err != nil {
@@ -514,7 +517,8 @@ type wslArchiveFile struct {
 func wslArchiveFiles(files []RecordFile) []wslArchiveFile {
 	out := make([]wslArchiveFile, len(files))
 	for i, f := range files {
-		out[i] = wslArchiveFile(f)
+		// Linked never reaches the helper: a WSL target is never linked.
+		out[i] = wslArchiveFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, Executable: f.Executable}
 	}
 	return out
 }
@@ -1014,7 +1018,7 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 	switch wslRenameOutcome(ctx, t, rec.JobID, rel) {
 	case renameNotDone, renameNothing:
 		if err := led.SettleWSL(rec.JobID, ReconcileDropped, false); err != nil {
-			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", ledgerErrText(err))
 		}
 		return
 	case renameUnknown:
@@ -1054,7 +1058,7 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		outcome = ReconcileCommitted
 	}
 	if err := led.SettleWSL(rec.JobID, outcome, false); err != nil {
-		slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+		slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", ledgerErrText(err))
 	}
 }
 
@@ -1127,4 +1131,16 @@ func spaceError(err error) error {
 		code = CodeNoSpace
 	}
 	return &Error{Code: code, Err: fmt.Errorf("reserving space: %w", err)}
+}
+
+// ledgerErrText is a ledger write failure for a log line, path-free: a typed
+// ledger failure as such, otherwise the errno text (pathFreeErr). A failed
+// write of the ledger file wraps an error naming the file.
+func ledgerErrText(err error) string {
+	for _, typed := range []error{ErrLedgerRecordInvalid, ErrLedgerConflict, ErrLedgerNested, ErrLedgerNotPending} {
+		if errors.Is(err, typed) {
+			return typed.Error()
+		}
+	}
+	return pathFreeErr(err)
 }

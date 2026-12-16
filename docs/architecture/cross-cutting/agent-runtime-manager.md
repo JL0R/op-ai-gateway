@@ -368,7 +368,7 @@ allowlists
    than 30 s ago (`installedVerifyFreshness`) is `ErrVerificationCold` (`ErrEntrypointChanged`
    for the first), which is **not a refusal** (below); a failure is `runtime: installed binary
    failed verification (runtime_allow_installed_binaries): <class>` with the class `file
-   missing`, `file changed`, `unexpected file`, `link changed`, or `verification error` for any
+   missing`, `file changed`, `unexpected file`, `link changed`, `extra link`, or `verification error` for any
    error without a known class (the verifier's own wording never passes through, so no path can
    leak); a fresh, unchanged result permits.
 5. The RPC member rule ([§3.6](#36-rpc-cluster-members-and-heads)) and the work-directory rules,
@@ -423,6 +423,48 @@ the future does not count. A change elsewhere in the tree inside the 30 s window
 next start's check and by the background re-verification, not by this start. The waiting
 instance's admission timeout keeps running, so a slow first verification of a large cold package
 can time the request out; the next one finds the cache warm.
+
+**Shared libraries (`LocalPolicy.Dependencies`).** Independent of the opt-in, main wires the
+ledger as the policy's `DependencyResolver` whenever it opened. After `Permit` lets a native start
+through, `heldForDependencies` (`libpath.go`) asks the in-memory `InstalledFile` on the loop; a
+binary that is no file of an installed package starts at once with its environment. A ledger file
+is held the same way as the installed-binary check (`waitingOnDeps`) until an off-owner
+`LibraryDirs` for its binary, at most one in flight per binary, has re-verified the binary's own package and every shared
+package it depends on. The result is handed only to the admission its wake triggers
+(`depsReady`): every start resolves again, through the identity-keyed hash cache. An instance takes
+only the answer of a resolve that began no earlier than its wait (`depsGen`, a generation per
+resolve): those already waiting when a resolve begins share it, a burst instance included, and one
+that begins waiting while a resolve runs is answered by the next, which the running one's answer
+requests at once. A wait begins when the instance is first held for the resolve. It ends when the
+instance takes an answer, is refused, or nothing wants it up any more: no queued request and no pin,
+`force_running` or `min_instances` floor (for a cluster head: no queued cluster start), however that
+came about (a request withdrawn, timed out or failed, an Apply withdrawing the floor or removing the
+instance); the agent ends such waits after every event it handles. While a wait lasts, a re-ask (a
+new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keeps its
+generation. An answer spent on an admission that then evicts is not carried over the eviction: when
+the victim exits, the beneficiary is asked first, waits for a fresh resolve and holds first refusal
+on the freed capacity for that one wait: no other start, the victim's included, is admitted while it
+lasts (another claimant, such as a second beneficiary of the same victim, is exempt: claimants compete
+for the slot as before). The claim is the wait's: it ends with it, however the wait ends, is never carried into a
+later wait of the beneficiary, and ends at the latest 30 s after the exit if the resolve has not
+answered by then; the starts held for it are then asked again. In the code: `admitAndStart` captures
+`waitingOnDeps` and the claim (`firstClaimUntil`) before it clears the wait flags, and
+`heldForDependencies` keeps both across a continuing wait and drops both for a new one;
+`endDependencyWait` ends the wait, its tag and its claim together, reached from `noteWaitEnded` (a
+request withdrawn, timed out or failed), from `handleEnsure` for a request that finds an instance
+nothing wanted up, from a refusal, and from the sweep `endUnwantedDependencyWaits` after every event
+the owner handles and in `applyConfig` before its start loop (a removed instance leaves the spec
+table with its claim). When the victim exits, `onProcExited` asks the beneficiaries first and grants
+each one left waiting its claim (`grantFirstClaim`, `firstClaimBound` = 30 s, a single owner timer
+for the earliest bound); `heldForFirstClaim` holds every other start, the victim's included, while a
+claim stands (`firstClaimsStanding`, which also ends a claim at its bound), and `wakeFirstClaimHeld`
+asks the held starts again once none is left. `startProcess` then prepends the returned directories
+to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
+anything reads the expansion. A failure of the own package refuses the waiting instances
+`not_permitted` with the opt-in refusal (no code), a failure of a dependency with
+`runtime.dependency_mismatch`; a WSL spec is never resolved
+([Storage Servers §18](storage-servers.md#18-installed-binaries-the-local-opt-in),
+[ADR-154](../09-architecture-decisions.md#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
 
 **Binary inventory.** With the opt-in on, the inventory's entries are the allowlist plus the
 ledger's entry points under the install binaries directory, and the `wsl://` entry points of
@@ -3698,7 +3740,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-138-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-144-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6442,7 +6484,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-one
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-seven
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6452,7 +6494,9 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_gpu_main_last`, `runtime_process_tree_job`, `gpu_vendor_identity`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
-`mirror_client`, `mirror_cache_list`, `mirror_oci_ports` and `mirror_sync`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions`,
+`storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks` and
+`installed_verify`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6511,7 +6555,13 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Storage Mirror](storage-mirror.md#11-documents-reports-and-budgets)), both `Since: "0.30.0"`, and
 `mirror_cache_list` ([Storage Mirror §3.8](storage-mirror.md#38-cache-listings)), `Since: "0.31.0"`, and
 `mirror_oci_ports` ([Storage Mirror §5](storage-mirror.md#5-the-forwarder)), `Since: "0.32.0"`, and
-`mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`
+`mirror_sync` ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers)), `Since: "0.33.0"`, and
+`storage_versions` ([Storage Servers](storage-servers.md#161-creating-copies)) and
+`storage_content_store` ([Storage Servers §7](storage-servers.md#7-the-storage-catalog)) and
+`storage_shared_packages` ([Storage Servers §16.4](storage-servers.md#164-the-target-pulls-verifies-and-installs)) and
+`storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)) and
+`install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
+`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -7657,6 +7707,27 @@ older agent is sent nothing new, and a sync source between a 0.33.0 server and a
 one simply has no pair ([Storage Mirror §3.14](storage-mirror.md#314-sync-between-storage-servers),
 [ADR-144](../09-architecture-decisions.md#adr-144--storage-servers-sync-a-sources-artifacts-by-pulling-from-their-peers-over-the-storage-listener-with-the-existing-per-server-peer-keys-metadata-is-never-synced-and-sync-never-evicts)).
 
+**`0.33.0` → `0.34.0` (package versions, binary variants and platforms) is MINOR, and one bump
+for the whole branch.** `agent.Features` gained `storage_versions`, `storage_content_store`,
+`storage_shared_packages`, `storage_github` and `installed_verify` (§7, all declared
+unconditionally, constant `sinceStorageVersions`) and `install_dedup_hardlinks` (declared only
+while the agent-local opt-in of that name is on); a copy target verifies an installed package on
+demand, re-hashing every file against its install ledger; a storage server lists GitHub releases and downloads release assets,
+verified by GitHub's per-asset SHA-256, with the new setting `storage_github_token_env`
+([ADR-156](../09-architecture-decisions.md#adr-156--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)); a
+copy target installs shared packages once below `.shared/`, admits a dependant only once its
+shared dependencies are installed and removes a shared package installed only as a dependency
+with its last dependant; the storage server keeps
+byte-identical files once in a per-volume content store of hard links and adopts existing
+packages into it in the background after start
+([ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)); the storage layout, the install layout and the installed
+inventory gained version, variant and platform segments, and `installed_packages[].variant` joins
+the telemetry sample. The gateway gained migration 140 (`server_installed_packages.variant`) and
+delivers a package with a variant, a versioned model or a binary whose platform is not from a
+descriptor only to an agent declaring `storage_versions` (else `copy.agent_too_old`), so no
+upgrade order is needed and a legacy package reaches every agent unchanged
+([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)).
+
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
 `MessagesMode` (§11.5; [Compatibility & Inference
@@ -7867,7 +7938,7 @@ on-disk last-known-good cache read before any gateway contact. It differs in wha
 carries (uploads, Hugging Face requests and imports, deletes, copy grants and a copy target's
 pulls), in having no file mode,
 and in an upward `transfer_report` the agent posts every second while it has state to
-report ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
+report, and empty once a minute otherwise after it applied a document ([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
 
 **On-disk cache of the transfer document.** The same sealing pattern covers the one secret
 the transfer-document cache holds, a copy target's `target.copies[].secret`: with an

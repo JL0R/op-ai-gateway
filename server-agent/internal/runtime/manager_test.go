@@ -1670,6 +1670,15 @@ func setKillGrace(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { killGrace = orig })
 }
 
+// setFirstClaimBound overrides firstClaimBound for one test, under the same
+// ordering rule as setKillGrace (after shrinkTimings, before the Manager).
+func setFirstClaimBound(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := firstClaimBound
+	firstClaimBound = d
+	t.Cleanup(func() { firstClaimBound = orig })
+}
+
 // waitUntilChildIsServing blocks until specID's child answers its health
 // endpoint with ANY HTTP status (503 included: the stub answers 503 until its
 // -health-delay elapses). Reaching that point proves the child got as far as

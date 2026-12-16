@@ -4,9 +4,11 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -546,5 +548,524 @@ func TestDeleteInstalledWSLPackage(t *testing.T) {
 		if (p.InstallJobID == "sjb_w") != (p.DeleteJob != nil) {
 			t.Fatalf("delete job shown on the wrong row: %+v", list.Packages)
 		}
+	}
+}
+
+func TestInstalledVerdictDistinguishesVariant(t *testing.T) {
+	f := newInstalledFixture(t)
+	vulkan := routing.StoragePackage{
+		ID: "spk_vk", ServerID: f.st.ID, Kind: routing.StorageKindBinary, Name: "llama", Version: "b1", Variant: "vulkan",
+		ArchiveFormat: routing.StorageArchiveZip, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		CreatedAt: f.e.now, UpdatedAt: f.e.now, Files: []routing.StoragePackageFile{fileOf("llama.zip", 10)},
+	}
+	cuda := vulkan
+	cuda.ID, cuda.Variant = "spk_cu", "cuda-12.4"
+	for _, p := range []routing.StoragePackage{vulkan, cuda} {
+		if err := f.e.routes.CreateStoragePackage(f.e.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.setInstalled(routing.InstalledPackage{
+		ServerID: f.ai.ID, InstallJobID: "sjb_vk", PackageID: vulkan.ID, Kind: vulkan.Kind, Name: "llama", Version: "b1", Variant: "vulkan",
+		Digest: catalogPackageDigest(vulkan.Files), Path: "/bin/llama/b1/vulkan", Files: 1, Bytes: 10, InstalledAt: f.e.now,
+	})
+	got := func(p routing.StoragePackage) (string, error) {
+		reason, _, err := f.e.svc.installedCopyVerdict(f.e.ctx, f.target(), routing.StorageInstallTargetNative, p)
+		return reason, err
+	}
+	if r, err := got(cuda); err != nil || r != "" {
+		t.Fatalf("other variant = %q, %v; want eligible", r, err)
+	}
+	if r, err := got(vulkan); err != nil || r != CopyReasonAlreadyPresent {
+		t.Fatalf("same variant = %q, %v", r, err)
+	}
+	changed := vulkan
+	changed.Files = []routing.StoragePackageFile{fileOf("other.zip", 11)}
+	if r, err := got(changed); err != nil || r != CopyReasonCollision {
+		t.Fatalf("same variant, other digest = %q, %v", r, err)
+	}
+}
+
+// TestInstalledPackagesShowSharedFields: the installed inventory exposes
+// shared, as_dependency and the dependencies by key and digest (an empty
+// array for a package without any).
+func TestInstalledPackagesShowSharedFields(t *testing.T) {
+	f := newInstalledFixture(t)
+	sh := f.installed("sjb_sh", "cudart", strings.Repeat("a", 64))
+	sh.Shared, sh.AsDependency = true, true
+	dep := f.installed("sjb_dep", "llama", strings.Repeat("b", 64))
+	dep.Dependencies = []routing.InstalledDependency{{Kind: sh.Kind, Category: sh.Category, Name: sh.Name, Version: sh.Version, Digest: sh.Digest}}
+	f.setInstalled(sh, dep)
+	dto, err := f.e.svc.InstalledPackages(f.e.ctx, f.aiCM, f.ai.ID)
+	if err != nil || len(dto.Packages) != 2 {
+		t.Fatalf("dto = %+v, %v", dto, err)
+	}
+	by := map[string]InstalledPackageDTO{}
+	for _, p := range dto.Packages {
+		by[p.InstallJobID] = p
+	}
+	if p := by["sjb_sh"]; !p.Shared || !p.AsDependency || p.Dependencies == nil || len(p.Dependencies) != 0 {
+		t.Fatalf("shared = %+v", p)
+	}
+	if p := by["sjb_dep"]; p.Shared || p.AsDependency || !reflect.DeepEqual(p.Dependencies, dep.Dependencies) {
+		t.Fatalf("dependant = %+v", p)
+	}
+}
+
+// recordEarlier gives pkg the content history of a package that held
+// earlier and then its current files: it is made ready with each in turn
+// (SetStoragePackageReady records every content digest).
+func (f copyFixture) recordEarlier(t *testing.T, pkg routing.StoragePackage, earlier []routing.StoragePackageFile) {
+	t.Helper()
+	for _, files := range [][]routing.StoragePackageFile{earlier, pkg.Files} {
+		if err := f.e.routes.SetStoragePackageReady(f.e.ctx, pkg.ID, routing.StoragePackageContent{
+			Files: files, EntriesJSON: pkg.EntriesJSON, DescriptorJSON: pkg.DescriptorJSON, Platform: pkg.Platform, SizeBytes: pkg.SizeBytes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestInstalledEarlierContentIsNotCollision: a copy installed from a content
+// the same catalog package had earlier (its digest is in the history) is not
+// a collision; another package's digest at the same coordinates still is.
+func TestInstalledEarlierContentIsNotCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	now := routing.StoragePackage{
+		ID: "spk_hist", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "hist", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	row := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "hist", catalogPackageDigest(files))
+		r.PackageID, r.Version = pkgID, "1"
+		return r
+	}
+	verdict := func() string {
+		reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reason
+	}
+	f.setInstalled(row("sjb_e", "spk_hist", earlier))
+	if r := verdict(); r != CopyReasonCollision {
+		t.Fatalf("no history yet: %q, want collision", r)
+	}
+	f.recordEarlier(t, now, earlier)
+	if r := verdict(); r != CopyReasonInstalledEarlier {
+		t.Fatalf("in history: %q, want installed_earlier", r)
+	}
+	// The same digest installed from another catalog package is no earlier content of this one.
+	f.setInstalled(row("sjb_e", "spk_foreign", earlier))
+	if r := verdict(); r != CopyReasonCollision {
+		t.Fatalf("other package: %q, want collision", r)
+	}
+	// An equal current digest still wins as already present.
+	f.setInstalled(row("sjb_e", "spk_hist", earlier), row("sjb_c", "spk_hist", now.Files))
+	if r := verdict(); r != CopyReasonAlreadyPresent {
+		t.Fatalf("current digest installed: %q, want already_present", r)
+	}
+}
+
+// TestInstalledEarlierWithForeignCollisionIsCollision: one row from an
+// earlier content and another row of a different package at the same
+// coordinates: the collision wins, in either row order.
+func TestInstalledEarlierWithForeignCollisionIsCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	foreign := []routing.StoragePackageFile{fileOf("zzz.gguf", 12)}
+	cur := routing.StoragePackage{
+		ID: "spk_mix", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "mix", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	f.recordEarlier(t, cur, earlier)
+	row := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "mix", catalogPackageDigest(files))
+		r.PackageID, r.Version = pkgID, "1"
+		return r
+	}
+	a, b := row("sjb_a", "spk_mix", earlier), row("sjb_b", "spk_other", foreign)
+	for name, rows := range map[string][]routing.InstalledPackage{"earlier first": {a, b}, "collision first": {b, a}} {
+		f.setInstalled(rows...)
+		reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, cur)
+		if err != nil || reason != CopyReasonCollision {
+			t.Errorf("%s: %q, %v; want collision", name, reason, err)
+		}
+	}
+}
+
+// TestInstalledPackagesFlagEarlierContent: the installed view flags a record
+// whose digest is in its catalog package's history but is not the current
+// one, and no other (current digest, unknown package, no package id).
+func TestInstalledPackagesFlagEarlierContent(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	earlier := []routing.StoragePackageFile{fileOf("old.gguf", 10)}
+	cur := routing.StoragePackage{
+		ID: "spk_view", ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "view", Version: "1",
+		Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+		Files: []routing.StoragePackageFile{fileOf("new.gguf", 11)},
+	}
+	if err := f.e.routes.CreateStoragePackage(ctx, cur); err != nil {
+		t.Fatal(err)
+	}
+	f.recordEarlier(t, cur, earlier)
+	mk := func(job, pkgID string, files []routing.StoragePackageFile) routing.InstalledPackage {
+		r := f.installed(job, "n-"+job, catalogPackageDigest(files))
+		r.PackageID = pkgID
+		return r
+	}
+	f.setInstalled(
+		mk("sjb_old", "spk_view", earlier), mk("sjb_old2", "spk_view", earlier), mk("sjb_cur", "spk_view", cur.Files),
+		mk("sjb_unk", "spk_gone", earlier), mk("sjb_none", "", earlier),
+	)
+	dto, err := f.e.svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, p := range dto.Packages {
+		got[p.InstallJobID] = p.InstalledEarlier
+	}
+	want := map[string]bool{"sjb_old": true, "sjb_old2": true, "sjb_cur": false, "sjb_unk": false, "sjb_none": false}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("installed_earlier = %v, want %v", got, want)
+	}
+}
+
+// TestInstalledOtherPackagesEarlierContentIsCollision: a row installed from
+// package B's earlier content, at the coordinates of package A, is a
+// collision for A even though the digest is in B's history.
+func TestInstalledOtherPackagesEarlierContentIsCollision(t *testing.T) {
+	f := newInstalledFixture(t)
+	ctx := f.e.ctx
+	mk := func(id, platform string, files []routing.StoragePackageFile) routing.StoragePackage {
+		return routing.StoragePackage{
+			ID: id, ServerID: f.st.ID, Kind: routing.StorageKindModel, Category: "chat", Name: "twin", Version: "1", Platform: platform,
+			Source: routing.StorageSourceUpload, State: routing.StoragePackageReady, CreatedAt: f.e.now, UpdatedAt: f.e.now, Files: files,
+		}
+	}
+	earlierB := []routing.StoragePackageFile{fileOf("old-b.gguf", 10)}
+	a := mk("spk_a", "", []routing.StoragePackageFile{fileOf("a.gguf", 11)})
+	b := mk("spk_b", "linux-x86_64", []routing.StoragePackageFile{fileOf("b.gguf", 12)})
+	for _, p := range []routing.StoragePackage{a, b} {
+		if err := f.e.routes.CreateStoragePackage(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.recordEarlier(t, b, earlierB)
+	r := f.installed("sjb_b", "twin", catalogPackageDigest(earlierB))
+	r.PackageID, r.Version = "spk_b", "1"
+	f.setInstalled(r)
+	reason, _, err := f.e.svc.installedCopyVerdict(ctx, f.target(), routing.StorageInstallTargetNative, a)
+	if err != nil || reason != CopyReasonCollision {
+		t.Fatalf("other package's earlier content: %q, %v; want collision", reason, err)
+	}
+}
+
+// newVerifyFixture is an installed fixture whose target also declares
+// installed_verify, with one installed package (sjb_i1).
+func newVerifyFixture(t *testing.T) copyFixture {
+	t.Helper()
+	f := newInstalledFixture(t)
+	f.e.svc.agentFeatures = fakeAgentFeatures{
+		f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries, AgentFeatureInstalledVerify},
+	}
+	f.setInstalled(f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64)))
+	f.changed = nil
+	return f
+}
+
+// TestVerifyInstalledPackageCreatesJob pins the on-demand verify: the rights
+// of a delete (authorizeServer), a running installed_verify job with the
+// server as target and no source, delivered as a target-section verify
+// entry; a repeat returns the running job; the list shows it beside the
+// package; the outcome is accepted from the target alone, a mismatch stays
+// visible with its relative path, and a done verify is shown too.
+func TestVerifyInstalledPackageCreatesJob(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+
+	if _, err := svc.VerifyInstalledPackage(ctx, f.stranger, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("stranger = %v", err)
+	}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.owner, f.st.ID, "sjb_i1"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("storage-only server = %v", err)
+	}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_nope"); !errors.Is(err, ErrInstalledPackageNotFound) {
+		t.Fatalf("unknown package = %v", err)
+	}
+	dto, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Kind != routing.StorageJobInstalledVerify || dto.State != routing.StorageJobRunning || dto.SourceServerID != "" ||
+		dto.TargetServerID != f.ai.ID || dto.InitiatedBy != "usr_ai" || dto.PackageID != "" {
+		t.Fatalf("job = %+v", dto)
+	}
+	if len(f.changed) != 1 || f.changed[0] != f.ai.ID {
+		t.Fatalf("pushed documents = %v, want only the target", f.changed)
+	}
+	if again, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err != nil || again.ID != dto.ID {
+		t.Fatalf("repeat = %+v, %v", again, err)
+	}
+
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Verifies) != 1 || len(doc.Target.Deletes) != 0 ||
+		doc.Target.Verifies[0] != (AgentInstalledVerifyDTO{JobID: dto.ID, InstallJobID: "sjb_i1"}) {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	if raw, _ := json.Marshal(doc.Target); !strings.Contains(string(raw), `"verifies":[{"job_id":"`+dto.ID+`","install_job_id":"sjb_i1"}]`) {
+		t.Fatalf("wire shape = %s", raw)
+	}
+	list, _ := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if !list.VerifySupported || len(list.Packages) != 1 || list.Packages[0].VerifyJob == nil || list.Packages[0].VerifyJob.ID != dto.ID ||
+		list.Packages[0].DeleteJob != nil {
+		t.Fatalf("list = %+v", list)
+	}
+	if sj, _ := svc.ServerStorageJobs(ctx, f.aiCM, f.ai.ID, false, 0); len(sj) != 0 {
+		t.Fatalf("server-scope list = %+v, want copies only", sj)
+	}
+
+	// Only the target's report settles it; a mismatch keeps its path.
+	fail := AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: dto.ID, Phase: "failed", ErrorCode: InstallErrVerifyMismatch, ErrorMessage: "sub/b.gguf"}}}
+	if accepted, _ := svc.RecordTransferReport(ctx, f.st.ID, fail); len(accepted) != 0 {
+		t.Fatal("a report from the storage server was accepted")
+	}
+	f.changed = nil
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, fail); err != nil || len(accepted) != 1 {
+		t.Fatalf("target report = %+v, %v", accepted, err)
+	}
+	if len(f.changed) == 0 || f.changed[0] != f.ai.ID {
+		t.Fatalf("finish pushed %v", f.changed)
+	}
+	if doc, _ = svc.AgentTransferDocument(ctx, f.ai.ID); len(doc.Target.Verifies) != 0 {
+		t.Fatalf("finished verify still in the document: %+v", doc.Target.Verifies)
+	}
+	list, _ = svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if v := list.Packages[0].VerifyJob; v == nil || v.State != routing.StorageJobFailed || v.ErrorCode != InstallErrVerifyMismatch || v.ErrorMessage != "sub/b.gguf" {
+		t.Fatalf("list after mismatch = %+v", list.Packages[0].VerifyJob)
+	}
+
+	// A new verify is allowed and its done result replaces the mismatch.
+	later := f.e.now.Add(time.Minute)
+	svc.clock = func() time.Time { return later }
+	retry, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil || retry.ID == dto.ID {
+		t.Fatalf("retry = %+v, %v", retry, err)
+	}
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: retry.ID, Phase: "done"}}}); err != nil || len(accepted) != 1 {
+		t.Fatalf("done report = %+v, %v", accepted, err)
+	}
+	list, _ = svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if v := list.Packages[0].VerifyJob; v == nil || v.ID != retry.ID || v.State != routing.StorageJobDone {
+		t.Fatalf("list after done = %+v", list.Packages[0].VerifyJob)
+	}
+
+	// The target's manager may cancel a running verify.
+	third, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.CancelStorageJob(ctx, f.aiCM, third.ID); err != nil {
+		t.Fatal(err)
+	}
+	if doc, _ = svc.AgentTransferDocument(ctx, f.ai.ID); len(doc.Target.Verifies) != 0 {
+		t.Fatalf("cancelled verify still in the document: %+v", doc.Target.Verifies)
+	}
+}
+
+// TestVerifyNeedsFeature pins the gate: an agent that does not declare
+// installed_verify (or whose declaration is unknown) is refused
+// ErrInstalledVerifyUnsupported and the list says so; one that does not
+// support installed packages at all is ErrInstalledPackagesUnsupported.
+func TestVerifyNeedsFeature(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledVerifyUnsupported) {
+		t.Fatalf("without installed_verify = %v", err)
+	}
+	if list, _ := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID); !list.Supported || list.VerifySupported {
+		t.Fatalf("list without installed_verify = %+v", list)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.ai.ID: {AgentFeatureInstalledVerify}}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
+		t.Fatalf("without installed packages = %v", err)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
+		t.Fatalf("unknown declaration = %v", err)
+	}
+	if active, _ := f.e.routes.ActiveStorageJobs(ctx); len(active) != 0 {
+		t.Fatalf("a refused verify created jobs: %+v", active)
+	}
+}
+
+// TestSweeperFailsSilentVerify pins that a verify, like a delete, has no
+// source that could read as deleted, and a silent agent or an unreadable
+// snapshot fails it.
+func TestSweeperFailsSilentVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	dto, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, dto.ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("a fresh verify was swept: %+v", j)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(StorageJobSilentTimeout+time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, dto.ID); j.State != routing.StorageJobFailed || j.ErrorCode != StorageErrAgentSilent {
+		t.Fatalf("a silent verify = %+v", j)
+	}
+	started := f.e.now
+	if err := f.e.routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_bad", Kind: routing.StorageJobInstalledVerify, State: routing.StorageJobRunning, TargetServerID: f.ai.ID,
+		PackageSnapshot: `{}`, CreatedAt: f.e.now, StartedAt: &started,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, "sjb_bad"); j.ErrorCode != StorageErrSnapshotInvalid {
+		t.Fatalf("bad snapshot = %+v", j)
+	}
+}
+
+// TestDeleteInstalledPackageCancelsVerify: a delete of a package with a
+// running verify finishes that verify as cancelled (no code, like a cancel)
+// and the pushed document carries the delete without the verify; a verify
+// of another package keeps running.
+func TestDeleteInstalledPackageCancelsVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.setInstalled(f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64)), f.installed("sjb_i2", "n-spk_c", strings.Repeat("b", 64)))
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.e.routes.StorageJob(ctx, verify.ID)
+	if err != nil || got.State != routing.StorageJobCancelled || got.ErrorCode != "" || got.ErrorMessage != "" {
+		t.Fatalf("verify after the delete = %+v, %v; want cancelled without a code", got, err)
+	}
+	if kept, err := f.e.routes.StorageJob(ctx, other.ID); err != nil || kept.State != routing.StorageJobRunning {
+		t.Fatalf("verify of another package = %+v, %v; want running", kept, err)
+	}
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Deletes) != 1 || doc.Target.Deletes[0].JobID != del.ID ||
+		len(doc.Target.Verifies) != 1 || doc.Target.Verifies[0].JobID != other.ID {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	if again, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err != nil || again.ID != del.ID {
+		t.Fatalf("repeat delete = %+v, %v", again, err)
+	}
+}
+
+// TestDeleteInstalledInsertFailureKeepsVerify: a delete whose job cannot be
+// created leaves a running verify of the package running (the delete job is
+// created before the verify is cancelled).
+func TestDeleteInstalledInsertFailureKeepsVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.routes = &flakyStore{Store: f.e.routes, failCreateJob: true}
+	if _, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err == nil {
+		t.Fatal("delete with a failing insert succeeded")
+	}
+	if got, err := f.e.routes.StorageJob(ctx, verify.ID); err != nil || got.State != routing.StorageJobRunning {
+		t.Fatalf("verify after a failed delete = %+v, %v; want running", got, err)
+	}
+}
+
+// TestInstalledJobSnapshotCarriesVariant: the delete and verify jobs of an
+// installed package name its variant, so the jobs view can tell two variants
+// of one name apart.
+func TestInstalledJobSnapshotCarriesVariant(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	row := f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64))
+	row.Version, row.Variant = "1", "q4"
+	f.setInstalled(row)
+	verify, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, err := svc.DeleteInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{verify.ID, del.ID} {
+		j, err := f.e.routes.StorageJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, ok := parseStorageSnapshot(j)
+		if !ok || snap.Variant != "q4" || snap.Version != "1" {
+			t.Fatalf("snapshot of %s = %+v", j.Kind, snap)
+		}
+	}
+}
+
+// targetKindLimits records the reads of jobs by target and kind.
+type targetKindLimits struct {
+	routing.Store
+	unbounded int
+}
+
+func (s *targetKindLimits) StorageJobsByTargetKind(ctx context.Context, serverID, kind string, active bool, limit int) ([]routing.StorageJob, error) {
+	if !active && limit == 0 {
+		s.unbounded++
+	}
+	return s.Store.StorageJobsByTargetKind(ctx, serverID, kind, active, limit)
+}
+
+// TestInstalledListReadsBoundedJobHistory: a list poll reads the active
+// delete and verify jobs and a bounded window of finished ones, never the
+// whole job history, and still shows the running and the newest finished
+// job of a package.
+func TestInstalledListReadsBoundedJobHistory(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	first, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: first.ID, Phase: "done"}}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &targetKindLimits{Store: f.e.routes}
+	svc.routes = rec
+	list, err := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.unbounded != 0 {
+		t.Fatalf("%d unbounded job history reads", rec.unbounded)
+	}
+	if v := list.Packages[0].VerifyJob; v == nil || v.ID != first.ID || v.State != routing.StorageJobDone {
+		t.Fatalf("verify shown = %+v", v)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -39,6 +40,8 @@ type installIntent struct {
 	Category      string             `json:"category,omitempty"`
 	Name          string             `json:"name"`
 	Version       string             `json:"version"`
+	Variant       string             `json:"variant,omitempty"`
+	Platform      string             `json:"platform,omitempty"`
 	Files         []intentFile       `json:"files"`
 	Entries       json.RawMessage    `json:"entries,omitempty"`
 	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
@@ -61,12 +64,36 @@ type testHooks struct {
 	crashAfterRename func(jobID string, i int) bool
 	// hfBackoff replaces the wait before the n-th retry of a download.
 	hfBackoff func(n int) time.Duration
+	// retryWait sees the wait computed before a download retry and returns
+	// the one to use.
+	retryWait func(d time.Duration) time.Duration
+	// rateLimitWaitTotal replaces rateLimitWaitTotalMax.
+	rateLimitWaitTotal time.Duration
+	// githubTransport adjusts the GitHub client's transport (a host mapping
+	// to a test server).
+	githubTransport func(*http.Transport)
 	// hfCheckpointEvery replaces the checkpoint interval of downloads.
 	hfCheckpointEvery int64
 	// hfIdle replaces the idle read timeout of downloads.
 	hfIdle time.Duration
 	// onRehash runs before a served file is hashed afresh.
 	onRehash func(rel string)
+	// noStartupAdopt keeps New from starting the adopt pass (tests run
+	// adoptCatalog themselves).
+	noStartupAdopt bool
+	// onAdoptHash runs before the adopt pass hashes a file or a blob.
+	onAdoptHash func(rel string)
+	// afterAdoptHash runs after the adopt pass hashed a file and before it
+	// checks the blob and takes the install lock.
+	afterAdoptHash func(rel string)
+	// adoptDone runs when the start-up adopt pass ended, with its result.
+	adoptDone func(error)
+	// extractFault runs after each commit step of an extract ("shared",
+	// "original-<i>"); an error fails the extract there (it is undone),
+	// errExtractSimulatedCrash stops it as if the process had died.
+	extractFault func(step string) error
+	// extractUndoFault, when set, fails an extract undo attempt (tests only).
+	extractUndoFault func() error
 }
 
 // jobFailure is a job-level failure: an error code and a short English
@@ -103,6 +130,9 @@ type installFile struct {
 	size     int64
 	sum      string // computed SHA-256 (once complete)
 	expected string // SHA-256 the file must have ("" = none known in advance)
+	// verified is the present blob of sum, hashed before the install lock
+	// (blobStore.VerifyBlob; nil: none, or it did not hold sum).
+	verified os.FileInfo
 }
 
 // installLocked runs fn while holding the server-wide install lock. Every
@@ -120,7 +150,14 @@ func (s *Server) installLocked(fn func()) {
 // writes its manifest, or completes an install interrupted after its intent
 // was written. It takes the install lock; uploads and imports share it, so
 // both go through the same destination checks, intent, renames and manifest.
+// The blobs a new install deduplicates against are hashed before that
+// (verifyBlobs), so their read holds no other install, delete or extract.
 func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent *installIntent) (res *transfer.JobResult, f *jobFailure) {
+	if intent == nil {
+		if f := s.verifyBlobs(j); f != nil {
+			return nil, f
+		}
+	}
 	s.installLocked(func() {
 		if intent != nil {
 			res, f = s.recoverInstall(j, intent)
@@ -129,6 +166,22 @@ func (s *Server) finalizePackage(j *installJob, listing *pkgfmt.Listing, intent 
 		}
 	})
 	return res, f
+}
+
+// verifyBlobs hashes the present blob of every staged file's SHA-256
+// (blobStore.VerifyBlob) and keeps the result for moveStagedIntoPlace. A
+// shutdown during a hash returns errAborted: nothing moved yet, and the job
+// finalizes again after the restart.
+func (s *Server) verifyBlobs(j *installJob) *jobFailure {
+	blobs := s.blobsFor(j.root)
+	for i := range j.files {
+		v, err := blobs.VerifyBlob(j.files[i].staged, j.files[i].sum)
+		if err != nil {
+			return errAborted
+		}
+		j.files[i].verified = v
+	}
+	return nil
 }
 
 func (j *installJob) dests() []string {
@@ -144,8 +197,9 @@ func (j *installJob) intentPath() string { return j.staging + "/" + intentFileNa
 func (j *installJob) ioFail(msg string) *jobFailure { return &jobFailure{j.ioCode, msg} }
 
 // matchingManifest handles a manifest already present for the package id: one
-// that describes exactly this job means an install completed before a
-// restart (done); any other is a conflict.
+// that describes exactly this job (its coordinates, variant and platform
+// included, and its files) means an install completed before a restart
+// (done); any other is a conflict.
 func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailure) {
 	e, ok, err := readCatalogEntry(j.root, j.spec.ID)
 	if err != nil {
@@ -156,7 +210,8 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 	}
 	conflict := &jobFailure{errPackagePathExists, "a different package with this id is installed"}
 	p := j.spec
-	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
+	if e.Kind != p.Kind || e.Category != p.Category || e.Name != p.Name || e.Version != p.Version || e.Variant != p.Variant ||
+		e.Platform != p.Platform || e.ArchiveFormat != p.ArchiveFormat || len(e.Files) != len(j.files) {
 		return nil, conflict
 	}
 	res := &transfer.JobResult{Entries: e.Entries, UnpackedBytes: e.UnpackedBytes, Descriptor: e.Descriptor}
@@ -171,10 +226,13 @@ func (s *Server) matchingManifest(j *installJob) (*transfer.JobResult, *jobFailu
 }
 
 // destinationFree checks that the package's place in the layout is free: a
-// model owns its whole <category>/<name> directory (an existing empty one is
+// model owns its whole final directory (an existing empty one is
 // accepted); every destination file must be absent. Anything else, including
 // an unexpected lookup error, is refused as an occupied path.
 func (s *Server) destinationFree(j *installJob) *jobFailure {
+	if j.spec.Kind == pkgfmt.KindModel && s.modelDirNests(j) {
+		return &jobFailure{CodeTargetNested, "the package's directory lies inside or contains another package's directory"}
+	}
 	exists := &jobFailure{errPackagePathExists, "the package's place in the storage layout is taken"}
 	if j.spec.Kind == pkgfmt.KindModel {
 		fi, err := j.root.Lstat(j.pkgDir)
@@ -193,6 +251,24 @@ func (s *Server) destinationFree(j *installJob) *jobFailure {
 		}
 	}
 	return nil
+}
+
+// modelDirNests reports whether the job's model directory lies strictly inside
+// or contains the directory of another catalogued model (compared by whole
+// segments). An equal directory is a key collision, which destinationFree
+// reports as an occupied path, and a binary's per-name directory is shared by
+// design, so neither counts.
+func (s *Server) modelDirNests(j *installJob) bool {
+	for _, e := range listCatalog(j.root) {
+		if e.Kind != pkgfmt.KindModel || e.ID == j.spec.ID {
+			continue
+		}
+		_, dir, err := packageDir(e.Kind, e.Category, e.Name, e.Version, e.Variant)
+		if err == nil && pathsNest(dir, j.pkgDir) {
+			return true
+		}
+	}
+	return false
 }
 
 func dirEmpty(root *os.Root, dir string) bool {
@@ -279,7 +355,7 @@ func (w *ownedWalk) owned(p string, e fs.DirEntry, depth int) bool {
 
 // newIntent describes the job's install for its staging directory.
 func newIntent(j *installJob, listing *pkgfmt.Listing) (*installIntent, error) {
-	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version}
+	in := &installIntent{PackageID: j.spec.ID, Kind: j.spec.Kind, Category: j.spec.Category, Name: j.spec.Name, Version: j.spec.Version, Variant: j.spec.Variant, Platform: j.spec.Platform}
 	for _, f := range j.files {
 		in.Files = append(in.Files, intentFile{RelPath: f.rel, Size: f.size, SHA256: f.sum})
 	}
@@ -330,7 +406,7 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 	}
 	res, f := s.writeInstalledManifest(j, dests, in)
 	if f != nil {
-		rollbackInstall(j, dests, moved)
+		s.rollbackInstall(j, dests, moved)
 		return nil, f
 	}
 	// Installed: the intent has nothing left to recover or undo.
@@ -338,21 +414,31 @@ func (s *Server) install(j *installJob, listing *pkgfmt.Listing) (*transfer.JobR
 	return res, nil
 }
 
-// moveStagedIntoPlace moves every staged file to its destination, creating
-// the directories on the way, and returns the indexes it moved. On a failure
+// moveStagedIntoPlace places every staged file at its destination through
+// the root's content store (blobStore.Place: a link to the blob of the
+// file's agent-computed SHA-256, or a regular file where links do not work),
+// creating the directories on the way, and returns the indexes it moved. On a failure
 // it rolls back what it moved (see rollbackInstall) and returns ioFail; a
-// simulated crash returns errSimulatedCrash without a rollback.
+// simulated crash returns errSimulatedCrash and a shutdown during a blob's
+// hash errAborted, both without a rollback (the intent is written: the
+// restart completes the install from it).
 func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobFailure) ([]int, *jobFailure) {
 	root := j.root
 	var moved []int
 	for i, f := range j.files {
 		if err := root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
-			rollbackInstall(j, dests, moved)
+			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
-		if err := root.Rename(f.staged, dests[i]); err != nil {
+		if err := s.blobsFor(root).PlaceVerified(f.staged, dests[i], f.sum, f.verified); err != nil {
+			if errors.Is(err, errBlobSimulatedCrash) {
+				return nil, errSimulatedCrash
+			}
+			if s.ctx.Err() != nil {
+				return nil, errAborted
+			}
 			slog.Warn("storage: moving a package file into place failed", "job", j.jobID, "error", err)
-			rollbackInstall(j, dests, moved)
+			s.rollbackInstall(j, dests, moved)
 			return nil, ioFail
 		}
 		moved = append(moved, i)
@@ -363,12 +449,17 @@ func (s *Server) moveStagedIntoPlace(j *installJob, dests []string, ioFail *jobF
 	return moved, nil
 }
 
-// rollbackInstall moves the moved files back to staging, removes the
-// directories the install left empty and drops the intent.
-func rollbackInstall(j *installJob, dests []string, moved []int) {
+// rollbackInstall undoes the placement of the moved files (blobStore.Unplace:
+// back to staging where that shares no inode, else unlinked), removes the
+// directories the install left empty and drops the intent. Blobs left
+// without a link are swept later.
+func (s *Server) rollbackInstall(j *installJob, dests []string, moved []int) {
 	root := j.root
+	blobs := s.blobsFor(root)
 	for _, i := range moved {
-		_ = root.Rename(dests[i], j.files[i].staged)
+		if err := blobs.Unplace(dests[i], j.files[i].staged, j.files[i].sum); err != nil {
+			slog.Warn("storage: undoing a package file's placement failed", "job", j.jobID, "error", err)
+		}
 	}
 	removeEmptyDirs(root, j.pkgDir, dests)
 	_ = root.Remove(j.intentPath())
@@ -388,7 +479,7 @@ func (s *Server) loadIntent(j *installJob) (*installIntent, *jobFailure) {
 	var in installIntent
 	p := j.spec
 	if json.Unmarshal(raw, &in) != nil || in.PackageID != p.ID || in.Kind != p.Kind || in.Category != p.Category ||
-		in.Name != p.Name || in.Version != p.Version || len(in.Files) != len(j.files) {
+		in.Name != p.Name || in.Version != p.Version || in.Variant != p.Variant || in.Platform != p.Platform || len(in.Files) != len(j.files) {
 		return nil, bad
 	}
 	for i, f := range j.files {
@@ -427,7 +518,7 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 		}
 		move[i] = m
 	}
-	if fl := moveRecovered(j, dests, move, ioFail); fl != nil {
+	if fl := s.moveRecovered(j, dests, move, in, ioFail); fl != nil {
 		return nil, fl
 	}
 	res, f := s.writeInstalledManifest(j, dests, in)
@@ -439,13 +530,18 @@ func (s *Server) recoverInstall(j *installJob, in *installIntent) (*transfer.Job
 
 // recoverFile checks one file of an interrupted install: a destination that
 // exists must hold the intended bytes (adopted); an absent one needs an
-// intact staged file, and reports move. Anything else fails the job.
+// intact staged file, or, when the staged file is gone, a blob holding the
+// intended bytes (the stop fell between the staged file becoming the blob
+// and the link), and reports move. Anything else fails the job.
 func recoverFile(j *installJob, f installFile, dest, want string, ioFail, mismatch *jobFailure) (move bool, _ *jobFailure) {
 	fi, err := j.root.Lstat(dest)
 	switch {
 	case err == nil:
 		return false, adoptRecoveredDest(j, fi, f.size, dest, want, ioFail, mismatch)
 	case errors.Is(err, os.ErrNotExist):
+		if _, serr := j.root.Lstat(f.staged); errors.Is(serr, os.ErrNotExist) && pkgfmt.ValidSHA256(want) {
+			f.staged = blobRel(want) // the blob is checked like the staged file
+		}
 		if fl := checkRecoveredStaging(j, f, want); fl != nil {
 			return false, fl
 		}
@@ -491,8 +587,12 @@ func checkRecoveredStaging(j *installJob, f installFile, want string) *jobFailur
 	return nil
 }
 
-// moveRecovered moves the staged files marked in move to their destinations.
-func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailure) *jobFailure {
+// moveRecovered places the staged files marked in move at their
+// destinations through the content store, with the SHA-256 the intent
+// recorded and recoverFile verified; a file whose staged copy is gone is
+// linked from its blob.
+func (s *Server) moveRecovered(j *installJob, dests []string, move []bool, in *installIntent, ioFail *jobFailure) *jobFailure {
+	blobs := s.blobsFor(j.root)
 	for i, f := range j.files {
 		if !move[i] {
 			continue
@@ -500,7 +600,8 @@ func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailur
 		if err := j.root.MkdirAll(path.Dir(dests[i]), 0o755); err != nil {
 			return ioFail
 		}
-		if err := j.root.Rename(f.staged, dests[i]); err != nil {
+		if err := blobs.Place(f.staged, dests[i], in.Files[i].SHA256); err != nil {
+			slog.Warn("storage: completing an interrupted install failed", "job", j.jobID, "error", err)
 			return ioFail
 		}
 	}
@@ -514,7 +615,7 @@ func moveRecovered(j *installJob, dests []string, move []bool, ioFail *jobFailur
 func (s *Server) writeInstalledManifest(j *installJob, dests []string, in *installIntent) (*transfer.JobResult, *jobFailure) {
 	ioFail := j.ioFail("the package manifest could not be written")
 	p := j.spec
-	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
+	e := catalogEntry{ID: p.ID, Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant, Platform: p.Platform, ArchiveFormat: p.ArchiveFormat, Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
 	res := &transfer.JobResult{Entries: in.Entries, UnpackedBytes: in.UnpackedBytes, Descriptor: in.Descriptor}
 	for i, f := range in.Files {
 		fi, err := j.root.Lstat(dests[i])
@@ -656,6 +757,9 @@ func (s *Server) discardStaging(root *os.Root, jobID string) {
 		s.installLocked(func() { done = s.undoIntent(root, jobID) })
 		if done {
 			removeStagingDir(root, jobID)
+			// The undone files' blobs, and a blob an interrupted Place
+			// left before its link, are no longer named by the intent.
+			s.sweepBlobs(root)
 		}
 	}()
 }
@@ -750,7 +854,7 @@ func (s *Server) readUndoIntent(root *os.Root, jobID string) (undoPlan, bool) {
 	if json.Unmarshal(raw, &in) != nil || !validID(in.PackageID) {
 		return undoPlan{}, false
 	}
-	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version)
+	rootName, pkgDir, err := packageDir(in.Kind, in.Category, in.Name, in.Version, in.Variant)
 	if err != nil || s.rootByName(rootName) != root {
 		return undoPlan{}, false
 	}

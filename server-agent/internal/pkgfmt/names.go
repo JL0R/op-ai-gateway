@@ -29,6 +29,11 @@ const (
 	PlatformWindowsX8664 = "windows-x86_64"
 )
 
+// EmptySegment is the placeholder for an empty variant. A variant that is
+// not set is written as "_" in a storage path, so it can never be a real
+// variant name.
+const EmptySegment = "_"
+
 // Categories are the model categories of the catalog.
 var Categories = []string{"chat", "embedding", "reranker", "image", "asr", "tts", "other"}
 
@@ -89,6 +94,20 @@ func ValidRelPath(p string) bool {
 
 // ValidCategory reports whether c is one of Categories.
 func ValidCategory(c string) bool { return slices.Contains(Categories, c) }
+
+// ValidVariant reports whether s is a usable variant name: a ValidSegment
+// other than EmptySegment.
+func ValidVariant(s string) bool { return ValidSegment(s) && s != EmptySegment }
+
+// ValidPlatform reports whether s is one of the four package platforms. The
+// empty string is not a platform here; callers treat "" as unset first.
+func ValidPlatform(s string) bool {
+	switch s {
+	case PlatformLinuxX8664, PlatformLinuxAarch64, PlatformDarwinArm64, PlatformWindowsX8664:
+		return true
+	}
+	return false
+}
 
 // ArchiveExt returns the file suffix of an archive format, "" for an unknown
 // format.

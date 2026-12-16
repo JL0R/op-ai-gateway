@@ -5,6 +5,8 @@ package routing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -21,6 +23,12 @@ const (
 
 	StorageSourceUpload      = "upload"
 	StorageSourceHuggingFace = "huggingface"
+	// StorageSourceExtract is a shared package an extract job created from
+	// files common to other packages.
+	StorageSourceExtract = "extract"
+	// StorageSourceGitHub is a binary package downloaded from a GitHub
+	// release asset (GHRepo, GHTag and GHPublishedAt name the release).
+	StorageSourceGitHub = "github"
 
 	StoragePackageIngesting = "ingesting"
 	StoragePackageReady     = "ready"
@@ -31,12 +39,21 @@ const (
 
 // Job kinds and states of a persisted storage job. StorageJobCopy and
 // StorageJobInstalledDelete (value "delete_installed") are used from the later copy/install phases.
+// StorageJobInstalledVerify re-hashes one installed package on its AI server
+// against the agent's install ledger (no source, the server as target).
+// StorageJobExtract moves files common to several packages of a storage
+// server into a shared package (its PackageID is the shared package).
 const (
 	StorageJobUpload          = "upload"
 	StorageJobHFImport        = "hf_import"
 	StorageJobStorageDelete   = "storage_delete"
 	StorageJobCopy            = "copy"
 	StorageJobInstalledDelete = "delete_installed"
+	StorageJobInstalledVerify = "installed_verify"
+	StorageJobExtract         = "storage_extract"
+	// StorageJobGitHubImport downloads one GitHub release asset into a
+	// binary package (its PackageID).
+	StorageJobGitHubImport = "github_import"
 
 	StorageJobQueued    = "queued"
 	StorageJobRunning   = "running"
@@ -105,6 +122,23 @@ func ValidStorageRelPath(p string) bool {
 	return true
 }
 
+// storagePlatforms are the platforms a binary package may carry, the storage
+// agent's pkgfmt platforms.
+var storagePlatforms = []string{"linux-x86_64", "linux-aarch64", "darwin-arm64", "windows-x86_64"}
+
+// StoragePlatforms returns the platforms a binary package may carry, in
+// their fixed order (a copy the caller may keep).
+func StoragePlatforms() []string {
+	return slices.Clone(storagePlatforms)
+}
+
+// ValidStoragePlatform reports whether s is one of the four known platforms
+// (the same set as the storage agent's pkgfmt.ValidPlatform). The empty
+// string is not a platform; callers allow it where a platform is optional.
+func ValidStoragePlatform(s string) bool {
+	return slices.Contains(storagePlatforms, s)
+}
+
 // ValidStorageCategory reports whether c is one of StorageModelCategories.
 func ValidStorageCategory(c string) bool {
 	return slices.Contains(StorageModelCategories, c)
@@ -113,21 +147,46 @@ func ValidStorageCategory(c string) bool {
 var (
 	ErrStoragePackageNotFound = errors.New("routing: storage package not found")
 	ErrStoragePackageExists   = errors.New("routing: storage package already exists")
-	ErrStorageJobNotFound     = errors.New("routing: storage job not found")
-	ErrStorageJobFinished     = errors.New("routing: storage job already finished")
+	// ErrStoragePackageHasDependants is DeleteStoragePackage on a shared
+	// package that other packages still depend on.
+	ErrStoragePackageHasDependants = errors.New("routing: storage package still has dependants")
+	// ErrStoragePackageDepSelf, ErrStoragePackageDepNotShared and
+	// ErrStoragePackageDepOtherServer are SetStoragePackageDeps refusing a
+	// dependency on the package itself, on a package that is not marked shared,
+	// or on a package of another server.
+	ErrStoragePackageDepSelf        = errors.New("routing: storage package cannot depend on itself")
+	ErrStoragePackageDepNotShared   = errors.New("routing: storage package dependency is not shared")
+	ErrStoragePackageDepOtherServer = errors.New("routing: storage package dependency belongs to another server")
+	ErrStorageJobNotFound           = errors.New("routing: storage job not found")
+	ErrStorageJobFinished           = errors.New("routing: storage job already finished")
 	// ErrStorageJobNotQueued is StartStorageJob on a job that is not queued.
 	ErrStorageJobNotQueued = errors.New("routing: storage job is not queued")
 )
 
 // StoragePackage is one catalog entry: a binary archive or a model on one
-// storage server. The unique key is (ServerID, Kind, Category, Name, Version);
-// Category is empty for a binary. Source is upload or huggingface.
+// storage server. The unique key is (ServerID, Kind, Category, Name, Version,
+// Variant, Platform); Category is empty for a binary. Variant is the build
+// flavour of a binary or the quantisation of a model (empty = unset). Source
+// is upload, huggingface, extract or github.
 type StoragePackage struct {
 	ID, ServerID, Kind, Category, Name, Version, ArchiveFormat string
 	Source, HFRepo, HFRevision, State, Error, EntriesJSON      string
 	// DescriptorJSON is the validated op-package.json of a binary; Platform is
 	// its platform key. Both are empty for a legacy package.
 	DescriptorJSON, Platform string
+	Variant                  string
+	// Shared marks an explicit shared package (a runtime library or a model's
+	// projector) other packages depend on. Deps are the ids of the shared
+	// packages this one depends on, sorted; only SetStoragePackageDeps writes them.
+	Shared bool
+	Deps   []string
+	// GHRepo, GHTag and GHPublishedAt name the GitHub release a github
+	// package came from (empty and nil for every other source).
+	GHRepo, GHTag string
+	GHPublishedAt *time.Time
+	// ExcludeFromCleanup keeps the package out of the automatic retention
+	// of GitHub sources.
+	ExcludeFromCleanup       bool
 	CreatedBy                string
 	SizeBytes, UnpackedBytes int64
 	Files                    []StoragePackageFile
@@ -135,16 +194,66 @@ type StoragePackage struct {
 }
 
 // StoragePackageFile is one file of a ready package, ordered by RelPath.
+// UpstreamSHA256 is set on a binary archive an extract repacked: the SHA-256
+// the archive had as it came from its source (kept across later repacks);
+// empty for every other file.
 type StoragePackageFile struct {
 	RelPath        string
 	Size           int64
 	SHA256, HFPath string
+	UpstreamSHA256 string
 }
 
 // StorageInstallTargetNative is the install target of a copy onto the target
 // agent's own host (StorageJob.InstallTarget); a copy into one of its WSL
 // distros has "wsl:<distro>".
 const StorageInstallTargetNative = "native"
+
+// CleanStorageDepIDs sorts and deduplicates a dependency id list; empty
+// becomes nil.
+func CleanStorageDepIDs(ids []string) []string {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// CheckStorageDep validates one dependency of pkg: dep must not be pkg, must
+// belong to the same server and must be shared.
+func CheckStorageDep(pkg, dep StoragePackage) error {
+	switch {
+	case dep.ID == pkg.ID:
+		return ErrStoragePackageDepSelf
+	case dep.ServerID != pkg.ServerID:
+		return ErrStoragePackageDepOtherServer
+	case !dep.Shared:
+		return ErrStoragePackageDepNotShared
+	}
+	return nil
+}
+
+// StoragePackageDigest is the digest of a package's file list, identical to
+// the agent's pkgfmt.PackageDigest: hex SHA-256 over rel_path + NUL + sha256 +
+// LF for every file, sorted by rel_path (ties by SHA-256). The agent records it
+// for an installed package, and the content history of a catalog package keeps
+// one per content it had.
+func StoragePackageDigest(files []StoragePackageFile) string {
+	sorted := slices.Clone(files)
+	slices.SortStableFunc(sorted, func(a, b StoragePackageFile) int {
+		if c := strings.Compare(a.RelPath, b.RelPath); c != 0 {
+			return c
+		}
+		return strings.Compare(a.SHA256, b.SHA256)
+	})
+	h := sha256.New()
+	for _, f := range sorted {
+		h.Write([]byte(f.RelPath + "\x00" + f.SHA256 + "\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // StorageJob is a persisted storage job. PackageSnapshot is the package's JSON
 // at job creation so the history survives package deletion (PackageID has no
@@ -208,6 +317,8 @@ type TransferCapabilities struct {
 // StorageCatalogStore persists the storage catalog, storage jobs and the
 // transfer capabilities of servers.
 type StorageCatalogStore interface {
+	GitHubSourceStore
+
 	// CreateStoragePackage inserts a package (and any Files it carries). A
 	// duplicate unique key is ErrStoragePackageExists.
 	CreateStoragePackage(ctx context.Context, pkg StoragePackage) error
@@ -215,12 +326,34 @@ type StorageCatalogStore interface {
 	StoragePackage(ctx context.Context, id string) (StoragePackage, error)
 	// StoragePackagesByServer lists a server's packages with their files.
 	StoragePackagesByServer(ctx context.Context, serverID string) ([]StoragePackage, error)
-	// SetStoragePackageReady marks the package ready, REPLACING its files.
+	// SetStoragePackageReady marks the package ready, REPLACING its files, and
+	// records the digest of the new file list in the package's content history
+	// in the same write.
 	SetStoragePackageReady(ctx context.Context, id string, content StoragePackageContent) error
 	// SetStoragePackageState writes state and error only.
 	SetStoragePackageState(ctx context.Context, id, state, errMsg string) error
-	// DeleteStoragePackage removes the package and its files.
+	// SetStoragePackageExcluded writes exclude_from_cleanup only (the
+	// automatic retention of a GitHub source leaves an excluded package
+	// alone). An unknown package is ErrStoragePackageNotFound.
+	SetStoragePackageExcluded(ctx context.Context, id string, excluded bool) error
+	// DeleteStoragePackage removes the package, its files and its own
+	// dependencies. A shared package that other packages still depend on is
+	// ErrStoragePackageHasDependants.
 	DeleteStoragePackage(ctx context.Context, id string) error
+	// SetStoragePackageDeps replaces the set of shared packages packageID
+	// depends on (duplicates collapse). An unknown package or dependency is
+	// ErrStoragePackageNotFound; a dependency on the package itself, on a
+	// package that is not shared and on a package of another server are
+	// ErrStoragePackageDepSelf, ErrStoragePackageDepNotShared and
+	// ErrStoragePackageDepOtherServer. A refused call changes nothing.
+	SetStoragePackageDeps(ctx context.Context, packageID string, sharedIDs []string) error
+	// StoragePackageDependants lists, sorted, the ids of the packages that
+	// depend on sharedID.
+	StoragePackageDependants(ctx context.Context, sharedID string) ([]string, error)
+	// StoragePackageContentDigests lists, sorted, every content digest the
+	// package ever had (the current one included once recorded); empty for a
+	// package without any.
+	StoragePackageContentDigests(ctx context.Context, packageID string) ([]string, error)
 
 	CreateStorageJob(ctx context.Context, job StorageJob) error
 	StorageJob(ctx context.Context, id string) (StorageJob, error)

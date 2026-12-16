@@ -8,6 +8,7 @@ import {
   formatDate,
   formatMetric,
   formatPortalError,
+  formatPortalErrorWithDetail,
   clusterWarningLabelByCode,
   parseMetricInput,
 } from './format';
@@ -363,6 +364,24 @@ describe('formatPortalError', () => {
   });
 });
 
+describe('formatPortalErrorWithDetail', () => {
+  const t = messages.en;
+  const codes: ReadonlySet<string> = new Set(['storage.extract_invalid', 'storage.not_labelled']);
+  it('appends the message of a listed, labelled code', () => {
+    const err = new PortalApiError(400, 'storage.extract_invalid', 'name must be a safe segment');
+    expect(formatPortalErrorWithDetail(err, t, codes)).toBe(
+      `storage.extract_invalid: ${t.errorStorageExtractInvalid} (name must be a safe segment)`,
+    );
+  });
+  it('leaves other codes as formatPortalError shows them', () => {
+    const other = new PortalApiError(409, 'storage.package_busy', 'busy');
+    expect(formatPortalErrorWithDetail(other, t, codes)).toBe(formatPortalError(other, t));
+    // An unlabelled code already shows its message once.
+    const raw = new PortalApiError(400, 'storage.not_labelled', 'why');
+    expect(formatPortalErrorWithDetail(raw, t, codes)).toBe('storage.not_labelled: why');
+  });
+});
+
 describe('errorLabelByCode (whole-map invariants)', () => {
   const entries = Object.entries(errorLabelByCode) as [string, keyof typeof messages.de][];
 
@@ -591,6 +610,28 @@ describe('errorLabelByCode (whole-map invariants)', () => {
       expect(formatChatRunErrorCode(code, messages.en)).not.toBe(code);
       expect(messages.de[key]).not.toBe(messages.en[key]);
     }
+  });
+
+  it('maps the package version, variant and platform codes, in de and en, and not the dropped one', () => {
+    for (const code of [
+      'storage.variant_requires_version',
+      'storage.invalid_platform',
+      'storage.target_nested',
+      'install.target_nested',
+      'storage.agent_too_old',
+      'copy.agent_too_old',
+      'archive.platform_conflict',
+    ]) {
+      const key = errorLabelByCode[code];
+      expect(key, `${code} is not mapped`).toBeDefined();
+      if (!key) continue;
+      expect(formatChatRunErrorCode(code, messages.de)).not.toBe(code);
+      expect(formatChatRunErrorCode(code, messages.en)).not.toBe(code);
+      expect(messages.de[key]).not.toBe(messages.en[key]);
+    }
+    expect(errorLabelByCode['storage.version_not_allowed']).toBeUndefined();
+    expect(messages.en[errorLabelByCode['storage.target_nested']!]).toMatch(/storage server/i);
+    expect(messages.en[errorLabelByCode['install.target_nested']!]).toMatch(/AI server/i);
   });
 
   it('maps the decisions passthrough refusal codes', () => {
@@ -1338,6 +1379,8 @@ const clusterWireCodes = [
   'runtime.cluster_not_ready',
   'runtime.instance_busy',
   'runtime.cache_purge_failed',
+  // A shared package of an installed binary missing or changed at start.
+  'runtime.dependency_mismatch',
   // System settings.
   'settings.netbird_direct_cluster_exists',
 ] as const;

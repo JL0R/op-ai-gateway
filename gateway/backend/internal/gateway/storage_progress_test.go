@@ -77,3 +77,52 @@ func TestProgressRegistryDropsUnknownPhase(t *testing.T) {
 		t.Fatal("a known phase was dropped")
 	}
 }
+
+func TestProgressRegistryKeepsTheQueuedReason(t *testing.T) {
+	var r storageProgressRegistry
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+
+	// A copy queued for a shared package it depends on reports the reason
+	// beside the queued phase.
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j1", Phase: "queued", ErrorCode: "install.dependency_pending", ErrorMessage: "waiting"}, now)
+	got, ok := r.Get("j1")
+	if !ok || got.Reason != "install.dependency_pending" {
+		t.Fatalf("queued progress = %+v ok=%v", got, ok)
+	}
+	// The reason belongs to the queued phase only: a later phase drops it.
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j1", Phase: "transferring", ErrorCode: "install.dependency_pending"}, now)
+	if got, _ = r.Get("j1"); got.Reason != "" {
+		t.Fatalf("transferring progress kept the reason: %+v", got)
+	}
+	// It is bounded like the other free fields.
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j2", Phase: "queued", ErrorCode: strings.Repeat("x", 500)}, now)
+	if got, _ = r.Get("j2"); len(got.Reason) > maxProgressReasonBytes {
+		t.Fatalf("reason = %d bytes", len(got.Reason))
+	}
+}
+
+func TestProgressRegistryKeepsTheRateLimitReset(t *testing.T) {
+	var r storageProgressRegistry
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+
+	// A GitHub import waiting for a rate-limit reset: the reset time from the
+	// message is kept as a parsed time, the message itself is not.
+	r.Set("srv", portal.AgentTransferJobReport{JobID: "j1", Phase: "queued", ErrorCode: "github.rate_limited", ErrorMessage: "github rate limit exceeded until 2026-12-16T11:30:00Z"}, now)
+	got, _ := r.Get("j1")
+	want := time.Date(2026, 12, 16, 11, 30, 0, 0, time.UTC)
+	if got.Reason != "github.rate_limited" || got.ResetAt == nil || !got.ResetAt.Equal(want) {
+		t.Fatalf("rate-limited progress = %+v", got)
+	}
+	// A wait without a reset time, a garbled one, and another reason keep none.
+	for _, rep := range []portal.AgentTransferJobReport{
+		{JobID: "j2", Phase: "queued", ErrorCode: "github.rate_limited", ErrorMessage: "github rate limit exceeded"},
+		{JobID: "j2", Phase: "queued", ErrorCode: "github.rate_limited", ErrorMessage: "limited until <script>"},
+		{JobID: "j2", Phase: "queued", ErrorCode: "install.dependency_pending", ErrorMessage: "x until 2026-12-16T11:30:00Z"},
+		{JobID: "j2", Phase: "transferring", ErrorCode: "github.rate_limited", ErrorMessage: "x until 2026-12-16T11:30:00Z"},
+	} {
+		r.Set("srv", rep, now)
+		if got, _ := r.Get("j2"); got.ResetAt != nil {
+			t.Fatalf("progress after %+v = %+v, want no reset", rep, got)
+		}
+	}
+}

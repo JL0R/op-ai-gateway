@@ -101,12 +101,21 @@ portal shows the absolute installed path to paste instead ([§19](#19-installed-
 
 The whole feature ships behind named feature flags ([Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)):
 an older agent declares none of them and is delivered nothing, so it is byte-identical on the
-wire and the portal hides what it cannot do. The security model as a whole is summarized in
+wire and the portal hides what it cannot do. `storage_versions` (agent 0.34.0) gates the packages
+that carry a version, a variant or a platform at paths of their own
+([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)):
+a copy of one onto an agent without it is `copy.agent_too_old`, and a legacy package stays
+deliverable to every agent exactly as before. `storage_content_store` (agent 0.34.0) states that
+the storage server keeps byte-identical files once, in a content store of hard links
+([§7](#7-the-storage-catalog), [ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)),
+and gates the extract into a shared package ([§7.2](#72-compare-and-extract)). `storage_shared_packages` (agent 0.34.0) gates shared
+packages and their dependants on a copy target ([§7.1](#71-shared-packages),
+[§16.4](#164-the-target-pulls-verifies-and-installs)). The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-138-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-144-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -221,7 +230,10 @@ a relative path is a startup error. All four drive disk telemetry. The two
 `storage_*` directories also switch on the **storage role** of the agent
 (`storage.New` in `server-agent/internal/storage`): with either one set the agent
 opens it, keeps the packages in it and starts the listener
-([§9](#9-the-storage-listener)). The two `install_*` directories switch on the
+([§9](#9-the-storage-listener)). Inside it the agent creates `.catalog` (the manifests) and
+`.staging` (work in progress) at start, and `.blobs` (the content store) with the first file it
+links; after the start it adopts the packages already there into the content store in the
+background ([§7](#7-the-storage-catalog)). The two `install_*` directories switch on the
 **copy-target role** (`install.New` in `server-agent/internal/install`): with either
 one set the agent opens it (`<dir>/.staging` is created inside) and installs the
 packages that copy jobs pull onto it ([§16](#16-copy-jobs)), recording each in its install
@@ -261,7 +273,8 @@ environment only (no flag form):
 | `storage_listen_port` | `OP_AGENT_STORAGE_LISTEN_PORT` | Its TCP port, 1 to 65535 | `8700` |
 | `storage_hf_token_env` | `OP_AGENT_STORAGE_HF_TOKEN_ENV` | The **name** of the environment variable that holds the Hugging Face token (`[A-Za-z_][A-Za-z0-9_]*`); the token itself is never configured | unset |
 | `storage_hf_endpoint` | `OP_AGENT_STORAGE_HF_ENDPOINT` | Hugging Face base URL: absolute `http(s)`, no credentials, query or fragment | `https://huggingface.co` |
-| `storage_max_concurrent_transfers` | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | Hugging Face imports and served copies counted at the source, and copies pulled at a target, at once; 1 to 16 | `2` |
+| `storage_github_token_env` | `OP_AGENT_STORAGE_GITHUB_TOKEN_ENV` | The **name** of the environment variable that holds the optional GitHub token ([§11.1](#111-github-releases); `[A-Za-z_][A-Za-z0-9_]*`); the token itself is never configured, and without it GitHub is used unauthenticated | unset |
+| `storage_max_concurrent_transfers` | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | Hugging Face and GitHub imports and served copies counted at the source, and copies pulled at a target, at once; 1 to 16 | `2` |
 | `storage_max_transfer_mbps` | `OP_AGENT_STORAGE_MAX_TRANSFER_MBPS` | Aggregate rate cap in Mbit/s, `0` = unlimited | `0` |
 
 An explicit `0` for the port or the concurrency is a startup error.
@@ -350,7 +363,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-138-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-144-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -382,7 +395,12 @@ entries are kept. The performance history and live view expose them as `disks`
   name, version, size, install time and the **absolute installed path** with a copy button (to
   paste into a runtime spec), a delete action behind a confirmation that names the package and
   states that only files the agent installed are removed, and the state of a running or failed
-  delete inline (`install.package_in_use` stays visible until the next delete). A warning banner
+  delete inline (`install.package_in_use` stays visible until the next delete). For an agent that
+  declares `installed_verify` each row also has a **Verify** action (no confirmation: it changes
+  nothing on disk) and shows the newest verify inline: running, "verified: unchanged" with when
+  it finished, cancelled, or a mismatch naming the differing path relative to the package root
+  ([§19](#19-installed-packages-and-their-deletion)); the list is polled while a verify runs,
+  and Delete is unavailable meanwhile. A warning banner
   says that installed binaries run only once `runtime_allow_installed_binaries` is enabled on
   the agent, shown while the agent supports installed packages but reports the opt-in off; an
   agent that does not declare `runtime_installed_binaries` and `storage_target` gets a note
@@ -414,7 +432,7 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-138-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-144-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
@@ -422,11 +440,20 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 
 | | Binary | Model |
 |---|---|---|
-| Key (unique per server) | `(name, version)` | `(category, name)` |
+| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` |
 | `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` |
-| `version` | required, a safe segment | **none**: a model has no version; a version is `400 storage.version_not_allowed` |
-| Files | exactly one archive, named `<version>.zip` or `<version>.tar.gz` by the server | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
-| On disk (agent) | `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` | `<models_dir>/<category>/<name>/<rel_path>` |
+| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) |
+| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
+| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
+| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
+| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` |
+
+An empty string means unset in every key part. The recorded file `rel_path` is the truth
+after an upload: a descriptor that overrides the platform changes only the catalog key,
+never the archive's path on disk. A package whose descriptor reports a
+platform that makes its key equal to another package's fails its ingest closed with
+`archive.platform_conflict`: the package becomes `deleting` and is removed from the
+storage server like any rejected ingest.
 
 The agent also keeps `.catalog/<package id>.json` (the manifest: files with size,
 SHA-256 and mtime) and `.staging/<job id>/` (work in progress) inside each storage
@@ -435,17 +462,151 @@ directory. Every filesystem operation below a storage directory goes through an
 taken from a document. The agent never creates symlinks; a symlink planted inside
 the directory by someone who can write there is accepted residual risk (it can
 redirect a delete or a stat inside the same root, never outside it). A model owns
-its whole `<category>/<name>` directory: an install refuses a directory that holds
-anything but the package's own files.
+its whole final directory (`<category>/<name>[/<version>[/<variant>]]`): an install
+refuses a directory that holds anything but the package's own files, and refuses with
+`storage.target_nested` a model directory that lies inside, or would contain, the
+directory of another catalogued model (segment-wise: `chat/qwen` and `chat/qwen/v2`
+nest, `chat/qwen` and `chat/qwen2` do not).
+
+**Downgrading a storage agent below 0.34.0** is not supported while it holds versioned models or
+binaries with a variant or platform: an older agent computes a model's directory without its
+version and variant, so every versioned model reads as missing and its delete removes only the
+manifest (the files stay orphaned), a binary stored at `<version>/<platform|_>/<variant|_>` fails
+its delete, and nothing sweeps `.blobs`. Delete those packages first, or keep 0.34.0 or later; blobs an older agent leaves behind are swept at the
+next start of a 0.34.0 or later agent.
+
+**Content store.** Byte-identical files are stored once per storage directory
+(`blobStore` in `server-agent/internal/storage/blobs.go`; one store per `os.Root`, so
+binaries and models on different volumes have one each). The store is
+`<dir>/.blobs/sha256/<aa>/<sha256>`, where `<aa>` is the first two hex characters of the
+file's SHA-256; a package segment never starts with a dot, so `.blobs` cannot collide with a
+package path, and nothing lists the storage directory itself (the catalog reads `.catalog`,
+nesting checks read the manifests, a model's ownership walk reads only its own directory).
+Every package path of the table above is a **hard link** to its blob; binaries stay one
+archive, so dedup works on whole archives (the identical `cudart` zip of every build).
+The agent declares `storage_content_store` ([ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)).
+
+- **Placing a file** (the install of [§10](#10-chunked-uploads) and [§11](#11-hugging-face-import), and
+  the recovery of an interrupted one) uses the SHA-256 the agent computed itself over the
+  staged bytes, never one only claimed by the gateway. When the blob is absent the staged
+  file is renamed into the store and the package path linked to it; when it is present the
+  package path is linked and the staged file dropped afterwards. A blob is written once and
+  never opened for writing again; a package path is never truncated. A file of one package
+  that appears twice in it links one blob twice. A present blob of the staged file's size is
+  hashed before it is linked: an install hashes it before it takes the server's install lock
+  (an extract while it prepares, before its commit), so other installs, deletes, extract commits
+  and the adopt pass do not wait for the read, and under the lock only checks that the blob is
+  still the same file (identity, size and modification time); a blob that appeared or changed in
+  between is hashed there. A dedup hit costs one read of the file. A shutdown during that hash
+  leaves the job to resume after the restart (before the lock nothing moved; under it the intent
+  completes the install), never fails it. The recovery of an interrupted install checks its
+  files under the lock, as before. A present blob whose size or bytes differ from the verified staged file is
+  damaged: it is replaced by the staged file (logged as a warning) and the package path links
+  the replacement, so a package path always holds the bytes its manifest records; packages
+  still linking the old inode keep it, and the inventory reports a size mismatch
+  ([§13](#13-drift)), a copy target's digest check any other damage.
+- **Link counts must be trustworthy.** The store reads a link count of 1 as "no package path
+  links this blob" (a rollback reclaims such a blob into staging, the sweep removes it). Before
+  its first link the store links a probe file in `.blobs` and requires it to count two links;
+  on a volume that accepts the link but reports one link for every file (some FUSE and network
+  mounts), or whose probe link count cannot be read, it makes no links at all, logs one warning,
+  and keeps every package path a plain file, as on a volume without hard links. The first probe
+  that decides (no hard links, counts not trusted, counts trusted) is kept for the store's
+  lifetime; only a probe that could not be made at all is repeated at the next placement.
+- **Fallback.** Where a link fails because the filesystem has no hardlinks between the two
+  paths (`EXDEV`, `EPERM`, `ENOTSUP`, `EOPNOTSUPP`; on Windows `ERROR_NOT_SAME_DEVICE`,
+  `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`, `ERROR_ACCESS_DENIED`) or the blob reached the filesystem's link
+  limit (`EMLINK`, `ERROR_TOO_MANY_LINKS`), the package path holds a regular file as before:
+  the staged file is renamed there (a new blob is renamed on, so no blob is left), or, when
+  the staged file is already gone (the recovery below), the blob's bytes are copied into a
+  temporary file next to the staged path and renamed into place (a stop part-way leaves only
+  that temporary file, which the next copy replaces; the recovery still verifies the intact
+  blob). Only that file loses its dedup; the agent logs it at debug level with the
+  reason. Any other link failure fails the install and returns the staged file.
+- **Delete** unlinks the manifest's files, then **sweeps** their blobs (by the manifest's
+  SHA-256, so a delete costs its own files): a blob with link count 1 (no package path left)
+  is removed, and so is a shard directory it empties. A full sweep of the store runs at start
+  (a stop between a delete and its sweep, or an orphan left by a rollback) and after a
+  discarded partial install. A blob named by an `intent.json` in staging is kept, and an unreadable
+  intent skips the sweep, since an interrupted install may still need it. Place, adopt and sweep
+  are serialized per store, so a sweep never removes a blob that an install has found present and
+  is about to link.
+- **Crash safety.** The install writes its intent, with every file's SHA-256, before the first
+  file moves. A stop after a staged file became a new blob and before its link leaves the
+  staged file gone and the blob holding the bytes; the recovery finds the destination absent
+  and the staged file gone, hashes the blob of the intended SHA-256 (size and hash must match,
+  else the job fails), and links the package path from it. A stop after a link is the case of a
+  destination that already holds the intended bytes (adopted).
+- **Adopting existing packages.** Packages stored before the store existed are plain files. After
+  every start the agent runs one adopt pass over the catalogued packages of each storage
+  directory (`adoptCatalog` in `server-agent/internal/storage/adopt.go`) in the background: the
+  start, the listener, uploads, imports, copies and deletes do not wait for it, and stopping the
+  agent cancels it mid-file. It first removes any `<file>.op-adopt` that an interrupted pass left
+  next to a package file of that directory (a delete removes them too, so they never keep a
+  package directory); the blobs such a link alone held are swept when the directory's pass ends.
+  Then, when a probe file in `.blobs` shows the volume supports hard links at all, it takes every
+  manifest file: a file that is missing, not a regular file or of another size is left alone (the
+  inventory reports it, [§13](#13-drift)); a file that already is its blob with the manifest's
+  mtime is done without hashing, so a second pass costs no file reads. Any other file is hashed
+  without a lock; a file whose SHA-256 differs from the manifest's is left as it is (logged as a
+  warning). The match is then adopted **per file under the install lock** (the lock of installs,
+  deletes and undos), after re-reading the manifest and checking that the file is still the one
+  hashed (identity, size and mtime), so a package deleted or changed meanwhile is never touched
+  and an install or delete waits for one link and rename at most, never for a hash. When the blob
+  is absent the file is linked into the store as the blob (its inode and mtime stay); when the
+  blob is another inode a link to it is placed at `<file>.op-adopt` and renamed over the file, so
+  the package path always names a complete file. Before a file is replaced, a blob of the same
+  size whose bytes this pass has not verified is hashed once: a blob whose bytes do not match its
+  name is never linked over a verified file but replaced by it (logged as a warning), as is a
+  blob of another size; packages still linking the damaged inode keep it, and the inventory or a
+  copy's verification reports them. A blob counts as verified for the rest of the pass only once
+  its bytes were hashed or the verified file became it. A replaced file carries the blob's mtime,
+  so the manifest's mtime for it is rewritten at once; serving therefore keeps trusting the
+  recorded SHA-256 ([§13](#13-drift)). Where links fail (the fallback errors above) the file stays
+  a plain file, and every later pass hashes it again; on a volume without hard links, or one
+  whose link counts are wrong, the probe skips the whole directory, so nothing is hashed there. The rename uses POSIX semantics and the
+  agent's own handles share delete access, so a file the agent is serving is replaced like any
+  other; only a file in use by another process that opened it without delete sharing (Windows,
+  `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`) is skipped for this pass, logged at debug
+  level. Any other per-file failure is counted, and the pass ends with one warning that counts
+  them. The pass is idempotent and resumable: each step leaves every package path holding its
+  bytes, and the next start continues where the last one stopped. **The first pass after an
+  upgrade reads every byte of every package once, unthrottled**: on a storage server with large
+  models that is hours of disk reads competing with serving, uploads and imports; later passes
+  read only files that are not yet adopted.
+- **Rollback** of a failed install unlinks the package paths it linked; a blob left without
+  any other link goes back to staging as the job's file unless another job's intent names it
+  (an interrupted identical install recovers from it, so it stays in the store), and a regular
+  file is moved back (one whose link count cannot be read is kept in place). A
+  staging file is reopened for writing when a job resumes, so staging never receives an inode
+  that a package or the store also links: a file whose blob is shared stays absent from
+  staging (its bytes are kept by the blob, the job is failed).
+- **Sizes.** A package's `size_bytes` and the inventory's file sizes stay logical (the sum of
+  its own files, counted in full for every package). Free space, disk telemetry and the space
+  reservation of [§10](#10-chunked-uploads) read the volume ([§5](#5-disk-telemetry)), which counts a shared file once;
+  nothing sums file sizes against a limit, so a hardlinked file is never counted twice against
+  one. An upload still reserves its full remaining bytes even when its file will be linked.
+- **Residual risk.** A blob shares its inode with every package that links it: a write that
+  bypasses the agent (by an account that can write the directory) changes every one of them.
+  Serving verifies against the manifest's size and mtime, and a copy target verifies every
+  file's SHA-256, so such a change fails the copy instead of spreading.
 
 **States.** `ingesting` (a job is bringing the files), `ready`, `failed` (the
 `error` column holds a code), `deleting` (a delete job is running) and `missing`
 (the files left the disk, [§13](#13-drift)). A package that is not `failed` blocks
 its key (`409 storage.package_exists`); a `failed` one is replaced by the next
 upload or import of the same key, unless its files may still be on the agent's disk
-(`upload.result_mismatch`, `hf.result_mismatch`, `job.cancelled_installed`), in
-which case only a delete through the agent frees the name. A key whose package is
-`deleting` is `409 storage.package_busy`.
+(`upload.result_mismatch`, `hf.result_mismatch`, `github.result_mismatch`,
+`archive.platform_conflict`, `job.cancelled_installed`, `extract.result_invalid`), in
+which case only a delete through the agent frees the name. (`archive.descriptor_invalid`
+is not on that list: the agent also reports it for an archive it refused before installing
+anything, so a gateway-side descriptor rejection whose clean-up delete failed is replaced like
+a file-less package.) A key whose package is
+`deleting` is `409 storage.package_busy`. A binary of another key that records the same
+archive path (a descriptor platform changes a package's key but not its path) refuses an
+upload or import too, before anything is sent: `409 storage.package_exists`, or
+`409 storage.package_busy` while it is being deleted; a `failed` one whose files are not on
+disk does not count.
 
 **IDs.** A package id is `spk_`, a job id `sjb_`, a Hugging Face list request
 `hfl_`, each followed by 16 random bytes in lowercase hex (32 characters). The
@@ -475,6 +636,9 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   legacy package, which would offer a script package as a plain archive past the script and
   platform gates (a newer storage agent's descriptor this gateway does not understand, for
   example).
+- `PUT /api/portal/storage-servers/{id}/packages/{pkg}/dependencies` replaces the shared
+  packages a package depends on ([§7.1](#71-shared-packages)). Each package of the catalog also
+  carries `shared`, `dependencies` and `dependants` (always arrays).
 - `DELETE /api/portal/storage-servers/{id}/packages/{pkg}` answers the delete job.
   A `ready`, `missing` or orphaned (`ingesting` or `deleting` with no queued or
   running job behind it, [§12](#12-ingest-jobs-progress-and-history)) package becomes `deleting` behind a
@@ -482,8 +646,166 @@ On a disk-backed store without the gateway's encryption key an upload is refused
   removes exactly the files of its manifest and then the empty directories above
   them, and the outcome removes the row. A `failed` package with nothing on disk
   is removed at once (a finished job is kept as the audit trail). A package with
-  any queued or running job other than a copy is `409 storage.package_busy`; a delete
+  any queued or running job other than a copy is `409 storage.package_busy`, a shared package with
+  dependants `409 storage.package_in_use`; a delete
   cancels the package's queued and running copies first (`copy.package_deleted`).
+
+### 7.1 Shared packages
+
+A **shared package** is an ordinary catalog entry (`kind` stays `binary` or `model`) marked
+`shared`: a runtime library every CUDA build needs, a model's projector. The marker is set only
+when the package is created (`shared: true` in an upload or a Hugging Face import request) and
+never changes afterwards. A shared package is **immutable**: its key (kind, category, name,
+version, variant, platform) is never replaced while the package exists in any state but `failed`
+(the same `409 storage.package_exists` as every key); new content is a new version.
+
+A package lists the shared packages it depends on (`dependencies`, ids, sorted); a shared
+package lists its `dependants`. `PUT /api/portal/storage-servers/{id}/packages/{pkg}/dependencies`
+with `{"dependencies":[ids]}` replaces the set (manage gate, answers the package). Every entry
+must be a **ready shared package of the same storage server and kind**, and of the same platform
+when both packages state one; a shared package depends on nothing. Anything else is `400
+storage.invalid_dependency` (the message names the reason); an unknown package or dependency is
+`404 storage.package_not_found`; a package being ingested or deleted is `409
+storage.package_busy`. A refused call changes nothing.
+
+Deleting a shared package that still has dependants is `409 storage.package_in_use`, checked
+before anything is cancelled or marked. Deleting a dependant drops its dependency rows; deleting
+a whole server removes both sides together.
+
+Copying a shared package, or a package with dependencies, needs an agent that declares
+`storage_shared_packages` (`copy.agent_too_old` otherwise, also when the agent withdraws it
+while the job waits) and a **native** target: a WSL target gets no shared packages
+(`copy.dependencies_unsupported`). The copy semantics are in [§16.1](#161-creating-copies).
+
+### 7.2 Compare and extract
+
+**Compare** answers which contents several packages share. `POST
+/api/portal/storage-servers/{id}/compare` with `{"package_ids":[ids]}` (the catalog read gate:
+whoever may see the server's catalog, a viewer included) lists every content, by SHA-256, that
+**all** the packages hold, as `common: [{sha256, size, paths}]` where `paths` maps each package id
+to the path of that content in it. A model compares its files (`storage_package_files`); a
+binary compares the non-directory entries of its archive manifest (`entries_json`, whose entries
+carry a SHA-256 and size), so the archive is never opened and a package without entry hashes
+shares nothing. A content held under two paths of one package is reported at its smallest path.
+The result is ordered by the first package's path. At least two and at most 16 distinct ready
+packages of this server and one kind are required, else `400 storage.compare_invalid` (the
+message names the reason: too few or too many, a duplicate, an unknown package, another server,
+mixed kinds, a package that is not ready).
+
+**Extract** moves contents several packages hold into one shared package, which they then
+depend on ([ADR-155](../09-architecture-decisions.md#adr-155--extraction-creates-shared-packages-shared-packages-never-change-content)).
+`POST /api/portal/storage-servers/{id}/extract` (manage gate) takes `{"package_ids":[ids],
+"files":[sha256], "existing_shared_id"?, "new"?: {name, version, variant, platform, category}}`
+and answers the created `storage_extract` job ([§12](#12-ingest-jobs-progress-and-history)).
+Exactly one target is named. The packages (1 to 16 distinct, at least two for a new shared
+package; the agent itself accepts up to 64) are ready, not shared, of this server and one kind;
+the files (1 to 1024 distinct SHA-256) are contents **all** of them hold (the compare's common
+contents), never a binary's `op-package.json`, and every package keeps at least one content of
+its own. A binary package also keeps what its descriptor names: an entry point or install
+script that is an extracted file, or a library directory that would hold no entry afterwards, is
+refused (the repacked archive would fail its own inspection). An existing target is a ready
+shared package every package may depend on ([§7.1](#71-shared-packages)) that **already holds
+every file**: a ready shared package never changes content, so a content it lacks needs a new
+shared package. It is also refused while the storage server's newest inventory in this gateway
+process lacks one of its catalogued files or reports one at another size (before its row turns
+`missing`): the packages' own copies would be released onto files that may not be there. A new one is created `ingesting` (source `extract`, shared) under the operator's
+name, version, variant and platform (for a model, also a category; a model names no platform;
+the platform must suit every binary package), its files are the extracted contents at the first
+package's paths (a model) or one archive of the first package's format (a binary), and its key
+is checked like an upload's (`409 storage.package_exists`, a `storage_versions` agent for a
+versioned key). A **binary** shared package without a named platform inherits the one every
+package states, and its archive carries a descriptor (`op-package.json`) with that platform and,
+as `library_dirs`, the directories below the archive root of every entry of the first package
+that holds an extracted content (a content at two paths, or empty files sharing one digest,
+count every path), so a dependant finds them on its library path
+([§18](#18-installed-binaries-the-local-opt-in)); the job carries them to the agent, which
+derives its own by the same rule and fails the extract before changing anything when they
+differ. Extracted files in more than 16 directories, in a directory whose name `library_dirs`
+cannot hold, or below the root with no platform to write a descriptor for, are refused. An
+existing **binary** target must hold every extracted file at its root or in one of its own
+descriptor's `library_dirs`, else a dependant could not load it. Anything else, an unknown package or target included (a package of another server is
+answered like an unknown one), is `400 storage.extract_invalid` (the message names the reason);
+an agent without `storage_content_store` is `409 storage.agent_too_old`. A package an active job
+works on is `409 storage.package_busy`, and while the extract runs its packages and its target
+are busy for a delete, a dependency change, a copy and another extract, and an inventory leaves
+them alone (the extract changes their files on disk before its outcome reaches the catalog); the
+job itself cannot be cancelled (`409 storage.package_busy`), because it stops only at a
+consistent layout.
+
+The agent ([§8](#8-the-transfer-document-and-reports), `extracts[]`) works on the storage
+server's own files: a **model** content is relinked, the shared package's path becoming one
+more hard link to the existing content-store blob, so nothing is copied, and the extracted
+paths leave the packages; a **binary** is repacked: each package's archive is rewritten without
+the extracted entries (zip entries copied without recompression), and the shared archive is built
+from the first package's archive holding only those entries (and the descriptor above), with
+free space reserved first (`extract.no_space`). Into an **existing** shared package the agent
+first hashes what the packages will rely on once their copies are released: the shared model
+package's own file of every extracted content, or the shared binary package's archive against its
+manifest; a file that is missing or does not match (a separate copy damaged at the same size, say)
+fails the extract with `extract.failed` before anything changes, so the packages keep the only
+good copy. The agent writes an intent file before it changes
+the layout, swaps every archive and manifest under its install lock, keeps the replaced archives
+until every manifest is written, and releases the old model paths only after that. A failure
+undoes every step (`extract.failed`, the packages unchanged); an undo that fails is tried once
+more at once, and when that fails too the message says so and the agent completes or undoes it at
+its next start. A crash is rolled forward at the next start when every manifest is already new
+(the completed extract's done outcome is then kept and reported like a timely one), and rolled
+back otherwise. A completed extract keeps its done outcome before it removes its intent, so a
+restart at any step reports it. A package that holds none of the files while the shared package exists is
+a finished extract, so a re-delivered entry reports done again; a package holding some of them
+is refused (`extract.files_missing`). The done result carries `packages[]`, `{id, files[],
+entries?, unpacked_bytes?, descriptor?}` for the new shared package and every package. The
+gateway checks it against the job (a model package's files are its files without the extracted
+ones, a repacked archive holds exactly the kept entries, a new shared package exactly the planned
+files or entries and the planned descriptor; else `extract.result_invalid`), then makes the
+shared package ready with its descriptor, stores every package's new files (their content
+history grows, see below) and adds the shared package to their dependencies. A repacked
+archive's file keeps the digest it had at ingest as `upstream_sha256` (the first one, across
+later repacks), so its origin stays traceable. A failed extract fails its new shared package; the
+packages keep their content.
+
+**A late result.** The agent keeps reporting a finished extract's outcome, also after the job
+left the document and across a restart (a done outcome is kept as `outcome.json` in the
+extract's staging), until the document acknowledges it (`extract_acks`). The gateway
+acknowledges every outcome it has settled. When it failed the job itself while the agent may
+have completed it (the sweeper's `job.agent_silent`, or a withdrawn `storage_content_store`), a
+late done result that matches the job is applied exactly as a timely one would have been: the
+packages get their new files and the dependency (also when an inventory marked them missing
+meanwhile) and the new shared package becomes ready; the job keeps its failed state. This holds
+too for a done outcome whose report read the job running just before the sweeper failed it.
+Until then that shared package counts as possibly on disk: an upload of its key does not replace
+it, and its delete goes through the agent. A delete of that shared package or of one of the
+packages is refused (`409 storage.package_busy`) until the storage server has sent a transfer
+report whose ingest began after the failure and that does not report the job running (the agent
+reports an extract it still runs as `installing`, also after its job left the document): such a
+report carries any outcome the agent kept, which is settled first. The gateway keeps this in
+memory; after a restart every such extract holds its packages until the server's first report
+(the server's job history is read once for them, at the first delete, and each held job is
+re-read by id afterwards).
+An agent sends no transfer report before it has applied a document (a cached one included), so a
+report from an agent that just restarted already lists an extract its document restarted as
+`installing`, and cannot lift the hold on an extract the agent is about to run again.
+An agent with nothing to report still sends an empty report once a minute
+([§8](#8-the-transfer-document-and-reports)), so the wait ends. A late result that does not match
+the job, whose shared package was deleted meanwhile, or one of whose packages is neither ready
+nor missing (being deleted, say) is logged and left alone.
+
+**Suggestions.** Every package in the catalog answer carries `shared_suggestions: [{shared_id,
+files}]`: the ready shared packages of the same server and kind (and, when both state one, the
+same platform) that already hold at least one of its contents and that it does not depend on yet;
+`files` are the SHA-256 of those contents. A shared package and a package that is not ready get
+an empty list. The list is computed from the catalog read the answer is built from: one index of
+the shared packages' content hashes, then a lookup per package, linear in the catalog's files and
+without a query per package.
+
+**Content history.** `storage_package_contents` ([data model](../reference/data-model.md#1-current-tables-by-area))
+keeps the package digest of every content a package had; `SetStoragePackageReady` records the new
+file list's digest in the same transaction, so every path that makes a package ready (ingest, an
+extract) grows the history and none can lose it. It lets the copy verdict ([§16.1](#161-creating-copies)) tell an installed earlier
+content from a collision, and the installed view flag it: an installed-package row whose `package_id`
+names a catalog package whose history holds the row's digest, but whose current digest differs, carries
+`installed_earlier: true` (shown as "Earlier package content"). The history is read at most once per
+distinct package per listing.
 
 ## 8. The transfer document and reports
 
@@ -532,7 +854,8 @@ The agent keeps the document it applied (or its cache) on every status but `200`
 `503` changes nothing on the agent.
 
 **The document** is `{etag, storage?, target?}`. `storage` is present only while the
-server carries the `storage` role and holds five arrays:
+server carries the `storage` role and holds the arrays below (`extracts`, `extract_acks`,
+`github_lists` and `github_imports` only when not empty):
 
 | Array | Entry |
 |---|---|
@@ -541,11 +864,18 @@ server carries the `storage` role and holds five arrays:
 | `hf_imports` | `{job_id, package, repo, commit, files[]}`: one import; each file `{path, rel_path, size, lfs_sha256?, blob_id?}` |
 | `deletes` | `{job_id, package_id}`: a package to remove |
 | `grants` | `{job_id, package_id, files[], requester_addrs[], secret_sha256, expires_at}`: a running copy the storage listener serves ([§16](#16-copy-jobs)); `files` is the gateway manifest (`rel_path`, `size`, `sha256`) and only the secret's hash travels |
+| `extracts` | `{job_id, shared, existing?, packages[], files[], library_dirs?}`: an extract into the shared package `shared` (a package spec with its planned files; `existing: true` when it is already ready), `packages` the package ids, `files` the extracted SHA-256 and `library_dirs` the planned library directories of a new binary shared package's descriptor ([§7.2](#72-compare-and-extract)) |
+| `extract_acks` | job ids, sorted: finished extracts whose outcome the gateway has settled; the agent stops reporting them ([§7.2](#72-compare-and-extract)) |
+| `github_lists` | `{id, repo}`: a GitHub repository whose releases to list ([§11.1](#111-github-releases)) |
+| `github_imports` | `{job_id, package_id, repo, tag, asset_id, asset_name, size, sha256, name, version, variant?, platform?, shared?}`: one GitHub release asset to download as a binary package ([§11.1](#111-github-releases)) |
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
-expires_at, target?}` per running copy onto this server: `package` is `{id, kind, category,
-name, version, archive_format, files[]}` with the gateway manifest, `entries` and
+expires_at, target?, dependencies?, as_dependency?}` per running copy onto this server: `package` is `{id, kind, category,
+name, version, variant, platform, archive_format, files[], shared?}` with the gateway manifest
+(`shared: true` for a shared package, [§7.1](#71-shared-packages)), `dependencies` the shared
+packages it depends on by key and digest and `as_dependency: true` on a copy the gateway created
+only for a dependant ([§16.1](#161-creating-copies), [§16.4](#164-the-target-pulls-verifies-and-installs)), `entries` and
 `unpacked_bytes` (binary only) come from the job's snapshot, `source` is `{host, port,
 tls, server_name?}` and `secret` is the plaintext copy secret (the target needs it to
 authenticate; see the cache seal below). `target` is `wsl:<distro>` for a copy into a WSL install
@@ -556,8 +886,9 @@ path or the secret can no longer be derived or its source server is gone, with t
 derivation or else without a source endpoint ([§16.3](#163-network-path-and-transport)); the
 target ignores any source change, an invalid one included, for a job from `verifying` on. It also holds `deletes[]`, one `{job_id,
 install_job_id}` per running `delete_installed` job of this server
-([§19](#19-installed-packages-and-their-deletion)); both arrays are always present, possibly
-empty.
+([§19](#19-installed-packages-and-their-deletion)), and `verifies[]`, the same shape per running
+`installed_verify` job ([§19.1](#191-verifying-an-installed-package-on-demand)); all three arrays
+are always present, possibly empty.
 
 Entries come from the **running** jobs whose source is this server (a queued
 import is not delivered until it starts) plus the pending list requests; a running copy
@@ -586,12 +917,15 @@ storage agent carry only a hash and are cached as they are.
 
 **The report** goes upward as the WebSocket frame `transfer_report` or, for a POST
 transport, `POST /api/agent/v1/transfer-report`, the same payload: `{jobs[],
-hf_lists?[]}`. The agent posts it every second while it has anything to say. Each
+hf_lists?[], github_lists?[]}` (GitHub listing results, [§11.1](#111-github-releases)). The agent posts it every second while it has anything to say, and, once it has
+applied a document, an empty report (`{"jobs":[]}`) when it has said nothing for a minute, so
+the gateway learns that it holds no outcome of a job the gateway finished
+([§7.2](#72-compare-and-extract)). Each
 `jobs[]` entry is `{job_id, phase, bytes_done, bytes_total, rate_bps,
 current_file?, error_code?, error_message?, result?, script_log?}`; the phases are `queued`,
 `transferring`, `verifying`, `extracting`, `installing`, `scripting` (an install script runs at
 the final path, [§20](#20-install-packages-descriptor-scripts-and-snapshots)) and the terminal `done`, `failed`, `cancelled`. A `result` is
-`{files[], entries?, unpacked_bytes?, descriptor?, path?, snapshot_digest?}`: `descriptor` is an
+`{files[], entries?, unpacked_bytes?, descriptor?, path?, snapshot_digest?, packages?}`: `packages` is an extract's per-package result ([§7.2](#72-compare-and-extract)), `descriptor` is an
 ingested binary's `op-package.json`, `snapshot_digest` the digest over a scripted copy's sealed
 tree. `script_log` is the tail (at most 16 KiB of UTF-8) of a scripted install's output, the one
 free-text field of a report, sent with every report while the script runs and with the outcome.
@@ -662,7 +996,7 @@ agent's listener ([ADR-134](../09-architecture-decisions.md#adr-134--upload-byte
 The gateway holds at most one chunk in flight per request and **stores nothing**.
 
 1. **Create.** `POST /api/portal/storage-servers/{id}/uploads` takes `{kind,
-   category, name, version, archive_format, files:[{rel_path, size,
+   category, name, version, variant, platform, archive_format, files:[{rel_path, size,
    expected_sha256}]}` (the request is validated like the agent validates it; a
    file is 1 byte to 1 TiB, `expected_sha256` is 64 lowercase hex digits and
    optional) and answers `201 {job_id, package_id, chunk_bytes, files}`. The gateway
@@ -700,11 +1034,13 @@ cannot tell.
 against its `expected_sha256` fails the session at once, `upload.hash_mismatch`; a
 binary archive is inspected completely, [§14](#14-archive-compatibility)) and
 **installs**: under one server-wide install lock the agent writes `intent.json` into
-the staging directory durably, renames the files into the layout and writes the
+the staging directory durably, places the files into the layout (links into the content
+store, [§7](#7-the-storage-catalog)) and writes the
 manifest, and removes the staging. An interrupted install is **recovered** from the
 intent on the next start (destinations that match by size and SHA-256 are adopted,
 nothing is asked for again), and a job that leaves the document has its partial
-install undone through the same intent. A failure moves back what it moved.
+install undone through the same intent. A failure undoes what it placed (see the rollback
+of the content store, [§7](#7-the-storage-catalog)).
 
 **Outcome check.** A done report is checked against the job's snapshot before the
 package becomes `ready`: exactly the snapshot's files with their sizes, a
@@ -760,7 +1096,7 @@ files, an LFS SHA-256 or a git blob id each) and fails an unusable one as
 `hf.bad_response`. A file is `importable` only if its repository path is a valid
 package `rel_path` (`.gitattributes`, for example, is not).
 
-**Import.** `POST .../hf/imports` takes `{request_id, category, name, paths[]}`
+**Import.** `POST .../hf/imports` takes `{request_id, category, name, version, variant, paths[]}`
 (`201` with the job; the request is limited to 4 MiB, `400 storage.hf_import_invalid`
 names a violated field) and imports the chosen files of a **ready** listing as a
 model: each file keeps its repository path as `rel_path`, the package records the
@@ -791,10 +1127,373 @@ removal). Install is the same intent-and-rename path as an upload.
   passes an upstream `Link` through (pointing at the original host) is therefore
   unsupported for repositories longer than one page.
 
+
+### 11.1 GitHub releases
+
+A storage agent that declares `storage_github` lists the releases of a GitHub repository and
+downloads release assets as binary packages, verified by GitHub's per-asset SHA-256
+([ADR-156](../09-architecture-decisions.md#adr-156--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)).
+Both are transfer-document entries with results in the report (§8), sent only to an agent that
+declares the feature; the gateway side (sources, listings, the asset picker) and the portal build on
+them.
+
+**Outbound policy.** The agent talks only to `api.github.com`, `github.com`,
+`release-assets.githubusercontent.com` and `objects.githubusercontent.com`, https on the default port,
+TLS 1.2 or later, never through an environment proxy, without transparent compression, following at
+most 5 redirects. A request or a redirect to anything else is `github.host_not_allowed` and is never
+sent. The optional token is read at every request from the environment variable named by
+`storage_github_token_env` (file and environment only, `[A-Za-z_][A-Za-z0-9_]*`) and sent as
+`Authorization: Bearer` only to `api.github.com` and `github.com`; it is dropped on every other host,
+also after a redirect, and never logged, reported or put on a command line. Without one the agent is
+unauthenticated (GitHub allows 60 API requests per hour).
+
+**Listing.** A `github_lists` entry `{id, repo}` (`owner/name`) makes the agent fetch
+`/repos/{owner}/{name}/releases?per_page=20` once (at most two listings, Hugging Face ones included,
+run at a time) and keep the result until the entry leaves the document. The result `{id, releases[],
+truncated?, error_code?, error_message?, rate_limit_reset?}` lists the releases newest first by
+`published_at` (ties: the larger tag first), pre-releases included and drafts never; each release is
+`{tag, published_at, prerelease?, assets[], assets_truncated?}` with at most 100 assets in the state
+`uploaded`, each `{id, name, size, sha256?}`, where `sha256` is GitHub's `digest` when it is
+`sha256:<64 hex>` and absent otherwise. A result encodes within 128 KiB (its oldest releases dropped,
+`truncated`), and the GitHub results of one report within 256 KiB (a result that does not fit waits for
+a later report). A failed listing keeps one of `github.invalid_request` (the repository is not
+`owner/name` in GitHub's alphabet), `github.not_found`, `github.unauthorized`, `github.rate_limited`,
+`github.unavailable`, `github.bad_response` or `github.host_not_allowed`. Any 429, and a 403 with
+`x-ratelimit-remaining: 0` or a `Retry-After` (a secondary limit), is `github.rate_limited`; a
+rate-limited listing carries the reset time when GitHub sent it (`x-ratelimit-reset`, or `Retry-After`).
+
+**Import.** A `github_imports` entry `{job_id, package_id, repo, tag, asset_id, asset_name, size,
+sha256, name, version, variant?, platform?, shared?}` is one job. The asset name must end in `.zip` or
+`.tar.gz` (the archive format); the package is a binary at
+`binaries/<name>/<version><ext>` or `binaries/<name>/<version>/<platform|_>/<variant|_><ext>`
+(ADR-152). An entry without `sha256` fails at once with `github.asset_no_digest`, before any request;
+any other invalid field is `github.invalid_request`. The agent downloads
+`/repos/{owner}/{name}/releases/assets/{asset_id}` with `Accept: application/octet-stream`, which
+redirects to an asset host; the download resumes with `Range` like a Hugging Face file (checkpointed
+hash state, retries with backoff, `github.size_mismatch` for a body longer or shorter than `size`,
+`github.no_space` and `github.io_failed` locally). The bytes must hash to `sha256`, else
+`github.digest_mismatch`. The verified archive is inspected like an upload's ([§14](#14-archive-compatibility),
+an `archive.*` code on refusal), so the done result carries `entries` with per-entry SHA-256 and the
+descriptor, and it is installed through the same intent, content store and manifest as every other
+ingest. A rate-limited download with a reset time waits until then (at most 65 minutes per wait and
+24 hours in total per worker run, then it fails as `github.rate_limited`; a restart of the agent or of
+the download starts the budget anew) without counting as a failed attempt; it gives its import slot
+back while it waits, so other imports run, and reports `queued` with the reason `github.rate_limited`
+in `error_code` (the reset time in `error_message`) until it holds a slot again. The gateway shows it
+as the progress reason like `install.dependency_pending`, with the reset time as the bounded field
+`progress.reset_at` (parsed from the message, which never reaches the portal); it is never a failure. Any other transient
+failure, a 429 without a reset time included, counts like a Hugging Face one. The `tag` of an import is
+informational: the asset is fetched by its id and verified by its digest, not checked against the tag.
+
+**The gateway: sources.** `GET|POST /api/portal/storage-servers/{id}/github/sources` and
+`PUT|DELETE .../github/sources/{sid}` (manage gate, like the Hugging Face endpoints) keep the
+repositories a server follows in `storage_github_sources` (one row per server and repository, removed
+with the server; [data model](../reference/data-model.md)). A source is `{repo, mode,
+check_interval_seconds, keep_versions, tracked[]}`: `repo` is `owner/name` in GitHub's alphabet,
+stored in lower case (GitHub's names are case-insensitive, so two spellings are one source) and
+never changes after create; `mode` is `manual` (the default), `notify` or `auto`; the interval is 900
+to 604800 seconds (default 21600); `keep_versions` 1 to 50 (default 3); `tracked` at most 64 entries
+`{pattern, name, variant, platform, shared}`, each pattern a distinct asset name and the coordinates
+valid package coordinates. A tracked entry must resolve without operator input: its pattern holds
+`{build}` exactly once, and the pattern with a build in its place must give a `complete` guess (see
+the asset guess below) whose version is that build and whose name, variant, platform and shared flag
+are the entry's; for llama.cpp the asset `llama-b13335-bin-win-cuda-12.4-x64.zip` is tracked as that
+name with `{build}` in place of `b13335`, with `llama`, `cuda-12.4` and `windows-x86_64`. A runtime
+asset such as `cudart-llama-bin-…` (its name holds no build) and any asset of a repository without a
+parser cannot be tracked; an automatic download attaches the runtime as a dependency instead.
+Anything else is `400 storage.github_source_invalid` naming the field; a second source for the same
+repository is `409 storage.github_source_exists`, an unknown one `404
+storage.github_source_not_found`, more than 64 sources per server `400 storage.github_source_invalid`.
+Creating a source needs an agent that declares `storage_github` (`409 storage.agent_too_old`
+otherwise); listing, changing and deleting one do not. A source also carries `state`, `error` (a
+code), `available_tag` and `last_checked_at`, which the scheduled check sets (below); switching a
+source to `manual` clears `available_tag`, `state` and `error` (a manual source is never checked, so
+they would never change again) and keeps `last_checked_at`.
+
+**The gateway: listings.** `POST .../github/listings {repo}` (manage gate, `storage_github` required,
+the role effective with a binaries directory) answers `201` with `{request_id, state, repo, error_code, rate_limit_reset,
+truncated, releases[]}`; the id is `ghl_` plus 32 hex digits and the repository is lower-cased like a
+source's. The request is cached **in the gateway's
+memory** for 10 minutes and put into the document of the server (only an agent that declares
+`storage_github` gets `github_lists`); the browser polls `GET .../github/listings/{rid}` (`no-store`).
+The first result the agent reports for a request answers it, removes it from the document and pushes
+the document; at most 8 listings per server are pending, 64 are cached overall and 4 answered ones per
+server are kept (its oldest answered listing makes room), with `410 storage.github_listing_expired`,
+`409 storage.github_listing_not_ready` and `429 storage.github_listing_limit` like a Hugging Face
+listing. The GitHub results of a report count against the same limit of 64 list results per report as
+the Hugging Face ones. The gateway validates a result (within the agent's 128 KiB per result, at most 100 releases with distinct valid tags,
+at most 100 assets each with a distinct positive id, a valid name, a size within the upload bound and a
+`sha256` of 64 lowercase hex digits or none) and fails an unusable one as `github.bad_response`. Each asset of a ready listing is
+shown with `importable` (a GitHub SHA-256, a size and a `.zip` or `.tar.gz` name; nothing else can be
+imported), a `guess` of its package coordinates and its `suggested_dependencies`.
+
+**The asset guess.** `ParseReleaseAsset(repo, tag, asset)` pre-fills the picker and decides nothing.
+For a repository named `llama.cpp` it reads `llama-<build>-bin-<os>-<variant…>-<arch>` as the package
+`llama`, version `<build>`, the variant verbatim (empty when the name has none), and
+`cudart-llama-bin-<os>-cuda-<X.Y>-<arch>` as the shared package `cudart-llama`, version `<X.Y>`,
+variant `cuda-<X.Y>`. The platform maps `win` to `windows`, `ubuntu` and `linux` to `linux`, `macos`
+to `darwin`, `x64` to `x86_64` and `arm64` to `aarch64` on Linux and `arm64` on macOS, as far as the
+result is one of the platforms of [§7](#7-the-storage-catalog); any other combination (Windows arm64,
+macOS x64) leaves the platform empty and the guess `complete: false`. Any other asset of the repository
+is guessed as `llama` at the tag, and an asset of another repository as the repository name at the tag,
+each only where the result is a valid segment. A suggested dependency is a shared asset of the same
+release with the same variant and platform (`asset_id`), or, when the catalog already holds a ready
+shared package with that asset's name, version, variant and platform from any source (an upload or an
+extract too, which importing the asset again would collide with), that package (`shared_id`). A
+release without such an asset suggests the ready shared packages imported from the repository with
+the same variant and platform.
+
+**The gateway: imports.** `POST .../github/imports {request_id, tag, assets[]}` (manage gate,
+`storage_github` required, `storage_versions` for a variant or platform, a binaries directory; `201`
+with the jobs) imports 1 to 100 importable assets of one release of a ready listing, each
+`{asset_id, name, version, variant, platform, shared, depends_on_asset_ids, depends_on_shared_ids}`, as
+binary packages: source `github`, the repository, tag and publication time of the release on the
+package (`gh_repo`, `gh_tag`, `gh_published_at`, null when the release has no publication time), one archive file at the binary path with GitHub's
+SHA-256 as its expected hash, and a queued `github_import` job each, shared assets first. Two choices
+of the same package key, an asset chosen twice, or a dependency that is not another shared asset of the
+request with a compatible platform is `400 storage.github_import_invalid` or `400
+storage.invalid_dependency`; an existing shared dependency is checked like
+[§7.1](#71-shared-packages), at most 32 per package and none for a shared one. The volume must hold the
+assets plus this server's queued and running GitHub imports plus the margin, and every package key
+follows the upload rules; a refused request creates nothing. The done report is checked against the
+snapshot like a Hugging Face import's (the expected hash is GitHub's digest, a mismatch
+`github.result_mismatch`).
+
+**Dependency order.** A package that depends on an asset of the same request starts only once that
+asset's job is done: the job snapshot records the dependency packages and their jobs, so the order
+survives a gateway restart. While a dependency job is queued or running the import stays queued; when
+one fails, is cancelled or is gone, the import and its package fail with `storage.invalid_dependency`.
+When the import passes the server's cap and starts, its dependencies are checked again and recorded on
+the package (a release pass that holds it back writes nothing); a failed import clears them, so a
+failed package holds no dependency.
+
+**Slots.** GitHub imports share the server's import cap with Hugging Face imports
+(`storage_max_concurrent_transfers`); a running import whose newest report is `queued` with
+`github.rate_limited` gave its slot back on the agent and does not count, so the next queued import is
+released at once. This view is in memory only and is relearned from the next report after a gateway
+restart. A GitHub import whose agent stops declaring `storage_github` fails with
+`storage.agent_too_old` instead of being sent.
+
+**The gateway: scheduled checks (`notify`, `auto`).** A gateway loop runs every minute
+(`RunGitHubSourceChecks`) while the storage module is on. A source is **due** when its mode is
+`notify` or `auto`, it tracks at least one asset, `check_interval_seconds` have passed since its
+`last_checked_at` (never checked: at once) and since this gateway process last finished a check of it
+(whatever the outcome), GitHub's reset time of a rate-limited check has passed, and neither a list
+request of its own is outstanding nor its answer being applied. Only sources of servers whose agent
+declares `storage_github`, with the role effective and a binaries directory, are checked. A due
+source gets a list request through the same machinery as an operator's listing (the document's
+`github_lists`, the 10-minute expiry), with two limits so operators are never starved: the scheduler
+fills at most half of a server's 8 pending requests (4) and never pushes an answered listing out of
+the 64-entry cache; when there is no room it skips the rest of the server's sources for this pass and
+asks again on the next, without touching their state. An unanswered request that expires is simply
+asked again. The agent's answer is applied when its report arrives; it never stays in the cache. An
+answer that arrives while the storage module is off is dropped without an outcome (no import, no
+state, no `last_checked_at`), and the first pass after the module is back asks again.
+From the moment the answer is taken until its outcome is written the source counts as being applied,
+so a pass meanwhile (an automatic download can take a while) does not ask GitHub again. The
+in-process check times live in memory only and are dropped with their source (also a source removed
+with its server, at the next pass); after a restart the persisted `last_checked_at` decides, so a
+source whose last check failed is checked once at once.
+
+- **A failed listing** sets `state` to `rate_limited` (for `github.rate_limited`) or `error` (any
+  other `github.*` code), `error` to the code, and creates no job; `last_checked_at` and
+  `available_tag` stay. The source is checked again one interval later, or at GitHub's reset time
+  when that is later.
+- **A ready listing** is judged per tracked asset: the asset of a release matches when its name is
+  the pattern with a non-empty build in place of `{build}` and parses to the entry's coordinates at
+  that build. The **newest** release carrying a match (by `published_at`, ties by the larger tag in
+  byte order, the agent's order) is the candidate; older releases are never considered, so turning
+  `auto` on never backfills and the first check takes only the newest release. The candidate is
+  **new** unless a package of the server with source `github`, the source's repository and the
+  entry's name, variant and platform, in any state but `failed`, has the candidate's tag or a
+  release at least as new (`gh_published_at`, a missing one counting as the oldest; ties by tag). An
+  imported package counts from the moment it is created (`ingesting`), so the next check does not
+  fetch it again; a failed one does not, so a failed download is tried again at every check. A
+  release imported by hand counts like an automatic one.
+- **`notify`** sets `available_tag` to the newest new candidate's tag, or clears it when there is
+  none. An operator's import of the noticed release clears it at once when that release then holds
+  no candidate for any of the source's tracks (every tracked asset of it is catalogued); otherwise
+  the notice goes at the first check after the release was downloaded.
+- **`auto`** imports the new candidates, one import per release, through the gates, validation and
+  admission of `POST .../github/imports` (the same planning, space check, collision rules, server
+  cap and dependency order): each asset at its guess, with the suggested dependencies the picker
+  would tick in advance (a ready shared package of the catalog by id, otherwise the release's
+  runtime asset, imported once at its guess in the same request). The jobs have no initiating user
+  (`initiated_by` is empty) and carry `"reason": "auto_download"` in their package snapshot
+  ([§12](#12-ingest-jobs-progress-and-history)). An import that is refused
+  (`storage.package_exists`, `storage.github_import_invalid`, `storage.space_insufficient` and the
+  other admission codes) creates nothing and sets `state` `error` with that code, retried one
+  interval later like a failed listing; imports of other releases made before it in the same check
+  stay. `available_tag` is cleared. When a candidate's release already has a **failed** package of
+  the asset (a download that failed before, which this check starts again), the check sets `state`
+  `error` with that package's failure code, so a download that keeps failing stays visible; the
+  first check after a successful download clears it.
+- **A successful check** (notify, or auto with every import created or nothing new) clears `state`
+  and `error` (except as just said) and sets `last_checked_at`, which is persisted, so a gateway
+  restart does not check every source at once. A check whose catalog read fails changes nothing and
+  is retried one interval later. A source switched to `manual` or deleted while its request was
+  outstanding ignores the answer.
+
+**The gateway: retention (`auto`).** The same scheduler pass removes old versions of the packages
+an `auto` source downloaded (`applyRetention`); `manual` and `notify` sources, uploads and Hugging
+Face imports are never cleaned up. The packages of a source are those with source `github` and the
+source's repository in `gh_repo`, whether the scheduler or an operator imported them: a build
+imported by hand counts in the order below and can be removed like an automatic one (exclude it to
+keep it); a shared package needs more (below).
+
+- **When.** Retention runs for an `auto` source in a pass when this process has not run it yet (so
+  at the first pass after a gateway restart), when a job whose source is the storage server
+  reported its outcome since the last run (an import, a copy, a done package delete; not a failed
+  or cancelled delete, which is tried again at the next interval rather than at once), when an
+  operator changed the source (a lower `keep_versions` or the switch back to `auto` applies at the
+  next pass), when its last run waited (for imports or inventories) or failed, and otherwise once
+  per check interval. It waits
+  while a `github_import` of the repository on that server is queued or running, so a release is
+  ranked only once all of its downloads have ended. Only servers that pass the scheduled check's
+  gates (module on, `storage_github`, role effective with a binaries directory) are retained. The run
+  marks live in memory only. Running it twice changes nothing: a package being deleted neither
+  counts nor is deleted again.
+- **Which versions stay.** Per track, the source's packages of one name, variant and platform that
+  are not shared and are `ready` or `missing`, ordered newest first by `gh_published_at` (a missing
+  publication time counting as the oldest, ties by the larger tag in byte order): the newest
+  `keep_versions` **ready** ones stay, so a newer Vulkan build never pushes a CUDA build out. A
+  `missing` package (drift) never fills a keep slot, so a build whose files went missing does not
+  leave its track without a usable package; it goes only once it is older than the oldest ready
+  package kept, and with fewer ready packages than `keep_versions` no package of the track goes. A `failed` package is the scheduler's retry
+  and is never touched; an `ingesting` or `deleting` one is not counted.
+- **What is never removed.** Of the older ones, a package stays when it is **installed** on any AI
+  server, when it is **excluded from clean-up**, when a package that stays **depends** on it, and
+  when a queued or running job works on it (a copy included: retention never cancels a copy, which
+  an operator's delete would). Installed means a row of any AI server's installed-package inventory
+  ([§19](#19-installed-packages-and-their-deletion)) whose `package_id` is the package's id: the agent's
+  ledger record carries the id of the catalog package it was copied from, also after the package's
+  content changed (an extract), so it is the inventory's most reliable key; a copy installs its
+  shared dependencies under their own ids. Being installed counts whether or not an instance runs it.
+- **Unknown inventories block everything.** An AI server that ever reported an install directory
+  (the stored install capabilities; a copy needs one, so any other server holds no copied package)
+  must have an inventory retention can trust: its agent declares `storage_target` and
+  `runtime_installed_binaries`, this gateway process stored its inventory less than twice the
+  agent's default report interval ago (60 minutes; the agent sends a changed inventory at once and
+  an unchanged one every `system_report_interval`, 30 minutes by default), and every copy onto it
+  reported `done` must be settled by a stored inventory: one that holds the copy (its rows'
+  `install_job_id` is the copy job's id, so an inventory that arrived before the done report
+  settles it at once), one stored after the done report with a row of the copied package on the
+  copy's install target (an explicit copy of a shared package an earlier copy installed reports
+  `done` with the earlier record, so no row carries its job id; a row stored before the done report
+  may show a package removed since, and a native row says nothing about a copy into a WSL distro),
+  or one stored more than 5 seconds after the done report that does not (the package was removed
+  again; the grace covers an inventory sampled just before the install). Until then the done
+  report may have run ahead of the inventory that shows the package. A copy that changes nothing in
+  the agent's ledger sends no inventory at once: an explicit copy of a shared package the target
+  already holds on its own (the gateway's inventory of it was stale) reports `done` with the
+  earlier record, so the target blocks retention (`retention_blocked`) until the agent's next
+  periodic report, up to 30 minutes with the default `system_report_interval`. A run reads a server's report
+  time and its unsettled copies before its rows, so rows older than the report time a copy is
+  judged by never settle it; storing an inventory drops the copies its time settles, and a copy
+  older than twice the age limit is dropped when the next copy is noted (an inventory that old is
+  stale and blocks by itself). The ingest stores one server's inventories one at a time and drops a
+  report received before the newest stored one ([§19](#19-installed-packages-and-their-deletion)), so
+  older rows never sit behind a newer report time. The receive times and the copy notes are taken
+  from the monotonic clock, so a wall-clock step on the gateway host neither drops every later
+  inventory as older nor lets an older inventory settle a newer copy; the order holds within one
+  gateway process (the marks are memory only). A failed or cancelled copy the agent reports
+  installed nothing (the agent undid it) and never blocks. A running copy the gateway gives up on
+  itself (the sweeper fails it, for instance after 10 minutes of agent silence, or an operator
+  cancels it) may still finish on its agent: its package counts as installed, without blocking the
+  rest of the target, until an inventory stored more than 5 seconds after the gateway gave up
+  settles it like a done copy (one that holds it keeps the package installed through its row; one
+  without it ends the protection). Each later report in which the target still shows the copy
+  running moves that point on (the 5 seconds then count from the newest such report), and a copy
+  an inventory had already settled is noted again. If the agent finishes it, its late `done` turns
+  it into a done copy; a cancel that races the `done` report never turns a done copy back into an
+  unsure one. Residual: an agent that keeps running a given-up copy without reporting it (a long
+  silence) is protected only until the first inventory stored more than 5 seconds after its last
+  report. While any
+  such server's inventory is unknown (not reported since the gateway started, or the agent's
+  declaration is not known yet), unsupported or stale, the server counts as having every package
+  installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
+  `storage.retention_blocked` until a run finds every inventory fresh. An offline copy target
+  therefore stops all clean-up until it reports again or is removed from the gateway.
+- **Shared packages.** After the builds, a shared package created from the source (source `github`,
+  same repository) is removed when no package depends on it, it is not installed anywhere, not
+  excluded and not busy, **and** retention released it: it was a dependency of a package a
+  retention delete removed (the done delete job's snapshot lists the deleted package's
+  `dependencies`), or the scheduler imported it (its `github_import` job carries `"reason":
+  "auto_download"`). Both are read from the server's job history, so they hold across a gateway
+  restart. A shared package an operator imported on purpose that never lost a dependant to retention
+  is never removed by it, even when nothing depends on it. A dependant that is being deleted still
+  depends on it, so the shared package goes on a later run, once the dependant's delete is done (the
+  normal delete refuses a shared package with dependants). Shared packages from uploads, extracts or
+  other repositories are never touched.
+- **How.** Each removal is the normal package delete (`storage_delete` job, the package
+  `deleting` until the agent confirms) with no initiating user and `"reason": "retention"` in the
+  job's snapshot ([§12](#12-ingest-jobs-progress-and-history)). Every candidate is checked again
+  under the catalog lock just before its delete (still not excluded, no job on it); a package the
+  delete refuses then (`storage.package_busy`, among it a late extract result that may still change
+  it, `storage.package_in_use`, or gone) is skipped for this run and logged, and the rest of the run
+  goes on. A copy reported `done` after the run read the inventories stops the run's remaining
+  deletes (the copied package may be among them, and the copy is noted before its job leaves the
+  active set, so it is either still busy at the re-check or seen here); the next pass runs it again.
+  A store error fails the run, which the next pass repeats. A change of a source after the pass
+  read the server's sources keeps that source due: each source has a generation in memory that a
+  change moves on, the pass reads the generations before the sources, and a run writes its mark
+  only if its source's generation is still the one read then (also when the change lands while
+  another source of the server is retained). The inventory marks of AI servers that no longer exist
+  are dropped by the pass.
+- **Source state precedence.** The source's `state` is shared with the scheduled check: a failed
+  check (`rate_limited` or `error`) and a failing download (`error` with its code) come first and
+  are never replaced by retention; `retention_blocked` is set only on a source without another
+  state; a successful check clears its own states but keeps `retention_blocked`, which only a
+  retention run that finds every inventory fresh clears; a successful retention never clears a
+  check's state. Leaving mode `auto` clears `retention_blocked`.
+
+**Excluding a package.** `PUT /api/portal/storage-servers/{id}/packages/{pkg}/exclude-from-cleanup
+{"excluded": true|false}` (manage gate, like a delete; `excluded` is required) marks any package of
+the server as excluded from the automatic retention, or lifts the mark, and answers the package
+(`exclude_from_cleanup`, also in the catalog). The mark changes nothing else: an operator can still
+delete an excluded package.
+
+**The portal.** The catalog view of a storage server shows a **GitHub sources** section to a caller
+with the manage right when the agent declares `storage_github` (the status' `github`). It adds a
+repository (only the repository: a source added there is `manual` with the defaults) and removes one
+after a confirmation (its packages stay). **Download** opens the asset picker: it requests a listing
+and polls it once a second for at most a minute; a failed listing shows its code and, for
+`github.rate_limited`, the reset time. The operator picks a release and ticks assets: an asset that
+cannot be imported is shown disabled; a ticked asset's guessed name, version, variant, platform and
+shared flag become editable. An incomplete guess needs a name and a variant typed before the request
+can be sent; a complete guess without a variant (a CPU build such as `ubuntu-x64`) needs none. The
+variant and platform show only when the agent declares `storage_versions`, the shared flag and the
+suggested dependencies only with `storage_shared_packages`. The suggestions are ticked in advance;
+ticking a suggested asset of the release ticks that asset for import too, and a dependency on an
+asset that is not imported as a shared package is dropped from the request (its box is disabled,
+with a hint, while that asset's shared flag is cleared). The jobs view labels a
+`github_import` whose progress is `queued` with the reason `github.rate_limited` as waiting for the
+GitHub rate limit, with `reset_at` in local time when present.
+
+The sources table shows each source's mode and state: waiting for the GitHub rate limit
+(`rate_limited`), the label of the code in `error` (`error`), clean-up waiting for the AI servers'
+inventories (`retention_blocked`), or OK with the time of the last check (a `manual` source says it is
+not checked automatically, a scheduled one that tracks nothing that nothing is checked). Only a `notify`
+source shows its `available_tag` as "<tag> available", with a download action that opens the asset
+picker at that release. The table reloads with the catalog's **Refresh** and after a download was
+queued. **Settings** edits the mode, the check interval in hours (0.25 to 168, refused
+in the browser outside these bounds; a refusal of the gateway shows its message), for `auto` the
+versions kept per build (1 to 50) and the tracked assets, and saves them with one `PUT`. **Choose
+assets** opens the asset picker in a track mode: only an asset with a `complete`, non-shared guess
+whose version is the release tag, named in the asset once, can be ticked; its entry is the asset name
+with that tag replaced by `{build}` and the guess's own coordinates (no operator overrides), and an
+asset tracked already shows ticked. A shared runtime such as `cudart-llama-bin-…` cannot be ticked:
+the automatic download attaches it as a dependency. The catalog shows **Exclude from clean-up** on
+each GitHub package to a caller with the manage right (the gate of a delete) and updates the row from
+the package the endpoint answers. The jobs view labels a job whose snapshot carries a `reason` as an
+automatic download (`auto_download`) or as removed by retention (`retention`).
+
 ## 12. Ingest jobs, progress and history
 
-A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `storage_delete`,
-`copy` or `delete_installed` ([§19](#19-installed-packages-and-their-deletion)), `state` is `queued`, `running`, `done`, `failed` or
+A job is a row of `storage_jobs`: `kind` is `upload`, `hf_import`, `github_import` ([§11.1](#111-github-releases)), `storage_delete`,
+`copy`, `delete_installed` ([§19](#19-installed-packages-and-their-deletion)) or `storage_extract`
+([§7.2](#72-compare-and-extract); its `package_id` is the shared package, its snapshot also lists
+the packages and files), `state` is `queued`, `running`, `done`, `failed` or
 `cancelled`. The row carries the **package snapshot** (the package as it was when
 the job was created), so the document is derived from the job alone and the history
 survives the package. `GET /api/portal/storage-servers/{id}/jobs?active=1&limit=N`
@@ -802,7 +1501,11 @@ survives the package. `GET /api/portal/storage-servers/{id}/jobs?active=1&limit=
 storage.invalid_limit`) lists the jobs of the server newest first, each with
 `id`, `kind`, `state`, `initiated_by(_name)`, `source_server_id`,
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
-snapshot), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
+snapshot; a job the gateway created by itself has an empty `initiated_by` and the
+snapshot's `reason`: `auto_download` for a scheduled GitHub download and `retention` for a
+package delete of a source's automatic retention, whose snapshot also lists the deleted package's
+`dependencies`, which releases them to retention's shared-package clean-up,
+[§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
 the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
 package deletes, and the copies it serves. Jobs that only **target** the server are AI-side
@@ -815,7 +1518,8 @@ manager a hidden source's id, files, hashes and Hugging Face origin.
 **Progress** is volatile: the gateway keeps the newest report of each running job
 in a registry in memory (`phase`, `bytes_done`, `bytes_total`, `rate_bps`,
 `eta_seconds` derived from the rate and null while the rate is zero,
-`current_file`, `updated_at`, each bounded) and overlays it on the list. Only the
+`current_file`, `updated_at`, each bounded, and while a GitHub import waits for a rate-limit reset
+`reset_at`) and overlays it on the list. Only the
 outcome is persisted. An entry is dropped when its job reaches a terminal report or
 is cancelled, and pruned an hour after its last report.
 
@@ -823,7 +1527,7 @@ is cancelled, and pruned an hour after its last report.
 the audit trail; the table has no foreign keys so it outlives packages and servers.
 
 **Cancel.** `POST /api/portal/storage-jobs/{job}/cancel` (manage gate on the job's
-server, for a copy the gate of [§16](#16-copy-jobs); `204`; `409 storage.job_finished` for a finished job) finishes a queued or
+server, for a copy the gate of [§16](#16-copy-jobs); `204`; `409 storage.job_finished` for a finished job; `409 storage.package_busy` for a running extract, which runs to its end) finishes a queued or
 running job as `cancelled` and acts on the package: an `ingesting` package of
 an upload or import becomes `failed` with `job.cancelled`, a `deleting` package
 returns to the state its delete recorded (judged against the last inventory, or
@@ -839,10 +1543,11 @@ derived from the ingest job's id, so it is created once however often the agent
 repeats the report, also across restarts) and marks the package `deleting` with
 `job.cancelled_installed`; a failed delete restores `failed` with that code and the
 name stays blocked until a delete through the agent succeeds. A cancel or sweep that
-lands while a done outcome is being recorded takes the same path.
+lands while a done outcome is being recorded takes the same path. A late extract result is settled instead
+of removed: it is applied when it matches the job ([§7.2](#72-compare-and-extract)).
 
 **The sweeper** runs every 30 s and fails a **running** job whose newest sign of
-life is old: an agent-driven job (`hf_import`, `storage_delete`, `copy`, `delete_installed`) 10 minutes after
+life is old: an agent-driven job (`hf_import`, `github_import`, `storage_delete`, `copy`, `delete_installed`, `storage_extract`) 10 minutes after
 its start or last report (`job.agent_silent`), an `upload` 24 hours after its start
 or its last relayed chunk (`upload.expired`; uploads are not judged by reports). The
 silence is measured from **at least the gateway process start**, so a gateway
@@ -867,6 +1572,14 @@ deleted is judged against the last inventory at once (no inventory: `missing` un
 the next one). **Orphan packages**, an `ingesting` or `deleting` package with
 no queued or running job, are deletable like a `missing` one; creation writes the
 job before its package for exactly this reason.
+
+Adopting a package into the content store ([§7](#7-the-storage-catalog)) never changes a file's
+size, so it never moves a package to `missing`. A file replaced by a link to its blob carries the
+blob's mtime; the adopt pass rewrites that file's mtime in the manifest at once, so serving, which
+trusts the recorded SHA-256 only while size and mtime match ([§16.2](#162-queueing-grants-and-expiry)), does
+not hash it afresh. A stop between the rename and the manifest write leaves the old mtime, and the
+next pass hashes the file and refreshes it. The temporary `<file>.op-adopt` links are never in a
+manifest, so neither the inventory nor the catalog sees them.
 
 ## 14. Archive compatibility
 
@@ -940,7 +1653,7 @@ from the storage listener to the target and never through the gateway.
 
 - `GET /api/portal/storage-servers/{id}/packages/{pkg}/copy-targets` answers
   `{"data":[{server_id, name, target, target_label, platform, platform_warning, eligible,
-  reason?, fits?, free_bytes?, required_bytes?, distro_stopped?}]}`: one row per **copy
+  reason?, fits?, free_bytes?, required_bytes?, distro_stopped?, keep?}]}`: one row per **copy
   target** of every AI server the caller manages (`authorizeServer`) except the source, with the
   verdict below. A server always has the row `native` (its own host); an agent that declares
   `install_wsl_targets` adds one row `wsl:<distro>` per WSL install root it reports
@@ -980,17 +1693,24 @@ result `error_code` of `copies` (`copyVerdict` and `copyPackageVerdict` in
 | `copy.kind_not_configured` | It has no **native** install directory for the package's kind (`install_binaries` for a binary, `install_models` for a model); a WSL target needs it too, because a WSL copy stages natively |
 | `copy.helper_unavailable` | A WSL target whose helper is not `ok`, unless the distro is `stopped` and its last check of the running distro was `ok` |
 | `copy.scripts_unsupported` | A script package onto an agent that does not declare `install_scripts` (it would install the archive and never run the script) |
-| `copy.platform_mismatch` | A binary whose descriptor platform is not the target's; a legacy binary (no descriptor) into a WSL target |
+| `copy.agent_too_old` | A package that lands at a path an older agent cannot represent or check (a non-empty variant, a model with a version, or a binary whose platform did not come from a descriptor) onto an agent that does not declare `storage_versions`; checked before the platform; a legacy package (all three empty) is never refused with it. A shared package, or one with dependencies, onto an agent that does not declare `storage_shared_packages` is refused with the same code, checked before the versions rule |
+| `copy.dependencies_unsupported` | A shared package, or a package with dependencies, onto a WSL target ([§7.1](#71-shared-packages)); checked right after the helper check |
+| `copy.platform_mismatch` | A binary whose platform (the descriptor's, else the package's own `platform` column) is not the target's; a binary without a descriptor into a WSL target |
 | `copy.scripts_not_allowed` | A script package onto a target whose effective script opt-in is off (the `install` block's `allow_scripts` natively, the row's `allow_scripts` in WSL) |
-| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name and version **and** the same digest |
+| `copy.already_present` | The target's installed inventory ([§19](#19-installed-packages-and-their-deletion)) holds, **on that target**, a package with the same kind, category, name, version and variant **and** the same digest, unless that package is shared and held only as a dependency (`keep`, below) |
 | `copy.collision` | It holds a package at the same coordinates on that target with a **different** digest; a copy never overwrites |
-| `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time) |
+| `copy.installed_earlier` | The different digest is one this very catalog package had earlier (the row's `package_id` is the package and the digest is in its content history, [§7.2](#72-compare-and-extract)): the files were replaced since. Not a collision, but still no job: nothing is copied over the installed content |
+| `copy.already_running` | A queued or running copy of this package onto this server and target exists (a native copy and one into a distro of the same server are independent; also re-checked under the catalog lock at insert time); a running copy that is a dependency job (`as_dependency`) does not refuse an explicit copy, which waits for it (`keep`, below) |
 | `copy.no_network_path` | No allowed path ([§16.3](#163-network-path-and-transport)) |
 | `copy.space_unknown` | A native target: no disk sample of the last 10 minutes names the install directory's kind |
 | `copy.space_insufficient` | The free bytes are below `size + unpacked bytes + margin` (margin `max(1 GiB, bytes/50)` of that sum): natively the newest such sample's, in WSL the root's last reported `free_bytes` |
 
 **Platform matching** applies to binaries only; a model goes to any platform. A legacy binary
-goes natively only, offered with `platform_warning`. A script-less binary with a descriptor
+goes natively only, offered with `platform_warning`. A binary without a descriptor but with a
+`platform` column also goes natively only (only a package with a descriptor can go to a WSL
+target): a target that reports another platform refuses it with `copy.platform_mismatch`, one
+that reports the same takes it without a warning, one that reports none takes it with
+`platform_warning`. A script-less binary with a descriptor
 whose platform differs from the target's is `copy.platform_mismatch`, except natively on a
 target that reports no platform (an agent before 0.29.0, or a host that is none of the four
 platforms): it is offered with `platform_warning` like a legacy package, and such an agent
@@ -1007,7 +1727,27 @@ target the agent's own admission check is the guard (`install.target_exists`,
 SHA-256 over `rel_path NUL sha256 LF` for every file of the package, sorted by `rel_path`
 (ties by hash); for a binary the files are its one archive, for a model its files. Neither
 refusal creates a job. An equal digest anywhere among the rows at those coordinates wins over a
-collision.
+collision. Only rows of the package's own sharedness count (`shared` equal): a shared package
+installs below `.shared/` and a plain one does not, so a plain row with a shared package's
+coordinates and digest neither makes it present (its dependants would wait for it forever) nor
+collides with it, and the agent likewise satisfies a dependency only with a shared record.
+
+**Keep as an installed package.** A shared package the agent holds only as a dependency
+(`shared` and `as_dependency` in its inventory row) disappears with its last dependant
+([§19](#19-installed-packages-and-their-deletion)). An explicit copy of that same package (equal
+coordinates **and** digest) onto that target is therefore not `copy.already_present`: the row is
+`eligible` with `keep: true`, without a space verdict (nothing is pulled), and the copy creates a
+job whose entry carries no `as_dependency`. The agent finds the identical package already
+installed, clears its `as_dependency` mark and reports the job `done` without a pull, so the
+package stays when its dependants go. A non-dependency row with an equal digest still answers
+`copy.already_present`, and wins over a dependency row. The same holds while a dependency job of
+the package onto that target is still queued or running: the explicit copy is `eligible` with
+`keep: true`, its job waits for that dependency job like a dependant (it lists the job among the
+jobs it waits for, fails with `copy.dependency_failed` if that job fails) and then clears the mark
+the same way. A second explicit copy is `copy.already_running`, and a dependency job is never
+created next to an active copy of the same package onto the same target. A `keep` row never hides
+a `copy.collision` at other coordinates or a refusal checked before it (target, kind, helper,
+scripts, agent version, platform, network path).
 
 **The job** is a queued `storage_jobs` row of kind `copy` with `source_server_id`,
 `target_server_id`, `install_target` (`native` or `wsl:<distro>`), the initiating user, `bytes_total` = the package's archive or file
@@ -1021,6 +1761,37 @@ script package) or `install_wsl_targets` (for a WSL target) fails the job perman
 `copy.scripts_unsupported` or `copy.target_not_configured`. Creating the job first runs the storage policy pass
 ([§16.6](#166-the-netbird-path)) and then releases the queued jobs of the source and every
 target.
+
+**Dependencies.** A package with dependencies is copied together with the shared packages it
+needs. For each dependency the target's installed inventory is read like the verdict above: one
+already installed there (same coordinates **and** digest) needs nothing, except one installed only
+as a dependency while a delete of one of its dependants (an installed package listing it by key and
+digest) is active on the target: the agent may remove it with that delete, so it counts as absent
+and gets a dependency job (which the agent reports `done` at once while the package is still
+installed; while the document carries that job the agent keeps the package, whichever runs first,
+[§19](#19-installed-packages-and-their-deletion)); a queued or running copy
+of it onto the same target is waited for (no second job); any other gets a copy job of its own,
+created **before** the dependant's in the same request and judged like a direct copy (a
+dependency the target cannot take refuses the dependant with that dependency's reason code, and a
+different package at the dependency's coordinates is `copy.collision`). The dependant's job keeps
+the dependency package ids, the ids of the jobs it waits for and the dependency references in its
+snapshot. Its agent entry lists the dependencies as references by **key and digest**
+(`dependencies: [{kind, category, name, version, variant, digest}]`, the digest being the
+package digest the install record carries): package ids are per storage server and mean nothing
+to the agent, and "installed" is judged by key and digest here as well. A shared package's entry
+carries `shared: true`, and the entry of a dependency job the request created carries
+`as_dependency: true` (kept in its snapshot, so a gateway restart keeps it): the agent removes
+such a shared package again with its last dependant ([§19](#19-installed-packages-and-their-deletion)).
+A shared package copied on its own, or one whose running copy a dependant waits for, carries no
+mark. The
+dependant is **not started** until every such job is `done`; when one ends `failed` or
+`cancelled` (or its record is gone) the dependant fails with `copy.dependency_failed`, in the
+release pass that every outcome, cancel and sweeper tick runs. A dependency that is not `ready` (or whose
+manifest is unusable) refuses the whole copy request with `409 storage.package_not_ready`, like the
+package itself; `GET .../copy-targets` judges the package only, never its dependencies. A queued
+copy whose snapshot cannot be read fails closed with `job.snapshot_invalid`. The agent admits the dependant
+only once a committed shared record with equal kind, category, name, version, variant and digest
+exists for each reference.
 
 ### 16.2 Queueing, grants and expiry
 
@@ -1136,8 +1907,16 @@ running install script ([§20](#20-install-packages-descriptor-scripts-and-snaps
 `server-agent/internal/install` is the target side (a `transfer.Consumer`). Everything it
 writes is below its configured install directories, through an `os.Root`; staging is
 `<install_dir>/.staging/<job-id>/` and the final path is **computed by the agent** from its
-config and validated segments, never received: `<install_binaries_dir>/<name>/<version>/`
-for a binary, `<install_models_dir>/<category>/<name>/` for a model.
+config and validated segments, never received: `<install_binaries_dir>/<name>/<version>[/<variant>]/`
+for a binary, `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]/` for a model
+(a model variant requires a version). Each set field adds one segment, so packages of
+different versions or variants install side by side; a package without them keeps its
+legacy path. The platform adds no segment: an AI server has one platform per install
+directory. A final path that lies **inside, or would contain,** the directory of another
+recorded package (committed or pending) is refused with `install.target_nested`, at
+admission and again right before the rename (the ledger's `Begin` checks it under its
+lock). Segments are compared, not string prefixes, and a path equal to a recorded one is
+not nesting: it keeps the `install.target_exists` and re-install handling below.
 
 1. **Admission.** A new entry is validated (kind, ids, a non-empty manifest of lowercase hex
    SHA-256s, no duplicate or nested `rel_path` compared case-insensitively, a binary with
@@ -1207,6 +1986,48 @@ script-less package with a descriptor follows the steps above unchanged; its rec
 descriptor, which limits what may start to its declared entry points (none, when it declares
 none). A copy into a **WSL** target pulls and verifies exactly
 as above, natively, then streams into the distro through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
+**Shared packages and dependants** ([§7.1](#71-shared-packages); agent feature
+`storage_shared_packages`). A shared package (`package.shared`) installs **once**, natively,
+below `.shared/` of its kind's install directory with the same segment rules:
+`<install_binaries_dir>/.shared/<name>/<version>[/<variant>]/` or
+`<install_models_dir>/.shared/<category>/<name>[/<version>[/<variant>]]/`
+(`pkgfmt.ValidSegment` refuses a leading dot, so no package path can reach into `.shared`). Its
+record carries `Shared`, and `AsDependency` when the entry carried `as_dependency`. A shared
+copy whose final path already holds a committed shared record with the same key and digest
+(installed by an earlier job) reports `done` with that record instead of
+`install.target_exists`; an explicit copy (without `as_dependency`) clears the record's
+`AsDependency`, so it is then kept after its last dependant. A copy with `dependencies` is
+admitted at once (validation, final path, space) but **not started** while any reference lacks
+a committed shared record with equal kind, category, name, version, variant and digest that is
+not being deleted: it reports `queued` with `error_code` `install.dependency_pending` (a reason,
+never a failure; the gateway treats any non-terminal phase as progress) and starts as soon as the
+dependency commits. It waits only while that can happen: a reference that no committed record
+satisfies (one being deleted counts, its delete may still be refused) and that no shared copy of
+the current document installs fails the copy at once, at admission or at a later readiness
+refresh, with `install.dependency_missing` and nothing pulled. The gateway releases a dependant
+only once its dependency jobs are done and creates none for a package it believes installed, so
+such a reference means the package was removed after the gateway last saw it (an auto-removal
+with its last dependant inside the inventory window); the operator's retry then gets a dependency
+job. The dependencies of a document's new copies are also protected from the moment the
+document is applied, before any delete of the same document runs, until their admission counts
+them as live dependants: a delete of the last installed dependant in the same document never
+auto-removes a package a new copy needs. Likewise a package the current document carries a shared
+copy of (the gateway's dependency job for a package it counts as absent while such a delete is
+active, [§16.1](#161-creating-copies)) is never auto-removed while the document carries it, whichever
+of the delete and the copy's admission runs first, so that copy is answered `done` with the
+installed package. The scheduler and the report never ask the ledger under the installer's
+state lock (the ledger may be writing its file): the job's readiness is cached, computed at
+admission and refreshed outside that lock on every ledger change (committed set or deleting
+mark) and after every document. Under the install lock, right before its `Begin`, the dependencies are
+checked again: one deleted since the job started fails it `install.dependency_missing` with
+nothing installed. From its `Begin` on the pending record counts as a dependant, so a delete of
+the shared package refuses ([§19](#19-installed-packages-and-their-deletion)). The record keeps
+the references (`Dependencies`). Defensively the agent refuses what the gateway never sends: a
+shared package or a dependant into a WSL target (`install.dependencies_unsupported`), either
+without a ledger (`install.ledger_unavailable`), and an inconsistent entry (`as_dependency`
+without `shared`, a shared package with dependencies, more than 32, repeated or malformed
+references, a binary reference with a category: `copy.invalid_job`).
 
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
 `installing`, `scripting` (a scripted package), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
@@ -1323,7 +2144,7 @@ path while an install directory is configured; the startup error names the setti
 path.
 
 **The file.** `{"version":1,"records":[…],"pending":[…]}`. A record carries the copy job id,
-the catalog package id, kind, category, name, version, the package **digest**
+the catalog package id, kind, category, name, version, variant (omitted when empty), the package **digest**
 (`pkgfmt.PackageDigest` over the gateway manifest, [§16.1](#161-creating-copies)), the absolute
 final path, the installed files (relative path, size, SHA-256, executable flag; a binary's files
 are its archive's file entries, a model's its manifest files) and the install time. An install
@@ -1332,9 +2153,14 @@ the distro spelled as configured and the path a Linux path there; absent nativel
 (the package's `op-package.json`, whose entry points are then the only files that may start),
 `Phase` (on a pending record only: `scripting` while the tree is at its final path and the
 script runs or ran there) and `SnapshotDigest` (a scripted install's digest over its sealed
-tree). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
+tree). A shared-package install ([§16.4](#164-the-target-pulls-verifies-and-installs)) adds
+three more, native only: `Shared` (the package lies below `.shared/`), `AsDependency` (a shared
+record installed only for a dependant) and `Dependencies` (the references `{Kind, Category?,
+Name, Version?, Variant?, Digest}` a dependant was admitted against). The ledger writes `"version":1` while no record (dormant ones included) uses one of them
 and `"version":2` otherwise, so an agent downgraded below 0.29.0 keeps reading a ledger that holds
-no install package; it reads both. A binary's
+no install package; it reads both. A `Variant` adds no ledger version either: a ledger that holds a variant record cannot be read by an agent older than the one that introduced variants (the strict parse rejects the unknown field), so a downgrade after variant installs needs those packages deleted first. The shared-package
+fields are the same: an agent older than 0.34.0 fails on a ledger that holds one, so delete the
+shared packages and their dependants before downgrading. A binary's
 file is executable when its listing entry is ([§14](#14-archive-compatibility)) and, **on a
 Windows host**, also when its name ends in `.exe` (ASCII case-insensitive,
 `pkgfmt.HasExeSuffix`, the same rule `Permit` applies there, [§18](#18-installed-binaries-the-local-opt-in)):
@@ -1347,9 +2173,12 @@ written with mode `0600` through an atomic replace: a dot-prefixed temporary fil
 directory, `fsync`, `chmod 0600`, rename, and a directory `fsync` outside Windows; stale
 temporary files are removed at open. A write that fails rolls the in-memory change back, so
 memory never runs ahead of the file. Every record (written or loaded) is validated: a job id,
-an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>`
-or `<install_models_dir>/<category>/<name>`, and the same under the configured WSL root of its
-distro for a WSL record), at least one file,
+an absolute and clean path of exactly the shape the agent computes (`<install_binaries_dir>/<name>/<version>[/<variant>]`
+or `<install_models_dir>/<category>/<name>[/<version>[/<variant>]]`, the same below `.shared/` for a
+shared record and only for one, and the same under the configured WSL root of its
+distro for a WSL record), the shared fields only on a native record, `AsDependency` only on a
+shared one, no dependencies on a shared record and at most 32 distinct, well-formed references
+(a lowercase hex digest, the segments the agent accepts for the kind), at least one file,
 each relative path local, clean and unique, a lowercase hex SHA-256, a size of at least 0, the
 executable flag on binaries only; a second record with the same job id or path is a conflict.
 
@@ -1399,6 +2228,55 @@ exist drops it. While a pending `scripting` record overlaps another record it st
 that one is aborted or removed. WSL pending records are not settled at open: they wait for the
 first call into their distro that may start it ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
 
+**Hardlinked installs** ([ADR-157](../09-architecture-decisions.md#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)). With the agent-local opt-in
+`install_dedup_hardlinks` (file or environment only, default off; the agent declares the feature
+`install_dedup_hardlinks`) the files of a **native package without an install script**, models
+included, become hard links into a content store of their install root,
+`<install dir>/.blobs/sha256/<aa>/<sha256>-x` (executable) or `-r` (not), so byte-identical files
+of any packages there (the same `ggml-cuda.dll` in two llama.cpp builds, a shared package and a
+dependant, the same GGUF under two names) are one inode. The binaries and the models directory
+have a store each (one when both settings name the same directory); a link never crosses
+volumes. Store entries are read-only (`0555`/`0444`; on Windows the read-only attribute), which
+the package paths share. Never linked: a package whose descriptor names an install script, any
+WSL target, and a file whose link fails because links are unsupported between the two paths (for
+example a different volume mounted inside the install directory), whose entry is at its link
+limit, or (Windows) whose rename is refused because another process holds the file; such a file
+stays a plain file and only its dedup is lost. A record marks each linked file `"Linked": true`
+(omitted otherwise), allowed only on a native record without a snapshot or pending phase; the
+field adds no ledger version, so an agent older than the one that introduced it cannot read a
+ledger holding one (delete linked packages before a downgrade).
+
+The order, under the install lock: `Begin` records every file `Linked`; the tree is renamed onto
+its final path; each file there is adopted: an absent entry is created by linking the verified
+file into the store (the file never leaves its path) and made read-only; a present entry, whose
+bytes were hashed against its name for this install before the install lock (never trusted from
+an earlier install), is linked to
+`.blobs/.tmp/link` and renamed over the file, so the package path always names a complete file
+(a present entry of other bytes is replaced by the verified file). A file that is not its entry's
+inode afterwards has its flag cleared (`SetLinked`), then `Commit`. A crash in between leaves the
+pending record and a complete tree: the reconcile at open first sets each `Linked` flag from the
+disk (a file is `Linked` exactly when it is its store entry's inode) and then verifies and commits
+as for any pending record; one that does not verify but whose tree links store entries is kept
+dormant rather than dropped (the disk is still not touched), so its paths keep counting for its
+siblings and its entries are not swept until an operator removes the tree. Such a record has no
+verified tree of its own and never starts, so it is no dependant of a shared package (a later start of it
+would fail the dependency check); the same holds for a pending record loaded at a place a
+committed record holds, which goes dormant unchanged (its flags are never set from the files
+there, which are the committed record's). When the same version is installed again at its place,
+the one directory entry there counts once, for the live record: a record at a place that a record
+of another job already holds, earlier in the order committed, pending, dormant, dormant pending,
+does not count at all, and each recorded path counts once; the installer's start removes a leftover `.blobs/.tmp` and sweeps
+unlinked entries. A package file never exists only in the store. A rollback before `Commit`
+first unshares the package's files (an entry only this package links is removed and the file gets
+its private mode back; a file sharing its entry is removed), so staging never holds an inode another package links;
+such a rollback fails the job, whose staging is then removed whole, and a later copy pulls and
+extracts afresh. Linking changes a file's inode change time,
+so a sibling's cached hash ([§18](#18-installed-binaries-the-local-opt-in)) goes cold once. The
+installed inventory still counts each package's files in full. Models are not hashed at start with
+the opt-in or without it; the operator-triggered verify of an installed package
+([§19.1](#191-verifying-an-installed-package-on-demand)) re-hashes a linked file like a plain one,
+by the bytes at its recorded path.
+
 **Consumers.** The committed set, and every deleting mark set or cleared
 ([§19](#19-installed-packages-and-their-deletion)), signals changes per subscriber (one
 latest-wins channel each):
@@ -1445,7 +2323,23 @@ an exact allowlist entry is then permitted when **all** of this holds:
    directory is allowed, since a directory carries no code; a file inside it is still
    unlisted). On-disk names are compared **byte-exactly** with the recorded ones. Every listed
    file, the binary and each shared library or DLL beside it, must be a regular file of the
-   recorded size whose SHA-256 equals the record's. A **snapshot package** is checked against its
+   recorded size whose SHA-256 equals the record's, and has **one link**, unless it is recorded
+   `Linked` ([§17](#17-the-install-ledger)): then it must be the inode of its store entry and its
+   link count exactly 1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode
+   below the same install directory, in committed, pending and dormant records (each path once; a
+   dormant record at a place a live record holds does not count), that are this inode
+   now and are reached through real directories only (a symlinked parent never lets one recorded
+   path count for another package's), plus the store's temporary adopt link in the instant it
+   exists. Store entries are per install root, so records below another install directory, and WSL
+   records, never count. Any other link is a hard link the agent did not make and refuses as
+   `extra link`, with the hard-link
+   opt-in on or off ([ADR-157](../09-architecture-decisions.md#adr-157--ai-servers-may-hardlink-identical-installed-files-under-a-local-opt-in)). Counting the recorded paths that link the inode
+   now keeps a sibling's install or delete in flight from refusing this package. The link count is
+   read again after counting; when a sibling's link change moved it meanwhile the count is taken
+   once more, and a count that keeps moving refuses as `file changed` (the next start checks
+   again). So a foreign link cannot hide behind a sibling's link change within one check, only
+   behind link changes that exactly balance between its two reads. The same rule applies to shared
+   packages a start re-verifies and to the reconcile at open. A **snapshot package** is checked against its
    snapshot instead ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): every recorded entry must be there with its type and permission
    bits, a file with its size and SHA-256 and a symlink with its link target, and nothing else may
    be (an unlisted directory included).
@@ -1453,7 +2347,9 @@ an exact allowlist entry is then permitted when **all** of this holds:
 A failure is `not_permitted` with `runtime: installed binary failed verification
 (runtime_allow_installed_binaries): <class>`, the class being `file missing`, `file changed`,
 `unexpected file`, `link changed` (a snapshot's symlink is gone, no longer a link or points
-elsewhere), or `verification error` for anything else; the message never carries a path.
+elsewhere), `extra link` (a listed file has a hard link the agent did not make; the link may lie
+anywhere on the volume, so nothing unexpected shows in the package, [§21](#21-operator-notes)),
+or `verification error` for anything else; the message never carries a path.
 A binary that is not recorded at all gets the ordinary `is not in the allowed-binaries list`
 refusal.
 
@@ -1490,6 +2386,77 @@ the background re-verification, not by this start. The waiting instance's admiss
 running, so a request that triggers a slow first full verification of a large cold package can
 time out; the next one finds the cache warm.
 
+**Shared libraries of a dependant** ([ADR-154](../09-architecture-decisions.md#adr-154--dependants-start-with-their-shared-libraries-on-the-library-path-re-verified-like-the-binary)).
+The scope is **any start of a ledger file**, however the binary was permitted: the local policy
+gets the ledger as its dependency resolver whenever the ledger opened, with or without the opt-in,
+so an exact `runtime_allowed_binaries` entry that points into an installed package is covered as
+well. Before every native start the runtime asks the ledger, in memory and without touching the
+disk, whether the binary lies inside the directory of a committed native binary record that is
+not being deleted (`Ledger.InstalledFile`); any other binary (not inside a record, a record being
+deleted, a WSL spec, which never gets shared packages) pays only that lookup and starts with its
+environment unchanged. For a ledger file the runtime then asks `Ledger.LibraryDirs`, which first
+re-verifies the binary's **own whole package** exactly like a started package above, whatever
+permitted the start (the opt-in or an exact allowlist entry); a failure refuses the start with
+`runtime: installed package failed verification at start: <class>` (no code; it names no setting,
+since the resolve runs whatever permitted the start). Only the canonical spelling of a
+path below `install_binaries_dir` is recognised as a ledger file: an allowlist entry that reaches
+an installed file through an unclean path (`/./`), a symlink or a Windows 8.3 short name is not
+one, and starts as before this rule, unverified and without injection. A record without dependencies
+([§7.1](#71-shared-packages)) then starts with its environment unchanged. For each dependency the
+committed native shared record that satisfies it (same key and digest, not being deleted) is
+verified exactly like a started package above (real
+directories, no unlisted entry, every file's size and SHA-256 through the same hash cache, a
+snapshot package against its snapshot), and its directories are collected: the shared package's
+root, then each of its descriptor's `library_dirs` ([§20.1](#201-what-the-descriptor-limits)),
+which must be a real directory below the root (no symlinked component). Every directory is
+absolute, clean and strictly below `<install_binaries_dir>/.shared/`; the runtime additionally
+refuses one that is not absolute and clean or contains the list separator. The directories are
+prepended to `PATH` on Windows (the key matched case-insensitively, its spelling kept),
+`LD_LIBRARY_PATH` on Linux and `DYLD_LIBRARY_PATH` on macOS, the existing value (the agent's, or the
+spec's own `LD_LIBRARY_PATH`) kept after them, a directory already present not added again and no
+trailing separator after an empty value. The reported command and the log masking see the
+injected environment; the agent logs the injected directories, never the variable's value. A
+dependency that is missing, being deleted or fails verification refuses the start `not_permitted`
+with code `runtime.dependency_mismatch` and `runtime: a shared package the binary depends on failed
+verification (runtime.dependency_mismatch): <class>` (the classes above, never a path). The resolve
+runs off the event loop like the installed-binary check, the instance waiting before admission. An
+instance takes only the answer of a resolve that began no earlier than its wait (a generation per
+resolve): the instances already waiting when a resolve begins share it, a burst instance included,
+while an instance that begins waiting while a resolve of its binary is already running waits for
+the next one, which begins as soon as the running one answers. A wait begins when the instance is
+first held for the resolve. It ends when the instance takes an answer, is refused, or nothing wants
+it up any more: no queued request and no pin, `force_running` or `min_instances` floor (for a
+cluster head: no queued cluster start), however that came about (a request withdrawn, timed out or
+failed, an Apply withdrawing the floor or removing the instance); the agent ends such waits after
+every event it handles. While a wait lasts, a re-ask (a new request for the instance, which joins
+its wait, or a release, exit or Apply elsewhere) keeps its generation. An answer spent on an
+admission that then evicts is not carried over the eviction: when the victim exits, the beneficiary
+is asked first, waits for a fresh resolve and holds first refusal on the freed capacity for that one
+wait: no other start, the victim's included, is admitted while it lasts (another claimant, such as
+a second beneficiary of the same victim, is exempt: claimants compete for the slot as before). The
+claim is the wait's: it
+ends with it, however the wait ends, is never carried into a later wait of the beneficiary, and ends
+at the latest 30 s after the exit if the resolve has not answered by then; the starts held for it
+are then asked again. A stale answer, OK or failure, therefore never decides a wait that began after
+the files were read, and routine traffic cannot push a waiting start back. The bound on the claim is
+what keeps a resolve that never answers (a hung disk under a pinned beneficiary) from holding every
+other start for ever; a warm-cache resolve answers in milliseconds and a cold one hashes the
+packages once, so the bound is reached only by a resolve that is not worth waiting for. No result
+outlives the start it was resolved for: every start of a ledger file re-runs
+it, and what repeated starts save is exactly what the installed-binary check saves, the hash
+cache keyed by file identity, size, mtime and ctime, so a file whose identity changed is hashed
+again. Cost per start: on a warm cache a `stat` per file and a directory read per directory of the
+dependant's package and of each shared package, on a cold one their bytes; the prewarm keeps
+shared packages hot, also those whose descriptor declares no entry points. On the opt-in path the
+dependant's own package is thus verified twice, once by the permit check and once here, the second
+on a warm cache. Windows searches `PATH` after the application and system directories,
+so a same-named DLL there still loads first. Under SafeDllSearchMode the current directory (the
+spec's `work_dir`) is searched before `PATH` as well. A process that calls
+`SetDefaultDllDirectories` or loads with `LOAD_LIBRARY_SEARCH_*` flags never consults `PATH`. macOS
+drops `DYLD_LIBRARY_PATH` when the entry point is a script run through a protected system
+interpreter, and a hardened-runtime binary without the `allow-dyld-environment-variables`
+entitlement ignores it.
+
 **What verification does not defend against: other writers of the install directory.** The
 check before every start sees the disk as it is at that moment. A local account that can write
 into the install binaries directory could replace a verified file after the check and before the
@@ -1525,20 +2492,35 @@ the portal shows ([§19](#19-installed-packages-and-their-deletion)).
 `installed_packages`, a delta like `binaries`: absent means unchanged, `[]` means none, and the
 list is sent on the first sample after start, after every ledger change (compared by hash), and
 again on every reconnect and on the system-report cadence. An entry is `{job_id, package_id,
-kind, category?, name, version?, digest, path, files, bytes, installed_at, target,
-snapshot_digest?, verification?}`, `files` being the count and `bytes` the sum of the sizes;
+kind, category?, name, version?, variant?, digest, path, files, bytes, installed_at, target,
+snapshot_digest?, verification?, shared?, as_dependency?, dependencies?}`, `files` being the count and `bytes` the sum of the sizes;
 `target` is `native` or `wsl:<distro>` (a WSL package's `path` is a Linux path inside the
 distro), and a snapshot package carries the witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots): the digest recomputed from its
-tree once it was checked, and `verification` `{state, class?, at}`. Pending records are never listed; a record that is being
+tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
+`shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
+`dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-144-migrations)).
+Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
-entries whole and drops a malformed entry (a job id or name that is not a safe segment, an
+entries whole and drops a malformed entry (a job id or name that is not a safe segment, a
+variant that is the reserved `_` or not a safe segment, a model variant without a version, an
 invalid category or kind, a digest or a non-empty `snapshot_digest` that is not 64 lowercase hex
 digits, a target that is neither `native` nor `wsl:<distro>`, a malformed `verification` (an
 unknown state, a class outside the allowlist, a class with `ok`, no time), a path that is not
 absolute for its target (natively POSIX, a drive letter or UNC; in a distro POSIX only) or longer
-than 4096 bytes, a repeated job id; a missing target is native); it clamps negative counts to 0 and
+than 4096 bytes, a repeated job id, `shared` or `as_dependency` outside a native target,
+`as_dependency` without `shared`, dependencies on a shared package, more than 32 or repeated
+dependencies, or a dependency the agent's ledger would not accept: kind `binary` or `model`, a
+safe name, a 64-hex digest, a variant that is empty or a safe segment other than `_`; a binary
+without a category and with a version, a model with a valid category and a version under a
+variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-138-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-144-migrations)) wholesale. One
+server's inventory writes run one at a time (replace, then note the report time for retention,
+[§11.1](#111-github-releases)), and a sample received before the newest inventory this process stored
+for the server (an HTTP sample racing a WebSocket frame, or the old connection during a
+reconnect) is dropped rather than stored behind it; the receive time is the monotonic clock's, so
+a wall-clock step does not reorder samples, and the order holds per gateway process. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -1551,19 +2533,36 @@ finished delete does not edit the rows; the next sample drops the package.
   yet counts as not supporting), `allow_installed_binaries` the effective opt-in from the
   `install` block ([§4](#4-agent-directories)). Each package is `{install_job_id, package_id,
   kind, category, name, version, digest, path, files, bytes, installed_at, delete_job?, target,
-  snapshot_digest, install_snapshot_digest, state_changed, verification?}` (the last four are the
-  display-only witness of [§20](#20-install-packages-descriptor-scripts-and-snapshots));
+  snapshot_digest, install_snapshot_digest, state_changed, verification?, shared, as_dependency,
+  dependencies}` (`snapshot_digest` to `verification` are the display-only witness of
+  [§20](#20-install-packages-descriptor-scripts-and-snapshots); `shared`, `as_dependency` and
+  `dependencies`, always an array, are the stored inventory fields above);
   `delete_job` is the running delete of the package, or else the newest delete of it that failed
   or was cancelled, until a delete succeeds.
 - `DELETE /api/portal/servers/{id}/installed-packages/{installJobId}` answers `202` with the
   delete job. An agent that is not `supported` is `409 storage.installed_packages_unsupported`;
   an install job id the inventory does not list is `404 storage.installed_package_not_found`; a
-  delete already running for the package answers that job.
+  delete already running for the package answers that job. A new delete **cancels** a running
+  verify of the same package ([§19.1](#191-verifying-an-installed-package-on-demand)) once the
+  delete job exists (a failed insert leaves the verify running): the verify
+  job is finished `cancelled` with no code, like an operator's cancel, and the pushed document
+  carries the delete without the verify (a cancel that fails is logged; the agent then starts the
+  delete once the verify ends). The portal also offers Delete only while no verify of
+  the package runs.
+- `POST /api/portal/servers/{id}/installed-packages/{installJobId}/verify` answers `202` with
+  the verify job (below), with the delete's refusals plus `409
+  storage.installed_verify_unsupported` for an agent that is `supported` but does not declare
+  `installed_verify`; a verify already running for the package answers that job. The list
+  carries `verify_supported` (whether the agent declares it) and per package `verify_job?`: the
+  running verify, or else the newest one whatever its outcome. The list reads the active delete
+  and verify jobs plus a bounded window of the newest finished ones (64 plus 4 per listed package
+  and kind; `storage_jobs` is never pruned): a package whose newest finished job is older than
+  that window shows none, its `verification` still showing.
 
 **The job** is a `storage_jobs` row of kind `delete_installed`, created **running** (it counts
 against no transfer cap, needs no network path and is never queued) with no source server, the
 AI server as target, no catalog package id and a snapshot of the package's kind, category, name,
-version and install job id. It reaches the agent as a `{job_id, install_job_id}` entry of the
+version, variant and install job id. It reaches the agent as a `{job_id, install_job_id}` entry of the
 document's `target.deletes` ([§8](#8-the-transfer-document-and-reports)), so only an agent that
 declared `storage_target` is handed it; its outcome is accepted from the target alone. The
 sweeper fails it like any agent job (`job.agent_silent`, `job.server_deleted` for a deleted
@@ -1571,7 +2570,20 @@ target; the empty source is ignored), and a cancel is admitted for whoever passe
 `authorizeServer` on the target.
 
 **What the agent removes.** The delete runs outside the copy concurrency cap and reports `queued`
-until its outcome:
+until its outcome. A delete adopted while a verify of the same package still reads it (the
+gateway cancelled that verify, in the same document or an earlier one) starts only once the
+verify stopped: a cancelled verify leaves the report at once but is kept as stopping until its
+worker ended, and its hash checks the cancel before every read of at most 1 MiB, so it stops
+within one read rather than after the whole file. The agent never removes files a verify holds
+open (on Windows such a removal fails partway), and a shutdown waits for no more than that read.
+
+After the package directory itself the agent also removes the now-empty parents a version or
+variant segment made (`<name>/<version>`, `<category>/<name>/<version>`, ...), nearest first,
+stopping at the first non-empty directory and never removing the install directory, the
+`binaries` or `models` directory of a WSL root, or a model category. The same applies when
+an install is rolled back, natively and through the WSL helper. A left-over empty
+`<category>/<name>/<version>` would otherwise make a later legacy install of the same name fail
+with `install.target_exists`.
 
 1. No ledger at all: `install.ledger_unavailable`. No committed record for the install job id:
    `done` (idempotent, also after a restart with the entry still in the document).
@@ -1583,7 +2595,16 @@ until its outcome:
    turn of the runtime's event loop and the question is answered on that loop, so a start either
    happened before the answer (it is in the list) or comes after the mark (it is refused). A
    match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
-   `install.package_in_use`; nothing is touched.
+   `install.package_in_use`; nothing is touched. A **shared** package that another committed,
+   pending or dormant record depends on (by key and digest; a dormant pending record without a
+   verified tree of its own does not count, [§17](#17-the-install-ledger)), that a **live**
+   dependant copy needs (admitted, queued or running, not yet recorded: the installer keeps their
+   references in a registry under a leaf lock from admission until the job ends or leaves the
+   document), or that a new copy of the document being applied needs (registered before that
+   document's deletes start, until its admission), is refused the same way before the runtime is
+   asked: a dependant's `Begin` happens under the same
+   install lock, after its dependencies were checked again, so no dependant can appear between
+   this check and the removal.
 3. Otherwise the agent recomputes the package path from the record's validated segments and
    requires it to equal the recorded path exactly (a mismatch is `copy.invalid_job`). Through the
    install directory's `os.Root`, every component of the package path must be present under its
@@ -1601,7 +2622,25 @@ until its outcome:
    every directory holding them survive. A read, `Lstat` or remove error fails the job
    `copy.io_failed`, clears the mark and **keeps the record**, so the delete can run again.
 4. The ledger record is removed **last** (which clears the mark); a failure there is
-   `install.record_failed` with the files gone, and a re-run is idempotent. Then `done`.
+   `install.record_failed` with the files gone, and a re-run is idempotent. A removed file that
+   was a hard link to a store entry ([§17](#17-the-install-ledger)) is only unlinked, never
+   truncated or written; when the record had such a file, the install root's store is then
+   swept: an entry of link count 1 (no package path links it any more) is removed, every kept
+   one made read-only again (a Windows delete can clear the read-only attribute the links
+   share). Then `done`.
+5. Still under the install lock, every shared package the deleted package depended on that was
+   installed **only as a dependency** (`AsDependency`) and now has no dependant left (no
+   committed, pending or dormant record and no live dependant copy, as in step 2), is deleted the
+   same way (steps 2 to 4, with the same in-use check). A failure there is
+   logged with the shared package's install job id and code, leaves it installed and listed (an
+   operator deletes it later) and never fails the dependant's delete. A shared package installed
+   on its own, or whose `AsDependency` an explicit copy cleared, stays. An auto-installed shared
+   package whose dependant never installed (its copy failed) has no dependant to trigger this and
+   stays until it is deleted. The same holds after a crash between the dependant's record removal
+   and this step: the `AsDependency` package stays installed until it is deleted.
+
+A shared package lies below `.shared/`; its delete prunes the empty parents up to and including
+`.shared` itself (never the install directory).
 
 Setting and clearing the mark wake the binary inventory, so after a refused delete it lists the
 package's binaries as verified again at once rather than at its next periodic scan.
@@ -1633,6 +2672,73 @@ the record kept, so the same delete completes once the foreign entries are gone.
 stays unsealed (owner `rwx` on its directories). The in-use question also counts any binary a
 live instance runs from below the package path, so an entry point the script built is in use too.
 A package in a WSL distro is deleted through the helper ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+
+### 19.1 Verifying an installed package on demand
+
+Nothing re-hashes an installed **model** on its own (a start re-verifies the started binary's
+package and its shared dependencies, [§18](#18-installed-binaries-the-local-opt-in); models are
+never hashed at start), and a start's check trusts the agent's hash cache while a file looks
+unchanged. **Verify** is the operator-triggered check that covers both: it re-hashes every file
+of one installed package against its ledger record, whatever the cache says. It is never run
+automatically.
+
+**The job** is a `storage_jobs` row of kind `installed_verify`, shaped and gated exactly like a
+delete: created running (no transfer cap, no network path, never queued), no source server, the
+AI server as target, no catalog package id, the same snapshot with the install job id; the rights
+are the delete's (`authorizeServer` on the target, which also admits its cancel), and the agent
+must declare `runtime_installed_binaries`, `storage_target` and `installed_verify` (agent 0.34.0,
+declared unconditionally). It reaches the agent as a `{job_id, install_job_id}` entry of the
+document's `target.verifies` ([§8](#8-the-transfer-document-and-reports)); its outcome is
+accepted from the target alone, and the sweeper fails it like a delete (`job.agent_silent`,
+`job.server_deleted`, `job.snapshot_invalid`). The installed inventory is not touched by its
+outcome.
+
+**What the agent checks.** The verify runs in its own goroutine, never on the runtime's event
+loop and outside the copy cap. At most **two** verifies read packages at once; a further one
+waits for a slot and reports `queued` meanwhile (it stays cancellable: an entry that leaves the
+document stops waiting at once). A verify adopted while a delete of the same package runs waits
+for that delete to end, then finds the package removed (`install.package_not_installed`) or,
+after a refused delete, checks it. A reading verify reports `verifying` with the bytes checked
+so far until its outcome, counted per read of at most 1 MiB (a single large model file moves the
+progress as it is hashed); a cancel takes effect within one such read:
+
+1. No ledger: `install.ledger_unavailable`. No committed record for the install job id, or one a
+   delete has marked or removed by the end of the check: `install.package_not_installed`.
+2. A native archive package (binaries and models alike): every listed file in path order; a
+   **snapshot** package ([§20](#20-install-packages-descriptor-scripts-and-snapshots)): every entry
+   of its snapshot in path order (a file by type, permission bits, size and SHA-256, a link by its
+   target, a directory by its mode). Every directory from the install directory down to each
+   entry must be a real directory (never a link). Each file is hashed from disk; the cache is
+   never consulted. A hard-linked file ([§17](#17-the-install-ledger)) is checked like a plain
+   one, by the bytes at its recorded path. A package directory that is not a real directory
+   fails without naming a file.
+3. A clean content walk is followed by the **start check's tree check**, through the hashes the
+   walk just refreshed: an archive package may hold no file its record does not list, no
+   symlink and no special file, and every listed file must pass the link rule of
+   [§17](#17-the-install-ledger) (a hard link the agent did not make is class `extra link`); a
+   snapshot package's tree must be exactly its snapshot, unlisted entries included. A clean
+   verify therefore means what a start would accept, plus every model hashed.
+4. The first recorded entry that is missing or differs, or the file that fails the link rule,
+   fails the job `install.verify_mismatch` with that path, slash-separated and **relative to the
+   package root**, as the job's `error_message`; an unlisted entry or a package directory that
+   is not real fails it with an empty message (the portal shows "differs from what was
+   installed"). The agent's log names the same relative path and the failure class, never an
+   absolute path. Every hash the verify computed is stored in the agent's hash caches, so the
+   next start check of a binary sees the bytes on disk rather than a stale cached hash; a
+   mismatch also drops the package's fresh start results. A snapshot package's result is stored
+   exactly like the background re-check's ([§20](#20-install-packages-descriptor-scripts-and-snapshots)):
+   `ok` with the record's digest (and fresh start results for its entry points) only after the
+   full tree check passed, otherwise `failed` with its class and the digest recomputed from the
+   disk, which the inventory reports. A clean content walk can therefore never clear a "State
+   changed" the re-check found for a planted file.
+5. A package in a WSL distro is checked through its helper's `verify`
+   ([§20.4](#204-wsl-install-targets)) with an empty hash cache, so every file is hashed inside
+   the distro (the helper call may start a stopped distro, like a start's check). The helper's
+   check is the start check of such a package, tree check included (WSL packages are never
+   hard-linked, so the link rule does not apply to them at start either). Its verdict carries a
+   failure class but no path, so its mismatch has an empty message; a check that gets no verdict
+   fails `install.wsl_helper_unavailable` (or `install.wsl_target_unknown`).
+6. Otherwise `done`.
 
 ## 20. Install packages: descriptor, scripts and snapshots
 
@@ -1679,6 +2785,15 @@ serves display and copy-target matching only. The agent checks the platform only
 package; a script-less package's platform is matched by the gateway ([§16.1](#161-creating-copies)).
 `network` is informational: the portal shows it, nothing enforces it, and a script may use the
 network.
+
+`library_dirs` lists up to 16 distinct relative directories (each a safe relative path: 1 to 8
+segments of `[A-Za-z0-9._-]`, no leading dot) that hold a package's shared libraries. Without a
+script each must be a directory of the archive (an explicit entry or the parent of one); a script
+may create it. The agent reads it only from a **shared** package's record: a dependant starts with
+the shared package's root and these directories on its library search path
+([§18](#18-installed-binaries-the-local-opt-in)), and a listed directory that is missing or not a
+real directory at start refuses that start (`runtime.dependency_mismatch`). The gateway's copy of
+the shape rules accepts the field too.
 
 ### 20.2 The scripted install, natively
 
@@ -1951,6 +3066,23 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 
 ## 21. Operator notes
 
+- **The first start of agent 0.34.0 on a storage server reads every package once.** The adopt
+  pass of [§7](#7-the-storage-catalog) hashes every catalogued file in the background, unthrottled,
+  so on large model collections expect hours of disk reads that slow serving, uploads and imports
+  until it has finished; later starts read only files not yet adopted.
+- **Hard links made outside the agent refuse the package** (from the agent version that brought
+  hardlinked installs, with `install_dedup_hardlinks` on or off). A listed file of an installed
+  package that has a hard link the agent did not make, from `cp -al` into the same volume,
+  `hardlink`, `jdupes -L`, `rdfind -makehardlinks`, `fsutil hardlink` or a backup tool that
+  dedups by links, fails its start check as `extra link`; the extra link can lie anywhere on the
+  volume, so nothing unexpected shows inside the package. Remove the extra link or replace it
+  with a copy; to have identical installed files stored once, turn the opt-in on instead
+  ([§17](#17-the-install-ledger)).
+- **Windows: a shared file in use blocks deleting either package** (hardlinked installs). A link of
+  an executable or DLL another package's running instance has mapped cannot be removed, so the
+  delete of a package sharing that file fails `copy.io_failed` and keeps its record until the
+  instance stops; and the in-use check matches files by identity, so a package whose executable
+  is the same inode as a running one is reported `install.package_in_use`.
 - **Install directories belong to the agent's account.** `install_binaries_dir` and
   `install_models_dir` must be writable only by the account the agent runs as (and
   administrators): verification before every start does not defend against another local writer
@@ -2008,16 +3140,55 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   snapshot is in its directory. The delete removed the package's own entries and kept the rest;
   remove the leftovers on the host and run the delete again.
 
+- **Scheduled GitHub checks and GitHub's rate limit.** Without a token a storage server may make
+  60 GitHub API requests per hour, and every scheduled check is one listing. Many `notify` or `auto`
+  sources with short intervals on one server can exhaust it; the sources then show `rate_limited`
+  and are retried an interval later (or at the reset). Set `storage_github_token_env` on such a
+  server or lengthen the intervals ([§11.1](#111-github-releases)).
+- **Deleting the newest automatic download fetches it again.** "New" is judged against the
+  catalog: after the newest package of a tracked asset is deleted (or failed), the next check of an
+  `auto` source finds its release newer than what is left and downloads it again. Switch the source
+  to `manual` or `notify` first to keep it gone. An automatic download whose key an uploaded or
+  extracted package already holds is refused and the source shows `storage.package_exists`.
+- **An automatic download that keeps failing is tried again at every check.** A failed package
+  does not count as catalogued, so each check of an `auto` source starts the download of that
+  release again, and the source shows `state` `error` with the earlier failure's code (for example
+  `github.digest_mismatch`) until a download succeeds. Look at the failed job, fix the cause or
+  switch the source to `notify`; deleting the failed package does not stop the retries.
+- **Retention waits for every copy target.** An `auto` source deletes nothing while any AI server
+  that ever reported an install directory is offline, runs an agent that does not report its
+  installed packages, or has not reported them for an hour, and its source shows
+  `retention_blocked` ([§11.1](#111-github-releases)). Bring the server back or remove it from the
+  gateway. The gateway assumes the agent's default `system_report_interval` of 30 minutes; an agent
+  configured with a longer one looks stale between its reports, so retention runs only shortly
+  after each. An AI server whose install directories were removed from its configuration keeps
+  its last reported install capabilities and blocks retention the same way. After a gateway
+  restart retention waits until every copy target has reported its inventory again (an agent
+  connected over WebSocket does so when it reconnects).
+- **Retention also removes builds you imported by hand.** Every non-shared package of the source's
+  repository counts in its tracks, whoever imported it. A shared package of that repository goes
+  only when the scheduler imported it or retention removed a package that depended on it; a runtime
+  you imported on its own stays until you delete it. Tick "exclude from clean-up" on a package to
+  keep it in any case.
+- **A failed or missing package and retention.** A `failed` package is never removed by retention
+  (delete it yourself); a `missing` one counts as a version and is removed like a `ready` one once
+  it is old enough.
+
 ## 22. Failure and restart behaviour
 
 | Event | What happens |
 |---|---|
 | Agent restart during an upload, import or copy | The job stays in the document; the agent resumes from the checkpointed hash state of its staged bytes ([§10](#10-chunked-uploads), [§16.4](#164-the-target-pulls-verifies-and-installs)) |
 | Agent crash between a copy's rename and its done report | The pending ledger record is reconciled at start; the job reports `done` ([§17](#17-the-install-ledger)) |
-| Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)) |
+| Agent crash during an upload's or import's install | The intent file in staging is recovered at start ([§10](#10-chunked-uploads)); a file whose staged copy already became its blob is linked from the verified blob ([§7](#7-the-storage-catalog)) |
+| Agent crash between a delete and its blob sweep | The sweep at start removes the blobs no package links any more ([§7](#7-the-storage-catalog)) |
+| Agent stop or crash during the adopt pass | Every package path still holds its bytes; the next start removes a leftover `<file>.op-adopt` link and continues the pass, hashing only the files not yet adopted ([§7](#7-the-storage-catalog)) |
+| Agent crash during an extract | The intent file in the extract staging is recovered at start: rolled forward when every manifest is already new, rolled back otherwise; a re-delivered entry then reports done or runs again ([§7.2](#72-compare-and-extract)) |
 | A job leaves the document (cancel, failure, package deleted) | The worker stops, staging is removed, a partial install is undone; a served grant cuts its responses |
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
-| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages |
+| Gateway restart and GitHub retention | The retention marks and the inventory times are memory only: every `auto` source is retained at the first pass, and nothing is deleted until every copy target has reported its installed packages to this process; meanwhile the source shows `retention_blocked` ([§11.1](#111-github-releases)) |
+| Gateway restart with scheduled GitHub checks outstanding | The outstanding list requests are gone; a due source asks again on the scheduler's next pass. `last_checked_at` is persisted, so sources checked recently are not asked again; a source whose last check failed is checked once at once ([§11.1](#111-github-releases)) |
+| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages (GitHub retention keeps a failed running copy's package until an inventory settles it, [§11.1](#111-github-releases)), a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
 | A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
 | A start while the package is being deleted | Refused as not installed ([§19](#19-installed-packages-and-their-deletion)) |
@@ -2030,7 +3201,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 
 ## 23. Error codes
 
-Codes that appear on copy and delete jobs, in `copy-targets` and `copies` results, or as HTTP
+Codes that appear on copy, delete and verify jobs, in `copy-targets` and `copies` results, or as HTTP
 errors of the routes above. The listener's HTTP status is given where it answers one.
 
 | Code | Where | Meaning |
@@ -2039,25 +3210,56 @@ errors of the routes above. The listener's HTTP status is given where it answers
 | `storage.package_not_ready` (409) | `copy-targets`, `copies`; also a per-target result | The package is not `ready` or its manifest is unreadable |
 | `storage.copy_failed` | `copies` per target, and the route's default code | A store error for this target |
 | `server.not_found` | per-target result, sweeper, cancel | The target is not one the caller may copy onto, or a server lost its role |
-| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
-| `copy.target_not_configured`, `copy.scripts_unsupported` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy) or `install_scripts` (a script package) while the copy ran ([§16.1](#161-creating-copies)) |
+| `copy.target_not_configured`, `copy.kind_not_configured`, `copy.helper_unavailable`, `copy.platform_mismatch`, `copy.agent_too_old`, `copy.scripts_unsupported`, `copy.scripts_not_allowed`, `copy.already_present`, `copy.collision`, `copy.installed_earlier`, `copy.already_running`, `copy.no_network_path`, `copy.space_unknown`, `copy.space_insufficient` | verdict | [§16.1](#161-creating-copies) |
+| `copy.target_not_configured`, `copy.scripts_unsupported`, `copy.agent_too_old` | job error (gateway) | The target agent withdrew `install_wsl_targets` (a WSL copy), `install_scripts` (a script package), `storage_versions` (a versioned, variant or platform package) or `storage_shared_packages` (a shared package or a dependant) while the copy ran ([§16.1](#161-creating-copies)) |
+| `copy.dependencies_unsupported` | verdict | A shared package or a dependant onto a WSL target ([§7.1](#71-shared-packages)) |
+| `copy.dependency_failed` | job error (gateway) | The copy job of a dependency failed or was cancelled; the dependant's queued job fails with it ([§16.1](#161-creating-copies)) |
+| `storage.package_in_use` (409) | `DELETE .../packages/{pkg}` | A shared package that other packages still depend on ([§7.1](#71-shared-packages)) |
+| `storage.compare_invalid` (400) | `POST .../compare` | Fewer than two or more than 16 packages, a duplicate, an unknown package, one of another server, mixed kinds, or a package that is not ready ([§7.2](#72-compare-and-extract)) |
+| `storage.extract_invalid` (400) | `POST .../extract` | Not exactly one target, too few or too many packages or files, a duplicate, an unknown (or another server's), shared, mixed-kind or not-ready package, a file not common to all packages, a binary's descriptor, a package left without a content of its own or without what its descriptor names, extracted libraries no shared descriptor can list, bad coordinates for a new shared package, or an unknown target, or one that does not hold every file, whose files the newest inventory reports short, or that cannot be a dependency of every package ([§7.2](#72-compare-and-extract)) |
+| `storage.invalid_dependency` (400) | `PUT .../packages/{pkg}/dependencies` | A dependency that is not a ready shared package of the same server, kind and (when both state one) platform, a shared package given dependencies, or more than 32 dependencies ([§7.1](#71-shared-packages)) |
 | `copy.grant_unknown` (404), `copy.grant_expired` (410), `copy.unauthorized` (401), `copy.source_refused` (403), `copy.file_unknown` (404), `copy.source_changed` (409), `copy.range_invalid` (416), `copy.io_failed` (500) | storage listener | [§16.2](#162-queueing-grants-and-expiry) |
 | `copy.grant_expired` | job error | The copy ran past its 24 h grant (gateway) or the listener answered 410 (target) |
 | `copy.refused`, `copy.source_changed`, `copy.source_unreachable`, `copy.plaintext_refused`, `copy.tls_verify_failed`, `copy.size_mismatch`, `copy.hash_mismatch`, `copy.bad_response`, `copy.secret_missing`, `copy.invalid_job`, `copy.io_failed`, `copy.kind_not_configured` | job error (target) | [§16.4](#164-the-target-pulls-verifies-and-installs); on a delete, `copy.invalid_job` is a recorded path that no longer matches the configuration and `copy.io_failed` a file system error ([§19](#19-installed-packages-and-their-deletion)) |
+| `install.target_nested` | job error (target) | The final path lies inside, or would contain, another recorded package's directory ([§16.4](#164-the-target-pulls-verifies-and-installs)); nothing is written |
 | `install.target_exists`, `install.no_space`, `install.space_unknown`, `install.record_failed` | job error (target) | The final path exists; the volume is too full or cannot be read; the install, or a delete, could not be recorded in the ledger |
-| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted or WSL copy) | A running instance uses a binary of the package (model files are not checked, [§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.package_in_use`, `install.ledger_unavailable` | job error (target, `delete_installed`; `install.ledger_unavailable` also on a scripted, WSL or shared copy and a dependant) | A running instance uses a binary of the package (model files are not checked), or another installed package depends on the shared package ([§19](#19-installed-packages-and-their-deletion)); the agent has no ledger |
+| `install.dependency_pending` | `error_code` of a `queued` copy report (target), never a failure | A shared package the copy depends on is not installed yet; the copy starts once it is ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `install.dependency_missing` | job error (target, copy) | A shared package the copy depends on is not installed and no copy of the document installs it (checked at admission and while the copy waits, nothing pulled), or it was deleted while the copy ran (checked under the install lock right before the record is begun, nothing installed) ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `install.dependencies_unsupported` | job error (target, WSL copy) | A shared package or a dependant into a WSL target, which the gateway already refuses with `copy.dependencies_unsupported` ([§16.4](#164-the-target-pulls-verifies-and-installs)) |
+| `runtime.dependency_mismatch` | runtime status `last_error.code` (agent), `not_permitted` | A shared package the started binary's package depends on is not installed, is being deleted, or failed its re-verification at start; the message names the failure class, never a path ([§18](#18-installed-binaries-the-local-opt-in)) |
+| `install.verify_mismatch` | job error (target, `installed_verify`) | A recorded file of the installed package is missing or differs from its ledger record, the package holds an unlisted file, or a file has a hard link the agent did not make; the message is the recorded path concerned relative to the package root, empty for an unlisted file, a package directory that is not real and a package in a WSL distro ([§19.1](#191-verifying-an-installed-package-on-demand)) |
+| `install.package_not_installed` | job error (target, `installed_verify`) | The ledger records no package for the install job id, or a delete marked or removed it while the verify ran ([§19.1](#191-verifying-an-installed-package-on-demand)) |
 | `install.package_changed` | job error (target, `delete_installed`) | A snapshot package holds entries its snapshot does not record; the package's own entries were removed, the foreign ones and the record kept ([§19](#19-installed-packages-and-their-deletion)) |
 | `install.scripts_not_allowed`, `install.platform_mismatch`, `install.script_root_refused` | job error (target, copy) | The script opt-in is off (or scripts never run here, natively on Windows); the descriptor's platform is not the target's; the agent runs as uid 0, or `runtime_wsl_user` is refused ([§20.2](#202-the-scripted-install-natively)) |
 | `install.script_failed`, `install.script_timeout`, `install.script_interrupted`, `install.entrypoint_missing`, `install.snapshot_too_large` | job error (target, copy) | The script failed to start, exited non-zero or left a special file; it ran past `install_script_timeout`; the agent crashed while it ran; an entry point is not an executable regular file of the result; more than 200,000 entries |
-| `install.wsl_target_unknown`, `install.wsl_helper_unavailable` | job error (target, WSL copy) | No `install_wsl_roots` entry for the distro; the helper is not usable or gave no answer ([§20.4](#204-wsl-install-targets)) |
+| `install.wsl_target_unknown`, `install.wsl_helper_unavailable` | job error (target, WSL copy; also a WSL `installed_verify`) | No `install_wsl_roots` entry for the distro; the helper is not usable or gave no answer ([§20.4](#204-wsl-install-targets)) |
 | `helper.bad_path`, `helper.bad_args`, `helper.root_refused`, `helper.protocol`, `helper.root_missing`, `helper.cancelled` | job error (target, WSL) | The WSL helper refused a path outside its root, malformed arguments, uid 0, a protocol violation or a missing root, or was cancelled |
 | `archive.descriptor_invalid` | ingest and job error | `op-package.json` is malformed or does not match the archive ([§14](#14-archive-compatibility)) |
+| `archive.platform_conflict` | ingest and job error (gateway) | The descriptor's platform makes the package's key equal to another package's; the package is removed from the storage server ([§7](#7-the-storage-catalog)) |
+| `storage.target_nested` | job error (agent) | A model's directory lies inside, or would contain, another catalogued model's directory on the storage server ([§7](#7-the-storage-catalog)); nothing is written |
+| `storage.variant_requires_version` (400), `storage.invalid_platform` (400) | `uploads` | A model variant without a version; a platform outside the four known ones |
+| `storage.agent_too_old` (409) | `uploads`, `hf/imports`, `extract` | The request has a variant, a model with an explicit version or a binary with a platform, and the storage agent does not declare `storage_versions` (it would store the package at the legacy path); a legacy request is accepted ([ADR-152](../09-architecture-decisions.md#adr-152--packages-carry-version-variant-and-platform-set-fields-add-path-segments-that-never-nest)). On `extract` also a storage agent without `storage_content_store` (the message says so) ([§7.2](#72-compare-and-extract)) |
+| `storage.agent_too_old` | job error (gateway, `storage_extract`) | The storage agent withdrew `storage_content_store` while the extract ran ([§7.2](#72-compare-and-extract)) |
+| `extract.failed`, `extract.files_missing`, `extract.no_space` | job error (storage agent, `storage_extract`) | The extract failed and was undone, the packages unchanged (or, as the message says, the undo failed and the agent completes or undoes the extract at its next start); a package holds only some of the files, or its manifest or the shared package does not match the entry; not enough free space to repack the archives, or free space that cannot be determined (fail closed) ([§7.2](#72-compare-and-extract)) |
+| `extract.result_invalid` | job error (gateway) | An extract's done report does not match the job; a new shared package is failed with it, the packages keep their content ([§7.2](#72-compare-and-extract)) |
+| `github.invalid_request`, `github.host_not_allowed`, `github.not_found`, `github.unauthorized`, `github.rate_limited`, `github.unavailable`, `github.bad_response` | listing result and job error (storage agent, GitHub) | An invalid repository or import field; a request or redirect outside the allowed GitHub hosts, never sent; no such repository, release or asset; an invalid token or no access; GitHub's rate limit (a listing carries `rate_limit_reset`; a download waits instead of failing); GitHub unreachable or a 5xx; an unusable answer or more than 5 redirects ([§11.1](#111-github-releases)) |
+| `github.asset_no_digest`, `github.digest_mismatch`, `github.size_mismatch`, `github.no_space`, `github.io_failed` | job error (storage agent, GitHub import) | The asset has no SHA-256 digest on GitHub (refused before any request); the bytes do not hash to the digest; the body is longer or shorter than the asset's size; the volume is full; staging could not be written ([§11.1](#111-github-releases)) |
+| `storage.github_source_invalid` (400), `storage.github_source_not_found` (404), `storage.github_source_exists` (409) | `github/sources`, `github/listings` | A source or listing request fails validation (the message names the field: a repository that is not `owner/name`, an interval outside 900 to 604800 s, `keep_versions` outside 1 to 50, an unknown mode, a bad tracked entry or one whose guess is not complete, more than 64 sources); an unknown source of the server; a second source for the repository ([§11.1](#111-github-releases)) |
+| `storage.github_listing_expired` (410), `storage.github_listing_not_ready` (409), `storage.github_listing_limit` (429) | `github/listings`, `github/imports` | The listing is unknown or expired; it is pending or failed at import time; too many pending or cached listings ([§11.1](#111-github-releases)) |
+| `storage.github_import_invalid` (400) | `github/imports` | The import fails validation (the message names the field): a tag that is not a release of the listing, no or too many assets, an asset chosen twice, one that is not importable, bad coordinates, two assets of one package key or a bad dependency on an asset of the request ([§11.1](#111-github-releases)) |
+| `storage.agent_too_old` (409) | `github/sources` (create), `github/listings`, `github/imports` | The storage agent does not declare `storage_github` (the message says so); as a job error (gateway, `github_import`) the agent withdrew it before the import was sent ([§11.1](#111-github-releases)) |
+| `storage.invalid_dependency` | job error (gateway, `github_import`) | A shared package the import depends on could not be imported, or no longer is a valid dependency when the import starts ([§11.1](#111-github-releases)) |
+| `github.*` listing codes; `storage.package_exists`, `storage.package_not_found`, `storage.package_busy`, `storage.github_import_invalid`, `storage.invalid_dependency`, `storage.invalid_platform`, `storage.agent_too_old`, `storage.dir_not_configured`, `storage.space_unknown`, `storage.space_insufficient` | a source's `error` (scheduled check) | The source's last check failed: its listing failed (`state` `rate_limited` for `github.rate_limited`, `error` otherwise) or the automatic download was refused (`state` `error`); no job was created ([§11.1](#111-github-releases)) |
+| `storage.retention_blocked` | a source's `error` (state `retention_blocked`) | The source's automatic retention deletes nothing because an AI server that may hold installed packages has an unknown, stale or unsupported installed-package inventory; it clears at the first retention run that finds every inventory fresh, and never replaces a check's `rate_limited` or `error` ([§11.1](#111-github-releases)) |
+| `github.result_mismatch` | job error (gateway, `github_import`) | The done report does not match the asset the job asked for ([§11.1](#111-github-releases)) |
 | `archive.format`, `archive.corrupt`, `archive.symlink`, `archive.special_file`, `archive.unsafe_path`, `archive.duplicate`, `archive.too_many_entries`, `archive.too_large`, `archive.listing_mismatch` | job error (target) | The archive is refused at extraction, or differs from the listing |
 | `copy.package_deleted` | job (`cancelled`) | The package was deleted |
 | `copy.secret_unavailable`, `copy.no_network_path` | job error (gateway) | A derivation failure outlasted the 5-minute grace |
 | `copy.result_invalid` | job error (gateway) | The done report does not match the snapshot |
 | `job.agent_silent`, `job.server_deleted`, `job.snapshot_invalid` | job error (gateway) | No report for 10 minutes; a server is gone; the snapshot is unreadable |
 | `storage.installed_packages_unsupported` (409), `storage.installed_package_not_found` (404), `storage.installed_failed` (500) | installed-package routes | The agent does not declare `runtime_installed_binaries` and `storage_target`; the inventory does not list the package; a store error |
+| `storage.installed_verify_unsupported` (409) | `installed-packages/{installJobId}/verify` | The agent supports installed packages but does not declare `installed_verify` ([§19.1](#191-verifying-an-installed-package-on-demand)) |
 | `transfers.agent_features_pending`, `transfers.copy_derivation_pending` (503, `Retry-After: 1`) | `GET /api/agent/v1/transfers` | The document is held ([§8](#8-the-transfer-document-and-reports)) |
 | `storage.module_disabled` (409) | every storage portal route, the mirror routes, adding the `storage` role | The storage module is switched off, or its switch cannot be read ([§25](#25-the-module-switch)) |
 | `storage.module_in_use` (409) | `PUT /api/system/settings` | Storage cannot be switched off while a storage job is queued or running |
@@ -2162,7 +3364,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-138-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-144-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

@@ -140,6 +140,7 @@ type InstalledPackage struct {
 	Category    string    `json:"category,omitempty"`
 	Name        string    `json:"name"`
 	Version     string    `json:"version,omitempty"`
+	Variant     string    `json:"variant,omitempty"`
 	Digest      string    `json:"digest"`
 	Path        string    `json:"path"`
 	Files       int       `json:"files"`
@@ -158,6 +159,25 @@ type InstalledPackage struct {
 	// Verification is a snapshot package's last verification result; nil
 	// for a package without a snapshot or before its first check.
 	Verification *Verification `json:"verification,omitempty"`
+	// Shared marks a shared package (installed below the install dir's
+	// .shared directory), AsDependency one installed only because a
+	// dependant needed it (removed again with its last dependant);
+	// Dependencies are the shared packages the package depends on, by key
+	// and digest. All are omitted when unset.
+	Shared       bool                  `json:"shared,omitempty"`
+	AsDependency bool                  `json:"as_dependency,omitempty"`
+	Dependencies []InstalledDependency `json:"dependencies,omitempty"`
+}
+
+// InstalledDependency names a shared package an installed package depends
+// on: its key and package digest, in the copy entry's form.
+type InstalledDependency struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // Verification is the last verification result of an installed snapshot

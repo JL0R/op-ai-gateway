@@ -195,6 +195,7 @@ func main() {
 		AllowedLogDirs:    cfg.RuntimeAllowedLogDirs,
 		AllowBinaryDirs:   cfg.RuntimeAllowBinaryDirs,
 		InstalledBinaries: installedBinaryVerifier(cfg, ledger),
+		Dependencies:      dependencyResolver(ledger),
 		WSL: runtimectl.WSLPolicy{
 			Exe:  cfg.RuntimeWSLExe,
 			User: cfg.RuntimeWSLUser,
@@ -432,6 +433,7 @@ func main() {
 			ListenPort:      cfg.StorageListenPort,
 			HFTokenEnv:      cfg.StorageHFTokenEnv,
 			HFEndpoint:      cfg.StorageHFEndpoint,
+			GitHubTokenEnv:  cfg.StorageGitHubTokenEnv,
 			MaxConcurrent:   cfg.StorageMaxConcurrentTransfers,
 			MaxTransferMbps: cfg.StorageMaxTransferMbps,
 			GetCertificate:  getCert,
@@ -516,6 +518,11 @@ func main() {
 			// root: install_wsl_roots requires a non-root user), so the
 			// opt-in alone decides for the WSL targets.
 			WSLAllowScripts: cfg.InstallAllowScripts,
+			// Installs with hard links are the operator's local opt-in
+			// (install_dedup_hardlinks): the installer links the files of
+			// native packages without an install script into a content
+			// store per install dir, so identical files are stored once.
+			DedupHardlinks: cfg.InstallDedupHardlinks,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
@@ -809,6 +816,18 @@ func wslInstallTargets(cfg config.Config) map[string]*install.WSLTarget {
 // call). Nothing the gateway sends reaches this decision (ADR-024).
 func installedBinaryVerifier(cfg config.Config, ledger *install.Ledger) runtimectl.InstalledBinaryVerifier {
 	if !cfg.RuntimeAllowInstalledBinaries || cfg.InstallBinariesDir == "" || ledger == nil {
+		return nil
+	}
+	return ledger
+}
+
+// dependencyResolver is the local policy's Dependencies: the ledger whenever
+// it opened, independent of runtime_allow_installed_binaries (a start of an
+// installed package's file gets its verified shared libraries however the
+// binary was permitted, ADR-154); an untyped nil otherwise, never a typed-nil
+// interface.
+func dependencyResolver(ledger *install.Ledger) runtimectl.DependencyResolver {
+	if ledger == nil {
 		return nil
 	}
 	return ledger

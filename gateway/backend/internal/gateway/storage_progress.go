@@ -15,6 +15,7 @@ import (
 const (
 	maxProgressCurrentFileBytes = 512
 	maxProgressPhaseBytes       = 32
+	maxProgressReasonBytes      = 64
 )
 
 // storageProgressRegistry keeps the newest progress report of each running
@@ -46,6 +47,14 @@ func (r *storageProgressRegistry) Set(_ string, rep portal.AgentTransferJobRepor
 		CurrentFile: clampUTF8(rep.CurrentFile, maxProgressCurrentFileBytes),
 		UpdatedAt:   now,
 	}
+	if rep.Phase == "queued" {
+		// The reason a queued copy waits travels in the report's error code
+		// (never a failure: the phase is not terminal).
+		dto.Reason = clampUTF8(rep.ErrorCode, maxProgressReasonBytes)
+		if dto.Reason == reasonGitHubRateLimited {
+			dto.ResetAt = rateLimitResetOf(rep.ErrorMessage)
+		}
+	}
 	if rate > 0 && total > 0 {
 		var eta int64
 		if remaining := total - done; remaining > 0 {
@@ -59,6 +68,26 @@ func (r *storageProgressRegistry) Set(_ string, rep portal.AgentTransferJobRepor
 		r.entries = map[string]storageProgressEntry{}
 	}
 	r.entries[rep.JobID] = storageProgressEntry{progress: dto, at: now}
+}
+
+// reasonGitHubRateLimited is the reason a GitHub import reports queued with
+// while it waits for GitHub's rate-limit reset.
+const reasonGitHubRateLimited = "github.rate_limited"
+
+// rateLimitResetOf parses the reset time a rate-limit wait names at the end
+// of its message ("... until <RFC 3339 time>", the agent's form); nil when
+// the message names none. Only the parsed time is kept, never the text.
+func rateLimitResetOf(msg string) *time.Time {
+	i := strings.LastIndex(msg, " until ")
+	if i < 0 {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339, msg[i+len(" until "):])
+	if err != nil {
+		return nil
+	}
+	t = t.UTC()
+	return &t
 }
 
 // Get returns the job's newest progress.

@@ -1,0 +1,61 @@
+{
+  "comment": "Shared by github_track_cases_test.go (ParseReleaseAsset, validateGitHubTrackGuesses) and gateway/frontend/src/components/githubSourceRules.test.ts (trackOf): per release asset, the guess the gateway sends and the tracked entry the portal derives from it, or null where the asset cannot be tracked.",
+  "cases": [
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "llama-b13335-bin-win-cuda-12.4-x64.zip",
+      "guess": { "name": "llama", "version": "b13335", "variant": "cuda-12.4", "platform": "windows-x86_64", "shared": false, "complete": true },
+      "track": { "pattern": "llama-{build}-bin-win-cuda-12.4-x64.zip", "name": "llama", "variant": "cuda-12.4", "platform": "windows-x86_64", "shared": false }
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "llama-b13335-bin-ubuntu-x64.zip",
+      "guess": { "name": "llama", "version": "b13335", "variant": "", "platform": "linux-x86_64", "shared": false, "complete": true },
+      "track": { "pattern": "llama-{build}-bin-ubuntu-x64.zip", "name": "llama", "variant": "", "platform": "linux-x86_64", "shared": false }
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "llama-b13335-bin-macos-arm64.tar.gz",
+      "guess": { "name": "llama", "version": "b13335", "variant": "", "platform": "darwin-arm64", "shared": false, "complete": true },
+      "track": { "pattern": "llama-{build}-bin-macos-arm64.tar.gz", "name": "llama", "variant": "", "platform": "darwin-arm64", "shared": false }
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "llama-b13335-bin-win-cpu-arm64.zip",
+      "guess": { "name": "llama", "version": "b13335", "variant": "cpu", "platform": "", "shared": false, "complete": false },
+      "track": null
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "llama-b13335-xcframework.zip",
+      "guess": { "name": "llama", "version": "b13335", "variant": "", "platform": "", "shared": false, "complete": false },
+      "track": null
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "b13335",
+      "asset": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+      "guess": { "name": "cudart-llama", "version": "12.4", "variant": "cuda-12.4", "platform": "windows-x86_64", "shared": true, "complete": true },
+      "track": null
+    },
+    {
+      "repo": "ggml-org/llama.cpp",
+      "tag": "v1",
+      "asset": "llama-b13335-bin-ubuntu-x64.zip",
+      "guess": { "name": "llama", "version": "b13335", "variant": "", "platform": "linux-x86_64", "shared": false, "complete": true },
+      "track": null
+    },
+    {
+      "repo": "leejet/stable-diffusion.cpp",
+      "tag": "master-abc1234",
+      "asset": "sd-master-abc1234-bin-win-cuda12-x64.zip",
+      "guess": { "name": "stable-diffusion.cpp", "version": "master-abc1234", "variant": "", "platform": "", "shared": false, "complete": false },
+      "track": null
+    }
+  ]
+}

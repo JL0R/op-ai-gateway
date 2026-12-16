@@ -36,6 +36,7 @@ type API interface {
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
+	NoteInstalledPackagesReported(string, time.Time)
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error
@@ -49,17 +50,30 @@ type API interface {
 	StorageVisibleServerIDs(context.Context, auth.Token) (map[string]bool, error)
 	StorageCatalog(context.Context, auth.Token, string) (StorageCatalogDTO, error)
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	SetStoragePackageDependencies(context.Context, auth.Token, string, string, []string) (StoragePackageDTO, error)
+	SetStoragePackageExcluded(context.Context, auth.Token, string, string, bool) (StoragePackageDTO, error)
+	CompareStoragePackages(context.Context, auth.Token, string, []string) (StorageCompareDTO, error)
+	ExtractToSharedPackage(context.Context, auth.Token, string, ExtractRequest) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	CancelStorageJob(context.Context, auth.Token, string) error
 	InstalledPackages(context.Context, auth.Token, string) (InstalledPackagesDTO, error)
 	DeleteInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	VerifyInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
 	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)
 	NoteUploadChunk(string, time.Time)
 	RequestHFListing(context.Context, auth.Token, string, HFListingRequest) (HFListingDTO, error)
 	HFListing(context.Context, auth.Token, string, string) (HFListingDTO, error)
 	CreateHFImport(context.Context, auth.Token, string, CreateHFImportRequest) (StorageJobDTO, error)
+	GitHubSources(context.Context, auth.Token, string) ([]GitHubSourceDTO, error)
+	CreateGitHubSource(context.Context, auth.Token, string, GitHubSourceRequest) (GitHubSourceDTO, error)
+	UpdateGitHubSource(context.Context, auth.Token, string, string, GitHubSourceRequest) (GitHubSourceDTO, error)
+	DeleteGitHubSource(context.Context, auth.Token, string, string) error
+	RequestGitHubListing(context.Context, auth.Token, string, GitHubListingRequest) (GitHubListingDTO, error)
+	GitHubListing(context.Context, auth.Token, string, string) (GitHubListingDTO, error)
+	CreateGitHubImport(context.Context, auth.Token, string, GitHubImportRequest) ([]StorageJobDTO, error)
+	RunGitHubSourceChecks(context.Context, time.Time) error
 	CopyTargets(context.Context, auth.Token, string, string) ([]CopyTargetDTO, error)
 	CreateCopyJobs(context.Context, auth.Token, string, string, CreateCopyJobsRequest) ([]CopyJobResultDTO, error)
 	MirrorTypes(context.Context, auth.Token) ([]MirrorTypeDTO, error)

@@ -45,6 +45,11 @@ const (
 	// only for a target that declares runtime_installed_binaries.
 	CopyReasonAlreadyPresent = "copy.already_present"
 	CopyReasonCollision      = "copy.collision"
+	// CopyReasonInstalledEarlier: the target holds this very catalog package
+	// as an earlier content of it (the package's files were replaced since,
+	// e.g. by an extract into a shared package). Nothing is copied over it and
+	// it is no collision.
+	CopyReasonInstalledEarlier = "copy.installed_earlier"
 	// CopyReasonPlatformMismatch: the package's platform is not the
 	// target's (a legacy binary without a platform is offered to native
 	// targets only, with a warning). CopyReasonHelperUnavailable: a WSL
@@ -57,6 +62,16 @@ const (
 	CopyReasonHelperUnavailable  = "copy.helper_unavailable"
 	CopyReasonScriptsUnsupported = "copy.scripts_unsupported"
 	CopyReasonScriptsNotAllowed  = "copy.scripts_not_allowed"
+	// CopyReasonAgentTooOld: a package with a variant, a versioned model or a
+	// binary whose platform is not from a descriptor, for an agent that does
+	// not declare storage_versions (needsStorageVersions).
+	CopyReasonAgentTooOld = "copy.agent_too_old"
+	// CopyReasonDependenciesUnsupported: a shared package, or a package with
+	// dependencies, onto a WSL target (shared packages are native only).
+	// CopyReasonDependencyFailed: the copy job of a dependency failed or was
+	// cancelled, so the dependant's job fails with it.
+	CopyReasonDependenciesUnsupported = "copy.dependencies_unsupported"
+	CopyReasonDependencyFailed        = "copy.dependency_failed"
 	// copyResultServerNotFound is the result code of a target the caller may
 	// not copy onto (or that does not exist or has no ai role).
 	copyResultServerNotFound = "server.not_found"
@@ -161,7 +176,10 @@ func loopbackHost(host string) bool {
 // the target's package platform, and PlatformWarning marks a legacy binary
 // (no platform) offered natively. DistroStopped marks a WSL target whose
 // distro is stopped while its helper was ok when it last ran: a copy there
-// starts the distro.
+// starts the distro. Keep marks an eligible copy of a shared package the
+// target holds, or is installing, only as a dependency (same key and
+// digest): the copy transfers nothing new and keeps the package installed
+// after its last dependant is gone (copyVerdict).
 type CopyTargetDTO struct {
 	ServerID        string `json:"server_id"`
 	Name            string `json:"name"`
@@ -175,6 +193,7 @@ type CopyTargetDTO struct {
 	FreeBytes       int64  `json:"free_bytes,omitempty"`
 	RequiredBytes   int64  `json:"required_bytes,omitempty"`
 	DistroStopped   bool   `json:"distro_stopped,omitempty"`
+	Keep            bool   `json:"keep,omitempty"`
 }
 
 // CopyTargetRef names one copy target: an AI server and native (also when
@@ -241,8 +260,8 @@ func wslHelperUsable(row InstallTarget) bool {
 // role: the declared features and the stored install capabilities (zero when
 // none were reported or they cannot be read).
 type copyTargetView struct {
-	declared, scripts, wsl bool
-	caps                   InstallCaps
+	declared, scripts, wsl, versions, shared bool
+	caps                                     InstallCaps
 }
 
 // copyTargetView reads dst's features and install capabilities. A read error
@@ -253,6 +272,8 @@ func (s *Service) copyTargetView(ctx context.Context, dst routing.AIServer) copy
 		v.declared = f.Has(dst.ID, AgentFeatureStorageTarget)
 		v.scripts = f.Has(dst.ID, AgentFeatureInstallScripts)
 		v.wsl = f.Has(dst.ID, AgentFeatureInstallWSLTargets)
+		v.versions = f.Has(dst.ID, AgentFeatureStorageVersions)
+		v.shared = f.Has(dst.ID, AgentFeatureSharedPackages)
 	}
 	caps, ok, err := s.routes.TransferCapabilities(ctx, dst.ID)
 	if err != nil {
@@ -437,18 +458,26 @@ func (s *Service) copyVerdict(ctx context.Context, src, dst routing.AIServer, vi
 	// Authorization came first (the caller), then the configuration above; the
 	// installed inventory is judged before a running copy, the network path and
 	// the space, since none of those can make a present package copyable.
-	if reason, err := s.installedCopyVerdict(ctx, dst, target, pkg.StoragePackage); err != nil {
+	reason, keep, err := s.installedCopyVerdict(ctx, dst, target, pkg.StoragePackage)
+	if err != nil {
 		return CopyTargetDTO{}, err
 	} else if reason != "" {
 		return refuse(reason)
 	}
-	if hasActiveCopy(active, pkg.ID, dst.ID, target) {
+	blocking, depJobs := activeCopies(active, pkg.ID, dst.ID, target)
+	if blocking {
 		return refuse(CopyReasonAlreadyRunning)
 	}
+	keep = keep || len(depJobs) > 0
 	if _, err := s.copyNetworkPath(ctx, src, dst); errors.Is(err, errCopyNoNetworkPath) {
 		return refuse(CopyReasonNoNetworkPath)
 	} else if err != nil {
 		return CopyTargetDTO{}, err
+	}
+	if keep {
+		// Nothing new lands on the target: no space is needed.
+		dto.Eligible, dto.Keep = true, true
+		return dto, nil
 	}
 	dto.RequiredBytes = copyRequiredBytes(pkg.StoragePackage)
 	return s.copyTargetSpaceVerdict(ctx, dto, dst.ID, target, row, dirKind)
@@ -510,16 +539,15 @@ func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg copyPackage,
 	if !native && !wslHelperUsable(row) {
 		return CopyReasonHelperUnavailable
 	}
+	if reason := featureVerdict(view, native, pkg); reason != "" {
+		return reason
+	}
 	if pkg.Kind != routing.StorageKindBinary {
 		return ""
 	}
 	d := pkg.desc
 	if d == nil {
-		if !native {
-			return CopyReasonPlatformMismatch
-		}
-		dto.PlatformWarning = true
-		return ""
+		return noDescriptorPlatformVerdict(native, row, pkg, dto)
 	}
 	scripted := d.InstallScript != ""
 	if scripted && !view.scripts {
@@ -537,14 +565,85 @@ func copyPackageVerdict(view copyTargetView, row InstallTarget, pkg copyPackage,
 	return ""
 }
 
-// hasActiveCopy reports whether a queued or running copy of packageID onto
-// target of targetID exists: a copy natively and one into a WSL distro of the
+// featureVerdict judges whether the target's agent can take pkg at all: a
+// shared package or a dependant goes natively only and needs
+// storage_shared_packages; a package at a path only storage_versions can
+// represent needs that feature. It returns the reason code, "" when the agent
+// can.
+func featureVerdict(view copyTargetView, native bool, pkg copyPackage) string {
+	if needsSharedPackages(pkg.StoragePackage) {
+		if !native {
+			return CopyReasonDependenciesUnsupported
+		}
+		if !view.shared {
+			return CopyReasonAgentTooOld
+		}
+	}
+	if needsStorageVersions(pkg.StoragePackage, pkg.desc) && !view.versions {
+		return CopyReasonAgentTooOld
+	}
+	return ""
+}
+
+// noDescriptorPlatformVerdict judges a binary without a descriptor. It never
+// goes to a WSL target (only a package with a descriptor can). Natively a
+// package without a platform is offered with dto.PlatformWarning; one with a
+// platform needs the target's, except that a target reporting none gets it
+// with the warning.
+func noDescriptorPlatformVerdict(native bool, row InstallTarget, pkg copyPackage, dto *CopyTargetDTO) string {
+	if !native {
+		return CopyReasonPlatformMismatch
+	}
+	if pkg.Platform != "" && row.Platform != "" {
+		if pkg.Platform != row.Platform {
+			return CopyReasonPlatformMismatch
+		}
+		return ""
+	}
+	dto.PlatformWarning = true
+	return ""
+}
+
+// needsStorageVersions reports whether pkg lands at a path an agent without
+// storage_versions cannot represent or check: a non-empty variant, a model
+// with a non-empty version, or a binary whose platform did not come from a
+// descriptor (desc is its parsed descriptor, nil for none).
+func needsStorageVersions(pkg routing.StoragePackage, desc *storageDescriptor) bool {
+	switch {
+	case pkg.Variant != "":
+		return true
+	case pkg.Kind == routing.StorageKindModel:
+		return pkg.Version != ""
+	}
+	return pkg.Platform != "" && (desc == nil || desc.Platform == "")
+}
+
+// needsSharedPackages reports whether pkg is a shared package or depends on
+// one: only an agent declaring storage_shared_packages installs it.
+func needsSharedPackages(pkg routing.StoragePackage) bool {
+	return pkg.Shared || len(pkg.Deps) > 0
+}
+
+// activeCopies sorts the queued and running copies of packageID onto target
+// of targetID: blocking is whether one of them is an explicit copy (or one
+// whose snapshot does not read: fail closed), depJobs the ids of the others,
+// copies the gateway created only for a dependant (as_dependency). An
+// explicit copy while only dependency copies run is a keep copy ordered after
+// them (copyVerdict). A copy natively and one into a WSL distro of the
 // same server are independent.
-func hasActiveCopy(active []routing.StorageJob, packageID, targetID, target string) bool {
-	return slices.ContainsFunc(active, func(j routing.StorageJob) bool {
-		return j.Kind == routing.StorageJobCopy && j.PackageID == packageID && j.TargetServerID == targetID &&
-			routing.StorageJobInstallTarget(j.InstallTarget) == target
-	})
+func activeCopies(active []routing.StorageJob, packageID, targetID, target string) (blocking bool, depJobs []string) {
+	for _, j := range active {
+		if j.Kind != routing.StorageJobCopy || j.PackageID != packageID || j.TargetServerID != targetID ||
+			routing.StorageJobInstallTarget(j.InstallTarget) != target {
+			continue
+		}
+		if snap, ok := parseStorageSnapshot(j); ok && snap.AsDependency {
+			depJobs = append(depJobs, j.ID)
+			continue
+		}
+		blocking = true
+	}
+	return blocking, depJobs
 }
 
 // normalizeCopyTargets validates and deduplicates the requested targets,
@@ -584,6 +683,9 @@ func normalizeCopyTargets(req CreateCopyJobsRequest) ([]CopyTargetRef, error) {
 func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 	snap := storageDeleteSnapshot(pkg)
 	snap.PreviousState = ""
+	snap.Shared = pkg.Shared
+	snap.NeedsSharedPackages = needsSharedPackages(pkg)
+	snap.Dependencies = slices.Clone(pkg.Deps)
 	if pkg.Kind == routing.StorageKindBinary {
 		desc, descOK := copyDescriptorOf(pkg)
 		if !copyManifestUsable(pkg) || !descOK {
@@ -592,7 +694,10 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 		snap.Entries = json.RawMessage(pkg.EntriesJSON)
 		snap.UnpackedBytes = pkg.UnpackedBytes
 		snap.InstallScript = desc != nil && desc.InstallScript != ""
+		snap.NeedsStorageVersions = needsStorageVersions(pkg, desc)
+		return snap, nil
 	}
+	snap.NeedsStorageVersions = needsStorageVersions(pkg, nil)
 	return snap, nil
 }
 
@@ -606,7 +711,8 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 // every other target gets a queued copy job recording the initiating user,
 // the package snapshot, the byte total and a fresh sealed secret. The
 // storage policy pass (a hook Task 8 fills) and the release of queued jobs
-// of the source and every target follow.
+// of the source and every target follow. A package an extract works on is
+// ErrStoragePackageBusy for the whole request.
 func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, storageID, packageID string, req CreateCopyJobsRequest) ([]CopyJobResultDTO, error) {
 	refs, err := normalizeCopyTargets(req)
 	if err != nil {
@@ -616,18 +722,24 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 	if err != nil {
 		return nil, err
 	}
+	deps, err := s.copyDependencies(ctx, pkg)
+	if err != nil {
+		return nil, err
+	}
 	active, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if extractingPackage(active, pkg.ID) {
+		// An extract is changing the package's files.
+		return nil, ErrStoragePackageBusy
+	}
 	results := make([]CopyJobResultDTO, 0, len(refs))
 	var created []routing.StorageJob
 	for _, ref := range refs {
-		res, job := s.copyTargetResult(ctx, principal, src, pkg, ref, active)
-		if job != nil {
-			created = append(created, *job)
-			active = append(active, *job)
-		}
+		res, jobs := s.copyTargetResult(ctx, principal, src, pkg, deps, ref, active)
+		created = append(created, jobs...)
+		active = append(active, jobs...)
 		results = append(results, res)
 	}
 	if len(created) == 0 {
@@ -642,7 +754,7 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 // copyTargetResult is the outcome for one target of CreateCopyJobs: the result
 // row and, when a job was queued, that job. A store error fails only this
 // target: the ones already queued keep their jobs and are released.
-func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, src routing.AIServer, pkg copyPackage, ref CopyTargetRef, active []routing.StorageJob) (CopyJobResultDTO, *routing.StorageJob) {
+func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, src routing.AIServer, pkg copyPackage, deps []copyPackage, ref CopyTargetRef, active []routing.StorageJob) (CopyJobResultDTO, []routing.StorageJob) {
 	res := CopyJobResultDTO{TargetServerID: ref.ServerID, Target: ref.Target}
 	fail := func(err error) {
 		slog.Warn("storage copy: target failed", "server_id", ref.ServerID, "err", err)
@@ -657,7 +769,8 @@ func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, sr
 		fail(err)
 		return res, nil
 	}
-	verdict, err := s.copyVerdict(ctx, src, dst, s.copyTargetView(ctx, dst), ref.Target, pkg, active)
+	view := s.copyTargetView(ctx, dst)
+	verdict, err := s.copyVerdict(ctx, src, dst, view, ref.Target, pkg, active)
 	switch {
 	case err != nil:
 		fail(err)
@@ -666,18 +779,233 @@ func (s *Service) copyTargetResult(ctx context.Context, principal auth.Token, sr
 		res.ErrorCode = verdict.Reason
 		return res, nil
 	}
-	job, code, err := s.insertCopyJob(ctx, principal, src, dst, ref.Target, pkg.StoragePackage)
+	links, depJobs, code, err := s.dependencyJobs(ctx, depRoute{principal, src, dst, view, ref.Target}, deps, active)
+	if err != nil || code != "" {
+		// The dependency jobs queued so far are kept and released.
+		s.copyFailure(&res, code, err, fail)
+		return res, depJobs
+	}
+	job, code, err := s.insertCopyJob(ctx, principal, src, dst, ref.Target, pkg.StoragePackage, links)
+	if err != nil || code != "" {
+		s.copyFailure(&res, code, err, fail)
+		return res, depJobs
+	}
+	return res, append(depJobs, job)
+}
+
+// copyFailure records on res why a target got no job: the reason code, a
+// package that is not ready any more, or (a store error) the generic failure.
+func (s *Service) copyFailure(res *CopyJobResultDTO, code string, err error, fail func(error)) {
 	switch {
 	case errors.Is(err, ErrStoragePackageNotReady):
 		res.ErrorCode = ErrStoragePackageNotReady.Error()
+	case errors.Is(err, ErrStoragePackageBusy):
+		res.ErrorCode = ErrStoragePackageBusy.Error()
 	case err != nil:
 		fail(err)
-	case code != "":
-		res.ErrorCode = code
 	default:
-		return res, &job
+		res.ErrorCode = code
 	}
-	return res, nil
+}
+
+// copyLinks are the dependencies of a copy job: the shared package ids it
+// depends on and the jobs onto the same target that install the missing ones.
+// asDependency marks the job itself as a dependency job (dependencyJobs): its
+// snapshot and agent entry carry as_dependency.
+type copyLinks struct {
+	ids          []string
+	jobs         []string
+	refs         []AgentDependencyRef
+	asDependency bool
+}
+
+// dependencyRef is the agent-facing reference to a shared package: its key and
+// digest.
+func dependencyRef(p routing.StoragePackage) AgentDependencyRef {
+	return AgentDependencyRef{
+		Kind: p.Kind, Category: p.Category, Name: p.Name, Version: p.Version, Variant: p.Variant,
+		Digest: catalogPackageDigest(p.Files),
+	}
+}
+
+// copyDependencies loads the shared packages pkg depends on, each of which
+// must still be a usable ready package of the same server
+// (ErrStoragePackageNotReady otherwise).
+func (s *Service) copyDependencies(ctx context.Context, pkg copyPackage) ([]copyPackage, error) {
+	out := make([]copyPackage, 0, len(pkg.Deps))
+	for _, id := range pkg.Deps {
+		dep, err := s.routes.StoragePackage(ctx, id)
+		if errors.Is(err, routing.ErrStoragePackageNotFound) {
+			return nil, ErrStoragePackageNotReady
+		}
+		if err != nil {
+			return nil, err
+		}
+		desc, descOK := copyDescriptorOf(dep)
+		if dep.ServerID != pkg.ServerID || dep.State != routing.StoragePackageReady || !copyManifestUsable(dep) || !descOK {
+			return nil, ErrStoragePackageNotReady
+		}
+		out = append(out, copyPackage{StoragePackage: dep, desc: desc})
+	}
+	return out, nil
+}
+
+// depRoute is where dependencyJobs copies to: who asks, the source and target
+// servers, the target's view and the target location.
+type depRoute struct {
+	principal auth.Token
+	src, dst  routing.AIServer
+	view      copyTargetView
+	target    string
+}
+
+// dependencyJobs makes sure every dependency is on its way to the target: one
+// already installed there (same key and digest) needs nothing, one being
+// copied is waited for, any other gets a copy job of its own, marked
+// as_dependency (the agent removes such a shared package again with its last
+// dependant). It returns the links for the dependant's job and the jobs it
+// created (also when it stops early). A dependency the target cannot take
+// refuses the dependant with that dependency's reason code.
+func (s *Service) dependencyJobs(ctx context.Context, rt depRoute, deps []copyPackage, active []routing.StorageJob) (copyLinks, []routing.StorageJob, string, error) {
+	var links copyLinks
+	var created []routing.StorageJob
+	for _, dep := range deps {
+		links.ids = append(links.ids, dep.ID)
+		links.refs = append(links.refs, dependencyRef(dep.StoragePackage))
+		link, err := s.linkDependency(ctx, rt, dep, active)
+		if link.created {
+			created = append(created, link.job)
+		}
+		if link.jobID != "" {
+			links.jobs = append(links.jobs, link.jobID)
+		}
+		if err != nil || link.code != "" {
+			return links, created, link.code, err
+		}
+	}
+	return links, created, "", nil
+}
+
+// dependencyLink is what linkDependency did for one dependency: the job the
+// dependant waits for (jobID, "" for none), the job it created (created), or
+// the reason code that refuses the dependant.
+type dependencyLink struct {
+	job     routing.StorageJob
+	created bool
+	jobID   string
+	code    string
+}
+
+// linkDependency is dependencyJobs' step for one dependency. A shared package
+// the target holds only as a dependency (verdict Keep) counts as absent while
+// a delete of one of its dependants is active there: the agent removes it
+// with its last dependant, so the dependant gets a copy job for it (which
+// the agent reports done at once when the package is still installed).
+func (s *Service) linkDependency(ctx context.Context, rt depRoute, dep copyPackage, active []routing.StorageJob) (dependencyLink, error) {
+	principal, src, dst, view, target := rt.principal, rt.src, rt.dst, rt.view, rt.target
+	verdict, err := s.copyVerdict(ctx, src, dst, view, target, dep, active)
+	if err != nil {
+		return dependencyLink{}, err
+	}
+	switch {
+	case verdict.Reason == CopyReasonAlreadyPresent:
+		return dependencyLink{}, nil
+	case verdict.Reason == CopyReasonAlreadyRunning || verdict.Keep:
+		// Being copied: wait for that copy. Installed only as a dependency:
+		// nothing to wait for, unless a dependant delete may remove it.
+		if j, ok := activeCopyJob(active, dep.ID, dst.ID, target); ok {
+			return dependencyLink{jobID: j.ID}, nil
+		}
+		leaving, err := s.dependantDeleteActive(ctx, dst.ID, target, dep.StoragePackage, active)
+		if err != nil || !leaving || !verdict.Keep {
+			return dependencyLink{}, err
+		}
+	case !verdict.Eligible:
+		return dependencyLink{code: verdict.Reason}, nil
+	}
+	job, code, err := s.insertCopyJob(ctx, principal, src, dst, target, dep.StoragePackage, copyLinks{asDependency: true})
+	if code == CopyReasonAlreadyRunning && err == nil {
+		// Another request queued the dependency since the verdict: wait for
+		// that job like for one seen before.
+		id, found, rerr := s.activeCopyJobID(ctx, dep.ID, dst.ID, target)
+		if rerr != nil || !found {
+			return dependencyLink{code: code}, rerr
+		}
+		return dependencyLink{jobID: id}, nil
+	}
+	if err != nil || code != "" {
+		return dependencyLink{code: code}, err
+	}
+	return dependencyLink{job: job, created: true, jobID: job.ID}, nil
+}
+
+// dependantDeleteActive reports whether an active delete_installed job on
+// dstID removes an installed package on target that depends on dep (same key
+// and digest): the agent may then remove dep, installed only as a
+// dependency, with that delete.
+func (s *Service) dependantDeleteActive(ctx context.Context, dstID, target string, dep routing.StoragePackage, active []routing.StorageJob) (bool, error) {
+	deleting := activeInstalledDeletes(active, dstID)
+	if len(deleting) == 0 {
+		return false, nil
+	}
+	rows, err := s.routes.InstalledPackages(ctx, dstID)
+	if err != nil {
+		return false, err
+	}
+	ref := dependencyRef(dep)
+	for _, r := range rows {
+		if _, ok := deleting[r.InstallJobID]; ok && routing.StorageJobInstallTarget(r.Target) == target &&
+			slices.ContainsFunc(r.Dependencies, func(d routing.InstalledDependency) bool { return sameDependencyRef(d, ref) }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// activeInstalledDeletes is the set of install job ids an active
+// delete_installed job on serverID removes.
+func activeInstalledDeletes(active []routing.StorageJob, serverID string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, j := range active {
+		if j.Kind != routing.StorageJobInstalledDelete || j.TargetServerID != serverID {
+			continue
+		}
+		if id := installedJobIDOf(j); id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	return out
+}
+
+// sameDependencyRef reports whether the installed dependency d is ref: the
+// same key and digest.
+func sameDependencyRef(d routing.InstalledDependency, ref AgentDependencyRef) bool {
+	return d.Kind == ref.Kind && d.Category == ref.Category && d.Name == ref.Name &&
+		d.Version == ref.Version && d.Variant == ref.Variant && d.Digest == ref.Digest
+}
+
+// activeCopyJobID re-reads the active jobs and finds the id of the copy of
+// packageID onto target of targetID.
+func (s *Service) activeCopyJobID(ctx context.Context, packageID, targetID, target string) (string, bool, error) {
+	active, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	j, ok := activeCopyJob(active, packageID, targetID, target)
+	return j.ID, ok, nil
+}
+
+// activeCopyJob finds the queued or running copy of packageID onto target of
+// targetID.
+func activeCopyJob(active []routing.StorageJob, packageID, targetID, target string) (routing.StorageJob, bool) {
+	i := slices.IndexFunc(active, func(j routing.StorageJob) bool {
+		return j.Kind == routing.StorageJobCopy && j.PackageID == packageID && j.TargetServerID == targetID &&
+			routing.StorageJobInstallTarget(j.InstallTarget) == target
+	})
+	if i < 0 {
+		return routing.StorageJob{}, false
+	}
+	return active[i], true
 }
 
 // releaseCopyJobs releases the queued jobs of the source and of every target
@@ -706,6 +1034,9 @@ func (s *Service) attachCopyJobs(ctx context.Context, results []CopyJobResultDTO
 		byTarget[CopyTargetRef{ServerID: j.TargetServerID, Target: routing.StorageJobInstallTarget(j.InstallTarget)}] = j
 	}
 	for i := range results {
+		if results[i].ErrorCode != "" {
+			continue // a refused target keeps no job (its dependency jobs are not its result)
+		}
 		if j, ok := byTarget[CopyTargetRef{ServerID: results[i].TargetServerID, Target: results[i].Target}]; ok {
 			dto := s.storageJobDTOs(ctx, []routing.StorageJob{j})[0]
 			results[i].Job = &dto
@@ -726,8 +1057,9 @@ func copyTargetIDs(jobs []routing.StorageJob) []string {
 // ready cannot start deleting before its job exists (the job is always
 // written first). A
 // concurrent copy to the same (server, target) answers copy.already_running; a
-// package that changed meanwhile answers ErrStoragePackageNotReady.
-func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, dst routing.AIServer, target string, pkg routing.StoragePackage) (routing.StorageJob, string, error) {
+// package that changed meanwhile answers ErrStoragePackageNotReady, one an
+// extract works on ErrStoragePackageBusy.
+func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, dst routing.AIServer, target string, pkg routing.StoragePackage, links copyLinks) (routing.StorageJob, string, error) {
 	secret, err := compactRandomHexWithError(storageUploadSecretBytes)
 	if err != nil {
 		return routing.StorageJob{}, "", err
@@ -742,20 +1074,32 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
-	if cur.State != routing.StoragePackageReady {
+	if cur.State != routing.StoragePackageReady || !slices.Equal(cur.Deps, links.ids) {
+		// Not ready, or its dependencies changed since the request was judged.
 		return routing.StorageJob{}, "", ErrStoragePackageNotReady
 	}
 	active, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
-	if hasActiveCopy(active, cur.ID, dst.ID, target) {
+	if extractingPackage(active, cur.ID) {
+		// An extract is changing the package's files: the copy's snapshot
+		// would not match what the source serves.
+		return routing.StorageJob{}, "", ErrStoragePackageBusy
+	}
+	blocking, depJobs := activeCopies(active, cur.ID, dst.ID, target)
+	if blocking || (links.asDependency && len(depJobs) > 0) {
 		return routing.StorageJob{}, CopyReasonAlreadyRunning, nil
 	}
 	snap, err := copySnapshot(cur)
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
+	// An explicit copy of a package whose dependency copy onto the same
+	// target is still active waits for it (it then only keeps the package).
+	snap.DependencyJobs = append(slices.Clone(links.jobs), depJobs...)
+	snap.DependencyRefs = slices.Clone(links.refs)
+	snap.AsDependency = links.asDependency
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return routing.StorageJob{}, "", err
@@ -793,6 +1137,29 @@ type copyDelivery struct {
 	expires time.Time
 }
 
+// withdrawnFeatureVerdict refuses a copy whose target agent no longer
+// declares a feature the job needs (its install target, snapshot and the
+// immutable flags snap carries). It returns the code and message, "" when
+// every needed feature is still declared.
+func (s *Service) withdrawnFeatureVerdict(dstID string, job routing.StorageJob, snap StorageJobSnapshot) (code, msg string) {
+	switch {
+	case routing.StorageJobInstallTarget(job.InstallTarget) != routing.StorageInstallTargetNative && s.featureWithdrawn(dstID, AgentFeatureInstallWSLTargets):
+		// Never name a WSL target to an agent that does not declare it.
+		return CopyReasonTargetNotConfigured, "the target agent no longer installs into WSL distros"
+	case snap.InstallScript && s.featureWithdrawn(dstID, AgentFeatureInstallScripts):
+		// An agent without install_scripts would install the archive and
+		// never run its script.
+		return CopyReasonScriptsUnsupported, "the target agent no longer runs install scripts"
+	case snap.NeedsSharedPackages && s.featureWithdrawn(dstID, AgentFeatureSharedPackages):
+		return CopyReasonAgentTooOld, "the target agent no longer installs shared packages"
+	case snap.NeedsStorageVersions && s.featureWithdrawn(dstID, AgentFeatureStorageVersions):
+		// An older agent would put the package at a path it cannot
+		// represent.
+		return CopyReasonAgentTooOld, "the target agent no longer stores versioned packages"
+	}
+	return "", ""
+}
+
 // deriveCopy builds job's delivery. code is non-empty (with a message) when
 // the job can never be delivered as it stands: a server is gone, the snapshot
 // or the secret is unreadable, there is no network path any more, it has no
@@ -806,7 +1173,7 @@ type copyDelivery struct {
 func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d copyDelivery, code, msg string, sourceSide bool, err error) {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return d, StorageErrSnapshotInvalid, "the job's package snapshot is unreadable", false, nil
+		return d, StorageErrSnapshotInvalid, msgSnapshotUnreadable, false, nil
 	}
 	if job.ExpiresAt == nil {
 		return d, CopyErrGrantExpired, "the copy has no expiry", false, nil
@@ -818,14 +1185,8 @@ func (s *Service) deriveCopy(ctx context.Context, job routing.StorageJob) (d cop
 	if err != nil {
 		return d, "", "", false, err
 	}
-	if routing.StorageJobInstallTarget(job.InstallTarget) != routing.StorageInstallTargetNative && s.featureWithdrawn(dst.ID, AgentFeatureInstallWSLTargets) {
-		// Never name a WSL target to an agent that does not declare it.
-		return d, CopyReasonTargetNotConfigured, "the target agent no longer installs into WSL distros", false, nil
-	}
-	if snap.InstallScript && s.featureWithdrawn(dst.ID, AgentFeatureInstallScripts) {
-		// An agent without install_scripts would install the archive and
-		// never run its script.
-		return d, CopyReasonScriptsUnsupported, "the target agent no longer runs install scripts", false, nil
+	if code, msg := s.withdrawnFeatureVerdict(dst.ID, job, snap); code != "" {
+		return d, code, msg, false, nil
 	}
 	src, err := s.routes.AIServerByID(ctx, job.SourceServerID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -891,7 +1252,8 @@ func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 	e := AgentCopyJobDTO{
 		JobID: job.ID, Package: spec, Entries: d.snap.Entries, UnpackedBytes: d.snap.UnpackedBytes,
 		Source: AgentSourceEndpointDTO{Host: d.path.Host, Port: d.path.Port, TLS: d.path.TLS, ServerName: d.path.ServerName},
-		Secret: d.secret, ExpiresAt: d.expires,
+		Secret: d.secret, ExpiresAt: d.expires, Dependencies: slices.Clone(d.snap.DependencyRefs),
+		AsDependency: d.snap.AsDependency,
 	}
 	if t := routing.StorageJobInstallTarget(job.InstallTarget); t != routing.StorageInstallTargetNative {
 		e.Target = t
@@ -1071,7 +1433,8 @@ func (s *Service) pruneCopyDerivations(active []routing.StorageJob) {
 	}
 }
 
-// targetSection is what a copy target has to pull: its running copies. A copy
+// targetSection is what a copy target has to pull: its running copies (and
+// its running installed-package deletes and verifies). A copy
 // that cannot be derived is omitted (the sweeper fails it), unless its
 // derivation is held (held: the whole document must not be served) or it is
 // past its pull (deriveCopyGraced keeps it).
@@ -1081,7 +1444,7 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 	if err != nil {
 		return nil, false, err
 	}
-	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}, Deletes: installedDeletes(jobs, serverID)}
+	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}, Deletes: installedDeletes(jobs, serverID), Verifies: installedVerifies(jobs, serverID)}
 	for _, job := range jobs {
 		if job.Kind != routing.StorageJobCopy || job.State != routing.StorageJobRunning || job.TargetServerID != serverID {
 			continue
@@ -1110,7 +1473,7 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
-		return "the job's package snapshot is unreadable"
+		return msgSnapshotUnreadable
 	}
 	if res == nil {
 		return "the target reported no result"
@@ -1145,12 +1508,7 @@ func copyWantedFiles(snap StorageJobSnapshot) (map[string]copyWantedFile, string
 		}
 		return wanted, ""
 	}
-	var entries []struct {
-		Path   string `json:"path"`
-		Size   int64  `json:"size"`
-		SHA256 string `json:"sha256"`
-		Dir    bool   `json:"dir"`
-	}
+	var entries []storageArchiveEntry
 	if json.Unmarshal(snap.Entries, &entries) != nil {
 		return nil, "the job's archive manifest is unreadable"
 	}

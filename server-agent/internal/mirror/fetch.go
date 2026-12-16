@@ -36,8 +36,9 @@ const maxRedirects = 5
 
 // credentialEnvRE is the only namespace a source credential may be read
 // from. The gateway names the variable, so without it a gateway admin could
-// make the agent send its own secrets (OP_AGENT_*) or the variable
-// storage_hf_token_env names to a host of the admin's choosing. The gateway
+// make the agent send its own secrets (OP_AGENT_*) or the variables
+// storage_hf_token_env and storage_github_token_env name to a host of the
+// admin's choosing. The gateway
 // refuses other names as well; this check does not rely on it.
 var credentialEnvRE = regexp.MustCompile(`^OP_MIRROR_CRED_[A-Za-z0-9_]+$`)
 

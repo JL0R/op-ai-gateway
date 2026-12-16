@@ -268,7 +268,7 @@ func TestHFListRefusesForeignNextPage(t *testing.T) {
 	}
 	c := newHFClient(st.srv.URL, "")
 	_, _, _, err := c.List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFBadResponse {
 		t.Fatalf("err %v", err)
 	}
@@ -289,7 +289,7 @@ func TestHFListMapsStatuses(t *testing.T) {
 			return true
 		}
 		_, _, _, err := newHFClient(st.srv.URL, "").List(context.Background(), stubRepo, "main")
-		var he *hfError
+		var he *fetchError
 		if !errors.As(err, &he) || he.code != code {
 			t.Errorf("HTTP %d: %v, want %s", status, err, code)
 		}
@@ -308,7 +308,7 @@ func TestHFListBoundsPageSize(t *testing.T) {
 		return false
 	}
 	_, _, _, err := newHFClient(st.srv.URL, "").List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFBadResponse {
 		t.Fatalf("err %v", err)
 	}
@@ -332,7 +332,7 @@ func TestHFInvalidRepoRefused(t *testing.T) {
 	}
 	for _, tc := range cases {
 		_, _, _, err := c.List(context.Background(), tc.repo, tc.rev)
-		var he *hfError
+		var he *fetchError
 		if !errors.As(err, &he) || he.code != errHFInvalidRepo {
 			t.Errorf("List(%q, %q) = %v, want %s", tc.repo, tc.rev, err, errHFInvalidRepo)
 		}
@@ -406,7 +406,7 @@ func TestHFRedirectFromHTTPSToHTTPRefused(t *testing.T) {
 	c := newHFClient(secure.URL, "")
 	c.http.Transport.(*http.Transport).TLSClientConfig = secure.Client().Transport.(*http.Transport).TLSClientConfig
 	_, _, _, err := c.List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFBadResponse {
 		t.Fatalf("err %v", err)
 	}
@@ -425,7 +425,7 @@ func TestHFRedirectsAreCapped(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	_, _, _, err := newHFClient(srv.URL, "").List(context.Background(), stubRepo, "main")
-	var he *hfError
+	var he *fetchError
 	if !errors.As(err, &he) || he.code != errHFBadResponse {
 		t.Fatalf("err %v", err)
 	}

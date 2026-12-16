@@ -621,7 +621,24 @@ import (
 // that changes the ram_measured_mb a Windows agent reports -- resident pages of
 // a mapped model file (mmap'd weights, CPU tensors a lazy load faults in on
 // demand) are now counted. No agent.Features entry is added.
-const Version = "0.33.1"
+//
+// 0.33.1 -> 0.34.0 is the single bump for package versions, binary variants
+// and platforms in the storage catalog. MINOR: agent.Features gains
+// storage_versions, storage_content_store, storage_shared_packages,
+// storage_github and installed_verify, declared unconditionally; a copy
+// target verifies an installed package on demand (re-hashing every file
+// against its install ledger) and installs shared packages once below
+// .shared and keeps them while a dependant needs them;
+// the storage layout, the install layout and the installed inventory gain
+// version, variant and platform segments, and the gateway delivers such a
+// package only to an agent that declares storage_versions; the storage
+// server keeps byte-identical files once (a content store of hard links,
+// existing packages adopted into it after start) and lists GitHub releases
+// and downloads their assets, verified by GitHub's SHA-256 digest (new
+// setting storage_github_token_env). It also adds the conditional feature
+// install_dedup_hardlinks, declared only while the agent-local opt-in
+// install_dedup_hardlinks (file or environment, off by default) is on.
+const Version = "0.34.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

@@ -425,6 +425,15 @@ type LocalPolicy struct {
 	// verification on a cache miss) and asks Permit again
 	// (requestInstalledVerify).
 	InstalledBinaries InstalledBinaryVerifier
+	// Dependencies, when non-nil, re-verifies every native start of a file of
+	// an installed package and resolves its shared library directories
+	// (DependencyResolver): the install ledger, wired in main whenever it
+	// opened, independent of runtime_allow_installed_binaries -- an exact
+	// allowlist entry that points into an installed package is verified and
+	// gets its shared libraries too. nil (the
+	// default, and never a typed-nil interface) starts every binary with its
+	// environment as before. Same operator-only provenance as the allowlists.
+	Dependencies DependencyResolver
 	// now is Permit's clock for installedVerifyFreshness; nil is time.Now.
 	// Tests set it.
 	now func() time.Time
@@ -465,7 +474,7 @@ const installedVerifyFreshness = 30 * time.Second
 // the recorded directories, or the record is being deleted). installed=true
 // with a non-nil err: it is, but the package failed verification; err may
 // carry the failure class through a ReasonClass() string method ("file
-// missing", "file changed", "unexpected file", "link changed").
+// missing", "file changed", "unexpected file", "link changed", "extra link").
 // installed=true with err == nil: exec'ing the path verbatim runs the
 // verified binary from its verified package directory.
 //
@@ -504,6 +513,32 @@ type InstalledBinaryVerifier interface {
 	CheckInstalledEntrypoint(path string) (installed bool, verifiedAt time.Time, err error)
 	VerifyInstalledWSL(distro, path string) (installed bool, err error)
 	CheckInstalledWSLWarm(distro, path string) (installed bool, verifiedAt time.Time, err error)
+}
+
+// DependencyResolver is consulted for the binary of every native start
+// (heldForDependencies). It is implemented by *install.Ledger (wired in
+// main; this package does not import install) and must be safe for
+// concurrent use.
+//
+// InstalledFile is the cheap check made on the manager's event loop: whether
+// binary is a file of an installed package at all, from memory only (no file
+// I/O). A binary that is not starts with its environment untouched and is
+// never resolved.
+//
+// LibraryDirs, made off the event loop for every start of such a file (it
+// may hash whole packages), re-verifies the binary's own package and every
+// shared package that package depends on, and returns the shared packages'
+// library directories (absolute, clean, below the install directories'
+// .shared tree) to put on the library search path (PATH on Windows,
+// LD_LIBRARY_PATH on Linux, DYLD_LIBRARY_PATH on macOS; injectLibraryDirs);
+// nil, nil when there is nothing to inject. An error of a shared package has
+// an ErrorCode() string method answering runtime.dependency_mismatch; any
+// other error is the binary's own package failing. Either may carry a failure
+// class through a ReasonClass() string method and never holds a path the
+// runtime would show.
+type DependencyResolver interface {
+	InstalledFile(binary string) bool
+	LibraryDirs(binary string) ([]string, error)
 }
 
 // isVerificationCold reports whether err is the verifier's cold answer.
@@ -548,7 +583,7 @@ func InstalledVerifyRefusal(err error) error { return installedVerifyFailure(err
 // installedReasonClasses are the failure classes a refusal may name. A class
 // outside this set (or none) is reported as "verification error": the refusal
 // text never carries a verifier's own wording, which could hold a path.
-var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true}
+var installedReasonClasses = map[string]bool{"file missing": true, "file changed": true, "unexpected file": true, "link changed": true, "extra link": true}
 
 func installedReason(err error) string {
 	var rc interface{ ReasonClass() string }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"op-ai-gateway/internal/routing"
 	"sort"
 	"strings"
 	"time"
@@ -171,6 +172,12 @@ var migrations = []migration{
 	{version: 136, name: "github_copilot_vendor", up: migration136Up},
 	{version: 137, name: "storage_module_switch", up: migration137Up},
 	{version: 138, name: "ollama_health_path", up: migration138Up},
+	{version: 139, name: "storage_package_variant", rawUp: migration139RawUp},
+	{version: 140, name: "installed_package_variant", up: migration140Up},
+	{version: 141, name: "storage_shared_packages", up: migration141Up},
+	{version: 142, name: "installed_package_shared", up: migration142Up},
+	{version: 143, name: "storage_package_contents", up: migration143Up},
+	{version: 144, name: "storage_github", up: migration144Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -5968,4 +5975,288 @@ func migration138Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`update applications set health_check_path = ? where type = ? and health_check_path = ?`),
 		"/api/version", "ollama", "/v1/health")
 	return err
+}
+
+// migration139RawUp widens the storage catalog key. A package gains a variant
+// (the build flavour of a binary such as cuda-12.4 or vulkan, the quantisation
+// of a model such as Q8_0; empty = unset) and the unique key becomes
+// (server_id, kind, category, name, version, variant, platform), so two builds
+// of one version, or one build for two platforms, no longer collide. Existing
+// rows keep variant empty and their version and platform as they are.
+//
+// It is a rawUp for the same reason as migration119RawUp: SQLite cannot drop
+// the inline unique constraint, so the table is rebuilt, which needs foreign
+// keys off outside the transaction (storage_package_files references the
+// table and would otherwise cascade-delete with the drop). Postgres drops the
+// old constraint, found by its columns, and adds the unique index.
+func migration139RawUp(ctx context.Context, s *SQLStore, version int, name string) error {
+	if s.dl.name() != "sqlite" {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", version, err)
+		}
+		if err := migration139UpPostgres(ctx, tx, s.dl); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return recordRawMigration(ctx, tx, s.dl, version, name)
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for migration %d: %w", version, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		return fmt.Errorf("disable foreign_keys for migration %d: %w", version, err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys=ON") }()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin migration %d: %w", version, err)
+	}
+	if err := migration139UpSQLite(ctx, tx, s.dl); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return recordRawMigration(ctx, tx, s.dl, version, name)
+}
+
+const migration139KeyIndex = `create unique index if not exists storage_packages_key
+	on storage_packages(server_id, kind, category, name, version, variant, platform)`
+
+// migration139UpSQLite rebuilds storage_packages without the inline unique
+// constraint and with the variant column, copies every row, and checks the
+// foreign keys of the rebuilt table and of its file list.
+func migration139UpSQLite(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table storage_packages_new (
+			id text primary key,
+			server_id text not null references ai_servers(id) on delete cascade,
+			kind text not null,
+			category text not null default '',
+			name text not null,
+			version text not null,
+			archive_format text not null default '',
+			source text not null default 'upload',
+			hf_repo text not null default '',
+			hf_revision text not null default '',
+			state text not null,
+			error text not null default '',
+			entries_json text not null default '',
+			created_by text not null default '',
+			size_bytes bigint not null default 0,
+			unpacked_bytes bigint not null default 0,
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			descriptor_json text not null default '',
+			platform text not null default '',
+			variant text not null default ''
+		)`,
+		`insert into storage_packages_new (id, server_id, kind, category, name, version, archive_format, source,
+			hf_repo, hf_revision, state, error, entries_json, created_by, size_bytes, unpacked_bytes,
+			created_at, updated_at, descriptor_json, platform, variant)
+			select id, server_id, kind, category, name, version, archive_format, source,
+			hf_repo, hf_revision, state, error, entries_json, created_by, size_bytes, unpacked_bytes,
+			created_at, updated_at, descriptor_json, platform, ''
+			from storage_packages`,
+		`drop table storage_packages`,
+		`alter table storage_packages_new rename to storage_packages`,
+		migration139KeyIndex,
+	} {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return fmt.Errorf("rebuild storage_packages: %w", err)
+		}
+	}
+	for _, table := range []string{"storage_packages", "storage_package_files"} {
+		if err := sqliteForeignKeyCheck(ctx, tx, table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migration139UpPostgres(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", "variant text not null default ''"); err != nil {
+		return err
+	}
+	if err := pgDropConstraintOn(ctx, tx, "storage_packages", "u",
+		[]string{"server_id", "kind", "category", "name", "version"}); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, migration139KeyIndex)
+}
+
+// migration140Up adds the variant a binary or model was installed as to the
+// installed-package inventory (the agent's installed_packages[].variant,
+// empty for a package without one, which every existing row is).
+func migration140Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "server_installed_packages", "variant text not null default ''")
+}
+
+// migration141Up adds explicit shared packages to the storage catalog: the
+// shared marker on storage_packages (an integer boolean like the rest of the
+// schema; every existing package is not shared) and
+// storage_package_deps, the packages a package depends on (a CUDA build of
+// llama.cpp on a cudart package, a model quantisation on its projector). A
+// dependant's rows cascade with it; shared_package_id has NO cascade on
+// purpose, so deleting a shared package that still has dependants fails. The
+// check is deferred to the end of the statement's transaction so deleting a
+// server, which cascades to the shared package and its dependants in one
+// statement, still works on Postgres.
+func migration141Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", "shared integer not null default 0"); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `create table if not exists storage_package_deps (
+		package_id text not null references storage_packages(id) on delete cascade,
+		shared_package_id text not null references storage_packages(id) deferrable initially deferred,
+		primary key (package_id, shared_package_id)
+	)`)
+}
+
+// migration142Up adds the shared-package fields of the installed-package
+// inventory (the agent's installed_packages[].shared, .as_dependency and
+// .dependencies): two integer booleans like the rest of the schema and the
+// dependencies as the JSON array of their key-and-digest references, the
+// empty string for none. Every existing row is a plain package.
+func migration142Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"shared integer not null default 0",
+		"as_dependency integer not null default 0",
+		"dependencies text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "server_installed_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration143Up adds the content history of a catalog package and the
+// upstream hash of a file. storage_package_contents holds, per package, every
+// content digest (routing.StoragePackageDigest) it had: a package whose files
+// are replaced (an extract into a shared package) keeps the digests of its
+// earlier contents, so a copy installed from one of them is recognised as
+// installed earlier and not as a collision. Every ready package is backfilled
+// with its current digest, computed here because SQL has no digest over the
+// ordered file list. storage_package_files.upstream_sha256 is the hash a file
+// had at ingest before an extract replaced it, empty for every existing file.
+func migration143Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := execTx(ctx, tx, dl, `create table if not exists storage_package_contents (
+		package_id text not null references storage_packages(id) on delete cascade,
+		digest text not null,
+		created_at `+dl.timestampType()+` not null,
+		primary key (package_id, digest)
+	)`); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "storage_package_files", "upstream_sha256 text not null default ''"); err != nil {
+		return err
+	}
+	return migration143Backfill(ctx, tx, dl)
+}
+
+// migration143Backfill records the current digest of every ready package. It
+// depends on routing.StoragePackageDigest, which must stay equal to the
+// agent's pkgfmt.PackageDigest: the history is matched against the digests
+// agents report for installed packages.
+func migration143Backfill(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	files, err := migration143ReadyFiles(ctx, tx, dl)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for id, fs := range files {
+		if _, err := tx.ExecContext(ctx, dl.rebind(`insert into storage_package_contents (package_id, digest, created_at)
+			values (?, ?, ?) on conflict (package_id, digest) do nothing`), id, routing.StoragePackageDigest(fs), now); err != nil {
+			return fmt.Errorf("backfill storage package contents: %w", err)
+		}
+	}
+	return nil
+}
+
+// migration143ReadyFiles reads the files of every ready package, keyed by
+// package id (a ready package without files maps to nil).
+func migration143ReadyFiles(ctx context.Context, tx *sql.Tx, dl dialect) (map[string][]routing.StoragePackageFile, error) {
+	out := map[string][]routing.StoragePackageFile{}
+	rows, err := tx.QueryContext(ctx, dl.rebind(`select id from storage_packages where state = ?`), routing.StoragePackageReady)
+	if err != nil {
+		return nil, fmt.Errorf("list ready storage packages: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan ready storage package: %w", err)
+		}
+		out[id] = nil
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	frows, err := tx.QueryContext(ctx, `select package_id, rel_path, sha256 from storage_package_files`)
+	if err != nil {
+		return nil, fmt.Errorf("list storage package files: %w", err)
+	}
+	defer frows.Close()
+	for frows.Next() {
+		var id string
+		var f routing.StoragePackageFile
+		if err := frows.Scan(&id, &f.RelPath, &f.SHA256); err != nil {
+			return nil, fmt.Errorf("scan storage package file: %w", err)
+		}
+		if _, ok := out[id]; ok {
+			out[id] = append(out[id], f)
+		}
+	}
+	return out, frows.Err()
+}
+
+// migration144Up adds GitHub release sources. storage_github_sources holds
+// the repositories a storage server takes release assets from (cascading
+// with the server, one row per server and repository): the mode (manual,
+// notify or auto), the check interval (default 6 h), how many versions auto
+// keeps (default 3), the tracked assets as a JSON array, and the scheduler's
+// state, error code, last check and newest available tag. storage_packages
+// gains the release a github package came from (gh_repo, gh_tag,
+// gh_published_at, empty and null for every existing package) and
+// exclude_from_cleanup (an integer boolean like the rest of the schema; no
+// existing package is excluded). The source value github needs no schema
+// change (storage_packages.source is free text).
+func migration144Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := execTx(ctx, tx, dl, `create table if not exists storage_github_sources (
+		id text primary key,
+		server_id text not null references ai_servers(id) on delete cascade,
+		repo text not null,
+		mode text not null,
+		check_interval_seconds integer not null default 21600,
+		keep_versions integer not null default 3,
+		tracked_json text not null default '[]',
+		state text not null default '',
+		error text not null default '',
+		last_checked_at `+ts+`,
+		available_tag text not null default '',
+		created_at `+ts+` not null,
+		unique (server_id, repo)
+	)`); err != nil {
+		return err
+	}
+	for _, col := range []string{
+		"gh_repo text not null default ''",
+		"gh_tag text not null default ''",
+		"gh_published_at " + ts,
+		"exclude_from_cleanup integer not null default 0",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "storage_packages", col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -31,6 +31,7 @@ import (
 type InstalledPackage struct {
 	ServerID, InstallJobID, PackageID    string
 	Kind, Category, Name, Version        string
+	Variant                              string
 	Digest, Path                         string
 	Files                                int
 	Bytes                                int64
@@ -38,6 +39,24 @@ type InstalledPackage struct {
 	Target, SnapshotDigest               string
 	VerificationState, VerificationClass string
 	VerifiedAt                           *time.Time
+	// Shared marks a shared package, AsDependency one the agent installed
+	// only because a dependant needed it (it removes it with its last
+	// dependant); Dependencies are the shared packages a package depends on,
+	// by key and digest (nil for none). Reported by an agent declaring
+	// storage_shared_packages.
+	Shared, AsDependency bool
+	Dependencies         []InstalledDependency
+}
+
+// InstalledDependency is one shared package an installed package depends on:
+// its key and package digest, in the agent's wire form.
+type InstalledDependency struct {
+	Kind     string `json:"kind"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Variant  string `json:"variant"`
+	Digest   string `json:"digest"`
 }
 
 // Verification states of an installed snapshot package

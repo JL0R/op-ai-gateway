@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -921,8 +923,18 @@ func TestVerifyRefusesFoldedDirectoryAlias(t *testing.T) {
 			t.Errorf("%s: installed=%v err=%v, want false,nil", name, inst, err)
 		}
 	}
+	// The hard-link aliases are links the ledger does not record, so the
+	// genuine path is refused while they exist (ADR-157's link rule).
+	if inst, err := l.VerifyInstalledBinary(exe); !inst || !errors.Is(err, ErrInstalledExtraLink) {
+		t.Fatalf("genuine path with foreign hard links: %v %v, want true, %v", inst, err, ErrInstalledExtraLink)
+	}
+	for _, d := range []string{sibling, foldedRoot} {
+		if err := os.RemoveAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The symlink planted inside the install dir is outside the package tree,
-	// so the genuine path still verifies.
+	// so the genuine path verifies again.
 	if inst, err := l.VerifyInstalledBinary(exe); !inst || err != nil {
 		t.Fatalf("genuine path: %v %v", inst, err)
 	}
@@ -1699,6 +1711,8 @@ func TestLedgerWSLRecords(t *testing.T) {
 	for _, ok := range []Record{
 		wsl("binary", "/home/op/ai/binaries/vllm/v1"),
 		wsl("model", "/home/op/ai/models/chat/qwen3"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/x"),
+		wsl("model", "/home/op/ai/models/chat/qwen3/v1/q4"),
 	} {
 		if err := l.validate(ok, true); err != nil {
 			t.Errorf("%s: %v", ok.Path, err)
@@ -1706,7 +1720,9 @@ func TestLedgerWSLRecords(t *testing.T) {
 	}
 	bad := []Record{
 		wsl("binary", "/home/op/ai/binaries/vllm"),
-		wsl("binary", "/home/op/ai/binaries/vllm/v1/x"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/x/y"),
+		wsl("binary", "/home/op/ai/binaries/vllm/v1/_"),
+		wsl("model", "/home/op/ai/models/chat/qwen3/v1/q4/z"),
 		wsl("binary", "/home/op/ai/models/chat/qwen3"),
 		wsl("model", "/home/op/ai/models/nocat/qwen3"),
 		wsl("binary", "/home/op/ai/binaries/vllm/../v1"),
@@ -1790,6 +1806,9 @@ func TestLedgerNativeRecordShape(t *testing.T) {
 	for _, ok := range []Record{
 		rec("binary", filepath.Join(e.bins, "vllm", "v1")),
 		rec("model", filepath.Join(e.models, "chat", "qwen3")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "cuda")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1", "q4")),
 	} {
 		if err := l.validate(ok, false); err != nil {
 			t.Errorf("%s: %v", ok.Path, err)
@@ -1797,7 +1816,9 @@ func TestLedgerNativeRecordShape(t *testing.T) {
 	}
 	for _, bad := range []Record{
 		rec("binary", filepath.Join(e.bins, "vllm")),
-		rec("binary", filepath.Join(e.bins, "vllm", "v1", "sub")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "sub", "deeper")),
+		rec("binary", filepath.Join(e.bins, "vllm", "v1", "_")),
+		rec("model", filepath.Join(e.models, "chat", "qwen3", "v1", "q4", "deeper")),
 		rec("binary", filepath.Join(e.bins, ".staging", "v1")),
 		rec("model", filepath.Join(e.models, "nocat", "qwen3")),
 		rec("model", filepath.Join(e.models, "chat")),
@@ -2315,6 +2336,7 @@ func TestVerificationClassAllowlisted(t *testing.T) {
 		ErrInstalledFileChanged:                            "file changed",
 		ErrInstalledUnexpectedFile:                         "unexpected file",
 		ErrInstalledLinkChanged:                            "link changed",
+		ErrInstalledExtraLink:                              "verification error", // deliberately not a stored-results class (verificationClasses)
 		fmt.Errorf("wrapped: %w", ErrInstalledFileChanged): "file changed",
 		errors.New("open /secret/path: denied"):            "verification error",
 		&verifyError{"x", "/some/path"}:                    "verification error",
@@ -2551,5 +2573,609 @@ func TestRemoveAndReAddDuringCheck(t *testing.T) {
 	}
 	if _, _, err := l.CheckInstalledEntrypoint(exe); !errors.Is(err, ErrVerificationCold) {
 		t.Fatalf("a check that began before Remove + Add stored a result: %v", err)
+	}
+}
+
+// binaryRecordAt writes a binary package (one library) at <bins>/<segs...>
+// and returns its record: a path below .shared makes a shared record, and
+// name, version and variant are the remaining segments.
+func binaryRecordAt(t *testing.T, e ledgerEnv, job string, segs ...string) Record {
+	t.Helper()
+	dir := filepath.Join(append([]string{e.bins}, segs...)...)
+	must(t, os.MkdirAll(dir, 0o755))
+	data := []byte("lib-bytes-" + job)
+	must(t, os.WriteFile(filepath.Join(dir, "lib.so"), data, 0o644))
+	r := Record{
+		JobID: job, PackageID: "p-" + job, Kind: pkgfmt.KindBinary, Path: dir, InstalledAt: time.Unix(1000, 0).UTC(),
+		Digest: shaHex([]byte("digest-" + job)),
+		Files:  []RecordFile{{RelPath: "lib.so", Size: int64(len(data)), SHA256: shaHex(data)}},
+	}
+	rest := segs
+	if segs[0] == ".shared" {
+		r.Shared, rest = true, segs[1:]
+	}
+	r.Name, r.Version = rest[0], rest[1]
+	if len(rest) > 2 {
+		r.Variant = rest[2]
+	}
+	return r
+}
+
+// refOf is the dependency reference a shared record satisfies.
+func refOf(r Record) DependencyRef {
+	return DependencyRef{Kind: r.Kind, Category: r.Category, Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest}
+}
+
+// TestLedgerSharedRecords: a shared record below .shared and a dependant
+// persist their fields; a dependency is installed only while a committed
+// shared record with equal key and digest exists and is not being deleted;
+// committed and pending dependants count; the AsDependency mark clears
+// persistently.
+func TestLedgerSharedRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1", "cuda-12.4")
+	sh.AsDependency = true
+	must(t, led.Add(sh))
+	dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(dep))
+
+	re := e.open(t)
+	if got, ok := re.Committed("j-sh"); !ok || !got.Shared || !got.AsDependency || len(got.Dependencies) != 0 {
+		t.Fatalf("reloaded shared record = %+v (%v)", got, ok)
+	}
+	if got, ok := re.Committed("j-dep"); !ok || got.Shared || !reflect.DeepEqual(got.Dependencies, dep.Dependencies) {
+		t.Fatalf("reloaded dependant = %+v (%v)", got, ok)
+	}
+
+	if !led.DependenciesInstalled([]DependencyRef{refOf(sh)}) || !led.DependenciesInstalled(nil) {
+		t.Fatal("the installed shared record does not satisfy its reference")
+	}
+	other := refOf(sh)
+	other.Digest = shaHex([]byte("another content"))
+	if led.DependenciesInstalled([]DependencyRef{refOf(sh), other}) {
+		t.Fatal("a reference with another digest counted as installed")
+	}
+	led.MarkDeleting("j-sh")
+	if led.DependenciesInstalled([]DependencyRef{refOf(sh)}) {
+		t.Fatal("a shared record being deleted counted as installed")
+	}
+	led.ClearDeleting("j-sh")
+
+	if !led.HasDependants("j-sh") || led.HasDependants("j-dep") || led.HasDependants("j-none") {
+		t.Fatal("dependants misjudged")
+	}
+	must(t, led.ClearAsDependency("j-sh"))
+	if got, _ := e.open(t).Committed("j-sh"); got.AsDependency || !got.Shared {
+		t.Fatalf("after ClearAsDependency = %+v", got)
+	}
+
+	must(t, led.Remove("j-dep"))
+	if led.HasDependants("j-sh") {
+		t.Fatal("a removed dependant still counts")
+	}
+	must(t, led.Begin(dep))
+	if !led.HasDependants("j-sh") {
+		t.Fatal("a pending dependant does not count")
+	}
+}
+
+// TestLedgerRefusesInvalidSharedRecords: the shared fields must fit the
+// record's place and each other.
+func TestLedgerRefusesInvalidSharedRecords(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	good := binaryRecordAt(t, e, "j-good", ".shared", "cudart", "b1")
+	bad := []struct {
+		name string
+		rec  func() Record
+	}{
+		{"shared outside .shared", func() Record {
+			r := binaryRecordAt(t, e, "j-1", "cudart", "b1")
+			r.Shared = true
+			return r
+		}},
+		{"not shared below .shared", func() Record {
+			r := binaryRecordAt(t, e, "j-2", ".shared", "cudart", "b2")
+			r.Shared = false
+			return r
+		}},
+		{"as dependency without shared", func() Record {
+			r := binaryRecordAt(t, e, "j-3", "llama", "b3")
+			r.AsDependency = true
+			return r
+		}},
+		{"shared with dependencies", func() Record {
+			r := binaryRecordAt(t, e, "j-4", ".shared", "cudart", "b4")
+			r.Dependencies = []DependencyRef{refOf(good)}
+			return r
+		}},
+		{"malformed reference", func() Record {
+			r := binaryRecordAt(t, e, "j-5", "llama", "b5")
+			ref := refOf(good)
+			ref.Digest = "d"
+			r.Dependencies = []DependencyRef{ref}
+			return r
+		}},
+		{"duplicate reference", func() Record {
+			r := binaryRecordAt(t, e, "j-6", "llama", "b6")
+			r.Dependencies = []DependencyRef{refOf(good), refOf(good)}
+			return r
+		}},
+		{"binary reference with a category", func() Record {
+			r := binaryRecordAt(t, e, "j-8", "llama", "b8")
+			ref := refOf(good)
+			ref.Category = "chat"
+			r.Dependencies = []DependencyRef{ref}
+			return r
+		}},
+		{"model variant reference without a version", func() Record {
+			r := binaryRecordAt(t, e, "j-7", "llama", "b7")
+			r.Dependencies = []DependencyRef{{Kind: pkgfmt.KindModel, Category: "chat", Name: "mmproj", Variant: "f16", Digest: good.Digest}}
+			return r
+		}},
+	}
+	for _, c := range bad {
+		if err := led.Add(c.rec()); !errors.Is(err, ErrLedgerRecordInvalid) {
+			t.Errorf("%s: Add = %v, want ErrLedgerRecordInvalid", c.name, err)
+		}
+	}
+	must(t, led.Add(good))
+
+	t.Run("no shared fields in a WSL record", func(t *testing.T) {
+		const root = "/srv/ai"
+		wl := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models, WSLRoots: map[string]string{testDistro: root}}, t.Logf)
+		r := Record{
+			JobID: "j-w", PackageID: "p", Kind: pkgfmt.KindBinary, Name: "llama", Version: "b1", Digest: good.Digest,
+			Path: path.Join(root, "binaries", "llama", "b1"), Target: "wsl:" + testDistro,
+			Files: good.Files, InstalledAt: time.Unix(1000, 0).UTC(),
+		}
+		for name, mod := range map[string]func(*Record){
+			"shared":        func(r *Record) { r.Shared = true },
+			"as dependency": func(r *Record) { r.Shared, r.AsDependency = true, true },
+			"dependencies":  func(r *Record) { r.Dependencies = []DependencyRef{refOf(good)} },
+		} {
+			c := r
+			mod(&c)
+			if err := wl.Add(c); !errors.Is(err, ErrLedgerRecordInvalid) {
+				t.Errorf("%s: Add = %v, want ErrLedgerRecordInvalid", name, err)
+			}
+		}
+		must(t, wl.Add(r))
+	})
+}
+
+// TestHasDependantsCountsDormant: a dormant record (kept, never used) that
+// lists a shared package as a dependency still counts as its dependant, so
+// neither an explicit delete nor the auto-removal takes the package away
+// from it.
+func TestHasDependantsCountsDormant(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		e := newLedgerEnv(t)
+		sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1")
+		sh.AsDependency = true
+		dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(sh)}
+		dep.Path = filepath.Join(e.bins, "llama") // forged, invalid shape: dormant
+		if pending {
+			forgeLedger(t, e, []Record{sh}, []Record{dep})
+		} else {
+			forgeLedger(t, e, []Record{sh, dep}, nil)
+		}
+		led := e.open(t)
+		if _, ok := led.Committed("j-dep"); ok || led.Pending("j-dep") {
+			t.Fatalf("pending=%v: the forged dependant is not dormant", pending)
+		}
+		if !led.HasDependants("j-sh") {
+			t.Fatalf("pending=%v: a dormant dependant does not count", pending)
+		}
+	}
+}
+
+// libPackage writes a binary package at <bins>/<segs...> holding files
+// (slash path -> content; a name in exec is executable) and returns its
+// record: a path below .shared makes a shared record.
+func libPackage(t *testing.T, e ledgerEnv, job string, files map[string]string, exec []string, segs ...string) Record {
+	t.Helper()
+	r := binaryRecordAt(t, e, job, segs...)
+	must(t, os.Remove(filepath.Join(r.Path, "lib.so")))
+	r.Files = nil
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		abs := filepath.Join(r.Path, filepath.FromSlash(n))
+		must(t, os.MkdirAll(filepath.Dir(abs), 0o755))
+		mode := os.FileMode(0o644)
+		isExec := slices.Contains(exec, n)
+		if isExec {
+			mode = 0o755
+		}
+		must(t, os.WriteFile(abs, []byte(files[n]), mode))
+		r.Files = append(r.Files, RecordFile{RelPath: n, Size: int64(len(files[n])), SHA256: shaHex([]byte(files[n])), Executable: isExec})
+	}
+	return r
+}
+
+// cudaFixture is a dependant llama.cpp CUDA build with two shared
+// dependencies: cudart (DLLs at its root) and cublas (DLLs below
+// lib/x64, declared in its descriptor's library_dirs).
+type cudaFixture struct {
+	led            *Ledger
+	cudart, cublas Record
+	dep            Record
+	exe            string
+}
+
+func newCUDAFixture(t *testing.T) (ledgerEnv, cudaFixture) {
+	t.Helper()
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	cudart := libPackage(t, e, "j-cudart", map[string]string{"cudart64_12.dll": "cudart-bytes"}, nil, ".shared", "cudart", "12.4")
+	cudart.AsDependency = true
+	must(t, led.Add(cudart))
+	cublas := libPackage(t, e, "j-cublas", map[string]string{"lib/x64/cublas64_12.dll": "cublas-bytes", "op-package.json": "{}"}, nil, ".shared", "cublas", "12.4", "win")
+	cublas.Descriptor = &pkgfmt.Descriptor{Platform: pkgfmt.PlatformWindowsX8664, LibraryDirs: []string{"lib/x64"}}
+	must(t, led.Add(cublas))
+	dep := libPackage(t, e, "j-llama", map[string]string{"bin/llama-server": "llama-bytes"}, []string{"bin/llama-server"}, "llama", "b5000", "cuda-12.4")
+	dep.Dependencies = []DependencyRef{refOf(cudart), refOf(cublas)}
+	must(t, led.Add(dep))
+	return e, cudaFixture{led: led, cudart: cudart, cublas: cublas, dep: dep, exe: filepath.Join(dep.Path, "bin", "llama-server")}
+}
+
+// wantDependencyMismatch fails unless err is an *Error with
+// CodeDependencyMismatch whose text holds no path.
+func wantDependencyMismatch(t *testing.T, err error, root string) {
+	t.Helper()
+	var ie *Error
+	if !errors.As(err, &ie) || ie.Code != CodeDependencyMismatch {
+		t.Fatalf("err = %v, want an *Error with %s", err, CodeDependencyMismatch)
+	}
+	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), string(filepath.Separator)+"bins") {
+		t.Fatalf("the refusal names a path: %q", err)
+	}
+}
+
+// TestLedgerLibraryDirsReturnsSharedRoots: a dependant's binary resolves to
+// each shared dependency's root plus its descriptor's library_dirs, in
+// dependency order, all absolute and below <bins>/.shared; any file of the
+// package counts, not only its entry points.
+func TestLedgerLibraryDirsReturnsSharedRoots(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	want := []string{f.cudart.Path, f.cublas.Path, filepath.Join(f.cublas.Path, "lib", "x64")}
+	got, err := f.led.LibraryDirs(f.exe)
+	if err != nil {
+		t.Fatalf("LibraryDirs: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryDirs = %v, want %v", got, want)
+	}
+	shared := filepath.Join(e.bins, sharedDir) + string(filepath.Separator)
+	for _, d := range got {
+		if !filepath.IsAbs(d) || filepath.Clean(d) != d || !strings.HasPrefix(d, shared) {
+			t.Errorf("dir %q is not absolute, clean and below %s", d, shared)
+		}
+	}
+	// A second resolve is served from the hash cache: no file is hashed.
+	hashed := 0
+	f.led.hashFn = func(fh *os.File) (string, error) { hashed++; return hashOpenFile(fh) }
+	if _, err := f.led.LibraryDirs(f.exe); err != nil || hashed != 0 {
+		t.Fatalf("second resolve: err %v, %d files hashed; want the cache to answer", err, hashed)
+	}
+}
+
+// TestLedgerLibraryDirsOfAnExtractedSharedPackage: a shared package an
+// extract built carries the descriptor pkgfmt.SharedDescriptor derives from
+// the extracted files, so a dependant finds a library extracted from below
+// the archive root (build/bin) as well as one from the root.
+func TestLedgerLibraryDirsOfAnExtractedSharedPackage(t *testing.T) {
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	extracted := []string{"build/bin/libcudart.so.12", "libnvrtc.so.12"}
+	raw, err := pkgfmt.SharedDescriptor(pkgfmt.PlatformLinuxX8664, extracted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := pkgfmt.ParseDescriptor(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"op-package.json": string(raw)}
+	for _, f := range extracted {
+		files[f] = f + "-bytes"
+	}
+	shared := libPackage(t, e, "j-cudart", files, nil, ".shared", "cudart", "12")
+	shared.AsDependency = true
+	shared.Descriptor = &desc
+	must(t, led.Add(shared))
+	dep := libPackage(t, e, "j-llama", map[string]string{"build/bin/llama-server": "llama-bytes"}, []string{"build/bin/llama-server"}, "llama", "b6000")
+	dep.Dependencies = []DependencyRef{refOf(shared)}
+	must(t, led.Add(dep))
+	got, err := led.LibraryDirs(filepath.Join(dep.Path, "build", "bin", "llama-server"))
+	if err != nil {
+		t.Fatalf("LibraryDirs: %v", err)
+	}
+	want := []string{shared.Path, filepath.Join(shared.Path, "build", "bin")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryDirs = %v, want %v (the extracted library's directory)", got, want)
+	}
+}
+
+// TestLedgerLibraryDirsRefusesChangedDependency: one changed byte of a
+// cudart DLL refuses the start with runtime.dependency_mismatch, also once
+// the hash cache had verified the file before.
+func TestLedgerLibraryDirsRefusesChangedDependency(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	if _, err := f.led.LibraryDirs(f.exe); err != nil {
+		t.Fatalf("before the change: %v", err)
+	}
+	dll := filepath.Join(f.cudart.Path, "cudart64_12.dll")
+	b, err := os.ReadFile(dll)
+	must(t, err)
+	b[0] ^= 0x01
+	must(t, os.WriteFile(dll, b, 0o644))
+	dirs, err := f.led.LibraryDirs(f.exe)
+	if dirs != nil {
+		t.Fatalf("dirs = %v alongside a refusal", dirs)
+	}
+	wantDependencyMismatch(t, err, e.bins)
+	var rc interface{ ReasonClass() string }
+	if !errors.As(err, &rc) || rc.ReasonClass() != "file changed" {
+		t.Fatalf("class of %v, want file changed", err)
+	}
+
+	t.Run("planted file", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		must(t, os.WriteFile(filepath.Join(f.cublas.Path, "lib", "x64", "planted.dll"), []byte("x"), 0o644))
+		_, err := f.led.LibraryDirs(f.exe)
+		wantDependencyMismatch(t, err, e.bins)
+	})
+	t.Run("library dir replaced by a symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need privileges on Windows")
+		}
+		e, f := newCUDAFixture(t)
+		x64 := filepath.Join(f.cublas.Path, "lib", "x64")
+		elsewhere := filepath.Join(e.state, "elsewhere")
+		must(t, os.Rename(x64, elsewhere))
+		must(t, os.Symlink(elsewhere, x64))
+		_, err := f.led.LibraryDirs(f.exe)
+		wantDependencyMismatch(t, err, e.bins)
+	})
+}
+
+// TestLedgerLibraryDirsRefusesOtherDigest: a dependency whose record was
+// replaced by a shared record of the same key (kind, category, name,
+// version, variant) but another digest is not satisfied: the start is
+// refused, never served by the look-alike.
+func TestLedgerLibraryDirsRefusesOtherDigest(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	must(t, f.led.Remove(f.cudart.JobID))
+	other := libPackage(t, e, "j-cudart-other", map[string]string{"cudart64_12.dll": "other-bytes"}, nil, ".shared", "cudart", "12.4-other")
+	other.Version, other.Variant = f.cudart.Version, f.cudart.Variant
+	if other.Digest == f.cudart.Digest {
+		t.Fatal("fixture: the look-alike carries the same digest")
+	}
+	must(t, f.led.Add(other))
+	dirs, err := f.led.LibraryDirs(f.exe)
+	if dirs != nil {
+		t.Fatalf("dirs = %v alongside a refusal", dirs)
+	}
+	wantDependencyMismatch(t, err, e.bins)
+}
+
+// TestLedgerLibraryDirsSnapshotSharedPackage: a scripted shared package,
+// verified against its snapshot instead of an archive file list, resolves
+// to its root and its declared library dir; a file planted into it after
+// the snapshot refuses the start.
+func TestLedgerLibraryDirsSnapshotSharedPackage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install scripts do not run on Windows")
+	}
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	pkg := filepath.Join(e.bins, sharedDir, "cudart", "12.4")
+	must(t, os.MkdirAll(filepath.Join(pkg, "lib"), 0o755))
+	script := []byte("#!/bin/sh\necho build\n")
+	must(t, os.WriteFile(filepath.Join(pkg, "install.sh"), script, 0o644))
+	must(t, os.WriteFile(filepath.Join(pkg, "lib", "libcudart.so.12"), []byte("built-by-the-script"), 0o644))
+	must(t, os.MkdirAll(filepath.Join(pkg, "bin"), 0o755))
+	must(t, os.WriteFile(filepath.Join(pkg, "bin", "cuda-info"), []byte("#!/bin/sh\n"), 0o755))
+	t.Cleanup(func() { _ = Unseal(pkg) })
+	desc := testDescriptor("install.sh", "bin/cuda-info") // a scripted descriptor names an entry point
+	desc.LibraryDirs = []string{"lib"}
+	sh := Record{
+		JobID: "j-cudart", PackageID: "p-cudart", Kind: pkgfmt.KindBinary, Name: "cudart", Version: "12.4",
+		Digest: shaHex([]byte("digest-cudart")), Path: pkg, InstalledAt: time.Unix(1000, 0).UTC(), Shared: true,
+		Files:      []RecordFile{{RelPath: "install.sh", Size: int64(len(script)), SHA256: shaHex(script)}},
+		Descriptor: desc,
+		Phase:      PhaseScripting,
+	}
+	installScripted(t, led, sh)
+	dep := libPackage(t, e, "j-dep", map[string]string{"server": "s"}, []string{"server"}, "llama", "b1")
+	dep.Dependencies = []DependencyRef{refOf(sh)}
+	must(t, led.Add(dep))
+	exe := filepath.Join(dep.Path, "server")
+
+	got, err := led.LibraryDirs(exe)
+	if want := []string{pkg, filepath.Join(pkg, "lib")}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("LibraryDirs = %v, %v; want %v", got, err, want)
+	}
+	must(t, Unseal(pkg))
+	must(t, os.WriteFile(filepath.Join(pkg, "lib", "planted.so"), []byte("x"), 0o644))
+	_, err = led.LibraryDirs(exe)
+	wantDependencyMismatch(t, err, e.bins)
+}
+
+// TestLedgerLibraryDirsRefusesMissingDependency: a dependency whose files
+// are gone, whose record is gone, or whose record a delete has marked
+// refuses the start; so does a declared library dir that is not there.
+func TestLedgerLibraryDirsRefusesMissingDependency(t *testing.T) {
+	t.Run("file removed", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		must(t, os.Remove(filepath.Join(f.cudart.Path, "cudart64_12.dll")))
+		_, err := f.led.LibraryDirs(f.exe)
+		wantDependencyMismatch(t, err, e.bins)
+	})
+	t.Run("record removed", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		must(t, f.led.Remove(f.cudart.JobID))
+		_, err := f.led.LibraryDirs(f.exe)
+		wantDependencyMismatch(t, err, e.bins)
+	})
+	t.Run("record being deleted", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		f.led.MarkDeleting(f.cublas.JobID)
+		_, err := f.led.LibraryDirs(f.exe)
+		wantDependencyMismatch(t, err, e.bins)
+	})
+	t.Run("declared library dir missing", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		sh := libPackage(t, e, "j-sh", map[string]string{"cudart.dll": "c"}, nil, ".shared", "cudart", "12.4")
+		sh.Descriptor = &pkgfmt.Descriptor{Platform: pkgfmt.PlatformWindowsX8664, LibraryDirs: []string{"bin"}}
+		must(t, led.Add(sh))
+		dep := libPackage(t, e, "j-dep", map[string]string{"server": "s"}, []string{"server"}, "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(sh)}
+		must(t, led.Add(dep))
+		_, err := led.LibraryDirs(filepath.Join(dep.Path, "server"))
+		wantDependencyMismatch(t, err, e.bins)
+	})
+	t.Run("a reference only another kind satisfies", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		dep := libPackage(t, e, "j-dep", map[string]string{"server": "s"}, []string{"server"}, "llama", "b1")
+		dep.Dependencies = []DependencyRef{{Kind: pkgfmt.KindModel, Category: "chat", Name: "mmproj", Digest: shaHex([]byte("m"))}}
+		must(t, led.Add(dep))
+		_, err := led.LibraryDirs(filepath.Join(dep.Path, "server"))
+		wantDependencyMismatch(t, err, e.bins)
+	})
+}
+
+// TestLibraryDirsIgnoresNonLedgerBinary: a binary that is no file of a
+// native ledger record, or of one without dependencies, resolves to nil,
+// nil -- the start keeps its environment, as before shared packages.
+func TestLibraryDirsIgnoresNonLedgerBinary(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	plain := libPackage(t, e, "j-plain", map[string]string{"bin/sd-server": "sd"}, []string{"bin/sd-server"}, "sd", "v1")
+	must(t, f.led.Add(plain))
+	wl := OpenLedger(e.ledgerPath(), LedgerDirs{Binaries: e.bins, Models: e.models, WSLRoots: map[string]string{testDistro: "/srv/ai"}}, t.Logf)
+	wslRec := Record{
+		JobID: "j-wsl", PackageID: "p", Kind: pkgfmt.KindBinary, Name: "vllm", Version: "v1", Digest: f.dep.Digest,
+		Path: "/srv/ai/binaries/vllm/v1", Target: "wsl:" + testDistro, InstalledAt: time.Unix(1000, 0).UTC(),
+		Files: []RecordFile{{RelPath: "bin/vllm", Size: 1, SHA256: shaHex([]byte("v")), Executable: true}},
+	}
+	must(t, wl.Add(wslRec))
+	for name, bin := range map[string]string{
+		"outside every record":    filepath.Join(e.state, "llama-server"),
+		"record without deps":     filepath.Join(plain.Path, "bin", "sd-server"),
+		"the package dir itself":  f.dep.Path,
+		"relative":                filepath.Join("llama", "b5000", "cuda-12.4", "bin", "llama-server"),
+		"unclean":                 f.dep.Path + string(filepath.Separator) + "bin" + string(filepath.Separator) + ".." + string(filepath.Separator) + "bin" + string(filepath.Separator) + "llama-server",
+		"a shared package's file": filepath.Join(f.cudart.Path, "cudart64_12.dll"),
+		"WSL entry point":         "/srv/ai/binaries/vllm/v1/bin/vllm",
+		"empty":                   "",
+	} {
+		for _, l := range []*Ledger{f.led, wl} {
+			dirs, err := l.LibraryDirs(bin)
+			if dirs != nil || err != nil {
+				t.Errorf("%s: LibraryDirs = %v, %v; want nil, nil", name, dirs, err)
+			}
+		}
+	}
+	// The dependant whose record a delete has marked is not resolved either.
+	f.led.MarkDeleting(f.dep.JobID)
+	if dirs, err := f.led.LibraryDirs(f.exe); dirs != nil || err != nil {
+		t.Fatalf("marked dependant: %v, %v; want nil, nil", dirs, err)
+	}
+}
+
+// TestPrewarmHashesSharedPackages: a shared binary package is prewarmed
+// although its descriptor declares no entry points (its dependants'
+// starts verify it).
+func TestPrewarmHashesSharedPackages(t *testing.T) {
+	_, f := newCUDAFixture(t)
+	f.led.mu.Lock()
+	clear(f.led.cache)
+	f.led.mu.Unlock()
+	f.led.Prewarm(context.Background())
+	hashed := 0
+	f.led.hashFn = func(fh *os.File) (string, error) { hashed++; return hashOpenFile(fh) }
+	if _, err := f.led.LibraryDirs(f.exe); err != nil || hashed != 0 {
+		t.Fatalf("after Prewarm: err %v, %d files hashed; want the cache warm", err, hashed)
+	}
+}
+
+// TestLedgerLibraryDirsVerifiesOwnPackage (ruling R18): the started
+// binary's own package is re-verified on every resolve, also when it has no
+// dependencies and however the start was permitted; its failure is the
+// plain verification failure the opt-in path reports (a class, no
+// dependency code), a dependency's stays runtime.dependency_mismatch.
+func TestLedgerLibraryDirsVerifiesOwnPackage(t *testing.T) {
+	t.Run("dependant", func(t *testing.T) {
+		_, f := newCUDAFixture(t)
+		if _, err := f.led.LibraryDirs(f.exe); err != nil {
+			t.Fatalf("before the change: %v", err)
+		}
+		rewriteByte(t, f.exe)
+		_, err := f.led.LibraryDirs(f.exe)
+		wantOwnPackageFailure(t, err)
+	})
+	t.Run("no dependencies", func(t *testing.T) {
+		e, f := newCUDAFixture(t)
+		plain := libPackage(t, e, "j-plain", map[string]string{"bin/sd-server": "sd", "lib.so": "lib"}, []string{"bin/sd-server"}, "sd", "v1")
+		must(t, f.led.Add(plain))
+		exe := filepath.Join(plain.Path, "bin", "sd-server")
+		if dirs, err := f.led.LibraryDirs(exe); dirs != nil || err != nil {
+			t.Fatalf("unchanged: %v, %v; want nil, nil", dirs, err)
+		}
+		rewriteByte(t, filepath.Join(plain.Path, "lib.so"))
+		_, err := f.led.LibraryDirs(exe)
+		wantOwnPackageFailure(t, err)
+	})
+}
+
+// rewriteByte flips the first byte of p in place (same size).
+func rewriteByte(t *testing.T, p string) {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	must(t, err)
+	b[0] ^= 0x01
+	fi, err := os.Stat(p)
+	must(t, err)
+	must(t, os.WriteFile(p, b, fi.Mode().Perm()))
+}
+
+// wantOwnPackageFailure fails unless err is the "file changed" verification
+// failure without a dependency code.
+func wantOwnPackageFailure(t *testing.T, err error) {
+	t.Helper()
+	var ie *Error
+	if errors.As(err, &ie) {
+		t.Fatalf("err = %v: the own package's failure carries code %s", err, ie.Code)
+	}
+	if !errors.Is(err, ErrInstalledFileChanged) {
+		t.Fatalf("err = %v, want ErrInstalledFileChanged", err)
+	}
+}
+
+// TestLedgerInstalledFile: the cheap, I/O-free "is this a ledger file"
+// check agrees with LibraryDirs' scope.
+func TestLedgerInstalledFile(t *testing.T) {
+	e, f := newCUDAFixture(t)
+	if !f.led.InstalledFile(f.exe) || !f.led.InstalledFile(filepath.Join(f.cudart.Path, "cudart64_12.dll")) {
+		t.Fatal("a file of a committed record is not a ledger file")
+	}
+	for _, p := range []string{filepath.Join(e.state, "x"), f.dep.Path, "", "relative", "/srv/ai/binaries/vllm/v1/bin/vllm"} {
+		if f.led.InstalledFile(p) {
+			t.Errorf("%q counted as a ledger file", p)
+		}
+	}
+	f.led.MarkDeleting(f.dep.JobID)
+	if f.led.InstalledFile(f.exe) {
+		t.Fatal("a file of a record being deleted counted as a ledger file")
 	}
 }

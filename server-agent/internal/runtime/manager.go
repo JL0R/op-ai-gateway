@@ -117,6 +117,14 @@ var (
 	// short enough to need no gateway-side action -- the same order of
 	// magnitude as backoffBase's own default.
 	notPermittedRetryInterval = 5 * time.Second
+	// firstClaimBound bounds an eviction beneficiary's first claim on the
+	// freed capacity (heldForFirstClaim): a claim whose dependency resolve
+	// has not answered by then ends, and the starts it held go on. It equals
+	// installedVerifyFreshness, the window ADR-137 trusts an off-owner
+	// verification for: a resolve on the warm hash cache answers in
+	// milliseconds, a cold one hashes the packages once, and one still
+	// running after this long is not worth holding every other start for.
+	firstClaimBound = 30 * time.Second
 )
 
 // Cold-start RAM bootstrap failure-handling knobs (task 4.4). These bound the
@@ -1547,6 +1555,40 @@ type specState struct {
 	verifiedOK    bool
 	verifyRetried bool
 
+	// waitingOnDeps is true while this native instance, a file of an
+	// installed package, waits for its start's resolve (heldForDependencies):
+	// the resolve, which re-verifies the package and every shared package it
+	// depends on, runs off the owner (requestDependencies), and its answer re-asks
+	// exactly these instances or, if it failed, refuses them
+	// (handleDependenciesResolved). admitAndStart rewrites it on every
+	// verdict, like waitingOnVerify.
+	waitingOnDeps bool
+	// libDirs are the shared library directories the start decided by this
+	// admission injects (heldForDependencies sets them on every pass, nil for
+	// none; startProcess reads them in the same turn).
+	libDirs []string
+	// depsReady is the resolve handed to this instance by the wake of its
+	// answer (handleDependenciesResolved), consumed by that admission's
+	// heldForDependencies and dropped after the wake: no start reuses
+	// another start's verification.
+	depsReady *dependencyResult
+	// depsGen is the lowest resolve generation (owner.depsGen) whose answer
+	// this waiting instance may take: one that began no earlier than its
+	// wait did, so a file changed before the wait began is always re-read
+	// (heldForDependencies). It is set when the wait begins, kept while the
+	// wait goes on (re-asks included) and 0 once it ends: answered, refused,
+	// or nothing wants the instance up any more (noteWaitEnded, and the sweep
+	// endUnwantedDependencyWaits).
+	depsGen uint64
+	// firstClaimUntil is non-zero while this instance holds the first claim
+	// on the capacity its eviction freed (heldForFirstClaim): onProcExited
+	// granted it (grantFirstClaim) when the victim's exit left the instance
+	// waiting for its fresh dependency resolve, and it is that one wait's --
+	// kept across the wait's re-asks like depsGen, dropped with it by
+	// heldForDependencies and endDependencyWait, never carried into a later
+	// wait -- and ends at the latest at this instant (firstClaimBound).
+	firstClaimUntil time.Time
+
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
 	// verdict -- and 0 once a later ask only held it back behind a lower
@@ -1745,7 +1787,9 @@ type specState struct {
 	// drain-stopped for -- set by admitAndStart when Admit picks this spec
 	// as an eviction victim, consumed by onProcExited, and empty for every
 	// other kind of stop (idle unload, config removal, force_stopped,
-	// shutdown).
+	// shutdown). A beneficiary the exit's ask leaves waiting for its
+	// dependency resolve keeps its first refusal as a first claim of its own
+	// (specState.firstClaimUntil), not here.
 	//
 	// It exists to give the beneficiary first refusal on the slot its own
 	// eviction just freed. Without it the victim re-admits itself first
@@ -1888,6 +1932,20 @@ type owner struct {
 	// whose off-owner verification is running, so a burst of starts verifies
 	// each once (requestInstalledVerify).
 	installedVerifyInFlight map[string]bool
+	// depsInFlight maps each binary whose off-owner dependency resolve is
+	// running (requestDependencies) to that resolve's generation, so
+	// instances that began waiting before it began share it; depsGen is the
+	// last generation handed out (one counter for all binaries, so a later
+	// resolve of a binary always has a higher generation).
+	depsInFlight map[string]uint64
+	depsGen      uint64
+	// firstClaimHeld is true while heldForFirstClaim may have held a start
+	// back for an eviction beneficiary's resolve; wakeFirstClaimHeld wakes
+	// them once no claim is left. firstClaimTimer is the owner's single timer
+	// for the earliest claim's bound (armFirstClaimTimer), nil when none is
+	// armed; registered in m.wg, cancelled by handleClose.
+	firstClaimHeld  bool
+	firstClaimTimer *time.Timer
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -1998,6 +2056,12 @@ func (o *owner) run() {
 		if o.stopped {
 			return
 		}
+		// Whatever the event changed, no dependency wait outlives the
+		// instance's being wanted up (endUnwantedDependencyWaits), and the
+		// starts a first claim held go on once it is gone
+		// (wakeFirstClaimHeld).
+		o.endUnwantedDependencyWaits()
+		o.wakeFirstClaimHeld()
 	}
 }
 
@@ -2029,6 +2093,8 @@ func (o *owner) handle(cmd command) {
 		o.handleStableRun(c)
 	case cmdDrainGraceExpired:
 		o.handleDrainGraceExpired(c)
+	case cmdFirstClaimBound:
+		o.handleFirstClaimBound()
 	case cmdKillGraceExpired:
 		o.handleKillGraceExpired(c)
 	case cmdMeasured:
@@ -2037,6 +2103,8 @@ func (o *owner) handle(cmd command) {
 		o.handleWSLUIDResolved(c)
 	case cmdInstalledVerified:
 		o.handleInstalledVerified(c)
+	case cmdDependenciesResolved:
+		o.handleDependenciesResolved(c)
 	case cmdStatus:
 		c.reply <- o.snapshotStatus()
 	case cmdLoadedModels:
@@ -2250,6 +2318,10 @@ func (o *owner) applyConfig(cfg Config) {
 	// The protected floor: instances 1..P-1 always exist (the start loop below
 	// brings them up).
 	o.ensureProtectedFloor()
+	// A pin, force_running or min_instances slot this document withdrew ends
+	// the dependency wait of an instance nothing else wants up, before the
+	// start loop below re-asks anything (endUnwantedDependencyWaits).
+	o.endUnwantedDependencyWaits()
 
 	// Retained output follows the SPEC, so a spec the operator deleted takes
 	// its history with it: there is no row left in the portal to open a log
@@ -2750,6 +2822,17 @@ func (o *owner) handleEnsure(c cmdEnsure) {
 		return
 	}
 
+	o.enqueueEnsure(st, c)
+	o.admitAndStart(specID)
+}
+
+// enqueueEnsure queues the ensure c on st as a waiter, with its admission
+// wait timeout (AdmissionWaitTimeoutSeconds) armed. A waiter that is the
+// first thing to want st up ends whatever dependency wait a withdrawn
+// protected floor left behind: no wait of st is still going on, so its old
+// tag must not carry into this new one.
+func (o *owner) enqueueEnsure(st *specState, c cmdEnsure) {
+	specID := st.spec.ID
 	w := &ensureWaiter{reply: c.reply, queuedAt: time.Now(), reserve: c.reserve, clusterStart: c.clusterStart}
 	if st.spec.AdmissionWaitTimeoutSeconds > 0 {
 		d := time.Duration(st.spec.AdmissionWaitTimeoutSeconds) * time.Second
@@ -2758,8 +2841,10 @@ func (o *owner) handleEnsure(c cmdEnsure) {
 			o.m.postCmd(cmdWaiterTimeout{specID: specID, reply: reply})
 		})
 	}
+	if !o.wantsUp(st) {
+		endDependencyWait(st)
+	}
 	st.pending = append(st.pending, w)
-	o.admitAndStart(specID)
 }
 
 // ensureTarget resolves what an ensure names to the state it is admitted as,
@@ -3539,6 +3624,44 @@ func (o *owner) admitAndStart(specID string) {
 	o.admitAndStartWith(specID, true)
 }
 
+// permitStart asks the policy whether st may start (Permit). held reports
+// that the start now waits for an off-owner verification of its installed
+// binary (heldForInstalledVerify: ErrVerificationCold); otherwise err is the
+// refusal, nil when permitted. A cold verdict that the wait does not take
+// (a change seen again right after a verification) is refused as a changed
+// file.
+func (o *owner) permitStart(st *specState, specID string) (held bool, err error) {
+	err = o.policy.Permit(st.spec)
+	afterVerify := st.verifiedOK
+	st.verifiedOK = false // consumed by this ask
+	if errors.Is(err, ErrVerificationCold) {
+		changed := errors.Is(err, ErrEntrypointChanged)
+		if !changed {
+			// No result, or one that aged: not a change, so whatever change
+			// came before it is no longer the previous miss.
+			st.verifyRetried = false
+		}
+		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
+			return true, nil
+		}
+		err = installedVerifyFailure(installedClass("file changed"))
+	}
+	st.verifyRetried = false
+	return false, err
+}
+
+// heldForResolve holds a permitted start for the dependency resolve: a
+// native start of a file of an installed package waits for the off-owner
+// re-verification of that package and its shared packages, whatever
+// permitted the binary (heldForDependencies); and the beneficiary of an
+// eviction whose victim has exited keeps first refusal on the freed capacity
+// while its own dependency resolve runs, so no other start may take it first
+// (heldForFirstClaim). wasWaitingOnDeps and wasClaiming are st's dependency
+// wait and first claim going into this ask.
+func (o *owner) heldForResolve(st *specState, specID string, wasWaitingOnDeps, wasClaiming bool) bool {
+	return o.heldForDependencies(st, specID, wasWaitingOnDeps) || o.heldForFirstClaim(st, specID, wasClaiming)
+}
+
 // admitAndStartWith is admitAndStart, with the eviction an admission asks for
 // carried out only when mayEvict holds. A re-ask with mayEvict false starts the
 // spec only into room that is free now and otherwise leaves it as it is,
@@ -3577,6 +3700,12 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// nor a grace waiter, and a stale true must never be able to select it for a
 	// sample or grace wake.
 	wasWaitingOnWSLVM := st.waitingOnWSLVM
+	// A dependency wait that is still going on keeps its generation tag and
+	// its first claim across this re-ask (heldForDependencies); a claim it
+	// held going in, kept or consumed, exempts it from being held by one
+	// (heldForFirstClaim).
+	wasWaitingOnDeps := st.waitingOnDeps
+	wasClaiming := !st.firstClaimUntil.IsZero()
 	st.waitingOnRAM = false
 	st.waitingOnWSLVM = false
 	st.waitingOnWSLStart = false
@@ -3585,6 +3714,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	st.waitingOnSibling = false
 	st.waitingOnWSLUID = false
 	st.waitingOnVerify = false
+	st.waitingOnDeps = false
 	// The claimed member blocking this admission is decided afresh on every ask
 	// and recorded once, on the way out, so a wait that stays blocked by the
 	// same member does not ring the transitions doorbell on every re-ask.
@@ -3611,24 +3741,15 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// Permit lets through goes on to exec in this very turn (or is decided
 	// again, entry-point check included, by a later ask), so a delete that
 	// marks the package meanwhile is still caught here.
-	err := o.policy.Permit(st.spec)
-	afterVerify := st.verifiedOK
-	st.verifiedOK = false // consumed by this ask
-	if errors.Is(err, ErrVerificationCold) {
-		changed := errors.Is(err, ErrEntrypointChanged)
-		if !changed {
-			// No result, or one that aged: not a change, so whatever change
-			// came before it is no longer the previous miss.
-			st.verifyRetried = false
-		}
-		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
-			return
-		}
-		err = installedVerifyFailure(installedClass("file changed"))
+	held, err := o.permitStart(st, specID)
+	if held {
+		return
 	}
-	st.verifyRetried = false
 	if err != nil {
 		o.setNotPermitted(st, err.Error())
+		return
+	}
+	if o.heldForResolve(st, specID, wasWaitingOnDeps, wasClaiming) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that
@@ -5066,6 +5187,10 @@ func (o *owner) startProcess(st *specState) {
 		o.refuseExpansion(st, err)
 		return
 	}
+	// The verified shared library dirs of this admission, before anything
+	// reads ex: the exec, the reported command and the log masker all see
+	// the environment that runs.
+	ex = injectStartLibraryDirs(ex, spec, st.libDirs)
 
 	// Provision the spec's config files BEFORE anything is exec'd: the child
 	// reads them at startup, so they must already exist, complete, with the real
@@ -5569,6 +5694,23 @@ func (o *owner) handleChildExited(c cmdChildExited) {
 	o.onProcExited(st, c.exitErr)
 }
 
+// askBeneficiaries asks the beneficiaries of an exited victim's eviction
+// (its drainedFor) by name, in order, before the victim's own re-admission.
+// A beneficiary those asks left waiting for its dependency resolve then
+// keeps its first refusal while that one wait lasts, at most
+// firstClaimBound: every other start, the victim's own included, is held
+// meanwhile (heldForFirstClaim).
+func (o *owner) askBeneficiaries(drainedFor []string) {
+	for _, id := range drainedFor {
+		o.reask(id)
+	}
+	for _, id := range drainedFor {
+		if b := o.specs[id]; b != nil {
+			o.grantFirstClaim(b)
+		}
+	}
+}
+
 func (o *owner) onProcExited(st *specState, exitErr error) {
 	proc := st.proc
 	// The generation's log-file tailers (#430) begin their grace first, for
@@ -5675,7 +5817,10 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 	// Whoever this generation was evicted FOR gets its admission attempt
 	// before this spec may re-admit itself -- see specState.drainedFor.
 	// Consumed unconditionally: the claim belongs to THIS generation's exit,
-	// and a later drain records its own beneficiaries.
+	// and a later drain records its own beneficiaries. A beneficiary the ask
+	// leaves waiting for its dependency resolve carries its first refusal on
+	// as a first claim of its own (grantFirstClaim), which ends with that
+	// wait.
 	drainedFor := st.drainedFor
 	st.drainedFor = nil
 	// I4 fix: classify by whether THIS GENERATION ever passed a health
@@ -5785,9 +5930,7 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 			// wakeAdmissionCandidates below would reach them too, but it
 			// would also reach the victim, and only this explicit step
 			// guarantees the ordering between the two.
-			for _, id := range drainedFor {
-				o.reask(id)
-			}
+			o.askBeneficiaries(drainedFor)
 			// For a burst instance with nobody waiting this is also where it
 			// is retired (admitAndStart's deferred retireIfSpent).
 			o.admitAndStart(st.spec.ID)
@@ -6789,6 +6932,7 @@ func (o *owner) handleClose() {
 	// wake.
 	cancelTimer(o.m, &o.graceTimer)
 	o.graceTimerAt = time.Time{}
+	cancelTimer(o.m, &o.firstClaimTimer)
 	// Every log-file tailer still in its post-exit grace ends now, with one
 	// final read (#430): the agent is going away, and Close waits for each of
 	// them (awaitLogFileTails is in m.wg). The tailers of the drains begun

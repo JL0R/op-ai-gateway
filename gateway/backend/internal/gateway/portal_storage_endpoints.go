@@ -31,6 +31,7 @@ const (
 	codeStorageLengthRequired   = "storage.length_required"
 	codeStorageChunkIncomplete  = "storage.chunk_incomplete"
 	codeStorageHFFailed         = "storage.hf_failed"
+	codeStorageGitHubFailed     = "storage.github_failed"
 	// codeUploadInvalidRequest is the listener-style code of a malformed chunk
 	// request (bad index, offset or query).
 	codeUploadInvalidRequest = "upload.invalid_request"
@@ -43,10 +44,16 @@ const (
 var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "managing this storage server is not allowed"},
 	{err: portal.ErrStoragePackageBusy, status: http.StatusConflict, code: "storage.package_busy", msg: "the package is being changed; try again once that is finished"},
+	{err: routing.ErrStoragePackageHasDependants, status: http.StatusConflict, code: "storage.package_in_use", msg: "other packages still depend on this shared package; remove the dependency first"},
+	{err: portal.ErrStorageInvalidDependency, status: http.StatusBadRequest, code: "storage.invalid_dependency", msgFn: storageInvalidDependencyMsg},
+	{err: portal.ErrStorageCompareInvalid, status: http.StatusBadRequest, code: "storage.compare_invalid", msgFn: storageCompareInvalidMsg},
+	{err: portal.ErrStorageExtractInvalid, status: http.StatusBadRequest, code: "storage.extract_invalid", msgFn: storageExtractInvalidMsg},
 	{err: routing.ErrStoragePackageNotFound, status: http.StatusNotFound, code: "storage.package_not_found", msg: "package not found"},
 	{err: routing.ErrStorageJobFinished, status: http.StatusConflict, code: "storage.job_finished", msg: "the job has already finished"},
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
-	{err: portal.ErrStorageVersionNotAllowed, status: http.StatusBadRequest, code: "storage.version_not_allowed", msg: "a model package has no version"},
+	{err: portal.ErrStorageVariantRequiresVersion, status: http.StatusBadRequest, code: "storage.variant_requires_version", msg: "a model variant needs a version"},
+	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msgFn: storageAgentTooOldMsg},
+	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of " + strings.Join(routing.StoragePlatforms(), ", ")},
 	{err: portal.ErrStorageDirNotConfigured, status: http.StatusConflict, code: "storage.dir_not_configured", msg: "the storage server has no active storage directory for this package kind"},
 	{err: portal.ErrStorageSpaceUnknown, status: http.StatusConflict, code: "storage.space_unknown", msg: "the free space of the storage directory is not known"},
 	{err: portal.ErrStorageSpaceInsufficient, status: http.StatusConflict, code: "storage.space_insufficient", msg: "the storage directory does not have enough free space"},
@@ -59,10 +66,18 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageHFListingNotReady, status: http.StatusConflict, code: "storage.hf_listing_not_ready", msg: "the listing is still pending or has failed"},
 	{err: portal.ErrStorageHFListingLimit, status: http.StatusTooManyRequests, code: "storage.hf_listing_limit", msg: "too many listings are pending; try again shortly"},
 	{err: portal.ErrStorageHFImportInvalid, status: http.StatusBadRequest, code: "storage.hf_import_invalid", msgFn: storageHFImportInvalidMsg},
+	{err: portal.ErrStorageGitHubSourceInvalid, status: http.StatusBadRequest, code: "storage.github_source_invalid", msgFn: storageGitHubSourceInvalidMsg},
+	{err: portal.ErrStorageGitHubSourceNotFound, status: http.StatusNotFound, code: "storage.github_source_not_found", msg: "GitHub source not found"},
+	{err: portal.ErrStorageGitHubSourceExists, status: http.StatusConflict, code: "storage.github_source_exists", msg: "the storage server already has a source for this repository"},
+	{err: portal.ErrStorageGitHubListingExpired, status: http.StatusGone, code: "storage.github_listing_expired", msg: "the listing is unknown or has expired; list the releases again"},
+	{err: portal.ErrStorageGitHubListingNotReady, status: http.StatusConflict, code: "storage.github_listing_not_ready", msg: "the listing is still pending or has failed"},
+	{err: portal.ErrStorageGitHubListingLimit, status: http.StatusTooManyRequests, code: "storage.github_listing_limit", msg: "too many listings are pending; try again shortly"},
+	{err: portal.ErrStorageGitHubImportInvalid, status: http.StatusBadRequest, code: "storage.github_import_invalid", msgFn: storageGitHubImportInvalidMsg},
 	{err: portal.ErrStoragePackageNotReady, status: http.StatusConflict, code: "storage.package_not_ready", msg: "the package is not ready to be copied"},
 	{err: portal.ErrStorageCopyInvalid, status: http.StatusBadRequest, code: "storage.copy_invalid", msgFn: storageCopyInvalidMsg},
 	{err: portal.ErrInstalledPackagesUnsupported, status: http.StatusConflict, code: "storage.installed_packages_unsupported", msg: "the agent of this server does not report installed packages"},
 	{err: portal.ErrInstalledPackageNotFound, status: http.StatusNotFound, code: "storage.installed_package_not_found", msg: "installed package not found"},
+	{err: portal.ErrInstalledVerifyUnsupported, status: http.StatusConflict, code: "storage.installed_verify_unsupported", msg: "the agent of this server cannot verify installed packages"},
 	{err: portal.ErrSMTPKeyRequired, status: http.StatusConflict, code: "storage.secret_key_required", msg: "an encryption key is required to keep upload secrets on a disk-backed store"},
 }
 
@@ -72,10 +87,47 @@ func storageUploadInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageUploadInvalid.Error()+": ")
 }
 
+// storageInvalidDependencyMsg is the reason wrapped in an
+// ErrStorageInvalidDependency.
+func storageInvalidDependencyMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageInvalidDependency.Error()+": ")
+}
+
+// storageCompareInvalidMsg is the reason wrapped in an ErrStorageCompareInvalid.
+func storageCompareInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageCompareInvalid.Error()+": ")
+}
+
+// storageExtractInvalidMsg is the reason wrapped in an ErrStorageExtractInvalid.
+func storageExtractInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageExtractInvalid.Error()+": ")
+}
+
+// storageAgentTooOldMsg is the reason wrapped in an ErrStorageAgentTooOld (an
+// extract names the content store), else the one of an upload or import.
+func storageAgentTooOldMsg(err error) string {
+	if msg, ok := strings.CutPrefix(err.Error(), portal.ErrStorageAgentTooOld.Error()+": "); ok {
+		return msg
+	}
+	return "the storage server's agent is too old for a package with a version, variant or platform; update the agent"
+}
+
 // storageHFImportInvalidMsg is the validation detail wrapped in an
 // ErrStorageHFImportInvalid.
 func storageHFImportInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageHFImportInvalid.Error()+": ")
+}
+
+// storageGitHubSourceInvalidMsg is the validation detail wrapped in an
+// ErrStorageGitHubSourceInvalid.
+func storageGitHubSourceInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageGitHubSourceInvalid.Error()+": ")
+}
+
+// storageGitHubImportInvalidMsg is the validation detail wrapped in an
+// ErrStorageGitHubImportInvalid.
+func storageGitHubImportInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageGitHubImportInvalid.Error()+": ")
 }
 
 // storageCopyInvalidMsg is the validation detail wrapped in an
@@ -95,7 +147,12 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../uploads/{job}/files/{index}?offset=N, and the Hugging Face routes POST
 // .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
 // copy routes GET .../packages/{pkg}/copy-targets and POST
-// .../packages/{pkg}/copies.
+// .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies and
+// .../packages/{pkg}/exclude-from-cleanup, and POST
+// .../compare, and POST .../extract, and the GitHub routes GET|POST
+// .../github/sources, PUT|DELETE .../github/sources/{sid}, POST
+// .../github/listings, GET .../github/listings/{rid} and POST
+// .../github/imports.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -111,19 +168,21 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		return
 	}
 	serverID := parts[0]
+	if leaf, ok := storageServerLeafRoutes[strings.Join(parts[1:], "/")]; ok {
+		leaf(s, w, r, token, serverID)
+		return
+	}
 	switch {
-	case len(parts) == 2 && parts[1] == "packages":
-		s.handleStorageCatalog(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "packages" && parts[2] != "":
 		s.handleStoragePackageDelete(w, r, token, serverID, parts[2])
-	case len(parts) == 2 && parts[1] == "jobs":
-		s.handleStorageJobList(w, r, token, serverID)
+	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "dependencies":
+		s.handleStoragePackageDependencies(w, r, token, serverID, parts[2])
+	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "exclude-from-cleanup":
+		s.handleStoragePackageExcluded(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copy-targets":
 		s.handleStorageCopyTargets(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
 		s.handleStorageCopies(w, r, token, serverID, parts[2])
-	case len(parts) == 2 && parts[1] == "mirror":
-		s.handleStorageMirror(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "mirror" && parts[2] == "cache-deletes":
 		s.handleStorageMirrorCacheDeletes(w, r, token, serverID)
 	case len(parts) >= 3 && parts[1] == "mirror" && parts[2] == "cache-listings":
@@ -132,9 +191,21 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		s.handlePortalStorageUploads(w, r, token, serverID, parts[2:])
 	case len(parts) >= 3 && parts[1] == "hf":
 		s.handlePortalStorageHF(w, r, token, serverID, parts[2:])
+	case len(parts) >= 3 && parts[1] == "github":
+		s.handlePortalStorageGitHub(w, r, token, serverID, parts[2:])
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// storageServerLeafRoutes are the storage-server subroutes of one segment
+// (.../{id}/{leaf}).
+var storageServerLeafRoutes = map[string]func(*Server, http.ResponseWriter, *http.Request, auth.Token, string){
+	"packages": (*Server).handleStorageCatalog,
+	"jobs":     (*Server).handleStorageJobList,
+	"compare":  (*Server).handleStorageCompare,
+	"extract":  (*Server).handleStorageExtract,
+	"mirror":   (*Server).handleStorageMirror,
 }
 
 // requireStorageServerItemModule is the module guard of the storage-server subroutes:
@@ -166,6 +237,100 @@ func (s *Server) handleStoragePackageDelete(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	job, err := s.Portal.DeleteStoragePackage(r.Context(), token, serverID, pkg)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageJobFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// storageDependenciesRequest is the body of PUT .../packages/{pkg}/dependencies:
+// the complete set of shared package ids the package depends on.
+type storageDependenciesRequest struct {
+	Dependencies []string `json:"dependencies"`
+}
+
+// handleStoragePackageDependencies serves PUT .../packages/{pkg}/dependencies.
+func (s *Server) handleStoragePackageDependencies(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var req storageDependenciesRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	dto, err := s.Portal.SetStoragePackageDependencies(r.Context(), token, serverID, pkg, req.Dependencies)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// storageExcludedRequest is the body of PUT
+// .../packages/{pkg}/exclude-from-cleanup; excluded is required.
+type storageExcludedRequest struct {
+	Excluded *bool `json:"excluded"`
+}
+
+// handleStoragePackageExcluded serves PUT
+// .../packages/{pkg}/exclude-from-cleanup: it marks the package as excluded
+// from the automatic retention of GitHub sources, or lifts the mark, and
+// answers the package.
+func (s *Server) handleStoragePackageExcluded(w http.ResponseWriter, r *http.Request, token auth.Token, serverID, pkg string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var req storageExcludedRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	if req.Excluded == nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the body must carry excluded (true or false)", ""))
+		return
+	}
+	dto, err := s.Portal.SetStoragePackageExcluded(r.Context(), token, serverID, pkg, *req.Excluded)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// storageCompareRequest is the body of POST .../compare: the package ids to
+// compare.
+type storageCompareRequest struct {
+	PackageIDs []string `json:"package_ids"`
+}
+
+// handleStorageCompare serves POST .../compare (a read: the catalog gate).
+func (s *Server) handleStorageCompare(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req storageCompareRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	dto, err := s.Portal.CompareStoragePackages(r.Context(), token, serverID, req.PackageIDs)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleStorageExtract serves POST .../extract: it starts an extract job and
+// answers the job.
+func (s *Server) handleStorageExtract(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req portal.ExtractRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	job, err := s.Portal.ExtractToSharedPackage(r.Context(), token, serverID, req)
 	if err != nil {
 		writePortalStorageError(w, err, codeStorageJobFailed)
 		return
@@ -273,38 +438,57 @@ func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Re
 }
 
 // handlePortalServerInstalledPackages backs GET
-// /api/portal/servers/{id}/installed-packages (the agent's installed inventory)
-// and DELETE .../installed-packages/{installJobId} (202 with the running
-// delete_installed job). Both are behind authorizeServer.
+// /api/portal/servers/{id}/installed-packages (the agent's installed inventory),
+// DELETE .../installed-packages/{installJobId} (202 with the running
+// delete_installed job) and POST .../installed-packages/{installJobId}/verify
+// (202 with the running installed_verify job). All are behind authorizeServer.
 func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
 	if !s.requireStorageModule(w, r) {
 		return
 	}
 	switch {
 	case len(rest) == 0:
-		if !requireMethod(w, r, http.MethodGet) {
-			return
-		}
-		dto, err := s.Portal.InstalledPackages(r.Context(), token, serverID)
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageInstalledFailed)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleInstalledPackageList(w, r, token, serverID)
 	case len(rest) == 1 && rest[0] != "":
-		if !requireMethod(w, r, http.MethodDelete) {
-			return
-		}
-		job, err := s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
-		if err != nil {
-			writePortalStorageError(w, err, codeStorageInstalledFailed)
-			return
-		}
-		s.overlayStorageProgress([]portal.StorageJobDTO{job})
-		writeJSON(w, http.StatusAccepted, job)
+		s.handleInstalledPackageJob(w, r, http.MethodDelete, func() (portal.StorageJobDTO, error) {
+			return s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
+		})
+	case len(rest) == 2 && rest[0] != "" && rest[1] == "verify":
+		s.handleInstalledPackageJob(w, r, http.MethodPost, func() (portal.StorageJobDTO, error) {
+			return s.Portal.VerifyInstalledPackage(r.Context(), token, serverID, rest[0])
+		})
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleInstalledPackageList backs GET .../installed-packages.
+func (s *Server) handleInstalledPackageList(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	dto, err := s.Portal.InstalledPackages(r.Context(), token, serverID)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageInstalledFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleInstalledPackageJob backs the delete and verify routes of one
+// installed package: method is the route's, create starts (or returns) the
+// running job, answered 202 with its live progress.
+func (s *Server) handleInstalledPackageJob(w http.ResponseWriter, r *http.Request, method string, create func() (portal.StorageJobDTO, error)) {
+	if !requireMethod(w, r, method) {
+		return
+	}
+	job, err := create()
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageInstalledFailed)
+		return
+	}
+	s.overlayStorageProgress([]portal.StorageJobDTO{job})
+	writeJSON(w, http.StatusAccepted, job)
 }
 
 // handlePortalStorageJobItem backs POST /api/portal/storage-jobs/{job}/cancel.

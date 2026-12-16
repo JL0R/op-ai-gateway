@@ -3256,3 +3256,77 @@ func TestMirrorToolAptGetAbsolute(t *testing.T) {
 		t.Errorf("env over file: %q, %v; want /opt/apt/apt-get", cfg.MirrorToolAptGet, err)
 	}
 }
+
+// TestStorageGitHubTokenEnv covers storage_github_token_env: unset by
+// default, read from the file and overridden by
+// OP_AGENT_STORAGE_GITHUB_TOKEN_ENV, and validated as an environment
+// variable name like storage_hf_token_env (the value is a name, never the
+// token).
+func TestStorageGitHubTokenEnv(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noEnv := func(string) string { return "" }
+	cfg, err := Load(base, noEnv)
+	if err != nil || cfg.StorageGitHubTokenEnv != "" {
+		t.Fatalf("default = %q, %v", cfg.StorageGitHubTokenEnv, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","storage_models_dir":"/srv/sm","storage_github_token_env":"GH_TOKEN"}`)
+	if cfg, err = Load([]string{"-config", path}, noEnv); err != nil || cfg.StorageGitHubTokenEnv != "GH_TOKEN" {
+		t.Fatalf("file = %q, %v", cfg.StorageGitHubTokenEnv, err)
+	}
+	env := map[string]string{"OP_AGENT_STORAGE_GITHUB_TOKEN_ENV": " MY_GH "}
+	if cfg, err = Load([]string{"-config", path}, func(k string) string { return env[k] }); err != nil || cfg.StorageGitHubTokenEnv != "MY_GH" {
+		t.Fatalf("env = %q, %v", cfg.StorageGitHubTokenEnv, err)
+	}
+
+	good := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
+		Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: "/srv/sm",
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+	}
+	for _, name := range []string{"_GH_token9", "GITHUB_TOKEN"} {
+		c := good
+		c.StorageGitHubTokenEnv = name
+		if err := c.Validate(); err != nil {
+			t.Errorf("%q rejected: %v", name, err)
+		}
+	}
+	for _, name := range []string{"1BAD", "GH-TOKEN", "ghp_secret value", "A=B"} {
+		c := good
+		c.StorageGitHubTokenEnv = name
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "storage_github_token_env") {
+			t.Errorf("%q: Validate() = %v, want an error naming the setting", name, err)
+		} else if strings.Contains(err.Error(), name) {
+			t.Errorf("%q: the error echoes the value (it may be a misplaced token): %v", name, err)
+		}
+	}
+}
+
+// TestInstallDedupHardlinks pins install_dedup_hardlinks: off by default,
+// read from the file, overridden by OP_AGENT_INSTALL_DEDUP_HARDLINKS (env >
+// file > default, like the other booleans), and with no flag form.
+func TestInstallDedupHardlinks(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	cfg, err := Load(base, noenv)
+	if err != nil || cfg.InstallDedupHardlinks {
+		t.Fatalf("default = %v (err %v), want false", cfg.InstallDedupHardlinks, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","install_dedup_hardlinks":true}`)
+	if cfg, err = Load([]string{"-config", path}, noenv); err != nil || !cfg.InstallDedupHardlinks {
+		t.Fatalf("file = %v (err %v), want true", cfg.InstallDedupHardlinks, err)
+	}
+	if cfg, err = Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_DEDUP_HARDLINKS": "true"})); err != nil || !cfg.InstallDedupHardlinks {
+		t.Fatalf("env = %v (err %v), want true", cfg.InstallDedupHardlinks, err)
+	}
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{"OP_AGENT_INSTALL_DEDUP_HARDLINKS": "false"}))
+	if err != nil || cfg.InstallDedupHardlinks {
+		t.Fatalf("env over file = %v (err %v), want false", cfg.InstallDedupHardlinks, err)
+	}
+	if _, err = Load(append([]string{"-install-dedup-hardlinks"}, base...), noenv); err == nil {
+		t.Error("a -install-dedup-hardlinks flag was accepted, want none (file or environment only)")
+	}
+}

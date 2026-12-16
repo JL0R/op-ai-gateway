@@ -5,8 +5,6 @@ package storage
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +20,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -54,7 +51,6 @@ const (
 	hfIdleReadTimeout    = 60 * time.Second
 	hfMaxRedirects       = 10
 	hfCheckpointEvery    = 64 << 20
-	hfCopyBufSize        = 1 << 20
 	hfMaxPathLen         = 1024
 	hfErrorBodyDrainSize = 64 << 10
 )
@@ -99,21 +95,6 @@ func validHFPath(p string) bool {
 	}
 	return true
 }
-
-// hfError is a classified Hugging Face failure. Its message is a fixed
-// English text: never a URL, a response body or the token.
-type hfError struct {
-	code       string
-	msg        string
-	retryable  bool
-	retryAfter time.Duration
-}
-
-func (e *hfError) Error() string { return e.code + ": " + e.msg }
-
-func hfFail(code, msg string) *hfError { return &hfError{code: code, msg: msg} }
-
-func hfRetryable(code, msg string) *hfError { return &hfError{code: code, msg: msg, retryable: true} }
 
 // hfClient talks to the Hugging Face Hub (or a mirror at the configured
 // endpoint). The token is read from the environment at every request and is
@@ -168,11 +149,11 @@ func newHFClient(endpoint, tokenEnv string) *hfClient {
 // file names, sizes and ids.
 func checkHFRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= hfMaxRedirects {
-		return hfFail(errHFBadResponse, "too many redirects")
+		return fetchFail(errHFBadResponse, "too many redirects")
 	}
 	orig := via[0].URL
 	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-		return hfFail(errHFBadResponse, "redirect away from https refused")
+		return fetchFail(errHFBadResponse, "redirect away from https refused")
 	}
 	if !strings.EqualFold(req.URL.Host, orig.Host) {
 		req.Header.Del("Authorization")
@@ -185,7 +166,7 @@ func checkHFRedirect(req *http.Request, via []*http.Request) error {
 func (c *hfClient) newRequest(ctx context.Context, u string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, hfFail(errHFInvalidRequest, "request could not be built")
+		return nil, fetchFail(errHFInvalidRequest, "request could not be built")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	if c.tokenEnv != "" {
@@ -203,7 +184,7 @@ func (c *hfClient) do(req *http.Request) (*http.Response, error) {
 	if err == nil {
 		return resp, nil
 	}
-	var he *hfError
+	var he *fetchError
 	if errors.As(err, &he) {
 		return nil, he
 	}
@@ -214,76 +195,29 @@ func (c *hfClient) do(req *http.Request) (*http.Response, error) {
 	// some causes embed URL text (a malformed Location header) or the
 	// address.
 	slog.Warn("storage: hugging face request failed", "kind", transportKind(err))
-	return nil, hfRetryable(errHFUnavailable, "hugging face could not be reached")
+	return nil, fetchRetryable(errHFUnavailable, "hugging face could not be reached")
 }
 
-// transportKind classifies a transport failure without any of its text:
-// timeout, dns, tls, refused, reset, the net.OpError operation, or other.
-func transportKind(err error) string {
-	var dnsErr *net.DNSError
-	var certErr *tls.CertificateVerificationError
-	var hostErr x509.HostnameError
-	var authErr x509.UnknownAuthorityError
-	var invalidErr x509.CertificateInvalidError
-	var recErr tls.RecordHeaderError
-	var opErr *net.OpError
-	var ne net.Error
-	switch {
-	case errors.As(err, &dnsErr):
-		return "dns"
-	case errors.As(err, &certErr), errors.As(err, &hostErr), errors.As(err, &authErr),
-		errors.As(err, &invalidErr), errors.As(err, &recErr):
-		return "tls"
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return "refused"
-	case errors.Is(err, syscall.ECONNRESET):
-		return "reset"
-	case errors.As(err, &ne) && ne.Timeout():
-		return "timeout"
-	case errors.As(err, &opErr):
-		return opErr.Op
-	}
-	return "other"
-}
-
-// statusError maps a non-success HTTP status to an hfError. The body is
+// statusError maps a non-success HTTP status to a fetchError. The body is
 // drained (bounded) and never looked at.
-func statusError(resp *http.Response) *hfError {
+func statusError(resp *http.Response) *fetchError {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, hfErrorBodyDrainSize))
 	switch code := resp.StatusCode; {
 	case code == http.StatusNotFound || code == http.StatusGone:
-		return hfFail(errHFNotFound, "repository, revision or file not found")
+		return fetchFail(errHFNotFound, "repository, revision or file not found")
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
-		return hfFail(errHFUnauthorized, "access denied (gated repository or missing token)")
+		return fetchFail(errHFUnauthorized, "access denied (gated repository or missing token)")
 	case code == http.StatusTooManyRequests:
-		e := hfRetryable(errHFRateLimited, "rate limited by hugging face")
+		e := fetchRetryable(errHFRateLimited, "rate limited by hugging face")
 		e.retryAfter = retryAfter(resp.Header.Get("Retry-After"))
 		return e
 	case code >= 500:
-		e := hfRetryable(errHFUnavailable, "hugging face answered HTTP "+strconv.Itoa(code))
+		e := fetchRetryable(errHFUnavailable, "hugging face answered HTTP "+strconv.Itoa(code))
 		e.retryAfter = retryAfter(resp.Header.Get("Retry-After"))
 		return e
 	default:
-		return hfFail(errHFBadResponse, "unexpected HTTP status "+strconv.Itoa(code))
+		return fetchFail(errHFBadResponse, "unexpected HTTP status "+strconv.Itoa(code))
 	}
-}
-
-// retryAfter parses a Retry-After value (seconds or an HTTP date); 0 when
-// absent or invalid.
-func retryAfter(v string) time.Duration {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0
-	}
-	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-		return time.Duration(n) * time.Second
-	}
-	if t, err := http.ParseTime(v); err == nil {
-		if d := time.Until(t); d > 0 {
-			return d
-		}
-	}
-	return 0
 }
 
 // getJSON fetches u (one listing call, bounded by hfListCallTimeout and
@@ -296,7 +230,7 @@ func (c *hfClient) getJSON(ctx context.Context, u string, v any) (http.Header, e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return hfRetryable(errHFUnavailable, "hugging face listing timed out or was interrupted")
+		return fetchRetryable(errHFUnavailable, "hugging face listing timed out or was interrupted")
 	}
 	req, err := c.newRequest(cctx, u)
 	if err != nil {
@@ -305,7 +239,7 @@ func (c *hfClient) getJSON(ctx context.Context, u string, v any) (http.Header, e
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.do(req)
 	if err != nil {
-		var he *hfError
+		var he *fetchError
 		if errors.As(err, &he) {
 			return nil, he
 		}
@@ -320,10 +254,10 @@ func (c *hfClient) getJSON(ctx context.Context, u string, v any) (http.Header, e
 		return nil, interrupted()
 	}
 	if len(raw) > hfMaxPageBytes {
-		return nil, hfFail(errHFBadResponse, "listing response too large")
+		return nil, fetchFail(errHFBadResponse, "listing response too large")
 	}
 	if err := json.Unmarshal(raw, v); err != nil {
-		return nil, hfFail(errHFBadResponse, "listing response is not valid JSON")
+		return nil, fetchFail(errHFBadResponse, "listing response is not valid JSON")
 	}
 	return resp.Header, nil
 }
@@ -344,7 +278,7 @@ type hfTreeEntry struct {
 // that commit (directories are skipped), at most hfMaxListFiles of them.
 func (c *hfClient) List(ctx context.Context, repo, revision string) (commit string, files []transfer.HFFileSpec, truncated bool, err error) {
 	if !validHFRepo(repo) || !validHFRevision(revision) {
-		return "", nil, false, hfFail(errHFInvalidRepo, "invalid repository or revision")
+		return "", nil, false, fetchFail(errHFInvalidRepo, "invalid repository or revision")
 	}
 	var info struct {
 		SHA string `json:"sha"`
@@ -353,7 +287,7 @@ func (c *hfClient) List(ctx context.Context, repo, revision string) (commit stri
 		return "", nil, false, err
 	}
 	if !validHFCommit(info.SHA) {
-		return "", nil, false, hfFail(errHFBadResponse, "revision did not resolve to a commit")
+		return "", nil, false, fetchFail(errHFBadResponse, "revision did not resolve to a commit")
 	}
 	commit = info.SHA
 	files, truncated, err = c.listTree(ctx, c.endpoint+"/api/models/"+repo+"/tree/"+commit+"?recursive=true&expand=true")
@@ -374,7 +308,7 @@ func (c *hfClient) listTree(ctx context.Context, next string) (files []transfer.
 			return files, true, nil
 		}
 		if _, dup := seen[next]; dup {
-			return nil, false, hfFail(errHFBadResponse, "listing pagination loops")
+			return nil, false, fetchFail(errHFBadResponse, "listing pagination loops")
 		}
 		seen[next] = struct{}{}
 		var entries []hfTreeEntry
@@ -406,7 +340,7 @@ func appendTreeFiles(files []transfer.HFFileSpec, entries []hfTreeEntry) (_ []tr
 		}
 		f, ok := hfFileOf(e)
 		if !ok {
-			return nil, false, hfFail(errHFBadResponse, "listing holds an invalid file entry")
+			return nil, false, fetchFail(errHFBadResponse, "listing holds an invalid file entry")
 		}
 		if len(files) == hfMaxListFiles {
 			return files, true, nil
@@ -483,15 +417,15 @@ func linkRelIsNext(params string) bool {
 func (c *hfClient) resolvePageLink(current, target string) (string, error) {
 	cur, err := url.Parse(current)
 	if err != nil {
-		return "", hfFail(errHFBadResponse, "invalid listing page link")
+		return "", fetchFail(errHFBadResponse, "invalid listing page link")
 	}
 	ref, err := url.Parse(target)
 	if err != nil {
-		return "", hfFail(errHFBadResponse, "invalid listing page link")
+		return "", fetchFail(errHFBadResponse, "invalid listing page link")
 	}
 	u := cur.ResolveReference(ref)
 	if !strings.EqualFold(u.Scheme, c.base.Scheme) || !strings.EqualFold(u.Host, c.base.Host) || u.User != nil {
-		return "", hfFail(errHFBadResponse, "listing page link leaves the endpoint")
+		return "", fetchFail(errHFBadResponse, "listing page link leaves the endpoint")
 	}
 	return u.String(), nil
 }
@@ -506,65 +440,40 @@ func (c *hfClient) fileURL(repo, commit, p string) string {
 	return c.endpoint + "/" + repo + "/resolve/" + commit + "/" + strings.Join(segs, "/")
 }
 
+// hfDownloadCodes are the error codes of a Hugging Face download.
+var hfDownloadCodes = downloadCodes{
+	unavailable:  errHFUnavailable,
+	sizeMismatch: errHFSizeMismatch,
+	noSpace:      errHFNoSpace,
+	ioFailed:     errHFIOFailed,
+}
+
+// ranged is the client's Range download (rangeDownload), with the
+// checkpoint interval and idle timeout as they are now.
+func (c *hfClient) ranged() rangeDownload {
+	return rangeDownload{
+		codes:           hfDownloadCodes,
+		newRequest:      c.newRequest,
+		do:              c.do,
+		status:          statusError,
+		checkpointEvery: c.checkpointEvery,
+		idle:            c.idle,
+	}
+}
+
 // download appends the rest of file f to dst. An LFS file resumes at
 // dst.Offset() with a Range request (206 continues, 200 starts over at 0); a
 // non-LFS file always starts at 0. It never writes past f.Size: a longer body
 // is hf.size_mismatch. dst is checkpointed every checkpointEvery bytes and at
 // the end; progress gets dst's offset after every write (and after a reset).
 // A stalled body (no bytes for the idle timeout), a dropped connection, a 5xx
-// and a 429 are retryable hfErrors; the caller resumes from dst.Offset().
+// and a 429 are retryable fetchErrors; the caller resumes from dst.Offset().
 func (c *hfClient) download(ctx context.Context, repo, commit string, f transfer.HFFileSpec, dst *resumable.File, progress func(int64)) error {
-	reset := func() error { return resetDownload(dst, progress) }
+	reset := func() error { return resetDownload(dst, progress, hfDownloadCodes) }
 	if done, err := prepareDownloadOffset(f, dst, reset); err != nil || done {
 		return err
 	}
-	rctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	req, err := c.newRequest(rctx, c.fileURL(repo, commit, f.Path))
-	if err != nil {
-		return err
-	}
-	offset := dst.Offset()
-	if offset > 0 {
-		req.Header.Set("Range", "bytes="+strconv.FormatInt(offset, 10)+"-")
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if err := acceptDownloadResponse(resp, offset, reset); err != nil {
-		return err
-	}
-	remaining := f.Size - dst.Offset()
-	if resp.ContentLength >= 0 && resp.ContentLength != remaining {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, hfErrorBodyDrainSize))
-		return hfFail(errHFSizeMismatch, "file size differs from its listed size")
-	}
-	idle := time.AfterFunc(c.idle, func() { cancel(errDownloadStalled) })
-	defer idle.Stop()
-	if err := c.copyDownloadBody(ctx, rctx, resp.Body, dst, f.Size, progress, idle); err != nil {
-		return err
-	}
-	// Exactly f.Size bytes are on disk; anything more in the body is a lie
-	// about the size, never written.
-	var one [1]byte
-	if n, _ := io.ReadFull(resp.Body, one[:]); n > 0 {
-		return hfFail(errHFSizeMismatch, "file is longer than its listed size")
-	}
-	if err := dst.Checkpoint(); err != nil {
-		return writeFailure(err)
-	}
-	return nil
-}
-
-// resetDownload truncates dst to empty and reports offset 0.
-func resetDownload(dst *resumable.File, progress func(int64)) error {
-	if err := dst.Reset(); err != nil {
-		return writeFailure(err)
-	}
-	progress(0)
-	return nil
+	return c.ranged().fetch(ctx, c.fileURL(repo, commit, f.Path), f.Size, dst, progress)
 }
 
 // prepareDownloadOffset settles where a download resumes: a non-LFS file
@@ -582,121 +491,6 @@ func prepareDownloadOffset(f transfer.HFFileSpec, dst *resumable.File, reset fun
 		}
 	}
 	return dst.Offset() == f.Size, nil
-}
-
-// acceptDownloadResponse checks the response status against the requested
-// offset: a 206 must start exactly there (else the file restarts and the
-// attempt is retryable), a 200 starts the file over, a 416 means the file is
-// shorter than listed, and anything else is a status error.
-func acceptDownloadResponse(resp *http.Response, offset int64, reset func() error) error {
-	switch {
-	case resp.StatusCode == http.StatusPartialContent && offset > 0:
-		if start, ok := contentRangeStart(resp.Header.Get("Content-Range")); !ok || start != offset {
-			// Not the range asked for: start over without a range.
-			if err := reset(); err != nil {
-				return err
-			}
-			return hfRetryable(errHFUnavailable, "unexpected partial response; restarting the file")
-		}
-	case resp.StatusCode == http.StatusOK:
-		if offset > 0 {
-			if err := reset(); err != nil {
-				return err
-			}
-		}
-	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, hfErrorBodyDrainSize))
-		return hfFail(errHFSizeMismatch, "file is shorter than its listed size")
-	default:
-		return statusError(resp)
-	}
-	return nil
-}
-
-// copyDownloadBody copies body into dst until dst holds size bytes, never
-// past it, resetting the idle timer on every read that brings bytes and
-// checkpointing every checkpointEvery bytes.
-func (c *hfClient) copyDownloadBody(ctx, rctx context.Context, body io.Reader, dst *resumable.File, size int64, progress func(int64), idle *time.Timer) error {
-	buf := make([]byte, hfCopyBufSize)
-	var sinceCheckpoint int64
-	for dst.Offset() < size {
-		want := min(int64(len(buf)), size-dst.Offset())
-		n, rerr := body.Read(buf[:want])
-		if n > 0 {
-			idle.Reset(c.idle)
-			if err := c.writeDownloadChunk(dst, buf[:n], &sinceCheckpoint, progress); err != nil {
-				return err
-			}
-		}
-		if rerr != nil {
-			return downloadReadEnd(ctx, rctx, rerr, dst.Offset() < size)
-		}
-	}
-	return nil
-}
-
-// writeDownloadChunk appends p to dst, reports the new offset and
-// checkpoints once sinceCheckpoint reaches checkpointEvery.
-func (c *hfClient) writeDownloadChunk(dst *resumable.File, p []byte, sinceCheckpoint *int64, progress func(int64)) error {
-	if _, err := dst.Write(p); err != nil {
-		return writeFailure(err)
-	}
-	progress(dst.Offset())
-	*sinceCheckpoint += int64(len(p))
-	if *sinceCheckpoint >= c.checkpointEvery {
-		if err := dst.Checkpoint(); err != nil {
-			return writeFailure(err)
-		}
-		*sinceCheckpoint = 0
-	}
-	return nil
-}
-
-// downloadReadEnd classifies the read error that ended a body copy: an EOF
-// short of the listed size is hf.size_mismatch, an EOF at it is no error, and
-// anything else is the caller's cancellation or a retryable stall or drop.
-func downloadReadEnd(ctx, rctx context.Context, rerr error, short bool) error {
-	if errors.Is(rerr, io.EOF) && short {
-		return hfFail(errHFSizeMismatch, "file is shorter than its listed size")
-	}
-	if errors.Is(rerr, io.EOF) {
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if errors.Is(context.Cause(rctx), errDownloadStalled) {
-		return hfRetryable(errHFUnavailable, "download stalled")
-	}
-	return hfRetryable(errHFUnavailable, "download interrupted")
-}
-
-var errDownloadStalled = errors.New("storage: download stalled")
-
-// writeFailure classifies a local write or checkpoint error.
-func writeFailure(err error) *hfError {
-	if isNoSpace(err) {
-		return hfFail(errHFNoSpace, "the storage volume is full")
-	}
-	slog.Warn("storage: writing a download to staging failed", "error", err)
-	return hfFail(errHFIOFailed, "staging could not be written")
-}
-
-// contentRangeStart parses the first byte position of "bytes a-b/c".
-func contentRangeStart(v string) (int64, bool) {
-	rest, ok := strings.CutPrefix(strings.TrimSpace(v), "bytes ")
-	if !ok {
-		return 0, false
-	}
-	a, _, ok := strings.Cut(rest, "-")
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(a), 10, 64)
-	if err != nil || n < 0 {
-		return 0, false
-	}
-	return n, true
 }
 
 // gitBlobPrefix is the header git hashes in front of a blob's content.
