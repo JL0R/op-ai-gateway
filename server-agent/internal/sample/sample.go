@@ -160,9 +160,12 @@ type InstalledPackage struct {
 	// for a package without a snapshot or before its first check.
 	Verification *Verification `json:"verification,omitempty"`
 	// Shared marks a shared package (installed below the install dir's
-	// .shared directory); Dependencies are the shared packages the package
-	// depends on, by key and digest. Both are omitted when unset.
+	// .shared directory), AsDependency one installed only because a
+	// dependant needed it (removed again with its last dependant);
+	// Dependencies are the shared packages the package depends on, by key
+	// and digest. All are omitted when unset.
 	Shared       bool                  `json:"shared,omitempty"`
+	AsDependency bool                  `json:"as_dependency,omitempty"`
 	Dependencies []InstalledDependency `json:"dependencies,omitempty"`
 }
 

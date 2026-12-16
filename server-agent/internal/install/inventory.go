@@ -45,8 +45,8 @@ func (v *installedInventory) init(l PackageLedger) {
 // record's "wsl:<distro>" for one in a WSL distro. A snapshot record carries its last
 // verification result from verifs, once it has one: the snapshot digest
 // recomputed from the disk (never the ledger's) and the state, class and
-// time; any other record carries neither. A shared record carries Shared, a
-// dependant its Dependencies by key and digest.
+// time; any other record carries neither. A shared record carries Shared
+// and AsDependency, a dependant its Dependencies by key and digest.
 func installedPackages(recs []Record, verifs map[string]PackageVerification) []sample.InstalledPackage {
 	out := make([]sample.InstalledPackage, 0, len(recs))
 	for _, r := range recs {
@@ -62,7 +62,7 @@ func installedPackages(recs []Record, verifs map[string]PackageVerification) []s
 			JobID: r.JobID, PackageID: r.PackageID, Kind: r.Kind, Category: r.Category,
 			Name: r.Name, Version: r.Version, Variant: r.Variant, Digest: r.Digest, Path: r.Path,
 			Files: len(r.Files), Bytes: n, InstalledAt: r.InstalledAt, Target: target,
-			Shared: r.Shared, Dependencies: installedDependencies(r.Dependencies),
+			Shared: r.Shared, AsDependency: r.AsDependency, Dependencies: installedDependencies(r.Dependencies),
 		}
 		if v, ok := verifs[r.JobID]; ok && r.SnapshotDigest != "" {
 			p.SnapshotDigest = v.Digest

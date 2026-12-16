@@ -95,8 +95,9 @@ func TestInventoryReportsVariant(t *testing.T) {
 }
 
 // TestInventoryReportsSharedAndDeps: a shared package's entry carries
-// shared, a dependant's its dependencies by key and digest; a plain entry
-// carries neither.
+// shared (and as_dependency when installed only for a dependant), a
+// dependant's its dependencies by key and digest; a plain entry carries
+// none of them.
 func TestInventoryReportsSharedAndDeps(t *testing.T) {
 	e := newLedgerEnv(t)
 	led := e.open(t)
@@ -110,16 +111,16 @@ func TestInventoryReportsSharedAndDeps(t *testing.T) {
 	}
 	in := ledgerInstaller(t, e, led, nil)
 
-	if got := inventoryEntry(t, in, "j-sh"); !got.Shared || len(got.Dependencies) != 0 {
+	if got := inventoryEntry(t, in, "j-sh"); !got.Shared || !got.AsDependency || len(got.Dependencies) != 0 {
 		t.Fatalf("shared entry = %+v", got)
 	}
 	want := []sample.InstalledDependency{{Kind: "binary", Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: sh.Digest}}
-	if got := inventoryEntry(t, in, "j-dep"); got.Shared || !reflect.DeepEqual(got.Dependencies, want) {
+	if got := inventoryEntry(t, in, "j-dep"); got.Shared || got.AsDependency || !reflect.DeepEqual(got.Dependencies, want) {
 		t.Fatalf("dependant entry = %+v", got)
 	}
 	raw, err := json.Marshal(inventoryEntry(t, in, "j-plain"))
 	must(t, err)
-	if strings.Contains(string(raw), `"shared"`) || strings.Contains(string(raw), `"dependencies"`) {
+	if strings.Contains(string(raw), `"shared"`) || strings.Contains(string(raw), `"dependencies"`) || strings.Contains(string(raw), `"as_dependency"`) {
 		t.Fatalf("plain entry carries shared fields: %s", raw)
 	}
 }
