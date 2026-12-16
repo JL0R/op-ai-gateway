@@ -1083,9 +1083,11 @@ func TestSharedPackageInstallsBelowShared(t *testing.T) {
 }
 
 // TestDependantWaitsForDependency: a dependant stays queued (reason
-// install.dependency_pending, nothing pulled) until a committed shared record
-// with equal key and digest exists; then it installs and records its
-// dependencies. A reference with another digest keeps waiting.
+// install.dependency_pending, nothing pulled) while a copy of the document
+// installs its shared package, until a committed shared record with equal
+// key and digest exists; then it installs and records its dependencies. A
+// reference that no record and no copy of the document satisfies (another
+// digest) fails at once with install.dependency_missing.
 func TestDependantWaitsForDependency(t *testing.T) {
 	src, srv := newFakeSource(t)
 	archive := tarGz(t)
@@ -1105,25 +1107,27 @@ func TestDependantWaitsForDependency(t *testing.T) {
 	wrong.Digest = sha([]byte("another content"))
 	other.Dependencies = []transfer.DependencyRef{wrong}
 
-	in.Apply(docOf(dep, other))
+	release := src.hold("job-s")
+	in.Apply(docOf(dep, other, sh))
+	waitPhase(t, in, "job-s", transfer.PhaseTransferring)
 	if r := waitPhase(t, in, "job-d", transfer.PhaseQueued); r.ErrorCode != CodeDependencyPending || r.ErrorMessage == "" {
 		t.Fatalf("waiting dependant = %+v", r)
 	}
+	if r := waitPhase(t, in, "job-x", transfer.PhaseFailed); r.ErrorCode != CodeDependencyMissing {
+		t.Fatalf("a dependant of another digest = %+v", r)
+	}
 	time.Sleep(50 * time.Millisecond)
-	if r, _ := jobReport(in, "job-d"); r.Phase != transfer.PhaseQueued || len(src.seenRanges()) != 0 {
+	if r, _ := jobReport(in, "job-d"); r.Phase != transfer.PhaseQueued || r.BytesDone != 0 || len(src.seenRanges()) != 1 {
 		t.Fatalf("the dependant did not wait: %+v, requests %v", r, src.seenRanges())
 	}
 
-	in.Apply(docOf(dep, other, sh))
+	release()
 	waitPhase(t, in, "job-s", transfer.PhaseDone)
 	waitPhase(t, in, "job-d", transfer.PhaseDone)
 	rec, ok := led.Committed("job-d")
 	want := []DependencyRef{{Kind: pkgfmt.KindBinary, Name: "cudart", Version: "b1", Variant: "cuda-12.4", Digest: refOfCopy(sh).Digest}}
 	if !ok || rec.Shared || rec.AsDependency || !reflect.DeepEqual(rec.Dependencies, want) {
 		t.Fatalf("dependant record = %+v (%v)", rec, ok)
-	}
-	if r, _ := jobReport(in, "job-x"); r.Phase != transfer.PhaseQueued || r.ErrorCode != CodeDependencyPending {
-		t.Fatalf("a dependant of another digest = %+v", r)
 	}
 }
 
@@ -1178,8 +1182,9 @@ func (l *blockingDepsLedger) DependenciesInstalled(refs []DependencyRef) bool {
 // Report nor the scheduler: a waiting dependant's readiness is cached and
 // refreshed outside mu.
 func TestReportNeverWaitsForTheLedger(t *testing.T) {
-	_, srv := newFakeSource(t)
+	src, srv := newFakeSource(t)
 	archive := tarGz(t)
+	src.set("job-s", archive)
 	e := newLedgerEnv(t)
 	led := &blockingDepsLedger{Ledger: e.open(t), release: make(chan struct{})}
 	in, err := New(Options{BinariesDir: e.bins, ModelsDir: e.models, Ledger: led})
@@ -1191,7 +1196,8 @@ func TestReportNeverWaitsForTheLedger(t *testing.T) {
 	sh := sharedCopy(t, srv, "job-s", archive)
 	dep := binaryCopy(t, srv, "job-d", archive)
 	dep.Dependencies = []transfer.DependencyRef{refOfCopy(sh)}
-	in.Apply(docOf(dep))
+	src.hold("job-s") // the shared package's copy never ends: job-d waits
+	in.Apply(docOf(dep, sh))
 	waitPhase(t, in, "job-d", transfer.PhaseQueued)
 
 	led.armed.Store(true)
@@ -1199,7 +1205,7 @@ func TestReportNeverWaitsForTheLedger(t *testing.T) {
 	go func() { done <- in.Report() }()
 	select {
 	case rep := <-done:
-		if len(rep.Jobs) != 1 || rep.Jobs[0].ErrorCode != CodeDependencyPending {
+		if len(rep.Jobs) != 2 || rep.Jobs[0].JobID != "job-d" || rep.Jobs[0].ErrorCode != CodeDependencyPending {
 			t.Fatalf("report = %+v", rep.Jobs)
 		}
 	case <-time.After(2 * time.Second):

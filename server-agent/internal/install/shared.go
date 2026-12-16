@@ -127,33 +127,132 @@ func (in *Installer) depsReady(st *jobState) bool {
 
 // refreshDeps recomputes the cached readiness (jobState.depsOK) of every
 // dependant of the current document that has not started, asking the ledger
-// outside mu, and then starts what became startable. depsMu serialises the
+// outside mu, and then starts what became startable. A waiting dependant
+// whose dependency is gone with nothing to install it (missingDependency:
+// a delete that passed its in-use check before the copy counted) fails
+// install.dependency_missing (failWaiting). depsMu serialises the
 // refreshes, so a later one (which read a later ledger state) always writes
 // last. Run by watchDeps on every ledger change and after every publish.
 func (in *Installer) refreshDeps() {
 	in.depsMu.Lock()
 	defer in.depsMu.Unlock()
+	waiting := in.waitingDependants()
+	if len(waiting) == 0 {
+		return
+	}
+	ready := make([]bool, len(waiting))
+	missing := make([]bool, len(waiting))
+	for i, st := range waiting {
+		ready[i] = in.depsReady(st) // st.deps is immutable after admission
+		missing[i] = !ready[i] && in.missingDependency(st.deps)
+	}
 	in.mu.Lock()
+	var failed []*jobState
+	for i, st := range waiting {
+		st.depsOK = ready[i]
+		if missing[i] && in.failWaitingLocked(st) {
+			failed = append(failed, st)
+		}
+	}
+	in.scheduleLocked()
+	in.mu.Unlock()
+	for _, st := range failed {
+		in.dropLive(st)
+		in.release(st)
+	}
+}
+
+// waitingDependants lists the dependants of the current document that have
+// neither started nor finished.
+func (in *Installer) waitingDependants() []*jobState {
+	in.mu.Lock()
+	defer in.mu.Unlock()
 	var waiting []*jobState
 	for _, st := range in.jobs {
 		if len(st.deps) > 0 && st.done == nil && st.terminal == nil {
 			waiting = append(waiting, st)
 		}
 	}
-	in.mu.Unlock()
-	if len(waiting) == 0 {
-		return
+	return waiting
+}
+
+// failWaitingLocked fails the waiting dependant st install.dependency_missing
+// when it still waits (not started, not finished, still the document's job)
+// and no copy of the current document installs a dependency of it
+// (provides may have grown since the ledger was read). The caller drops its
+// reservation and live registration outside mu; its staging (bytes a
+// resumed job kept) goes when the job leaves the document (removeLocked).
+// Caller holds mu.
+func (in *Installer) failWaitingLocked(st *jobState) bool {
+	if st.done != nil || st.terminal != nil || in.jobs[st.id] != st || in.providesAnyLocked(st.deps) {
+		return false
 	}
-	ready := make([]bool, len(waiting))
-	for i, st := range waiting {
-		ready[i] = in.depsReady(st) // st.deps is immutable after admission
+	r := failedReport(st.id, &Error{Code: CodeDependencyMissing})
+	st.terminal = &r
+	return true
+}
+
+// providesAnyLocked reports whether a copy of the current document installs
+// one of deps. Caller holds mu.
+func (in *Installer) providesAnyLocked(deps []DependencyRef) bool {
+	for _, d := range deps {
+		if _, ok := in.provides[d]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// missingDependency reports whether a dependency in deps is neither recorded
+// (a committed record satisfies it, one being deleted included: its delete
+// may still be refused) nor installed by a copy of the current document
+// (provides): nothing will install it, so a dependant waiting for it would
+// wait forever. The gateway releases a dependant only once its dependency
+// jobs are done, so a dependency it believed installed can only be missing
+// when the package was removed after the gateway last saw it. Never under
+// mu (it asks the ledger).
+func (in *Installer) missingDependency(deps []DependencyRef) bool {
+	if len(deps) == 0 || in.opts.Ledger == nil {
+		return false
 	}
 	in.mu.Lock()
-	defer in.mu.Unlock()
-	for i, st := range waiting {
-		st.depsOK = ready[i]
+	provides := in.provides
+	in.mu.Unlock()
+	recs := in.opts.Ledger.Records()
+	for _, d := range deps {
+		if _, ok := provides[d]; ok {
+			continue
+		}
+		if !slices.ContainsFunc(recs, func(r Record) bool { return r.satisfies(d) }) {
+			return true
+		}
 	}
-	in.scheduleLocked()
+	return false
+}
+
+// sharedRefs is the package references (packageRef) of the shared package
+// copies among copies.
+func sharedRefs(copies map[string]transfer.CopyJob) map[DependencyRef]struct{} {
+	out := map[DependencyRef]struct{}{}
+	for _, c := range copies {
+		if c.Package.Shared {
+			out[packageRef(c.Package)] = struct{}{}
+		}
+	}
+	return out
+}
+
+// setFreshDeps registers the dependencies of the document's new copies
+// (nil: none) as needed, until their admission (hasDependants). Takes only
+// liveMu.
+func (in *Installer) setFreshDeps(fresh []transfer.CopyJob) {
+	var refs []DependencyRef
+	for _, c := range fresh {
+		refs = append(refs, dependencyRefs(c.Dependencies)...)
+	}
+	in.liveMu.Lock()
+	in.freshDeps = refs
+	in.liveMu.Unlock()
 }
 
 // watchDeps refreshes the dependants' readiness whenever the ledger's
@@ -200,15 +299,20 @@ func (in *Installer) dropLive(st *jobState) {
 }
 
 // hasDependants reports whether the shared record rec is needed: another
-// record (committed, pending or dormant) lists it as a dependency, or a live
-// dependant copy does (admitted, queued or running, not yet recorded).
-// Called under installMu; takes the ledger's lock and liveMu, both leaves.
+// record (committed, pending or dormant) lists it as a dependency, a live
+// dependant copy does (admitted, queued or running, not yet recorded), or a
+// new copy of the document being applied does (freshDeps, not admitted
+// yet). Called under installMu; takes the ledger's lock and liveMu, both
+// leaves.
 func (in *Installer) hasDependants(rec Record) bool {
 	if in.opts.Ledger.HasDependants(rec.JobID) {
 		return true
 	}
 	in.liveMu.Lock()
 	defer in.liveMu.Unlock()
+	if slices.ContainsFunc(in.freshDeps, rec.satisfies) {
+		return true
+	}
 	for _, deps := range in.liveDeps {
 		if slices.ContainsFunc(deps, rec.satisfies) {
 			return true

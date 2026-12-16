@@ -2822,6 +2822,17 @@ func (o *owner) handleEnsure(c cmdEnsure) {
 		return
 	}
 
+	o.enqueueEnsure(st, c)
+	o.admitAndStart(specID)
+}
+
+// enqueueEnsure queues the ensure c on st as a waiter, with its admission
+// wait timeout (AdmissionWaitTimeoutSeconds) armed. A waiter that is the
+// first thing to want st up ends whatever dependency wait a withdrawn
+// protected floor left behind: no wait of st is still going on, so its old
+// tag must not carry into this new one.
+func (o *owner) enqueueEnsure(st *specState, c cmdEnsure) {
+	specID := st.spec.ID
 	w := &ensureWaiter{reply: c.reply, queuedAt: time.Now(), reserve: c.reserve, clusterStart: c.clusterStart}
 	if st.spec.AdmissionWaitTimeoutSeconds > 0 {
 		d := time.Duration(st.spec.AdmissionWaitTimeoutSeconds) * time.Second
@@ -2831,13 +2842,9 @@ func (o *owner) handleEnsure(c cmdEnsure) {
 		})
 	}
 	if !o.wantsUp(st) {
-		// Nothing wanted st up until this request, so no dependency wait of
-		// it is still going on: a flag a withdrawn protected floor left
-		// behind must not carry its old tag into this new wait.
 		endDependencyWait(st)
 	}
 	st.pending = append(st.pending, w)
-	o.admitAndStart(specID)
 }
 
 // ensureTarget resolves what an ensure names to the state it is admitted as,
@@ -3617,6 +3624,44 @@ func (o *owner) admitAndStart(specID string) {
 	o.admitAndStartWith(specID, true)
 }
 
+// permitStart asks the policy whether st may start (Permit). held reports
+// that the start now waits for an off-owner verification of its installed
+// binary (heldForInstalledVerify: ErrVerificationCold); otherwise err is the
+// refusal, nil when permitted. A cold verdict that the wait does not take
+// (a change seen again right after a verification) is refused as a changed
+// file.
+func (o *owner) permitStart(st *specState, specID string) (held bool, err error) {
+	err = o.policy.Permit(st.spec)
+	afterVerify := st.verifiedOK
+	st.verifiedOK = false // consumed by this ask
+	if errors.Is(err, ErrVerificationCold) {
+		changed := errors.Is(err, ErrEntrypointChanged)
+		if !changed {
+			// No result, or one that aged: not a change, so whatever change
+			// came before it is no longer the previous miss.
+			st.verifyRetried = false
+		}
+		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
+			return true, nil
+		}
+		err = installedVerifyFailure(installedClass("file changed"))
+	}
+	st.verifyRetried = false
+	return false, err
+}
+
+// heldForResolve holds a permitted start for the dependency resolve: a
+// native start of a file of an installed package waits for the off-owner
+// re-verification of that package and its shared packages, whatever
+// permitted the binary (heldForDependencies); and the beneficiary of an
+// eviction whose victim has exited keeps first refusal on the freed capacity
+// while its own dependency resolve runs, so no other start may take it first
+// (heldForFirstClaim). wasWaitingOnDeps and wasClaiming are st's dependency
+// wait and first claim going into this ask.
+func (o *owner) heldForResolve(st *specState, specID string, wasWaitingOnDeps, wasClaiming bool) bool {
+	return o.heldForDependencies(st, specID, wasWaitingOnDeps) || o.heldForFirstClaim(st, specID, wasClaiming)
+}
+
 // admitAndStartWith is admitAndStart, with the eviction an admission asks for
 // carried out only when mayEvict holds. A re-ask with mayEvict false starts the
 // spec only into room that is free now and otherwise leaves it as it is,
@@ -3696,36 +3741,15 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// Permit lets through goes on to exec in this very turn (or is decided
 	// again, entry-point check included, by a later ask), so a delete that
 	// marks the package meanwhile is still caught here.
-	err := o.policy.Permit(st.spec)
-	afterVerify := st.verifiedOK
-	st.verifiedOK = false // consumed by this ask
-	if errors.Is(err, ErrVerificationCold) {
-		changed := errors.Is(err, ErrEntrypointChanged)
-		if !changed {
-			// No result, or one that aged: not a change, so whatever change
-			// came before it is no longer the previous miss.
-			st.verifyRetried = false
-		}
-		if o.heldForInstalledVerify(st, specID, afterVerify && changed) {
-			return
-		}
-		err = installedVerifyFailure(installedClass("file changed"))
+	held, err := o.permitStart(st, specID)
+	if held {
+		return
 	}
-	st.verifyRetried = false
 	if err != nil {
 		o.setNotPermitted(st, err.Error())
 		return
 	}
-	// A native start of a file of an installed package waits for the
-	// off-owner re-verification of that package and its shared packages,
-	// whatever permitted the binary (heldForDependencies).
-	if o.heldForDependencies(st, specID, wasWaitingOnDeps) {
-		return
-	}
-	// The beneficiary of an eviction whose victim has exited keeps first
-	// refusal on the freed capacity while its own dependency resolve runs:
-	// no other start may take it first (heldForFirstClaim).
-	if o.heldForFirstClaim(st, specID, wasClaiming) {
+	if o.heldForResolve(st, specID, wasWaitingOnDeps, wasClaiming) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that
@@ -5670,6 +5694,23 @@ func (o *owner) handleChildExited(c cmdChildExited) {
 	o.onProcExited(st, c.exitErr)
 }
 
+// askBeneficiaries asks the beneficiaries of an exited victim's eviction
+// (its drainedFor) by name, in order, before the victim's own re-admission.
+// A beneficiary those asks left waiting for its dependency resolve then
+// keeps its first refusal while that one wait lasts, at most
+// firstClaimBound: every other start, the victim's own included, is held
+// meanwhile (heldForFirstClaim).
+func (o *owner) askBeneficiaries(drainedFor []string) {
+	for _, id := range drainedFor {
+		o.reask(id)
+	}
+	for _, id := range drainedFor {
+		if b := o.specs[id]; b != nil {
+			o.grantFirstClaim(b)
+		}
+	}
+}
+
 func (o *owner) onProcExited(st *specState, exitErr error) {
 	proc := st.proc
 	// The generation's log-file tailers (#430) begin their grace first, for
@@ -5889,18 +5930,7 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 			// wakeAdmissionCandidates below would reach them too, but it
 			// would also reach the victim, and only this explicit step
 			// guarantees the ordering between the two.
-			for _, id := range drainedFor {
-				o.reask(id)
-			}
-			// A beneficiary those asks left waiting for its dependency
-			// resolve keeps its first refusal while that one wait lasts, at
-			// most firstClaimBound: every other start, this victim's own
-			// below included, is held meanwhile (heldForFirstClaim).
-			for _, id := range drainedFor {
-				if b := o.specs[id]; b != nil {
-					o.grantFirstClaim(b)
-				}
-			}
+			o.askBeneficiaries(drainedFor)
 			// For a burst instance with nobody waiting this is also where it
 			// is retired (admitAndStart's deferred retireIfSpent).
 			o.admitAndStart(st.spec.ID)

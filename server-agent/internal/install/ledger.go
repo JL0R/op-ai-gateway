@@ -810,36 +810,59 @@ func validateSharedFields(r Record) error {
 }
 
 // validatePlace checks the record's path against its target: natively a
-// canonical path at <binaries dir>/<name>/<version> or
-// <models dir>/<category>/<name>; in WSL a clean absolute Linux path at
-// <root>/binaries/<name>/<version> or <root>/models/<category>/<name> of the
-// distro's configured root. That is the only shape the installer computes.
+// canonical path inside the kind's install dir (validNativePlace); in WSL a
+// clean absolute Linux path below the distro's configured root
+// (validWSLPlace). Either way the path below the install dir must be a shape
+// the installer computes (validInstallShape), the only one finalPath yields.
 func (l *Ledger) validatePlace(r Record) error {
+	ok := false
 	if r.Target == "" {
-		dir := l.nativeDir(r.Kind)
-		if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, dir, l.fold) {
-			return ErrLedgerRecordInvalid
-		}
-		// ASCII folding keeps byte lengths, so the remainder is a plain slice.
-		rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
-		segs := strings.Split(rel, string(filepath.Separator))
-		if r.Shared {
-			// A shared package lies below .shared, which no package
-			// segment can name (ValidSegment refuses a leading dot).
-			if len(segs) < 2 || segs[0] != sharedDir {
-				return ErrLedgerRecordInvalid
-			}
-			segs = segs[1:]
-		}
-		if !validInstallShape(r.Kind, segs) {
-			return ErrLedgerRecordInvalid
-		}
-		return nil
+		ok = l.validNativePlace(r)
+	} else {
+		ok = l.validWSLPlace(r)
 	}
+	if !ok {
+		return ErrLedgerRecordInvalid
+	}
+	return nil
+}
+
+// validNativePlace reports whether a native record's path is canonical and
+// lies at <install dir of its kind>/<shape>, a shared record's at
+// <install dir>/.shared/<shape>.
+func (l *Ledger) validNativePlace(r Record) bool {
+	dir := l.nativeDir(r.Kind)
+	if !canonicalAbs(r.Path) || !pathStrictlyWithin(r.Path, dir, l.fold) {
+		return false
+	}
+	// ASCII folding keeps byte lengths, so the remainder is a plain slice.
+	rel := strings.TrimLeft(r.Path[len(filepath.Clean(dir)):], string(filepath.Separator))
+	segs, ok := stripSharedDir(strings.Split(rel, string(filepath.Separator)), r.Shared)
+	return ok && validInstallShape(r.Kind, segs)
+}
+
+// stripSharedDir drops the leading .shared segment of a shared record's
+// segments (which no package segment can name: ValidSegment refuses a
+// leading dot); ok is false when a shared record does not lie below it. The
+// segments of a record that is not shared pass unchanged.
+func stripSharedDir(segs []string, shared bool) ([]string, bool) {
+	if !shared {
+		return segs, true
+	}
+	if len(segs) < 2 || segs[0] != sharedDir {
+		return nil, false
+	}
+	return segs[1:], true
+}
+
+// validWSLPlace reports whether a WSL record's path is a clean absolute
+// Linux path at <root>/binaries/<shape> or <root>/models/<shape> of its
+// distro's configured root.
+func (l *Ledger) validWSLPlace(r Record) bool {
 	distro, ok := strings.CutPrefix(r.Target, wslTargetPrefix)
 	root, configured := l.wslRoots[distro]
 	if !ok || distro == "" || !configured || !linuxCanonicalAbs(r.Path) {
-		return ErrLedgerRecordInvalid
+		return false
 	}
 	var sub string
 	switch r.Kind {
@@ -848,13 +871,10 @@ func (l *Ledger) validatePlace(r Record) error {
 	case pkgfmt.KindModel:
 		sub = "models"
 	default:
-		return ErrLedgerRecordInvalid
+		return false
 	}
 	rest, ok := strings.CutPrefix(r.Path, path.Join(root, sub)+"/")
-	if !ok || !validInstallShape(r.Kind, strings.Split(rest, "/")) {
-		return ErrLedgerRecordInvalid
-	}
-	return nil
+	return ok && validInstallShape(r.Kind, strings.Split(rest, "/"))
 }
 
 // validInstallShape reports whether segs (the path below the install dir of

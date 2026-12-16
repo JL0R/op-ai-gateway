@@ -5,6 +5,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -349,4 +350,83 @@ func TestDeleteWaitsForVerify(t *testing.T) {
 	if _, ok := g.PackageLedger.Committed("job-m"); ok {
 		t.Fatal("the package is still recorded after the delete")
 	}
+}
+
+// TestCancelledVerifyBlocksLaterDelete: a verify cancelled by one document
+// (it left the document) still holds its file until its worker stopped; a
+// delete of the same package adopted by a later document waits for that
+// worker too, not only one the same document cancels.
+func TestCancelledVerifyBlocksLaterDelete(t *testing.T) {
+	in, g, pkg := installGatedModel(t)
+	in.Apply(verifyDoc(transfer.InstalledVerify{JobID: "ver-1", InstallJobID: "job-m"}))
+	waitFor(t, "the verify reading", func() bool { active, _ := g.counts(); return active == 1 })
+	in.Apply(verifyDoc()) // cancelled: the worker still hashes
+	in.Apply(transfer.Document{ETag: "d", Target: &transfer.TargetSection{
+		Deletes: []transfer.InstalledDelete{{JobID: "del-1", InstallJobID: "job-m"}},
+	}})
+	time.Sleep(150 * time.Millisecond)
+	if r, _ := jobReport(in, "del-1"); r.Phase != transfer.PhaseQueued {
+		t.Fatalf("delete while a cancelled verify still reads = %+v, want queued", r)
+	}
+	if _, err := os.Stat(filepath.Join(pkg, "a.gguf")); err != nil {
+		t.Fatalf("the delete removed the package while a cancelled verify read it: %v", err)
+	}
+	g.open()
+	waitPhase(t, in, "del-1", transfer.PhaseDone)
+	if _, ok := jobReport(in, "ver-1"); ok {
+		t.Fatal("the cancelled verify is reported")
+	}
+}
+
+// bigFile is a file larger than several verify reads.
+var bigFile = []byte(strings.Repeat("0123456789abcdef", 3*verifyReadChunk/16))
+
+// cancelOnFirstProgress returns a context and a progress func that counts
+// the bytes reported and cancels the context on the first report of any.
+func cancelOnFirstProgress() (context.Context, func(int64), *int64) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var n int64
+	return ctx, func(d int64) {
+		n += d
+		if d > 0 {
+			cancel()
+		}
+	}, &n
+}
+
+// TestVerifyContentStopsInsideAFile: a cancel stops the hash of a large
+// file within one read, for an archive package's file and a snapshot
+// package's file alike, and progress counts the bytes as they are read
+// rather than once per file.
+func TestVerifyContentStopsInsideAFile(t *testing.T) {
+	t.Run("archive", func(t *testing.T) {
+		src, srv := newFakeSource(t)
+		e := newLedgerEnv(t)
+		led := e.open(t)
+		in := dedupInstaller(t, e, led, false)
+		src.set("job-m", bigFile)
+		installAll(t, in, modelCopy(t, srv, "job-m", "qwen3", tfile{"a.gguf", bigFile}))
+		ctx, progress, done := cancelOnFirstProgress()
+		if _, err := led.VerifyContent(ctx, "job-m", progress); !errors.Is(err, context.Canceled) {
+			t.Fatalf("VerifyContent = %v, want cancelled", err)
+		}
+		if *done == 0 || *done >= int64(len(bigFile)) {
+			t.Fatalf("progress before the cancel took = %d bytes, want a part of %d", *done, len(bigFile))
+		}
+	})
+	t.Run("snapshot", func(t *testing.T) {
+		e := newLedgerEnv(t)
+		l := e.open(t)
+		rec := writeScriptedPackage(t, e.bins, "j1")
+		// First in path order, so it is the first file hashed.
+		must(t, os.WriteFile(filepath.Join(rec.Path, "a-big.bin"), bigFile, 0o644))
+		installScripted(t, l, rec)
+		ctx, progress, done := cancelOnFirstProgress()
+		if _, err := l.VerifyContent(ctx, "j1", progress); !errors.Is(err, context.Canceled) {
+			t.Fatalf("VerifyContent = %v, want cancelled", err)
+		}
+		if *done == 0 || *done >= int64(len(bigFile)) {
+			t.Fatalf("progress before the cancel took = %d bytes, want a part of %d", *done, len(bigFile))
+		}
+	})
 }

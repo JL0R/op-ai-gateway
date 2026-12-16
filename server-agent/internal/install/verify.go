@@ -5,7 +5,10 @@ package install
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"op-ai-server-agent/internal/transfer"
@@ -70,12 +73,13 @@ type ContentVerdict struct {
 // one; a mismatch also drops the package's fresh results. A snapshot
 // record's result is stored like Reverify's (storeTreeResult): ok with the
 // record's digest, or failed with its class and the digest recomputed from
-// the disk. progress (may be nil) is called with the size of each entry
-// checked. It reads whole packages, so it never runs on the runtime's event
-// loop. A package in a WSL distro is checked through its helper with an
-// empty hash cache (every file hashed there, the tree check included),
-// whose verdict names a class but no path. ctx cancels it between entries
-// (its error is returned).
+// the disk. progress (may be nil) is called with the bytes of each read as
+// files are hashed (verifyReader). It reads whole packages, so it never
+// runs on the runtime's event loop. A package in a WSL distro is checked
+// through its helper with an empty hash cache (every file hashed there, the
+// tree check included), whose verdict names a class but no path. ctx
+// cancels it between entries and inside a file's hash, within one read of
+// at most verifyReadChunk bytes (its error is returned).
 func (l *Ledger) VerifyContent(ctx context.Context, jobID string, progress func(int64)) (ContentVerdict, error) {
 	rec, ok := l.Committed(jobID)
 	if !ok || l.isDeleting(jobID) {
@@ -214,18 +218,18 @@ func (l *Ledger) firstFileMismatch(ctx context.Context, rec Record, progress fun
 		return "", err
 	}
 	cache := refreshCache{ledgerFileCache{l}}
+	hashFn := verifyHashFn(ctx, progress)
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		abs, err := realEntryPath(rec.Path, f.RelPath)
 		if err == nil {
-			_, _, _, err = checkListedFile(abs, f, checkCached, cache, l.hashFn)
+			_, _, _, err = checkListedFile(abs, f, checkCached, cache, hashFn)
 		}
 		if err != nil {
 			return f.RelPath, err
 		}
-		progress(f.Size)
 	}
 	return "", nil
 }
@@ -245,27 +249,28 @@ func (l *Ledger) firstSnapshotMismatch(ctx context.Context, rec Record, progress
 		return "", err
 	}
 	cache := refreshCache{l.snapCache}
+	hashPath := verifyHashPath(ctx, progress)
 	for _, e := range prep.sorted {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		p, err := realEntryPath(rec.Path, e.Path)
 		if err == nil {
-			err = verifySnapshotNode(p, e, cache)
+			err = verifySnapshotNode(p, e, cache, hashPath)
 		}
 		if err != nil {
 			return e.Path, err
 		}
-		progress(e.Size)
 	}
 	return "", nil
 }
 
 // verifySnapshotNode checks the node at p against its snapshot entry e,
-// hashing a file (verifyEntry with cache). A node that is gone is
+// hashing a regular file with hashPath (verifyFileEntryWith; anything else
+// with verifyEntry, which hashes nothing). A node that is gone is
 // ErrInstalledLinkChanged for a recorded link, ErrInstalledFileMissing
 // otherwise.
-func verifySnapshotNode(p string, e SnapshotEntry, cache fileHashCache) error {
+func verifySnapshotNode(p string, e SnapshotEntry, cache fileHashCache, hashPath func(string) (string, int64, error)) error {
 	fi, err := os.Lstat(p)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && e.Type == EntrySymlink:
@@ -275,7 +280,67 @@ func verifySnapshotNode(p string, e SnapshotEntry, cache fileHashCache) error {
 	case err != nil:
 		return ErrInstalledFileChanged
 	}
-	return verifyEntry(p, e, fi, cache, true)
+	if e.Type == EntryFile && fi.Mode().IsRegular() {
+		return verifyFileEntryWith(p, e, fi, cache, hashPath)
+	}
+	return verifyEntry(p, e, fi, cache, false)
+}
+
+// verifyReader is the reader an on-demand verify hashes a file through: it
+// fails with ctx's error once ctx is done (checked before every read), reads
+// at most verifyReadChunk bytes at once and reports each read's size to
+// progress.
+type verifyReader struct {
+	ctx      context.Context
+	r        io.Reader
+	progress func(int64)
+}
+
+func (v *verifyReader) Read(p []byte) (int, error) {
+	if err := v.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(p) > verifyReadChunk {
+		p = p[:verifyReadChunk]
+	}
+	n, err := v.r.Read(p)
+	if n > 0 {
+		v.progress(int64(n))
+	}
+	return n, err
+}
+
+// verifyHash is the SHA-256 (lowercase hex) of r read through a
+// verifyReader, and the bytes read.
+func verifyHash(ctx context.Context, r io.Reader, progress func(int64)) (string, int64, error) {
+	h := sha256.New()
+	n, err := io.CopyBuffer(h, &verifyReader{ctx: ctx, r: r, progress: progress}, make([]byte, verifyReadChunk))
+	if err != nil {
+		return "", n, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// verifyHashFn is the archive check's hash function (checkListedFile's
+// hashFn) for an on-demand verify: verifyHash of the opened file.
+func verifyHashFn(ctx context.Context, progress func(int64)) func(*os.File) (string, error) {
+	return func(fh *os.File) (string, error) {
+		sum, _, err := verifyHash(ctx, fh, progress)
+		return sum, err
+	}
+}
+
+// verifyHashPath is the snapshot check's hash function (hashFile's shape)
+// for an on-demand verify: verifyHash of the file at p.
+func verifyHashPath(ctx context.Context, progress func(int64)) func(string) (string, int64, error) {
+	return func(p string) (string, int64, error) {
+		fh, err := os.Open(p)
+		if err != nil {
+			return "", 0, err
+		}
+		defer fh.Close()
+		return verifyHash(ctx, fh, progress)
+	}
 }
 
 // realEntryPath is the absolute path of the package entry rel
@@ -299,6 +364,10 @@ type refreshCache struct{ inner fileHashCache }
 func (refreshCache) lookup(string, os.FileInfo) (string, bool) { return "", false }
 
 func (c refreshCache) store(k string, fi os.FileInfo, sum string) { c.inner.store(k, fi, sum) }
+
+// verifyReadChunk is the most an on-demand verify reads of a file at once:
+// a cancel stops its hash within one read, and progress moves per read.
+const verifyReadChunk = 1 << 20
 
 // maxConcurrentVerifies is how many verifies read packages at once; a
 // further one waits for a slot (reported queued), so verifies of several
@@ -329,8 +398,9 @@ type verifyState struct {
 }
 
 // applyVerifiesLocked adopts the document's verify entries like
-// applyDeletesLocked: an entry that left it is cancelled and forgotten, a
-// new one starts at once (outside the copy concurrency; the gateway runs
+// applyDeletesLocked: an entry that left it is cancelled and no longer
+// reported, its worker kept in the stopping set until it ended; a new one
+// starts at once (outside the copy concurrency; the gateway runs
 // one per package, and at most maxConcurrentVerifies read at once). A new
 // verify of a package a running delete removes waits for that delete to
 // end. An id that taken reports (a copy or a delete of the document) is
@@ -349,6 +419,7 @@ func (in *Installer) applyVerifiesLocked(verifies []transfer.InstalledVerify, ta
 		if _, ok := want[id]; !ok {
 			st.cancel()
 			delete(in.verifies, id)
+			in.stopping[st] = struct{}{}
 		}
 	}
 	for _, id := range order {
@@ -367,7 +438,7 @@ func (in *Installer) applyVerifiesLocked(verifies []transfer.InstalledVerify, ta
 
 // verifyWorker runs one verify, once the deletes it waits for ended, and
 // records its outcome while the entry is still the document's. A cancelled
-// verify reports nothing.
+// verify reports nothing; it leaves the stopping set once it ended.
 func (in *Installer) verifyWorker(ctx context.Context, st *verifyState) {
 	defer in.wg.Done()
 	defer close(st.stopped)
@@ -378,6 +449,7 @@ func (in *Installer) verifyWorker(ctx context.Context, st *verifyState) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	st.cancel()
+	delete(in.stopping, st)
 	if ok && in.verifies[st.id] == st {
 		st.terminal = &rep
 	}
@@ -446,14 +518,20 @@ func waitStopped(ctx context.Context, chans []<-chan struct{}) bool {
 	return true
 }
 
-// verifyStopsLocked returns the stopped channels of the current verifies
-// of installJobID: a delete of that package waits for them, so it never
-// removes files a verify still holds open (on Windows the removal of an
-// open file fails). A verify the same document cancels stops after the
-// entry it is hashing. Caller holds mu.
+// verifyStopsLocked returns the stopped channels of the verifies of
+// installJobID, current or cancelled and not yet stopped (stopping): a
+// delete of that package waits for them, so it never removes files a verify
+// still holds open (on Windows the removal of an open file fails). A
+// cancelled verify stops within one read of the file it is hashing
+// (verifyReader). Caller holds mu.
 func (in *Installer) verifyStopsLocked(installJobID string) []<-chan struct{} {
 	var out []<-chan struct{}
 	for _, v := range in.verifies {
+		if v.installJobID == installJobID {
+			out = append(out, v.stopped)
+		}
+	}
+	for v := range in.stopping {
 		if v.installJobID == installJobID {
 			out = append(out, v.stopped)
 		}

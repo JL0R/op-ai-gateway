@@ -307,8 +307,8 @@ type Config struct {
 	// InstallDedupHardlinks is the operator's opt-in for installs with hard links:
 	// identical installed files of different packages may be stored once, as
 	// hard links into an agent-owned content store on the install volume.
-	// Off (the default), shared libraries are found through PATH or
-	// LD_LIBRARY_PATH. Same operator-only provenance as InstallAllowScripts:
+	// Off (the default), each installed package holds its own copy of every
+	// file. Same operator-only provenance as InstallAllowScripts:
 	// nothing the gateway sends can turn it on. File or environment only, no
 	// flag form.
 	InstallDedupHardlinks bool

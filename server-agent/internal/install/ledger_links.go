@@ -100,7 +100,9 @@ func (l *Ledger) addLinked(out map[linkKey][]linkPath, seen map[string]struct{},
 // storeTempLink) plus the number of recorded Linked paths of the same entry
 // (committed, pending and dormant records below the same install dir, this
 // one included, each reached through real directories) that are this inode
-// now. Any other link is a hard link the agent did not make:
+// now. Each path counts once, and a record at a place another job's record
+// earlier in the order committed, pending, dormant, dormant pending already
+// holds counts not at all (buildLinks). Any other link is a hard link the agent did not make:
 // ErrInstalledExtraLink.
 //
 // Counting the recorded paths that link the inode now, rather than every

@@ -56,36 +56,46 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return Descriptor{}, descriptorErr("trailing data after the descriptor")
 	}
-	switch d.Platform {
-	case PlatformLinuxX8664, PlatformLinuxAarch64, PlatformDarwinArm64, PlatformWindowsX8664:
-	case "":
+	switch {
+	case d.Platform == "":
 		return Descriptor{}, descriptorErr("platform is required")
-	default:
+	case !ValidPlatform(d.Platform):
 		return Descriptor{}, descriptorErr("unknown platform")
 	}
-	if d.InstallScript != "" {
-		if d.Platform == PlatformWindowsX8664 {
-			return Descriptor{}, descriptorErr("install_script is not supported on windows")
-		}
-		if !validDescriptorPath(d.InstallScript) {
-			return Descriptor{}, descriptorErr("install_script is not a valid relative path")
-		}
-	}
-	if len(d.Entrypoints) > maxEntrypoints {
-		return Descriptor{}, descriptorErr("too many entrypoints")
-	}
-	if len(d.Entrypoints) == 0 && d.InstallScript != "" {
-		return Descriptor{}, descriptorErr("an install_script needs at least one entrypoint")
-	}
-	for _, e := range d.Entrypoints {
-		if !validDescriptorPath(e) {
-			return Descriptor{}, descriptorErr("entrypoint is not a valid relative path")
-		}
+	if err := checkScriptAndEntrypoints(d); err != nil {
+		return Descriptor{}, err
 	}
 	if err := checkLibraryDirs(d.LibraryDirs); err != nil {
 		return Descriptor{}, err
 	}
 	return d, nil
+}
+
+// checkScriptAndEntrypoints checks the shape of install_script and
+// entrypoints: a script (never on windows) and every entry point must be a
+// valid descriptor path, at most maxEntrypoints entry points, and a script
+// needs at least one.
+func checkScriptAndEntrypoints(d Descriptor) error {
+	if d.InstallScript != "" {
+		if d.Platform == PlatformWindowsX8664 {
+			return descriptorErr("install_script is not supported on windows")
+		}
+		if !validDescriptorPath(d.InstallScript) {
+			return descriptorErr("install_script is not a valid relative path")
+		}
+	}
+	if len(d.Entrypoints) > maxEntrypoints {
+		return descriptorErr("too many entrypoints")
+	}
+	if len(d.Entrypoints) == 0 && d.InstallScript != "" {
+		return descriptorErr("an install_script needs at least one entrypoint")
+	}
+	for _, e := range d.Entrypoints {
+		if !validDescriptorPath(e) {
+			return descriptorErr("entrypoint is not a valid relative path")
+		}
+	}
+	return nil
 }
 
 // checkLibraryDirs checks the shape of library_dirs: at most

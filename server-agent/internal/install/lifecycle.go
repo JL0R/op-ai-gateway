@@ -182,26 +182,25 @@ func (in *Installer) Apply(doc transfer.Document) {
 			in.removeLocked(st)
 		}
 	}
+	fresh := in.freshCopiesLocked(want, order)
+	// Before any delete of this document runs: the new copies' shared
+	// packages stay until their admission counts them (freshDeps), and a
+	// dependency one of the copies installs is worth waiting for.
+	in.provides = sharedRefs(want)
+	in.setFreshDeps(fresh)
 	in.applyDeletesLocked(deletes, want)
 	in.applyVerifiesLocked(verifies, func(id string) bool {
 		_, isCopy := want[id]
 		_, isDelete := in.deletes[id]
 		return isCopy || isDelete
 	})
-	var fresh []transfer.CopyJob
-	for _, id := range order {
-		if st, ok := in.jobs[id]; ok {
-			refreshLocked(st, want[id])
-			continue
-		}
-		fresh = append(fresh, want[id])
-	}
 	in.mu.Unlock()
 
 	if first {
 		in.sweepOrphans(want)
 	}
 	admitted := in.admitAll(fresh)
+	in.setFreshDeps(nil)
 
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -222,6 +221,20 @@ func dedupeCopies(copies []transfer.CopyJob) (map[string]transfer.CopyJob, []str
 		order = append(order, c.JobID)
 	}
 	return want, order
+}
+
+// freshCopiesLocked refreshes the jobs the document keeps (refreshLocked)
+// and returns its new copies in document order. Caller holds mu.
+func (in *Installer) freshCopiesLocked(want map[string]transfer.CopyJob, order []string) []transfer.CopyJob {
+	var fresh []transfer.CopyJob
+	for _, id := range order {
+		if st, ok := in.jobs[id]; ok {
+			refreshLocked(st, want[id])
+			continue
+		}
+		fresh = append(fresh, want[id])
+	}
+	return fresh
 }
 
 // admitAll admits the new jobs in order, each with the next sequence number.
@@ -291,8 +304,11 @@ func refreshLocked(st *jobState, spec transfer.CopyJob) {
 // admit validates spec (its shared fields with checkSharedSpec), checks that
 // its final path is absent and reserves its space. A job with dependencies
 // is admitted at once but not started before they are installed
-// (startableLocked; it reports queued with install.dependency_pending). A
-// refused job is returned terminal (failed), with its staging removed.
+// (startableLocked; it reports queued with install.dependency_pending),
+// unless one of them is neither installed nor installed by a copy of the
+// document (missingDependency): nothing would ever install it, so the job
+// fails install.dependency_missing. A refused job is returned terminal
+// (failed), with its staging removed.
 func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	st := &jobState{id: spec.JobID, seq: seq, kind: spec.Package.Kind}
 	finish := func(r transfer.JobReport) *jobState { return in.finishAdmit(st, r) }
@@ -315,6 +331,9 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 		return in.admitWSL(st, j, spec, key, wt)
 	}
 	st.deps = dependencyRefs(spec.Dependencies)
+	if in.missingDependency(st.deps) {
+		return fail(&Error{Code: CodeDependencyMissing})
+	}
 	dir, rel, err := in.finalPath(nil, placeOf(spec.Package))
 	if err != nil {
 		return fail(err)
@@ -501,37 +520,58 @@ func (in *Installer) finalPath(t *WSLTarget, p placeSpec) (dirRoot, rel string, 
 	kind := p.Kind
 	switch kind {
 	case pkgfmt.KindBinary:
-		if !pkgfmt.ValidSegment(p.Name) || !pkgfmt.ValidSegment(p.Version) || (p.Variant != "" && !pkgfmt.ValidVariant(p.Variant)) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid binary name, version or variant")}
-		}
-		dirRoot, rel = in.opts.BinariesDir, joinSegments(p.Name, p.Version, p.Variant)
+		dirRoot, rel = in.opts.BinariesDir, binaryRel(p)
 	case pkgfmt.KindModel:
-		if !pkgfmt.ValidCategory(p.Category) || !pkgfmt.ValidSegment(p.Name) ||
-			(p.Version != "" && !pkgfmt.ValidSegment(p.Version)) ||
-			(p.Variant != "" && (!pkgfmt.ValidVariant(p.Variant) || p.Version == "")) {
-			return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("invalid model category, name, version or variant")}
-		}
-		dirRoot, rel = in.opts.ModelsDir, joinSegments(p.Category, p.Name, p.Version, p.Variant)
+		dirRoot, rel = in.opts.ModelsDir, modelRel(p)
 	default:
 		return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
+	}
+	if rel == "" {
+		return "", "", &Error{Code: CodeInvalidJob, Err: fmt.Errorf("invalid %s name, category, version or variant", kind)}
 	}
 	if dirRoot == "" || in.roots[kind] == nil {
 		return "", "", &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", kind)}
 	}
-	if p.Shared {
-		if t != nil {
-			return "", "", &Error{Code: CodeDependenciesUnsupported, Err: errors.New("a WSL target takes no shared package")}
-		}
+	return placeIn(t, dirRoot, kind, rel, p.Shared)
+}
+
+// binaryRel is a binary's directory <name>/<version>[/<variant>] below the
+// binaries dir, "" when a segment is invalid.
+func binaryRel(p placeSpec) string {
+	if !pkgfmt.ValidSegment(p.Name) || !pkgfmt.ValidSegment(p.Version) || (p.Variant != "" && !pkgfmt.ValidVariant(p.Variant)) {
+		return ""
+	}
+	return joinSegments(p.Name, p.Version, p.Variant)
+}
+
+// modelRel is a model's directory <category>/<name>[/<version>[/<variant>]]
+// below the models dir, "" when a segment is invalid or a variant has no
+// version.
+func modelRel(p placeSpec) string {
+	if !pkgfmt.ValidCategory(p.Category) || !pkgfmt.ValidSegment(p.Name) ||
+		(p.Version != "" && !pkgfmt.ValidSegment(p.Version)) ||
+		(p.Variant != "" && (!pkgfmt.ValidVariant(p.Variant) || p.Version == "")) {
+		return ""
+	}
+	return joinSegments(p.Category, p.Name, p.Version, p.Variant)
+}
+
+// placeIn is finalPath's result for the package directory rel of kind:
+// below <dirRoot>/.shared for a shared package (never in a WSL target:
+// install.dependencies_unsupported), below <root>/binaries or <root>/models
+// of the WSL target t, else below dirRoot.
+func placeIn(t *WSLTarget, dirRoot, kind, rel string, shared bool) (string, string, error) {
+	switch {
+	case shared && t != nil:
+		return "", "", &Error{Code: CodeDependenciesUnsupported, Err: errors.New("a WSL target takes no shared package")}
+	case shared:
 		return dirRoot, path.Join(sharedDir, rel), nil
+	case t == nil:
+		return dirRoot, rel, nil
+	case kind == pkgfmt.KindModel:
+		return t.Root, path.Join("models", rel), nil
 	}
-	if t != nil {
-		sub := "binaries"
-		if kind == pkgfmt.KindModel {
-			sub = "models"
-		}
-		return t.Root, path.Join(sub, rel), nil
-	}
-	return dirRoot, rel, nil
+	return t.Root, path.Join("binaries", rel), nil
 }
 
 // joinSegments joins the non-empty segments with "/".

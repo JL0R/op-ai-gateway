@@ -194,10 +194,11 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 
 // deleteLocked runs steps 2 to 4 of runDelete for the native committed
 // record rec, under installMu: mark it deleting; refuse a shared record that
-// a committed or pending record depends on, and a package a running instance
-// uses (install.package_in_use, the mark cleared); remove its files and
-// directories, then its record. Any failure clears the mark and keeps the
-// record.
+// is still needed (hasDependants: a committed, pending or dormant record, a
+// live dependant copy, or a new copy of the document being applied depends
+// on it) and a package a running instance uses (install.package_in_use, the
+// mark cleared); remove its files and directories, then its record. Any
+// failure clears the mark and keeps the record.
 func (in *Installer) deleteLocked(rec Record) error {
 	led := in.opts.Ledger
 	led.MarkDeleting(rec.JobID)

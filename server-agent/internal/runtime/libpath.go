@@ -175,13 +175,22 @@ func isDependencyMismatch(err error) bool {
 // dependencyRefusal is the not_permitted verdict of a failed resolve, never
 // naming a path or the resolver's own wording: a shared package's failure is
 // codeDependencyMismatch with the class (dependencyMismatchRefusalOf); the
-// started binary's own package failing is exactly the opt-in path's refusal
-// (installedVerifyFailure), without a code.
+// started binary's own package failing is ownPackageRefusalOf, without a
+// code.
 func dependencyRefusal(err error) (msg, code string) {
 	if isDependencyMismatch(err) {
 		return dependencyMismatchRefusalOf(err), codeDependencyMismatch
 	}
-	return installedVerifyFailure(err).Error(), ""
+	return ownPackageRefusalOf(err), ""
+}
+
+// ownPackageRefusalOf is the not_permitted message of a ledger-file start
+// whose own package failed the resolve's re-verification: the failure class
+// (installedReason's allowlist), never a path. It names no setting: the
+// resolve runs whatever permitted the start, the opt-in or an exact
+// runtime_allowed_binaries entry.
+func ownPackageRefusalOf(err error) string {
+	return "runtime: installed package failed verification at start: " + installedReason(err)
 }
 
 // dependencyMismatchRefusalOf is the not_permitted message of a start whose
@@ -385,8 +394,9 @@ func endDependencyWait(st *specState) {
 }
 
 // endUnwantedDependencyWaits is the structural end of a dependency wait: it
-// ends the wait of every instance nothing wants up any more (no queued
-// request, no pin, force_running or min_instances floor). The owner calls it
+// ends the wait of every instance nothing wants up any more (wantsUp: no
+// queued request, no pin, force_running or min_instances floor; for a
+// cluster head, no queued cluster start). The owner calls it
 // after every event it handles and applyConfig before its start loop, so no
 // path that drops an instance's wantedness without asking it again -- an
 // Apply withdrawing a floor among them -- can leave an old tag for a later

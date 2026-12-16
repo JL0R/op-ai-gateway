@@ -377,9 +377,19 @@ type Installer struct {
 	// liveMu (a leaf) guards liveDeps: the dependencies of every admitted
 	// dependant copy that has not finished, by job state (addLive,
 	// dropLive). Its record does not exist yet, but it needs its shared
-	// packages as much as an installed dependant (hasDependants).
-	liveMu   sync.Mutex
-	liveDeps map[*jobState][]DependencyRef
+	// packages as much as an installed dependant (hasDependants). It also
+	// guards freshDeps: the dependencies of the copies of the document being
+	// applied that are not admitted yet. Apply sets them before it adopts
+	// the document's deletes and clears them once those copies are admitted
+	// (counted in liveDeps from then on) or refused, so a delete of the same
+	// document never removes a shared package one of them needs.
+	liveMu    sync.Mutex
+	liveDeps  map[*jobState][]DependencyRef
+	freshDeps []DependencyRef
+	// provides (guarded by mu) holds the package references of the current
+	// document's shared package copies: a dependency one of them installs
+	// is worth waiting for (missingDependency).
+	provides map[DependencyRef]struct{}
 
 	// depsMu serialises refreshDeps (taken before mu, never under it or
 	// under installMu); depsKick asks watchDeps for a refresh, stop ends it.
@@ -401,28 +411,18 @@ type Installer struct {
 	applied  bool                     // the first document has been applied
 	closed   bool                     // Close was called
 	seq      uint64                   // makes reservation keys unique per admission
+	// stopping holds the verifies that left the document (cancelled) and
+	// whose worker has not stopped yet: a delete of their package still
+	// waits for them (verifyStopsLocked).
+	stopping map[*verifyState]struct{}
 }
 
 // New opens the configured install dirs and creates their .staging dirs.
 func New(opts Options) (*Installer, error) {
-	if opts.RetryBudget <= 0 {
-		opts.RetryBudget = defaultRetryBudget
-	}
-	if opts.MaxConcurrent <= 0 {
-		opts.MaxConcurrent = defaultMaxConcurrent
-	}
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
-	if opts.ScriptTimeout <= 0 {
-		opts.ScriptTimeout = DefaultScriptTimeout
-	}
-	if opts.IsRoot == nil {
-		opts.IsRoot = defaultIsRoot
-	}
+	opts = withDefaults(opts)
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, blobs: map[string]*installBlobs{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
-		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, verifies: map[string]*verifyState{}, removing: map[string]chan struct{}{},
+		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, verifies: map[string]*verifyState{}, stopping: map[*verifyState]struct{}{}, removing: map[string]chan struct{}{},
 		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
 		verifySlots: make(chan struct{}, maxConcurrentVerifies),
 	}
@@ -446,23 +446,9 @@ func New(opts Options) (*Installer, error) {
 	} else if opts.Free != nil && opts.VolumeOf != nil {
 		in.reservations = diskspace.NewReservations(opts.Free, opts.VolumeOf)
 	}
-	for kind, dir := range map[string]string{pkgfmt.KindBinary: opts.BinariesDir, pkgfmt.KindModel: opts.ModelsDir} {
-		if dir == "" {
-			continue
-		}
-		r, err := openInstallRoot(dir)
-		if err != nil {
-			in.Close()
-			return nil, fmt.Errorf("install: open %s dir: %w", kind, err)
-		}
-		in.roots[kind] = r
-		in.blobs[kind] = newInstallBlobs(r)
-		if writableByOthers(dir) {
-			// The setting, never the path: log lines may leave the host.
-			warnf("install: the install directory is writable by other accounts; "+
-				"a local writer could replace verified package files, so restrict it to the agent's account",
-				"setting", installDirSetting[kind])
-		}
+	if err := in.openRoots(); err != nil {
+		in.Close()
+		return nil, err
 	}
 	in.startBlobs()
 	// The ledger checks its WSL records through the targets this installer
@@ -475,6 +461,50 @@ func New(opts Options) (*Installer, error) {
 		go in.watchDeps(opts.Ledger.Subscribe())
 	}
 	return in, nil
+}
+
+// withDefaults fills the unset options with their defaults.
+func withDefaults(opts Options) Options {
+	if opts.RetryBudget <= 0 {
+		opts.RetryBudget = defaultRetryBudget
+	}
+	if opts.MaxConcurrent <= 0 {
+		opts.MaxConcurrent = defaultMaxConcurrent
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.ScriptTimeout <= 0 {
+		opts.ScriptTimeout = DefaultScriptTimeout
+	}
+	if opts.IsRoot == nil {
+		opts.IsRoot = defaultIsRoot
+	}
+	return opts
+}
+
+// openRoots opens each configured install dir (creating it and its
+// .staging), with its content store, and warns about a dir other accounts
+// may write to.
+func (in *Installer) openRoots() error {
+	for kind, dir := range map[string]string{pkgfmt.KindBinary: in.opts.BinariesDir, pkgfmt.KindModel: in.opts.ModelsDir} {
+		if dir == "" {
+			continue
+		}
+		r, err := openInstallRoot(dir)
+		if err != nil {
+			return fmt.Errorf("install: open %s dir: %w", kind, err)
+		}
+		in.roots[kind] = r
+		in.blobs[kind] = newInstallBlobs(r)
+		if writableByOthers(dir) {
+			// The setting, never the path: log lines may leave the host.
+			warnf("install: the install directory is writable by other accounts; "+
+				"a local writer could replace verified package files, so restrict it to the agent's account",
+				"setting", installDirSetting[kind])
+		}
+	}
+	return nil
 }
 
 // installDirSetting names each kind's install dir as the operator configures

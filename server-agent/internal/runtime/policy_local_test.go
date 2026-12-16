@@ -3565,8 +3565,8 @@ func (e dependencyCoded) Unwrap() error   { return e.error }
 
 // TestStartRefusedOnOwnPackageChange (ruling R18): an exact allowlist entry
 // into an installed package, the opt-in off, whose own package changed is
-// refused with the very refusal the opt-in path uses (no code), not as a
-// dependency mismatch.
+// refused with the class and no code, not as a dependency mismatch, and the
+// refusal names no setting (the opt-in played no part).
 func TestStartRefusedOnOwnPackageChange(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
@@ -3579,8 +3579,9 @@ func TestStartRefusedOnOwnPackageChange(t *testing.T) {
 		t.Fatalf("EnsureRunning = %v, want ErrNotPermitted", err)
 	}
 	st := statusFor(m, "spec-a")
-	if st == nil || st.LastError == nil || st.LastError.Message != fileChangedRefusal || st.LastError.Code != "" {
-		t.Fatalf("status = %+v, want %q without a code", st, fileChangedRefusal)
+	const want = "runtime: installed package failed verification at start: file changed"
+	if st == nil || st.LastError == nil || st.LastError.Message != want || st.LastError.Code != "" {
+		t.Fatalf("status = %+v, want %q without a code", st, want)
 	}
 }
 
