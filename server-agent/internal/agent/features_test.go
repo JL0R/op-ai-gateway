@@ -106,12 +106,12 @@ func TestFeatureNamesMatchesRegistry(t *testing.T) {
 // mirrorBothConfig is a config with both mirror roles on, under which every
 // registry feature is declared.
 func mirrorBothConfig() config.Config {
-	return config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror", MirrorClient: true}
+	return config.Config{StorageModelsDir: "/srv/models", MirrorDir: "/srv/mirror", MirrorClient: true, InstallDedupHardlinks: true}
 }
 
 // TestCapabilitiesJSONShape pins the wire shape: exactly one key,
 // "features", carrying the registry names (all of them with both mirror
-// roles configured). agent_version must NOT appear -- it is reported once,
+// roles and the hardlink opt-in configured). agent_version must NOT appear -- it is reported once,
 // as the sample's own top-level field, so a version bump has a single place
 // to touch.
 func TestCapabilitiesJSONShape(t *testing.T) {
@@ -958,9 +958,9 @@ func TestMirrorFeaturesDeclaredOnlyWhenConfigured(t *testing.T) {
 		cfg  config.Config
 		want []string
 	}{
-		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync)},
-		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts)},
-		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync)},
+		"neither":     {config.Config{StorageModelsDir: "/srv/models"}, without(FeatureMirrorServe, FeatureMirrorClient, FeatureMirrorCacheList, FeatureMirrorOCIPorts, FeatureMirrorSync, FeatureInstallDedupHardlinks)},
+		"serve only":  {serveOnly, without(FeatureMirrorClient, FeatureMirrorOCIPorts, FeatureInstallDedupHardlinks)},
+		"client only": {clientOnly, without(FeatureMirrorServe, FeatureMirrorCacheList, FeatureMirrorSync, FeatureInstallDedupHardlinks)},
 		"both":        {mirrorBothConfig(), FeatureNames()},
 	} {
 		if got := declared(tc.cfg); !slices.Equal(got, tc.want) {
@@ -1064,7 +1064,7 @@ func TestStorageVersionsFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false), FeatureStorageVersions) {
+	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageVersions) {
 		t.Error("not declared without a mirror role")
 	}
 	if Version != "0.34.0" {
@@ -1082,7 +1082,7 @@ func TestStorageContentStoreFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false), FeatureStorageContentStore) {
+	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageContentStore) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1098,7 +1098,7 @@ func TestSharedPackagesFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false), FeatureSharedPackages) {
+	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureSharedPackages) {
 		t.Error("not declared without a mirror role")
 	}
 }
@@ -1114,7 +1114,36 @@ func TestStorageGitHubFeature(t *testing.T) {
 	if i < 0 || Features[i].Since != "0.34.0" {
 		t.Fatalf("registry entry = %d", i)
 	}
-	if !slices.Contains(declaredFeatureNames(false, false), FeatureStorageGitHub) {
+	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureStorageGitHub) {
 		t.Error("not declared without a mirror role")
+	}
+}
+
+// TestInstallDedupHardlinksFeature pins install_dedup_hardlinks: its wire
+// literal, its Since (0.34.0) and that it is declared only while the local
+// install_dedup_hardlinks setting is on.
+func TestInstallDedupHardlinksFeature(t *testing.T) {
+	if FeatureInstallDedupHardlinks != "install_dedup_hardlinks" {
+		t.Fatalf("FeatureInstallDedupHardlinks = %q", FeatureInstallDedupHardlinks)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureInstallDedupHardlinks })
+	if i < 0 || Features[i].Since != "0.34.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	declared := func(cfg config.Config) bool {
+		t.Helper()
+		var caps struct {
+			Features []string `json:"features"`
+		}
+		if err := json.Unmarshal(capabilitiesJSON(cfg), &caps); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(caps.Features, FeatureInstallDedupHardlinks)
+	}
+	if declared(config.Config{}) {
+		t.Error("declared with the setting off")
+	}
+	if !declared(config.Config{InstallDedupHardlinks: true}) {
+		t.Error("not declared with the setting on")
 	}
 }

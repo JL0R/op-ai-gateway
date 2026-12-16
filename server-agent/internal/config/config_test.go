@@ -3301,3 +3301,32 @@ func TestStorageGitHubTokenEnv(t *testing.T) {
 		}
 	}
 }
+
+// TestInstallDedupHardlinks pins install_dedup_hardlinks: off by default,
+// read from the file, overridden by OP_AGENT_INSTALL_DEDUP_HARDLINKS (env >
+// file > default, like the other booleans), and with no flag form.
+func TestInstallDedupHardlinks(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	cfg, err := Load(base, noenv)
+	if err != nil || cfg.InstallDedupHardlinks {
+		t.Fatalf("default = %v (err %v), want false", cfg.InstallDedupHardlinks, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","install_dedup_hardlinks":true}`)
+	if cfg, err = Load([]string{"-config", path}, noenv); err != nil || !cfg.InstallDedupHardlinks {
+		t.Fatalf("file = %v (err %v), want true", cfg.InstallDedupHardlinks, err)
+	}
+	if cfg, err = Load(base, envOf(map[string]string{"OP_AGENT_INSTALL_DEDUP_HARDLINKS": "true"})); err != nil || !cfg.InstallDedupHardlinks {
+		t.Fatalf("env = %v (err %v), want true", cfg.InstallDedupHardlinks, err)
+	}
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{"OP_AGENT_INSTALL_DEDUP_HARDLINKS": "false"}))
+	if err != nil || cfg.InstallDedupHardlinks {
+		t.Fatalf("env over file = %v (err %v), want false", cfg.InstallDedupHardlinks, err)
+	}
+	if _, err = Load(append([]string{"-install-dedup-hardlinks"}, base...), noenv); err == nil {
+		t.Error("a -install-dedup-hardlinks flag was accepted, want none (file or environment only)")
+	}
+}

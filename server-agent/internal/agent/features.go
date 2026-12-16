@@ -636,6 +636,16 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureStorageGitHub, Since: sinceStorageVersions},
+	// install_dedup_hardlinks: this agent stores identical installed files
+	// once, as hard links into an agent-owned content store on the install
+	// volume, because the operator turned on the local install_dedup_hardlinks
+	// setting. Declared only while it is on (like the mirror roles): the
+	// setting is file or environment only, so the name states a fact about
+	// this host that nothing the gateway sends can change, and the gateway
+	// can tell which AI servers install in hardlink mode.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureInstallDedupHardlinks, Since: sinceStorageVersions},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -653,6 +663,10 @@ const FeatureSharedPackages = "storage_shared_packages"
 // FeatureStorageGitHub names the storage_github feature (see its registry
 // entry): GitHub release listings and verified asset downloads.
 const FeatureStorageGitHub = "storage_github"
+
+// FeatureInstallDedupHardlinks names the install_dedup_hardlinks feature (see
+// its registry entry): declared only while config.InstallDedupHardlinks.
+const FeatureInstallDedupHardlinks = "install_dedup_hardlinks"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.
@@ -750,12 +764,13 @@ func FeatureNames() []string {
 // declaredFeatureNames is FeatureNames without the features whose role is
 // not configured: mirror_serve, mirror_cache_list and mirror_sync without
 // the serve role, mirror_client and mirror_oci_ports without the client
-// role. Every other registry entry is declared unconditionally.
-func declaredFeatureNames(serve, client bool) []string {
+// role, install_dedup_hardlinks without the local opt-in. Every other
+// registry entry is declared unconditionally.
+func declaredFeatureNames(serve, client, dedup bool) []string {
 	return slices.DeleteFunc(FeatureNames(), func(name string) bool {
 		serveOnly := name == FeatureMirrorServe || name == FeatureMirrorCacheList || name == FeatureMirrorSync
 		clientOnly := name == FeatureMirrorClient || name == FeatureMirrorOCIPorts
-		return (serveOnly && !serve) || (clientOnly && !client)
+		return (serveOnly && !serve) || (clientOnly && !client) || (name == FeatureInstallDedupHardlinks && !dedup)
 	})
 }
 
@@ -763,7 +778,8 @@ func declaredFeatureNames(serve, client bool) []string {
 // ONCE at package initialization: Features is a compile-time registry and
 // the only per-host part is which of the conditional mirror features
 // (mirror_serve, mirror_cache_list and mirror_sync with the serve role,
-// mirror_client and mirror_oci_ports with the client role) are declared, so
+// mirror_client and mirror_oci_ports with the client role,
+// install_dedup_hardlinks with the hardlink opt-in) are declared, so
 // there is one template per combination (index capabilitiesIndex), each
 // identical for the whole process lifetime, and nothing per-sample about
 // them.
@@ -819,15 +835,15 @@ func declaredFeatureNames(serve, client bool) []string {
 // edit that ever makes this payload unmarshalable (a channel, a func, a
 // NaN float) fails immediately, loudly, and identically everywhere,
 // instead of rotting as a branch nothing can reach.
-var capabilitiesTemplates = func() (t [4]json.RawMessage) {
+var capabilitiesTemplates = func() (t [8]json.RawMessage) {
 	for i := range t {
-		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0))
+		t[i] = mustMarshalCapabilities(declaredFeatureNames(i&1 != 0, i&2 != 0, i&4 != 0))
 	}
 	return t
 }()
 
 // capabilitiesIndex is the capabilitiesTemplates index of cfg: bit 0 the
-// mirror serve role, bit 1 the mirror client role.
+// mirror serve role, bit 1 the mirror client role, bit 2 the hardlink opt-in.
 func capabilitiesIndex(cfg config.Config) int {
 	i := 0
 	if cfg.MirrorConfigured() {
@@ -835,6 +851,9 @@ func capabilitiesIndex(cfg config.Config) int {
 	}
 	if cfg.MirrorClientEnabled() {
 		i |= 2
+	}
+	if cfg.InstallDedupHardlinks {
+		i |= 4
 	}
 	return i
 }

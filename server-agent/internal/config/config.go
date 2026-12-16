@@ -304,6 +304,14 @@ type Config struct {
 	// default) refuses every scripted package. Same operator-only provenance
 	// as the runtime allowlists: file or environment only, no flag form.
 	InstallAllowScripts bool
+	// InstallDedupHardlinks is the operator's opt-in for installs with hard links:
+	// identical installed files of different packages may be stored once, as
+	// hard links into an agent-owned content store on the install volume.
+	// Off (the default), shared libraries are found through PATH or
+	// LD_LIBRARY_PATH. Same operator-only provenance as InstallAllowScripts:
+	// nothing the gateway sends can turn it on. File or environment only, no
+	// flag form.
+	InstallDedupHardlinks bool
 	// InstallScriptTimeout bounds one install script's run (default 2h,
 	// 1m..24h). File or environment only, no flag form.
 	InstallScriptTimeout time.Duration
@@ -617,7 +625,9 @@ type fileConfig struct {
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
-	InstallAllowScripts   *bool    `json:"install_allow_scripts"`
+	InstallAllowScripts *bool `json:"install_allow_scripts"`
+	// InstallDedupHardlinks: a pointer bool for the same reason.
+	InstallDedupHardlinks *bool    `json:"install_dedup_hardlinks"`
 	InstallScriptTimeout  string   `json:"install_script_timeout"`
 	InstallWSLRoots       []string `json:"install_wsl_roots"`
 	InstallWSLHelpers     []string `json:"install_wsl_helpers"`
@@ -795,6 +805,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
 		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
 		InstallAllowScripts:           resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
+		InstallDedupHardlinks:         resolveBool(false, false, getenv("OP_AGENT_INSTALL_DEDUP_HARDLINKS"), file.InstallDedupHardlinks),
 		InstallScriptTimeout:          installScriptTimeout,
 		InstallWSLRoots:               resolveStringList(getenv("OP_AGENT_INSTALL_WSL_ROOTS"), file.InstallWSLRoots),
 		InstallWSLHelpers:             resolveStringList(getenv("OP_AGENT_INSTALL_WSL_HELPERS"), file.InstallWSLHelpers),

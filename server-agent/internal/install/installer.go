@@ -204,8 +204,13 @@ type Options struct {
 	// scripts run as runtime_wsl_user inside the distro, never natively, so
 	// AllowScripts (off on Windows) does not apply to them.
 	WSLAllowScripts bool
-	RetryBudget     time.Duration
-	Now             func() time.Time
+	// DedupHardlinks is the effective install_dedup_hardlinks opt-in: on,
+	// identical installed files are stored once as hard links into an
+	// agent-owned content store. Nothing reads it yet; the hard-link install
+	// behaviour (Task 26) acts on it.
+	DedupHardlinks bool
+	RetryBudget    time.Duration
+	Now            func() time.Time
 }
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a

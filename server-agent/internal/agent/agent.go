@@ -633,7 +633,9 @@ import (
 // server keeps byte-identical files once (a content store of hard links,
 // existing packages adopted into it after start) and lists GitHub releases
 // and downloads their assets, verified by GitHub's SHA-256 digest (new
-// setting storage_github_token_env).
+// setting storage_github_token_env). It also adds the conditional feature
+// install_dedup_hardlinks, declared only while the agent-local opt-in
+// install_dedup_hardlinks (file or environment, off by default) is on.
 const Version = "0.34.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged

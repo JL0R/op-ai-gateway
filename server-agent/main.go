@@ -518,6 +518,9 @@ func main() {
 			// root: install_wsl_roots requires a non-root user), so the
 			// opt-in alone decides for the WSL targets.
 			WSLAllowScripts: cfg.InstallAllowScripts,
+			// Installs with hard links are the operator's local opt-in
+			// (install_dedup_hardlinks); the installer acts on it.
+			DedupHardlinks: cfg.InstallDedupHardlinks,
 		})
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies

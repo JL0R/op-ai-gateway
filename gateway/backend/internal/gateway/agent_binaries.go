@@ -698,6 +698,13 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // install_binaries_dir.
   "install_allow_scripts": false,
 
+  // Store identical installed files once, as hard links into an agent-owned
+  // content store on the install volume. File or environment only
+  // (OP_AGENT_INSTALL_DEDUP_HARDLINKS), no flag. false (the default) installs
+  // every file as its own copy; shared libraries are then found through PATH
+  // or LD_LIBRARY_PATH. Nothing the gateway sends can turn it on.
+  "install_dedup_hardlinks": false,
+
   // Upper bound for one install script's run, a Go duration. File or
   // environment only (OP_AGENT_INSTALL_SCRIPT_TIMEOUT), no flag. Empty means
   // the default 2h; valid 1m..24h (anything else fails startup). A script
