@@ -1206,6 +1206,18 @@ func (_d *APIWithTracing) ExternalThemeAsset(s1 string, s2 string) (s3 string, b
 	return _d.API.ExternalThemeAsset(s1, s2)
 }
 
+func (_d *APIWithTracing) ExtractToSharedPackage(ctx context.Context, t1 auth.Token, s1 string, e1 ExtractRequest) (s2 StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ExtractToSharedPackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ExtractToSharedPackage(ctx, t1, s1, e1)
+}
+
 func (_d *APIWithTracing) GatewayCARotationPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GatewayCARotationPendingServers")
 	defer span.End()

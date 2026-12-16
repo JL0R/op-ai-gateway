@@ -51,6 +51,7 @@ type API interface {
 	DeleteStoragePackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	SetStoragePackageDependencies(context.Context, auth.Token, string, string, []string) (StoragePackageDTO, error)
 	CompareStoragePackages(context.Context, auth.Token, string, []string) (StorageCompareDTO, error)
+	ExtractToSharedPackage(context.Context, auth.Token, string, ExtractRequest) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	CancelStorageJob(context.Context, auth.Token, string) error

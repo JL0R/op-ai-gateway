@@ -23,6 +23,9 @@ const (
 
 	StorageSourceUpload      = "upload"
 	StorageSourceHuggingFace = "huggingface"
+	// StorageSourceExtract is a shared package an extract job created from
+	// files common to other packages.
+	StorageSourceExtract = "extract"
 
 	StoragePackageIngesting = "ingesting"
 	StoragePackageReady     = "ready"
@@ -33,12 +36,15 @@ const (
 
 // Job kinds and states of a persisted storage job. StorageJobCopy and
 // StorageJobInstalledDelete (value "delete_installed") are used from the later copy/install phases.
+// StorageJobExtract moves files common to several packages of a storage
+// server into a shared package (its PackageID is the shared package).
 const (
 	StorageJobUpload          = "upload"
 	StorageJobHFImport        = "hf_import"
 	StorageJobStorageDelete   = "storage_delete"
 	StorageJobCopy            = "copy"
 	StorageJobInstalledDelete = "delete_installed"
+	StorageJobExtract         = "storage_extract"
 
 	StorageJobQueued    = "queued"
 	StorageJobRunning   = "running"
@@ -166,10 +172,14 @@ type StoragePackage struct {
 }
 
 // StoragePackageFile is one file of a ready package, ordered by RelPath.
+// UpstreamSHA256 is set on a binary archive an extract repacked: the SHA-256
+// the archive had as it came from its source (kept across later repacks);
+// empty for every other file.
 type StoragePackageFile struct {
 	RelPath        string
 	Size           int64
 	SHA256, HFPath string
+	UpstreamSHA256 string
 }
 
 // StorageInstallTargetNative is the install target of a copy onto the target

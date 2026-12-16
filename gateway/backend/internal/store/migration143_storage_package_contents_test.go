@@ -110,3 +110,37 @@ func TestConformanceSetStoragePackageReadyRecordsDigest(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceStoragePackageFileUpstreamSHA256 writes a file's upstream
+// digest through CreateStoragePackage and SetStoragePackageReady and reads
+// it back through both package reads.
+func TestConformanceStoragePackageFileUpstreamSHA256(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		storageTestServer(ctx, t, s, "srv_up", now)
+		p := storageTestPackage("pkg_up", "srv_up", now)
+		p.Files = []routing.StoragePackageFile{{RelPath: "1.zip", Size: 3, SHA256: "aa", UpstreamSHA256: "u1"}}
+		if err := s.CreateStoragePackage(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		check := func(want string) {
+			t.Helper()
+			got, err := s.StoragePackage(ctx, "pkg_up")
+			if err != nil || len(got.Files) != 1 || got.Files[0].UpstreamSHA256 != want {
+				t.Fatalf("StoragePackage files = %+v, %v; want upstream %q", got.Files, err, want)
+			}
+			list, err := s.StoragePackagesByServer(ctx, "srv_up")
+			if err != nil || len(list) != 1 || list[0].Files[0].UpstreamSHA256 != want {
+				t.Fatalf("StoragePackagesByServer = %+v, %v; want upstream %q", list, err, want)
+			}
+		}
+		check("u1")
+		if err := s.SetStoragePackageReady(ctx, "pkg_up", routing.StoragePackageContent{
+			Files: []routing.StoragePackageFile{{RelPath: "1.zip", Size: 2, SHA256: "bb", UpstreamSHA256: "u2"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		check("u2")
+	})
+}

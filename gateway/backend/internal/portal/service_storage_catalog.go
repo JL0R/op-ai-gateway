@@ -19,8 +19,9 @@ var (
 	// storage server they may see.
 	ErrStorageManageForbidden = errors.New("storage.manage_forbidden")
 	// ErrStoragePackageBusy is a delete of a package that is being ingested or
-	// is already being deleted, or an upload that would replace a package
-	// that is being deleted.
+	// is already being deleted, an upload that would replace a package that
+	// is being deleted, or any change to a package an extract works on (and
+	// the cancel of an extract, which runs to its end).
 	ErrStoragePackageBusy = errors.New("storage.package_busy")
 )
 
@@ -39,7 +40,7 @@ const (
 // never removed or replaced without a delete through the agent.
 func storageErrFilesOnDisk(code string) bool {
 	switch code {
-	case StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled:
+	case StorageErrUploadResultMismatch, StorageErrHFResultMismatch, StorageErrJobCancelledInstalled, StorageErrExtractResultInvalid:
 		return true
 	}
 	return false
@@ -380,11 +381,36 @@ func (s *Service) packageHasActiveJobKinds(ctx context.Context, packageID string
 		if j.Kind == routing.StorageJobCopy && !copies {
 			continue
 		}
-		if j.PackageID == packageID {
+		if slices.Contains(storageJobPackageIDs(j), packageID) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// storageJobPackageIDs lists the packages a job works on: its package and,
+// for an extract, every package it takes files out of.
+func storageJobPackageIDs(j routing.StorageJob) []string {
+	ids := []string{j.PackageID}
+	if j.Kind == routing.StorageJobExtract {
+		if snap, ok := parseStorageSnapshot(j); ok {
+			ids = append(ids, snap.ExtractPackages...)
+		}
+	}
+	return ids
+}
+
+// extractingPackage reports whether an active extract among jobs works on
+// packageID (as one of its packages or as its shared package): its content
+// is changing, so it is busy.
+func extractingPackage(jobs []routing.StorageJob, packageID string) bool {
+	for _, j := range jobs {
+		if j.Kind == routing.StorageJobExtract && !routing.IsTerminalStorageJobState(j.State) &&
+			slices.Contains(storageJobPackageIDs(j), packageID) {
+			return true
+		}
+	}
+	return false
 }
 
 func storageDeleteSnapshot(pkg routing.StoragePackage) StorageJobSnapshot {

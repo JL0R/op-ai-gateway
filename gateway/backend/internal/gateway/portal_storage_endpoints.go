@@ -46,11 +46,12 @@ var portalStorageErrRows = []errRow{
 	{err: routing.ErrStoragePackageHasDependants, status: http.StatusConflict, code: "storage.package_in_use", msg: "other packages still depend on this shared package; remove the dependency first"},
 	{err: portal.ErrStorageInvalidDependency, status: http.StatusBadRequest, code: "storage.invalid_dependency", msgFn: storageInvalidDependencyMsg},
 	{err: portal.ErrStorageCompareInvalid, status: http.StatusBadRequest, code: "storage.compare_invalid", msgFn: storageCompareInvalidMsg},
+	{err: portal.ErrStorageExtractInvalid, status: http.StatusBadRequest, code: "storage.extract_invalid", msgFn: storageExtractInvalidMsg},
 	{err: routing.ErrStoragePackageNotFound, status: http.StatusNotFound, code: "storage.package_not_found", msg: "package not found"},
 	{err: routing.ErrStorageJobFinished, status: http.StatusConflict, code: "storage.job_finished", msg: "the job has already finished"},
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
 	{err: portal.ErrStorageVariantRequiresVersion, status: http.StatusBadRequest, code: "storage.variant_requires_version", msg: "a model variant needs a version"},
-	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msg: "the storage server's agent is too old for a package with a version, variant or platform; update the agent"},
+	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msgFn: storageAgentTooOldMsg},
 	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of linux-x86_64, linux-aarch64, darwin-arm64, windows-x86_64"},
 	{err: portal.ErrStorageDirNotConfigured, status: http.StatusConflict, code: "storage.dir_not_configured", msg: "the storage server has no active storage directory for this package kind"},
 	{err: portal.ErrStorageSpaceUnknown, status: http.StatusConflict, code: "storage.space_unknown", msg: "the free space of the storage directory is not known"},
@@ -88,6 +89,20 @@ func storageCompareInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageCompareInvalid.Error()+": ")
 }
 
+// storageExtractInvalidMsg is the reason wrapped in an ErrStorageExtractInvalid.
+func storageExtractInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageExtractInvalid.Error()+": ")
+}
+
+// storageAgentTooOldMsg is the reason wrapped in an ErrStorageAgentTooOld (an
+// extract names the content store), else the one of an upload or import.
+func storageAgentTooOldMsg(err error) string {
+	if msg, ok := strings.CutPrefix(err.Error(), portal.ErrStorageAgentTooOld.Error()+": "); ok {
+		return msg
+	}
+	return "the storage server's agent is too old for a package with a version, variant or platform; update the agent"
+}
+
 // storageHFImportInvalidMsg is the validation detail wrapped in an
 // ErrStorageHFImportInvalid.
 func storageHFImportInvalidMsg(err error) string {
@@ -112,7 +127,7 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../hf/listings, GET .../hf/listings/{rid} and POST .../hf/imports, and the
 // copy routes GET .../packages/{pkg}/copy-targets and POST
 // .../packages/{pkg}/copies, and PUT .../packages/{pkg}/dependencies, and POST
-// .../compare.
+// .../compare, and POST .../extract.
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -128,23 +143,19 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 		return
 	}
 	serverID := parts[0]
+	if leaf, ok := storageServerLeafRoutes[strings.Join(parts[1:], "/")]; ok {
+		leaf(s, w, r, token, serverID)
+		return
+	}
 	switch {
-	case len(parts) == 2 && parts[1] == "packages":
-		s.handleStorageCatalog(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "packages" && parts[2] != "":
 		s.handleStoragePackageDelete(w, r, token, serverID, parts[2])
-	case len(parts) == 2 && parts[1] == "jobs":
-		s.handleStorageJobList(w, r, token, serverID)
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "dependencies":
 		s.handleStoragePackageDependencies(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copy-targets":
 		s.handleStorageCopyTargets(w, r, token, serverID, parts[2])
 	case len(parts) == 4 && parts[1] == "packages" && parts[2] != "" && parts[3] == "copies":
 		s.handleStorageCopies(w, r, token, serverID, parts[2])
-	case len(parts) == 2 && parts[1] == "compare":
-		s.handleStorageCompare(w, r, token, serverID)
-	case len(parts) == 2 && parts[1] == "mirror":
-		s.handleStorageMirror(w, r, token, serverID)
 	case len(parts) == 3 && parts[1] == "mirror" && parts[2] == "cache-deletes":
 		s.handleStorageMirrorCacheDeletes(w, r, token, serverID)
 	case len(parts) >= 3 && parts[1] == "mirror" && parts[2] == "cache-listings":
@@ -156,6 +167,16 @@ func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Re
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// storageServerLeafRoutes are the storage-server subroutes of one segment
+// (.../{id}/{leaf}).
+var storageServerLeafRoutes = map[string]func(*Server, http.ResponseWriter, *http.Request, auth.Token, string){
+	"packages": (*Server).handleStorageCatalog,
+	"jobs":     (*Server).handleStorageJobList,
+	"compare":  (*Server).handleStorageCompare,
+	"extract":  (*Server).handleStorageExtract,
+	"mirror":   (*Server).handleStorageMirror,
 }
 
 // requireStorageServerItemModule is the module guard of the storage-server subroutes:
@@ -238,6 +259,24 @@ func (s *Server) handleStorageCompare(w http.ResponseWriter, r *http.Request, to
 		return
 	}
 	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleStorageExtract serves POST .../extract: it starts an extract job and
+// answers the job.
+func (s *Server) handleStorageExtract(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req portal.ExtractRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	job, err := s.Portal.ExtractToSharedPackage(r.Context(), token, serverID, req)
+	if err != nil {
+		writePortalStorageError(w, err, codeStorageJobFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 // handleStorageJobList serves GET .../jobs?active=1&limit=N.

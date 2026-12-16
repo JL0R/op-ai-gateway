@@ -79,6 +79,10 @@ type testHooks struct {
 	afterAdoptHash func(rel string)
 	// adoptDone runs when the start-up adopt pass ended, with its result.
 	adoptDone func(error)
+	// extractFault runs after each commit step of an extract ("shared",
+	// "original-<i>"); an error fails the extract there (it is undone),
+	// errExtractSimulatedCrash stops it as if the process had died.
+	extractFault func(step string) error
 }
 
 // jobFailure is a job-level failure: an error code and a short English

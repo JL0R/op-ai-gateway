@@ -5341,6 +5341,15 @@ const de = {
   errorCopyInstalledEarlier:
     'Auf dem KI-Server ist ein früherer Inhalt dieses Pakets installiert; zum Übernehmen des neuen Inhalts das installierte Paket löschen und erneut kopieren',
   errorStorageCompareInvalid: 'Der Vergleich ist ungültig',
+  errorStorageExtractInvalid: 'Diese Dateien lassen sich nicht in ein gemeinsames Paket auslagern',
+  errorExtractFailed:
+    'Das Auslagern in das gemeinsame Paket ist fehlgeschlagen; die Pakete sind unverändert',
+  errorExtractFilesMissing:
+    'Eine auszulagernde Datei fehlt in einem der Pakete auf dem Storage-Server',
+  errorExtractNoSpace:
+    'Auf dem Storage-Server ist nicht genug Platz frei, um die Archive neu zu packen',
+  errorExtractResultInvalid:
+    'Der Storage-Server hat ein Ergebnis gemeldet, das nicht zum Auslagern passt',
   errorInstallPackageInUse:
     'Das Paket wird von einer Laufzeit-Instanz verwendet oder ein anderes installiertes Paket hängt davon ab; es bleibt erhalten',
   errorInstallDependencyMissing:
@@ -10579,6 +10588,12 @@ const en: PortalMessages = {
   errorCopyInstalledEarlier:
     'An earlier content of this package is installed on the AI server; to get the new content, uninstall it and copy the package again',
   errorStorageCompareInvalid: 'The comparison is not valid',
+  errorStorageExtractInvalid: 'These files cannot be moved into a shared package',
+  errorExtractFailed: 'Moving the files into the shared package failed; the packages are unchanged',
+  errorExtractFilesMissing:
+    'A file to move is missing from one of the packages on the storage server',
+  errorExtractNoSpace: 'The storage server does not have enough free space to repack the archives',
+  errorExtractResultInvalid: 'The storage server reported a result that does not match the extract',
   errorInstallPackageInUse:
     'The package is used by a runtime instance or another installed package depends on it, and was kept',
   errorInstallDependencyMissing:

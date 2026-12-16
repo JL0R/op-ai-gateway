@@ -94,7 +94,7 @@ type Server struct {
 	hashMu     sync.Mutex   // hashes; lock order: mu, then hashMu
 	hashes     map[hashKey]*hashEntry
 	closing    atomic.Bool
-	wg         sync.WaitGroup // finalize, import, list, delete, discard and adopt goroutines
+	wg         sync.WaitGroup // finalize, import, list, delete, discard, adopt and extract goroutines
 	ctx        context.Context
 	cancel     context.CancelFunc // cancelled by Close: aborts downloads, lists, hashing
 	hf         *hfClient
@@ -111,6 +111,12 @@ type Server struct {
 	deleteDoc map[string]struct{}           // delete job ids of the last document
 	lists     map[string]*hfList            // Hugging Face list requests of the document
 	grants    map[string]*copyGrant         // copy grants of the document
+	// extracts holds the outcomes of extract jobs still in the document,
+	// extracting the extracts running in the background and extractDoc the
+	// extract job ids of the last document.
+	extracts   map[string]transfer.JobReport
+	extracting map[string]struct{}
+	extractDoc map[string]struct{}
 
 	scanMu   sync.Mutex // one rescan at a time: an older scan never overwrites a newer one
 	invMu    sync.Mutex
@@ -138,25 +144,28 @@ func New(opts Options) (*Server, error) {
 	opts, concurrent := withServerDefaults(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:      opts,
-		jobIDs:    map[string]struct{}{},
-		jobs:      map[string]transfer.JobReport{},
-		uploads:   map[string]*uploadSession{},
-		imports:   map[string]*hfImportJob{},
-		deleting:  map[string]struct{}{},
-		deleteDoc: map[string]struct{}{},
-		lists:     map[string]*hfList{},
-		grants:    map[string]*copyGrant{},
-		hashes:    map[hashKey]*hashEntry{},
-		limiter:   newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
-		space:     opts.Reservations,
-		ctx:       ctx,
-		cancel:    cancel,
-		hf:        newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
-		importSem: make(chan struct{}, concurrent),
-		listSem:   make(chan struct{}, hfMaxListsInFlight),
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
+		opts:       opts,
+		jobIDs:     map[string]struct{}{},
+		jobs:       map[string]transfer.JobReport{},
+		uploads:    map[string]*uploadSession{},
+		imports:    map[string]*hfImportJob{},
+		deleting:   map[string]struct{}{},
+		deleteDoc:  map[string]struct{}{},
+		lists:      map[string]*hfList{},
+		grants:     map[string]*copyGrant{},
+		extracts:   map[string]transfer.JobReport{},
+		extracting: map[string]struct{}{},
+		extractDoc: map[string]struct{}{},
+		hashes:     map[hashKey]*hashEntry{},
+		limiter:    newRateLimiter(opts.MaxTransferMbps, time.Now, time.Sleep),
+		space:      opts.Reservations,
+		ctx:        ctx,
+		cancel:     cancel,
+		hf:         newHFClient(opts.HFEndpoint, opts.HFTokenEnv),
+		importSem:  make(chan struct{}, concurrent),
+		listSem:    make(chan struct{}, hfMaxListsInFlight),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	if s.space == nil {
 		s.space = diskspace.NewReservations(opts.freeSpace, opts.volumeOf)
@@ -171,6 +180,9 @@ func New(opts Options) (*Server, error) {
 		cancel()
 		return nil, err
 	}
+	// An extract interrupted during its commit is completed or undone
+	// before the sweep, which would otherwise take blobs it still needs.
+	s.recoverExtracts()
 	for _, root := range s.roots() {
 		s.sweepBlobs(root)
 	}
@@ -400,6 +412,7 @@ func (s *Server) Apply(doc transfer.Document) {
 	s.applyHFListsLocked(st.HFLists)
 	s.applyGrantsLocked(st.Grants)
 	s.startDeletesLocked(st.Deletes)
+	s.applyExtractsLocked(st.Extracts)
 	s.mu.Unlock()
 
 	s.cleanLeftStaging(first, want, prev, leaving, leavingHF)
@@ -616,6 +629,7 @@ func (s *Server) Report() transfer.Report {
 			jobs = append(jobs, transfer.JobReport{JobID: id, Phase: transfer.PhaseQueued})
 		}
 	}
+	jobs = append(jobs, s.extractReportsLocked()...)
 	sessions := make([]*uploadSession, 0, len(s.uploads))
 	for _, u := range s.uploads {
 		sessions = append(sessions, u)

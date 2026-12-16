@@ -69,6 +69,26 @@ type StorageSection struct {
 	// Mirror is what this server's mirror serves and does; absent while the
 	// server serves no mirror source.
 	Mirror *MirrorServeSection `json:"mirror,omitempty"`
+	// Extracts move files common to several packages into a shared package
+	// (sent only to an agent declaring storage_content_store).
+	Extracts []Extract `json:"extracts,omitempty"`
+}
+
+// Extract asks the storage server to move the contents with the SHA-256 in
+// Files out of every package in Packages and into the shared package Shared:
+// model files are re-linked to their content-store blobs, archive entries are
+// repacked into new archives. Existing marks a shared package that already
+// holds every file (the originals only lose them); otherwise Shared is
+// created: a model's Files name each content's rel_path, size and SHA-256 in
+// it, a binary's single file names its archive's rel_path (its entries are
+// those of the first package's archive). The job's result lists every
+// package it changed or created (JobResult.Packages).
+type Extract struct {
+	JobID    string      `json:"job_id"`
+	Shared   PackageSpec `json:"shared"`
+	Existing bool        `json:"existing,omitempty"`
+	Packages []string    `json:"packages"`
+	Files    []string    `json:"files"`
 }
 
 // MirrorServeSection is a storage server's mirror: whether it may reach the
@@ -603,6 +623,19 @@ type JobResult struct {
 	// SnapshotDigest is the digest over the sealed tree of a scripted
 	// install (the install ledger's snapshot of it).
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Packages are the packages an extract job changed or created, with
+	// their files as they are now.
+	Packages []PackageResult `json:"packages,omitempty"`
+}
+
+// PackageResult is one package of an extract job's result: its files and,
+// for a binary, its archive manifest (the marshalled []pkgfmt.Entry, carried
+// raw) and unpacked size.
+type PackageResult struct {
+	ID            string          `json:"id"`
+	Files         []FileSpec      `json:"files"`
+	Entries       json.RawMessage `json:"entries,omitempty"`
+	UnpackedBytes int64           `json:"unpacked_bytes,omitempty"`
 }
 
 // HFListResult is the outcome of one HFListRequest.

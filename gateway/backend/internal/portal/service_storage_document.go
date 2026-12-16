@@ -92,6 +92,13 @@ const AgentFeatureStorageVersions = "storage_versions"
 // agent that declares it (copy.agent_too_old otherwise).
 const AgentFeatureSharedPackages = "storage_shared_packages"
 
+// AgentFeatureStorageContentStore is the feature an agent declares (since
+// agent 0.34.0) when its storage directories keep every package file as a
+// link into a content store. An extract job (ExtractToSharedPackage) is
+// created and delivered only for a storage server whose agent declares it
+// (storage.agent_too_old otherwise).
+const AgentFeatureStorageContentStore = "storage_content_store"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -182,6 +189,22 @@ type AgentStorageSectionDTO struct {
 	// (mirrorServeSection); absent while it serves no source and has no
 	// mirror work.
 	Mirror *AgentMirrorServeSectionDTO `json:"mirror,omitempty"`
+	// Extracts move files common to several packages into a shared package;
+	// absent when there are none (an agent before 0.34.0 never gets one).
+	Extracts []AgentExtractDTO `json:"extracts,omitempty"`
+}
+
+// AgentExtractDTO asks the storage server to move the contents with the
+// SHA-256 in Files out of every package in Packages and into the shared
+// package Shared. Existing marks a shared package that already holds every
+// file; otherwise Shared is created (a model's files name each content's
+// rel_path, size and SHA-256; a binary's single file its archive's rel_path).
+type AgentExtractDTO struct {
+	JobID    string              `json:"job_id"`
+	Shared   AgentPackageSpecDTO `json:"shared"`
+	Existing bool                `json:"existing,omitempty"`
+	Packages []string            `json:"packages"`
+	Files    []string            `json:"files"`
 }
 
 // AgentCopyGrantDTO lets one copy job read a package's files from a storage
@@ -354,6 +377,18 @@ type AgentTransferJobResult struct {
 	// SnapshotDigest is the digest over the sealed tree of a scripted
 	// install; a copy's done result keeps it (recordCopyOutcome).
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// Packages are the packages an extract job changed or created, as they
+	// are now.
+	Packages []AgentPackageResultDTO `json:"packages,omitempty"`
+}
+
+// AgentPackageResultDTO is one package of an extract job's result: its files
+// and, for a binary, its archive manifest and unpacked size.
+type AgentPackageResultDTO struct {
+	ID            string             `json:"id"`
+	Files         []AgentFileSpecDTO `json:"files"`
+	Entries       json.RawMessage    `json:"entries,omitempty"`
+	UnpackedBytes int64              `json:"unpacked_bytes,omitempty"`
 }
 
 // AgentHFListResult is the outcome of one Hugging Face list request.
@@ -434,6 +469,13 @@ type StorageJobSnapshot struct {
 	// installed package of (the agent's ledger key). Additive; absent on every
 	// other job.
 	InstallJobID string `json:"install_job_id,omitempty"`
+	// ExtractPackages are the packages an extract job takes files out of,
+	// ExtractFiles the SHA-256 of those files, and ExtractExisting marks a
+	// shared package that existed before (the snapshot is the shared package
+	// either way). Additive; absent on every other job.
+	ExtractPackages []string `json:"extract_packages,omitempty"`
+	ExtractFiles    []string `json:"extract_files,omitempty"`
+	ExtractExisting bool     `json:"extract_existing,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -719,6 +761,8 @@ func (s *Service) addStorageSectionJob(ctx context.Context, sec *AgentStorageSec
 		return false, s.addIngestSectionJob(ctx, sec, job)
 	case routing.StorageJobStorageDelete:
 		sec.Deletes = append(sec.Deletes, AgentPackageDeleteDTO{JobID: job.ID, PackageID: job.PackageID})
+	case routing.StorageJobExtract:
+		return false, s.addExtractSectionJob(ctx, sec, job)
 	case routing.StorageJobCopy:
 		res, err := s.deriveCopyGraced(ctx, job, now)
 		if err != nil {
@@ -834,7 +878,7 @@ func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
 	switch job.Kind {
 	case routing.StorageJobCopy, routing.StorageJobInstalledDelete:
 		return job.TargetServerID == serverID
-	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete:
+	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobStorageDelete, routing.StorageJobExtract:
 		return job.SourceServerID == serverID
 	}
 	return false
@@ -1007,6 +1051,8 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 		err = s.recordCopyOutcome(ctx, job, out)
 	case routing.StorageJobInstalledDelete:
 		err = s.recordInstalledDeleteOutcome(ctx, job, out)
+	case routing.StorageJobExtract:
+		err = s.recordExtractOutcome(ctx, job, out)
 	default:
 		return nil
 	}

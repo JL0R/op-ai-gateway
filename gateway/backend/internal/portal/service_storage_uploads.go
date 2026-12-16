@@ -419,6 +419,13 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 func (s *Service) insertStorageIngest(ctx context.Context, pkg routing.StoragePackage, job routing.StorageJob) error {
 	s.storage.catalogMu.Lock()
 	defer s.storage.catalogMu.Unlock()
+	return s.insertStorageIngestLocked(ctx, pkg, job)
+}
+
+// insertStorageIngestLocked is insertStorageIngest with catalogMu held (an
+// extract creating its shared package checks its packages under the same
+// lock).
+func (s *Service) insertStorageIngestLocked(ctx context.Context, pkg routing.StoragePackage, job routing.StorageJob) error {
 	pkgs, err := s.routes.StoragePackagesByServer(ctx, pkg.ServerID)
 	if err != nil {
 		return err

@@ -17384,3 +17384,45 @@ entitlement ignores it. The verify-to-exec window of ADR-137 applies to shared p
 → [Storage Servers §18](cross-cutting/storage-servers.md#18-installed-binaries-the-local-opt-in),
 [Storage Servers §20.1](cross-cutting/storage-servers.md#201-what-the-descriptor-limits),
 [Security](cross-cutting/security-auth-rbac.md#storage-servers-threats-and-defences).
+
+## ADR-154 — Extraction creates shared packages; shared packages never change content
+
+**Context:** Several packages on one storage server often carry the same contents: two quantisations of a model
+with one projector, CUDA builds of llama.cpp with one runtime. ADR-152 already stores byte-identical files once, but
+every package still lists, copies and installs the shared content itself, and an AI server keeps a copy per package.
+Moving the content into a shared package (§7.1) that the others depend on removes that, but a shared package is
+installed once and used by every dependant, so a change of its content would change packages that never asked for it.
+
+**Decision:**
+
+- **One job moves contents out.** `POST .../extract` names the packages, the contents (by SHA-256) they all hold and
+  exactly one target. Every package keeps at least one content of its own; a binary's descriptor never moves.
+- **A ready shared package is never changed.** An existing target must already hold every extracted content; it only
+  gains dependants. A content it lacks needs a new shared package, created under the operator's name, version,
+  variant and platform. The gateway never adds content to an existing shared package, so what a dependant installed
+  is what every other dependant of that version installed.
+- **Relink models, repack binaries, on the storage server.** A model content becomes one more hard link to its
+  content-store blob, so nothing is copied; a binary's archive is rewritten without the extracted entries (zip entries
+  copied without recompression) and the shared archive is built from the first package's entries. The new package
+  files get new digests, which the content history records, and a repacked archive file keeps its first ingest digest
+  as `upstream_sha256`.
+- **All or nothing, across crashes.** The agent writes an intent file before the first layout change, swaps archives
+  and manifests under its install lock, and releases old model paths only after every manifest is new; a failure
+  undoes every step, and a crash is rolled forward when every manifest is already new and rolled back otherwise. The
+  gateway accepts a done result only when it matches the job, and an extract cannot be cancelled.
+
+**Rejected:**
+
+- *Growing an existing shared package by the missing contents:* it changes the content of an installed package under
+  every dependant, and a dependant installed before the change could no longer be told from one installed after it.
+- *Copying model files into the shared package:* it doubles the bytes until the originals are released, and the
+  content store already holds the bytes once.
+- *Rebuilding archives on the gateway:* the gateway never holds package bytes (ADR-134).
+
+**Consequence:** Packages change content once, through a job, and their history says so; a copy target that holds an
+earlier content of a package sees it as installed earlier, not as a collision. The extract needs a storage agent that
+declares `storage_content_store`, and, while it runs, its packages and target refuse a delete, a dependency change, a
+copy and another extract. A done report that arrives after the sweeper failed the job is dropped, so the catalog keeps
+the old files until the next inventory shows them missing.
+→ [Storage Servers §7.2](cross-cutting/storage-servers.md#72-compare-and-extract),
+[ADR-152](#adr-152--storage-servers-keep-a-per-volume-content-store-of-hard-links).

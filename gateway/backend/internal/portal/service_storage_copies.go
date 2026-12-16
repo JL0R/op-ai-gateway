@@ -978,6 +978,11 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	if err != nil {
 		return routing.StorageJob{}, "", err
 	}
+	if extractingPackage(active, cur.ID) {
+		// An extract is changing the package's files: the copy's snapshot
+		// would not match what the source serves.
+		return routing.StorageJob{}, "", ErrStoragePackageNotReady
+	}
 	blocking, depJobs := activeCopies(active, cur.ID, dst.ID, target)
 	if blocking || (links.asDependency && len(depJobs) > 0) {
 		return routing.StorageJob{}, CopyReasonAlreadyRunning, nil

@@ -235,7 +235,8 @@ func (s *Service) storageJobDTOs(ctx context.Context, jobs []routing.StorageJob)
 // cannot see (ErrServerNotFound). The job is finished as cancelled, the package
 // gets its post-cancel state, the server's queued jobs are released and the
 // source server's document is republished (the agent then drops the job). A
-// finished job is ErrStorageJobFinished.
+// finished job is ErrStorageJobFinished; an extract cannot be cancelled
+// (ErrStoragePackageBusy).
 func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jobID string) error {
 	job, err := s.routes.StorageJob(ctx, jobID)
 	if errors.Is(err, routing.ErrStorageJobNotFound) {
@@ -258,6 +259,12 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	}
 	if routing.IsTerminalStorageJobState(job.State) {
 		return routing.ErrStorageJobFinished
+	}
+	if job.Kind == routing.StorageJobExtract {
+		// An extract runs to its end on the agent (or is undone there); a
+		// cancel could not stop it and would leave the catalog behind the
+		// disk.
+		return ErrStoragePackageBusy
 	}
 	s.storage.catalogMu.Lock()
 	if err := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", ""); err != nil {

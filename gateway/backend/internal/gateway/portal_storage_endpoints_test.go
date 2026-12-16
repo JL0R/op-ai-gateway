@@ -602,3 +602,26 @@ func TestStorageCompareEndpoint(t *testing.T) {
 	}
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
 }
+
+func TestStorageExtractEndpoint(t *testing.T) {
+	env := newStorageEndpointEnv(t)
+	url := "/api/portal/storage-servers/" + env.storageServer + "/extract"
+	body := map[string]any{
+		"package_ids": []string{"spk_c1", "spk_c2"}, "files": []string{strings.Repeat("9", 64)},
+		"new": map[string]any{"name": "proj", "version": "1", "category": "chat"},
+	}
+	var errBody struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	// Extracting is managing: a viewer may not.
+	doGroupReq(t, env.srv, env.viewer, http.MethodPost, url, body, http.StatusForbidden, nil)
+	// No agent declares a content store here: the refusal names the update.
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, url, body, http.StatusConflict, &errBody)
+	if errBody.Error.Code != "storage.agent_too_old" || !strings.Contains(errBody.Error.Message, "shared package") {
+		t.Fatalf("error = %+v", errBody.Error)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, url, nil, http.StatusMethodNotAllowed, nil)
+}

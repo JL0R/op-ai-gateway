@@ -391,3 +391,38 @@ func TestCopyJobSharedWire(t *testing.T) {
 		}
 	}
 }
+
+// extractDoc is a storage section with one extract, the shape the gateway
+// sends to an agent declaring storage_content_store.
+const extractDoc = `{"etag":"x1","storage":{"uploads":[],"hf_lists":[],"hf_imports":[],"deletes":[],"grants":[],` +
+	`"extracts":[{"job_id":"sjb_x","shared":{"id":"spk_s","kind":"model","category":"chat","name":"proj","version":"1","variant":"","platform":"","archive_format":"",` +
+	`"files":[{"rel_path":"mmproj.gguf","size":3,"sha256":"aa"}],"shared":true},"packages":["spk_a","spk_b"],"files":["aa"]}]}}`
+
+// TestExtractWire round-trips an extract through parseDocument and
+// marshalDocument byte for byte, omits extracts when there are none, and pins
+// the result's package list.
+func TestExtractWire(t *testing.T) {
+	doc, err := parseDocument([]byte(extractDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := doc.Storage.Extracts
+	if len(x) != 1 || x[0].JobID != "sjb_x" || x[0].Shared.ID != "spk_s" || !x[0].Shared.Shared || x[0].Existing || len(x[0].Packages) != 2 || x[0].Files[0] != "aa" {
+		t.Fatalf("extracts = %+v", x)
+	}
+	raw, err := marshalDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != extractDoc {
+		t.Fatalf("round trip changed the document:\n got %s\nwant %s", raw, extractDoc)
+	}
+	raw, _ = json.Marshal(StorageSection{})
+	if strings.Contains(string(raw), "extracts") {
+		t.Fatalf("an empty extract list travels: %s", raw)
+	}
+	raw, _ = json.Marshal(JobResult{Packages: []PackageResult{{ID: "spk_a", Files: []FileSpec{{RelPath: "a", Size: 1, SHA256: "bb"}}, Entries: json.RawMessage(`[]`), UnpackedBytes: 4}}})
+	if want := `{"packages":[{"id":"spk_a","files":[{"rel_path":"a","size":1,"sha256":"bb"}],"entries":[],"unpacked_bytes":4}]}`; string(raw) != want {
+		t.Fatalf("result = %s, want %s", raw, want)
+	}
+}

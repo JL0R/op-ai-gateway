@@ -29,8 +29,8 @@ func storageInvalidDependency(format string, args ...any) error {
 // state one; a shared package depends on nothing (shared packages are
 // immutable, and a chain would need an install order the agent does not
 // resolve). An unknown package or dependency is
-// routing.ErrStoragePackageNotFound. A package being ingested or deleted is
-// busy. A refused call changes nothing.
+// routing.ErrStoragePackageNotFound. A package being ingested, deleted or
+// extracted from is busy. A refused call changes nothing.
 func (s *Service) SetStoragePackageDependencies(ctx context.Context, principal auth.Token, serverID, packageID string, sharedIDs []string) (StoragePackageDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
@@ -49,8 +49,8 @@ func (s *Service) SetStoragePackageDependencies(ctx context.Context, principal a
 	if pkg.ServerID != srv.ID {
 		return StoragePackageDTO{}, routing.ErrStoragePackageNotFound
 	}
-	if pkg.State == routing.StoragePackageIngesting || pkg.State == routing.StoragePackageDeleting {
-		return StoragePackageDTO{}, ErrStoragePackageBusy
+	if err := s.checkDependenciesNotBusy(ctx, pkg); err != nil {
+		return StoragePackageDTO{}, err
 	}
 	if pkg.Shared && len(ids) > 0 {
 		return StoragePackageDTO{}, storageInvalidDependency("a shared package depends on nothing")
@@ -76,6 +76,23 @@ func (s *Service) SetStoragePackageDependencies(ctx context.Context, principal a
 		return StoragePackageDTO{}, err
 	}
 	return dto, nil
+}
+
+// checkDependenciesNotBusy refuses, with ErrStoragePackageBusy, a package
+// that is ingesting or deleting, or that an extract works on (the extract
+// adds its own dependency when it finishes).
+func (s *Service) checkDependenciesNotBusy(ctx context.Context, pkg routing.StoragePackage) error {
+	if pkg.State == routing.StoragePackageIngesting || pkg.State == routing.StoragePackageDeleting {
+		return ErrStoragePackageBusy
+	}
+	active, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		return err
+	}
+	if extractingPackage(active, pkg.ID) {
+		return ErrStoragePackageBusy
+	}
+	return nil
 }
 
 // checkStorageDependency applies the service-level rules to one dependency of

@@ -28,8 +28,8 @@ func scanStoragePackage(row interface{ Scan(...any) error }) (routing.StoragePac
 
 func (s *SQLStore) insertStoragePackageFiles(ctx context.Context, tx *sql.Tx, id string, files []routing.StoragePackageFile) error {
 	for _, f := range files {
-		if _, err := s.execOn(ctx, tx, `insert into storage_package_files (package_id, rel_path, size, sha256, hf_path)
-			values (?, ?, ?, ?, ?)`, id, f.RelPath, f.Size, f.SHA256, f.HFPath); err != nil {
+		if _, err := s.execOn(ctx, tx, `insert into storage_package_files (package_id, rel_path, size, sha256, hf_path, upstream_sha256)
+			values (?, ?, ?, ?, ?, ?)`, id, f.RelPath, f.Size, f.SHA256, f.HFPath, f.UpstreamSHA256); err != nil {
 			return fmt.Errorf("insert storage package file: %w", err)
 		}
 	}
@@ -63,7 +63,7 @@ func (s *SQLStore) CreateStoragePackage(ctx context.Context, p routing.StoragePa
 }
 
 func (s *SQLStore) storagePackageFiles(ctx context.Context, id string) ([]routing.StoragePackageFile, error) {
-	rows, err := s.query(ctx, `select rel_path, size, sha256, hf_path from storage_package_files
+	rows, err := s.query(ctx, `select rel_path, size, sha256, hf_path, upstream_sha256 from storage_package_files
 		where package_id = ? order by rel_path`, id)
 	if err != nil {
 		return nil, fmt.Errorf("list storage package files: %w", err)
@@ -72,7 +72,7 @@ func (s *SQLStore) storagePackageFiles(ctx context.Context, id string) ([]routin
 	var out []routing.StoragePackageFile
 	for rows.Next() {
 		var f routing.StoragePackageFile
-		if err := rows.Scan(&f.RelPath, &f.Size, &f.SHA256, &f.HFPath); err != nil {
+		if err := rows.Scan(&f.RelPath, &f.Size, &f.SHA256, &f.HFPath, &f.UpstreamSHA256); err != nil {
 			return nil, fmt.Errorf("scan storage package file: %w", err)
 		}
 		out = append(out, f)

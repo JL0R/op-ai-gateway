@@ -3179,6 +3179,51 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/compare:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Contents several packages share
+      description: >
+        Body {package_ids: [package id]}, 2 to 16 distinct ready packages of
+        this storage server and one kind. Answers 200 {common: [{sha256, size,
+        paths}]}, every content all the packages hold, paths mapping each
+        package id to the model file or archive entry holding it. The catalog
+        read gate applies (a viewer may compare). 400 storage.compare_invalid.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/extract:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Extract common files into a shared package
+      description: >
+        Body {package_ids: [package id], files: [sha256], existing_shared_id?,
+        new?: {name, version, variant, platform, category}} with exactly one
+        target. The files must be contents all the packages hold; each package
+        keeps one of its own. An existing shared package must already hold
+        every file (a ready shared package never changes content), otherwise a
+        new one is created ingesting. Answers 200 with the storage_extract job.
+        400 storage.extract_invalid (also an unknown package or target), 403
+        storage.manage_forbidden, 404 server.not_found, 409 storage.package_busy,
+        storage.package_exists or storage.agent_too_old (the storage agent does
+        not declare storage_content_store).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/StorageError' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/jobs:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -3189,7 +3234,7 @@ paths:
         Answers {"data": [job]}. Query active=1 (or true) lists queued and
         running jobs only; limit defaults to 50 and is capped at 500 (a value
         that is not a non-negative integer is 400 storage.invalid_limit). A job
-        is {id, kind (upload, hf_import, storage_delete, copy; a delete_installed
+        is {id, kind (upload, hf_import, storage_delete, copy, storage_extract; a delete_installed
         job of an AI server never appears here), state (queued,
         running, done, failed, cancelled), initiated_by, initiated_by_name,
         source_server_id, target_server_id, package_id, error_code,
@@ -3222,7 +3267,8 @@ paths:
         job.cancelled, a package being deleted returns to its prior state, and
         the agent drops the job and its staging. A copy may be cancelled by the
         source's storage manager or by anyone who passes authorizeServer on the
-        target. 409 storage.job_finished for a finished job; 404 server.not_found for an unknown job or one on a server
+        target. 409 storage.job_finished for a finished job, 409
+        storage.package_busy for a running extract; 404 server.not_found for an unknown job or one on a server
         the caller cannot see.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
