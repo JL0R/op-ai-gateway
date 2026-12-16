@@ -40,24 +40,56 @@ func (l *Ledger) storeEntryPath(kind string, f RecordFile) string {
 }
 
 // buildLinks indexes the recorded Linked paths of the native records of sets
-// by store entry. A WSL record is never linked (validateFiles).
+// by store entry. A WSL record is never linked (validateFiles). The sets come
+// in order of precedence (committed, pending, dormant, dormant pending): a
+// record whose place an earlier record of another job already claims is
+// skipped, and a path is listed once. A dormant record may share its place
+// with a live one (a failed linked install kept dormant, then installed
+// again: Begin ignores dormant records), and the one directory entry there
+// must count once for the live record, not once more for the dormant one,
+// or a single foreign link would balance the count.
 func (l *Ledger) buildLinks(sets ...[]Record) map[linkKey][]linkPath {
 	out := map[linkKey][]linkPath{}
+	claimed := map[string]string{} // place key -> job id
+	seen := map[string]struct{}{}  // path key
 	for _, set := range sets {
 		for _, r := range set {
 			dir := l.nativeDir(r.Kind)
-			if r.Target != "" || dir == "" {
+			if r.Target != "" || dir == "" || !l.claimPlace(claimed, r) {
 				continue
 			}
-			for _, f := range r.Files {
-				if f.Linked {
-					k := l.linkKeyOf(r, f)
-					out[k] = append(out[k], linkPath{abs: filepath.Join(r.Path, filepath.FromSlash(f.RelPath)), dir: dir})
-				}
-			}
+			l.addLinked(out, seen, r, dir)
 		}
 	}
 	return out
+}
+
+// claimPlace claims r's place for r's job and reports whether r may count:
+// the place is free or already r's job's.
+func (l *Ledger) claimPlace(claimed map[string]string, r Record) bool {
+	pk := l.placeKey(r)
+	if job, ok := claimed[pk]; ok {
+		return job == r.JobID
+	}
+	claimed[pk] = r.JobID
+	return true
+}
+
+// addLinked adds the Linked paths of the native record r (install dir dir)
+// to out, each path once (seen).
+func (l *Ledger) addLinked(out map[linkKey][]linkPath, seen map[string]struct{}, r Record, dir string) {
+	for _, f := range r.Files {
+		if !f.Linked {
+			continue
+		}
+		abs := filepath.Join(r.Path, filepath.FromSlash(f.RelPath))
+		if _, dup := seen[l.key(abs)]; dup {
+			continue
+		}
+		seen[l.key(abs)] = struct{}{}
+		k := l.linkKeyOf(r, f)
+		out[k] = append(out[k], linkPath{abs: abs, dir: dir})
+	}
 }
 
 // checkLinks is the link rule (ADR-157) for the recorded file abs (f) of the

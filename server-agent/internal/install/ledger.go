@@ -220,10 +220,16 @@ type Ledger struct {
 	// order, built once per record (preparedSnapshotFor); pruned with
 	// snapshots.
 	snapPrep map[string]*preparedSnapshot
+	// treeless holds the job ids of dormant pending records without a tree
+	// of their own (reconcilePending): kept because their tree failed
+	// verification, or because a committed record holds their place. Such
+	// a record never starts, so it is no dependant (HasDependants).
+	treeless map[string]struct{}
 	// links holds the recorded Linked paths of the committed, pending and
 	// dormant native records by store entry (install dir, SHA-256, mode):
 	// the paths a store entry's links may be besides the entry itself
-	// (checkLinks). Rebuilt with every change (rebuildLocked).
+	// (checkLinks). Rebuilt with every change (rebuildLocked). Each path
+	// counts once; a dormant record at a place a live one holds does not.
 	links   map[linkKey][]linkPath
 	changed chan struct{}
 	subs    []chan struct{} // Subscribe's channels, signalled with changed
@@ -309,6 +315,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		wslFailed:  map[string]time.Time{},
 		snapPrep:   map[string]*preparedSnapshot{},
 		links:      map[linkKey][]linkPath{},
+		treeless:   map[string]struct{}{},
 		changed:    make(chan struct{}, 1),
 	}
 	removeStaleTemps(path)
@@ -393,10 +400,7 @@ func (l *Ledger) loadSnapshots() {
 // pending. It reports whether a record was committed and whether anything
 // changed.
 func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, changed bool) {
-	pend := make([]Record, len(l.pending))
-	for i, p := range l.pending {
-		pend[i] = l.settleLinked(p)
-	}
+	pend := l.settledPending()
 	// The link rule of verifyTree counts the settled pending records' paths.
 	l.links = l.buildLinks(l.records, pend, l.dormant, l.dormantP)
 	l.pending = nil
@@ -406,11 +410,13 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 			continue
 		}
 		changed = true
-		if l.conflicts(p, l.records) {
+		switch {
+		case l.conflicts(p, l.records):
 			l.dormantP = append(l.dormantP, p)
-			continue
-		}
-		if p.Phase == PhaseScripting {
+			if l.placeTaken(p, l.records) {
+				l.treeless[p.JobID] = struct{}{}
+			}
+		case p.Phase == PhaseScripting:
 			others := append(append(append([]Record(nil), l.records...), l.dormant...), l.dormantP...)
 			others = append(append(others, pend[:i]...), pend[i+1:]...)
 			outcome, keep := l.removeInterrupted(p, others)
@@ -418,27 +424,51 @@ func (l *Ledger) reconcilePending(seed map[string]cacheEntry) (committed, change
 			if keep {
 				l.pending = append(l.pending, p)
 			}
-			continue
+		default:
+			committed = l.reconcileVerified(p, seed) || committed
 		}
-		if l.verifyTree(p, seed) != nil {
-			l.reconciled[p.JobID] = ReconcileDropped
-			if hasLinked(p.Files) {
-				// Its tree stays on the disk and still links store entries:
-				// kept dormant, its paths keep counting for its siblings'
-				// link rule (buildLinks), and the entries are not swept.
-				l.dormantP = append(l.dormantP, p)
-				l.logf("install ledger: a pending install that could not be verified links store entries; kept dormant (job %s)", p.JobID)
-				continue
-			}
-			l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
-			continue
-		}
-		l.records = append(l.records, p)
-		l.reconciled[p.JobID] = ReconcileCommitted
-		committed = true
-		l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
 	}
 	return committed, changed
+}
+
+// settledPending returns the pending records, each native one with its
+// Linked flags settled from the disk (settleLinked), except one that
+// conflicts with a committed record: it goes dormant unchanged, since the
+// files at a place a committed record holds are that record's, never a
+// source for this one's flags.
+func (l *Ledger) settledPending() []Record {
+	pend := make([]Record, len(l.pending))
+	for i, p := range l.pending {
+		pend[i] = p
+		if !l.conflicts(p, l.records) {
+			pend[i] = l.settleLinked(p)
+		}
+	}
+	return pend
+}
+
+// reconcileVerified commits the native pending record p when its tree
+// verifies (its binary hashes go to seed) and reports whether it did. One
+// that does not verify is dropped, unless its tree links store entries:
+// that tree stays on the disk, so the record is kept dormant (treeless),
+// its paths keep counting for its siblings' link rule (buildLinks) and the
+// entries are not swept.
+func (l *Ledger) reconcileVerified(p Record, seed map[string]cacheEntry) bool {
+	if l.verifyTree(p, seed) != nil {
+		l.reconciled[p.JobID] = ReconcileDropped
+		if hasLinked(p.Files) {
+			l.dormantP = append(l.dormantP, p)
+			l.treeless[p.JobID] = struct{}{}
+			l.logf("install ledger: a pending install that could not be verified links store entries; kept dormant (job %s)", p.JobID)
+			return false
+		}
+		l.logf("install ledger: dropped a pending install that could not be verified (job %s)", p.JobID)
+		return false
+	}
+	l.records = append(l.records, p)
+	l.reconciled[p.JobID] = ReconcileCommitted
+	l.logf("install ledger: committed a verified install found pending (job %s)", p.JobID)
+	return true
 }
 
 // removeInterrupted removes the tree of a native pending scripting record p
@@ -637,6 +667,11 @@ func (l *Ledger) sanitize(in []Record, pending bool) (ok, dormant []Record) {
 		ok = append(ok, r)
 	}
 	return ok, dormant
+}
+
+// placeTaken reports whether a record of set has r's target and path.
+func (l *Ledger) placeTaken(r Record, set []Record) bool {
+	return slices.ContainsFunc(set, func(o Record) bool { return l.placeKey(o) == l.placeKey(r) })
 }
 
 // conflicts reports whether r shares its job id or its target and path with
@@ -1672,7 +1707,10 @@ func (l *Ledger) satisfiedLocked(ref DependencyRef) bool {
 // included) lists as a dependency. A pending dependant counts: its install
 // already passed the dependency check and may commit any moment; a dormant
 // one counts too, so its package is not taken from under it while it is
-// kept for an operator to look at.
+// kept for an operator to look at, except a dormant pending one without a
+// tree of its own (treeless): it never starts, and should it verify and
+// commit at a later open, its start fails the dependency check
+// (LibraryDirs) rather than run without the package.
 func (l *Ledger) HasDependants(jobID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1681,14 +1719,16 @@ func (l *Ledger) HasDependants(jobID string) bool {
 		return false
 	}
 	sh := l.records[i]
-	for _, set := range [][]Record{l.records, l.pending, l.dormant, l.dormantP} {
-		for _, o := range set {
-			if o.JobID != jobID && slices.ContainsFunc(o.Dependencies, sh.satisfies) {
-				return true
-			}
+	needs := func(o Record) bool { return o.JobID != jobID && slices.ContainsFunc(o.Dependencies, sh.satisfies) }
+	for _, set := range [][]Record{l.records, l.pending, l.dormant} {
+		if slices.ContainsFunc(set, needs) {
+			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(l.dormantP, func(o Record) bool {
+		_, treeless := l.treeless[o.JobID]
+		return !treeless && needs(o)
+	})
 }
 
 // ClearAsDependency clears the AsDependency mark of jobID's committed record,

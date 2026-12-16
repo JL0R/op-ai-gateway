@@ -2336,6 +2336,7 @@ func TestVerificationClassAllowlisted(t *testing.T) {
 		ErrInstalledFileChanged:                            "file changed",
 		ErrInstalledUnexpectedFile:                         "unexpected file",
 		ErrInstalledLinkChanged:                            "link changed",
+		ErrInstalledExtraLink:                              "verification error", // deliberately not a stored-results class (verificationClasses)
 		fmt.Errorf("wrapped: %w", ErrInstalledFileChanged): "file changed",
 		errors.New("open /secret/path: denied"):            "verification error",
 		&verifyError{"x", "/some/path"}:                    "verification error",

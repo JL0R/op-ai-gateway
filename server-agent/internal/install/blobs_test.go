@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/fsx"
 	"op-ai-server-agent/internal/pkgfmt"
@@ -16,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -572,6 +574,152 @@ func TestDroppedLinkedPendingStaysCounted(t *testing.T) {
 	}
 }
 
+// keptDormantThenReinstalled leaves job-a (b1) installed and linked, job-b
+// (b2) a linked pending install that failed verification at an open and was
+// kept dormant, its tree then removed by the operator, and the same version
+// installed again as job-b2 at the same place. It returns the open ledger,
+// the running installer and the reinstalled package's dir.
+func keptDormantThenReinstalled(t *testing.T) (ledgerEnv, *Ledger, *Installer, string) {
+	t.Helper()
+	src, srv := newFakeSource(t)
+	e := newLedgerEnv(t)
+	led := e.open(t)
+	in := dedupInstaller(t, e, led, true)
+	jobA := versionedCopy(t, src, srv, "job-a", "b1", dedupArchive(t, []byte("server-a")))
+	installAll(t, in, jobA)
+	archiveB := blobTarGz(t,
+		blobEnt{name: "llama-server.exe", mode: 0o755, body: []byte("server-b")},
+		blobEnt{name: "ggml-cuda.dll", mode: 0o644, body: cudaDLL},
+		blobEnt{name: "zz.txt", mode: 0o644, body: []byte("last file")},
+	)
+	in.blobs[pkgfmt.KindBinary].crashAfterStore = func(rel string) bool { return path.Base(rel) == "zz.txt" }
+	in.Apply(docOf(jobA, versionedCopy(t, src, srv, "job-b", "b2", archiveB)))
+	waitPhase(t, in, "job-b", transfer.PhaseFailed)
+	in.Close()
+	b := filepath.Join(e.bins, "llama.cpp", "b2")
+	must(t, os.Remove(filepath.Join(b, "llama-server.exe"))) // B no longer verifies
+	led2 := e.open(t)
+	if led2.ReconciledAtOpen()["job-b"] != ReconcileDropped {
+		t.Fatalf("reconcile = %q, want dropped", led2.ReconciledAtOpen()["job-b"])
+	}
+	removeTree(t, b) // the operator clears the failed tree
+	in2 := dedupInstaller(t, e, led2, true)
+	installAll(t, in2, jobA, versionedCopy(t, src, srv, "job-b2", "b2", dedupArchive(t, []byte("server-b"))))
+	if !sameFileAt(t, filepath.Join(b, "ggml-cuda.dll"), storeEntry(e.bins, sha(cudaDLL), false)) {
+		t.Fatal("test setup: the reinstalled DLL is not linked")
+	}
+	return e, led2, in2, b
+}
+
+// removeTree removes dir and everything below it, read-only parts included.
+func removeTree(t *testing.T, dir string) {
+	t.Helper()
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+	must(t, os.RemoveAll(dir))
+}
+
+// verifyBothThenForeign checks that job-a (b1) and the reinstalled b2 verify,
+// then that one foreign link to the shared DLL is refused for both.
+func verifyBothThenForeign(t *testing.T, e ledgerEnv, led *Ledger, b string) {
+	t.Helper()
+	exeA := filepath.Join(e.bins, "llama.cpp", "b1", "llama-server.exe")
+	exeB := filepath.Join(b, "llama-server.exe")
+	mustVerify(t, led, exeA)
+	mustVerify(t, led, exeB)
+	foreign := filepath.Join(e.state, "foreign.dll")
+	must(t, os.Link(filepath.Join(b, "ggml-cuda.dll"), foreign))
+	t.Cleanup(func() { _ = os.Remove(foreign) })
+	for _, exe := range []string{exeA, exeB} {
+		if _, err := led.VerifyInstalledBinary(exe); !errors.Is(err, ErrInstalledExtraLink) {
+			t.Fatalf("verify %s with a foreign link = %v, want %v", exe, err, ErrInstalledExtraLink)
+		}
+	}
+	must(t, os.Remove(foreign))
+}
+
+// TestReinstallOverDormantLinkedPending: a linked pending install kept
+// dormant shares its place with the same version installed again (Begin
+// ignores dormant records); the one directory entry there counts once, so
+// neither the sibling nor the reinstalled package is refused, and one
+// foreign link still is.
+func TestReinstallOverDormantLinkedPending(t *testing.T) {
+	e, led, _, b := keptDormantThenReinstalled(t)
+	verifyBothThenForeign(t, e, led, b)
+}
+
+// TestReinstallOverDormantLinkedPendingAcrossReopen: the same after a
+// restart, where the dormant record is loaded pending again and conflicts
+// with the reinstalled one: its flags are not taken from the files the
+// reinstalled record owns, and its paths do not count a second time.
+func TestReinstallOverDormantLinkedPendingAcrossReopen(t *testing.T) {
+	e, _, in, b := keptDormantThenReinstalled(t)
+	in.Close()
+	led := e.open(t)
+	dedupInstaller(t, e, led, true)
+	verifyBothThenForeign(t, e, led, b)
+}
+
+// TestDormantPendingAtTakenPlaceKeepsItsFlags: a pending record loaded at a
+// place a committed record holds goes dormant unchanged; its Linked flags
+// are not settled from the files there, which are the committed record's.
+func TestDormantPendingAtTakenPlaceKeepsItsFlags(t *testing.T) {
+	e := newLedgerEnv(t)
+	owner := binaryRecordAt(t, e, "j-owner", "llama", "b1") // plain lib.so, one link
+	old := owner
+	old.JobID, old.PackageID = "j-old", "p-old"
+	old.Files = []RecordFile{{RelPath: "lib.so", Size: 3, SHA256: shaHex([]byte("old")), Linked: true}}
+	forgeLedger(t, e, []Record{owner}, []Record{old})
+	led := e.open(t)
+	i := slices.IndexFunc(led.dormantP, func(r Record) bool { return r.JobID == "j-old" })
+	if i < 0 {
+		t.Fatal("the pending record at a taken place is not dormant")
+	}
+	if !led.dormantP[i].Files[0].Linked {
+		t.Fatal("the dormant record's Linked flag was settled from the committed record's file")
+	}
+}
+
+// TestTreelessDormantPendingIsNoDependant: a dormant pending record without a
+// tree of its own (its tree failed verification while it links a store entry,
+// or a committed record holds its place) does not keep its shared dependency
+// from being deleted: it never starts, and a later start of it fails the
+// dependency check. A dormant pending record kept for another reason still
+// counts (TestHasDependantsCountsDormant).
+func TestTreelessDormantPendingIsNoDependant(t *testing.T) {
+	for _, tc := range []string{"failed verification", "place taken"} {
+		e := newLedgerEnv(t)
+		sh := binaryRecordAt(t, e, "j-sh", ".shared", "cudart", "b1")
+		sh.AsDependency = true
+		dep := binaryRecordAt(t, e, "j-dep", "llama", "b1")
+		dep.Dependencies = []DependencyRef{refOf(sh)}
+		dep.Files[0].Linked = true
+		entry := storeEntry(e.bins, dep.Files[0].SHA256, false)
+		must(t, os.MkdirAll(filepath.Dir(entry), 0o755))
+		must(t, os.Link(filepath.Join(dep.Path, "lib.so"), entry))
+		records := []Record{sh}
+		if tc == "failed verification" {
+			dep.Files = append(dep.Files, RecordFile{RelPath: "gone.so", Size: 4, SHA256: shaHex([]byte("gone"))})
+		} else {
+			again := dep
+			again.JobID, again.PackageID, again.Dependencies, again.Files = "j-again", "p-again", nil, []RecordFile{{RelPath: "lib.so", Size: dep.Files[0].Size, SHA256: dep.Files[0].SHA256, Linked: true}}
+			records = append(records, again)
+		}
+		forgeLedger(t, e, records, []Record{dep})
+		led := e.open(t)
+		if !slices.ContainsFunc(led.dormantP, func(r Record) bool { return r.JobID == "j-dep" }) {
+			t.Fatalf("%s: the dependant is not kept dormant", tc)
+		}
+		if led.HasDependants("j-sh") {
+			t.Fatalf("%s: a treeless dormant pending record counts as a dependant", tc)
+		}
+	}
+}
+
 // TestUnshare: undoing an adopt makes the file private again: an entry only
 // this file links is removed and the file gets its private mode back; a file
 // that shares its entry is removed.
@@ -798,5 +946,17 @@ func TestPathFreeErr(t *testing.T) {
 		if got := pathFreeErr(err); strings.Contains(got, "/") || strings.Contains(got, "llama") {
 			t.Errorf("pathFreeErr(%v) = %q carries a path", err, got)
 		}
+	}
+}
+
+// TestLedgerErrText: a ledger write failure is logged path-free, a typed
+// ledger failure keeps its own text.
+func TestLedgerErrText(t *testing.T) {
+	write := fmt.Errorf("install ledger could not be written: %w", &os.PathError{Op: "rename", Path: "/srv/agent/ledger.json", Err: syscall.ENOSPC})
+	if got := ledgerErrText(write); strings.Contains(got, "/") || strings.Contains(got, "ledger.json") {
+		t.Errorf("ledgerErrText(write) = %q carries a path", got)
+	}
+	if got := ledgerErrText(fmt.Errorf("commit: %w", ErrLedgerNotPending)); got != ErrLedgerNotPending.Error() {
+		t.Errorf("ledgerErrText(not pending) = %q", got)
 	}
 }

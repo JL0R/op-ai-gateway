@@ -2169,7 +2169,12 @@ pending record and a complete tree: the reconcile at open first sets each `Linke
 disk (a file is `Linked` exactly when it is its store entry's inode) and then verifies and commits
 as for any pending record; one that does not verify but whose tree links store entries is kept
 dormant rather than dropped (the disk is still not touched), so its paths keep counting for its
-siblings and its entries are not swept until an operator removes the tree; the installer's start removes a leftover `.blobs/.tmp` and sweeps
+siblings and its entries are not swept until an operator removes the tree. Such a record has no
+tree of its own and never starts, so it is no dependant of a shared package (a later start of it
+would fail the dependency check); the same holds for a pending record loaded at a place a
+committed record holds, which goes dormant unchanged (its flags are never set from the files
+there, which are the committed record's). When the same version is installed again at its place,
+the one directory entry there counts once, for the live record; the installer's start removes a leftover `.blobs/.tmp` and sweeps
 unlinked entries. A package file never exists only in the store. A rollback before `Commit`
 first unshares the package's files (an entry only this package links is removed and the file gets
 its private mode back; a file sharing its entry is removed), so staging never holds an inode another package links;
@@ -2227,7 +2232,8 @@ an exact allowlist entry is then permitted when **all** of this holds:
    recorded size whose SHA-256 equals the record's, and has **one link**, unless it is recorded
    `Linked` ([§17](#17-the-install-ledger)): then it must be the inode of its store entry and its
    link count exactly 1 (the entry) plus the recorded `Linked` paths of the same SHA-256 and mode
-   below the same install directory, in committed, pending and dormant records, that are this inode
+   below the same install directory, in committed, pending and dormant records (each path once; a
+   dormant record at a place a live record holds does not count), that are this inode
    now and are reached through real directories only (a symlinked parent never lets one recorded
    path count for another package's), plus the store's temporary adopt link in the instant it
    exists. Store entries are per install root, so records below another install directory, and WSL
@@ -2473,7 +2479,8 @@ with `install.target_exists`.
    happened before the answer (it is in the list) or comes after the mark (it is refused). A
    match, by the ledger's own path key or by `os.SameFile`, clears the mark and fails the job with
    `install.package_in_use`; nothing is touched. A **shared** package that another committed,
-   pending or dormant record depends on (by key and digest), or that a **live** dependant copy
+   pending or dormant record depends on (by key and digest; a dormant pending record without a
+   tree of its own does not count, [§17](#17-the-install-ledger)), or that a **live** dependant copy
    needs (admitted, queued or running, not yet recorded: the installer keeps their references in
    a registry under a leaf lock from admission until the job ends or leaves the document), is
    refused the same way before the runtime is asked: a dependant's `Begin` happens under the same

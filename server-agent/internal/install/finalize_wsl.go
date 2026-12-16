@@ -1018,7 +1018,7 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 	switch wslRenameOutcome(ctx, t, rec.JobID, rel) {
 	case renameNotDone, renameNothing:
 		if err := led.SettleWSL(rec.JobID, ReconcileDropped, false); err != nil {
-			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+			slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", ledgerErrText(err))
 		}
 		return
 	case renameUnknown:
@@ -1058,7 +1058,7 @@ func (in *Installer) reconcileWSLRecord(ctx context.Context, t *WSLTarget, p WSL
 		outcome = ReconcileCommitted
 	}
 	if err := led.SettleWSL(rec.JobID, outcome, false); err != nil {
-		slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", err)
+		slog.Warn("install: a pending WSL install could not be settled", "job", rec.JobID, "error", ledgerErrText(err))
 	}
 }
 
@@ -1131,4 +1131,16 @@ func spaceError(err error) error {
 		code = CodeNoSpace
 	}
 	return &Error{Code: code, Err: fmt.Errorf("reserving space: %w", err)}
+}
+
+// ledgerErrText is a ledger write failure for a log line, path-free: a typed
+// ledger failure as such, otherwise the errno text (pathFreeErr). A failed
+// write of the ledger file wraps an error naming the file.
+func ledgerErrText(err error) string {
+	for _, typed := range []error{ErrLedgerRecordInvalid, ErrLedgerConflict, ErrLedgerNested, ErrLedgerNotPending} {
+		if errors.Is(err, typed) {
+			return typed.Error()
+		}
+	}
+	return pathFreeErr(err)
 }

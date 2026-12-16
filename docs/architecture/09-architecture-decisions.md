@@ -17561,7 +17561,8 @@ whose bytes several packages rely on.
   of a sibling in flight from refusing a package; the count is read again after counting and taken once more when a
   sibling moved it, so a foreign link cannot hide behind a sibling's link change within one check (only behind
   changes that exactly balance between the two reads). A pending record whose tree links entries but does not verify
-  at open is kept dormant, so its links keep counting.
+  at open is kept dormant, so its links keep counting; each recorded path counts once, and a dormant record at a place
+  a live record holds (the same version installed again) not at all. Such a record never starts and is no dependant.
 - **Crash safety.** Begin records every file `Linked`; a file that stayed plain has its flag cleared before Commit.
   A crash in between leaves the pending record and a complete tree; the next open sets each flag from the disk (a
   file is `Linked` exactly when it is its entry's inode), verifies and commits as before. A leftover temporary link
