@@ -693,7 +693,8 @@ func retryableImportFailure(j *importJob, rf *resumable.File, err error) (*fetch
 // one again afterwards and reports the job queued with the reason meanwhile:
 // the reason stays until a slot is held again (also while the job waits for
 // one after the reset), so the gateway never counts the job against the
-// server's import cap while it holds no slot.
+// server's import cap while it holds no slot. Every way out of a free wait
+// clears the reason.
 func (s *Server) waitHFRetry(j *importJob, d time.Duration, he *fetchError) bool {
 	if h := s.opts.hooks.retryWait; h != nil {
 		d = h(d)
@@ -711,10 +712,11 @@ func (s *Server) waitHFRetry(j *importJob, d time.Duration, he *fetchError) bool
 		return false
 	}
 	if he.free {
-		if !j.slot.acquire(j.ctx) {
-			return false
-		}
+		ok := j.slot.acquire(j.ctx)
+		// Cleared on both outcomes, like the timer's abort above: the job
+		// either holds a slot again or has ended.
 		j.setWaiting(nil)
+		return ok
 	}
 	return true
 }

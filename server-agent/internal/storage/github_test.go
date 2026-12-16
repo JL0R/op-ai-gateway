@@ -844,3 +844,47 @@ func TestGitHubRateLimitReasonKeptUntilSlotRetaken(t *testing.T) {
 		t.Fatalf("download after the slot came back: %+v", j)
 	}
 }
+
+// TestWaitHFRetryClearsTheReasonWhenAbortedForASlot: a job that ends while
+// it waits to retake its slot after a rate-limit wait leaves no waiting
+// reason behind, like one that ends during the wait itself.
+func TestWaitHFRetryClearsTheReasonWhenAbortedForASlot(t *testing.T) {
+	s := &Server{}
+	s.opts.hooks.retryWait = func(time.Duration) time.Duration { return time.Millisecond }
+	sem := make(chan struct{}, 1)
+	sem <- struct{}{} // another import holds the only slot
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &importJob{ctx: ctx, cancel: cancel, slot: importSlot{sem: sem}}
+	he := &fetchError{code: errGitHubRateLimited, msg: "github rate limit", free: true, retryable: true}
+	done := make(chan bool, 1)
+	go func() { done <- s.waitHFRetry(j, time.Hour, he) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		j.mu.Lock()
+		code := j.waitCode
+		j.mu.Unlock()
+		if code == errGitHubRateLimited {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the wait never recorded its reason")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // past the wait, now blocked on the slot
+	cancel()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("an aborted wait reported a retry")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait did not end with its job")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.waitCode != "" || j.waitMsg != "" {
+		t.Fatalf("reason after the abort = %q %q", j.waitCode, j.waitMsg)
+	}
+}
