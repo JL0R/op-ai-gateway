@@ -147,8 +147,9 @@ func (in *Installer) RefreshWSLTargets(ctx context.Context) {
 
 var _ transfer.Consumer = (*Installer)(nil)
 
-// Apply adopts a transfer document's target section: its copies (below) and
-// its installed-package deletes (applyDeletesLocked). A job that left the
+// Apply adopts a transfer document's target section: its copies (below), its
+// installed-package deletes (applyDeletesLocked) and verifies
+// (applyVerifiesLocked). A job that left the
 // document is cancelled, its worker awaited, its staging removed and its
 // reservation released (in the background). A new job is admitted:
 // validated, its final path checked absent and its space reserved; at most
@@ -162,8 +163,9 @@ func (in *Installer) Apply(doc transfer.Document) {
 
 	var copies []transfer.CopyJob
 	var deletes []transfer.InstalledDelete
+	var verifies []transfer.InstalledVerify
 	if doc.Target != nil {
-		copies, deletes = doc.Target.Copies, doc.Target.Deletes
+		copies, deletes, verifies = doc.Target.Copies, doc.Target.Deletes, doc.Target.Verifies
 	}
 	want, order := dedupeCopies(copies)
 
@@ -181,6 +183,11 @@ func (in *Installer) Apply(doc transfer.Document) {
 		}
 	}
 	in.applyDeletesLocked(deletes, want)
+	in.applyVerifiesLocked(verifies, func(id string) bool {
+		_, isCopy := want[id]
+		_, isDelete := in.deletes[id]
+		return isCopy || isDelete
+	})
 	var fresh []transfer.CopyJob
 	for _, id := range order {
 		if st, ok := in.jobs[id]; ok {
@@ -756,7 +763,8 @@ func (in *Installer) sweepOrphans(want map[string]transfer.CopyJob) {
 
 // Report returns one entry per job of the current document: live progress
 // while it is queued or running, its outcome once finished (repeated until
-// the job leaves the document). A delete reports queued until it finished.
+// the job leaves the document). A delete reports queued until it finished, a
+// verify verifying with the bytes checked so far.
 func (in *Installer) Report() transfer.Report {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -791,6 +799,7 @@ func (in *Installer) Report() transfer.Report {
 		}
 		jobs = append(jobs, transfer.JobReport{JobID: d.id, Phase: transfer.PhaseQueued})
 	}
+	jobs = in.verifyReportsLocked(jobs)
 	sort.Slice(jobs, func(i, k int) bool { return jobs[i].JobID < jobs[k].JobID })
 	return transfer.Report{Jobs: jobs}
 }
@@ -852,6 +861,8 @@ var codeMessages = map[string]string{
 	CodeHelperProtocol:          "the install helper input is malformed",
 	CodeHelperRootMissing:       "the install root is not a directory",
 	CodeHelperCancelled:         "the install helper command was cancelled",
+	CodeVerifyMismatch:          "the installed package does not match its install ledger",
+	CodePackageNotInstalled:     "the package is not installed",
 }
 
 // MessageFor is the fixed English message of a copy, install or archive

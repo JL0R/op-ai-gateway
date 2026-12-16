@@ -3949,6 +3949,18 @@ func (_d *APIWithTracing) VendorSubscriptionsEnabled(ctx context.Context) (b1 bo
 	return _d.API.VendorSubscriptionsEnabled(ctx)
 }
 
+func (_d *APIWithTracing) VerifyInstalledPackage(ctx context.Context, t1 auth.Token, s1 string, s2 string) (s3 StorageJobDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VerifyInstalledPackage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.VerifyInstalledPackage(ctx, t1, s1, s2)
+}
+
 func (_d *APIWithTracing) VisibleUserIDs(ctx context.Context, t1 auth.Token) (m1 map[string]bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.VisibleUserIDs")
 	defer span.End()

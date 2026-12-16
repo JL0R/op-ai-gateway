@@ -77,6 +77,7 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageCopyInvalid, status: http.StatusBadRequest, code: "storage.copy_invalid", msgFn: storageCopyInvalidMsg},
 	{err: portal.ErrInstalledPackagesUnsupported, status: http.StatusConflict, code: "storage.installed_packages_unsupported", msg: "the agent of this server does not report installed packages"},
 	{err: portal.ErrInstalledPackageNotFound, status: http.StatusNotFound, code: "storage.installed_package_not_found", msg: "installed package not found"},
+	{err: portal.ErrInstalledVerifyUnsupported, status: http.StatusConflict, code: "storage.installed_verify_unsupported", msg: "the agent of this server cannot verify installed packages"},
 	{err: portal.ErrSMTPKeyRequired, status: http.StatusConflict, code: "storage.secret_key_required", msg: "an encryption key is required to keep upload secrets on a disk-backed store"},
 }
 
@@ -437,9 +438,10 @@ func (s *Server) handlePortalServerStorageJobs(w http.ResponseWriter, r *http.Re
 }
 
 // handlePortalServerInstalledPackages backs GET
-// /api/portal/servers/{id}/installed-packages (the agent's installed inventory)
-// and DELETE .../installed-packages/{installJobId} (202 with the running
-// delete_installed job). Both are behind authorizeServer.
+// /api/portal/servers/{id}/installed-packages (the agent's installed inventory),
+// DELETE .../installed-packages/{installJobId} (202 with the running
+// delete_installed job) and POST .../installed-packages/{installJobId}/verify
+// (202 with the running installed_verify job). All are behind authorizeServer.
 func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string, rest []string) {
 	if !s.requireStorageModule(w, r) {
 		return
@@ -460,6 +462,17 @@ func (s *Server) handlePortalServerInstalledPackages(w http.ResponseWriter, r *h
 			return
 		}
 		job, err := s.Portal.DeleteInstalledPackage(r.Context(), token, serverID, rest[0])
+		if err != nil {
+			writePortalStorageError(w, err, codeStorageInstalledFailed)
+			return
+		}
+		s.overlayStorageProgress([]portal.StorageJobDTO{job})
+		writeJSON(w, http.StatusAccepted, job)
+	case len(rest) == 2 && rest[0] != "" && rest[1] == "verify":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		job, err := s.Portal.VerifyInstalledPackage(r.Context(), token, serverID, rest[0])
 		if err != nil {
 			writePortalStorageError(w, err, codeStorageInstalledFailed)
 			return

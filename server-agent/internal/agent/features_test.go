@@ -1119,6 +1119,21 @@ func TestStorageGitHubFeature(t *testing.T) {
 	}
 }
 
+// TestInstalledVerifyFeature pins installed_verify: its wire literal, its
+// Since (0.34.0) and that it is declared unconditionally.
+func TestInstalledVerifyFeature(t *testing.T) {
+	if FeatureInstalledVerify != "installed_verify" {
+		t.Fatalf("FeatureInstalledVerify = %q", FeatureInstalledVerify)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureInstalledVerify })
+	if i < 0 || Features[i].Since != "0.34.0" {
+		t.Fatalf("registry entry = %d", i)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false, false), FeatureInstalledVerify) {
+		t.Error("not declared without a mirror role")
+	}
+}
+
 // TestInstallDedupHardlinksFeature pins install_dedup_hardlinks: its wire
 // literal, its Since (0.34.0) and that it is declared only while the local
 // install_dedup_hardlinks setting is on.

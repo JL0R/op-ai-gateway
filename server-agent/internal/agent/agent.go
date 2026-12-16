@@ -624,9 +624,11 @@ import (
 //
 // 0.33.1 -> 0.34.0 is the single bump for package versions, binary variants
 // and platforms in the storage catalog. MINOR: agent.Features gains
-// storage_versions, storage_content_store, storage_shared_packages and
-// storage_github, declared unconditionally; a copy target installs shared
-// packages once below .shared and keeps them while a dependant needs them;
+// storage_versions, storage_content_store, storage_shared_packages,
+// storage_github and installed_verify, declared unconditionally; a copy
+// target verifies an installed package on demand (re-hashing every file
+// against its install ledger) and installs shared packages once below
+// .shared and keeps them while a dependant needs them;
 // the storage layout, the install layout and the installed inventory gain
 // version, variant and platform segments, and the gateway delivers such a
 // package only to an agent that declares storage_versions; the storage

@@ -55,6 +55,7 @@ function setup(over: Record<string, unknown> = {}, sleep = noSleep) {
   const api = {
     listInstalledPackages: vi.fn(async () => list()),
     deleteInstalledPackage: vi.fn(async () => job()),
+    verifyInstalledPackage: vi.fn(async () => job({ id: 'vj1', kind: 'installed_verify' })),
     ...over,
   };
   render(<InstalledPackagesSection t={t} api={api as never} serverId="s1" sleep={sleep} />);
@@ -412,5 +413,111 @@ describe('InstalledPackagesSection', () => {
     expect(
       await screen.findByText(`${t.installedPackagesDependsOn}: chat/mmproj v1 (f16)`),
     ).toBeTruthy();
+  });
+
+  describe('verify', () => {
+    const verifyJob = (over: Partial<StorageJob> = {}) =>
+      job({ id: 'vj1', kind: 'installed_verify', ...over });
+
+    it('offers Verify only when the agent can verify', async () => {
+      setup();
+      await screen.findByText('b4000');
+      expect(screen.queryByRole('button', { name: /^Prüfen: / })).toBeNull();
+    });
+
+    it('posts a verify, polls while it runs and shows the result', async () => {
+      const finished = '2026-12-16T09:00:00Z';
+      const fn = vi
+        .fn()
+        .mockResolvedValueOnce(list({ verify_supported: true }))
+        .mockResolvedValueOnce(
+          list({ verify_supported: true, packages: [pkg({ verify_job: verifyJob() })] }),
+        )
+        .mockResolvedValue(
+          list({
+            verify_supported: true,
+            packages: [pkg({ verify_job: verifyJob({ state: 'done', finished_at: finished }) })],
+          }),
+        );
+      // The wait after the running verify is held so its state can be seen.
+      let release: () => void = () => undefined;
+      let held = false;
+      const sleep = () => {
+        if (held) return Promise.resolve();
+        held = true;
+        return new Promise<void>((r) => {
+          release = r;
+        });
+      };
+      const api = setup({ listInstalledPackages: fn }, sleep);
+      fireEvent.click(await screen.findByRole('button', { name: /^Prüfen: / }));
+      await waitFor(() => expect(api.verifyInstalledPackage).toHaveBeenCalledWith('s1', 'ij1'));
+      expect(await screen.findByText(t.installedPackagesVerifying)).toBeTruthy();
+      const busy = screen.getByRole('button', { name: /^Prüfen: / }) as HTMLButtonElement;
+      expect(busy.disabled).toBe(true);
+      release();
+      expect(
+        await screen.findByText(t.installedPackagesVerified(formatDate(finished, ''))),
+      ).toBeTruthy();
+      expect(fn).toHaveBeenCalledTimes(3);
+    });
+
+    it('shows a mismatch with the relative path', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [
+              pkg({
+                verify_job: verifyJob({
+                  state: 'failed',
+                  error_code: 'install.verify_mismatch',
+                  error_message: 'sub/b.gguf',
+                }),
+              }),
+            ],
+          }),
+        ),
+      });
+      expect(await screen.findByText(t.installedPackagesVerifyMismatch('sub/b.gguf'))).toBeTruthy();
+    });
+
+    it('shows another verify failure with its label', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () =>
+          list({
+            verify_supported: true,
+            packages: [
+              pkg({
+                verify_job: verifyJob({
+                  state: 'failed',
+                  error_code: 'install.package_not_installed',
+                }),
+              }),
+            ],
+          }),
+        ),
+      });
+      expect(
+        await screen.findByText(
+          `${t.installedPackagesVerifyFailed}: ${t.errorInstallPackageNotInstalled}`,
+        ),
+      ).toBeTruthy();
+    });
+
+    it('shows a verify API error', async () => {
+      setup({
+        listInstalledPackages: vi.fn(async () => list({ verify_supported: true })),
+        verifyInstalledPackage: vi.fn(async () => {
+          throw new PortalApiError(409, 'storage.installed_verify_unsupported', 'x');
+        }),
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /^Prüfen: / }));
+      expect(
+        await screen.findByText(
+          `storage.installed_verify_unsupported: ${t.errorStorageInstalledVerifyUnsupported}`,
+        ),
+      ).toBeTruthy();
+    });
   });
 });

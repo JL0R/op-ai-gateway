@@ -266,11 +266,14 @@ type CopyGrant struct {
 	ExpiresAt      time.Time  `json:"expires_at"`
 }
 
-// TargetSection is what a copy target has to pull and install, and which of
-// its installed packages it has to delete.
+// TargetSection is what a copy target has to pull and install, which of
+// its installed packages it has to delete, and which it has to verify.
 type TargetSection struct {
 	Copies  []CopyJob         `json:"copies"`
 	Deletes []InstalledDelete `json:"deletes"`
+	// Verifies are on-demand content checks of installed packages (only
+	// for an agent declaring installed_verify).
+	Verifies []InstalledVerify `json:"verifies"`
 }
 
 // InstalledDelete asks a copy target to delete the package it installed
@@ -278,6 +281,15 @@ type TargetSection struct {
 // directories its install ledger lists for that job, never while a runtime
 // instance runs one of its binaries.
 type InstalledDelete struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
+}
+
+// InstalledVerify asks a copy target to re-hash every file of the package it
+// installed through the copy job InstallJobID against its install ledger and
+// report done, or failed install.verify_mismatch naming the first
+// mismatching path relative to the package root.
+type InstalledVerify struct {
 	JobID        string `json:"job_id"`
 	InstallJobID string `json:"install_job_id"`
 }
@@ -811,6 +823,7 @@ func parseDocument(raw []byte) (Document, error) {
 	if t := doc.Target; t != nil {
 		t.Copies = orEmpty(t.Copies)
 		t.Deletes = orEmpty(t.Deletes)
+		t.Verifies = orEmpty(t.Verifies)
 	}
 	if c := doc.Mirror; c != nil {
 		c.Sources = normalizeRouteSources(c.Sources)

@@ -17587,8 +17587,10 @@ whose bytes several packages rely on.
 changes every package sharing the inode instead of one. Binaries are re-hashed before every start, so a changed
 entry refuses the start of every package sharing it; models are not hashed at start (as in mode B), so the effect of
 such a write on model files widens from one package to every package sharing the inode: the operator accepts that by
-switching the opt-in on. Nothing re-hashes a model file after its install today; an on-demand re-hash of an installed
-package against the ledger is planned to cover models in both modes. Linking
+switching the opt-in on. Nothing re-hashes a model file automatically after its install; the operator-triggered
+**Verify** action of an installed package (agent feature `installed_verify`) re-hashes every file of it, models
+included, against the ledger in both modes, without trusting the hash cache, and names the first mismatching path
+relative to the package root ([Storage Servers §19.1](cross-cutting/storage-servers.md#191-verifying-an-installed-package-on-demand)). Linking
 changes a file's inode change time, so a sibling's cached hash goes cold once and is re-hashed. The installed
 inventory still counts each package's bytes in full. A ledger holding a `Linked` file cannot be read by an agent
 older than the one that introduced it (the strict parse rejects the field), so delete linked packages before a

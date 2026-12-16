@@ -37,6 +37,14 @@ const AgentFeatureStorageTarget = "storage_target"
 // known yet counts as not declaring it.
 const AgentFeatureInstalledBinaries = "runtime_installed_binaries"
 
+// AgentFeatureInstalledVerify is the feature an agent declares (since agent
+// 0.34.0) when it answers the target section's verifies: it re-hashes every
+// file of one installed package against its install ledger and reports done
+// or install.verify_mismatch. A verify is created (and so delivered) only for
+// an agent that declares it, besides runtime_installed_binaries and
+// storage_target (ErrInstalledVerifyUnsupported otherwise).
+const AgentFeatureInstalledVerify = "installed_verify"
+
 // AgentFeatureInstallScripts is the feature an agent declares when it runs a
 // binary package's install script (op-package.json install_script). A script
 // package is offered to and copied onto only such an agent: an older one
@@ -261,10 +269,21 @@ type AgentCopyGrantDTO struct {
 	ExpiresAt      time.Time          `json:"expires_at"`
 }
 
-// AgentTargetSectionDTO is what a copy target has to pull and install.
+// AgentTargetSectionDTO is what a copy target has to pull and install, which
+// installed packages it deletes and which it verifies.
 type AgentTargetSectionDTO struct {
-	Copies  []AgentCopyJobDTO         `json:"copies"`
-	Deletes []AgentInstalledDeleteDTO `json:"deletes"`
+	Copies   []AgentCopyJobDTO         `json:"copies"`
+	Deletes  []AgentInstalledDeleteDTO `json:"deletes"`
+	Verifies []AgentInstalledVerifyDTO `json:"verifies"`
+}
+
+// AgentInstalledVerifyDTO asks a target agent to re-hash every file of one
+// package it installed against its install ledger: InstallJobID names the
+// copy job that installed it (the ledger key), JobID is the installed_verify
+// job whose outcome the agent reports.
+type AgentInstalledVerifyDTO struct {
+	JobID        string `json:"job_id"`
+	InstallJobID string `json:"install_job_id"`
 }
 
 // AgentInstalledDeleteDTO asks a target agent to remove one package it
@@ -1041,7 +1060,7 @@ func hfImportEntry(job routing.StorageJob, snap StorageJobSnapshot) AgentHFImpor
 // a copy.
 func StorageJobReportedBy(job routing.StorageJob, serverID string) bool {
 	switch job.Kind {
-	case routing.StorageJobCopy, routing.StorageJobInstalledDelete:
+	case routing.StorageJobCopy, routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
 		return job.TargetServerID == serverID
 	case routing.StorageJobUpload, routing.StorageJobHFImport, routing.StorageJobGitHubImport, routing.StorageJobStorageDelete, routing.StorageJobExtract:
 		return job.SourceServerID == serverID
@@ -1264,8 +1283,8 @@ func (s *Service) dispatchStorageOutcome(ctx context.Context, job routing.Storag
 		err = s.recordStorageDeleteOutcome(ctx, job, out)
 	case routing.StorageJobCopy:
 		err = s.recordCopyOutcome(ctx, job, out)
-	case routing.StorageJobInstalledDelete:
-		err = s.recordInstalledDeleteOutcome(ctx, job, out)
+	case routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
+		err = s.recordInstalledJobOutcome(ctx, job, out)
 	case routing.StorageJobExtract:
 		err = s.recordExtractOutcome(ctx, job, out)
 	default:
@@ -1405,11 +1424,11 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 }
 
 // sweepRunningVerdict applies the checks of a running job that do not depend
-// on silence: an installed delete without its id, and a copy whose grant
+// on silence: an installed delete or verify without its id, and a copy whose grant
 // expired or whose path or secret can no longer be derived. done is false when
 // the job passes.
 func (s *Service) sweepRunningVerdict(ctx context.Context, job routing.StorageJob, now time.Time) (out storageOutcome, ok, done bool) {
-	if job.Kind == routing.StorageJobInstalledDelete && installedDeleteIDOf(job) == "" {
+	if isInstalledJobKind(job.Kind) && installedJobIDOf(job) == "" {
 		out, ok = sweepFail(StorageErrSnapshotInvalid, "the job's package snapshot is unreadable")
 		return out, ok, true
 	}

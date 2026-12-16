@@ -3258,7 +3258,7 @@ paths:
         running jobs only; limit defaults to 50 and is capped at 500 (a value
         that is not a non-negative integer is 400 storage.invalid_limit). A job
         is {id, kind (upload, hf_import, storage_delete, copy, storage_extract; a delete_installed
-        job of an AI server never appears here), state (queued,
+        or installed_verify job of an AI server never appears here), state (queued,
         running, done, failed, cancelled), initiated_by, initiated_by_name,
         source_server_id, target_server_id, package_id, error_code,
         error_message, package (the package snapshot), bytes_total, created_at,
@@ -3403,11 +3403,13 @@ paths:
       tags: [portal]
       summary: Packages the AI server's agent reports as installed
       description: >
-        Answers {supported, allow_installed_binaries, packages: [{install_job_id,
+        Answers {supported, verify_supported, allow_installed_binaries, packages: [{install_job_id,
         package_id, kind, category, name, version, variant, digest, path, files, bytes,
         installed_at, target, snapshot_digest, install_snapshot_digest,
-        state_changed, verification, delete_job, shared, as_dependency,
-        dependencies}]}. shared marks a package installed below .shared,
+        state_changed, verification, delete_job, verify_job, shared, as_dependency,
+        dependencies}]}. verify_supported is whether the agent also declares
+        installed_verify; verify_job is the running verify of the package, or
+        else its newest one whatever its outcome. shared marks a package installed below .shared,
         as_dependency one held only as a dependency, dependencies (always an
         array) the {kind, category, name, version, variant, digest} references
         of a dependant. target is native or
@@ -3450,6 +3452,31 @@ paths:
         install.package_in_use while a running instance uses a binary of it.
         A package built by an install script is removed by its snapshot;
         content that is not in it fails the job with install.package_changed.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/servers/{id}/installed-packages/{installJobId}/verify:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: installJobId, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Verify an installed package against the agent's install ledger
+      description: >
+        Answers 202 with the running installed_verify job (no source server,
+        the AI server as target), or the verify already running for the
+        package. The rights and refusals are the delete's (authorizeServer, 404
+        server.not_found; 409 storage.installed_packages_unsupported; 404
+        storage.installed_package_not_found), plus 409
+        storage.installed_verify_unsupported unless the agent declares
+        installed_verify. The agent re-hashes every file of the package
+        (models included) against its ledger, never trusting its hash cache,
+        and ends the job done or failed install.verify_mismatch, whose
+        error_message is the first mismatching path relative to the package
+        root (empty for a package in a WSL distro); install.package_not_installed
+        when the ledger no longer records the package.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '202': { $ref: '#/components/responses/OpaqueJSON' }
@@ -7021,8 +7048,9 @@ paths:
         server that declared storage_target also gets target {copies:
         [{job_id, package, entries, unpacked_bytes, source {host, port, tls,
         server_name}, secret, expires_at}], deletes: [{job_id,
-        install_job_id}]}, deletes being the running delete_installed jobs of
-        the server (both arrays always present). ETag-conditional;
+        install_job_id}], verifies: [{job_id, install_job_id}]}, deletes being
+        the running delete_installed jobs of the server and verifies its
+        running installed_verify jobs (all three arrays always present). ETag-conditional;
         the validator appears BOTH in the ETag header (quoted) and as an in-body
         etag field, because the same document is pushed as a transfer_config
         WebSocket frame. A failed derivation is a static 500

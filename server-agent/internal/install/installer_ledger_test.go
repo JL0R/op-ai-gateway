@@ -4,6 +4,7 @@
 package install
 
 import (
+	"context"
 	"encoding/json"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
@@ -163,6 +164,14 @@ func (l *fakeLedger) ClearAsDependency(id string) error {
 		l.recs[id] = r
 	}
 	return nil
+}
+
+// VerifyContent finds a committed record's content unchanged.
+func (l *fakeLedger) VerifyContent(_ context.Context, id string, _ func(int64)) (ContentVerdict, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.recs[id]
+	return ContentVerdict{Installed: ok}, nil
 }
 
 func (l *fakeLedger) Pending(id string) bool {

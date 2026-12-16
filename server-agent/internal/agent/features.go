@@ -646,6 +646,17 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureInstallDedupHardlinks, Since: sinceStorageVersions},
+	// installed_verify: this copy target answers the target section's
+	// verifies: an operator-triggered check that re-hashes every file of one
+	// installed package (models included, hard-linked or not) against its
+	// install ledger, off the runtime's event loop, and reports done or
+	// failed install.verify_mismatch naming the first mismatching path
+	// relative to the package root. Declared unconditionally (like
+	// storage_target, whose section carries it); the gateway creates and
+	// delivers a verify only for an agent declaring this name.
+	//
+	// Since is 0.34.0 (the storage package versions bump).
+	{Name: FeatureInstalledVerify, Since: sinceStorageVersions},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -667,6 +678,10 @@ const FeatureStorageGitHub = "storage_github"
 // FeatureInstallDedupHardlinks names the install_dedup_hardlinks feature (see
 // its registry entry): declared only while config.InstallDedupHardlinks.
 const FeatureInstallDedupHardlinks = "install_dedup_hardlinks"
+
+// FeatureInstalledVerify names the installed_verify feature (see its registry
+// entry): the on-demand verify of an installed package.
+const FeatureInstalledVerify = "installed_verify"
 
 // FeatureRuntimeInstances names the runtime_instances feature (see its registry
 // entry above): the agent runs several instances of one replicable runtime spec.

@@ -1328,7 +1328,8 @@ func (s *Service) pruneCopyDerivations(active []routing.StorageJob) {
 	}
 }
 
-// targetSection is what a copy target has to pull: its running copies. A copy
+// targetSection is what a copy target has to pull: its running copies (and
+// its running installed-package deletes and verifies). A copy
 // that cannot be derived is omitted (the sweeper fails it), unless its
 // derivation is held (held: the whole document must not be served) or it is
 // past its pull (deriveCopyGraced keeps it).
@@ -1338,7 +1339,7 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 	if err != nil {
 		return nil, false, err
 	}
-	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}, Deletes: installedDeletes(jobs, serverID)}
+	sec = &AgentTargetSectionDTO{Copies: []AgentCopyJobDTO{}, Deletes: installedDeletes(jobs, serverID), Verifies: installedVerifies(jobs, serverID)}
 	for _, job := range jobs {
 		if job.Kind != routing.StorageJobCopy || job.State != routing.StorageJobRunning || job.TargetServerID != serverID {
 			continue

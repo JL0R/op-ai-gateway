@@ -429,6 +429,7 @@ function baseServerListApi(): ServerListApi {
       packages: [],
     })),
     deleteInstalledPackage: vi.fn(),
+    verifyInstalledPackage: vi.fn(),
     listCopyTargets: vi.fn(async () => []),
     createCopyJobs: vi.fn(async () => []),
     getStorageMirror: vi.fn(),

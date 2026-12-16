@@ -59,6 +59,7 @@ type API interface {
 	CancelStorageJob(context.Context, auth.Token, string) error
 	InstalledPackages(context.Context, auth.Token, string) (InstalledPackagesDTO, error)
 	DeleteInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
+	VerifyInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)
 	CreateStorageUpload(context.Context, auth.Token, string, CreateStorageUploadRequest) (StorageUploadDTO, error)
 	StorageUploadTarget(context.Context, auth.Token, string, string) (StorageListenerTarget, error)
 	NoteUploadChunk(string, time.Time)

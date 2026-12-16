@@ -17,6 +17,12 @@ import (
 // refuses because a runtime instance still runs a binary of the package.
 const InstallErrPackageInUse = "install.package_in_use"
 
+// InstallErrVerifyMismatch is the code of an installed_verify outcome whose
+// package differs from the agent's install ledger; its message is the first
+// mismatching path relative to the package root (empty for a package in a
+// WSL distro).
+const InstallErrVerifyMismatch = "install.verify_mismatch"
+
 var (
 	// ErrInstalledPackagesUnsupported is an installed-package request for an
 	// agent that does not declare runtime_installed_binaries (too old, or its
@@ -25,6 +31,9 @@ var (
 	// ErrInstalledPackageNotFound is a delete of an install job id the agent's
 	// inventory does not list.
 	ErrInstalledPackageNotFound = errors.New("storage.installed_package_not_found")
+	// ErrInstalledVerifyUnsupported is a verify for an agent that supports
+	// installed packages but does not declare installed_verify.
+	ErrInstalledVerifyUnsupported = errors.New("storage.installed_verify_unsupported")
 )
 
 // catalogPackageDigest is the digest of a package's file list, identical to the
@@ -44,6 +53,12 @@ func catalogPackageDigest(files []routing.StoragePackageFile) string {
 func (s *Service) installedDeclared(serverID string) bool {
 	return s.agentFeatures != nil && s.agentFeatures.Has(serverID, AgentFeatureInstalledBinaries) &&
 		s.agentFeatures.Has(serverID, AgentFeatureStorageTarget)
+}
+
+// installedVerifyDeclared reports whether the agent of serverID also
+// declares installed_verify (installedDeclared being the precondition).
+func (s *Service) installedVerifyDeclared(serverID string) bool {
+	return s.installedDeclared(serverID) && s.agentFeatures.Has(serverID, AgentFeatureInstalledVerify)
 }
 
 // installedCopyVerdict compares the installed inventory of dst at target with
@@ -177,6 +192,9 @@ func (e *earlierContents) otherDigestReason(ctx context.Context, r routing.Insta
 // reports it. DeleteJob is the running delete_installed job of the package, or
 // else the newest delete of it that failed or was cancelled (so the refusal,
 // e.g. install.package_in_use, stays visible until a new delete is started).
+// VerifyJob is the running installed_verify job of the package, or else its
+// newest verify whatever its outcome (done, or install.verify_mismatch with
+// the relative path as its error message).
 //
 // Target is where it is installed (native or wsl:<distro>; Path is then a
 // POSIX path inside the distro). The rest is a display-only second witness of
@@ -200,6 +218,7 @@ type InstalledPackageDTO struct {
 	Bytes                 int64          `json:"bytes"`
 	InstalledAt           time.Time      `json:"installed_at"`
 	DeleteJob             *StorageJobDTO `json:"delete_job,omitempty"`
+	VerifyJob             *StorageJobDTO `json:"verify_job,omitempty"`
 	Target                string         `json:"target"`
 	SnapshotDigest        string         `json:"snapshot_digest"`
 	InstallSnapshotDigest string         `json:"install_snapshot_digest"`
@@ -241,11 +260,14 @@ func installedStateChanged(reported, install, verificationState string) bool {
 }
 
 // InstalledPackagesDTO is the installed inventory of one AI server. Supported
-// is whether its agent declares runtime_installed_binaries;
-// AllowInstalledBinaries mirrors the agent-local opt-in that lets an installed
-// binary run (informational: the gateway cannot change it, ADR-024).
+// is whether its agent declares runtime_installed_binaries; VerifySupported
+// whether it also declares installed_verify (the portal offers the verify
+// action only then); AllowInstalledBinaries mirrors the agent-local opt-in
+// that lets an installed binary run (informational: the gateway cannot change
+// it, ADR-024).
 type InstalledPackagesDTO struct {
 	Supported              bool                  `json:"supported"`
+	VerifySupported        bool                  `json:"verify_supported"`
 	AllowInstalledBinaries bool                  `json:"allow_installed_binaries"`
 	Packages               []InstalledPackageDTO `json:"packages"`
 }
@@ -263,9 +285,9 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 	if err != nil {
 		return InstalledPackagesDTO{}, err
 	}
-	out := InstalledPackagesDTO{Supported: s.installedDeclared(srv.ID), Packages: make([]InstalledPackageDTO, 0, len(rows))}
+	out := InstalledPackagesDTO{Supported: s.installedDeclared(srv.ID), VerifySupported: s.installedVerifyDeclared(srv.ID), Packages: make([]InstalledPackageDTO, 0, len(rows))}
 	out.AllowInstalledBinaries = s.copyTargetView(ctx, srv).caps.AllowInstalledBinaries
-	deletes, err := s.installedDeleteJobs(ctx, srv.ID)
+	jobs, err := s.installedJobsOf(ctx, srv.ID)
 	if err != nil {
 		return InstalledPackagesDTO{}, err
 	}
@@ -287,10 +309,7 @@ func (s *Service) InstalledPackages(ctx context.Context, principal auth.Token, s
 			return InstalledPackagesDTO{}, err
 		}
 		dto.StateChanged = installedStateChanged(r.SnapshotDigest, dto.InstallSnapshotDigest, r.VerificationState)
-		if j, ok := deletes[r.InstallJobID]; ok {
-			d := s.storageJobDTOs(ctx, []routing.StorageJob{j})[0]
-			dto.DeleteJob = &d
-		}
+		dto.DeleteJob, dto.VerifyJob = jobs.dtosOf(ctx, s, r.InstallJobID)
 		out.Packages = append(out.Packages, dto)
 	}
 	return out, nil
@@ -318,8 +337,70 @@ func (s *Service) installSnapshotDigest(ctx context.Context, r routing.Installed
 	return job.SnapshotDigest, nil
 }
 
-// installedDeleteIDOf is the install job id a delete_installed job targets.
-func installedDeleteIDOf(job routing.StorageJob) string {
+// installedJobs are the delete and verify jobs to show beside an AI server's
+// installed packages, by install job id (installedDeleteJobs,
+// installedVerifyJobs).
+type installedJobs struct {
+	deletes, verifies map[string]routing.StorageJob
+}
+
+func (s *Service) installedJobsOf(ctx context.Context, serverID string) (installedJobs, error) {
+	deletes, err := s.installedDeleteJobs(ctx, serverID)
+	if err != nil {
+		return installedJobs{}, err
+	}
+	verifies, err := s.installedVerifyJobs(ctx, serverID)
+	if err != nil {
+		return installedJobs{}, err
+	}
+	return installedJobs{deletes: deletes, verifies: verifies}, nil
+}
+
+// dtosOf returns the delete and the verify job of installJobID as DTOs (nil
+// when there is none).
+func (j installedJobs) dtosOf(ctx context.Context, s *Service, installJobID string) (del, verify *StorageJobDTO) {
+	if job, ok := j.deletes[installJobID]; ok {
+		d := s.storageJobDTOs(ctx, []routing.StorageJob{job})[0]
+		del = &d
+	}
+	if job, ok := j.verifies[installJobID]; ok {
+		v := s.storageJobDTOs(ctx, []routing.StorageJob{job})[0]
+		verify = &v
+	}
+	return del, verify
+}
+
+// installedVerifyJobs maps an install job id to the verify job to show for
+// it: the active one, else the newest one, whatever its outcome. The jobs
+// are read by target and kind, newest first.
+func (s *Service) installedVerifyJobs(ctx context.Context, serverID string) (map[string]routing.StorageJob, error) {
+	jobs, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobInstalledVerify, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]routing.StorageJob{}
+	for _, j := range jobs {
+		id := installedJobIDOf(j)
+		if id == "" {
+			continue
+		}
+		if cur, seen := out[id]; !seen || (!routing.IsTerminalStorageJobState(j.State) && routing.IsTerminalStorageJobState(cur.State)) {
+			out[id] = j
+		}
+	}
+	return out, nil
+}
+
+// isInstalledJobKind reports whether kind is a job on an installed package
+// (delete_installed, installed_verify): no source, the AI server as target,
+// the install job id in its snapshot.
+func isInstalledJobKind(kind string) bool {
+	return kind == routing.StorageJobInstalledDelete || kind == routing.StorageJobInstalledVerify
+}
+
+// installedJobIDOf is the install job id a delete_installed or
+// installed_verify job targets.
+func installedJobIDOf(job routing.StorageJob) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
 		return ""
@@ -338,7 +419,7 @@ func (s *Service) installedDeleteJobs(ctx context.Context, serverID string) (map
 	out := map[string]routing.StorageJob{}
 	seen := map[string]bool{}
 	for _, j := range jobs {
-		id := installedDeleteIDOf(j)
+		id := installedJobIDOf(j)
 		if id == "" {
 			continue
 		}
@@ -374,8 +455,40 @@ func (s *Service) DeleteInstalledPackage(ctx context.Context, principal auth.Tok
 	if !s.installedDeclared(srv.ID) {
 		return StorageJobDTO{}, ErrInstalledPackagesUnsupported
 	}
+	return s.createInstalledJob(ctx, principal, srv, installJobID, routing.StorageJobInstalledDelete)
+}
+
+// VerifyInstalledPackage asks the agent of serverID to re-hash every file of
+// the package it installed through the copy job installJobID against its
+// install ledger. The rights and checks are DeleteInstalledPackage's
+// (authorizeServer, runtime_installed_binaries and storage_target, the
+// package listed), and the agent must also declare installed_verify (else
+// ErrInstalledVerifyUnsupported). It creates a running installed_verify job
+// with no source and the server as target, delivered as a verify entry of
+// the target's document; its outcome (done, or failed
+// install.verify_mismatch naming the first mismatching relative path) is
+// accepted only from that target. A verify already running for the package
+// returns that job.
+func (s *Service) VerifyInstalledPackage(ctx context.Context, principal auth.Token, serverID, installJobID string) (StorageJobDTO, error) {
+	srv, err := s.authorizeServer(ctx, principal, serverID)
+	if err != nil {
+		return StorageJobDTO{}, err
+	}
+	if !s.installedDeclared(srv.ID) {
+		return StorageJobDTO{}, ErrInstalledPackagesUnsupported
+	}
+	if !s.installedVerifyDeclared(srv.ID) {
+		return StorageJobDTO{}, ErrInstalledVerifyUnsupported
+	}
+	return s.createInstalledJob(ctx, principal, srv, installJobID, routing.StorageJobInstalledVerify)
+}
+
+// createInstalledJob creates (under catalogMu) a running job of kind on the
+// installed package installJobID of srv, or returns the one already running,
+// and pushes the target's document when it created one.
+func (s *Service) createInstalledJob(ctx context.Context, principal auth.Token, srv routing.AIServer, installJobID, kind string) (StorageJobDTO, error) {
 	s.storage.catalogMu.Lock()
-	job, created, err := s.createInstalledDeleteLocked(ctx, principal, srv, installJobID)
+	job, created, err := s.createInstalledJobLocked(ctx, principal, srv, installJobID, kind)
 	s.storage.catalogMu.Unlock()
 	if err != nil {
 		return StorageJobDTO{}, err
@@ -386,7 +499,7 @@ func (s *Service) DeleteInstalledPackage(ctx context.Context, principal auth.Tok
 	return s.storageJobDTOs(ctx, []routing.StorageJob{job})[0], nil
 }
 
-func (s *Service) createInstalledDeleteLocked(ctx context.Context, principal auth.Token, srv routing.AIServer, installJobID string) (routing.StorageJob, bool, error) {
+func (s *Service) createInstalledJobLocked(ctx context.Context, principal auth.Token, srv routing.AIServer, installJobID, kind string) (routing.StorageJob, bool, error) {
 	rows, err := s.routes.InstalledPackages(ctx, srv.ID)
 	if err != nil {
 		return routing.StorageJob{}, false, err
@@ -401,7 +514,7 @@ func (s *Service) createInstalledDeleteLocked(ctx context.Context, principal aut
 		return routing.StorageJob{}, false, err
 	}
 	for _, j := range active {
-		if j.Kind == routing.StorageJobInstalledDelete && j.TargetServerID == srv.ID && installedDeleteIDOf(j) == installJobID {
+		if j.Kind == kind && j.TargetServerID == srv.ID && installedJobIDOf(j) == installJobID {
 			return j, false, nil
 		}
 	}
@@ -414,7 +527,7 @@ func (s *Service) createInstalledDeleteLocked(ctx context.Context, principal aut
 	}
 	now := s.clock().UTC()
 	job := routing.StorageJob{
-		ID: "sjb_" + compactRandomHex(16), Kind: routing.StorageJobInstalledDelete, State: routing.StorageJobRunning,
+		ID: "sjb_" + compactRandomHex(16), Kind: kind, State: routing.StorageJobRunning,
 		InitiatedBy: principal.UserID, TargetServerID: srv.ID, PackageSnapshot: string(raw), BytesTotal: row.Bytes,
 		CreatedAt: now, StartedAt: &now,
 	}
@@ -424,14 +537,14 @@ func (s *Service) createInstalledDeleteLocked(ctx context.Context, principal aut
 	return job, true, nil
 }
 
-// recordInstalledDeleteOutcome settles a delete_installed job from the outcome
-// the target reported (RecordTransferReport passes only the target through,
+// recordInstalledJobOutcome settles a delete_installed or installed_verify
+// job from the outcome the target reported (RecordTransferReport passes only the target through,
 // StorageJobReportedBy) or the sweeper produced. The installed inventory is not
 // touched: it follows the agent's next sample, which drops the package once its
 // ledger entry is gone. The job finishes under catalogMu (a cancel or sweep that
 // already finished it is not an error) and the target's document is pushed
 // after the lock is released.
-func (s *Service) recordInstalledDeleteOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+func (s *Service) recordInstalledJobOutcome(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
 	out.Result = nil
 	s.storage.catalogMu.Lock()
 	err := s.finishStorageJobStore(ctx, job, out)
@@ -454,8 +567,24 @@ func installedDeletes(jobs []routing.StorageJob, serverID string) []AgentInstall
 		if j.Kind != routing.StorageJobInstalledDelete || j.State != routing.StorageJobRunning || j.TargetServerID != serverID {
 			continue
 		}
-		if id := installedDeleteIDOf(j); id != "" {
+		if id := installedJobIDOf(j); id != "" {
 			out = append(out, AgentInstalledDeleteDTO{JobID: j.ID, InstallJobID: id})
+		}
+	}
+	return out
+}
+
+// installedVerifies lists the running installed_verify jobs of serverID as
+// document entries; a job whose snapshot is unreadable is omitted (the
+// sweeper fails it).
+func installedVerifies(jobs []routing.StorageJob, serverID string) []AgentInstalledVerifyDTO {
+	out := []AgentInstalledVerifyDTO{}
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobInstalledVerify || j.State != routing.StorageJobRunning || j.TargetServerID != serverID {
+			continue
+		}
+		if id := installedJobIDOf(j); id != "" {
+			out = append(out, AgentInstalledVerifyDTO{JobID: j.ID, InstallJobID: id})
 		}
 	}
 	return out

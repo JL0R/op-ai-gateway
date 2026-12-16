@@ -37,6 +37,7 @@ const KIND_LABEL: Record<string, MessageKey> = {
   copy: 'storageJobKindCopy',
   storage_extract: 'storageJobKindExtract',
   delete_installed: 'storageJobKindInstalledDelete',
+  installed_verify: 'storageJobKindInstalledVerify',
 };
 const STATE_LABEL: Record<string, MessageKey> = {
   queued: 'storageJobStateQueued',

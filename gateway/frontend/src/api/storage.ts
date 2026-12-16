@@ -449,6 +449,10 @@ export interface InstalledPackage {
   installed_at: string;
   // The running delete, else the newest failed/cancelled one.
   delete_job?: StorageJob;
+  // The running on-demand verify, else the newest one whatever its outcome
+  // (done, or failed install.verify_mismatch with the first mismatching path,
+  // relative to the package root, as error_message).
+  verify_job?: StorageJob;
   // native or wsl:<distro> (path is then a POSIX path inside the distro).
   target: string;
   // Display-only witness: the digest recomputed from the tree on disk and the
@@ -491,6 +495,8 @@ export interface InstalledVerification {
 export interface InstalledPackages {
   // False: the agent is too old to report installed packages.
   supported: boolean;
+  // The agent also declares installed_verify (the Verify action).
+  verify_supported?: boolean;
   // The agent's runtime_allow_installed_binaries opt-in.
   allow_installed_binaries: boolean;
   packages: InstalledPackage[];
@@ -644,6 +650,12 @@ export function storageApi(fetcher: Fetcher) {
         fetcher,
         `/api/portal/servers/${encodeURIComponent(serverId)}/installed-packages/${encodeURIComponent(installJobId)}`,
         { method: 'DELETE' },
+      ),
+    verifyInstalledPackage: (serverId: string, installJobId: string) =>
+      request<StorageJob>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(serverId)}/installed-packages/${encodeURIComponent(installJobId)}/verify`,
+        { method: 'POST' },
       ),
     cancelStorageJob: (jobId: string) =>
       requestNoContent(fetcher, `/api/portal/storage-jobs/${encodeURIComponent(jobId)}/cancel`, {

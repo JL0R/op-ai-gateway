@@ -248,7 +248,7 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 	switch job.Kind {
 	case routing.StorageJobCopy:
 		err = s.authorizeCopyCancel(ctx, principal, job)
-	case routing.StorageJobInstalledDelete:
+	case routing.StorageJobInstalledDelete, routing.StorageJobInstalledVerify:
 		// No source: whoever manages the target may cancel.
 		_, err = s.authorizeServer(ctx, principal, job.TargetServerID)
 	default:

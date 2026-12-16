@@ -39,6 +39,8 @@ const (
 
 // Job kinds and states of a persisted storage job. StorageJobCopy and
 // StorageJobInstalledDelete (value "delete_installed") are used from the later copy/install phases.
+// StorageJobInstalledVerify re-hashes one installed package on its AI server
+// against the agent's install ledger (no source, the server as target).
 // StorageJobExtract moves files common to several packages of a storage
 // server into a shared package (its PackageID is the shared package).
 const (
@@ -47,6 +49,7 @@ const (
 	StorageJobStorageDelete   = "storage_delete"
 	StorageJobCopy            = "copy"
 	StorageJobInstalledDelete = "delete_installed"
+	StorageJobInstalledVerify = "installed_verify"
 	StorageJobExtract         = "storage_extract"
 	// StorageJobGitHubImport downloads one GitHub release asset into a
 	// binary package (its PackageID).

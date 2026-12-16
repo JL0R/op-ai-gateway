@@ -482,6 +482,7 @@ export function ServerList({
     | 'listServerStorageJobs'
     | 'listInstalledPackages'
     | 'deleteInstalledPackage'
+    | 'verifyInstalledPackage'
     | 'listCopyTargets'
     | 'createCopyJobs'
     | 'setStoragePackageDependencies'

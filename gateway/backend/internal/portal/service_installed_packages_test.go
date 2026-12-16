@@ -768,3 +768,173 @@ func TestInstalledOtherPackagesEarlierContentIsCollision(t *testing.T) {
 		t.Fatalf("other package's earlier content: %q, %v; want collision", reason, err)
 	}
 }
+
+// newVerifyFixture is an installed fixture whose target also declares
+// installed_verify, with one installed package (sjb_i1).
+func newVerifyFixture(t *testing.T) copyFixture {
+	t.Helper()
+	f := newInstalledFixture(t)
+	f.e.svc.agentFeatures = fakeAgentFeatures{
+		f.st.ID: {AgentFeatureStorageRole}, f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries, AgentFeatureInstalledVerify},
+	}
+	f.setInstalled(f.installed("sjb_i1", "n-spk_c", strings.Repeat("a", 64)))
+	f.changed = nil
+	return f
+}
+
+// TestVerifyInstalledPackageCreatesJob pins the on-demand verify: the rights
+// of a delete (authorizeServer), a running installed_verify job with the
+// server as target and no source, delivered as a target-section verify
+// entry; a repeat returns the running job; the list shows it beside the
+// package; the outcome is accepted from the target alone, a mismatch stays
+// visible with its relative path, and a done verify is shown too.
+func TestVerifyInstalledPackageCreatesJob(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+
+	if _, err := svc.VerifyInstalledPackage(ctx, f.stranger, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("stranger = %v", err)
+	}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.owner, f.st.ID, "sjb_i1"); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("storage-only server = %v", err)
+	}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_nope"); !errors.Is(err, ErrInstalledPackageNotFound) {
+		t.Fatalf("unknown package = %v", err)
+	}
+	dto, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Kind != routing.StorageJobInstalledVerify || dto.State != routing.StorageJobRunning || dto.SourceServerID != "" ||
+		dto.TargetServerID != f.ai.ID || dto.InitiatedBy != "usr_ai" || dto.PackageID != "" {
+		t.Fatalf("job = %+v", dto)
+	}
+	if len(f.changed) != 1 || f.changed[0] != f.ai.ID {
+		t.Fatalf("pushed documents = %v, want only the target", f.changed)
+	}
+	if again, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); err != nil || again.ID != dto.ID {
+		t.Fatalf("repeat = %+v, %v", again, err)
+	}
+
+	doc, err := svc.AgentTransferDocument(ctx, f.ai.ID)
+	if err != nil || doc.Target == nil || len(doc.Target.Verifies) != 1 || len(doc.Target.Deletes) != 0 ||
+		doc.Target.Verifies[0] != (AgentInstalledVerifyDTO{JobID: dto.ID, InstallJobID: "sjb_i1"}) {
+		t.Fatalf("document = %+v, %v", doc.Target, err)
+	}
+	if raw, _ := json.Marshal(doc.Target); !strings.Contains(string(raw), `"verifies":[{"job_id":"`+dto.ID+`","install_job_id":"sjb_i1"}]`) {
+		t.Fatalf("wire shape = %s", raw)
+	}
+	list, _ := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if !list.VerifySupported || len(list.Packages) != 1 || list.Packages[0].VerifyJob == nil || list.Packages[0].VerifyJob.ID != dto.ID ||
+		list.Packages[0].DeleteJob != nil {
+		t.Fatalf("list = %+v", list)
+	}
+	if sj, _ := svc.ServerStorageJobs(ctx, f.aiCM, f.ai.ID, false, 0); len(sj) != 0 {
+		t.Fatalf("server-scope list = %+v, want copies only", sj)
+	}
+
+	// Only the target's report settles it; a mismatch keeps its path.
+	fail := AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: dto.ID, Phase: "failed", ErrorCode: InstallErrVerifyMismatch, ErrorMessage: "sub/b.gguf"}}}
+	if accepted, _ := svc.RecordTransferReport(ctx, f.st.ID, fail); len(accepted) != 0 {
+		t.Fatal("a report from the storage server was accepted")
+	}
+	f.changed = nil
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, fail); err != nil || len(accepted) != 1 {
+		t.Fatalf("target report = %+v, %v", accepted, err)
+	}
+	if len(f.changed) == 0 || f.changed[0] != f.ai.ID {
+		t.Fatalf("finish pushed %v", f.changed)
+	}
+	if doc, _ = svc.AgentTransferDocument(ctx, f.ai.ID); len(doc.Target.Verifies) != 0 {
+		t.Fatalf("finished verify still in the document: %+v", doc.Target.Verifies)
+	}
+	list, _ = svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if v := list.Packages[0].VerifyJob; v == nil || v.State != routing.StorageJobFailed || v.ErrorCode != InstallErrVerifyMismatch || v.ErrorMessage != "sub/b.gguf" {
+		t.Fatalf("list after mismatch = %+v", list.Packages[0].VerifyJob)
+	}
+
+	// A new verify is allowed and its done result replaces the mismatch.
+	later := f.e.now.Add(time.Minute)
+	svc.clock = func() time.Time { return later }
+	retry, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil || retry.ID == dto.ID {
+		t.Fatalf("retry = %+v, %v", retry, err)
+	}
+	if accepted, err := svc.RecordTransferReport(ctx, f.ai.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{{JobID: retry.ID, Phase: "done"}}}); err != nil || len(accepted) != 1 {
+		t.Fatalf("done report = %+v, %v", accepted, err)
+	}
+	list, _ = svc.InstalledPackages(ctx, f.aiCM, f.ai.ID)
+	if v := list.Packages[0].VerifyJob; v == nil || v.ID != retry.ID || v.State != routing.StorageJobDone {
+		t.Fatalf("list after done = %+v", list.Packages[0].VerifyJob)
+	}
+
+	// The target's manager may cancel a running verify.
+	third, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.CancelStorageJob(ctx, f.aiCM, third.ID); err != nil {
+		t.Fatal(err)
+	}
+	if doc, _ = svc.AgentTransferDocument(ctx, f.ai.ID); len(doc.Target.Verifies) != 0 {
+		t.Fatalf("cancelled verify still in the document: %+v", doc.Target.Verifies)
+	}
+}
+
+// TestVerifyNeedsFeature pins the gate: an agent that does not declare
+// installed_verify (or whose declaration is unknown) is refused
+// ErrInstalledVerifyUnsupported and the list says so; one that does not
+// support installed packages at all is ErrInstalledPackagesUnsupported.
+func TestVerifyNeedsFeature(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.ai.ID: {AgentFeatureStorageTarget, AgentFeatureInstalledBinaries}}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledVerifyUnsupported) {
+		t.Fatalf("without installed_verify = %v", err)
+	}
+	if list, _ := svc.InstalledPackages(ctx, f.aiCM, f.ai.ID); !list.Supported || list.VerifySupported {
+		t.Fatalf("list without installed_verify = %+v", list)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.ai.ID: {AgentFeatureInstalledVerify}}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
+		t.Fatalf("without installed packages = %v", err)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{}
+	if _, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1"); !errors.Is(err, ErrInstalledPackagesUnsupported) {
+		t.Fatalf("unknown declaration = %v", err)
+	}
+	if active, _ := f.e.routes.ActiveStorageJobs(ctx); len(active) != 0 {
+		t.Fatalf("a refused verify created jobs: %+v", active)
+	}
+}
+
+// TestSweeperFailsSilentVerify pins that a verify, like a delete, has no
+// source that could read as deleted, and a silent agent or an unreadable
+// snapshot fails it.
+func TestSweeperFailsSilentVerify(t *testing.T) {
+	f := newVerifyFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	dto, err := svc.VerifyInstalledPackage(ctx, f.aiCM, f.ai.ID, "sjb_i1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, dto.ID); j.State != routing.StorageJobRunning {
+		t.Fatalf("a fresh verify was swept: %+v", j)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(StorageJobSilentTimeout+time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, dto.ID); j.State != routing.StorageJobFailed || j.ErrorCode != StorageErrAgentSilent {
+		t.Fatalf("a silent verify = %+v", j)
+	}
+	started := f.e.now
+	if err := f.e.routes.CreateStorageJob(ctx, routing.StorageJob{
+		ID: "sjb_bad", Kind: routing.StorageJobInstalledVerify, State: routing.StorageJobRunning, TargetServerID: f.ai.ID,
+		PackageSnapshot: `{}`, CreatedAt: f.e.now, StartedAt: &started,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepStorageJobs(ctx, f.e.now.Add(time.Minute), nil)
+	if j, _ := f.e.routes.StorageJob(ctx, "sjb_bad"); j.ErrorCode != StorageErrSnapshotInvalid {
+		t.Fatalf("bad snapshot = %+v", j)
+	}
+}

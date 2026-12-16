@@ -6483,7 +6483,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-five
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-seven
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6494,7 +6494,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
 `mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions`,
-`storage_content_store`, `storage_shared_packages` and `storage_github`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks` and
+`installed_verify`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6557,7 +6558,9 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `storage_versions` ([Storage Servers](storage-servers.md#161-creating-copies)) and
 `storage_content_store` ([Storage Servers §7](storage-servers.md#7-the-storage-catalog)) and
 `storage_shared_packages` ([Storage Servers §16.4](storage-servers.md#164-the-target-pulls-verifies-and-installs)) and
-`storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)), all four `Since: "0.34.0"`
+`storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)) and
+`install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
+`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -7705,8 +7708,10 @@ one simply has no pair ([Storage Mirror §3.14](storage-mirror.md#314-sync-betwe
 
 **`0.33.0` → `0.34.0` (package versions, binary variants and platforms) is MINOR, and one bump
 for the whole branch.** `agent.Features` gained `storage_versions`, `storage_content_store`,
-`storage_shared_packages` and `storage_github` (§7, all declared unconditionally, constant
-`sinceStorageVersions`); a storage server lists GitHub releases and downloads release assets,
+`storage_shared_packages`, `storage_github` and `installed_verify` (§7, all declared
+unconditionally, constant `sinceStorageVersions`) and `install_dedup_hardlinks` (declared only
+while the agent-local opt-in of that name is on); a copy target verifies an installed package on
+demand, re-hashing every file against its install ledger; a storage server lists GitHub releases and downloads release assets,
 verified by GitHub's per-asset SHA-256, with the new setting `storage_github_token_env`
 ([ADR-156](../09-architecture-decisions.md#adr-156--storage-servers-fetch-github-release-assets-verified-by-githubs-per-asset-sha-256)); a
 copy target installs shared packages once below `.shared/`, admits a dependant only once its

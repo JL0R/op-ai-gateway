@@ -5310,6 +5310,7 @@ const de = {
       ? `1 Datei ist schon im gemeinsamen Paket ${label}`
       : `${n} Dateien sind schon im gemeinsamen Paket ${label}`,
   storageJobKindInstalledDelete: 'Installation löschen',
+  storageJobKindInstalledVerify: 'Installation prüfen',
   storageJobStateQueued: 'Wartet',
   storageJobStateRunning: 'Läuft',
   storageJobStateDone: 'Erledigt',
@@ -5489,6 +5490,11 @@ const de = {
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
   errorStorageInstalledPackagesUnsupported:
     'Der Agent dieses KI-Servers meldet keine installierten Pakete',
+  errorStorageInstalledVerifyUnsupported:
+    'Der Agent dieses KI-Servers kann installierte Pakete nicht prüfen; Agent aktualisieren.',
+  errorInstallVerifyMismatch:
+    'Eine Datei des installierten Pakets weicht von dem ab, was der Agent installiert hat',
+  errorInstallPackageNotInstalled: 'Das Paket ist auf dem KI-Server nicht (mehr) installiert',
   errorStorageInstalledPackageNotFound: 'Das installierte Paket existiert nicht mehr',
   errorStoragePackageNotFound: 'Das Paket existiert nicht mehr',
   errorStorageUploadFailed: 'Der Upload konnte nicht verarbeitet werden',
@@ -5569,6 +5575,14 @@ const de = {
   installedPackagesDeleting: 'Wird gelöscht',
   installedPackagesDeleted: 'Gelöscht, wird aus der Liste entfernt',
   installedPackagesDeleteFailed: 'Löschen fehlgeschlagen',
+  installedPackagesVerify: 'Prüfen',
+  installedPackagesVerifyHint:
+    'Liest jede Datei des Pakets neu und vergleicht sie mit dem, was der Agent installiert hat. Bei großen Modellen kann das dauern.',
+  installedPackagesVerifying: 'Wird geprüft',
+  installedPackagesVerified: (at: string) => `Geprüft: unverändert (${at})`,
+  installedPackagesVerifyMismatch: (path: string) =>
+    path ? `Abweichung: ${path}` : 'Abweichung vom installierten Stand',
+  installedPackagesVerifyFailed: 'Prüfung fehlgeschlagen',
   installedPackagesRefresh: 'Aktualisieren',
   installedPackagesDisk: (free: string, total: string) => `Speicher: ${free} frei von ${total}`,
   copyDialogTitle: 'Auf KI-Server kopieren',
@@ -10681,6 +10695,7 @@ const en: PortalMessages = {
       ? `1 file is already in the shared package ${label}`
       : `${n} files are already in the shared package ${label}`,
   storageJobKindInstalledDelete: 'Delete installation',
+  storageJobKindInstalledVerify: 'Verify installation',
   storageJobStateQueued: 'Queued',
   storageJobStateRunning: 'Running',
   storageJobStateDone: 'Done',
@@ -10849,6 +10864,11 @@ const en: PortalMessages = {
     "The AI server's install ledger is not readable; nothing was deleted",
   errorStorageInstalledPackagesUnsupported:
     "This AI server's agent does not report installed packages",
+  errorStorageInstalledVerifyUnsupported:
+    "This AI server's agent cannot verify installed packages; update the agent.",
+  errorInstallVerifyMismatch:
+    'A file of the installed package differs from what the agent installed',
+  errorInstallPackageNotInstalled: 'The package is not installed on the AI server (any more)',
   errorStorageInstalledPackageNotFound: 'The installed package no longer exists',
   errorStoragePackageNotFound: 'The package no longer exists',
   errorStorageUploadFailed: 'The upload could not be processed',
@@ -10927,6 +10947,14 @@ const en: PortalMessages = {
   installedPackagesDeleting: 'Deleting',
   installedPackagesDeleted: 'Deleted, leaving the list',
   installedPackagesDeleteFailed: 'Delete failed',
+  installedPackagesVerify: 'Verify',
+  installedPackagesVerifyHint:
+    'Re-reads every file of the package and compares it with what the agent installed. This can take a while for large models.',
+  installedPackagesVerifying: 'Verifying',
+  installedPackagesVerified: (at: string) => `Verified: unchanged (${at})`,
+  installedPackagesVerifyMismatch: (path: string) =>
+    path ? `Mismatch: ${path}` : 'Differs from what was installed',
+  installedPackagesVerifyFailed: 'Verify failed',
   installedPackagesRefresh: 'Refresh',
   installedPackagesDisk: (free: string, total: string) => `Storage: ${free} free of ${total}`,
   copyDialogTitle: 'Copy to AI server',

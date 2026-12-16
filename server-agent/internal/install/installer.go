@@ -16,6 +16,7 @@
 package install
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -288,6 +289,10 @@ type PackageLedger interface {
 	// ClearAsDependency clears the AsDependency mark of jobID's committed
 	// record (absent, or not marked, is not an error).
 	ClearAsDependency(jobID string) error
+	// VerifyContent re-hashes every file of jobID's committed package
+	// against its record (an on-demand verify; progress gets the size of
+	// each entry checked).
+	VerifyContent(ctx context.Context, jobID string, progress func(int64)) (ContentVerdict, error)
 }
 
 var _ PackageLedger = (*Ledger)(nil)
@@ -386,6 +391,7 @@ type Installer struct {
 	mu       sync.Mutex
 	jobs     map[string]*jobState     // copy jobs of the last document
 	deletes  map[string]*deleteState  // delete jobs of the last document
+	verifies map[string]*verifyState  // verify jobs of the last document
 	removing map[string]chan struct{} // job id -> closed when its removal cleanup ended
 	running  int                      // workers started and not yet ended
 	applied  bool                     // the first document has been applied
@@ -412,7 +418,7 @@ func New(opts Options) (*Installer, error) {
 	}
 	in := &Installer{
 		opts: opts, roots: map[string]*os.Root{}, blobs: map[string]*installBlobs{}, sleep: ctxSleep, watchdog: readWatchdog, goos: runtime.GOOS,
-		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, removing: map[string]chan struct{}{},
+		jobs: map[string]*jobState{}, deletes: map[string]*deleteState{}, verifies: map[string]*verifyState{}, removing: map[string]chan struct{}{},
 		liveDeps: map[*jobState][]DependencyRef{}, depsKick: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	in.wslLocks, in.wslLive = map[string]*sync.Mutex{}, map[string]struct{}{}
@@ -522,6 +528,9 @@ func (in *Installer) Close() {
 	}
 	for _, d := range in.deletes {
 		d.cancel()
+	}
+	for _, v := range in.verifies {
+		v.cancel()
 	}
 	in.mu.Unlock()
 	in.wg.Wait()

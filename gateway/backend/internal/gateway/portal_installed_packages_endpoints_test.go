@@ -64,3 +64,50 @@ func TestInstalledPackagesEndpoints(t *testing.T) {
 	// The cancel endpoint accepts a delete_installed job (no source server).
 	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/storage-jobs/"+job.ID+"/cancel", nil, http.StatusNoContent, nil)
 }
+
+// TestInstalledPackageVerifyEndpoint pins POST
+// .../installed-packages/{installJobId}/verify: 409
+// storage.installed_verify_unsupported for an agent without installed_verify,
+// 202 with the running installed_verify job, 404 for an unknown package or an
+// invisible server, 405 for another method; the list carries the job and
+// verify_supported.
+func TestInstalledPackageVerifyEndpoint(t *testing.T) {
+	env := copyReadyEnv(t)
+	ctx := context.Background()
+	base := "/api/portal/servers/" + env.aiServer + "/installed-packages"
+	if err := env.srv.Routes.ReplaceInstalledPackages(ctx, env.aiServer, []routing.InstalledPackage{{
+		InstallJobID: "sjb_i1", PackageID: "spk_1", Kind: routing.StorageKindModel, Category: "chat", Name: "qwen3",
+		Digest: strings.Repeat("ab", 32), Path: "/opt/models/chat/qwen3", Files: 2, Bytes: 99, InstalledAt: time.Now().UTC(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	env.srv.AgentFeatures.Set(env.aiServer, []string{portal.AgentFeatureStorageTarget, portal.AgentFeatureInstalledBinaries})
+	var refusal struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/sjb_i1/verify", nil, http.StatusConflict, &refusal)
+	if refusal.Error.Code != "storage.installed_verify_unsupported" {
+		t.Fatalf("refusal = %+v", refusal)
+	}
+
+	env.srv.AgentFeatures.Set(env.aiServer, []string{portal.AgentFeatureStorageTarget, portal.AgentFeatureInstalledBinaries, portal.AgentFeatureInstalledVerify})
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/sjb_nope/verify", nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.stranger, http.MethodPost, base+"/sjb_i1/verify", nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base+"/sjb_i1/verify", nil, http.StatusMethodNotAllowed, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodDelete, base+"/sjb_i1/verify", nil, http.StatusMethodNotAllowed, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/sjb_i1/verify/extra", nil, http.StatusNotFound, nil)
+
+	var job portal.StorageJobDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, base+"/sjb_i1/verify", nil, http.StatusAccepted, &job)
+	if job.Kind != routing.StorageJobInstalledVerify || job.State != routing.StorageJobRunning || job.TargetServerID != env.aiServer || job.SourceServerID != "" {
+		t.Fatalf("job = %+v", job)
+	}
+	var list portal.InstalledPackagesDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, base, nil, http.StatusOK, &list)
+	if !list.VerifySupported || list.Packages[0].VerifyJob == nil || list.Packages[0].VerifyJob.ID != job.ID {
+		t.Fatalf("list after verify = %+v", list)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/storage-jobs/"+job.ID+"/cancel", nil, http.StatusNoContent, nil)
+}
