@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import {
   Alert,
   Box,
@@ -20,6 +20,7 @@ import {
 import {
   STORAGE_MODEL_CATEGORIES,
   type PortalServer,
+  type StorageAgentStatus,
   type StorageCatalog,
   type StoragePackage,
 } from '../api';
@@ -218,44 +219,206 @@ function StateCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
   return chip;
 }
 
-export function StorageCatalogSection({
+function BinaryCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
+  return (
+    <TableCell>
+      <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+        <span>{p.platform || t.storagePlatformUnknown}</span>
+        {p.install_script && <Chip size="small" label={t.storageScriptBadge} />}
+        {p.network && (
+          <Tooltip title={t.storageNetworkHint}>
+            <Chip size="small" variant="outlined" label={t.storageNetworkBadge} />
+          </Tooltip>
+        )}
+      </Stack>
+      {p.entrypoints.length > 0 && (
+        <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
+          {`${t.storageEntrypoints}: ${p.entrypoints.join(', ')}`}
+        </Typography>
+      )}
+    </TableCell>
+  );
+}
+
+type PackageRowProps = Readonly<{
+  p: StoragePackage;
+  all: StoragePackage[];
+  withBinary: boolean;
+  open: boolean;
+  selected: boolean;
+  canManage: boolean;
+  canExtract: boolean;
+  canEditDeps: boolean;
+  onToggleFiles: () => void;
+  onSelect: () => void;
+  onUseSuggestion: (p: StoragePackage, sharedId: string, files: string[]) => void;
+  onCopy: (p: StoragePackage) => void;
+  onDeps: (p: StoragePackage) => void;
+  onDelete: (p: StoragePackage) => void;
+  t: Translation;
+}>;
+
+// The name, its compare checkbox, the shared info and the suggestions.
+function NameCell({
+  p,
+  all,
+  selected,
+  canExtract,
+  onSelect,
+  onUseSuggestion,
   t,
-  api,
-  server,
-  uploadFetcher,
-  uploadSleep,
-  hfSleep,
-  pollSleep,
-}: StorageCatalogSectionProps) {
+}: Pick<
+  PackageRowProps,
+  'p' | 'all' | 'selected' | 'canExtract' | 'onSelect' | 'onUseSuggestion' | 't'
+>) {
+  const ready = p.state === 'ready';
+  return (
+    <TableCell>
+      <Stack direction="row" sx={{ alignItems: 'center' }}>
+        {ready && (
+          <Checkbox
+            size="small"
+            checked={selected}
+            onChange={onSelect}
+            slotProps={{ input: { 'aria-label': `${t.storageCompareSelect} ${p.name}` } }}
+          />
+        )}
+        <span>{p.name}</span>
+      </Stack>
+      <SharedInfo p={p} all={all} t={t} />
+      {canExtract && ready && !p.shared && (
+        <SuggestionBanner p={p} all={all} onUse={onUseSuggestion} t={t} />
+      )}
+    </TableCell>
+  );
+}
+
+function RowActions({
+  p,
+  open,
+  canManage,
+  canEditDeps,
+  onToggleFiles,
+  onCopy,
+  onDeps,
+  onDelete,
+  t,
+}: Pick<
+  PackageRowProps,
+  | 'p'
+  | 'open'
+  | 'canManage'
+  | 'canEditDeps'
+  | 'onToggleFiles'
+  | 'onCopy'
+  | 'onDeps'
+  | 'onDelete'
+  | 't'
+>) {
+  const hashes = open ? t.storageHideHashes : t.storageShowHashes;
+  return (
+    <Stack direction="row" spacing={1}>
+      {p.files.length > 0 && (
+        <Button
+          size="small"
+          aria-expanded={open}
+          aria-label={`${hashes} ${p.name}`}
+          onClick={onToggleFiles}
+        >
+          {hashes}
+        </Button>
+      )}
+      {p.state === 'ready' && (
+        <Button
+          size="small"
+          aria-label={`${t.storageCopyAction} ${p.name}`}
+          onClick={() => onCopy(p)}
+        >
+          {t.storageCopyAction}
+        </Button>
+      )}
+      {canEditDeps && !p.shared && depsEditable(p) && (
+        <Button
+          size="small"
+          aria-label={`${t.storageDepsAction} ${p.name}`}
+          onClick={() => onDeps(p)}
+        >
+          {t.storageDepsAction}
+        </Button>
+      )}
+      {canManage && (
+        <Button
+          size="small"
+          color="error"
+          aria-label={`${t.storageDeletePackage} ${p.name}`}
+          onClick={() => onDelete(p)}
+        >
+          {t.storageDeletePackage}
+        </Button>
+      )}
+    </Stack>
+  );
+}
+
+// withBinary: the format and platform columns only binaries have.
+function PackageRow(props: PackageRowProps) {
+  const { p, withBinary, open, t } = props;
+  return (
+    <>
+      <TableRow>
+        <NameCell {...props} />
+        <TableCell>{p.version}</TableCell>
+        <TableCell>{p.variant}</TableCell>
+        {withBinary && <TableCell>{p.archive_format}</TableCell>}
+        {withBinary && <BinaryCell p={p} t={t} />}
+        <TableCell>{formatBytes(p.size_bytes)}</TableCell>
+        <TableCell>{sourceLabel(p, t)}</TableCell>
+        <TableCell>
+          <StateCell p={p} t={t} />
+        </TableCell>
+        <TableCell>
+          <RowActions {...props} />
+        </TableCell>
+      </TableRow>
+      {open && (
+        <TableRow>
+          <TableCell colSpan={withBinary ? 9 : 7}>
+            {p.files.map((f) => (
+              <Typography key={f.rel_path} variant="caption" component="div">
+                {f.rel_path} ({formatBytes(f.size_bytes)}) <code>{f.sha256 ?? ''}</code>
+              </Typography>
+            ))}
+          </TableCell>
+        </TableRow>
+      )}
+    </>
+  );
+}
+
+function useCatalog(api: StorageCatalogSectionProps['api'], serverId: string, t: Translation) {
   const [catalog, setCatalog] = useState<StorageCatalog | null>(null);
   const [error, setError] = useState('');
-  const [expanded, setExpanded] = useState<string[]>([]);
-  const [uploadOpen, setUploadOpen] = useState(false);
-  const [hfOpen, setHfOpen] = useState(false);
-  const [deleting, setDeleting] = useState<StoragePackage | null>(null);
-  const [copying, setCopying] = useState<StoragePackage | null>(null);
-  const [editingDeps, setEditingDeps] = useState<StoragePackage | null>(null);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [comparing, setComparing] = useState<StoragePackage[] | null>(null);
-
   const load = useCallback(async () => {
     try {
-      setCatalog(await api.getStorageCatalog(server.id));
+      setCatalog(await api.getStorageCatalog(serverId));
       setError('');
     } catch (err) {
       setError(formatPortalError(err, t));
     }
-  }, [api, server.id, t]);
-
+  }, [api, serverId, t]);
   useEffect(() => {
     void load();
   }, [load]);
+  return { catalog, error, setError, load };
+}
 
-  // Reload every 2 s while a package is ingesting or deleting; the effect (and
-  // with it the loop) ends when none is, and on unmount.
-  const inFlux = (catalog?.packages ?? []).some(
-    (p) => p.state === 'ingesting' || p.state === 'deleting',
-  );
+// Reload every 2 s while a package is ingesting or deleting; the effect (and
+// with it the loop) ends when none is, and on unmount.
+function useCatalogPoll(
+  inFlux: boolean,
+  pollSleep: AbortableSleep | undefined,
+  load: () => Promise<void>,
+) {
   useEffect(() => {
     if (!inFlux) return;
     const ctl = new AbortController();
@@ -273,177 +436,37 @@ export function StorageCatalogSection({
     })();
     return () => ctl.abort();
   }, [inFlux, pollSleep, load]);
+}
 
-  const confirmDelete = async () => {
-    const pkg = deleting;
-    setDeleting(null);
-    if (!pkg) return;
-    try {
-      await api.deleteStoragePackage(server.id, pkg.id);
-      await load();
-    } catch (err) {
-      setError(formatPortalError(err, t));
-    }
-  };
-
-  const extractSuggestion = async (p: StoragePackage, sharedId: string, files: string[]) => {
-    try {
-      await api.extractToSharedPackage(server.id, {
-        package_ids: [p.id],
-        files,
-        existing_shared_id: sharedId,
-      });
-      await load();
-    } catch (err) {
-      setError(formatPortalError(err, t));
-    }
-  };
-
-  const toggleSelected = (id: string) =>
-    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-
+// A list of ids with a toggle for one of them.
+function useIdList() {
+  const [ids, setIds] = useState<string[]>([]);
   const toggle = (id: string) =>
-    setExpanded((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  return { ids, setIds, toggle };
+}
 
-  const status = catalog?.status;
-  const canManage = catalog?.can_manage ?? false;
-  const packages = catalog?.packages ?? [];
-  // Extract and the suggestions need the manage right and an agent that holds
-  // shared packages (it declares the content store with them; the server's
-  // refusal covers a gateway that withdrew it).
-  const canExtract = canManage && !!status?.shared_packages;
-  const picked = packages.filter((p) => selected.includes(p.id));
-  const sorted = [...packages].sort(comparePackages);
-  const binaries = sorted.filter((p) => p.kind === 'binary');
-  const models = sorted.filter((p) => p.kind === 'model');
-  const categories = [
+function missingParts(status: StorageAgentStatus | undefined, t: Translation): string[] {
+  if (!status || status.effective) return [];
+  const out: string[] = [];
+  if (!status.declared) out.push(t.storageMissingDeclared);
+  if (!status.binaries_dir) out.push(t.storageMissingBinariesDir);
+  if (!status.models_dir) out.push(t.storageMissingModelsDir);
+  return out;
+}
+
+// The model categories present, the known ones first.
+function modelCategories(models: StoragePackage[]): string[] {
+  const known = STORAGE_MODEL_CATEGORIES as readonly string[];
+  return [
     ...STORAGE_MODEL_CATEGORIES.filter((c) => models.some((m) => m.category === c)),
     // A category a newer gateway adds still shows.
-    ...Array.from(new Set(models.map((m) => m.category))).filter(
-      (c) => !(STORAGE_MODEL_CATEGORIES as readonly string[]).includes(c),
-    ),
+    ...Array.from(new Set(models.map((m) => m.category))).filter((c) => !known.includes(c)),
   ];
+}
 
-  const missing: string[] = [];
-  if (status && !status.effective) {
-    if (!status.declared) missing.push(t.storageMissingDeclared);
-    if (!status.binaries_dir) missing.push(t.storageMissingBinariesDir);
-    if (!status.models_dir) missing.push(t.storageMissingModelsDir);
-  }
-
-  // withBinary: the format and platform columns only binaries have.
-  const row = (p: StoragePackage, withBinary: boolean) => {
-    const open = expanded.includes(p.id);
-    return [
-      <TableRow key={p.id}>
-        <TableCell>
-          <Stack direction="row" sx={{ alignItems: 'center' }}>
-            {p.state === 'ready' && (
-              <Checkbox
-                size="small"
-                checked={selected.includes(p.id)}
-                onChange={() => toggleSelected(p.id)}
-                slotProps={{
-                  input: { 'aria-label': `${t.storageCompareSelect} ${p.name}` },
-                }}
-              />
-            )}
-            <span>{p.name}</span>
-          </Stack>
-          <SharedInfo p={p} all={packages} t={t} />
-          {canExtract && p.state === 'ready' && !p.shared && (
-            <SuggestionBanner
-              p={p}
-              all={packages}
-              onUse={(pk, id, files) => void extractSuggestion(pk, id, files)}
-              t={t}
-            />
-          )}
-        </TableCell>
-        <TableCell>{p.version}</TableCell>
-        <TableCell>{p.variant}</TableCell>
-        {withBinary && <TableCell>{p.archive_format}</TableCell>}
-        {withBinary && (
-          <TableCell>
-            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-              <span>{p.platform || t.storagePlatformUnknown}</span>
-              {p.install_script && <Chip size="small" label={t.storageScriptBadge} />}
-              {p.network && (
-                <Tooltip title={t.storageNetworkHint}>
-                  <Chip size="small" variant="outlined" label={t.storageNetworkBadge} />
-                </Tooltip>
-              )}
-            </Stack>
-            {p.entrypoints.length > 0 && (
-              <Typography variant="caption" component="div" sx={{ wordBreak: 'break-all' }}>
-                {`${t.storageEntrypoints}: ${p.entrypoints.join(', ')}`}
-              </Typography>
-            )}
-          </TableCell>
-        )}
-        <TableCell>{formatBytes(p.size_bytes)}</TableCell>
-        <TableCell>{sourceLabel(p, t)}</TableCell>
-        <TableCell>
-          <StateCell p={p} t={t} />
-        </TableCell>
-        <TableCell>
-          <Stack direction="row" spacing={1}>
-            {p.files.length > 0 && (
-              <Button
-                size="small"
-                aria-expanded={open}
-                aria-label={`${open ? t.storageHideHashes : t.storageShowHashes} ${p.name}`}
-                onClick={() => toggle(p.id)}
-              >
-                {open ? t.storageHideHashes : t.storageShowHashes}
-              </Button>
-            )}
-            {p.state === 'ready' && (
-              <Button
-                size="small"
-                aria-label={`${t.storageCopyAction} ${p.name}`}
-                onClick={() => setCopying(p)}
-              >
-                {t.storageCopyAction}
-              </Button>
-            )}
-            {canManage && status?.shared_packages && !p.shared && depsEditable(p) && (
-              <Button
-                size="small"
-                aria-label={`${t.storageDepsAction} ${p.name}`}
-                onClick={() => setEditingDeps(p)}
-              >
-                {t.storageDepsAction}
-              </Button>
-            )}
-            {canManage && (
-              <Button
-                size="small"
-                color="error"
-                aria-label={`${t.storageDeletePackage} ${p.name}`}
-                onClick={() => setDeleting(p)}
-              >
-                {t.storageDeletePackage}
-              </Button>
-            )}
-          </Stack>
-        </TableCell>
-      </TableRow>,
-      open && (
-        <TableRow key={`${p.id}-files`}>
-          <TableCell colSpan={withBinary ? 9 : 7}>
-            {p.files.map((f) => (
-              <Typography key={f.rel_path} variant="caption" component="div">
-                {f.rel_path} ({formatBytes(f.size_bytes)}) <code>{f.sha256 ?? ''}</code>
-              </Typography>
-            ))}
-          </TableCell>
-        </TableRow>
-      ),
-    ];
-  };
-
-  const head = (withBinary: boolean) => (
+function CatalogHead({ withBinary, t }: Readonly<{ withBinary: boolean; t: Translation }>) {
+  return (
     <TableHead>
       <TableRow>
         <TableCell>{t.storageColName}</TableCell>
@@ -458,6 +481,273 @@ export function StorageCatalogSection({
       </TableRow>
     </TableHead>
   );
+}
+
+// One table of the catalog: a heading and the rows.
+function CatalogTable({
+  title,
+  withBinary,
+  rows,
+  t,
+}: Readonly<{
+  title: string;
+  withBinary: boolean;
+  rows: ReactNode;
+  t: Translation;
+}>) {
+  return (
+    <Box sx={{ mb: 2 }}>
+      <Typography component="h3" variant="subtitle1">
+        {title}
+      </Typography>
+      <Table size="small" aria-label={title}>
+        <CatalogHead withBinary={withBinary} t={t} />
+        <TableBody>{rows}</TableBody>
+      </Table>
+    </Box>
+  );
+}
+
+function CatalogToolbar({
+  status,
+  canManage,
+  showCompare,
+  canCompare,
+  onCompare,
+  onRefresh,
+  onUpload,
+  onHF,
+  t,
+}: Readonly<{
+  status: StorageAgentStatus | undefined;
+  canManage: boolean;
+  showCompare: boolean;
+  canCompare: boolean;
+  onCompare: () => void;
+  onRefresh: () => void;
+  onUpload: () => void;
+  onHF: () => void;
+  t: Translation;
+}>) {
+  const token = status?.hf_token_configured ? t.storageHFTokenYes : t.storageHFTokenNo;
+  return (
+    <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+      {canManage && status && <Chip size="small" label={token} />}
+      {showCompare && (
+        <Button size="small" disabled={!canCompare} onClick={onCompare}>
+          {t.storageCompareAction}
+        </Button>
+      )}
+      <Button size="small" onClick={onRefresh}>
+        {t.storageCatalogRefresh}
+      </Button>
+      {canManage && (
+        <>
+          <Button variant="contained" size="small" onClick={onUpload}>
+            {t.storageUploadAction}
+          </Button>
+          <Button variant="outlined" size="small" onClick={onHF}>
+            {t.storageImportHFAction}
+          </Button>
+        </>
+      )}
+    </Stack>
+  );
+}
+
+type CatalogDialogsProps = Readonly<{
+  server: PortalServer;
+  api: StorageCatalogSectionProps['api'];
+  status: StorageAgentStatus | undefined;
+  packages: StoragePackage[];
+  canExtract: boolean;
+  uploadOpen: boolean;
+  hfOpen: boolean;
+  copying: StoragePackage | null;
+  editingDeps: StoragePackage | null;
+  comparing: StoragePackage[] | null;
+  deleting: StoragePackage | null;
+  close: (what: 'upload' | 'hf' | 'copy' | 'deps' | 'compare' | 'delete') => void;
+  onReload: () => void;
+  onCompared: () => void;
+  onConfirmDelete: () => void;
+  uploadFetcher: StorageCatalogSectionProps['uploadFetcher'];
+  uploadSleep: StorageCatalogSectionProps['uploadSleep'];
+  hfSleep: StorageCatalogSectionProps['hfSleep'];
+  t: Translation;
+}>;
+
+function CatalogDialogs(d: CatalogDialogsProps) {
+  const { server, api, status, packages, copying, editingDeps, comparing, deleting, t } = d;
+  return (
+    <>
+      {status && (
+        <>
+          <StorageUploadDialog
+            serverId={server.id}
+            status={status}
+            open={d.uploadOpen}
+            onClose={() => d.close('upload')}
+            onDone={d.onReload}
+            t={t}
+            api={api}
+            fetcher={d.uploadFetcher}
+            sleep={d.uploadSleep}
+          />
+          <HFImportDialog
+            serverId={server.id}
+            status={status}
+            open={d.hfOpen}
+            onClose={() => d.close('hf')}
+            onDone={d.onReload}
+            t={t}
+            api={api}
+            sleep={d.hfSleep}
+          />
+        </>
+      )}
+      {copying && (
+        <CopyPackageDialog
+          serverId={server.id}
+          pkg={copying}
+          dependencies={packages.filter((x) => copying.dependencies.includes(x.id))}
+          open
+          onClose={() => d.close('copy')}
+          onDone={d.onReload}
+          t={t}
+          api={api}
+        />
+      )}
+      {comparing && (
+        <StorageCompareDialog
+          serverId={server.id}
+          packages={comparing}
+          candidates={packages}
+          canExtract={d.canExtract}
+          versions={status?.versions ?? false}
+          open
+          onClose={() => d.close('compare')}
+          onDone={d.onCompared}
+          t={t}
+          api={api}
+        />
+      )}
+      {editingDeps && (
+        <StorageDependenciesDialog
+          serverId={server.id}
+          pkg={editingDeps}
+          candidates={dependencyCandidates(editingDeps, packages)}
+          knownNames={Object.fromEntries(packages.map((x) => [x.id, sharedPackageLabel(x)]))}
+          open
+          onClose={() => d.close('deps')}
+          onSaved={d.onReload}
+          t={t}
+          api={api}
+        />
+      )}
+      <ConfirmDialog
+        open={deleting !== null}
+        title={t.storageDeleteConfirmTitle}
+        body={`${deleting?.name ?? ''}: ${t.storageDeleteConfirmBody}`}
+        confirmLabel={t.storageDeletePackage}
+        cancelLabel={t.storageDeleteCancel}
+        onConfirm={d.onConfirmDelete}
+        onCancel={() => d.close('delete')}
+      />
+    </>
+  );
+}
+
+export function StorageCatalogSection({
+  t,
+  api,
+  server,
+  uploadFetcher,
+  uploadSleep,
+  hfSleep,
+  pollSleep,
+}: StorageCatalogSectionProps) {
+  const { catalog, error, setError, load } = useCatalog(api, server.id, t);
+  const expanded = useIdList();
+  const selected = useIdList();
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [hfOpen, setHfOpen] = useState(false);
+  const [deleting, setDeleting] = useState<StoragePackage | null>(null);
+  const [copying, setCopying] = useState<StoragePackage | null>(null);
+  const [editingDeps, setEditingDeps] = useState<StoragePackage | null>(null);
+  const [comparing, setComparing] = useState<StoragePackage[] | null>(null);
+
+  const status = catalog?.status;
+  const canManage = catalog?.can_manage ?? false;
+  const packages = catalog?.packages ?? [];
+  useCatalogPoll(
+    packages.some((p) => p.state === 'ingesting' || p.state === 'deleting'),
+    pollSleep,
+    load,
+  );
+
+  // Runs an action on the server, then reloads; a refusal shows inline.
+  const act = async (run: () => Promise<unknown>) => {
+    try {
+      await run();
+      await load();
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    }
+  };
+  const confirmDelete = () => {
+    const pkg = deleting;
+    setDeleting(null);
+    if (pkg) void act(() => api.deleteStoragePackage(server.id, pkg.id));
+  };
+  const extractSuggestion = (p: StoragePackage, sharedId: string, files: string[]) =>
+    act(() =>
+      api.extractToSharedPackage(server.id, {
+        package_ids: [p.id],
+        files,
+        existing_shared_id: sharedId,
+      }),
+    );
+
+  // Extract and the suggestions need the manage right and an agent that holds
+  // shared packages (it declares the content store with them; the server's
+  // refusal covers a gateway that withdrew it).
+  const canEditDeps = canManage && !!status?.shared_packages;
+  const picked = packages.filter((p) => selected.ids.includes(p.id));
+  const sorted = [...packages].sort(comparePackages);
+  const binaries = sorted.filter((p) => p.kind === 'binary');
+  const models = sorted.filter((p) => p.kind === 'model');
+  const missing = missingParts(status, t);
+
+  const row = (p: StoragePackage, withBinary: boolean) => (
+    <PackageRow
+      key={p.id}
+      p={p}
+      all={packages}
+      withBinary={withBinary}
+      open={expanded.ids.includes(p.id)}
+      selected={selected.ids.includes(p.id)}
+      canManage={canManage}
+      canExtract={canEditDeps}
+      canEditDeps={canEditDeps}
+      onToggleFiles={() => expanded.toggle(p.id)}
+      onSelect={() => selected.toggle(p.id)}
+      onUseSuggestion={(pk, id, files) => void extractSuggestion(pk, id, files)}
+      onCopy={setCopying}
+      onDeps={setEditingDeps}
+      onDelete={setDeleting}
+      t={t}
+    />
+  );
+
+  const closers = {
+    upload: () => setUploadOpen(false),
+    hf: () => setHfOpen(false),
+    copy: () => setCopying(null),
+    deps: () => setEditingDeps(null),
+    compare: () => setComparing(null),
+    delete: () => setDeleting(null),
+  };
 
   return (
     <>
@@ -465,36 +755,17 @@ export function StorageCatalogSection({
         titleId="storage-catalog-heading"
         title={`${t.storageCatalogTitle}: ${server.name}`}
         actions={
-          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-            {canManage && status && (
-              <Chip
-                size="small"
-                label={status.hf_token_configured ? t.storageHFTokenYes : t.storageHFTokenNo}
-              />
-            )}
-            {packages.length > 1 && (
-              <Button
-                size="small"
-                disabled={!comparable(picked)}
-                onClick={() => setComparing(picked)}
-              >
-                {t.storageCompareAction}
-              </Button>
-            )}
-            <Button size="small" onClick={() => void load()}>
-              {t.storageCatalogRefresh}
-            </Button>
-            {canManage && (
-              <>
-                <Button variant="contained" size="small" onClick={() => setUploadOpen(true)}>
-                  {t.storageUploadAction}
-                </Button>
-                <Button variant="outlined" size="small" onClick={() => setHfOpen(true)}>
-                  {t.storageImportHFAction}
-                </Button>
-              </>
-            )}
-          </Stack>
+          <CatalogToolbar
+            status={status}
+            canManage={canManage}
+            showCompare={packages.length > 1}
+            canCompare={comparable(picked)}
+            onCompare={() => setComparing(picked)}
+            onRefresh={() => void load()}
+            onUpload={() => setUploadOpen(true)}
+            onHF={() => setHfOpen(true)}
+            t={t}
+          />
         }
       >
         {error && <Alert severity="error">{error}</Alert>}
@@ -512,109 +783,49 @@ export function StorageCatalogSection({
           <Typography variant="body2">{t.storageCatalogEmpty}</Typography>
         )}
         {binaries.length > 0 && (
-          <Box sx={{ mb: 2 }}>
-            <Typography component="h3" variant="subtitle1">
-              {t.storageCatalogBinaries}
-            </Typography>
-            <Table size="small" aria-label={t.storageCatalogBinaries}>
-              {head(true)}
-              <TableBody>{binaries.map((p) => row(p, true))}</TableBody>
-            </Table>
-          </Box>
+          <CatalogTable
+            title={t.storageCatalogBinaries}
+            withBinary
+            rows={binaries.map((p) => row(p, true))}
+            t={t}
+          />
         )}
-        {categories.map((c) => {
+        {modelCategories(models).map((c) => {
           const key = STORAGE_CATEGORY_LABEL[c as keyof typeof STORAGE_CATEGORY_LABEL];
-          const title = key ? t[key] : c;
           return (
-            <Box key={c} sx={{ mb: 2 }}>
-              <Typography component="h3" variant="subtitle1">
-                {`${t.storageCatalogModels}: ${title}`}
-              </Typography>
-              <Table size="small" aria-label={`${t.storageCatalogModels}: ${title}`}>
-                {head(false)}
-                <TableBody>
-                  {models.filter((m) => m.category === c).map((p) => row(p, false))}
-                </TableBody>
-              </Table>
-            </Box>
+            <CatalogTable
+              key={c}
+              title={`${t.storageCatalogModels}: ${key ? t[key] : c}`}
+              withBinary={false}
+              rows={models.filter((m) => m.category === c).map((p) => row(p, false))}
+              t={t}
+            />
           );
         })}
       </Panel>
-      {status && (
-        <>
-          <StorageUploadDialog
-            serverId={server.id}
-            status={status}
-            open={uploadOpen}
-            onClose={() => setUploadOpen(false)}
-            onDone={() => void load()}
-            t={t}
-            api={api}
-            fetcher={uploadFetcher}
-            sleep={uploadSleep}
-          />
-          <HFImportDialog
-            serverId={server.id}
-            status={status}
-            open={hfOpen}
-            onClose={() => setHfOpen(false)}
-            onDone={() => void load()}
-            t={t}
-            api={api}
-            sleep={hfSleep}
-          />
-        </>
-      )}
-      {copying && (
-        <CopyPackageDialog
-          serverId={server.id}
-          pkg={copying}
-          dependencies={packages.filter((x) => copying.dependencies.includes(x.id))}
-          open
-          onClose={() => setCopying(null)}
-          onDone={() => void load()}
-          t={t}
-          api={api}
-        />
-      )}
-      {comparing && (
-        <StorageCompareDialog
-          serverId={server.id}
-          packages={comparing}
-          candidates={packages}
-          canExtract={canExtract}
-          versions={status?.versions ?? false}
-          open
-          onClose={() => setComparing(null)}
-          onDone={() => {
-            setSelected([]);
-            void load();
-          }}
-          t={t}
-          api={api}
-        />
-      )}
-      {editingDeps && (
-        <StorageDependenciesDialog
-          serverId={server.id}
-          pkg={editingDeps}
-          candidates={dependencyCandidates(editingDeps, packages)}
-          knownNames={Object.fromEntries(packages.map((x) => [x.id, sharedPackageLabel(x)]))}
-          open
-          onClose={() => setEditingDeps(null)}
-          onSaved={() => void load()}
-          t={t}
-          api={api}
-        />
-      )}
-      <ConfirmDialog
-        open={deleting !== null}
-        title={t.storageDeleteConfirmTitle}
-        body={`${deleting?.name ?? ''}: ${t.storageDeleteConfirmBody}`}
-        confirmLabel={t.storageDeletePackage}
-        cancelLabel={t.storageDeleteCancel}
-        onConfirm={() => void confirmDelete()}
-        onCancel={() => setDeleting(null)}
+      <CatalogDialogs
+        server={server}
+        api={api}
+        status={status}
+        packages={packages}
+        canExtract={canEditDeps}
+        uploadOpen={uploadOpen}
+        hfOpen={hfOpen}
+        copying={copying}
+        editingDeps={editingDeps}
+        comparing={comparing}
+        deleting={deleting}
+        close={(what) => closers[what]()}
+        onReload={() => void load()}
+        onCompared={() => {
+          selected.setIds([]);
+          void load();
+        }}
+        onConfirmDelete={confirmDelete}
+        uploadFetcher={uploadFetcher}
+        uploadSleep={uploadSleep}
+        hfSleep={hfSleep}
+        t={t}
       />
     </>
   );

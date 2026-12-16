@@ -169,7 +169,7 @@ function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
           ))}
         </TextField>
       )}
-      {(kind === 'binary' || versions) && (
+      {versions && (
         <TextField
           size="small"
           required={kind === 'binary'}
@@ -207,8 +207,134 @@ function NewTargetForm({ value, onChange, kind, versions, t }: NewForm) {
   );
 }
 
-function newTargetValid(n: NewSharedPackage, kind: string): boolean {
-  return n.name.trim() !== '' && (kind !== 'binary' || n.version.trim() !== '');
+// The result of the comparison: nothing in common, or the common files.
+function CommonSection({
+  common,
+  ...rest
+}: Readonly<{
+  common: StorageCommonFile[] | null;
+  firstId: string;
+  selectable: boolean;
+  chosen: string[];
+  onToggle: (sha: string) => void;
+  t: Translation;
+}>) {
+  if (!common) return null;
+  if (common.length === 0) {
+    return <Typography variant="body2">{rest.t.storageCompareNoCommon}</Typography>;
+  }
+  return (
+    <>
+      <Typography variant="subtitle2">{rest.t.storageCompareCommon}</Typography>
+      <CommonFiles common={common} {...rest} />
+    </>
+  );
+}
+
+// The name is required; a binary also names a version when the agent keeps one.
+function newTargetValid(n: NewSharedPackage, kind: string, versions: boolean): boolean {
+  const needsVersion = kind === 'binary' && versions;
+  return n.name.trim() !== '' && (!needsVersion || n.version.trim() !== '');
+}
+
+// The request body: the chosen existing shared package, or the new one (an
+// agent without versions keeps no version, variant or platform).
+function buildExtractBody(
+  packages: StoragePackage[],
+  files: string[],
+  target: string,
+  fresh: NewSharedPackage,
+  versions: boolean,
+): ExtractRequest {
+  const body: ExtractRequest = { package_ids: packages.map((p) => p.id), files };
+  if (target !== NEW_TARGET) return { ...body, existing_shared_id: target };
+  const bare = { ...fresh, version: '', variant: '', platform: '' };
+  return { ...body, new: versions ? fresh : bare };
+}
+
+// Compares the packages on every opening; chosen are the files ticked for an
+// extract (all of them at first).
+function useCompare(
+  open: boolean,
+  api: StorageCompareDialogProps['api'],
+  serverId: string,
+  ids: string,
+  t: Translation,
+) {
+  const [common, setCommon] = useState<StorageCommonFile[] | null>(null);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setCommon(null);
+    setError('');
+    api.compareStoragePackages(serverId, ids.split('\n')).then(
+      (res) => {
+        if (cancelled) return;
+        setCommon(res.common);
+        setChosen(res.common.map((c) => c.sha256));
+      },
+      (err) => {
+        if (!cancelled) setError(formatPortalError(err, t));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [open, api, serverId, ids, t]);
+  const toggle = (sha: string) =>
+    setChosen((prev) => (prev.includes(sha) ? prev.filter((x) => x !== sha) : [...prev, sha]));
+  return { common, chosen, error, toggle };
+}
+
+// The extract target: an existing shared package that holds the files, or a new one.
+function ExtractTargetPicker({
+  existing,
+  effective,
+  onTarget,
+  fresh,
+  onFresh,
+  kind,
+  versions,
+  t,
+}: Readonly<{
+  existing: StoragePackage[];
+  effective: string;
+  onTarget: (id: string) => void;
+  fresh: NewSharedPackage;
+  onFresh: (v: NewSharedPackage) => void;
+  kind: string;
+  versions: boolean;
+  t: Translation;
+}>) {
+  return (
+    <>
+      <Typography variant="subtitle2">{t.storageExtractTarget}</Typography>
+      <Typography variant="body2">{t.storageExtractIntro}</Typography>
+      <RadioGroup value={effective} onChange={(e) => onTarget(e.target.value)}>
+        {existing.map((c) => (
+          <FormControlLabel
+            key={c.id}
+            value={c.id}
+            control={<Radio size="small" />}
+            label={sharedPackageLabel(c)}
+          />
+        ))}
+        <FormControlLabel
+          value={NEW_TARGET}
+          control={<Radio size="small" />}
+          label={t.storageExtractTargetNew}
+        />
+      </RadioGroup>
+      {existing.length === 0 && (
+        <Typography variant="caption">{t.storageExtractNoExisting}</Typography>
+      )}
+      {effective === NEW_TARGET && (
+        <NewTargetForm value={fresh} onChange={onFresh} kind={kind} versions={versions} t={t} />
+      )}
+    </>
+  );
 }
 
 export function StorageCompareDialog({
@@ -224,73 +350,49 @@ export function StorageCompareDialog({
   api,
 }: StorageCompareDialogProps) {
   const kind = packages[0]?.kind ?? '';
-  const [common, setCommon] = useState<StorageCommonFile[] | null>(null);
-  const [chosen, setChosen] = useState<string[]>([]);
+  const ids = packages.map((p) => p.id).join('\n');
+  const { common, chosen, error: compareError, toggle } = useCompare(open, api, serverId, ids, t);
   const [target, setTarget] = useState(NEW_TARGET);
   const [fresh, setFresh] = useState<NewSharedPackage>({
     name: '',
     version: '',
     variant: '',
     platform: '',
-    category: kind === 'model' ? (packages[0]?.category ?? '') : '',
+    category: packages[0]?.category ?? '',
   });
-  const [error, setError] = useState('');
+  const [submitError, setSubmitError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Every opening compares the packages afresh.
-  const ids = packages.map((p) => p.id).join('\n');
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    setCommon(null);
-    setError('');
+    setSubmitError('');
     setBusy(false);
-    api.compareStoragePackages(serverId, ids.split('\n')).then(
-      (res) => {
-        if (cancelled) return;
-        setCommon(res.common);
-        setChosen(res.common.map((c) => c.sha256));
-      },
-      (err) => {
-        if (!cancelled) setError(formatPortalError(err, t));
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [open, api, serverId, ids, t]);
-
-  const toggle = (sha: string) =>
-    setChosen((prev) => (prev.includes(sha) ? prev.filter((x) => x !== sha) : [...prev, sha]));
+  }, [open]);
 
   const files = (common ?? []).map((c) => c.sha256).filter((s) => chosen.includes(s));
   const existing = canExtract ? existingTargets(packages, candidates, files) : [];
   const effective = existing.some((c) => c.id === target) ? target : NEW_TARGET;
-  const canStart =
-    canExtract &&
-    !busy &&
-    files.length > 0 &&
-    (effective !== NEW_TARGET || newTargetValid(fresh, kind));
+  const showExtract = canExtract && !!common?.length;
+  const newOk = effective !== NEW_TARGET || newTargetValid(fresh, kind, versions);
+  const canStart = showExtract && !busy && files.length > 0 && newOk;
 
   const start = async () => {
-    const body: ExtractRequest = { package_ids: packages.map((p) => p.id), files };
-    if (effective === NEW_TARGET) {
-      body.new = versions ? fresh : { ...fresh, version: '', variant: '', platform: '' };
-    } else {
-      body.existing_shared_id = effective;
-    }
-    setError('');
+    setSubmitError('');
     setBusy(true);
     try {
-      await api.extractToSharedPackage(serverId, body);
+      await api.extractToSharedPackage(
+        serverId,
+        buildExtractBody(packages, files, effective, fresh, versions),
+      );
       onDone();
       onClose();
     } catch (err) {
-      setError(formatPortalError(err, t));
+      setSubmitError(formatPortalError(err, t));
       setBusy(false);
     }
   };
 
+  const error = compareError || submitError;
   return (
     <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="md">
       <DialogTitle>
@@ -299,54 +401,25 @@ export function StorageCompareDialog({
       <DialogContent>
         <Stack spacing={1.5} sx={{ mt: 1 }}>
           {error && <Alert severity="error">{error}</Alert>}
-          {common?.length === 0 && (
-            <Typography variant="body2">{t.storageCompareNoCommon}</Typography>
-          )}
-          {common && common.length > 0 && (
-            <>
-              <Typography variant="subtitle2">{t.storageCompareCommon}</Typography>
-              <CommonFiles
-                common={common}
-                firstId={packages[0]?.id ?? ''}
-                selectable={canExtract}
-                chosen={chosen}
-                onToggle={toggle}
-                t={t}
-              />
-            </>
-          )}
-          {canExtract && common && common.length > 0 && (
-            <>
-              <Typography variant="subtitle2">{t.storageExtractTarget}</Typography>
-              <Typography variant="body2">{t.storageExtractIntro}</Typography>
-              <RadioGroup value={effective} onChange={(e) => setTarget(e.target.value)}>
-                {existing.map((c) => (
-                  <FormControlLabel
-                    key={c.id}
-                    value={c.id}
-                    control={<Radio size="small" />}
-                    label={sharedPackageLabel(c)}
-                  />
-                ))}
-                <FormControlLabel
-                  value={NEW_TARGET}
-                  control={<Radio size="small" />}
-                  label={t.storageExtractTargetNew}
-                />
-              </RadioGroup>
-              {existing.length === 0 && (
-                <Typography variant="caption">{t.storageExtractNoExisting}</Typography>
-              )}
-              {effective === NEW_TARGET && (
-                <NewTargetForm
-                  value={fresh}
-                  onChange={setFresh}
-                  kind={kind}
-                  versions={versions}
-                  t={t}
-                />
-              )}
-            </>
+          <CommonSection
+            common={common}
+            firstId={packages[0]?.id ?? ''}
+            selectable={canExtract}
+            chosen={chosen}
+            onToggle={toggle}
+            t={t}
+          />
+          {showExtract && (
+            <ExtractTargetPicker
+              existing={existing}
+              effective={effective}
+              onTarget={setTarget}
+              fresh={fresh}
+              onFresh={setFresh}
+              kind={kind}
+              versions={versions}
+              t={t}
+            />
           )}
         </Stack>
       </DialogContent>

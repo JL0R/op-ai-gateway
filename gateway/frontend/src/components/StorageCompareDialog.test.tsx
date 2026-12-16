@@ -228,4 +228,26 @@ describe('StorageCompareDialog', () => {
       }),
     );
   });
+
+  it('asks for no version of a new binary shared package on an agent without versions', async () => {
+    const bins = [
+      pkg({ id: 'p1', kind: 'binary', category: '' }),
+      pkg({ id: 'p2', kind: 'binary', category: '' }),
+    ];
+    const { api } = renderIt({ packages: bins, versions: false });
+    await screen.findByText('mmproj.gguf');
+    expect(screen.queryByLabelText(new RegExp(`^${t.storageUploadVersion}`))).toBeNull();
+    expect(screen.queryByLabelText(t.storageUploadVariant)).toBeNull();
+    fireEvent.change(screen.getByLabelText(new RegExp(`^${t.storageUploadName}`)), {
+      target: { value: 'libs' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.storageExtractStart }));
+    await waitFor(() =>
+      expect(api.extractToSharedPackage).toHaveBeenCalledWith('srv_1', {
+        package_ids: ['p1', 'p2'],
+        files: [A, B],
+        new: { name: 'libs', version: '', variant: '', platform: '', category: '' },
+      }),
+    );
+  });
 });
