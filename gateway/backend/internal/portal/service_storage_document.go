@@ -1060,6 +1060,11 @@ type storageOutcome struct {
 	// they are written with the job's outcome (FinishStorageCopyJob).
 	ScriptLog      string
 	SnapshotDigest string
+	// gatewaySide marks an outcome the gateway decided itself (the sweeper)
+	// rather than one an agent reported: a running
+	// copy failed this way may still finish on its agent
+	// (noteRetentionOutcome).
+	gatewaySide bool
 }
 
 func (o storageOutcome) resultJSON() string {
@@ -1210,7 +1215,7 @@ func (s *Service) ingestFinishedJobReport(ctx context.Context, serverID string, 
 	if job.Kind == routing.StorageJobCopy && job.TargetServerID == serverID && jr.Phase == transferPhaseDone {
 		// A copy cancelled or failed by the gateway that the target finished
 		// anyway: its inventory may not show the package yet.
-		s.noteInstalledCopy(job.TargetServerID, job.ID, job.PackageID)
+		s.noteInstalledCopy(job, false)
 	}
 	if lateIngestDone(job, serverID, jr) {
 		return s.removeLateIngest(ctx, job)
@@ -1323,6 +1328,7 @@ func (s *Service) SweepStorageJobs(ctx context.Context, now time.Time, lastRepor
 			running[job.ID] = struct{}{}
 		}
 		if out, ok := s.sweepVerdict(ctx, job, now, lastReport, gone); ok {
+			out.gatewaySide = true
 			if err := s.dispatchStorageOutcome(ctx, job, out); err != nil {
 				slog.Error("storage sweep: failing job failed", "job_id", job.ID, "err", err)
 			}

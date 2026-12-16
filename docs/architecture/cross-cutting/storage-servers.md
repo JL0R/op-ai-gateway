@@ -1320,17 +1320,26 @@ keep it); a shared package needs more (below).
   an unchanged one every `system_report_interval`, 30 minutes by default), and every copy onto it
   reported `done` must be settled by a stored inventory: one that holds the copy (its rows'
   `install_job_id` is the copy job's id, so an inventory that arrived before the done report
-  settles it at once), one with a row of the copied package (an explicit copy of a shared package
-  an earlier copy installed reports `done` with the earlier record, so no row carries its job id;
-  the package is installed either way), or one stored more than 5 seconds after the done report
-  that does not (the package was removed again; the grace covers an inventory sampled just before
-  the install). Until then the done report may have run ahead of the inventory that shows the
-  package. A run reads a server's report time and its unsettled copies before its rows, so rows
-  older than the report time a copy is judged by never settle it; storing an inventory drops the
-  copies its time settles, and a copy older than twice the age limit is dropped when the next copy
-  is noted (an inventory that old is stale and blocks by itself). A failed or
-  cancelled copy installed nothing (the agent undid it) and never blocks; one the agent finishes
-  after the gateway gave up on it reports `done` late and counts like any done copy. While any
+  settles it at once), one stored after the done report with a row of the copied package on the
+  copy's install target (an explicit copy of a shared package an earlier copy installed reports
+  `done` with the earlier record, so no row carries its job id; a row stored before the done report
+  may show a package removed since, and a native row says nothing about a copy into a WSL distro),
+  or one stored more than 5 seconds after the done report that does not (the package was removed
+  again; the grace covers an inventory sampled just before the install). Until then the done
+  report may have run ahead of the inventory that shows the package. A run reads a server's report
+  time and its unsettled copies before its rows, so rows older than the report time a copy is
+  judged by never settle it; storing an inventory drops the copies its time settles, and a copy
+  older than twice the age limit is dropped when the next copy is noted (an inventory that old is
+  stale and blocks by itself). The ingest stores one server's inventories one at a time and drops a
+  report taken before the newest stored one ([§19](#19-installed-packages-and-their-deletion)), so
+  older rows never sit behind a newer report time. A failed or cancelled copy the agent reports
+  installed nothing (the agent undid it) and never blocks. A running copy the gateway gives up on
+  itself (the sweeper fails it, for instance after 10 minutes of agent silence, or an operator
+  cancels it) may still finish on its agent: its package counts as installed, without blocking the
+  rest of the target, until an inventory stored more than 5 seconds after the gateway gave up
+  settles it like a done copy (one that holds it keeps the package installed through its row; one
+  without it ends the protection). If the agent finishes it, its late `done` turns it into a done
+  copy. While any
   such server's inventory is unknown (not reported since the gateway started, or the agent's
   declaration is not known yet), unsupported or stale, the server counts as having every package
   installed: nothing is deleted, and the source shows `state` `retention_blocked` with `error`
@@ -1356,9 +1365,12 @@ keep it); a shared package needs more (below).
   goes on. A copy reported `done` after the run read the inventories stops the run's remaining
   deletes (the copied package may be among them, and the copy is noted before its job leaves the
   active set, so it is either still busy at the re-check or seen here); the next pass runs it again.
-  A store error fails the run, which the next pass repeats. A change of the source while its run is
-  in flight keeps the source due: the run, working from the old row, does not write its mark over
-  the change.
+  A store error fails the run, which the next pass repeats. A change of a source after the pass
+  read the server's sources keeps that source due: each source has a generation in memory that a
+  change moves on, the pass reads the generations before the sources, and a run writes its mark
+  only if its source's generation is still the one read then (also when the change lands while
+  another source of the server is retained). The inventory marks of AI servers that no longer exist
+  are dropped by the pass.
 - **Source state precedence.** The source's `state` is shared with the scheduled check: a failed
   check (`rate_limited` or `error`) and a failing download (`error` with its code) come first and
   are never replaced by retention; `retention_blocked` is set only on a source without another
@@ -2328,7 +2340,11 @@ safe name, a 64-hex digest, a variant that is empty or a safe segment other than
 without a category and with a version, a model with a valid category and a version under a
 variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-144-migrations)) wholesale. The
+([migration 129](../reference/data-model.md#4-migration-history-144-migrations)) wholesale. One
+server's inventory writes run one at a time (replace, then note the report time for retention,
+[§11.1](#111-github-releases)), and a sample taken before the newest inventory this process stored
+for the server (an HTTP sample racing a WebSocket frame, or the old connection during a
+reconnect) is dropped rather than stored behind it. The
 list is driven by the agent's ledger, never by jobs: a package whose copy job ended `cancelled`
 or was swept while the target still finished it is listed and deletable like any other. A
 finished delete does not edit the rows; the next sample drops the package.
@@ -2888,7 +2904,7 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | Gateway restart | Live progress resumes with the next report; the sweeper measures silence from the process start; documents of servers with an underivable running copy are held instead of omitting it ([§8](#8-the-transfer-document-and-reports), [§16.3](#163-network-path-and-transport)) |
 | Gateway restart and GitHub retention | The retention marks and the inventory times are memory only: every `auto` source is retained at the first pass, and nothing is deleted until every copy target has reported its installed packages to this process; meanwhile the source shows `retention_blocked` ([§11.1](#111-github-releases)) |
 | Gateway restart with scheduled GitHub checks outstanding | The outstanding list requests are gone; a due source asks again on the scheduler's next pass. `last_checked_at` is persisted, so sources checked recently are not asked again; a source whose last check failed is checked once at once ([§11.1](#111-github-releases)) |
-| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages, a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
+| Agent silent for 10 minutes | The gateway fails the running job (`job.agent_silent`); a done report arriving later for an upload or import starts a removal ([§12](#12-ingest-jobs-progress-and-history)), a late copy is listed among the installed packages (GitHub retention keeps a failed running copy's package until an inventory settles it, [§11.1](#111-github-releases)), a late extract result that matches the job settles the catalog ([§7.2](#72-compare-and-extract)) |
 | Corrupt or unreadable install ledger | Empty: nothing permitted or deletable through it, logged once, moved aside, never rebuilt from the disk ([§17](#17-the-install-ledger)) |
 | A file of an installed package changes | The next start refuses (`file changed`); the inventory lists the binary as not allowed |
 | A start while the package is being deleted | Refused as not installed ([§19](#19-installed-packages-and-their-deletion)) |

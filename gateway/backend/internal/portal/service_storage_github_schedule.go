@@ -109,6 +109,7 @@ func (s *Service) RunGitHubSourceChecks(ctx context.Context, now time.Time) erro
 	if err := s.pruneGitHubCheckMarks(ctx, servers); err != nil {
 		errs = append(errs, err)
 	}
+	s.pruneInstalledMarks(servers)
 	for _, srv := range servers {
 		if err := s.checkServerGitHubSources(ctx, srv, now.UTC()); err != nil {
 			errs = append(errs, fmt.Errorf("storage server %s: %w", srv.ID, err))
@@ -126,12 +127,16 @@ func (s *Service) checkServerGitHubSources(ctx context.Context, srv routing.AISe
 	if st := s.storageStatus(ctx, srv); !st.Effective || !st.BinariesDir {
 		return nil
 	}
+	// The retention generations are read before the rows: a source changed
+	// after they were read is not marked by a run that may have read it
+	// before the change.
+	gens := s.githubRetentionGens()
 	sources, err := s.routes.GitHubSources(ctx, srv.ID)
 	if err != nil {
 		return err
 	}
 	s.askGitHubSourceChecks(srv.ID, sources, now)
-	return s.retainGitHubSources(ctx, srv.ID, sources, now)
+	return s.retainGitHubSources(ctx, srv.ID, sources, gens, now)
 }
 
 // askGitHubSourceChecks adds a list request for each of sources that is due

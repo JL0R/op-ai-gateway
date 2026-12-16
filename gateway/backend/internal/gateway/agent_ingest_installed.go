@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -230,7 +231,10 @@ func absoluteReportedPath(p, target string) bool {
 // the stored inventory, an empty array records "none installed". Best-effort: a
 // store failure or an oversized list is logged and never rejects the sample.
 // A stored inventory is noted with the portal (its time decides whether the
-// retention of GitHub sources may trust it).
+// retention of GitHub sources may trust it). The replace and the note run
+// under the server's installedWrite lock, and a report taken before the newest
+// stored one is dropped: otherwise older rows could land behind a newer report
+// time and retention would trust an inventory that misses a package.
 func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string, reported *[]agentInstalledPackage, now time.Time) {
 	if reported == nil || s.Routes == nil {
 		return
@@ -240,13 +244,43 @@ func (s *Server) writeBackInstalledPackages(ctx context.Context, serverID string
 		slog.Debug("agent telemetry: oversized installed packages list ignored", "server_id", serverID)
 		return
 	}
+	w := s.lockInstalledWrite(serverID)
+	defer w.mu.Unlock()
+	if now.Before(w.at) {
+		slog.Debug("agent telemetry: installed packages older than the stored inventory ignored", "server_id", serverID)
+		return
+	}
 	if err := s.Routes.ReplaceInstalledPackages(ctx, serverID, rows); err != nil {
 		slog.Warn("agent installed packages write failed", "server_id", serverID, "err", err)
 		return
 	}
+	w.at = now
 	// The retention of GitHub sources trusts only an inventory it knows to
 	// be fresh.
 	if s.Portal != nil {
 		s.Portal.NoteInstalledPackagesReported(serverID, now)
 	}
+}
+
+// installedWrite is one AI server's inventory write lock and the report time
+// of its newest stored inventory (zero before the first in this process).
+type installedWrite struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+// lockInstalledWrite returns serverID's installedWrite, locked.
+func (s *Server) lockInstalledWrite(serverID string) *installedWrite {
+	s.installedWritesMu.Lock()
+	if s.installedWrites == nil {
+		s.installedWrites = map[string]*installedWrite{}
+	}
+	w := s.installedWrites[serverID]
+	if w == nil {
+		w = &installedWrite{}
+		s.installedWrites[serverID] = w
+	}
+	s.installedWritesMu.Unlock()
+	w.mu.Lock()
+	return w
 }

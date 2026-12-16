@@ -306,7 +306,7 @@ func TestRetentionBlockedByUnknownInventory(t *testing.T) {
 	// copy yet: the package may be installed without the inventory saying
 	// so.
 	f.e.svc.NoteInstalledPackagesReported(f.ai.ID, later)
-	f.e.svc.noteInstalledCopy(f.ai.ID, "sjb_pending", "pkg_pending")
+	f.e.svc.noteInstalledCopy(routing.StorageJob{ID: "sjb_pending", Kind: routing.StorageJobCopy, TargetServerID: f.ai.ID, PackageID: "pkg_pending"}, false)
 	wantBlocked("copy after the report")
 
 	// A check error is never hidden by retention_blocked.
@@ -806,14 +806,14 @@ func TestRetentionSourceChangedDuringRun(t *testing.T) {
 		}
 	}
 	now := f.e.now
-	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{src}, now); err != nil {
+	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{src}, f.e.svc.githubRetentionGens(), now); err != nil {
 		t.Fatal(err)
 	}
 	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
 	if !f.e.svc.githubRetentionDue(f.sourceNow(t, src.ID), false, now) {
 		t.Fatal("the run overwrote the forget of a source changed while it ran")
 	}
-	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{f.sourceNow(t, src.ID)}, now); err != nil {
+	if err := f.e.svc.retainGitHubSources(f.e.ctx, f.st.ID, []routing.GitHubSource{f.sourceNow(t, src.ID)}, f.e.svc.githubRetentionGens(), now); err != nil {
 		t.Fatal(err)
 	}
 	f.wantStates(t, routing.StoragePackageDeleting, "c1")
@@ -880,4 +880,166 @@ func TestRetentionCopyOfInstalledPackageSettles(t *testing.T) {
 	}
 	f.wantStates(t, routing.StoragePackageReady, "c1", "c3")
 	f.wantStates(t, routing.StoragePackageDeleting, "c2")
+}
+
+// TestRetentionStaleRowDoesNotSettleCopy pins that a row of the copied
+// package stored before the copy's done report does not settle it: the
+// package may have been removed since, and the removal inventory, sampled
+// before the new copy installed it, may still arrive within the grace.
+func TestRetentionStaleRowDoesNotSettleCopy(t *testing.T) {
+	f, src := newRetentionFixture(t, 1)
+	f.cuda(t, "c1", 1)
+	f.cuda(t, "c2", 2)
+	f.cuda(t, "c3", 3)
+	// The stored inventory still shows c1 from an earlier copy.
+	f.installedJobs(t, f.ai.ID, f.e.now, "sjb_first", "c1")
+	f.runningCopy(t, "sjb_again", "c1")
+	done := f.e.now.Add(time.Second)
+	f.e.svc.clock = func() time.Time { return done }
+	f.reportCopy(t, "sjb_again", transferPhaseDone)
+	f.retain(t, src.ID)
+	if st := f.sourceNow(t, src.ID); st.State != githubSourceRetentionBlocked {
+		t.Fatalf("source = %q: a row stored before the done report settled the copy", st.State)
+	}
+	// The removal of the earlier c1, sampled before the new copy installed
+	// it, arrives within the grace.
+	f.installedJobs(t, f.ai.ID, done.Add(time.Second))
+	f.retain(t, src.ID)
+	if _, ok := f.deleteJobs(t)["c1"]; ok {
+		t.Fatal("retention deleted the package the new copy installed")
+	}
+	f.wantStates(t, routing.StoragePackageReady, "c1", "c2")
+}
+
+// TestSettledCopiesMatchesPackageOnSameTarget pins that the package rule
+// holds only for a row of the copy's install target stored after it.
+func TestSettledCopiesMatchesPackageOnSameTarget(t *testing.T) {
+	done := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	mark := func(reported time.Time, target string) installedMark {
+		return installedMark{reportedAt: reported, copies: map[string]installedCopy{
+			"sjb_again": {doneAt: done, packageID: "c1", target: routing.StorageJobInstallTarget(target)},
+		}}
+	}
+	row := func(target string) []routing.InstalledPackage {
+		return []routing.InstalledPackage{{InstallJobID: "sjb_first", PackageID: "c1", Target: target}}
+	}
+	for _, tc := range []struct {
+		name                  string
+		reported              time.Time
+		copyTarget, rowTarget string
+		wantSettled           bool
+	}{
+		{"same target after the copy", done.Add(time.Second), "", routing.StorageInstallTargetNative, true},
+		{"same WSL target after the copy", done.Add(time.Second), "wsl:Ubuntu", "wsl:Ubuntu", true},
+		{"native row for a WSL copy", done.Add(time.Second), "wsl:Ubuntu", "", false},
+		{"WSL row for a native copy", done.Add(time.Second), "", "wsl:Ubuntu", false},
+		{"row stored with the copy", done, "", "", false},
+	} {
+		settled, pending, _ := settledCopies(mark(tc.reported, tc.copyTarget), row(tc.rowTarget))
+		if got := len(settled) == 1; got != tc.wantSettled || pending == tc.wantSettled {
+			t.Errorf("%s: settled %v pending %v, want settled %v", tc.name, settled, pending, tc.wantSettled)
+		}
+	}
+}
+
+// TestRetentionSourceChangedDuringOtherSourceRun pins that a change of a
+// source while another source of the same server is retained keeps the
+// changed source due: its run in the same pass works from the row read
+// before the change.
+func TestRetentionSourceChangedDuringOtherSourceRun(t *testing.T) {
+	f, _ := newRetentionFixture(t, 3)
+	if _, err := f.e.svc.CreateGitHubSource(f.e.ctx, f.owner, f.st.ID, GitHubSourceRequest{
+		Repo: "other/llama.cpp", Mode: routing.GitHubModeAuto, KeepVersions: 3, Tracked: []routing.GitHubTrack{trackCUDA},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := f.e.routes.GitHubSources(f.e.ctx, f.st.ID)
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("sources = %v, %v", sources, err)
+	}
+	// The hook fires in the first source's run and changes the second.
+	changed := sources[1]
+	h := f.hookRetention()
+	h.beforeActive = func() {
+		if _, err := f.e.svc.UpdateGitHubSource(f.e.ctx, f.owner, f.st.ID, changed.ID, GitHubSourceRequest{
+			Mode: routing.GitHubModeAuto, KeepVersions: 1, Tracked: []routing.GitHubTrack{trackCUDA},
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	now := f.e.now
+	f.runChecks(t, now)
+	if !f.e.svc.githubRetentionDue(f.sourceNow(t, changed.ID), false, now) {
+		t.Fatal("a source changed during another source's run was marked from its old row")
+	}
+	if f.e.svc.githubRetentionDue(f.sourceNow(t, sources[0].ID), false, now) {
+		t.Fatal("the unchanged source is still due right after its run")
+	}
+}
+
+// TestRetentionKeepsPackageOfCancelledCopy pins that a running copy the
+// gateway cancels (an operator) or fails (the sweeper), which its agent may
+// still finish, keeps its package as installed until an inventory stored
+// after the grace settles it; an agent-reported failure does not
+// (TestRetentionFailedCopyDoesNotBlock).
+func TestRetentionKeepsPackageOfCancelledCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		giveUp func(f uploadFixture, t *testing.T) time.Time
+	}{
+		{"operator cancel", func(f uploadFixture, t *testing.T) time.Time {
+			if err := f.e.svc.CancelStorageJob(f.e.ctx, f.owner, "sjb_copy"); err != nil {
+				t.Fatal(err)
+			}
+			return f.e.now
+		}},
+		{"sweeper", func(f uploadFixture, t *testing.T) time.Time {
+			at := f.e.now.Add(StorageJobSilentTimeout + time.Minute)
+			f.e.svc.clock = func() time.Time { return at }
+			f.e.svc.SweepStorageJobs(f.e.ctx, at, nil)
+			return at
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, src := newRetentionFixture(t, 1)
+			f.cuda(t, "c1", 1)
+			f.cuda(t, "c2", 2)
+			f.cuda(t, "c3", 3)
+			f.runningCopy(t, "sjb_copy", "c1")
+			at := tc.giveUp(f, t)
+			if j, err := f.e.routes.StorageJob(f.e.ctx, "sjb_copy"); err != nil || !routing.IsTerminalStorageJobState(j.State) {
+				t.Fatalf("copy after giving up = %+v, %v", j, err)
+			}
+			f.installedJobs(t, f.ai.ID, at)
+			f.retain(t, src.ID)
+			if _, ok := f.deleteJobs(t)["c1"]; ok {
+				t.Fatal("retention deleted the package of a copy its agent may still finish")
+			}
+			f.wantStates(t, routing.StoragePackageReady, "c1", "c3")
+			f.wantStates(t, routing.StoragePackageDeleting, "c2")
+			if st := f.sourceNow(t, src.ID); st.State != "" {
+				t.Fatalf("source = %q: an unsure copy blocked the whole target", st.State)
+			}
+			// An inventory stored after the grace without c1: the agent never
+			// finished it.
+			f.installedJobs(t, f.ai.ID, at.Add(installedCopyReportGrace+time.Second))
+			f.retain(t, src.ID)
+			f.wantStates(t, routing.StoragePackageDeleting, "c1")
+		})
+	}
+}
+
+// TestInstalledMarksPrunedWithServer pins that the installed mark of an AI
+// server that no longer exists is dropped by the scheduler pass.
+func TestInstalledMarksPrunedWithServer(t *testing.T) {
+	f, _ := newRetentionFixture(t, 1)
+	f.e.svc.NoteInstalledPackagesReported("srv_gone", f.e.now)
+	f.runChecks(t, f.e.now)
+	f.e.svc.storage.mu.Lock()
+	_, gone := f.e.svc.storage.installedMarks["srv_gone"]
+	_, kept := f.e.svc.storage.installedMarks[f.ai.ID]
+	f.e.svc.storage.mu.Unlock()
+	if gone || !kept {
+		t.Fatalf("marks after a pass: removed server kept %v, live server kept %v", gone, kept)
+	}
 }

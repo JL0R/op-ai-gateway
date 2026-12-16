@@ -266,6 +266,9 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 		// disk.
 		return ErrStoragePackageBusy
 	}
+	// A running copy may still finish on its agent: retention keeps its
+	// package as installed until an inventory settles it.
+	s.noteCopyGivenUp(job)
 	s.storage.catalogMu.Lock()
 	if err := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", ""); err != nil {
 		s.storage.catalogMu.Unlock()
