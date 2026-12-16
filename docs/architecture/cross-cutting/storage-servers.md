@@ -1148,14 +1148,17 @@ valid package coordinates. A tracked entry must resolve without operator input: 
 `{build}` exactly once, and the pattern with a build in its place must give a `complete` guess (see
 the asset guess below) whose version is that build and whose name, variant, platform and shared flag
 are the entry's; for llama.cpp the asset `llama-b13335-bin-win-cuda-12.4-x64.zip` is tracked as that
-name with `{build}` in place of `b13335`, with `llama`, `cuda-12.4` and `windows-x86_64`. A runtime asset such as `cudart-llama-bin-…` (its name holds no build) and any
-asset of a repository without a parser cannot be tracked; an automatic download attaches the runtime
-as a dependency instead. Anything else is `400 storage.github_source_invalid` naming the field; a
-second source for the same repository is `409 storage.github_source_exists`, an unknown one `404
+name with `{build}` in place of `b13335`, with `llama`, `cuda-12.4` and `windows-x86_64`. A runtime
+asset such as `cudart-llama-bin-…` (its name holds no build) and any asset of a repository without a
+parser cannot be tracked; an automatic download attaches the runtime as a dependency instead.
+Anything else is `400 storage.github_source_invalid` naming the field; a second source for the same
+repository is `409 storage.github_source_exists`, an unknown one `404
 storage.github_source_not_found`, more than 64 sources per server `400 storage.github_source_invalid`.
 Creating a source needs an agent that declares `storage_github` (`409 storage.agent_too_old`
 otherwise); listing, changing and deleting one do not. A source also carries `state`, `error` (a
-code), `available_tag` and `last_checked_at`, which the scheduled check sets (below).
+code), `available_tag` and `last_checked_at`, which the scheduled check sets (below); switching a
+source to `manual` clears `available_tag`, `state` and `error` (a manual source is never checked, so
+they would never change again) and keeps `last_checked_at`.
 
 **The gateway: listings.** `POST .../github/listings {repo}` (manage gate, `storage_github` required,
 the role effective with a binaries directory) answers `201` with `{request_id, state, repo, error_code, rate_limit_reset,
@@ -1224,50 +1227,58 @@ restart. A GitHub import whose agent stops declaring `storage_github` fails with
 **The gateway: scheduled checks (`notify`, `auto`).** A gateway loop runs every minute
 (`RunGitHubSourceChecks`) while the storage module is on. A source is **due** when its mode is
 `notify` or `auto`, it tracks at least one asset, `check_interval_seconds` have passed since its
-`last_checked_at` (never checked: at once) and since a failed check (below), and no list request of its
-own is outstanding; only sources of servers whose agent declares `storage_github`, with the role
-effective and a binaries directory, are checked. A due source gets a list request through the same
-machinery as an operator's listing (the document's `github_lists`, the 10-minute expiry), with two
-limits so operators are never starved: the scheduler fills at most half of a server's 8 pending
-requests (4) and never pushes an answered listing out of the 64-entry cache; when there is no room
-it skips the rest of the server's sources for this pass and asks again on the next, without touching
-their state. An unanswered request that expires is simply asked again. The agent's answer is applied
-when its report arrives; it never stays in the cache.
+`last_checked_at` (never checked: at once) and since this gateway process last finished a check of it
+(whatever the outcome), GitHub's reset time of a rate-limited check has passed, and neither a list
+request of its own is outstanding nor its answer being applied. Only sources of servers whose agent
+declares `storage_github`, with the role effective and a binaries directory, are checked. A due
+source gets a list request through the same machinery as an operator's listing (the document's
+`github_lists`, the 10-minute expiry), with two limits so operators are never starved: the scheduler
+fills at most half of a server's 8 pending requests (4) and never pushes an answered listing out of
+the 64-entry cache; when there is no room it skips the rest of the server's sources for this pass and
+asks again on the next, without touching their state. An unanswered request that expires is simply
+asked again. The agent's answer is applied when its report arrives; it never stays in the cache.
+From the moment the answer is taken until its outcome is written the source counts as being applied,
+so a pass meanwhile (an automatic download can take a while) does not ask GitHub again. The
+in-process check times live in memory only and are dropped with their source (also a source removed
+with its server, at the next pass); after a restart the persisted `last_checked_at` decides, so a
+source whose last check failed is checked once at once.
 
-- **A failed listing** sets `state` to `rate_limited` (for `github.rate_limited`) or `error` (any other
-  `github.*` code), `error` to the code, and creates no job; `last_checked_at` and `available_tag`
-  stay. The source is checked again one interval later, or at GitHub's reset time when that is later.
-  This retry time lives in the gateway's memory: after a restart a failed source is checked once at
-  once.
+- **A failed listing** sets `state` to `rate_limited` (for `github.rate_limited`) or `error` (any
+  other `github.*` code), `error` to the code, and creates no job; `last_checked_at` and
+  `available_tag` stay. The source is checked again one interval later, or at GitHub's reset time
+  when that is later.
 - **A ready listing** is judged per tracked asset: the asset of a release matches when its name is
   the pattern with a non-empty build in place of `{build}` and parses to the entry's coordinates at
   that build. The **newest** release carrying a match (by `published_at`, ties by the larger tag in
   byte order, the agent's order) is the candidate; older releases are never considered, so turning
   `auto` on never backfills and the first check takes only the newest release. The candidate is
   **new** unless a package of the server with source `github`, the source's repository and the
-  entry's name, variant and platform, in any state but `failed`, has the candidate's tag or a release
-  at least as new (`gh_published_at`, a missing one counting as the oldest; ties by tag). An imported
-  package counts from the moment it is created (`ingesting`), so the next check does not fetch it
-  again; a failed one does not, so a failed download is tried again at the next check. A release
-  imported by hand counts like an automatic one.
+  entry's name, variant and platform, in any state but `failed`, has the candidate's tag or a
+  release at least as new (`gh_published_at`, a missing one counting as the oldest; ties by tag). An
+  imported package counts from the moment it is created (`ingesting`), so the next check does not
+  fetch it again; a failed one does not, so a failed download is tried again at every check. A
+  release imported by hand counts like an automatic one.
 - **`notify`** sets `available_tag` to the newest new candidate's tag, or clears it when there is
   none (so the notice disappears at the first check after the release was downloaded).
 - **`auto`** imports the new candidates, one import per release, through the gates, validation and
   admission of `POST .../github/imports` (the same planning, space check, collision rules, server
   cap and dependency order): each asset at its guess, with the suggested dependencies the picker
   would tick in advance (a ready shared package of the catalog by id, otherwise the release's
-  runtime asset, imported at its guess in the same request). The jobs have no initiating user
+  runtime asset, imported once at its guess in the same request). The jobs have no initiating user
   (`initiated_by` is empty) and carry `"reason": "auto_download"` in their package snapshot
-  ([§12](#12-ingest-jobs-progress-and-history)). An import that is refused (`storage.package_exists`,
-  `storage.github_import_invalid`, `storage.space_insufficient` and the other admission codes)
-  creates nothing and sets `state` `error` with that code, retried one interval later like a failed
-  listing; imports of other releases made before it in the same check stay. `available_tag` is
-  cleared.
-- **A successful check** (notify, or auto with every import created or nothing new) clears `state` and
-  `error` and sets `last_checked_at`, which is persisted, so a gateway restart does not check every
-  source at once. A check whose catalog read fails changes nothing and is retried one interval
-  later. A source switched to `manual` or deleted while its request was outstanding ignores the
-  answer.
+  ([§12](#12-ingest-jobs-progress-and-history)). An import that is refused
+  (`storage.package_exists`, `storage.github_import_invalid`, `storage.space_insufficient` and the
+  other admission codes) creates nothing and sets `state` `error` with that code, retried one
+  interval later like a failed listing; imports of other releases made before it in the same check
+  stay. `available_tag` is cleared. When a candidate's release already has a **failed** package of
+  the asset (a download that failed before, which this check starts again), the check sets `state`
+  `error` with that package's failure code, so a download that keeps failing stays visible; the
+  first check after a successful download clears it.
+- **A successful check** (notify, or auto with every import created or nothing new) clears `state`
+  and `error` (except as just said) and sets `last_checked_at`, which is persisted, so a gateway
+  restart does not check every source at once. A check whose catalog read fails changes nothing and
+  is retried one interval later. A source switched to `manual` or deleted while its request was
+  outstanding ignores the answer.
 
 **The portal.** The catalog view of a storage server shows a **GitHub sources** section to a caller
 with the manage right when the agent declares `storage_github` (the status' `github`). It adds a
@@ -1299,8 +1310,9 @@ survives the package. `GET /api/portal/storage-servers/{id}/jobs?active=1&limit=
 storage.invalid_limit`) lists the jobs of the server newest first, each with
 `id`, `kind`, `state`, `initiated_by(_name)`, `source_server_id`,
 `target_server_id`, `package_id`, `error_code`, `error_message`, `package` (the
-snapshot; a job the gateway created by itself has an empty `initiated_by` and the snapshot's
-`reason`, `auto_download` for a scheduled GitHub download, [§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
+snapshot; a job the gateway created by itself has an empty `initiated_by` and the
+snapshot's `reason`, `auto_download` for a scheduled GitHub download,
+[§11.1](#111-github-releases)), `bytes_total`, `created_at`, `started_at`, `finished_at` and, while
 running, `progress`. A server's list holds only the jobs whose **source** it is (filtered in
 the store, `StorageJobsBySource`, so `limit` counts listed jobs only): its uploads, imports and
 package deletes, and the copies it serves. Jobs that only **target** the server are AI-side
@@ -2744,6 +2756,11 @@ verdict and never gates a delete, which the agent decides from its own ledger al
   `auto` source finds its release newer than what is left and downloads it again. Switch the source
   to `manual` or `notify` first to keep it gone. An automatic download whose key an uploaded or
   extracted package already holds is refused and the source shows `storage.package_exists`.
+- **An automatic download that keeps failing is tried again at every check.** A failed package
+  does not count as catalogued, so each check of an `auto` source starts the download of that
+  release again, and the source shows `state` `error` with the earlier failure's code (for example
+  `github.digest_mismatch`) until a download succeeds. Look at the failed job, fix the cause or
+  switch the source to `notify`; deleting the failed package does not stop the retries.
 
 ## 22. Failure and restart behaviour
 

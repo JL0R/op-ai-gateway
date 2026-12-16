@@ -626,13 +626,17 @@ type storageRuntime struct {
 	// (they hold no import slot on the agent). Guarded by mu.
 	ghListings    map[string]*ghListing
 	ghRateLimited map[string]struct{}
-	// ghRetryAt is, per GitHub source, when a scheduled check that failed
-	// may run again (memory only: after a restart a failed source is
-	// checked once at once). Guarded by mu.
-	ghRetryAt map[string]time.Time
+	// ghChecks are, per GitHub source, this process's newest finished
+	// scheduled check (ghCheckMark), and ghApplying the sources whose answer
+	// is being applied right now: both keep a pass from asking again before
+	// the outcome is written (memory only: after a restart the persisted
+	// last_checked_at decides). Guarded by mu.
+	ghChecks   map[string]ghCheckMark
+	ghApplying map[string]struct{}
 	// ghSourceMu serializes the read-modify-write of GitHub source rows (an
-	// operator's change and the scheduler's outcome). Taken alone, never
-	// with mu or catalogMu held.
+	// operator's change, a delete and the scheduler's outcome with its
+	// mark). Lock order: ghSourceMu, then mu; never taken with mu or
+	// catalogMu held.
 	ghSourceMu sync.Mutex
 	// hfListings are the Hugging Face list requests and their results by
 	// request id, kept for hfListingTTL (service_storage_hf.go). Guarded by mu.

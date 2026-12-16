@@ -8,6 +8,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -423,5 +424,211 @@ func TestTrackingRequiresCompleteGuess(t *testing.T) {
 	upd, err := svc.UpdateGitHubSource(ctx, f.owner, f.st.ID, src.ID, GitHubSourceRequest{Mode: routing.GitHubModeAuto, Tracked: []routing.GitHubTrack{trackCUDA, trackVulkan, cpu}})
 	if err != nil || len(upd.Tracked) != 3 {
 		t.Fatalf("tracking complete guesses = %+v, %v", upd, err)
+	}
+}
+
+func TestPassDuringApplyAsksNothing(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc := f.e.svc
+	src := f.ghSource(t, routing.GitHubModeAuto, trackVulkan)
+	rid := f.scheduledListing(t, f.e.now)
+	// The answer is taken out of the cache; until its outcome is recorded a
+	// pass must not ask again, although no listing is pending and the
+	// stored source still says "never checked".
+	recorded, check := svc.recordGitHubListResult(f.st.ID, AgentGitHubListResult{ID: rid, Releases: []AgentGitHubReleaseDTO{ghBuild("b13335", ghDay(10), 0)}})
+	if !recorded || check == nil {
+		t.Fatalf("scheduled result = %v, %+v", recorded, check)
+	}
+	f.runChecks(t, f.e.now.Add(time.Minute))
+	if lists := f.doc(t).GitHubLists; len(lists) != 0 {
+		t.Fatalf("a pass during the apply asked again: %+v", lists)
+	}
+	// A pass that read the source before the outcome was written (a stale
+	// last_checked_at) does not ask again once the apply is done either.
+	stale := f.sourceNow(t, src.ID)
+	svc.applyGitHubCheck(f.e.ctx, *check)
+	if svc.githubSourceDue(stale, f.e.now.Add(2*time.Minute)) {
+		t.Fatal("a source whose check was just applied is due again for a stale reader")
+	}
+	if jobs := f.ghJobs(t); len(jobs) != 1 {
+		t.Fatalf("jobs after the apply = %+v", jobs)
+	}
+}
+
+func TestCheckMarksLeaveWithTheirSource(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc, ctx := f.e.svc, f.e.ctx
+	marks := func() int {
+		svc.storage.mu.Lock()
+		defer svc.storage.mu.Unlock()
+		return len(svc.storage.ghChecks) + len(svc.storage.ghApplying)
+	}
+	src := f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	rid := f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, ErrorCode: "github.unavailable"})
+	if marks() != 1 {
+		t.Fatalf("marks after a check = %d, want 1", marks())
+	}
+	if err := svc.DeleteGitHubSource(ctx, f.owner, f.st.ID, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if marks() != 0 {
+		t.Fatalf("marks after deleting the source = %d", marks())
+	}
+	// A source removed without the service (its server's cascade) loses
+	// its marks at the next pass.
+	src = f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	rid = f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, ErrorCode: "github.unavailable"})
+	if err := svc.routes.DeleteGitHubSource(ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.runChecks(t, f.e.now.Add(time.Minute))
+	if marks() != 0 {
+		t.Fatalf("marks of a cascaded source after a pass = %d", marks())
+	}
+	// The outcome of a check whose source is gone records nothing.
+	src = f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	rid = f.scheduledListing(t, f.e.now.Add(time.Minute))
+	_, check := svc.recordGitHubListResult(f.st.ID, AgentGitHubListResult{ID: rid, ErrorCode: "github.unavailable"})
+	if err := svc.DeleteGitHubSource(ctx, f.owner, f.st.ID, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.applyGitHubCheck(ctx, *check)
+	if marks() != 0 {
+		t.Fatalf("marks after applying a deleted source's answer = %d", marks())
+	}
+}
+
+func TestManualModeClearsNotice(t *testing.T) {
+	f := newGitHubFixture(t)
+	src := f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	rid := f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: []AgentGitHubReleaseDTO{ghBuild("b13335", ghDay(10), 0)}})
+	stored := f.sourceNow(t, src.ID)
+	stored.State, stored.Error = githubSourceError, "github.unavailable"
+	if err := f.e.routes.UpdateGitHubSource(f.e.ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	upd, err := f.e.svc.UpdateGitHubSource(f.e.ctx, f.owner, f.st.ID, src.ID, GitHubSourceRequest{Mode: routing.GitHubModeManual, Tracked: []routing.GitHubTrack{trackVulkan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd.AvailableTag != "" || upd.State != "" || upd.Error != "" || upd.LastCheckedAt == nil || !upd.LastCheckedAt.Equal(f.e.now) {
+		t.Fatalf("source switched to manual = %+v", upd)
+	}
+	if got := f.sourceNow(t, src.ID); got.AvailableTag != "" || got.State != "" || got.Error != "" {
+		t.Fatalf("stored source switched to manual = %+v", got)
+	}
+}
+
+func TestAutoTwoTracksOneRelease(t *testing.T) {
+	f := newGitHubFixture(t)
+	f.ghSource(t, routing.GitHubModeAuto, trackCUDA, trackVulkan)
+	rid := f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: []AgentGitHubReleaseDTO{ghBuild("b13335", ghDay(10), 0)}})
+	jobs := f.ghJobs(t)
+	if len(jobs) != 3 {
+		t.Fatalf("jobs = %+v, want the two builds and one runtime", jobs)
+	}
+	var runtimes []StorageJobDTO
+	snaps := map[string]StorageJobSnapshot{}
+	for _, j := range jobs {
+		snap := snapshotOf(t, j)
+		if snap.GHTag != "b13335" || snap.Reason != githubReasonAutoDownload {
+			t.Fatalf("job snapshot = %+v", snap)
+		}
+		if snap.Shared {
+			runtimes = append(runtimes, j)
+		}
+		snaps[snap.Variant+"/"+snap.Name] = snap
+	}
+	if len(runtimes) != 1 {
+		t.Fatalf("runtime jobs = %d, want one", len(runtimes))
+	}
+	cuda, vulkan := snaps["cuda-12.4/llama"], snaps["vulkan/llama"]
+	if !slices.Equal(cuda.DependencyJobs, []string{runtimes[0].ID}) || len(vulkan.Dependencies) != 0 {
+		t.Fatalf("CUDA build deps %v (want %s), Vulkan build deps %v (want none)", cuda.DependencyJobs, runtimes[0].ID, vulkan.Dependencies)
+	}
+}
+
+func TestScheduledListingNeverEvicts(t *testing.T) {
+	f := newGitHubFixture(t)
+	svc := f.e.svc
+	src := f.ghSource(t, routing.GitHubModeNotify, trackVulkan)
+	svc.storage.mu.Lock()
+	svc.storage.ghListings = map[string]*ghListing{}
+	for i := range githubMaxCachedListings {
+		id := "ghl_full" + strconv.Itoa(i)
+		svc.storage.ghListings[id] = &ghListing{
+			id: id, serverID: "srv_other" + strconv.Itoa(i%16), repo: ghRepo, state: GitHubListingReady,
+			createdAt: f.e.now, expiresAt: f.e.now.Add(githubListingTTL),
+		}
+	}
+	svc.storage.mu.Unlock()
+	f.runChecks(t, f.e.now)
+	svc.storage.mu.Lock()
+	n, kept := len(svc.storage.ghListings), svc.storage.ghListings["ghl_full0"] != nil
+	svc.storage.mu.Unlock()
+	if n != githubMaxCachedListings || !kept {
+		t.Fatalf("cache after a pass with a full cache = %d entries (ghl_full0 kept %v)", n, kept)
+	}
+	if got := f.sourceNow(t, src.ID); got.State != "" || got.Error != "" || !got.LastCheckedAt.IsZero() {
+		t.Fatalf("a source skipped for a full cache got a state: %+v", got)
+	}
+	// An operator's request still makes room as before.
+	f.ghListing(t)
+}
+
+func TestRateLimitRetryWaitsForReset(t *testing.T) {
+	f := newGitHubFixture(t)
+	f.ghSource(t, routing.GitHubModeAuto, trackVulkan)
+	rid := f.scheduledListing(t, f.e.now)
+	reset := f.e.now.Add(10 * time.Hour)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, ErrorCode: "github.rate_limited", RateLimitReset: &reset})
+	f.runChecks(t, f.e.now.Add(6*time.Hour))
+	if lists := f.doc(t).GitHubLists; len(lists) != 0 {
+		t.Fatalf("a rate-limited source was asked again before GitHub's reset: %+v", lists)
+	}
+	f.scheduledListing(t, reset)
+}
+
+func TestRepeatedAutoFailureShowsOnSource(t *testing.T) {
+	f := newGitHubFixture(t)
+	src := f.ghSource(t, routing.GitHubModeAuto, trackVulkan)
+	release := []AgentGitHubReleaseDTO{ghBuild("b13335", ghDay(10), 0)}
+	rid := f.scheduledListing(t, f.e.now)
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: release})
+	first := f.ghJobs(t)
+	if len(first) != 1 {
+		t.Fatalf("first download = %+v", first)
+	}
+	f.reportJob(t, AgentTransferJobReport{JobID: first[0].ID, Phase: transferPhaseFailed, ErrorCode: "github.digest_mismatch"})
+	// The next check downloads the release again and shows the earlier
+	// failure on the source.
+	rid = f.scheduledListing(t, f.e.now.Add(6*time.Hour))
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: release})
+	jobs := f.ghJobs(t)
+	if len(jobs) != 2 {
+		t.Fatalf("jobs after the second check = %+v, want a second download", jobs)
+	}
+	got := f.sourceNow(t, src.ID)
+	if got.State != githubSourceError || got.Error != "github.digest_mismatch" || !got.LastCheckedAt.Equal(f.e.now) {
+		t.Fatalf("source after a repeated download = %+v", got)
+	}
+	// Once the download succeeded, the next check clears the state.
+	var second StorageJobDTO
+	for _, j := range jobs {
+		if j.ID != first[0].ID {
+			second = j
+		}
+	}
+	snap := snapshotOf(t, second)
+	f.reportJob(t, ghDone(second.ID, snap.Files[0].RelPath, snap.Files[0].Size, snap.Files[0].SHA256))
+	f.e.svc.clock = func() time.Time { return f.e.now.Add(12 * time.Hour) }
+	rid = f.scheduledListing(t, f.e.now.Add(12*time.Hour))
+	f.reportGitHubListing(t, AgentGitHubListResult{ID: rid, Releases: release})
+	if got := f.sourceNow(t, src.ID); got.State != "" || got.Error != "" {
+		t.Fatalf("source after the download succeeded = %+v", got)
 	}
 }

@@ -104,6 +104,9 @@ func (s *Service) RunGitHubSourceChecks(ctx context.Context, now time.Time) erro
 		return err
 	}
 	var errs []error
+	if err := s.pruneGitHubCheckMarks(ctx, servers); err != nil {
+		errs = append(errs, err)
+	}
 	for _, srv := range servers {
 		if err := s.checkServerGitHubSources(ctx, srv, now.UTC()); err != nil {
 			errs = append(errs, fmt.Errorf("storage server %s: %w", srv.ID, err))
@@ -145,17 +148,33 @@ func (s *Service) checkServerGitHubSources(ctx context.Context, srv routing.AISe
 	return nil
 }
 
-// githubSourceDue reports whether src should be checked at now.
+// ghCheckMark is a source's newest scheduled check this process finished:
+// when (checkedAt, whatever its outcome, so a failed check waits an
+// interval too) and the earliest retry GitHub asked for (resetAt, a rate
+// limit's reset; zero otherwise).
+type ghCheckMark struct {
+	checkedAt, resetAt time.Time
+}
+
+// githubSourceDue reports whether src should be checked at now: in mode
+// notify or auto with tracked assets, its interval past both the persisted
+// last_checked_at and this process's newest check of it, past a rate
+// limit's reset, and neither a listing of its own outstanding nor its
+// answer being applied.
 func (s *Service) githubSourceDue(src routing.GitHubSource, now time.Time) bool {
 	if (src.Mode != routing.GitHubModeNotify && src.Mode != routing.GitHubModeAuto) || len(src.Tracked) == 0 {
 		return false
 	}
-	if !src.LastCheckedAt.IsZero() && now.Before(src.LastCheckedAt.Add(time.Duration(src.CheckIntervalSeconds)*time.Second)) {
+	interval := time.Duration(src.CheckIntervalSeconds) * time.Second
+	if !src.LastCheckedAt.IsZero() && now.Before(src.LastCheckedAt.Add(interval)) {
 		return false
 	}
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
-	if now.Before(s.storage.ghRetryAt[src.ID]) {
+	if mark, ok := s.storage.ghChecks[src.ID]; ok && (now.Before(mark.checkedAt.Add(interval)) || now.Before(mark.resetAt)) {
+		return false
+	}
+	if _, ok := s.storage.ghApplying[src.ID]; ok {
 		return false
 	}
 	for _, l := range s.storage.ghListings {
@@ -166,27 +185,86 @@ func (s *Service) githubSourceDue(src routing.GitHubSource, now time.Time) bool 
 	return true
 }
 
-// forgetGitHubSourceRetry drops a source's retry time (the source is gone).
-func (s *Service) forgetGitHubSourceRetry(sourceID string) {
+// markGitHubApplyingLocked notes that the answer to sourceID's check is
+// about to be applied. Call with storageRuntime.mu held.
+func (s *Service) markGitHubApplyingLocked(sourceID string) {
+	if s.storage.ghApplying == nil {
+		s.storage.ghApplying = map[string]struct{}{}
+	}
+	s.storage.ghApplying[sourceID] = struct{}{}
+}
+
+// doneGitHubApplying drops sourceID's applying mark (its outcome is
+// recorded, or there was none to record).
+func (s *Service) doneGitHubApplying(sourceID string) {
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
-	delete(s.storage.ghRetryAt, sourceID)
+	delete(s.storage.ghApplying, sourceID)
+}
+
+// forgetGitHubSourceChecks drops a source's marks (the source is gone).
+// Call with ghSourceMu held, so a check being recorded cannot add them
+// back.
+func (s *Service) forgetGitHubSourceChecks(sourceID string) {
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	delete(s.storage.ghChecks, sourceID)
+	delete(s.storage.ghApplying, sourceID)
+}
+
+// pruneGitHubCheckMarks drops the marks of sources that no longer exist (a
+// source removed with its server, which DeleteGitHubSource never sees).
+// It reads the sources of every server, and only while there are marks.
+func (s *Service) pruneGitHubCheckMarks(ctx context.Context, servers []routing.AIServer) error {
+	s.storage.mu.Lock()
+	marks := len(s.storage.ghChecks) + len(s.storage.ghApplying)
+	s.storage.mu.Unlock()
+	if marks == 0 {
+		return nil
+	}
+	exists := map[string]struct{}{}
+	for _, srv := range servers {
+		sources, err := s.routes.GitHubSources(ctx, srv.ID)
+		if err != nil {
+			return fmt.Errorf("pruning GitHub check marks: %w", err)
+		}
+		for _, src := range sources {
+			exists[src.ID] = struct{}{}
+		}
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	for id := range s.storage.ghChecks {
+		if _, ok := exists[id]; !ok {
+			delete(s.storage.ghChecks, id)
+		}
+	}
+	for id := range s.storage.ghApplying {
+		if _, ok := exists[id]; !ok {
+			delete(s.storage.ghApplying, id)
+		}
+	}
+	return nil
 }
 
 // --- outcomes -------------------------------------------------------------------
 
 // ghCheckOutcome is what one answered check does to its source. failed sets
-// state and code and leaves the rest; otherwise state and error are cleared,
-// availableTag is written and last_checked_at set. retryAfter is, for a
-// failed check, the earliest retry GitHub asked for (a rate limit's reset).
-// unrecorded is a check that could not be judged (a store error): the
-// source is left as it is and retried after its interval.
+// state and code and leaves the rest; otherwise availableTag is written,
+// last_checked_at set and state and error cleared, unless downloadFailed
+// names the failure code of a release that was downloaded before and
+// failed (state error with that code; the download was started again).
+// retryAfter is, for a failed check, the earliest retry GitHub asked for (a
+// rate limit's reset). unrecorded is a check that could not be judged (a
+// store error): the source is left as it is and retried after its
+// interval.
 type ghCheckOutcome struct {
-	failed       bool
-	state, code  string
-	availableTag string
-	retryAfter   time.Time
-	unrecorded   bool
+	failed         bool
+	state, code    string
+	availableTag   string
+	downloadFailed string
+	retryAfter     time.Time
+	unrecorded     bool
 }
 
 // applyGitHubCheck applies the answer to a scheduled check to its source,
@@ -197,8 +275,11 @@ type ghCheckOutcome struct {
 // finds, per tracked asset, the newest release that carries it and is newer
 // than the newest catalogued package of that track; notify records the
 // newest of those releases as available_tag, auto imports them
-// (autoDownloadGitHub).
+// (autoDownloadGitHub). The source carries an applying mark from the moment
+// its answer was taken (recordGitHubListResult) until the outcome is
+// recorded, so no pass asks again meanwhile.
 func (s *Service) applyGitHubCheck(ctx context.Context, l ghListing) {
+	defer s.doneGitHubApplying(l.sourceID)
 	src, err := s.githubSourceOf(ctx, l.serverID, l.sourceID)
 	if err != nil {
 		if !errors.Is(err, ErrStorageGitHubSourceNotFound) {
@@ -234,6 +315,7 @@ func (s *Service) githubCheckOutcome(ctx context.Context, src routing.GitHubSour
 	if src.Mode == routing.GitHubModeNotify {
 		return ghCheckOutcome{availableTag: newestGitHubCandidateTag(cands)}
 	}
+	failedBefore := githubCandidateFailure(src.Repo, cands, pkgs)
 	if err := s.autoDownloadGitHub(ctx, src, cands, pkgs); err != nil {
 		code, ok := githubCheckErrorCode(err)
 		if !ok {
@@ -242,52 +324,68 @@ func (s *Service) githubCheckOutcome(ctx context.Context, src routing.GitHubSour
 		}
 		return ghCheckOutcome{failed: true, state: githubSourceError, code: code}
 	}
-	return ghCheckOutcome{}
+	return ghCheckOutcome{downloadFailed: failedBefore}
+}
+
+// githubCandidateFailure is the failure code of a failed package from the
+// repository with a candidate's tag and the coordinates of its asset (""
+// for none): the candidate is a release whose download failed before and
+// is tried again.
+func githubCandidateFailure(repo string, cands []ghCandidate, pkgs []routing.StoragePackage) string {
+	for _, c := range cands {
+		for _, p := range pkgs {
+			if p.State == routing.StoragePackageFailed && p.Error != "" && p.Source == routing.StorageSourceGitHub &&
+				p.GHRepo == repo && p.GHTag == c.rel.Tag && p.Name == c.guess.Name && p.Variant == c.guess.Variant &&
+				p.Platform == c.guess.Platform {
+				return p.Error
+			}
+		}
+	}
+	return ""
 }
 
 // recordGitHubCheck writes out to src (re-read under ghSourceMu, so an
-// operator's change made meanwhile stays) and keeps the retry time of a
-// failed or unrecorded check.
+// operator's change made meanwhile stays, and a deleted source gets
+// nothing) and notes the check's mark.
 func (s *Service) recordGitHubCheck(ctx context.Context, src routing.GitHubSource, out ghCheckOutcome) {
 	now := s.clock().UTC()
-	s.noteGitHubCheckRetry(src, out, now)
-	if out.unrecorded {
-		return
-	}
 	s.storage.ghSourceMu.Lock()
 	defer s.storage.ghSourceMu.Unlock()
 	cur, err := s.githubSourceOf(ctx, src.ServerID, src.ID)
 	if err != nil {
 		return
 	}
-	if out.failed {
+	s.noteGitHubCheck(src.ID, out, now)
+	switch {
+	case out.unrecorded:
+		return
+	case out.failed:
 		cur.State, cur.Error = out.state, out.code
-	} else {
+	default:
 		cur.State, cur.Error, cur.AvailableTag, cur.LastCheckedAt = "", "", out.availableTag, now
+		if out.downloadFailed != "" {
+			cur.State, cur.Error = githubSourceError, out.downloadFailed
+		}
 	}
 	if err := s.routes.UpdateGitHubSource(ctx, cur); err != nil && !errors.Is(err, routing.ErrGitHubSourceNotFound) {
 		slog.Warn("storage github check: recording the outcome failed", "source_id", src.ID, "err", err)
 	}
 }
 
-// noteGitHubCheckRetry keeps when a failed or unrecorded check of src may
-// run again (its interval from now, or a later retryAfter) and drops it
-// after a successful one.
-func (s *Service) noteGitHubCheckRetry(src routing.GitHubSource, out ghCheckOutcome, now time.Time) {
+// noteGitHubCheck keeps the mark of a finished check of sourceID: the
+// next one waits an interval from now whatever the outcome, and for a
+// failed check also GitHub's reset when it gave one.
+func (s *Service) noteGitHubCheck(sourceID string, out ghCheckOutcome, now time.Time) {
 	s.storage.mu.Lock()
 	defer s.storage.mu.Unlock()
-	if !out.failed && !out.unrecorded {
-		delete(s.storage.ghRetryAt, src.ID)
-		return
+	if s.storage.ghChecks == nil {
+		s.storage.ghChecks = map[string]ghCheckMark{}
 	}
-	at := now.Add(time.Duration(src.CheckIntervalSeconds) * time.Second)
-	if out.retryAfter.After(at) {
-		at = out.retryAfter
+	mark := ghCheckMark{checkedAt: now}
+	if out.failed {
+		mark.resetAt = out.retryAfter
 	}
-	if s.storage.ghRetryAt == nil {
-		s.storage.ghRetryAt = map[string]time.Time{}
-	}
-	s.storage.ghRetryAt[src.ID] = at
+	s.storage.ghChecks[sourceID] = mark
 }
 
 // githubCheckErrorCode is the code a refused automatic download leaves on

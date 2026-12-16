@@ -333,8 +333,9 @@ func (s *Service) CreateGitHubSource(ctx context.Context, principal auth.Token, 
 
 // UpdateGitHubSource changes a source's mode, interval, versions kept and
 // tracked assets (manage gate); the repository and the scheduler's state
-// stay. Every tracked asset must be one whose guess is complete
-// (validateGitHubTrackGuesses).
+// stay, except that switching to manual clears available_tag, state and
+// error (last_checked_at stays). Every tracked asset must be one whose
+// guess is complete (validateGitHubTrackGuesses).
 func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, serverID, sourceID string, req GitHubSourceRequest) (GitHubSourceDTO, error) {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
@@ -355,25 +356,33 @@ func (s *Service) UpdateGitHubSource(ctx context.Context, principal auth.Token, 
 	}
 	src.Mode, src.CheckIntervalSeconds, src.KeepVersions = req.Mode, req.CheckIntervalSeconds, req.KeepVersions
 	src.Tracked = slices.Clone(req.Tracked)
+	if src.Mode == routing.GitHubModeManual {
+		// A manual source is not checked: its notice and the outcome of
+		// its last check would never change again.
+		src.AvailableTag, src.State, src.Error = "", "", ""
+	}
 	if err := s.routes.UpdateGitHubSource(ctx, src); err != nil {
 		return GitHubSourceDTO{}, mapGitHubSourceErr(err)
 	}
 	return githubSourceDTO(src), nil
 }
 
-// DeleteGitHubSource removes a source (manage gate); its packages stay.
+// DeleteGitHubSource removes a source (manage gate); its packages stay, its
+// scheduler marks go.
 func (s *Service) DeleteGitHubSource(ctx context.Context, principal auth.Token, serverID, sourceID string) error {
 	srv, err := s.authorizeStorageManage(ctx, principal, serverID)
 	if err != nil {
 		return err
 	}
+	s.storage.ghSourceMu.Lock()
+	defer s.storage.ghSourceMu.Unlock()
 	if _, err := s.githubSourceOf(ctx, srv.ID, sourceID); err != nil {
 		return err
 	}
 	if err := s.routes.DeleteGitHubSource(ctx, sourceID); err != nil {
 		return mapGitHubSourceErr(err)
 	}
-	s.forgetGitHubSourceRetry(sourceID)
+	s.forgetGitHubSourceChecks(sourceID)
 	return nil
 }
 
@@ -786,6 +795,7 @@ func (s *Service) recordGitHubListResult(serverID string, res AgentGitHubListRes
 	next.id, next.serverID, next.repo, next.sourceID, next.createdAt = l.id, l.serverID, l.repo, l.sourceID, l.createdAt
 	if next.sourceID != "" {
 		delete(s.storage.ghListings, res.ID)
+		s.markGitHubApplyingLocked(next.sourceID)
 		return true, &next
 	}
 	// The listing stays importable for a full TTL after it arrived.
