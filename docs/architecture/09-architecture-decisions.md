@@ -10968,6 +10968,10 @@ spec: the figure is the demand of **one** instance, each admitted instance is
 charged it like any other process, and the agent-owned measurement of a replicable
 spec is the largest over its instance rows (`foldInstanceRows`), so the next
 instance is admitted against the hungriest one.
+**Amended by [ADR-151](#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted) (the Windows metric).**
+Choice (b)'s Windows measurer reads the plain **working set**, not the private working set, and the rejected
+alternative "the plain Windows working set" is the decision now: Windows counts every resident page of a mapped
+model file as shareable, so the private working set left out the mmap'd weights it was assumed to contain.
 
 → [Agent-Managed Model Runtime §5.1](cross-cutting/agent-runtime-manager.md#51-the-per-gpu-data-model),
 [§5.2](cross-cutting/agent-runtime-manager.md#52-the-three-gates),
@@ -12496,7 +12500,7 @@ carries none: `openai/codex` at `d2f76324`, `codex-rs/ext/guardian-v2/src/async_
 **Context:** the engines worth running on a Windows AI server (vLLM, SGLang, sglang-omni) do not run on Windows; they run in WSL2. Allowlisting
 `wsl.exe` as an ordinary binary looks like it works and breaks four ways: the policy never reads the argv, so an allowlisted `wsl.exe` permits any
 command in any distro as any Linux user, root included; killing `wsl.exe` sends the workload no signal; `wsl.exe` is a thin client, so the one pid
-the agent measures carries no VRAM and a few MB of private working set that count as a *real* RAM figure and end the cold-start bootstrap
+the agent measures carries no VRAM and a few MB of working set that count as a *real* RAM figure and end the cold-start bootstrap
 ([ADR-086](#adr-086--cold-start-bootstrap-measure-first-safely-with-a-guarded-ram-start-a-one-shot-vram-eviction-and-a-bounded-failure-path)) with
 most of the model uncharged; and together the last two defeat the VRAM and RAM gates. Windows also hides what the gates need: nothing inside WSL
 reports per-process GPU memory, and Windows charges **all** of the VM's GPU memory to the VM worker process, `vmwp`. Everything WSL is per Windows
@@ -13500,12 +13504,12 @@ facts were measured against a running desktop app.
     and a grandchild holding the stdout pipe cannot keep the reap open. Because the agent holds the only handle, the tree also
     dies when the agent process dies;
   - measures the tree: a registry of managed trees (`collector.RegisterProcessTree`, injected through
-    `ManagerOptions.ProcessTrees` so the runtime package does not import the collector) charges the root the summed private
-    working set of the job's processes, and rewrites PDH per-process GPU memory rows of tree members to the root before
+    `ManagerOptions.ProcessTrees` so the runtime package does not import the collector) charges the root the summed
+    working set of the job's processes ([ADR-151](#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted); the private working set until then), and rewrites PDH per-process GPU memory rows of tree members to the root before
     the per-GPU sum. A PID in no managed tree keeps per-PID attribution.
 
   `direct`, every non-Windows platform and every `wsl` spec (stored `job` is inert there; the portal hides the control) are
-  unchanged. **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. The template keeps `strata.cmd`; no fallback to the bundled `python.exe` is needed.
+  unchanged. **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. The template keeps `strata.cmd`; no fallback to the bundled `python.exe` is needed.
 - **The gateway refuses a move into `job` it knows cannot be honoured.** An operator's spec PUT that moves a spec into
   `job` (a new spec, or one not stored as `job`) is refused with 400 `runtime_spec.process_tree_unsupported` when the
   server's reported OS is not Windows, or its agent has declared its features since the gateway started and
@@ -17160,3 +17164,47 @@ natively. An Ollama older than v0.14.0 answers `404` on `/v1/messages` (older th
 modes. `/v1/messages/count_tokens` is answered by the gateway itself and never reaches Ollama, which does not
 serve it.
 → [Compatibility & Inference §8](cross-cutting/compatibility-and-inference.md#8-provider-clients).
+
+## ADR-151 — The Windows RAM measurer reads the working set, so mapped model pages are counted
+
+**Context:** [ADR-085](#adr-085--ram-is-a-co-equal-host-scoped-admission-axis-one-host-wide-pool-on-live-available-memory) (b)
+had the Windows measurer read the **private working set** and rejected the plain working set, on the premise that a
+model server's weights are private or "mmap'd file pages it alone maps" and that the shareable part of the working set is
+shared system overhead (DLLs). The premise is wrong: Windows classes **every page of a mapped file view as shareable**,
+whether or not another process maps the file, so a resident page of an mmap'd GGUF is never in the private working set.
+Seen live on a Windows host: llama.cpp with `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` keeps the
+per-layer embedding tensors in the mapped file and faults them in on demand; host RAM in use grew while the spec's
+"Measured RAM" stayed where it was. The Strata hardware check of
+[ADR-111](#adr-111--strata-one-type-string-for-an-application-and-a-runtime-spec-a-main-last-gpu-placeholder-and-an-opt-in-windows-job-object-process-tree)
+had recorded the same gap (7.7 GB measured while host RAM in use fell by about 11.5 GB at stop) as a known under-count.
+Off Windows the measurer reads RSS, which counts resident file-backed pages, so only Windows was affected.
+
+**Decision:** the Windows measurer reads `WorkingSetSize` from `GetProcessMemoryInfo` with the plain
+`PROCESS_MEMORY_COUNTERS` layout: the pages the process has resident, private and shareable, the quantity Task
+Manager's "Memory (working set)" column shows and the Windows counterpart of RSS. A `process_tree: job` spec is still
+charged the sum over its job's processes. Nothing else changes: the contract (an unreadable pid is absent, a `0` reading
+dropped), the wire field, the gateway write-back and the admission rules are as before. Agent `0.33.1` (PATCH, no
+feature flag: the field and its meaning, the process's resident RAM, are unchanged).
+
+**Rejected:**
+
+- **Keeping the private working set** (it under-counts by the whole mapped part of a model, which is most of a
+  CPU-resident model's footprint; an under-count is the dangerous direction for admission).
+- **Private working set plus the mapped-file pages, counted page by page** (`QueryWorkingSetEx` over the working set, or
+  over the views of the model file). It is closer, because shared DLL pages stay out, but it walks every resident page of a
+  multi-gigabyte process on every measurement beat, where the working set is one call.
+
+**Consequence:**
+
+- **A Windows model is charged what it occupies**, including weights faulted in later by a lazy load; the measured value
+  follows the working set as it grows or as Windows trims it.
+- **The figure overstates by the shared DLL footprint** (the CUDA and ggml libraries are counted once per process that maps
+  them, and once per process of a job tree), typically some hundreds of MB per process. That is the safe direction, the same
+  one RSS errs in with reclaimable page cache. The pool of ADR-085 (c) stays consistent: a managed process's shared pages are
+  added back and charged by the same figure, so they cancel in steady state.
+- **No Windows version floor any more**: the plain layout exists on every Windows build, where the private working set
+  needed Windows 10 1809 or later.
+- **Still unverified on Windows hardware**: CI never compiles the Windows file; it is cross-compiled and vetted for amd64
+  and arm64, and the figure has not yet been compared against Task Manager.
+→ [Agent-Managed Model Runtime §3.9](cross-cutting/agent-runtime-manager.md#39-the-windows-process-tree-process_tree),
+[Risks](11-risks-and-technical-debt.md).

@@ -3019,7 +3019,7 @@ policy checks the binary and the work dir, never the arguments, so an allowliste
 `wsl.exe` permits any command in any distro as any Linux user, root included.
 Killing `wsl.exe` sends the Linux process no signal. The agent measures one pid
 per instance, and `wsl.exe` is a thin client: no VRAM is ever found on it, and its
-few MB of private working set count as a *real* RAM measurement, which ends the
+few MB of working set count as a *real* RAM measurement, which ends the
 cold-start bootstrap
 ([ADR-086](../09-architecture-decisions.md#adr-086--cold-start-bootstrap-measure-first-safely-with-a-guarded-ram-start-a-one-shot-vram-eviction-and-a-bounded-failure-path))
 with most of the model uncharged. Together the last two defeat the VRAM and RAM
@@ -3695,7 +3695,7 @@ Strata's `strata.cmd` runs `python.exe`, whose engine grandchild holds nearly al
 the model's VRAM and RAM, so a stop left the engine running and the measurement
 charged the managed root almost nothing. A spec can therefore opt into a **job
 object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-string-for-an-application-and-a-runtime-spec-a-main-last-gpu-placeholder-and-an-opt-in-windows-job-object-process-tree)).
-**Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) are not counted. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
+**Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
 (migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-138-migrations)).
@@ -3769,7 +3769,7 @@ import `internal/collector` under the frozen architecture-test allowlist) and
 unregistered after the job handle closes. A measurement takes one snapshot of all
 registered trees, calling each members function once outside the registry lock:
 
-- **RAM**: a registered root is charged the summed private working set of every
+- **RAM**: a registered root is charged the summed working set of every
   process in its tree, summed in bytes and rounded once; an unreadable member
   contributes nothing, so a root that has exited while its tree runs on is still
   charged the tree. The measurer contract is unchanged (absent, never 0; nil when
@@ -4728,7 +4728,7 @@ is in [Data Model](../reference/data-model.md); the semantics that matter here:
 | `agent_runtime_spec_gpus.vram_estimate_mb` | Operator (portal) | Declared demand for this spec on this GPU (its GPU key, below). A **floor** (see below). |
 | `agent_runtime_spec_gpus.vram_measured_mb` | Agent | Measured actual usage, written back through telemetry. **Always ignored on a portal write** — `PutRuntimeSpec` copies each GPU's stored measured value forward. |
 | `agent_runtime_specs.ram_estimate_mb` | Operator (portal) | Declared host-RAM demand of the whole spec: one number, not per GPU. A **floor**; `0` = unknown. |
-| `agent_runtime_specs.ram_measured_mb` | Agent | The managed child's measured resident RAM (RSS; the private working set on Windows, summed over the job's processes for a `process_tree: job` spec, §3.9), written back through telemetry. **Never clobbered by an operator upsert** — the store's update list does not touch it, and the portal's own response keeps the stored value. |
+| `agent_runtime_specs.ram_measured_mb` | Agent | The managed child's measured resident RAM (RSS; the working set on Windows, [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), summed over the job's processes for a `process_tree: job` spec, §3.9), written back through telemetry. **Never clobbered by an operator upsert** — the store's update list does not touch it, and the portal's own response keeps the stored value. |
 | `ai_server_gpu_budgets.budget_mb` | Operator | The ceiling for that GPU on that server. **`0` means "no budget set" and is unconstrained**, identical to an absent row — see §5.2 — **except that the agent fills in a budget the operator did not set from the GPU's detected total memory** (below). |
 | `ai_servers.runtime_max_processes` | Operator | Concurrent managed processes; `0` = unlimited. |
 
@@ -5281,7 +5281,7 @@ omitted rather than assigned a guessed owner. Processes that detach into a
 different group remain outside this boundary, matching native group termination.
 On **Windows**, a spec with `process_tree: job` gets the counterpart: PDH rows of
 every process in its job are attributed to the job's root PID before the per-GPU sum,
-and its RAM is the summed private working set of the job's processes
+and its RAM is the summed working set of the job's processes
 ([§3.9](#39-the-windows-process-tree-process_tree)). Every other process, on every
 platform, keeps its existing per-PID attribution. No gateway setting is involved.
 
@@ -8855,7 +8855,7 @@ Two honesty rules on those two fields, and both are contracts:
 live status frame forwards it.** RAM has no GPU axis and one process
 backs one instance, so the figure sits **beside** `gpus[]` on the instance's
 runtime entry, not inside it (a replicable spec reports one entry per instance,
-and the gateway writes back the largest, `foldInstanceRows`): the managed child's resident RAM in MB (RSS, the private working set on
+and the gateway writes back the largest, `foldInstanceRows`): the managed child's resident RAM in MB (RSS, the working set on
 Windows, summed over the whole job tree for a `process_tree: job` spec, §3.9), declared by the agent feature `runtime_ram_measurement` (§7), `omitempty`,
 and `0` is *unknown* — never measured, no measurer on this host, or the process has
 exited — so an unmeasured spec and every agent that predates the field send no key at

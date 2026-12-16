@@ -18,41 +18,41 @@ import (
 // managed-pid set in, pid -> MB out). Its non-Windows counterpart is
 // ram_measurer_other.go.
 //
-// THE METRIC IS THE PRIVATE WORKING SET, not the plain working set. On
-// Windows the working set (what gopsutil reports as RSS, and what the other
-// platforms' RSS corresponds to) also counts every SHAREABLE page the process
-// has resident -- each loaded DLL's code, mapped system files -- and those are
-// charged once to every process that maps them. The private working set is the
-// part of the working set that belongs to this process alone, and it is the
-// number Task Manager's "Memory (active private working set)" column shows.
-// That makes it the closer analogue of what the Unix RSS measures for the
-// purpose this number serves, which is host-RAM PLACEMENT: how much physical
-// memory does starting or evicting this one process add or free? A model
-// server's weights and KV cache are private (or mmap'd file pages it alone
-// maps), while the CUDA/ggml DLL footprint is shared system overhead that
-// summing plain working sets across co-resident models would count repeatedly.
-// This mirrors the VRAM measurer's own Windows/other split: the platform's
-// first-choice mechanism (nvidia-smi, RSS) is wrong or unavailable under
-// Windows' memory model, so Windows gets the metric that is right for it.
+// THE METRIC IS THE WORKING SET, the pages the process currently has resident
+// in physical memory -- what Task Manager's "Memory (working set)" column and
+// gopsutil's Windows RSS show, and the same quantity the other platforms'
+// RSS measures. It counts the process's private pages AND the shareable ones,
+// and the shareable ones are the point: Windows classes every page of a
+// mapped file view as shareable, even when this process is the only one that
+// maps the file. llama.cpp and its relatives map the weights (mmap is the
+// default, and `--load-mode mmap` with `--lazy-mode on` faults CPU-resident
+// tensors in only when they are first touched), so a model's host-RAM
+// footprint is largely resident pages of a mapped file.
 //
-// MECHANISM: GetProcessMemoryInfo (psapi) with the PROCESS_MEMORY_COUNTERS_EX2
-// layout, which adds PrivateWorkingSetSize to the older PROCESS_MEMORY_COUNTERS
-// fields, per pid, through a PROCESS_QUERY_LIMITED_INFORMATION handle (the
-// weakest access right that works, and one the agent always holds on the model
-// children it spawned itself). It is a direct per-process read: no counter
-// instance names to join back to pids (the `\Process(*)\Working Set - Private`
-// PDH counter is keyed by IMAGE NAME with a "#N" suffix, so mapping it to a pid
-// needs a second counter and a join), no subprocess, no shell. It runs on the
-// manager's off-owner measurement goroutine, so a handful of in-process
-// syscalls per beat is far below anything that matters. It follows the same
-// system-DLL-only loading rule and up-front export resolution as the VRAM
-// measurer (nvidia_pdh_windows.go, which carries the reasoning).
+// The private working set, which this measurer read before, leaves all of
+// those out: a model whose CPU tensors were faulted in on demand showed the
+// same small figure while its real residency grew by gigabytes, and a Strata
+// job read 7.7 GB while host RAM in use fell by about 11.5 GB at its stop. An
+// under-count is the dangerous direction for host-RAM PLACEMENT (admission
+// charges a process less than it occupies), so the working set is used and
+// its own caveat accepted: shareable DLL pages (the CUDA/ggml libraries) are
+// counted once per process that maps them, which overstates by roughly the
+// DLL footprint per process -- the safe direction, and the same one the Unix
+// RSS errs in with reclaimable page cache.
 //
-// EX2 IS WINDOWS 10 VERSION 1809 AND LATER. On an older build GetProcessMemoryInfo
-// either fails or leaves the EX2-only field at 0; both read as "this pid could
-// not be measured" below and are skipped, so such a host falls back to the
-// operator's RAM estimate exactly as a host with no measurer does -- never to a
-// wrong number and never to a 0 (see measureProcessPrivateWorkingSet).
+// MECHANISM: GetProcessMemoryInfo (psapi) with the plain
+// PROCESS_MEMORY_COUNTERS layout, per pid, through a
+// PROCESS_QUERY_LIMITED_INFORMATION handle (the weakest access right that
+// works, and one the agent always holds on the model children it spawned
+// itself). WorkingSetSize is in the oldest layout, so every Windows build the
+// agent runs on fills it (the private working set needed the
+// PROCESS_MEMORY_COUNTERS_EX2 layout of Windows 10 1809 and later). It is a
+// direct per-process read: no counter instance names to join back to pids,
+// no subprocess, no shell. It runs on the manager's off-owner measurement
+// goroutine, so a handful of in-process syscalls per beat is far below
+// anything that matters. It follows the same system-DLL-only loading rule and
+// up-front export resolution as the VRAM measurer (nvidia_pdh_windows.go,
+// which carries the reasoning).
 //
 // This file is the SYSCALL half and is reviewed rather than tested: CI
 // (ubuntu-latest) never compiles, vets or runs it. `GOOS=windows go vet ./...`
@@ -71,8 +71,8 @@ var (
 	procGetProcessMemoryInfo = psapiDLL.NewProc("GetProcessMemoryInfo")
 )
 
-// processMemoryCountersEx2 mirrors PROCESS_MEMORY_COUNTERS_EX2 (psapi.h), the
-// buffer GetProcessMemoryInfo fills:
+// processMemoryCounters mirrors PROCESS_MEMORY_COUNTERS (psapi.h), the buffer
+// GetProcessMemoryInfo fills:
 //
 //	DWORD   cb;                          //  0
 //	DWORD   PageFaultCount;              //  4
@@ -83,23 +83,20 @@ var (
 //	SIZE_T  QuotaPeakNonPagedPoolUsage;  // 40
 //	SIZE_T  QuotaNonPagedPoolUsage;      // 48
 //	SIZE_T  PagefileUsage;               // 56
-//	SIZE_T  PeakPagefileUsage;           // 64
-//	SIZE_T  PrivateUsage;                // 72
-//	SIZE_T  PrivateWorkingSetSize;       // 80
-//	ULONG64 SharedCommitUsage;           // 88   (total 96)
+//	SIZE_T  PeakPagefileUsage;           // 64   (total 72)
 //
 // Only Cb (which the caller must set to the structure's size) and
-// PrivateWorkingSetSize are read or written here, so everything between them
-// and the trailing SharedCommitUsage is blank padding that keeps the offsets
-// honest. SIZE_T is pointer-sized, hence uintptr, which is also why a 32-bit
-// Windows target fails the assertions below rather than mis-reading the
-// struct -- the same intended outcome as the PDH structs' (8-byte pointer
-// assumed for amd64 and arm64, the only Windows binaries the agent ships).
-type processMemoryCountersEx2 struct {
-	Cb                    uint32
-	_                     [76]byte // PageFaultCount .. PrivateUsage, offsets 4..80
-	PrivateWorkingSetSize uintptr
-	_                     uint64 // SharedCommitUsage
+// WorkingSetSize are read or written here, so everything else is blank
+// padding that keeps the offsets honest. SIZE_T is pointer-sized, hence
+// uintptr, which is also why a 32-bit Windows target fails the assertions
+// below rather than mis-reading the struct -- the same intended outcome as
+// the PDH structs' (8-byte pointer assumed for amd64 and arm64, the only
+// Windows binaries the agent ships).
+type processMemoryCounters struct {
+	Cb             uint32
+	_              [12]byte // PageFaultCount, PeakWorkingSetSize: offsets 4..16
+	WorkingSetSize uintptr
+	_              [48]byte // QuotaPeakPagedPoolUsage .. PeakPagefileUsage: offsets 24..72
 }
 
 // Compile-time layout assertions, in the form and for the reason set out above
@@ -110,20 +107,20 @@ type processMemoryCountersEx2 struct {
 // GetProcessMemoryInfo writes cb bytes, so an over-stated size would let the
 // kernel write past the Go struct.
 const (
-	_ = uint(unsafe.Sizeof(processMemoryCountersEx2{}) - 96)
-	_ = uint(96 - unsafe.Sizeof(processMemoryCountersEx2{}))
-	_ = uint(unsafe.Offsetof(processMemoryCountersEx2{}.Cb) - 0)
-	_ = uint(0 - unsafe.Offsetof(processMemoryCountersEx2{}.Cb))
-	_ = uint(unsafe.Sizeof(processMemoryCountersEx2{}.Cb) - 4)
-	_ = uint(4 - unsafe.Sizeof(processMemoryCountersEx2{}.Cb))
-	_ = uint(unsafe.Offsetof(processMemoryCountersEx2{}.PrivateWorkingSetSize) - 80)
-	_ = uint(80 - unsafe.Offsetof(processMemoryCountersEx2{}.PrivateWorkingSetSize))
-	_ = uint(unsafe.Sizeof(processMemoryCountersEx2{}.PrivateWorkingSetSize) - 8)
-	_ = uint(8 - unsafe.Sizeof(processMemoryCountersEx2{}.PrivateWorkingSetSize))
+	_ = uint(unsafe.Sizeof(processMemoryCounters{}) - 72)
+	_ = uint(72 - unsafe.Sizeof(processMemoryCounters{}))
+	_ = uint(unsafe.Offsetof(processMemoryCounters{}.Cb) - 0)
+	_ = uint(0 - unsafe.Offsetof(processMemoryCounters{}.Cb))
+	_ = uint(unsafe.Sizeof(processMemoryCounters{}.Cb) - 4)
+	_ = uint(4 - unsafe.Sizeof(processMemoryCounters{}.Cb))
+	_ = uint(unsafe.Offsetof(processMemoryCounters{}.WorkingSetSize) - 16)
+	_ = uint(16 - unsafe.Offsetof(processMemoryCounters{}.WorkingSetSize))
+	_ = uint(unsafe.Sizeof(processMemoryCounters{}.WorkingSetSize) - 8)
+	_ = uint(8 - unsafe.Sizeof(processMemoryCounters{}.WorkingSetSize))
 )
 
-// NewRAMMeasurer returns the Windows per-process private-working-set measurer
-// for runtime.Manager.SetRAMMeasurer, or nil when this host cannot support it
+// NewRAMMeasurer returns the Windows per-process working-set measurer for
+// runtime.Manager.SetRAMMeasurer, or nil when this host cannot support it
 // (the psapi export is missing). nil leaves the manager reporting no measured
 // RAM, exactly as it behaves with no measurer installed.
 func NewRAMMeasurer() func(pids []int) map[int]int {
@@ -135,32 +132,32 @@ func NewRAMMeasurer() func(pids []int) map[int]int {
 		slog.Debug("windows process RAM measurer unavailable", "proc", procGetProcessMemoryInfo.Name, "err", err)
 		return nil
 	}
-	return measureProcessPrivateWorkingSet
+	return measureProcessWorkingSet
 }
 
-// measureProcessPrivateWorkingSet is the func(pids []int) map[int]int
+// measureProcessWorkingSet is the func(pids []int) map[int]int
 // NewRAMMeasurer hands out. See NewRAMMeasurer for the metric and contract.
 //
 // A pid the manager runs as a process_tree "job" root (#424) is charged the
-// private working set of its whole job -- the root and every descendant still
-// in it (measureTreeRAM, process_tree.go); every other pid is charged its own.
+// working set of its whole job -- the root and every descendant still in it
+// (measureTreeRAM, process_tree.go); every other pid is charged its own.
 //
 // A pid it cannot open or read (exited since the manager listed it, or access
-// denied) is skipped, and so is one whose private working set comes back 0 or
-// rounds to under 1 MB: the manager reads a present key as a measurement, and a
+// denied) is skipped, and so is one whose working set comes back 0 or rounds
+// to under 1 MB: the manager reads a present key as a measurement, and a
 // measured 0 means "unknown", not "needs no RAM" -- see runtime.realRAM.
-func measureProcessPrivateWorkingSet(pids []int) map[int]int {
-	return measureTreeRAM(pids, snapshotProcessTrees(), privateWorkingSetBytes)
+func measureProcessWorkingSet(pids []int) map[int]int {
+	return measureTreeRAM(pids, snapshotProcessTrees(), workingSetBytes)
 }
 
-// privateWorkingSetBytes reads one process's private working set in bytes.
-// (0, false) for anything that is not a usable reading; none of those is a
-// fault, so none is logged above debug level, and this one logs nothing --
-// the exit race would make a per-pid line noise on every beat.
+// workingSetBytes reads one process's working set in bytes. (0, false) for
+// anything that is not a usable reading; none of those is a fault, so none is
+// logged above debug level, and this one logs nothing -- the exit race would
+// make a per-pid line noise on every beat.
 //
 // pid <= 0 is rejected before the OS is asked: pid 0 is the System Idle
 // Process, whose "memory" is not any managed model's.
-func privateWorkingSetBytes(pid int) (uint64, bool) {
+func workingSetBytes(pid int) (uint64, bool) {
 	if pid <= 0 || pid > math.MaxUint32 {
 		return 0, false
 	}
@@ -170,14 +167,14 @@ func privateWorkingSetBytes(pid int) (uint64, bool) {
 	}
 	defer windows.CloseHandle(h) //nolint:errcheck // status ignored: nothing to do about a failed close
 
-	c := processMemoryCountersEx2{Cb: uint32(unsafe.Sizeof(processMemoryCountersEx2{}))}
+	c := processMemoryCounters{Cb: uint32(unsafe.Sizeof(processMemoryCounters{}))}
 	// BOOL return: 0 is failure. On success the kernel has written c.Cb bytes
 	// into c, which is why the struct's size is pinned above.
 	if r, _, _ := procGetProcessMemoryInfo.Call(uintptr(h), uintptr(unsafe.Pointer(&c)), uintptr(c.Cb)); r == 0 {
 		return 0, false
 	}
-	if c.PrivateWorkingSetSize == 0 {
-		return 0, false // pre-EX2 build left the field unwritten: see NewRAMMeasurer
+	if c.WorkingSetSize == 0 {
+		return 0, false // nothing resident: "unknown", not "needs none"
 	}
-	return uint64(c.PrivateWorkingSetSize), true
+	return uint64(c.WorkingSetSize), true
 }

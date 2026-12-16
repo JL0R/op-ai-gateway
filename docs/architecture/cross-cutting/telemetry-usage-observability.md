@@ -449,7 +449,7 @@ evidence is not stamped on a failed write:
   nothing was measured this cycle, and explicitly sorted by index because it is
   built from a Go map), `ram_measured_mb` (the spec's managed child's resident host
   RAM in MB, **one spec-level scalar beside `gpus[]` and never inside it** — RAM has
-  no GPU axis; RSS off Windows, the private working set on it; `omitempty`, so an
+  no GPU axis; RSS off Windows, the working set on it; `omitempty`, so an
   unmeasured spec, a host with no RAM measurer, an exited process and every agent that
   predates the field send no key, and `0` means *unknown*, never "needs no RAM";
   declared by the agent feature `runtime_ram_measurement`, 0.14.0), `image_options` of `{samplers, schedulers,

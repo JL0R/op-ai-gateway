@@ -576,7 +576,7 @@ type RuntimeSample struct {
 	GPUs         []RuntimeGPUSample   `json:"gpus,omitempty"`
 	// RAMMeasuredMB is this row's current process's resident host RAM in MB,
 	// as the agent's own RAM measurer last observed it (RSS off Windows, the
-	// private working set on it). A per-row scalar beside GPUs, not inside
+	// working set on it). A per-row scalar beside GPUs, not inside
 	// it: RAM has no per-GPU axis, and one process backs one row -- one
 	// instance of a spec (#340), which for a spec that never replicates is the
 	// spec itself. 0 means

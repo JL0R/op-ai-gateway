@@ -891,7 +891,7 @@ func (m *Manager) SetMeasurer(f func(pids []int) map[int]map[GPUKey]int) {
 
 // SetRAMMeasurer installs f, which is called with every currently-live managed
 // PID to get its real resident host RAM in MB (main.go wires this to
-// collector.NewRAMMeasurer: RSS off Windows, the private working set on
+// collector.NewRAMMeasurer: RSS off Windows, the working set on
 // Windows). f may be nil to go back to no RAM measurement, which is also
 // NewManager's default.
 //
@@ -4041,7 +4041,7 @@ func (o *owner) wakeSiblingsWaitingFor(st *specState) {
 //
 // A WSL GENERATION IS MEASURED BY ITS SCOPE, NEVER BY ITS PID (#381). Its pid
 // is wsl.exe, a thin client inside which the workload does not run: its few MB
-// of private working set would land as a real measurement -- ending the RAM
+// of working set would land as a real measurement -- ending the RAM
 // bootstrap with most of the model uncharged (vLLM's API server alone is a
 // third of its scope) -- and no VRAM is ever found on it. So a wsl target's pid
 // goes to neither native measurer. Its RAM comes from the third source riding

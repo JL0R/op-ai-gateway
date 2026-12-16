@@ -307,7 +307,7 @@ func main() {
 	deps.GPULegacyVendor = string(runtimeGPUVendor(gpus))
 	// Per-process host-RAM measurement is the same kind of hardware capability
 	// and is wired the same way: NewRAMMeasurer picks RSS off Windows and the
-	// private working set on it, and returns nil on a host that cannot read
+	// working set on it, and returns nil on a host that cannot read
 	// process memory, where SetRAMMeasurer(nil) is NewManager's own default.
 	// Measured RAM is both reported (Status/telemetry, and the gateway's
 	// spec write-back) and read by admission: the host-RAM pool charges every
