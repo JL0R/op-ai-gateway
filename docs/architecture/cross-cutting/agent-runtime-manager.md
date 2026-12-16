@@ -435,18 +435,30 @@ package it depends on. The result is handed only to the admission its wake trigg
 only the answer of a resolve that began no earlier than its wait (`depsGen`, a generation per
 resolve): those already waiting when a resolve begins share it, a burst instance included, and one
 that begins waiting while a resolve runs is answered by the next, which the running one's answer
-requests at once. A wait begins at the instance's first hold for the resolve. `admitAndStart`
-captures `waitingOnDeps` before it clears the wait flags, so a re-ask of an instance still waiting
-(a new request, a release, exit or Apply) keeps its tag. The wait and its tag end when the answer is
-taken or refuses it, or when nothing wants the instance up any more (no queued request and no pin,
-`force_running` or `min_instances` floor): `endUnwantedDependencyWaits` runs after every event the
-owner handles and in `applyConfig` before its start loop, and `noteWaitEnded` and `handleEnsure`
-end it on their own paths too. An answer spent on an admission that then evicts is not carried over
-the eviction. When the victim exits, `onProcExited` asks the beneficiaries first and keeps on the
-stopped victim's `drainedFor` those left waiting for a fresh resolve; `heldForFirstClaim` holds
-every other start, the victim's included, until those waits end, and `wakeFirstClaimHeld` asks the
-held starts again once no claim is left. `startProcess`
-then prepends the returned directories to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
+requests at once. A wait begins when the instance is first held for the resolve. It ends when the
+instance takes an answer, is refused, or nothing wants it up any more: no queued request and no pin,
+`force_running` or `min_instances` floor (for a cluster head: no queued cluster start), however that
+came about (a request withdrawn, timed out or failed, an Apply withdrawing the floor or removing the
+instance); the agent ends such waits after every event it handles. While a wait lasts, a re-ask (a
+new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keeps its
+generation. An answer spent on an admission that then evicts is not carried over the eviction: when
+the victim exits, the beneficiary is asked first, waits for a fresh resolve and holds first refusal
+on the freed capacity for that one wait: no other start, the victim's included, is admitted while it
+lasts. The claim is the wait's: it ends with it, however the wait ends, is never carried into a
+later wait of the beneficiary, and ends at the latest 30 s after the exit if the resolve has not
+answered by then; the starts held for it are then asked again. In the code: `admitAndStart` captures
+`waitingOnDeps` and the claim (`firstClaimUntil`) before it clears the wait flags, and
+`heldForDependencies` keeps both across a continuing wait and drops both for a new one;
+`endDependencyWait` ends the wait, its tag and its claim together, reached from `noteWaitEnded` (a
+request withdrawn, timed out or failed), from `handleEnsure` for a request that finds an instance
+nothing wanted up, from a refusal, and from the sweep `endUnwantedDependencyWaits` after every event
+the owner handles and in `applyConfig` before its start loop (a removed instance leaves the spec
+table with its claim). When the victim exits, `onProcExited` asks the beneficiaries first and grants
+each one left waiting its claim (`grantFirstClaim`, `firstClaimBound` = 30 s, a single owner timer
+for the earliest bound); `heldForFirstClaim` holds every other start, the victim's included, while a
+claim stands (`firstClaimsStanding`, which also ends a claim at its bound), and `wakeFirstClaimHeld`
+asks the held starts again once none is left. `startProcess` then prepends the returned directories
+to `PATH`, `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` before
 anything reads the expansion. A failure of the own package refuses the waiting instances
 `not_permitted` with the opt-in refusal (no code), a failure of a dependency with
 `runtime.dependency_mismatch`; a WSL spec is never resolved

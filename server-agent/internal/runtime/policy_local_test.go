@@ -3274,65 +3274,228 @@ func TestDependencyResolveWithdrawnFloorEndsItsWait(t *testing.T) {
 func TestDependencyResolveBeneficiaryKeepsFirstClaim(t *testing.T) {
 	skipOnWindows(t)
 	shrinkTimings(t)
-	dir := t.TempDir()
-	victimBin := filepath.Join(dir, "victim-server")
-	raw, err := os.ReadFile(stubchildPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(victimBin, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	r := &fakeResolver{onlyLedger: stubchildPath}
-	policy := LocalPolicy{AllowedBinaries: []string{stubchildPath, victimBin}, Dependencies: r}
-	m := newTestManager(t, policy)
-	specs := knownDemandSpecs("a", "b")
-	invocations := filepath.Join(dir, "victim.log")
-	specs[1].Binary = victimBin
-	specs[1].Args = stubArgs(0, 0, 0, invocations)
-	m.Apply(Config{Specs: specs})
-
-	if err := ensure(t, m, "model-b"); err != nil { // the victim runs, idle
-		t.Fatalf("EnsureRunning(model-b): %v", err)
-	}
-	block := make(chan struct{})
-	r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
-	beneficiary := make(chan error, 1)
-	go func() { beneficiary <- ensure(t, m, "model-a") }()
-	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return r.callCount() == 2 })
-	if st := statusFor(m, "spec-b"); st == nil || st.State != StateStopped {
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	if st := statusFor(h.m, "spec-b"); st == nil || st.State != StateStopped {
 		t.Fatalf("victim status = %+v, want stopped (evicted)", st)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	victim, cancel := h.requestVictim(t)
 	defer cancel()
-	victim := make(chan error, 1)
-	asked := r.lookupCount()
-	go func() {
-		_, done, err := m.EnsureRunning(ctx, "model-b")
-		if err == nil {
-			done()
-		}
-		victim <- err
-	}()
-	// The victim's admission asks the resolver's lookup (it is no ledger
-	// file) before the first claim can hold it: proof the request arrived.
-	waitUntil(t, 5*time.Second, "the victim's request to be admitted", func() bool { return r.lookupCount() > asked })
-
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if n := countInvocations(t, invocations); n != 1 {
-			t.Fatalf("victim started %d times while the beneficiary's resolve ran, want 1", n)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.victimStaysDown(t, 300*time.Millisecond)
 	close(block)
-	if err := <-beneficiary; err != nil {
+	if err := <-h.beneficiary; err != nil {
 		t.Fatalf("beneficiary = %v, want a start once its resolve answered", err)
 	}
 	cancel()
 	select {
 	case <-victim:
 	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveBeneficiaryKeepsFirstClaimOverQueuedVictim is
+// TestDependencyResolveBeneficiaryKeepsFirstClaim with the victim's request
+// queued while the victim is still draining (a stubborn child holds the
+// drain open for the kill grace): the request is already queued when the
+// victim exits, and the victim still waits for the beneficiary's fresh
+// resolve.
+func TestDependencyResolveBeneficiaryKeepsFirstClaimOverQueuedVictim(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	setKillGrace(t, time.Second)
+	h := newFirstClaimHost(t, func(log string) []string { return append(stubArgs(0, 0, 0, log), "-ignore-sigterm") })
+	h.runVictimIdle(t)
+	block := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
+	go func() { h.beneficiary <- ensure(t, h.m, "model-a") }()
+	waitUntil(t, 5*time.Second, "the victim to drain for the beneficiary", func() bool {
+		st := statusFor(h.m, "spec-b")
+		return st != nil && st.State == StateDraining
+	})
+	victim, cancel := h.requestVictim(t)
+	defer cancel()
+	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return h.r.callCount() == 2 })
+	h.victimStaysDown(t, 300*time.Millisecond)
+	close(block)
+	if err := <-h.beneficiary; err != nil {
+		t.Fatalf("beneficiary = %v, want a start once its resolve answered", err)
+	}
+	cancel()
+	select {
+	case <-victim:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveFirstClaimEndsWithItsWait: the first claim lives
+// exactly as long as the one post-eviction wait it was granted for. The
+// beneficiary evicts the idle victim, its fresh resolve R blocks, its request
+// is withdrawn (the wait ends) and R is released. A new request for the
+// beneficiary then waits on a new resolve: no claim stands, so an unrelated
+// spec-c that fits starts at once instead of waiting for that resolve.
+func TestDependencyResolveFirstClaimEndsWithItsWait(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	h.cancelBeneficiary()
+	if err := <-h.beneficiary; !errors.Is(err, context.Canceled) {
+		t.Fatalf("withdrawn beneficiary = %v, want context.Canceled", err)
+	}
+	_ = h.m.Status() // the withdrawal reached the owner
+	again := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block = again })
+	close(block)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	late := make(chan error, 1)
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		late <- err
+	}()
+	waitUntil(t, 5*time.Second, "the beneficiary's new wait on a new resolve", func() bool { return h.r.callCount() == 3 })
+	if err := ensureWithin(t, h.m, "model-c", 3*time.Second); err != nil {
+		t.Fatalf("spec-c = %v, want a start at once: the ended wait's claim must not hold it", err)
+	}
+	close(again)
+	cancel()
+	select {
+	case <-late:
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// TestDependencyResolveFirstClaimIsBounded: a first claim whose resolve does
+// not answer within firstClaimBound ends, and the starts it held go on: the
+// victim starts again although the beneficiary's resolve is still blocked.
+func TestDependencyResolveFirstClaimIsBounded(t *testing.T) {
+	skipOnWindows(t)
+	shrinkTimings(t)
+	setFirstClaimBound(t, 300*time.Millisecond)
+	h := newFirstClaimHost(t, nil)
+	h.runVictimIdle(t)
+	block := h.evictAndBlockFreshResolve(t)
+	victim, cancel := h.requestVictim(t)
+	defer cancel()
+	waitUntil(t, 5*time.Second, "the victim to start once the claim's bound passed", func() bool {
+		return countInvocations(t, h.invocations) == 2
+	})
+	if n := h.r.callCount(); n != 2 {
+		t.Fatalf("resolves = %d, want 2 (the bound ends the claim, not the resolve)", n)
+	}
+	close(block)
+	cancel()
+	for _, ch := range []chan error{victim, h.beneficiary} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// firstClaimHost is the first-claim tests' host: spec-a, a ledger beneficiary
+// (the stub binary), and spec-b and spec-c, two non-ledger specs on a copy of
+// the stub binary, so neither resolves. The victim spec-b logs its
+// invocations.
+type firstClaimHost struct {
+	m           *Manager
+	r           *fakeResolver
+	invocations string
+	beneficiary chan error
+	cancelBen   context.CancelFunc
+}
+
+// newFirstClaimHost builds the host; victimArgs, when set, builds the
+// victim's args from its invocation log (default stubArgs).
+func newFirstClaimHost(t *testing.T, victimArgs func(log string) []string) *firstClaimHost {
+	t.Helper()
+	dir := t.TempDir()
+	otherBin := filepath.Join(dir, "other-server")
+	raw, err := os.ReadFile(stubchildPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherBin, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeResolver{onlyLedger: stubchildPath}
+	policy := LocalPolicy{AllowedBinaries: []string{stubchildPath, otherBin}, Dependencies: r}
+	m := newTestManager(t, policy)
+	specs := knownDemandSpecs("a", "b", "c")
+	invocations := filepath.Join(dir, "victim.log")
+	if victimArgs == nil {
+		victimArgs = func(log string) []string { return stubArgs(0, 0, 0, log) }
+	}
+	specs[1].Binary = otherBin
+	specs[1].Args = victimArgs(invocations)
+	specs[2].Binary = otherBin
+	m.Apply(Config{Specs: specs})
+	return &firstClaimHost{m: m, r: r, invocations: invocations, beneficiary: make(chan error, 1)}
+}
+
+func (h *firstClaimHost) runVictimIdle(t *testing.T) {
+	t.Helper()
+	if err := ensure(t, h.m, "model-b"); err != nil {
+		t.Fatalf("EnsureRunning(model-b): %v", err)
+	}
+}
+
+// evictAndBlockFreshResolve requests the beneficiary: its first resolve
+// passes, it evicts the idle victim, and its fresh resolve after the victim's
+// exit blocks on the returned channel.
+func (h *firstClaimHost) evictAndBlockFreshResolve(t *testing.T) chan struct{} {
+	t.Helper()
+	block := make(chan struct{})
+	h.r.set(func(r *fakeResolver) { r.block, r.blockFrom = block, 2 })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	h.cancelBen = cancel
+	t.Cleanup(cancel)
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-a")
+		if err == nil {
+			done()
+		}
+		h.beneficiary <- err
+	}()
+	waitUntil(t, 5*time.Second, "the beneficiary's fresh resolve after the victim's exit", func() bool { return h.r.callCount() == 2 })
+	return block
+}
+
+func (h *firstClaimHost) cancelBeneficiary() { h.cancelBen() }
+
+// requestVictim requests the victim and waits until its admission asked the
+// resolver's lookup (it is no ledger file), which happens before a first
+// claim can hold it: proof the request arrived.
+func (h *firstClaimHost) requestVictim(t *testing.T) (chan error, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	victim := make(chan error, 1)
+	asked := h.r.lookupCount()
+	go func() {
+		_, done, err := h.m.EnsureRunning(ctx, "model-b")
+		if err == nil {
+			done()
+		}
+		victim <- err
+	}()
+	waitUntil(t, 5*time.Second, "the victim's request to be admitted", func() bool { return h.r.lookupCount() > asked })
+	return victim, cancel
+}
+
+// victimStaysDown fails the test if the victim starts again within d.
+func (h *firstClaimHost) victimStaysDown(t *testing.T, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if n := countInvocations(t, h.invocations); n != 1 {
+			t.Fatalf("victim started %d times while the beneficiary's resolve ran, want 1", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

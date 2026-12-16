@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Shared libraries of a started binary (storage-servers section 18): a
@@ -244,15 +245,20 @@ type dependencyResult struct {
 // cannot push its answer back for ever. A request that joins an instance
 // already waiting joins that wait. The wait ends, and the tag with it, when
 // the answer is taken or refuses the instance, or when nothing wants the
-// instance up any more (noteWaitEnded); the next wait is tagged afresh.
+// instance up any more: on the request paths through noteWaitEnded, for a
+// request that finds an instance nothing wanted up in handleEnsure, and
+// structurally in the sweep endUnwantedDependencyWaits after every event
+// and in applyConfig; the next wait is tagged afresh. A first claim
+// (st.firstClaimUntil, heldForFirstClaim) is the wait's too: it is kept
+// across a continuing wait exactly like the tag and dropped with it.
 // A burst instance waits for its own resolve too: there is no result it
 // could be refused in favour of.
 func (o *owner) heldForDependencies(st *specState, specID string, wasWaiting bool) bool {
 	st.libDirs = nil
 	ready := st.depsReady
 	st.depsReady = nil
-	tag := st.depsGen
-	st.depsGen = 0
+	tag, claim := st.depsGen, st.firstClaimUntil
+	st.depsGen, st.firstClaimUntil = 0, time.Time{}
 	if !o.policy.resolvesDependencies(st.spec) {
 		return false
 	}
@@ -267,9 +273,9 @@ func (o *owner) heldForDependencies(st *specState, specID string, wasWaiting boo
 	// it (it was a later generation) needs the next one to be running.
 	gen := o.requestDependencies(st.spec.Binary)
 	if !wasWaiting || tag == 0 {
-		tag = gen
+		tag, claim = gen, time.Time{}
 	}
-	st.depsGen = tag
+	st.depsGen, st.firstClaimUntil = tag, claim
 	st.waitingOnDeps = true
 	st.decidedTurn = 0
 	slog.Debug("runtime: instance waits for the verification of its installed package and shared libraries", "spec", specID)
@@ -370,11 +376,12 @@ func (o *owner) answerDependencyWaiters(waits func(*specState) bool, c cmdDepend
 }
 
 // endDependencyWait ends st's dependency wait: no longer selected by a
-// resolve's answer, and its generation tag dropped so a later wait cannot
-// inherit it.
+// resolve's answer, its generation tag dropped so a later wait cannot
+// inherit it, and its first claim (heldForFirstClaim) with it.
 func endDependencyWait(st *specState) {
 	st.waitingOnDeps = false
 	st.depsGen = 0
+	st.firstClaimUntil = time.Time{}
 }
 
 // endUnwantedDependencyWaits is the structural end of a dependency wait: it
@@ -393,19 +400,20 @@ func (o *owner) endUnwantedDependencyWaits() {
 }
 
 // heldForFirstClaim is admitAndStart's step after heldForDependencies and
-// reports whether it held st back. A victim that exited for an eviction
-// keeps naming in drainedFor the beneficiaries left waiting for their
-// dependency resolve (onProcExited). Until those waits end, the freed
-// capacity is theirs: every other start waits, the victim's own included,
-// queued, state untouched, nothing evicted -- the first refusal drainedFor
-// gives a beneficiary that starts at once, extended over its resolve. Once
-// the last claim is gone, however its wait ended, the owner wakes the held
-// starts (wakeFirstClaimHeld). A beneficiary named in a claim is never held
-// by one.
-func (o *owner) heldForFirstClaim(st *specState, specID string) bool {
-	named := o.namedInFirstClaim(st)
-	claimed := o.pruneFirstClaims()
-	if !claimed || (named && len(st.drainedFor) == 0) {
+// reports whether it held st back. The beneficiary of an eviction whose
+// victim has exited holds first refusal on the freed capacity while the one
+// dependency wait that began at the victim's exit goes on: its first claim
+// (specState.firstClaimUntil, granted by onProcExited through
+// grantFirstClaim). While any claim stands (firstClaimsStanding), every
+// other start waits, the victim's own included, queued, state untouched,
+// nothing evicted -- the first refusal drainedFor gives a beneficiary that
+// starts at once, extended over its resolve. A start that itself holds, or
+// in this very admission consumed, a claim (wasClaiming) is never held by
+// one: two beneficiaries of one victim compete for the slot as before. Once
+// the last claim is gone, however it ended, the owner wakes the held starts
+// (wakeFirstClaimHeld).
+func (o *owner) heldForFirstClaim(st *specState, specID string, wasClaiming bool) bool {
+	if wasClaiming || !o.firstClaimsStanding() {
 		return false
 	}
 	o.firstClaimHeld = true
@@ -414,52 +422,100 @@ func (o *owner) heldForFirstClaim(st *specState, specID string) bool {
 	return true
 }
 
-// namedInFirstClaim reports whether a stopped victim's drainedFor names st.
-func (o *owner) namedInFirstClaim(st *specState) bool {
-	for _, v := range o.specs {
-		if v.proc != nil {
-			continue
-		}
-		for _, id := range v.drainedFor {
-			if o.specs[id] == st {
-				return true
-			}
-		}
+// grantFirstClaim gives st, a beneficiary onProcExited has just asked and
+// left waiting for its fresh resolve, the first claim on the capacity its
+// eviction freed, until firstClaimBound from now, and arms the timer that
+// ends an unanswered claim (armFirstClaimTimer). The claim is the wait's:
+// heldForDependencies keeps it across a continuing wait and drops it for a
+// new one, endDependencyWait ends it with the wait, and firstClaimsStanding
+// ends it at its bound. It is never granted to an instance that is not
+// waiting, so no claim can be recorded for a wait that already ended.
+func (o *owner) grantFirstClaim(st *specState) {
+	if !st.waitingOnDeps || st.proc != nil {
+		return
 	}
-	return false
+	st.firstClaimUntil = time.Now().Add(firstClaimBound)
+	o.armFirstClaimTimer()
 }
 
-// pruneFirstClaims drops from every stopped victim's drainedFor the
-// beneficiaries no longer waiting for their dependency resolve, and reports
-// whether any claim is left.
-func (o *owner) pruneFirstClaims() bool {
-	left := false
-	for _, v := range o.specs {
-		if v.proc != nil || len(v.drainedFor) == 0 {
+// firstClaimsStanding reports whether any beneficiary still holds a first
+// claim: it is waiting for its dependency resolve and its claim's bound has
+// not passed. A claim whose bound passed is ended here, with a warning: the
+// resolve it waited for has not answered within firstClaimBound.
+func (o *owner) firstClaimsStanding() bool {
+	now := time.Now()
+	standing := false
+	for id, st := range o.specs {
+		if st.firstClaimUntil.IsZero() {
 			continue
 		}
-		var kept []string
-		for _, id := range v.drainedFor {
-			if b := o.specs[id]; b != nil && b.waitingOnDeps {
-				kept = append(kept, id)
-			}
+		if !st.waitingOnDeps || st.proc != nil {
+			st.firstClaimUntil = time.Time{} // the wait ended without endDependencyWait: no claim without a wait
+			continue
 		}
-		v.drainedFor = kept
-		left = left || len(kept) > 0
+		if !now.Before(st.firstClaimUntil) {
+			st.firstClaimUntil = time.Time{}
+			slog.Warn("runtime: an eviction beneficiary's package verification has not answered within the first-claim bound; other starts go on", "spec", id, "bound", firstClaimBound)
+			continue
+		}
+		standing = true
 	}
-	return left
+	return standing
+}
+
+// armFirstClaimTimer arms the owner's single first-claim timer for the
+// earliest standing claim's bound, unless one is armed already: when it
+// fires (cmdFirstClaimBound) the owner's per-event wakeFirstClaimHeld ends
+// the expired claims and wakes the held starts, and the handler re-arms it
+// for the claims granted meanwhile. Registered in m.wg like the grace timer,
+// so handleClose cancels it.
+func (o *owner) armFirstClaimTimer() {
+	if o.firstClaimTimer != nil || o.closing {
+		return
+	}
+	var earliest time.Time
+	for _, st := range o.specs {
+		if !st.firstClaimUntil.IsZero() && (earliest.IsZero() || st.firstClaimUntil.Before(earliest)) {
+			earliest = st.firstClaimUntil
+		}
+	}
+	if earliest.IsZero() {
+		return
+	}
+	o.firstClaimTimer = o.m.scheduleAfter(time.Until(earliest)+firstClaimSlack, func() {
+		o.m.postCmd(cmdFirstClaimBound{})
+	})
+}
+
+// handleFirstClaimBound is the first-claim timer's command: the timer has
+// fired, so the claims whose bound passed are ended and it is re-armed for
+// whatever claims are left (never for an ended one, so it cannot spin); the
+// run loop's wakeFirstClaimHeld that follows every command does the rest.
+func (o *owner) handleFirstClaimBound() {
+	o.firstClaimTimer = nil
+	o.firstClaimsStanding()
+	o.armFirstClaimTimer()
 }
 
 // wakeFirstClaimHeld re-asks, through the ordinary admission wake, the
 // starts a first claim held back, once no claim is left. The owner calls it
 // after every event it handles; a no-op unless heldForFirstClaim held one.
 func (o *owner) wakeFirstClaimHeld() {
-	if !o.firstClaimHeld || o.closing || o.pruneFirstClaims() {
+	if !o.firstClaimHeld || o.closing || o.firstClaimsStanding() {
 		return
 	}
 	o.firstClaimHeld = false
 	o.wakeAdmissionCandidates()
 }
+
+// firstClaimSlack is added to the first-claim timer so that it fires once
+// the bound has passed by the owner's clock, like graceWakeSlack.
+const firstClaimSlack = 5 * time.Millisecond
+
+// cmdFirstClaimBound is the first-claim timer's wake (armFirstClaimTimer).
+type cmdFirstClaimBound struct{}
+
+func (cmdFirstClaimBound) isCommand() {}
 
 // refuseDependencyWaiters is handleDependenciesResolved's failure path:
 // every instance waits selects stops waiting, and each one still wanted up

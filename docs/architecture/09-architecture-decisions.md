@@ -17338,14 +17338,20 @@ finds instead.
   and an instance takes only the answer of a resolve that began no earlier than its wait: the instances already waiting
   when it begins share it, a burst instance included, and an instance that begins waiting while one is running waits
   for the next generation, requested as soon as the running one answers, so a stale OK or failure never decides it. A
-  wait begins at the instance's first hold for the resolve and ends when it takes an answer, is refused, or nothing
-  wants it up any more (no queued request and no pin, `force_running` or `min_instances` floor, however that came
-  about, an Apply withdrawing the floor included; the agent ends such waits after every event it handles). A re-ask
-  during the wait (a new request for the instance, which joins the wait, a release, exit or Apply elsewhere) keeps its
-  generation, so routine traffic cannot starve the start. An answer spent on an admission that then evicts is not
-  carried over the eviction: when the victim exits the beneficiary, asked first, waits for a fresh resolve and keeps
-  the first refusal on the freed capacity meanwhile; no other start, the victim's included, is admitted until the
-  beneficiary's wait ends, and the held starts are then asked again. A result is handed only to the admission its own wake
+  wait begins when the instance is first held for the resolve. It ends when the instance takes an answer, is refused, or
+  nothing wants it up any more: no queued request and no pin, `force_running` or `min_instances` floor (for a cluster
+  head: no queued cluster start), however that came about (a request withdrawn, timed out or failed, an Apply
+  withdrawing the floor or removing the instance); the agent ends such waits after every event it handles. While a wait
+  lasts, a re-ask (a new request for the instance, which joins its wait, or a release, exit or Apply elsewhere) keeps
+  its generation. An answer spent on an admission that then evicts is not carried over the eviction: when the victim
+  exits, the beneficiary is asked first, waits for a fresh resolve and holds first refusal on the freed capacity for
+  that one wait: no other start, the victim's included, is admitted while it lasts. The claim is the wait's: it ends
+  with it, however the wait ends, is never carried into a later wait of the beneficiary, and ends at the latest 30 s
+  after the exit if the resolve has not answered by then; the starts held for it are then asked again. The claim is
+  bounded rather than narrowed to the starts that would take the beneficiary's capacity: narrowing would need a second
+  admission decision per held start, against the beneficiary's demand on every axis Admit weighs (RAM, VRAM per GPU,
+  siblings, grace), duplicating the policy and liable to drift from it, while the bound keeps one flag per beneficiary
+  and makes the worst case for an unrelated start a constant. A result is handed only to the admission its own wake
   triggers and never reused for a later start: every start resolves again, and what it saves is exactly what
   ADR-137's check saves, the hash cache keyed by file identity, size, mtime and ctime, so no time window can skip a
   re-hash that a changed file would need. A failure refuses every waiting instance.

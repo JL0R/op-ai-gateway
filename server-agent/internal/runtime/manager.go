@@ -117,6 +117,14 @@ var (
 	// short enough to need no gateway-side action -- the same order of
 	// magnitude as backoffBase's own default.
 	notPermittedRetryInterval = 5 * time.Second
+	// firstClaimBound bounds an eviction beneficiary's first claim on the
+	// freed capacity (heldForFirstClaim): a claim whose dependency resolve
+	// has not answered by then ends, and the starts it held go on. It equals
+	// installedVerifyFreshness, the window ADR-137 trusts an off-owner
+	// verification for: a resolve on the warm hash cache answers in
+	// milliseconds, a cold one hashes the packages once, and one still
+	// running after this long is not worth holding every other start for.
+	firstClaimBound = 30 * time.Second
 )
 
 // Cold-start RAM bootstrap failure-handling knobs (task 4.4). These bound the
@@ -1569,8 +1577,17 @@ type specState struct {
 	// wait did, so a file changed before the wait began is always re-read
 	// (heldForDependencies). It is set when the wait begins, kept while the
 	// wait goes on (re-asks included) and 0 once it ends: answered, refused,
-	// or nothing wants the instance up any more (noteWaitEnded).
+	// or nothing wants the instance up any more (noteWaitEnded, and the sweep
+	// endUnwantedDependencyWaits).
 	depsGen uint64
+	// firstClaimUntil is non-zero while this instance holds the first claim
+	// on the capacity its eviction freed (heldForFirstClaim): onProcExited
+	// granted it (grantFirstClaim) when the victim's exit left the instance
+	// waiting for its fresh dependency resolve, and it is that one wait's --
+	// kept across the wait's re-asks like depsGen, dropped with it by
+	// heldForDependencies and endDependencyWait, never carried into a later
+	// wait -- and ends at the latest at this instant (firstClaimBound).
+	firstClaimUntil time.Time
 
 	// decidedTurn is the owner turn (owner.turn) of this instance's latest FULL
 	// admission decision -- one that went on to build a snapshot, whatever its
@@ -1770,9 +1787,9 @@ type specState struct {
 	// drain-stopped for -- set by admitAndStart when Admit picks this spec
 	// as an eviction victim, consumed by onProcExited, and empty for every
 	// other kind of stop (idle unload, config removal, force_stopped,
-	// shutdown). On the stopped victim it keeps naming the beneficiaries
-	// that onProcExited's asks left waiting for their dependency resolve,
-	// until those waits end (heldForFirstClaim prunes it).
+	// shutdown). A beneficiary the exit's ask leaves waiting for its
+	// dependency resolve keeps its first refusal as a first claim of its own
+	// (specState.firstClaimUntil), not here.
 	//
 	// It exists to give the beneficiary first refusal on the slot its own
 	// eviction just freed. Without it the victim re-admits itself first
@@ -1924,8 +1941,11 @@ type owner struct {
 	depsGen      uint64
 	// firstClaimHeld is true while heldForFirstClaim may have held a start
 	// back for an eviction beneficiary's resolve; wakeFirstClaimHeld wakes
-	// them once no claim is left.
-	firstClaimHeld bool
+	// them once no claim is left. firstClaimTimer is the owner's single timer
+	// for the earliest claim's bound (armFirstClaimTimer), nil when none is
+	// armed; registered in m.wg, cancelled by handleClose.
+	firstClaimHeld  bool
+	firstClaimTimer *time.Timer
 	// wslSweepDue names the distros the orphan sweep has yet to visit: set by
 	// the applyConfig whose document first names the distro in a wsl spec,
 	// cleared as the distro's first UID answer starts its sweep, so a distro
@@ -2073,6 +2093,8 @@ func (o *owner) handle(cmd command) {
 		o.handleStableRun(c)
 	case cmdDrainGraceExpired:
 		o.handleDrainGraceExpired(c)
+	case cmdFirstClaimBound:
+		o.handleFirstClaimBound()
 	case cmdKillGraceExpired:
 		o.handleKillGraceExpired(c)
 	case cmdMeasured:
@@ -3633,9 +3655,12 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// nor a grace waiter, and a stale true must never be able to select it for a
 	// sample or grace wake.
 	wasWaitingOnWSLVM := st.waitingOnWSLVM
-	// A dependency wait that is still going on keeps its generation tag
-	// across this re-ask (heldForDependencies).
+	// A dependency wait that is still going on keeps its generation tag and
+	// its first claim across this re-ask (heldForDependencies); a claim it
+	// held going in, kept or consumed, exempts it from being held by one
+	// (heldForFirstClaim).
 	wasWaitingOnDeps := st.waitingOnDeps
+	wasClaiming := !st.firstClaimUntil.IsZero()
 	st.waitingOnRAM = false
 	st.waitingOnWSLVM = false
 	st.waitingOnWSLStart = false
@@ -3700,7 +3725,7 @@ func (o *owner) admitAndStartWith(specID string, mayEvict bool) {
 	// The beneficiary of an eviction whose victim has exited keeps first
 	// refusal on the freed capacity while its own dependency resolve runs:
 	// no other start may take it first (heldForFirstClaim).
-	if o.heldForFirstClaim(st, specID) {
+	if o.heldForFirstClaim(st, specID, wasClaiming) {
 		return
 	}
 	// Checked before admission, so nothing is evicted for a member that
@@ -5751,9 +5776,10 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 	// Whoever this generation was evicted FOR gets its admission attempt
 	// before this spec may re-admit itself -- see specState.drainedFor.
 	// Consumed unconditionally: the claim belongs to THIS generation's exit,
-	// and a later drain records its own beneficiaries. Only the beneficiaries
-	// still waiting for their dependency resolve after being asked are put
-	// back below (heldForFirstClaim prunes the rest).
+	// and a later drain records its own beneficiaries. A beneficiary the ask
+	// leaves waiting for its dependency resolve carries its first refusal on
+	// as a first claim of its own (grantFirstClaim), which ends with that
+	// wait.
 	drainedFor := st.drainedFor
 	st.drainedFor = nil
 	// I4 fix: classify by whether THIS GENERATION ever passed a health
@@ -5867,10 +5893,14 @@ func (o *owner) onProcExited(st *specState, exitErr error) {
 				o.reask(id)
 			}
 			// A beneficiary those asks left waiting for its dependency
-			// resolve keeps its first refusal until that resolve answers:
-			// the claim stays recorded on this stopped victim, and every
-			// other start is held meanwhile (heldForFirstClaim).
-			st.drainedFor = drainedFor
+			// resolve keeps its first refusal while that one wait lasts, at
+			// most firstClaimBound: every other start, this victim's own
+			// below included, is held meanwhile (heldForFirstClaim).
+			for _, id := range drainedFor {
+				if b := o.specs[id]; b != nil {
+					o.grantFirstClaim(b)
+				}
+			}
 			// For a burst instance with nobody waiting this is also where it
 			// is retired (admitAndStart's deferred retireIfSpent).
 			o.admitAndStart(st.spec.ID)
@@ -6872,6 +6902,7 @@ func (o *owner) handleClose() {
 	// wake.
 	cancelTimer(o.m, &o.graceTimer)
 	o.graceTimerAt = time.Time{}
+	cancelTimer(o.m, &o.firstClaimTimer)
 	// Every log-file tailer still in its post-exit grace ends now, with one
 	// final read (#430): the agent is going away, and Close waits for each of
 	// them (awaitLogFileTails is in m.wg). The tailers of the drains begun
