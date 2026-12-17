@@ -252,6 +252,10 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 			t.Fatalf("create mirror cache delete: %v", err)
 		}
 
+		if err := s.ReplaceWorkloadKinds(ctx, "srv_casc", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+			t.Fatalf("replace workload kinds: %v", err)
+		}
+
 		// --- every read must see the seeded row BEFORE the delete, so a
 		// post-delete "empty" assertion is never vacuous.
 		assertCascadeState(t, ctx, s, affinityKey, true)
@@ -486,6 +490,12 @@ func assertCascadeState(t *testing.T, ctx context.Context, s routing.Store, affi
 		}
 	}
 	check("mirror_cache_deletes", hasCacheDelete)
+
+	workloadKinds, err := s.WorkloadKinds(ctx, "srv_casc")
+	if err != nil {
+		t.Fatalf("%s: WorkloadKinds: %v", stage, err)
+	}
+	check("workload_server_kinds", len(workloadKinds) > 0)
 }
 
 // TestRoutingStoreDeleteApplicationAndMappingCascade covers the same defect

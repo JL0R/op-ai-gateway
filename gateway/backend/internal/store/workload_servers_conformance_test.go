@@ -5,6 +5,9 @@ package store
 
 import (
 	"context"
+	"errors"
+	"op-ai-gateway/internal/routing"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -51,6 +54,82 @@ func TestConformanceManagerWorkloadFlagDefaultsOff(t *testing.T) {
 		perms, _ = s.UserGroupManagerPerms(ctx, "ugrp_wf_adm")
 		if perms[0].CanManageWorkloadServers {
 			t.Fatalf("flag did not clear: %+v", perms[0])
+		}
+	})
+}
+
+// TestConformanceWorkloadKindsRoundTrip pins replace/read in canonical order,
+// clearing with an empty set, the invalid-set rejection and the unknown server.
+func TestConformanceWorkloadKindsRoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		srv := seedNarrowWriterServer(ctx, t, s, now)
+		got, err := s.WorkloadKinds(ctx, srv.ID)
+		if err != nil || got == nil || len(got) != 0 {
+			t.Fatalf("initial kinds = %#v, %v; want empty non-nil", got, err)
+		}
+		in := []routing.WorkloadKind{{Kind: "vm", Hypervisor: "qemu"}, {Kind: "docker"}, {Kind: "native"}, {Kind: "Docker"}}
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, in); err != nil {
+			t.Fatalf("replace: %v", err)
+		}
+		want := []routing.WorkloadKind{{Kind: "native"}, {Kind: "docker"}, {Kind: "vm", Hypervisor: "qemu"}}
+		if got, err = s.WorkloadKinds(ctx, srv.ID); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("kinds = %v, %v; want %v", got, err, want)
+		}
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, []routing.WorkloadKind{{Kind: "vm"}}); !errors.Is(err, routing.ErrWorkloadHypervisorRequired) {
+			t.Fatalf("invalid set = %v, want ErrWorkloadHypervisorRequired", err)
+		}
+		if got, _ = s.WorkloadKinds(ctx, srv.ID); !reflect.DeepEqual(got, want) {
+			t.Fatalf("rejected replace changed kinds to %v", got)
+		}
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.WorkloadKinds(ctx, srv.ID); !reflect.DeepEqual(got, []routing.WorkloadKind{{Kind: "docker"}}) {
+			t.Fatalf("replace did not replace: %v", got)
+		}
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = s.WorkloadKinds(ctx, srv.ID); err != nil || got == nil || len(got) != 0 {
+			t.Fatalf("after clear = %#v, %v; want empty non-nil", got, err)
+		}
+		if err := s.ReplaceWorkloadKinds(ctx, "srv_nope", []routing.WorkloadKind{{Kind: "docker"}}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// TestConformanceRemovingWorkloadRoleClearsKinds pins that dropping the
+// workload role deletes the kinds, and re-adding the role does not bring them
+// back.
+func TestConformanceRemovingWorkloadRoleClearsKinds(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		srv := seedNarrowWriterServer(ctx, t, s, now)
+		both := []string{routing.ServerRoleAI, routing.ServerRoleWorkload}
+		if err := s.UpdateServerRoles(ctx, srv.ID, both); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := s.WorkloadKinds(ctx, srv.ID); len(got) != 1 {
+			t.Fatalf("seeded kinds = %v, want 1", got)
+		}
+		if err := s.UpdateServerRoles(ctx, srv.ID, []string{routing.ServerRoleAI}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.WorkloadKinds(ctx, srv.ID); err != nil || len(got) != 0 {
+			t.Fatalf("after dropping workload: %v, %v; want empty", got, err)
+		}
+		if err := s.UpdateServerRoles(ctx, srv.ID, both); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.WorkloadKinds(ctx, srv.ID); err != nil || len(got) != 0 {
+			t.Fatalf("after re-adding workload: %v, %v; want still empty", got, err)
 		}
 	})
 }

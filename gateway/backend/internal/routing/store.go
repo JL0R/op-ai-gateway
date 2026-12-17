@@ -3984,6 +3984,7 @@ type Store interface {
 	ServerStore
 	LANInterfacesStore
 	ServerRolesStore
+	WorkloadKindsStore
 	StorageCatalogStore
 	InstalledPackageStore
 	MirrorStore

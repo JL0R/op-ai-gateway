@@ -12,7 +12,7 @@ Plan: `docs/superpowers/plans/2026-12-17-workload-servers-foundation.md`
 - [x] Task 2: Migration 145 and the manager right `can_manage_workload_servers`
 - [x] Task 3: Access gates for the workload side
 - [x] Task 4: Module switch `workload_enabled` and probe route
-- [ ] Task 5: Workload kinds in the store
+- [x] Task 5: Workload kinds in the store
 - [ ] Task 6: Agent `workload` block in memory and the effective state
 - [ ] Task 7: Server DTO, list route and kinds route
 
@@ -41,5 +41,6 @@ Plan: `docs/superpowers/plans/2026-12-17-workload-servers-foundation.md`
 
 ## Next step
 
-Task 4 (see the plan, Phase 1).
+Task 6 (see the plan, Phase 2).
 - Task 4 added `service_workload_module.go` (`workloadEnabledKey`, cached `WorkloadModuleEnabled`, raw-read fail-closed `RequireWorkloadModule`, `checkWorkloadRoleAddition` wired into `SetServerRoles` and `CreateServer`), `ErrWorkloadModuleDisabled`, the `workload_enabled` system setting (DTO, request, write, cache invalidation; classified in `nonReconcileFields`), the `portal.API` methods (wrapper regenerated), and `gateway/portal_workload_module_endpoints.go` (`requireWorkloadModule`, probe `GET /api/portal/workload/enabled` -> `{"enabled": bool}`, shared 409 row). Nothing calls `requireWorkloadModule` yet: Task 7 uses it on the workload routes. `newAccessFixture` now switches the workload module on (like storage), so role-right tests see rights errors, not the module guard.
+- Task 5 added `routing.WorkloadKind`, `NormalizeWorkloadKinds`, four typed errors (`*ServerRoleError`, German) and `WorkloadKindsStore` (`WorkloadKinds`, `ReplaceWorkloadKinds`), embedded in `routing.Store`; SQL in `store/sqlite_workload_kinds.go`, memory map `workloadKinds`. `UpdateServerRoles` is now one transaction (SQL) and clears the kinds when `workload` leaves the role set (memory too); `DeleteAIServer` clears the memory map, cascade test reads kinds. Tracing wrapper regenerated. Kinds are not validated against the server's role in the store: Task 7's route must require the workload role.
