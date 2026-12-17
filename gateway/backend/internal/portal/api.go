@@ -37,6 +37,7 @@ type API interface {
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
 	NoteInstalledPackagesReported(string, time.Time)
+	NoteWorkloadCaps(string, *WorkloadCaps)
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error

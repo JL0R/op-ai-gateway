@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"op-ai-gateway/internal/routing"
+	"regexp"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+)
+
+// AgentFeatureWorkloadRole is the feature an agent declares when it can report
+// the workload block (which workload kinds the operator allowed on it and
+// whether each is available). It is declared unconditionally.
+const AgentFeatureWorkloadRole = "workload_role"
+
+// Effective states of one workload kind on one server.
+const (
+	WorkloadStateUsable           = "usable"
+	WorkloadStateNotEnabled       = "not_enabled"
+	WorkloadStateAgentOffline     = "agent_offline"
+	WorkloadStateAgentUnsupported = "agent_unsupported"
+	WorkloadStateNotAllowed       = "not_allowed"
+	WorkloadStateUnavailable      = "unavailable"
+)
+
+const maxWorkloadVersionLen = 64
+
+var workloadReasonPattern = regexp.MustCompile(`^[a-z_]{1,64}$`)
+
+// WorkloadKindCaps is the agent's report for one workload kind: whether the
+// operator allowed it on the host and whether it can run right now.
+type WorkloadKindCaps struct {
+	Allowed   bool   `json:"allowed"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Rootless  bool   `json:"rootless,omitempty"`
+}
+
+// WorkloadCaps is the telemetry "workload" block. A kind the agent does not
+// report is nil.
+type WorkloadCaps struct {
+	Native *WorkloadKindCaps `json:"native"`
+	Docker *WorkloadKindCaps `json:"docker"`
+	QEMU   *WorkloadKindCaps `json:"qemu"`
+}
+
+// ParseWorkloadCaps parses and validates the block. A malformed block, a
+// reason that is not a short lowercase code, or an overlong or non-printable
+// version is invalid as a whole: (nil, false).
+func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
+	var c WorkloadCaps
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, false
+	}
+	for _, k := range []*WorkloadKindCaps{c.Native, c.Docker, c.QEMU} {
+		if k == nil {
+			continue
+		}
+		if k.Reason != "" && !workloadReasonPattern.MatchString(k.Reason) {
+			return nil, false
+		}
+		if utf8.RuneCountInString(k.Version) > maxWorkloadVersionLen {
+			return nil, false
+		}
+		for _, r := range k.Version {
+			if !unicode.IsPrint(r) {
+				return nil, false
+			}
+		}
+	}
+	return &c, true
+}
+
+// workloadRuntime holds the agents' latest workload blocks. Unlike the
+// persisted capability blocks, an absent block is not "unchanged": it replaces
+// the value with nil, so a sample without the block allows nothing.
+type workloadRuntime struct {
+	mu   sync.RWMutex
+	caps map[string]*WorkloadCaps
+}
+
+// NoteWorkloadCaps replaces the in-memory workload block of serverID; nil
+// clears it. The registry keeps its own copy.
+func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
+	s.workload.mu.Lock()
+	defer s.workload.mu.Unlock()
+	if caps == nil {
+		delete(s.workload.caps, serverID)
+		return
+	}
+	if s.workload.caps == nil {
+		s.workload.caps = map[string]*WorkloadCaps{}
+	}
+	s.workload.caps[serverID] = cloneWorkloadCaps(caps)
+}
+
+// workloadCapsOf returns a copy of the server's workload block, nil when the
+// agent's latest sample carried none (or none arrived since this start).
+func (s *Service) workloadCapsOf(serverID string) *WorkloadCaps {
+	s.workload.mu.RLock()
+	defer s.workload.mu.RUnlock()
+	return cloneWorkloadCaps(s.workload.caps[serverID])
+}
+
+func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
+	if c == nil {
+		return nil
+	}
+	cp := func(k *WorkloadKindCaps) *WorkloadKindCaps {
+		if k == nil {
+			return nil
+		}
+		v := *k
+		return &v
+	}
+	return &WorkloadCaps{Native: cp(c.Native), Docker: cp(c.Docker), QEMU: cp(c.QEMU)}
+}
+
+// workloadAgentState reports, for the effective workload state of server,
+// whether its agent is online, whether its feature declaration is known and
+// whether it declares workload_role. A nil feature reader counts every agent
+// as known without any feature.
+func (s *Service) workloadAgentState(ctx context.Context, server routing.AIServer, values map[string]string, settingsOK bool) (online, featuresKnown, hasFeature bool) {
+	online = s.agentStatus(ctx, server, values, settingsOK) == "active"
+	if s.agentFeatures == nil {
+		return online, true, false
+	}
+	return online, s.agentFeatures.Known(server.ID), s.agentFeatures.Has(server.ID, AgentFeatureWorkloadRole)
+}
+
+// WorkloadKindDTO is one workload kind of a server with its effective state.
+type WorkloadKindDTO struct {
+	Kind       string `json:"kind"`
+	Hypervisor string `json:"hypervisor,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	State      string `json:"state"`
+	Reason     string `json:"reason,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Rootless   bool   `json:"rootless,omitempty"`
+	Available  *bool  `json:"available,omitempty"`
+}
+
+// workloadKindCapsFor selects the caps entry of a kind (vm maps to qemu).
+func workloadKindCapsFor(caps *WorkloadCaps, kind routing.WorkloadKind) *WorkloadKindCaps {
+	if caps == nil {
+		return nil
+	}
+	switch kind.Kind {
+	case routing.WorkloadKindNative:
+		return caps.Native
+	case routing.WorkloadKindDocker:
+		return caps.Docker
+	case routing.WorkloadKindVM:
+		if kind.Hypervisor == routing.HypervisorQEMU {
+			return caps.QEMU
+		}
+	}
+	return nil
+}
+
+// workloadKindStates lists every enabled kind with its effective state, plus
+// every kind the agent reports as allowed but that is not enabled (as
+// not_enabled, carrying what the agent reported), in canonical order.
+//
+// An enabled kind is, in precedence: agent_offline (agent not online or its
+// declaration unknown), agent_unsupported (no workload_role), not_allowed (no
+// block or the operator did not allow the kind), unavailable (allowed but
+// cannot run, with the reason), else usable.
+func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, online, featuresKnown, hasFeature bool) []WorkloadKindDTO {
+	enabledSet := map[routing.WorkloadKind]bool{}
+	for _, k := range enabled {
+		enabledSet[k] = true
+	}
+	canonical := []routing.WorkloadKind{
+		{Kind: routing.WorkloadKindNative},
+		{Kind: routing.WorkloadKindDocker},
+		{Kind: routing.WorkloadKindVM, Hypervisor: routing.HypervisorQEMU},
+	}
+	out := []WorkloadKindDTO{}
+	for _, kind := range canonical {
+		kc := workloadKindCapsFor(caps, kind)
+		isEnabled := enabledSet[kind]
+		if !isEnabled && (kc == nil || !kc.Allowed) {
+			continue
+		}
+		dto := WorkloadKindDTO{Kind: kind.Kind, Hypervisor: kind.Hypervisor, Enabled: isEnabled}
+		switch {
+		case !isEnabled:
+			dto.State = WorkloadStateNotEnabled
+			available := kc.Available
+			dto.Available = &available
+			dto.Reason, dto.Version, dto.Rootless = kc.Reason, kc.Version, kc.Rootless
+		case !online || !featuresKnown:
+			dto.State = WorkloadStateAgentOffline
+		case !hasFeature:
+			dto.State = WorkloadStateAgentUnsupported
+		case kc == nil || !kc.Allowed:
+			dto.State = WorkloadStateNotAllowed
+		case !kc.Available:
+			dto.State = WorkloadStateUnavailable
+			dto.Reason = kc.Reason
+		default:
+			dto.State = WorkloadStateUsable
+			dto.Version, dto.Rootless = kc.Version, kc.Rootless
+		}
+		out = append(out, dto)
+	}
+	return out
+}

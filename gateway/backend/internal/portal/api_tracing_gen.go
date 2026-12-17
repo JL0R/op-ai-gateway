@@ -2018,6 +2018,11 @@ func (_d *APIWithTracing) NoteUploadChunk(s1 string, t1 time.Time) {
 	return
 }
 
+func (_d *APIWithTracing) NoteWorkloadCaps(s1 string, wp1 *WorkloadCaps) {
+	_d.API.NoteWorkloadCaps(s1, wp1)
+	return
+}
+
 func (_d *APIWithTracing) NotifyClustersOfServer(ctx context.Context, s1 string) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.NotifyClustersOfServer")
 	defer span.End()

@@ -1073,6 +1073,8 @@ type Service struct {
 	// mirror is the storage mirror's write lock and its in-memory agent
 	// capabilities (service_mirror.go).
 	mirror mirrorRuntime
+	// workload is the agents' latest workload blocks (service_workload_servers.go).
+	workload workloadRuntime
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
