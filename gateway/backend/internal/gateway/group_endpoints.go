@@ -51,27 +51,29 @@ type groupMembersRequest struct {
 // (CanManageResources) + shared vendor accounts, issue #183
 // (CanManageVendorAccounts) + storage servers (CanManageStorageServers).
 type groupManagerRequest struct {
-	UserID                  string `json:"user_id"`
-	CanManageUsers          bool   `json:"can_manage_users"`
-	CanManageGroup          bool   `json:"can_manage_group"`
-	CanManageServers        bool   `json:"can_manage_servers"`
-	CanManageServices       bool   `json:"can_manage_services"`
-	CanManageResources      bool   `json:"can_manage_resources"`
-	CanManageVendorAccounts bool   `json:"can_manage_vendor_accounts"`
-	CanManageStorageServers bool   `json:"can_manage_storage_servers"`
+	UserID                   string `json:"user_id"`
+	CanManageUsers           bool   `json:"can_manage_users"`
+	CanManageGroup           bool   `json:"can_manage_group"`
+	CanManageServers         bool   `json:"can_manage_servers"`
+	CanManageServices        bool   `json:"can_manage_services"`
+	CanManageResources       bool   `json:"can_manage_resources"`
+	CanManageVendorAccounts  bool   `json:"can_manage_vendor_accounts"`
+	CanManageStorageServers  bool   `json:"can_manage_storage_servers"`
+	CanManageWorkloadServers bool   `json:"can_manage_workload_servers"`
 }
 
-// perms projects the seven permission flags onto the portal's ManagerPermissions
+// perms projects the eight permission flags onto the portal's ManagerPermissions
 // (the wire fields and their JSON tags are unchanged).
 func (r groupManagerRequest) perms() portal.ManagerPermissions {
 	return portal.ManagerPermissions{
-		CanManageUsers:          r.CanManageUsers,
-		CanManageGroup:          r.CanManageGroup,
-		CanManageServers:        r.CanManageServers,
-		CanManageServices:       r.CanManageServices,
-		CanManageResources:      r.CanManageResources,
-		CanManageVendorAccounts: r.CanManageVendorAccounts,
-		CanManageStorageServers: r.CanManageStorageServers,
+		CanManageUsers:           r.CanManageUsers,
+		CanManageGroup:           r.CanManageGroup,
+		CanManageServers:         r.CanManageServers,
+		CanManageServices:        r.CanManageServices,
+		CanManageResources:       r.CanManageResources,
+		CanManageVendorAccounts:  r.CanManageVendorAccounts,
+		CanManageStorageServers:  r.CanManageStorageServers,
+		CanManageWorkloadServers: r.CanManageWorkloadServers,
 	}
 }
 

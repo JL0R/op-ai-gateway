@@ -836,14 +836,15 @@ func (m *MemoryDirectory) UserGroupsForUser(ctx context.Context, userID, tier, s
 // mirroring the SQL row's
 // can_manage_users/can_manage_group/can_manage_servers/can_manage_services/can_manage_resources/can_manage_vendor_accounts/created_at.
 type userGroupManagerEntry struct {
-	canManageUsers          bool
-	canManageGroup          bool
-	canManageServers        bool
-	canManageServices       bool
-	canManageResources      bool
-	canManageVendorAccounts bool
-	canManageStorageServers bool // defaults to false (migration 126)
-	createdAt               time.Time
+	canManageUsers           bool
+	canManageGroup           bool
+	canManageServers         bool
+	canManageServices        bool
+	canManageResources       bool
+	canManageVendorAccounts  bool
+	canManageStorageServers  bool // defaults to false (migration 126)
+	canManageWorkloadServers bool // defaults to false (migration 145)
+	createdAt                time.Time
 }
 
 func (m *MemoryDirectory) SetUserGroupManager(ctx context.Context, groupID, userID string) error {
@@ -856,7 +857,7 @@ func (m *MemoryDirectory) SetUserGroupManager(ctx context.Context, groupID, user
 	// EXISTING row's permission flags are left untouched by a re-set; only a
 	// brand-new row picks up the "full co-manager rights" default (mirrors
 	// migration v48/v49/v51/v53/v90's `default 1` on the six older columns;
-	// canManageStorageServers is a newer write right and starts false).
+	// canManageStorageServers and canManageWorkloadServers are newer write rights and start false).
 	if _, ok := m.managers[groupID][userID]; !ok {
 		m.managers[groupID][userID] = userGroupManagerEntry{
 			canManageUsers:          true,
@@ -906,14 +907,15 @@ func (m *MemoryDirectory) UserGroupManagerPerms(ctx context.Context, groupID str
 	for userID, e := range m.managers[groupID] {
 		entries = append(entries, indexed{
 			perm: store.UserGroupManagerPerm{
-				UserID:                  userID,
-				CanManageUsers:          e.canManageUsers,
-				CanManageGroup:          e.canManageGroup,
-				CanManageServers:        e.canManageServers,
-				CanManageServices:       e.canManageServices,
-				CanManageResources:      e.canManageResources,
-				CanManageVendorAccounts: e.canManageVendorAccounts,
-				CanManageStorageServers: e.canManageStorageServers,
+				UserID:                   userID,
+				CanManageUsers:           e.canManageUsers,
+				CanManageGroup:           e.canManageGroup,
+				CanManageServers:         e.canManageServers,
+				CanManageServices:        e.canManageServices,
+				CanManageResources:       e.canManageResources,
+				CanManageVendorAccounts:  e.canManageVendorAccounts,
+				CanManageStorageServers:  e.canManageStorageServers,
+				CanManageWorkloadServers: e.canManageWorkloadServers,
 			},
 			createdAt: e.createdAt,
 		})
@@ -935,7 +937,7 @@ func (m *MemoryDirectory) UserGroupManagerPerms(ctx context.Context, groupID str
 // it updates an EXISTING co-manager row's permission flags and returns
 // ErrNotFound (never creates a row) when the group/user pair has none —
 // the memory-driver analog of a zero-rows-affected SQL UPDATE. perm.UserID
-// identifies the row; perm's seven Can* flags are the new values.
+// identifies the row; perm's eight Can* flags are the new values.
 func (m *MemoryDirectory) SetUserGroupManagerPermissions(ctx context.Context, groupID string, perm store.UserGroupManagerPerm) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -954,6 +956,7 @@ func (m *MemoryDirectory) SetUserGroupManagerPermissions(ctx context.Context, gr
 	e.canManageResources = perm.CanManageResources
 	e.canManageVendorAccounts = perm.CanManageVendorAccounts
 	e.canManageStorageServers = perm.CanManageStorageServers
+	e.canManageWorkloadServers = perm.CanManageWorkloadServers
 	group[perm.UserID] = e
 	return nil
 }
