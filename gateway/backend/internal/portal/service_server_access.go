@@ -17,6 +17,13 @@ func (s *Service) storageManageGroupIDs(ctx context.Context, principal auth.Toke
 	return s.manageGroupIDs(ctx, principal, func(p store.UserGroupManagerPerm) bool { return p.CanManageStorageServers })
 }
 
+// workloadManageGroupIDs returns the admin-tier groups the principal may manage
+// WORKLOAD servers through (owner or co-manager with CanManageWorkloadServers).
+// No other manager flag grants it and it grants none of the others.
+func (s *Service) workloadManageGroupIDs(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	return s.manageGroupIDs(ctx, principal, func(p store.UserGroupManagerPerm) bool { return p.CanManageWorkloadServers })
+}
+
 // manageGroupsForRoles returns the intersection of the manage sets of roles: a
 // group is in it only when the principal holds the right of every given role
 // there. For [ai] it is exactly serverManageGroupIDs.
@@ -30,6 +37,8 @@ func (s *Service) manageGroupsForRoles(ctx context.Context, principal auth.Token
 			set, err = s.serverManageGroupIDs(ctx, principal)
 		case routing.ServerRoleStorage:
 			set, err = s.storageManageGroupIDs(ctx, principal)
+		case routing.ServerRoleWorkload:
+			set, err = s.workloadManageGroupIDs(ctx, principal)
 		default:
 			set = map[string]bool{}
 		}
@@ -54,7 +63,7 @@ func (s *Service) manageGroupsForRoles(ctx context.Context, principal auth.Token
 
 // serverAccess says on which side of a server the caller holds the management
 // right. A side is only meaningful when the server carries that role.
-type serverAccess struct{ AI, Storage bool }
+type serverAccess struct{ AI, Storage, Workload bool }
 
 // linkedGroupManaged resolves the caller's manage set with load and reports
 // whether one of the server's linked admin groups is in it.
@@ -72,7 +81,7 @@ func linkedGroupManaged(groupIDs []string, load func() (map[string]bool, error))
 }
 
 // loadServerAccess loads the server and resolves the caller's access. An
-// unknown id is ErrServerNotFound. System scope and owners hold both sides;
+// unknown id is ErrServerNotFound. System scope and owners hold every side;
 // everyone else holds a side when one of the server's linked admin groups is in
 // the matching manage set. Only sides whose role the server carries are
 // resolved, so an ai-only server costs exactly what it always did.
@@ -82,7 +91,7 @@ func (s *Service) loadServerAccess(ctx context.Context, principal auth.Token, id
 		return routing.AIServer{}, serverAccess{}, ErrServerNotFound
 	}
 	if isSystem(principal) {
-		return server, serverAccess{AI: true, Storage: true}, nil
+		return server, serverAccess{AI: true, Storage: true, Workload: true}, nil
 	}
 	owners, err := s.routes.ServerOwners(ctx, id)
 	if err != nil {
@@ -90,7 +99,7 @@ func (s *Service) loadServerAccess(ctx context.Context, principal auth.Token, id
 	}
 	for _, ownerID := range owners {
 		if ownerID == principal.UserID {
-			return server, serverAccess{AI: true, Storage: true}, nil
+			return server, serverAccess{AI: true, Storage: true, Workload: true}, nil
 		}
 	}
 	groupIDs, err := s.routes.ServerAdminGroups(ctx, id)
@@ -119,6 +128,15 @@ func (s *Service) loadServerAccess(ctx context.Context, principal auth.Token, id
 		}
 		access.Storage = held
 	}
+	if server.HasRole(routing.ServerRoleWorkload) {
+		held, err := linkedGroupManaged(groupIDs, func() (map[string]bool, error) {
+			return s.workloadManageGroupIDs(ctx, principal)
+		})
+		if err != nil {
+			return routing.AIServer{}, serverAccess{}, err
+		}
+		access.Workload = held
+	}
 	return server, access, nil
 }
 
@@ -135,6 +153,21 @@ func (s *Service) authorizeStorageServer(ctx context.Context, principal auth.Tok
 	return server, nil
 }
 
+// authorizeWorkloadServer is the workload-side gate: the server must carry the
+// workload role and the caller must hold the workload side, else
+// ErrServerNotFound. The role is checked before the side, so system scope does
+// not see a server without the role either.
+func (s *Service) authorizeWorkloadServer(ctx context.Context, principal auth.Token, id string) (routing.AIServer, error) {
+	server, access, err := s.loadServerAccess(ctx, principal, id)
+	if err != nil {
+		return routing.AIServer{}, err
+	}
+	if !server.HasRole(routing.ServerRoleWorkload) || !access.Workload {
+		return routing.AIServer{}, ErrServerNotFound
+	}
+	return server, nil
+}
+
 // authorizeServerView admits a caller who holds the side of at least one role
 // the server carries (read-only server surfaces).
 func (s *Service) authorizeServerView(ctx context.Context, principal auth.Token, id string) (routing.AIServer, error) {
@@ -142,7 +175,8 @@ func (s *Service) authorizeServerView(ctx context.Context, principal auth.Token,
 	if err != nil {
 		return routing.AIServer{}, err
 	}
-	if (server.HasRole(routing.ServerRoleAI) && access.AI) || (server.HasRole(routing.ServerRoleStorage) && access.Storage) {
+	if (server.HasRole(routing.ServerRoleAI) && access.AI) || (server.HasRole(routing.ServerRoleStorage) && access.Storage) ||
+		(server.HasRole(routing.ServerRoleWorkload) && access.Workload) {
 		return server, nil
 	}
 	return routing.AIServer{}, ErrServerNotFound
@@ -156,12 +190,27 @@ func (s *Service) authorizeServerInfra(ctx context.Context, principal auth.Token
 	if err != nil {
 		return routing.AIServer{}, err
 	}
-	hasAI, hasStorage := server.HasRole(routing.ServerRoleAI), server.HasRole(routing.ServerRoleStorage)
-	coveredAI, coveredStorage := hasAI && access.AI, hasStorage && access.Storage
+	carried, covered := 0, 0
+	for _, side := range []struct {
+		role string
+		held bool
+	}{
+		{routing.ServerRoleAI, access.AI},
+		{routing.ServerRoleStorage, access.Storage},
+		{routing.ServerRoleWorkload, access.Workload},
+	} {
+		if !server.HasRole(side.role) {
+			continue
+		}
+		carried++
+		if side.held {
+			covered++
+		}
+	}
 	switch {
-	case (!hasAI || coveredAI) && (!hasStorage || coveredStorage):
+	case covered == carried:
 		return server, nil
-	case coveredAI || coveredStorage:
+	case covered > 0:
 		return routing.AIServer{}, ErrServerRoleRightMissing
 	default:
 		return routing.AIServer{}, ErrServerNotFound
@@ -171,10 +220,21 @@ func (s *Service) authorizeServerInfra(ctx context.Context, principal auth.Token
 // storageManagedServers returns the servers the caller manages on the storage
 // side (system: every server), role filtering is left to the caller.
 func (s *Service) storageManagedServers(ctx context.Context, principal auth.Token) ([]routing.AIServer, error) {
+	return s.managedServers(ctx, principal, s.storageManageGroupIDs)
+}
+
+// workloadManagedServers is storageManagedServers for the workload side.
+func (s *Service) workloadManagedServers(ctx context.Context, principal auth.Token) ([]routing.AIServer, error) {
+	return s.managedServers(ctx, principal, s.workloadManageGroupIDs)
+}
+
+// managedServers returns the servers the caller owns or reaches through a group
+// of the manage set that manageGroupIDs resolves (system: every server).
+func (s *Service) managedServers(ctx context.Context, principal auth.Token, manageGroupIDs func(context.Context, auth.Token) (map[string]bool, error)) ([]routing.AIServer, error) {
 	if isSystem(principal) {
 		return s.routes.AIServers(ctx)
 	}
-	manageGroups, err := s.storageManageGroupIDs(ctx, principal)
+	manageGroups, err := manageGroupIDs(ctx, principal)
 	if err != nil {
 		return nil, err
 	}
