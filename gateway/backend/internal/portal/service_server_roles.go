@@ -35,6 +35,9 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 	if err := s.checkStorageRoleAddition(ctx, server, desired); err != nil {
 		return ServerDTO{}, err
 	}
+	if err := s.checkWorkloadRoleAddition(ctx, server, desired); err != nil {
+		return ServerDTO{}, err
+	}
 	if err := s.checkAddedRoleRights(ctx, principal, server, desired); err != nil {
 		return ServerDTO{}, err
 	}

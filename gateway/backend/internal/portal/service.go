@@ -221,6 +221,11 @@ var (
 	ErrStorageModuleInUse    = errors.New("storage.module_in_use")
 	ErrMirrorModuleInUse     = errors.New("mirror.module_in_use")
 
+	// ErrWorkloadModuleDisabled is the 409 guard while the workload module switch
+	// (system setting workload_enabled, off by default) is off. See
+	// service_workload_module.go.
+	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
+
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
 	// (on by default) is off. api_key accounts are never affected. Mapped to a 409.
@@ -1098,6 +1103,9 @@ type Service struct {
 	// storageModuleFlags is the 5 s, invalidatable cache of the storage module
 	// switches (see service_storage_module.go). Zero value ready.
 	storageModuleFlags ttlcache.Cache[storageModuleFlagsResult]
+	// workloadModule is the 5 s, invalidatable cache of the workload module switch
+	// (see service_workload_module.go). Zero value ready.
+	workloadModule ttlcache.Cache[workloadModuleResult]
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
@@ -4633,6 +4641,9 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 		}
 	}
 	if err := s.checkStorageRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.checkWorkloadRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
 		return ServerDTO{}, err
 	}
 	if !isSystem(principal) {

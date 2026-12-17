@@ -364,6 +364,8 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	StorageModuleFlags(context.Context) (StorageModuleFlags, error)
 	RequireStorageModule(context.Context) error
+	WorkloadModuleEnabled(context.Context) (bool, error)
+	RequireWorkloadModule(context.Context) error
 	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)

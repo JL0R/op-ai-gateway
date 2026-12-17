@@ -29,7 +29,8 @@ func (f accessFixture) principals() map[string]auth.Token {
 func newAccessFixture(t *testing.T) accessFixture {
 	t.Helper()
 	e := newGroupTestEnv(t)
-	enableStorageModules(t, e.svc) // storage roles can only be added while the module is on
+	enableStorageModules(t, e.svc)    // storage roles can only be added while the module is on
+	setWorkloadModule(t, e.svc, true) // likewise the workload role
 	for _, id := range []string{"usr_s", "usr_owner", "usr_agowner", "usr_ai", "usr_st", "usr_both"} {
 		role := "admin"
 		if id == "usr_s" {

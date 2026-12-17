@@ -2560,6 +2560,18 @@ func (_d *APIWithTracing) RequireStorageModule(ctx context.Context) (err error) 
 	return _d.API.RequireStorageModule(ctx)
 }
 
+func (_d *APIWithTracing) RequireWorkloadModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireWorkloadModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireWorkloadModule(ctx)
+}
+
 func (_d *APIWithTracing) ResetPriceList(ctx context.Context, t1 auth.Token) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResetPriceList")
 	defer span.End()
@@ -3989,4 +4001,16 @@ func (_d *APIWithTracing) VoiceRunHistory(ctx context.Context, t1 auth.Token, s1
 		}
 	}()
 	return _d.API.VoiceRunHistory(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadModuleEnabled")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadModuleEnabled(ctx)
 }
