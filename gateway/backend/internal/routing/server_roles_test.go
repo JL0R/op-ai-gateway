@@ -49,3 +49,21 @@ func TestAIServerHasRoleDefaultsToAI(t *testing.T) {
 		t.Fatalf("dual-role server must have both")
 	}
 }
+
+func TestNormalizeServerRolesAcceptsWorkload(t *testing.T) {
+	got, err := NormalizeServerRoles([]string{" Workload ", "ai"})
+	if err != nil || !reflect.DeepEqual(got, []string{"ai", "workload"}) {
+		t.Fatalf("workload+ai = %v, %v, want [ai workload]", got, err)
+	}
+	got, err = NormalizeServerRoles([]string{"workload", "storage", "ai"})
+	if err != nil || !reflect.DeepEqual(got, []string{"ai", "storage", "workload"}) {
+		t.Fatalf("all three = %v, %v, want [ai storage workload]", got, err)
+	}
+	got, err = NormalizeServerRoles([]string{"workload"})
+	if err != nil || !reflect.DeepEqual(got, []string{"workload"}) {
+		t.Fatalf("workload only = %v, %v, want [workload]", got, err)
+	}
+	if _, err := NormalizeServerRoles([]string{"vm"}); !errors.Is(err, ErrServerRoleUnknown) {
+		t.Fatalf("vm = %v, want ErrServerRoleUnknown", err)
+	}
+}

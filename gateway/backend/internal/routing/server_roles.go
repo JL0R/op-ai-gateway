@@ -10,10 +10,11 @@ import (
 )
 
 // The roles a server can carry. A server has at least one; canonical order is
-// ServerRoleAI, ServerRoleStorage.
+// ServerRoleAI, ServerRoleStorage, ServerRoleWorkload.
 const (
-	ServerRoleAI      = "ai"
-	ServerRoleStorage = "storage"
+	ServerRoleAI       = "ai"
+	ServerRoleStorage  = "storage"
+	ServerRoleWorkload = "workload"
 )
 
 // ServerRoleError is a role validation failure carrying a German, user-facing
@@ -26,15 +27,15 @@ func (e *ServerRoleError) Error() string { return e.Message }
 var (
 	// ErrServerRolesEmpty rejects a role set with no role at all.
 	ErrServerRolesEmpty = &ServerRoleError{"Ein Server braucht mindestens eine Rolle."}
-	// ErrServerRoleUnknown rejects a role name other than ai and storage.
+	// ErrServerRoleUnknown rejects a role name other than ai, storage and workload.
 	ErrServerRoleUnknown = &ServerRoleError{"Unbekannte Server-Rolle."}
 )
 
 // NormalizeServerRoles trims, lowercases and dedupes in, returning the roles in
-// canonical order. No role is ErrServerRolesEmpty, any name other than ai and
-// storage is ErrServerRoleUnknown.
+// canonical order (ai, storage, workload). No role is ErrServerRolesEmpty, any
+// name other than ai, storage and workload is ErrServerRoleUnknown.
 func NormalizeServerRoles(in []string) ([]string, error) {
-	var hasAI, hasStorage bool
+	var hasAI, hasStorage, hasWorkload bool
 	for _, raw := range in {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "":
@@ -43,16 +44,21 @@ func NormalizeServerRoles(in []string) ([]string, error) {
 			hasAI = true
 		case ServerRoleStorage:
 			hasStorage = true
+		case ServerRoleWorkload:
+			hasWorkload = true
 		default:
 			return nil, ErrServerRoleUnknown
 		}
 	}
-	out := make([]string, 0, 2)
+	out := make([]string, 0, 3)
 	if hasAI {
 		out = append(out, ServerRoleAI)
 	}
 	if hasStorage {
 		out = append(out, ServerRoleStorage)
+	}
+	if hasWorkload {
+		out = append(out, ServerRoleWorkload)
 	}
 	if len(out) == 0 {
 		return nil, ErrServerRolesEmpty

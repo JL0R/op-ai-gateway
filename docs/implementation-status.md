@@ -1,0 +1,42 @@
+# Implementation status: Workload Servers Foundation (Sub-project 1)
+
+Branch-local handoff file. Removed before the pull request; never on `main`.
+
+Plan: `docs/superpowers/plans/2026-12-17-workload-servers-foundation.md`
+
+## Phases and tasks
+
+### Phase 1: Gateway backend
+
+- [x] Task 1: Role vocabulary `workload`
+- [ ] Task 2: Migration 145 and the manager right `can_manage_workload_servers`
+- [ ] Task 3: Access gates for the workload side
+- [ ] Task 4: Module switch `workload_enabled` and probe route
+- [ ] Task 5: Workload kinds in the store
+- [ ] Task 6: Agent `workload` block in memory and the effective state
+- [ ] Task 7: Server DTO, list route and kinds route
+
+### Phase 2: ServerAgent
+
+- [ ] Task 8: Agent settings
+- [ ] Task 9: Workload probe package
+- [ ] Task 10: Feature flag, version bump, sample wiring
+
+### Phase 3: Portal
+
+- [ ] Task 11: API layer, probe, i18n
+- [ ] Task 12: Portal UI
+
+### Phase 4: Documentation and finish
+
+- [ ] Task 13: Architecture documentation
+- [ ] Task 14: Full verification, cleanup, pull request
+
+## Notes for the next task
+
+- Task 1 added `routing.ServerRoleWorkload = "workload"`. `NormalizeServerRoles` returns canonical `ai, storage, workload`. The store keeps roles as free text, so no migration was needed for this task.
+- The German error `Unbekannte Server-Rolle.` does not list the allowed roles, so it was left unchanged.
+
+## Next step
+
+Task 2: Migration 145 and the manager right `can_manage_workload_servers` (see the plan, Phase 1).
