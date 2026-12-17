@@ -648,7 +648,15 @@ import (
 // appeared or changed in between), and a cancelled verify of a snapshot
 // package stops within one read in its tree check too. No agent.Features
 // entry is added.
-const Version = "0.34.1"
+//
+// 0.34.1 -> 0.34.2 is the single bump for path-free storage agent logs
+// (issue #499). PATCH: what an operator observes changes -- the log lines of
+// the storage role, the transfer document source and the storage mirror
+// (forwarder and prefill included) never carry a file path from a
+// file-system error; they name the job and the error class (fsx.PathFree), a
+// replaced blob by its SHA-256. Job reports, codes and messages are
+// unchanged. No agent.Features entry is added.
+const Version = "0.34.2"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

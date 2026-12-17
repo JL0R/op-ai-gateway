@@ -136,6 +136,7 @@ var allowedDeps = map[string][]string{
 		"internal/pkgfmt",
 	},
 	"internal/mirror": {
+		"internal/fsx",
 		"internal/mirror/store",
 		"internal/sample",
 	},
@@ -157,6 +158,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 	},
 	"internal/mirror/forward": {
+		"internal/fsx",
 		"internal/mirror/clientcfg",
 		"internal/sample",
 		"internal/transfer",
@@ -227,7 +229,7 @@ var allowedDeps = map[string][]string{
 		"internal/sample",
 		"internal/transfer",
 	},
-	"internal/transfer": {"internal/cacheseal", "internal/gwapi", "internal/pkgfmt"},
+	"internal/transfer": {"internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/pkgfmt"},
 	"internal/trust": {
 		"internal/certfiles",
 		"internal/gwapi",

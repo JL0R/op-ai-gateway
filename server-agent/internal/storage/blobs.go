@@ -143,7 +143,7 @@ func (b *blobStore) PlaceVerified(stagedRel, finalRel, sum string, verified blob
 		// Damaged: the verified staged file replaces it. Packages that
 		// still link the old inode keep it; the inventory reports a size
 		// mismatch, a copy target's digest check any other damage.
-		slog.Warn("storage: a blob does not match the verified file; replacing the blob", "blob", blob)
+		slog.Warn("storage: a blob does not match the verified file; replacing the blob", "sha256", path.Base(blob))
 		if err := b.root.Remove(blob); err != nil {
 			return err
 		}
@@ -321,7 +321,7 @@ func (b *blobStore) linkNew(blob, stagedRel, finalRel string) error {
 		}
 	}
 	if rerr := b.root.Rename(blob, stagedRel); rerr != nil {
-		slog.Warn("storage: returning a blob to staging failed", "error", rerr)
+		slog.Warn("storage: returning a blob to staging failed", "error", logErr(rerr))
 	}
 	return err
 }
@@ -339,7 +339,7 @@ func (b *blobStore) linkExisting(blob, stagedRel, finalRel string) error {
 	case err == nil:
 		if staged {
 			if rerr := b.root.Remove(stagedRel); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				slog.Warn("storage: dropping a staged file after linking its blob failed", "error", rerr)
+				slog.Warn("storage: dropping a staged file after linking its blob failed", "error", logErr(rerr))
 			}
 		}
 		return nil
@@ -550,7 +550,7 @@ func (b *blobStore) Adopt(finalRel, sum string) error {
 	case b.sameFile(finalRel, blob):
 		return nil
 	case bi.Size() != fi.Size():
-		slog.Warn("storage: a blob's size differs from a verified package file; replacing the blob", "blob", blob)
+		slog.Warn("storage: a blob's size differs from a verified package file; replacing the blob", "sha256", path.Base(blob))
 		if err := b.root.Remove(blob); err != nil {
 			return err
 		}
@@ -624,7 +624,7 @@ func (b *blobStore) ReplaceDamagedBlob(finalRel, sum string, damaged os.FileInfo
 	if err != nil || !os.SameFile(bi, damaged) {
 		return nil
 	}
-	slog.Warn("storage: a blob does not match its SHA-256; replacing it with a verified package file", "blob", blob)
+	slog.Warn("storage: a blob does not match its SHA-256; replacing it with a verified package file", "sha256", path.Base(blob))
 	if err := b.root.Remove(blob); err != nil {
 		return err
 	}

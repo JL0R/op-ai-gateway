@@ -549,7 +549,7 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	}
 	ir, stop, err := s.startInternal(run.RunID, run.Sources)
 	if err != nil {
-		s.log.Warn("mirror: internal endpoint failed to start", "run", run.RunID, "error", err)
+		s.log.Warn("mirror: internal endpoint failed to start", "run", run.RunID, "error", mirror.PathFree(err))
 		return prefillResult(run.RunID, stateFailed, codeIOFailed)
 	}
 	defer stop()

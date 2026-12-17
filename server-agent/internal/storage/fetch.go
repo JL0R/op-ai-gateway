@@ -5,17 +5,14 @@ package storage
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"op-ai-server-agent/internal/fsx"
 	"op-ai-server-agent/internal/resumable"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -49,33 +46,18 @@ func fetchRetryable(code, msg string) *fetchError {
 	return &fetchError{code: code, msg: msg, retryable: true}
 }
 
-// transportKind classifies a transport failure without any of its text:
-// timeout, dns, tls, refused, reset, the net.OpError operation, or other.
+// transportKind classifies a transport failure without any of its text
+// (fsx.TransportKind): timeout, dns, tls, refused, reset, the net.OpError
+// operation, or other.
 func transportKind(err error) string {
-	var dnsErr *net.DNSError
-	var certErr *tls.CertificateVerificationError
-	var hostErr x509.HostnameError
-	var authErr x509.UnknownAuthorityError
-	var invalidErr x509.CertificateInvalidError
-	var recErr tls.RecordHeaderError
-	var opErr *net.OpError
-	var ne net.Error
-	switch {
-	case errors.As(err, &dnsErr):
-		return "dns"
-	case errors.As(err, &certErr), errors.As(err, &hostErr), errors.As(err, &authErr),
-		errors.As(err, &invalidErr), errors.As(err, &recErr):
+	switch k := fsx.TransportKind(err); k {
+	case "":
+		return "other"
+	case fsx.TransportTLSCertificate, fsx.TransportTLSHandshake:
 		return "tls"
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return "refused"
-	case errors.Is(err, syscall.ECONNRESET):
-		return "reset"
-	case errors.As(err, &ne) && ne.Timeout():
-		return "timeout"
-	case errors.As(err, &opErr):
-		return opErr.Op
+	default:
+		return k
 	}
-	return "other"
 }
 
 // retryAfter parses a Retry-After value (seconds or an HTTP date); 0 when
@@ -265,7 +247,7 @@ func writeFailure(err error, codes downloadCodes) *fetchError {
 	if isNoSpace(err) {
 		return fetchFail(codes.noSpace, "the storage volume is full")
 	}
-	slog.Warn("storage: writing a download to staging failed", "error", err)
+	slog.Warn("storage: writing a download to staging failed", "error", logErr(err))
 	return fetchFail(codes.ioFailed, "staging could not be written")
 }
 

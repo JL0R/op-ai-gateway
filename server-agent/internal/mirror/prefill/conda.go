@@ -165,7 +165,7 @@ func (r *Runner) condaPrepare(env *entryEnv, srcs []condaSource, python string) 
 	}
 	tree, err := newTree(r.opts.TempDir, "op-mirror-conda-")
 	if err != nil {
-		r.log.Warn("mirror: conda prefill could not create its directory", "run", runID, "error", err)
+		r.log.Warn("mirror: conda prefill could not create its directory", "run", runID, "error", logErr(err))
 		return codeResolveFailed
 	}
 	c := env.conda

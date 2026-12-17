@@ -202,7 +202,7 @@ func (s *Service) serveSyncBlob(w http.ResponseWriter, r *http.Request, name str
 		return
 	}
 	if err != nil {
-		s.log.Warn("mirror: sync blob unreadable", "source", name, "error", err)
+		s.log.Warn("mirror: sync blob unreadable", "source", name, "error", mirror.PathFree(err))
 		writeCode(w, http.StatusInternalServerError, codeIOFailed)
 		return
 	}

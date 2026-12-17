@@ -183,7 +183,7 @@ func (h *handler) serveProject(w http.ResponseWriter, r *http.Request, rest stri
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(page))
 			return
 		}
-		h.log.Warn("mirror: rendering the HTML form of a stored page failed; serving it as stored", "source", h.env.Source.Name, "error", err)
+		h.log.Warn("mirror: rendering the HTML form of a stored page failed; serving it as stored", "source", h.env.Source.Name, "error", mirror.PathFree(err, errStoredPageNotJSON))
 	}
 	servePage(w, r, e, body)
 }

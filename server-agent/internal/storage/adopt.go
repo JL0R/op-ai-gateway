@@ -12,7 +12,6 @@ import (
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"slices"
-	"syscall"
 )
 
 // startAdopt runs adoptCatalog once in the background after New: hashing a
@@ -30,7 +29,7 @@ func (s *Server) startAdopt() {
 		case errors.Is(err, context.Canceled):
 			slog.Debug("storage: adopting packages into the content store stopped; the next start continues")
 		case err != nil:
-			slog.Warn("storage: adopting packages into the content store left files as they were", "error", err)
+			slog.Warn("storage: adopting packages into the content store left files as they were", "error", logErr(err))
 		}
 		if h := s.opts.hooks.adoptDone; h != nil {
 			h(err)
@@ -71,21 +70,25 @@ func (s *Server) adoptCatalog(ctx context.Context) error {
 		slog.Info("storage: linked package files into the content store", "count", p.linked)
 	}
 	if p.failed > 0 {
-		return fmt.Errorf("storage: %d package files could not be adopted (first: %s)", p.failed, adoptFailureClass(p.first))
+		return &adoptIncompleteError{failed: p.failed, first: logErr(p.first)}
 	}
 	return nil
 }
 
-// adoptFailureClass names an adopt failure without the package paths its
-// error text carries (an *os.PathError or *os.LinkError names one or two):
-// the system error where there is one, else a fixed class.
-func adoptFailureClass(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno.Error()
-	}
-	return "adopt failed"
+// adoptIncompleteError is the summary of an adopt pass whose files did not
+// all adopt: the count and the first failure's class (logErr), never a
+// path, so startAdopt's log line may carry its text (fsx.Classed).
+type adoptIncompleteError struct {
+	failed int
+	first  string
 }
+
+func (e *adoptIncompleteError) Error() string {
+	return fmt.Sprintf("storage: %d package files could not be adopted (first: %s)", e.failed, e.first)
+}
+
+// PathFreeClass is the error's text: built from a count and a class only.
+func (e *adoptIncompleteError) PathFreeClass() string { return e.Error() }
 
 // adoptPass is the state of one adoptCatalog run.
 type adoptPass struct {
@@ -149,7 +152,7 @@ func sweepReleasedSums(blobs *blobStore, sums []string) {
 	}
 	removed, err := blobs.SweepSums(sums)
 	if err != nil {
-		slog.Debug("storage: sweeping the blobs of leftover adopt links failed", "error", err)
+		slog.Debug("storage: sweeping the blobs of leftover adopt links failed", "error", logErr(err))
 	}
 	if removed > 0 {
 		slog.Debug("storage: removed blobs only leftover adopt links held", "count", removed)
@@ -169,7 +172,7 @@ func (p *adoptPass) file(rootName string, root *os.Root, blobs *blobStore, id st
 	case errors.Is(err, errAdoptBusy):
 		slog.Debug("storage: a package file is in use; adopting it later", "package", id)
 	case err != nil:
-		slog.Debug("storage: adopting a package file failed", "package", id, "error", adoptFailureClass(err))
+		slog.Debug("storage: adopting a package file failed", "package", id, "error", logErr(err))
 		p.failed++
 		if p.first == nil {
 			p.first = err

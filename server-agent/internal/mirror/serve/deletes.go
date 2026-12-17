@@ -5,6 +5,7 @@ package serve
 
 import (
 	"context"
+	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/transfer"
 )
 
@@ -71,7 +72,7 @@ func (s *Service) runDelete(ctx context.Context, d cacheDelete) transfer.MirrorC
 	}
 	n, b, err := s.removeFor(d)
 	if err != nil {
-		s.log.Warn("mirror: cache delete failed", "id", d.id, "source", d.source, "error", err)
+		s.log.Warn("mirror: cache delete failed", "id", d.id, "source", d.source, "error", mirror.PathFree(err))
 		return res
 	}
 	res.State, res.Entries, res.Bytes = stateDone, n, b

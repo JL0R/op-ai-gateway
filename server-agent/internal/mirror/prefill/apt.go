@@ -137,12 +137,12 @@ func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv) string {
 	}
 	tree, err := newTree(r.opts.TempDir, "op-mirror-apt-")
 	if err != nil {
-		r.log.Warn("mirror: apt prefill could not create its directory", "run", runID, "error", err)
+		r.log.Warn("mirror: apt prefill could not create its directory", "run", runID, "error", logErr(err))
 		return codeResolveFailed
 	}
 	env.apt.tree = tree
 	if err := writeAptTree(tree, aptConf(tree, arch, r.opts.Euid() == 0), list); err != nil {
-		r.log.Warn("mirror: apt prefill could not write its configuration", "run", runID, "error", redact(err.Error()))
+		r.log.Warn("mirror: apt prefill could not write its configuration", "run", runID, "error", logErr(err))
 		return codeResolveFailed
 	}
 	env.apt.sources = names

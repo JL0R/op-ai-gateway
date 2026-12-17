@@ -318,13 +318,13 @@ func checkHFFile(f transfer.HFFileSpec) string {
 func (s *Server) restoreImportStaging(j *importJob) *jobFailure {
 	ioFail := &jobFailure{j.codes.download.ioFailed, "staging could not be prepared"}
 	if err := j.root.MkdirAll(j.staging+"/files", 0o700); err != nil {
-		slog.Warn("storage: import staging failed", "job", j.jobID, "error", err)
+		slog.Warn("storage: import staging failed", "job", j.jobID, "error", logErr(err))
 		return ioFail
 	}
 	for _, f := range j.files {
 		rf, err := resumable.OpenIn(j.root, f.staged)
 		if err != nil {
-			slog.Warn("storage: import staging failed", "job", j.jobID, "error", err)
+			slog.Warn("storage: import staging failed", "job", j.jobID, "error", logErr(err))
 			return ioFail
 		}
 		if rf.Offset() > f.spec.Size {
@@ -509,7 +509,7 @@ func (s *Server) fetchImport(j *importJob) (*pkgfmt.Listing, bool) {
 func (s *Server) inspectImport(j *importJob) (*pkgfmt.Listing, *jobFailure) {
 	f, err := j.root.Open(j.files[0].staged)
 	if err != nil {
-		slog.Warn("storage: import archive could not be opened", "job", j.jobID, "error", err)
+		slog.Warn("storage: import archive could not be opened", "job", j.jobID, "error", logErr(err))
 		return nil, &jobFailure{j.codes.download.ioFailed, "archive could not be read"}
 	}
 	j.mu.Lock()
@@ -533,7 +533,7 @@ func (s *Server) inspectImport(j *importJob) (*pkgfmt.Listing, *jobFailure) {
 		if errors.As(err, &ae) {
 			return nil, &jobFailure{ae.Code, "archive refused: " + ae.Code}
 		}
-		slog.Warn("storage: import archive inspection failed", "job", j.jobID, "error", err)
+		slog.Warn("storage: import archive inspection failed", "job", j.jobID, "error", logErr(err))
 		return nil, &jobFailure{j.codes.download.ioFailed, "archive could not be read"}
 	}
 	return &l, nil
@@ -571,7 +571,7 @@ func (s *Server) transferImport(j *importJob) *jobFailure {
 func (s *Server) downloadImportFile(j *importJob, f *importFile) *jobFailure {
 	rf, err := resumable.OpenIn(j.root, f.staged)
 	if err != nil {
-		slog.Warn("storage: import staging failed", "job", j.jobID, "error", err)
+		slog.Warn("storage: import staging failed", "job", j.jobID, "error", logErr(err))
 		return &jobFailure{j.codes.download.ioFailed, "staging could not be opened"}
 	}
 	defer rf.Close()

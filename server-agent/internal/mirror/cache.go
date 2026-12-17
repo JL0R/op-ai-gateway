@@ -1024,7 +1024,7 @@ func (c *Cache) upgradeOrigin(e store.Entry, origin store.Origin) {
 // failure is logged at debug.
 func (c *Cache) MarkPrefill(source, key string) {
 	if err := c.st.MarkPrefill(source, key); err != nil && !errors.Is(err, store.ErrNotFound) {
-		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", err)
+		c.f.log.Debug("mirror: marking an entry as prefill failed", "source", source, "error", PathFree(err))
 	}
 }
 

@@ -3223,6 +3223,40 @@ verdict and never gates a delete, which the agent decides from its own ledger al
 | A WSL distro is stopped | Telemetry, the inventory and the re-verification leave it stopped and keep its last state; a copy, delete or start for it starts it ([§20.4](#204-wsl-install-targets)) |
 | The source endpoint of a copy changes (TLS flip, new address, new port) | A queued or running copy adopts it from the next document and continues at its next attempt with a `Range` request ([§16.3](#163-network-path-and-transport)) |
 
+**Log lines.** Agent log lines on a storage server never carry a file path from a file-system
+error; they name the job and the error class. Log lines may leave the host, and a raw
+`*os.PathError` or `*os.LinkError` names root-relative package paths such as
+`chat/<name>/<file>`, `.staging/<job>/files/0` or `.blobs/sha256/<aa>/<sum>`, so the package's
+category and name. Every error the storage role (`internal/storage`), the transfer document
+source (`internal/transfer`) and the storage mirror (`internal/mirror`, its forwarder and prefill
+included, [Storage Mirror §3.4](storage-mirror.md#34-store-and-retention)) logs goes through one
+helper, `fsx.PathFree`. It gives, first match wins:
+
+- the class an error names itself: an upstream answer's status (`upstream answered 503`), an
+  upstream transport failure's host and class (`upstream <host>: connection refused`), a fixed
+  error code with the class of its cause (`copy.io_failed: permission denied`), a refused
+  archive's code;
+- the system error's text (`permission denied`, `no space left on device`, `connection
+  refused`);
+- the own text of an error the code knows to name no path (a package's sentinel errors);
+- a transport class: `dns lookup failed`, `tls certificate verification failed`, `tls handshake
+  failed`, then the standard-library sentinels (`context canceled`), then `timeout`, `connection
+  reset` or the failed operation (`dial failed`);
+- `invalid JSON`, and `unclassified error` for anything else.
+
+The text of an unknown error is never logged, and neither is the text a wrapper adds. The same
+holds for paths the code itself would put beside an error: the lines name the job id, the package
+id (the gateway's opaque id, never its category, name, version or a relative path), counts and,
+for a blob, its SHA-256. Upstream and peer hosts and redacted URLs are not file paths and keep
+their own fields. Two exceptions are deliberate: a failed on-demand verify names the
+package-relative path it already reports
+([§19.1](#191-verifying-an-installed-package-on-demand)); and a failed prefill tool's own stdout
+and stderr are logged at debug level only, with the run token removed (Storage Mirror §9). That
+output is the tool's text, not an error the agent formats, and it may name paths inside the
+run's private temporary tree. The copy target (`internal/install`) logs by the same rule. This
+changes log lines only: the codes and messages of job reports are as listed in
+[§23](#23-error-codes).
+
 ## 23. Error codes
 
 Codes that appear on copy, delete and verify jobs, in `copy-targets` and `copies` results, or as HTTP

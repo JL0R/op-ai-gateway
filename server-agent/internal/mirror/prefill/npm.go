@@ -137,7 +137,7 @@ func (r *Runner) npmPrepare(env *entryEnv, src string) string {
 	}
 	tree, err := newTree(r.opts.TempDir, "op-mirror-npm-")
 	if err != nil {
-		r.log.Warn("mirror: npm prefill could not create its directory", "run", runID, "error", err)
+		r.log.Warn("mirror: npm prefill could not create its directory", "run", runID, "error", logErr(err))
 		return codeResolveFailed
 	}
 	n := env.npm
@@ -209,6 +209,9 @@ func (l *stringList) UnmarshalJSON(raw []byte) error {
 // writes).
 var errNoPackages = errors.New("prefill: the lockfile has no packages section")
 
+// errLockfileTooLarge: a lockfile over maxLockfileBytes.
+var errLockfileTooLarge = errors.New("prefill: the lockfile is too large")
+
 // npmLockfile reads the entry's lockfile and returns its installable
 // packages in sorted key order: each "node_modules/" entry with a resolved
 // tarball, not a link, not bundled, and installable on the run's target.
@@ -218,7 +221,7 @@ func (r *Runner) npmLockfile(env *entryEnv, path string) ([]npmPackage, string) 
 	runID, index := env.run.RunID, env.entry
 	packages, err := readLockfile(path)
 	if err != nil {
-		r.log.Warn("mirror: npm prefill could not read the lockfile", "run", runID, "entry", index, "error", redact(err.Error()))
+		r.log.Warn("mirror: npm prefill could not read the lockfile", "run", runID, "entry", index, "error", logErr(err))
 		return nil, codeResolveFailed
 	}
 	targetOS, targetCPU := npmTarget(env.run.Target)
@@ -263,7 +266,7 @@ func readLockfile(path string) (map[string]lockPackage, error) {
 		return nil, err
 	}
 	if len(raw) > maxLockfileBytes {
-		return nil, errors.New("prefill: the lockfile is too large")
+		return nil, errLockfileTooLarge
 	}
 	var lock struct {
 		Packages map[string]lockPackage `json:"packages"`

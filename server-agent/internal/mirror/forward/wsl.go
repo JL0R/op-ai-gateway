@@ -242,7 +242,7 @@ func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, act
 	features, err := st.h.Features(fctx)
 	cancel()
 	if err != nil {
-		slog.Debug("mirror client: WSL helper features unavailable", "distro", st.h.Distro(), "error", err)
+		slog.Debug("mirror client: WSL helper features unavailable", "distro", st.h.Distro(), "error", logErr(err))
 		return
 	}
 	hdr := hdrs.pick(features)
@@ -258,7 +258,7 @@ func (c *Client) wslConfigure(ctx context.Context, st *wslState, gen uint64, act
 	files, setup, err := st.h.MirrorConfig(mctx, hdr)
 	cancel()
 	if err != nil {
-		slog.Warn("mirror client: WSL mirror-config failed", "distro", st.h.Distro(), "error", err)
+		slog.Warn("mirror client: WSL mirror-config failed", "distro", st.h.Distro(), "error", logErr(err))
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

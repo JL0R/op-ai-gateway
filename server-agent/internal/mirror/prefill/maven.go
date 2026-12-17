@@ -112,7 +112,7 @@ func (r *Runner) mavenPrepare(env *entryEnv, src string) string {
 	}
 	tree, err := newTree(r.opts.TempDir, "op-mirror-maven-")
 	if err != nil {
-		r.log.Warn("mirror: maven prefill could not create its directory", "run", runID, "error", err)
+		r.log.Warn("mirror: maven prefill could not create its directory", "run", runID, "error", logErr(err))
 		return codeResolveFailed
 	}
 	m := env.maven

@@ -79,7 +79,7 @@ func (r *Runner) runTool(ctx context.Context, env *entryEnv, tool, path, dir str
 	case errors.Is(callCtx.Err(), context.DeadlineExceeded):
 		r.log.Warn("mirror: prefill tool timed out", "run", runID, "entry", index, "tool", tool, "call", call, "timeout", r.opts.Timeout)
 	default:
-		r.log.Warn("mirror: prefill tool failed", "run", runID, "entry", index, "tool", tool, "call", call, "error", redactToken(err.Error(), tok))
+		r.log.Warn("mirror: prefill tool failed", "run", runID, "entry", index, "tool", tool, "call", call, "error", logErr(err))
 	}
 	r.log.Debug("mirror: prefill tool output", "run", runID, "entry", index, "tool", tool, "call", call, "stdout", boundedOutput(out, tok), "stderr", boundedOutput(stderr, tok))
 	return nil, codeResolveFailed

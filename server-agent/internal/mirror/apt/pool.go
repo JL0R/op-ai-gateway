@@ -88,7 +88,7 @@ func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, up
 	}
 	stream, err := env.Cache.ArtifactChecked(ctx, env.Source, key, upstream, mirror.Check{SHA256: e.SHA256}, env.Origin)
 	if err != nil {
-		s.log.Debug("mirror: apt Packages file not readable", "source", env.Source.Name, "key", key, "error", err)
+		s.log.Debug("mirror: apt Packages file not readable", "source", env.Source.Name, "key", key, "error", mirror.PathFree(err))
 		return nil
 	}
 	defer stream.Close()
@@ -98,7 +98,7 @@ func (s *state) packagesIndex(ctx context.Context, env mirror.Env, key, name, up
 		if ctx.Err() != nil {
 			return nil
 		}
-		s.log.Warn("mirror: apt Packages file not parsed; skipped", "source", env.Source.Name, "key", key, "error", err)
+		s.log.Warn("mirror: apt Packages file not parsed; skipped", "source", env.Source.Name, "key", key, "error", mirror.PathFree(err, errTooLarge))
 		files = map[string]poolFile{}
 	}
 	idx := &poolIndex{files: files}

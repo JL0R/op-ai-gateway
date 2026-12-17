@@ -407,7 +407,7 @@ func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, name, tail
 			if r.Context().Err() != nil {
 				return // the client left
 			}
-			run.s.log.Debug("mirror: peer unreachable", "run", run.runID, "server_id", ep.ServerID, "error", err)
+			run.s.log.Debug("mirror: peer unreachable", "run", run.runID, "server_id", ep.ServerID, "error", mirror.PathFree(err))
 			run.failed(ep)
 			continue
 		}

@@ -50,6 +50,9 @@ type jsonFile struct {
 	DistInfoLegacy json.RawMessage   `json:"data-dist-info-metadata"`
 }
 
+// errStoredPageNotJSON: a stored JSON project page that does not parse.
+var errStoredPageNotJSON = errors.New("pypi: stored project page is not valid JSON")
+
 // renderHTML renders a stored PEP 691 project page (its file URLs already
 // rewritten to the mirror) as the PEP 503 HTML form: one anchor per file,
 // the href the stored URL with a #sha256= fragment when the page publishes
@@ -62,7 +65,7 @@ func renderHTML(body []byte, project string) ([]byte, error) {
 		Files []jsonFile `json:"files"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, errors.New("pypi: stored project page is not valid JSON")
+		return nil, errStoredPageNotJSON
 	}
 	name := doc.Name
 	if name == "" {

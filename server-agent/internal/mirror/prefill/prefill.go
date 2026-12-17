@@ -262,7 +262,7 @@ func defaultClient() *http.Client {
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects || req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host {
-				return errors.New("prefill: redirect refused")
+				return errRedirectRefused
 			}
 			return nil
 		},
@@ -518,7 +518,7 @@ func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Head
 	}
 	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
-		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "error", redact(err.Error()))
+		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "url", redact(u), "error", logErr(err))
 		return docAnswer{}, codeUpstreamFailed
 	}
 	defer done()
@@ -544,7 +544,7 @@ func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Head
 func (r *Runner) fetchArtifact(ctx context.Context, runID, u string, header http.Header) (holder, code string) {
 	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
-		r.log.Debug("mirror: prefill file fetch failed", "run", runID, "error", redact(err.Error()))
+		r.log.Debug("mirror: prefill file fetch failed", "run", runID, "url", redact(u), "error", logErr(err))
 		return "", codeUpstreamFailed
 	}
 	defer done()
@@ -553,7 +553,7 @@ func (r *Runner) fetchArtifact(ctx context.Context, runID, u string, header http
 		return "", code
 	}
 	if _, err := io.Copy(io.Discard, body); err != nil {
-		r.log.Debug("mirror: prefill file download failed", "run", runID, "url", redact(u), "error", redact(body.err(err).Error()))
+		r.log.Debug("mirror: prefill file download failed", "run", runID, "url", redact(u), "error", logErr(body.err(err)))
 		return "", codeUpstreamFailed
 	}
 	return resp.Header.Get(mirror.HeaderHolder), ""
@@ -632,6 +632,39 @@ func (r *Runner) newPyPIRun(run transfer.MirrorPrefillRun, internalBase string) 
 // simpleURL is the index URL of a source on the endpoint.
 func (p *pypiRun) simpleURL(source string) string { return p.base.String() + source + "/simple/" }
 
+// errRedirectRefused: an endpoint answer redirected off its scheme and host,
+// or too often.
+var errRedirectRefused = errors.New("prefill: redirect refused")
+
+// pageURL is the project page URL of project on a source of the endpoint.
+func (p *pypiRun) pageURL(source, project string) string {
+	return p.simpleURL(source) + normalizeProject(project) + "/"
+}
+
+// errPageTooLarge: a project page over maxPageBytes.
+var errPageTooLarge = errors.New("prefill: project page too large")
+
+// statusError is an endpoint answer with a status other than 2xx (and, for
+// a project page, 404). Its log class is what answered and the status; the
+// URL goes into the log line's own field.
+type statusError struct {
+	what   string // "project page", "file"
+	url    string // redacted; "" = not named
+	status int
+}
+
+func (e *statusError) Error() string {
+	if e.url == "" {
+		return fmt.Sprintf("prefill: %s answered %d", e.what, e.status)
+	}
+	return fmt.Sprintf("prefill: %s %s answered %d", e.what, e.url, e.status)
+}
+
+// PathFreeClass is what answered and the status (fsx.Classed).
+func (e *statusError) PathFreeClass() string {
+	return e.what + " answered " + strconv.Itoa(e.status)
+}
+
 // pypiEntry resolves one pypi entry and fetches its wheels, returning its
 // error code ("" = ok). Wheels fetched before a failure stay reported.
 func (r *Runner) pypiEntry(ctx context.Context, p *pypiRun, e transfer.MirrorPrefillEntry, arts *artifacts) string {
@@ -673,7 +706,7 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 	defer cancel()
 	home, err := os.MkdirTemp("", "op-mirror-uv-")
 	if err != nil {
-		r.log.Warn("mirror: prefill could not create the resolver's home", "run", p.runID, "error", err)
+		r.log.Warn("mirror: prefill could not create the resolver's home", "run", p.runID, "error", logErr(err))
 		return nil, codeResolveFailed
 	}
 	defer func() { _ = os.RemoveAll(home) }()
@@ -698,7 +731,7 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 		case ctx.Err() == nil && errors.Is(uvCtx.Err(), context.DeadlineExceeded):
 			r.log.Warn("mirror: prefill resolver timed out", "run", p.runID, "entry", e.Index, "timeout", r.opts.Timeout)
 		default:
-			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redactToken(err.Error(), runToken(p.base)))
+			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", logErr(err))
 		}
 		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr, runToken(p.base)))
 		return nil, codeResolveFailed
@@ -728,7 +761,7 @@ func (r *Runner) fetchPin(ctx context.Context, p *pypiRun, pn pin, arts *artifac
 		if err != nil {
 			if !errors.Is(err, errPageNotFound) {
 				pageFailed = true
-				r.log.Debug("mirror: prefill page fetch failed", "run", p.runID, "source", src, "project", pn.name, "error", redact(err.Error()))
+				r.log.Debug("mirror: prefill page fetch failed", "run", p.runID, "source", src, "project", pn.name, "url", redact(p.pageURL(src, pn.name)), "error", logErr(err))
 			}
 			continue
 		}
@@ -770,7 +803,7 @@ func (r *Runner) fetchWheels(ctx context.Context, p *pypiRun, src string, match 
 			return "", false
 		}
 		if err != nil {
-			r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "url", redact(f.url.String()), "error", redact(err.Error()))
+			r.log.Debug("mirror: prefill wheel fetch failed", "run", p.runID, "source", src, "file", f.filename, "url", redact(f.url.String()), "error", logErr(err))
 			code = codeUpstreamFailed
 			continue
 		}
@@ -781,7 +814,7 @@ func (r *Runner) fetchWheels(ctx context.Context, p *pypiRun, src string, match 
 
 // page reads a project's page from a source and returns its wheel links.
 func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) ([]wheelFile, error) {
-	pageURL, err := url.Parse(p.simpleURL(source) + normalizeProject(project) + "/")
+	pageURL, err := url.Parse(p.pageURL(source, project))
 	if err != nil {
 		return nil, err
 	}
@@ -794,14 +827,14 @@ func (r *Runner) page(ctx context.Context, p *pypiRun, source, project string) (
 	case resp.StatusCode == http.StatusNotFound:
 		return nil, errPageNotFound
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return nil, fmt.Errorf("prefill: project page %s answered %d", redact(pageURL.String()), resp.StatusCode)
+		return nil, &statusError{what: "project page", url: redact(pageURL.String()), status: resp.StatusCode}
 	}
 	page, err := io.ReadAll(io.LimitReader(body, maxPageBytes+1))
 	if err != nil {
 		return nil, body.err(err)
 	}
 	if len(page) > maxPageBytes {
-		return nil, errors.New("prefill: project page too large")
+		return nil, errPageTooLarge
 	}
 	// Links resolve against the final page URL; the source's paths are
 	// below <base><source>/.
@@ -845,7 +878,7 @@ func (r *Runner) fetchFile(ctx context.Context, u *url.URL) (string, error) {
 	}
 	defer done()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", fmt.Errorf("prefill: file answered %d", resp.StatusCode)
+		return "", &statusError{what: "file", status: resp.StatusCode}
 	}
 	if _, err := io.Copy(io.Discard, body); err != nil {
 		return "", body.err(err)

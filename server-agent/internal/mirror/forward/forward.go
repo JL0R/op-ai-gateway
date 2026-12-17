@@ -14,13 +14,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"op-ai-server-agent/internal/fsx"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
@@ -511,17 +511,15 @@ func (f *forwarder) roundTrip(r *http.Request, base *http.Request, ep endpoint) 
 
 // failureReason names a round-trip failure for the log without its text
 // (which carries the request URL): a timeout, a TLS failure or a
-// connection error.
+// connection error (fsx.TransportKind).
 func failureReason(err error) string {
-	var ne net.Error
-	var cv *tls.CertificateVerificationError
-	var rh tls.RecordHeaderError
-	switch {
-	case errors.As(err, &cv):
+	switch fsx.TransportKind(err) {
+	case fsx.TransportTLSCertificate:
 		return "tls certificate verification failed"
-	case errors.As(err, &rh):
+	case fsx.TransportTLSHandshake:
 		return "tls handshake failed"
-	case errors.As(err, &ne) && ne.Timeout():
+	}
+	if fsx.IsTimeout(err) {
 		return "timeout"
 	}
 	return "connection error"
