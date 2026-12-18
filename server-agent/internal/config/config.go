@@ -310,6 +310,23 @@ type Config struct {
 	// Podman) API socket the workload role uses. Empty means the platform
 	// default. File or environment only, no flag form. It is never logged.
 	WorkloadDockerSocket string
+	// WorkloadDockerAllowedImages lists the image repositories (no tag, no
+	// digest) the workload Docker runtime may run; an image outside the list
+	// is refused unless WorkloadDockerAllowGatewayImages is on. Operator-only
+	// like the opt-ins above: file or environment, no flag form.
+	WorkloadDockerAllowedImages []string
+	// WorkloadDockerAllowGatewayImages permits any digest-pinned image the
+	// gateway names, whatever the allowlist says. Default false.
+	WorkloadDockerAllowGatewayImages bool
+	// WorkloadDockerMaxContainers caps the containers running at once
+	// (default 8, minimum 1).
+	WorkloadDockerMaxContainers int
+	// WorkloadRouterBind is the optional bind host of the workload router
+	// listener; empty lets the agent derive it.
+	WorkloadRouterBind string
+	// WorkloadDockerMemoryReserveMB is the host memory in MiB kept free when
+	// admitting a container (default 1024, minimum 0).
+	WorkloadDockerMemoryReserveMB int
 	// InstallAllowScripts is the operator's opt-in for install scripts: a
 	// binary package whose op-package.json names one is installed only while
 	// it is on, and the script then runs at the package's final path (never
@@ -642,6 +659,12 @@ type fileConfig struct {
 	WorkloadAllowDocker  *bool  `json:"workload_allow_docker"`
 	WorkloadAllowQEMU    *bool  `json:"workload_allow_qemu"`
 	WorkloadDockerSocket string `json:"workload_docker_socket"`
+	// The workload Docker policy: pointers where 0 or false is meaningful.
+	WorkloadDockerAllowedImages      []string `json:"workload_docker_allowed_images"`
+	WorkloadDockerAllowGatewayImages *bool    `json:"workload_docker_allow_gateway_images"`
+	WorkloadDockerMaxContainers      *int     `json:"workload_docker_max_containers"`
+	WorkloadRouterBind               string   `json:"workload_router_bind"`
+	WorkloadDockerMemoryReserveMB    *int     `json:"workload_docker_memory_reserve_mb"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
 	InstallAllowScripts *bool `json:"install_allow_scripts"`
 	// InstallDedupHardlinks: a pointer bool for the same reason.
@@ -808,50 +831,55 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		TLSInsecure:             resolveBool(set["tls-insecure"], *tlsInsecure, getenv("OP_AGENT_TLS_INSECURE"), file.TLSInsecure),
 		Verbose:                 resolveBool(set["v"] || set["verbose"], *vShort || *vLong, getenv("OP_AGENT_VERBOSE"), file.Verbose),
 
-		RuntimeSource:                 strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
-		RuntimeConfigPath:             strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
-		RuntimeAllowedBinaries:        resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
-		RuntimeAllowedDirs:            resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
-		RuntimeAllowedLogDirs:         resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
-		RuntimeAllowBinaryDirs:        resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
-		RuntimeAllowInstalledBinaries: resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES"), file.RuntimeAllowInstalledBinaries),
-		RuntimeWSLExe:                 resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
-		AgentKey:                      resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
-		RuntimeWSLUser:                resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
-		WorkloadAllowNative:           resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_NATIVE"), file.WorkloadAllowNative),
-		WorkloadAllowDocker:           resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_DOCKER"), file.WorkloadAllowDocker),
-		WorkloadAllowQEMU:             resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_QEMU"), file.WorkloadAllowQEMU),
-		WorkloadDockerSocket:          resolveTrimmed(getenv("OP_AGENT_WORKLOAD_DOCKER_SOCKET"), file.WorkloadDockerSocket),
-		StorageBinariesDir:            resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
-		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
-		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
-		InstallModelsDir:              resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
-		InstallAllowScripts:           resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
-		InstallDedupHardlinks:         resolveBool(false, false, getenv("OP_AGENT_INSTALL_DEDUP_HARDLINKS"), file.InstallDedupHardlinks),
-		InstallScriptTimeout:          installScriptTimeout,
-		InstallWSLRoots:               resolveStringList(getenv("OP_AGENT_INSTALL_WSL_ROOTS"), file.InstallWSLRoots),
-		InstallWSLHelpers:             resolveStringList(getenv("OP_AGENT_INSTALL_WSL_HELPERS"), file.InstallWSLHelpers),
-		StorageListen:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
-		StorageListenPort:             resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
-		StorageHFTokenEnv:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
-		StorageHFEndpoint:             resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
-		StorageGitHubTokenEnv:         resolveTrimmed(getenv("OP_AGENT_STORAGE_GITHUB_TOKEN_ENV"), file.StorageGitHubTokenEnv),
-		StorageMaxConcurrentTransfers: resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
-		StorageMaxTransferMbps:        resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
-		MirrorDir:                     resolveTrimmed(getenv("OP_AGENT_MIRROR_DIR"), file.MirrorDir),
-		MirrorAllowInternet:           resolveBool(false, false, getenv("OP_AGENT_MIRROR_ALLOW_INTERNET"), file.MirrorAllowInternet),
-		MirrorMaxBytes:                resolveOptInt64(getenv("OP_AGENT_MIRROR_MAX_BYTES"), file.MirrorMaxBytes, 0),
-		MirrorToolUV:                  resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_UV"), file.MirrorToolUV),
-		MirrorToolAptGet:              resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_APT_GET"), file.MirrorToolAptGet),
-		MirrorToolNPM:                 resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_NPM"), file.MirrorToolNPM),
-		MirrorToolMvn:                 resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MVN"), file.MirrorToolMvn),
-		MirrorToolMicromamba:          resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MICROMAMBA"), file.MirrorToolMicromamba),
-		MirrorClient:                  resolveBool(false, false, getenv("OP_AGENT_MIRROR_CLIENT"), file.MirrorClient),
-		MirrorClientPort:              resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_PORT"), file.MirrorClientPort, DefaultMirrorClientPort),
-		MirrorClientOCIBasePort:       resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT"), file.MirrorClientOCIBasePort, DefaultMirrorClientOCIBasePort),
-		RuntimeCachePath:              strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
-		ConfigFilesDir:                strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
-		RuntimeRouterBindHost:         strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
+		RuntimeSource:                    strings.ToLower(strings.TrimSpace(resolveStr("runtime-source", *runtimeSource, "OP_AGENT_RUNTIME_SOURCE", file.RuntimeSource))),
+		RuntimeConfigPath:                strings.TrimSpace(resolveStr("runtime-config", *runtimeConfigPath, "OP_AGENT_RUNTIME_CONFIG", file.RuntimeConfigPath)),
+		RuntimeAllowedBinaries:           resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_BINARIES"), file.RuntimeAllowedBinaries),
+		RuntimeAllowedDirs:               resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_DIRS"), file.RuntimeAllowedDirs),
+		RuntimeAllowedLogDirs:            resolveStringList(getenv("OP_AGENT_RUNTIME_ALLOWED_LOG_DIRS"), file.RuntimeAllowedLogDirs),
+		RuntimeAllowBinaryDirs:           resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_BINARY_DIRS"), file.RuntimeAllowBinaryDirs),
+		RuntimeAllowInstalledBinaries:    resolveBool(false, false, getenv("OP_AGENT_RUNTIME_ALLOW_INSTALLED_BINARIES"), file.RuntimeAllowInstalledBinaries),
+		RuntimeWSLExe:                    resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
+		AgentKey:                         resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
+		RuntimeWSLUser:                   resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
+		WorkloadAllowNative:              resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_NATIVE"), file.WorkloadAllowNative),
+		WorkloadAllowDocker:              resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_DOCKER"), file.WorkloadAllowDocker),
+		WorkloadAllowQEMU:                resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_QEMU"), file.WorkloadAllowQEMU),
+		WorkloadDockerSocket:             resolveTrimmed(getenv("OP_AGENT_WORKLOAD_DOCKER_SOCKET"), file.WorkloadDockerSocket),
+		WorkloadDockerAllowedImages:      resolveStringList(getenv("OP_AGENT_WORKLOAD_DOCKER_ALLOWED_IMAGES"), file.WorkloadDockerAllowedImages),
+		WorkloadDockerAllowGatewayImages: resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_DOCKER_ALLOW_GATEWAY_IMAGES"), file.WorkloadDockerAllowGatewayImages),
+		WorkloadDockerMaxContainers:      resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MAX_CONTAINERS"), file.WorkloadDockerMaxContainers, DefaultWorkloadDockerMaxContainers),
+		WorkloadRouterBind:               resolveTrimmed(getenv("OP_AGENT_WORKLOAD_ROUTER_BIND"), file.WorkloadRouterBind),
+		WorkloadDockerMemoryReserveMB:    resolveOptInt(getenv("OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB"), file.WorkloadDockerMemoryReserveMB, DefaultWorkloadDockerMemoryReserveMB),
+		StorageBinariesDir:               resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
+		StorageModelsDir:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
+		InstallBinariesDir:               resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
+		InstallModelsDir:                 resolveTrimmed(getenv("OP_AGENT_INSTALL_MODELS_DIR"), file.InstallModelsDir),
+		InstallAllowScripts:              resolveBool(false, false, getenv("OP_AGENT_INSTALL_ALLOW_SCRIPTS"), file.InstallAllowScripts),
+		InstallDedupHardlinks:            resolveBool(false, false, getenv("OP_AGENT_INSTALL_DEDUP_HARDLINKS"), file.InstallDedupHardlinks),
+		InstallScriptTimeout:             installScriptTimeout,
+		InstallWSLRoots:                  resolveStringList(getenv("OP_AGENT_INSTALL_WSL_ROOTS"), file.InstallWSLRoots),
+		InstallWSLHelpers:                resolveStringList(getenv("OP_AGENT_INSTALL_WSL_HELPERS"), file.InstallWSLHelpers),
+		StorageListen:                    resolveTrimmed(getenv("OP_AGENT_STORAGE_LISTEN"), file.StorageListen),
+		StorageListenPort:                resolveOptInt(getenv("OP_AGENT_STORAGE_LISTEN_PORT"), file.StorageListenPort, DefaultStorageListenPort),
+		StorageHFTokenEnv:                resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_TOKEN_ENV"), file.StorageHFTokenEnv),
+		StorageHFEndpoint:                resolveTrimmed(getenv("OP_AGENT_STORAGE_HF_ENDPOINT"), file.StorageHFEndpoint),
+		StorageGitHubTokenEnv:            resolveTrimmed(getenv("OP_AGENT_STORAGE_GITHUB_TOKEN_ENV"), file.StorageGitHubTokenEnv),
+		StorageMaxConcurrentTransfers:    resolveOptInt(getenv("OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS"), file.StorageMaxConcurrentTransfers, DefaultStorageMaxConcurrentTransfers),
+		StorageMaxTransferMbps:           resolveInt(getenv("OP_AGENT_STORAGE_MAX_TRANSFER_MBPS"), file.StorageMaxTransferMbps),
+		MirrorDir:                        resolveTrimmed(getenv("OP_AGENT_MIRROR_DIR"), file.MirrorDir),
+		MirrorAllowInternet:              resolveBool(false, false, getenv("OP_AGENT_MIRROR_ALLOW_INTERNET"), file.MirrorAllowInternet),
+		MirrorMaxBytes:                   resolveOptInt64(getenv("OP_AGENT_MIRROR_MAX_BYTES"), file.MirrorMaxBytes, 0),
+		MirrorToolUV:                     resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_UV"), file.MirrorToolUV),
+		MirrorToolAptGet:                 resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_APT_GET"), file.MirrorToolAptGet),
+		MirrorToolNPM:                    resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_NPM"), file.MirrorToolNPM),
+		MirrorToolMvn:                    resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MVN"), file.MirrorToolMvn),
+		MirrorToolMicromamba:             resolveTrimmed(getenv("OP_AGENT_MIRROR_TOOL_MICROMAMBA"), file.MirrorToolMicromamba),
+		MirrorClient:                     resolveBool(false, false, getenv("OP_AGENT_MIRROR_CLIENT"), file.MirrorClient),
+		MirrorClientPort:                 resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_PORT"), file.MirrorClientPort, DefaultMirrorClientPort),
+		MirrorClientOCIBasePort:          resolveOptInt(getenv("OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT"), file.MirrorClientOCIBasePort, DefaultMirrorClientOCIBasePort),
+		RuntimeCachePath:                 strings.TrimSpace(resolveStr("runtime-cache", *runtimeCachePath, "OP_AGENT_RUNTIME_CACHE", file.RuntimeCachePath)),
+		ConfigFilesDir:                   strings.TrimSpace(resolveStr("config-files-dir", *configFilesDir, "OP_AGENT_CONFIG_FILES_DIR", file.ConfigFilesDir)),
+		RuntimeRouterBindHost:            strings.TrimSpace(resolveStr("runtime-router-bind", *runtimeRouterBindHost, "OP_AGENT_RUNTIME_ROUTER_BIND", file.RuntimeRouterBindHost)),
 
 		RuntimeLogBufferBytes:      resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_BYTES"), file.RuntimeLogBufferBytes),
 		RuntimeLogBufferTotalBytes: resolveInt(getenv("OP_AGENT_RUNTIME_LOG_BUFFER_TOTAL_BYTES"), file.RuntimeLogBufferTotalBytes),
@@ -896,6 +924,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.StorageMaxConcurrentTransfers == 0 {
 		return Config{}, fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got 0")
+	}
+	if cfg.WorkloadDockerMaxContainers == 0 {
+		return Config{}, fmt.Errorf("workload_docker_max_containers must be at least 1, got 0")
 	}
 	if cfg.MirrorClientPort == 0 {
 		return Config{}, fmt.Errorf("mirror_client_port must be 1024..65535, got 0")
@@ -1479,6 +1510,12 @@ func stripJSONLineComments(data []byte) []byte {
 	return bytes.Join(kept, []byte("\n"))
 }
 
+// Defaults of the workload Docker settings.
+const (
+	DefaultWorkloadDockerMaxContainers   = 8
+	DefaultWorkloadDockerMemoryReserveMB = 1024
+)
+
 // Defaults of the storage-server settings.
 const (
 	DefaultStorageListenPort             = 8700
@@ -1667,6 +1704,12 @@ func parseWSLInstallList(key string, entries []string) ([]string, error) {
 	return distros, nil
 }
 
+// WorkloadCachePath is where the last known-good workload document is cached,
+// beside the runtime cache.
+func (c Config) WorkloadCachePath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-workload.cache.json")
+}
+
 // TransferCachePath is where the last known-good transfer document is cached,
 // beside the runtime cache.
 func (c Config) TransferCachePath() string {
@@ -1822,6 +1865,19 @@ func (c Config) Validate() error {
 	// location is never logged).
 	if c.WorkloadDockerSocket != "" && !filepath.IsAbs(c.WorkloadDockerSocket) {
 		return fmt.Errorf("workload_docker_socket must be an absolute path")
+	}
+	// The messages name the setting, never the value: image names stay out of
+	// error text.
+	for _, img := range c.WorkloadDockerAllowedImages {
+		if strings.Contains(img, "@") || strings.LastIndex(img, ":") > strings.LastIndex(img, "/") {
+			return fmt.Errorf("workload_docker_allowed_images entries must be repository references without a tag or digest")
+		}
+	}
+	if c.WorkloadDockerMaxContainers != 0 && c.WorkloadDockerMaxContainers < 1 {
+		return fmt.Errorf("workload_docker_max_containers must be at least 1, got %d", c.WorkloadDockerMaxContainers)
+	}
+	if c.WorkloadDockerMemoryReserveMB < 0 {
+		return fmt.Errorf("workload_docker_memory_reserve_mb must not be negative, got %d", c.WorkloadDockerMemoryReserveMB)
 	}
 	if c.MirrorConfigured() && !c.StorageConfigured() {
 		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir: the mirror is served by the storage server")

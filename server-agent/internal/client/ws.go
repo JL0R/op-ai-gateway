@@ -99,6 +99,17 @@ type WSSender struct {
 	transferUpdates chan json.RawMessage
 	transferWakeMu  sync.Mutex
 
+	// workloadUpdates is the workload document's doorbell, shaped exactly like
+	// transferUpdates (latest-wins buffered(1), nil on every (re)connect =
+	// "resync over HTTP"). workloadLogWatch carries the raw workload_log_config
+	// command (R5 payload) latest-wins, with no connect-hook wake for the same
+	// reason as logWatchUpdates: the gateway re-sends the authoritative set on
+	// every new agent connection. Each has its own drain-then-send lock.
+	workloadUpdates    chan json.RawMessage
+	workloadWakeMu     sync.Mutex
+	workloadLogWatch   chan json.RawMessage
+	workloadLogWatchMu sync.Mutex
+
 	// logWatchUpdates carries the gateway's runtime_log_config command (T3
 	// log streaming): the FULL set of spec IDs whose managed-process output
 	// it currently wants streamed. Latest-wins buffered(1), exactly like
@@ -167,6 +178,9 @@ func NewWSSender(gatewayURL, token string, httpClient *http.Client) (*WSSender, 
 		runtimeUpdates:  make(chan json.RawMessage, 1),
 		transferUpdates: make(chan json.RawMessage, 1),
 		logWatchUpdates: make(chan json.RawMessage, 1),
+
+		workloadUpdates:  make(chan json.RawMessage, 1),
+		workloadLogWatch: make(chan json.RawMessage, 1),
 	}, nil
 }
 
@@ -321,6 +335,45 @@ func (s *WSSender) wakeLogWatch(data json.RawMessage) {
 	}
 	select {
 	case s.logWatchUpdates <- data:
+	default:
+	}
+}
+
+// WorkloadUpdates returns the channel carrying the latest gateway-pushed
+// workload_config document, or a nil payload every time this connection is
+// (re)established ("resync over HTTP"). Same contract as TransferUpdates.
+func (s *WSSender) WorkloadUpdates() <-chan json.RawMessage { return s.workloadUpdates }
+
+// wakeWorkloadConfig is wakeTransferConfig for the workload document.
+func (s *WSSender) wakeWorkloadConfig(data json.RawMessage) {
+	s.workloadWakeMu.Lock()
+	defer s.workloadWakeMu.Unlock()
+	select {
+	case <-s.workloadUpdates:
+	default:
+	}
+	select {
+	case s.workloadUpdates <- data:
+	default:
+	}
+}
+
+// WorkloadLogWatchUpdates returns the channel carrying the gateway's latest
+// workload_log_config command as the raw payload ({"container_ids":[...],
+// "epochs":{id:n}}). Latest-wins: each command states the whole watch set.
+func (s *WSSender) WorkloadLogWatchUpdates() <-chan json.RawMessage { return s.workloadLogWatch }
+
+// wakeWorkloadLogWatch is the non-blocking latest-wins producer for
+// WorkloadLogWatchUpdates.
+func (s *WSSender) wakeWorkloadLogWatch(data json.RawMessage) {
+	s.workloadLogWatchMu.Lock()
+	defer s.workloadLogWatchMu.Unlock()
+	select {
+	case <-s.workloadLogWatch:
+	default:
+	}
+	select {
+	case s.workloadLogWatch <- data:
 	default:
 	}
 }
@@ -513,6 +566,28 @@ func (s *WSSender) PostRuntimeLog(ctx context.Context, raw json.RawMessage) erro
 	return nil
 }
 
+// PostWorkloadLog writes ONE workload_log frame: the output of one workload
+// container, already marshaled by wlrt.Runtime.DrainLogFrames. Like
+// PostRuntimeLog it is not cached for resend (a reconnect re-asks through a
+// bumped epoch and gets a fresh scrollback) and never dials. The error names
+// the frame type only: raw is container output.
+func (s *WSSender) PostWorkloadLog(ctx context.Context, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	conn := s.currentConn()
+	if conn == nil {
+		return errBackingOff
+	}
+	wctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+	if err := wsjson.Write(wctx, conn, streamFrame{Type: "workload_log", Data: raw}); err != nil {
+		s.dropConn(conn, isCleanClose(err))
+		return fmt.Errorf("write workload log frame: %w", err)
+	}
+	return nil
+}
+
 // PostTransferReport writes ONE transfer_report frame: the merged upward state
 // of the transfer consumers (progress, outcomes, Hugging Face listings),
 // already marshalled by transfer.Driver.Report. Like PostRuntimeLog it never
@@ -642,6 +717,7 @@ func (s *WSSender) maybeDial(ctx context.Context) error {
 	s.wakeRuntimeConfig(nil)
 	// And for the transfer document, which is delivered the same way.
 	s.wakeTransferConfig(nil)
+	s.wakeWorkloadConfig(nil)
 	return nil
 }
 
@@ -687,6 +763,10 @@ func (s *WSSender) readLoop(conn *websocket.Conn) {
 			s.wakeTransferConfig(f.Data)
 		case "runtime_log_config":
 			s.wakeLogWatch(f.Data)
+		case "workload_config":
+			s.wakeWorkloadConfig(f.Data)
+		case "workload_log_config":
+			s.wakeWorkloadLogWatch(f.Data)
 		}
 		// Any other (including unrecognized future) type is discarded --
 		// forward compatibility.

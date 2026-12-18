@@ -3393,3 +3393,72 @@ func TestValidateRejectsRelativeWorkloadDockerSocket(t *testing.T) {
 		t.Fatalf("absolute socket: %v", err)
 	}
 }
+
+func TestWorkloadDockerSettingsFromFileAndEnv(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	cfg, err := Load(base, noenv)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.WorkloadDockerAllowedImages) != 0 || cfg.WorkloadDockerAllowGatewayImages || cfg.WorkloadRouterBind != "" ||
+		cfg.WorkloadDockerMaxContainers != 8 || cfg.WorkloadDockerMemoryReserveMB != 1024 {
+		t.Fatalf("defaults = %+v, want empty list, off, 8 containers, 1024 MiB", cfg)
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","workload_docker_allowed_images":["ghcr.io/acme/app","registry.example:5000/team/tool"],"workload_docker_allow_gateway_images":true,"workload_docker_max_containers":3,"workload_router_bind":"10.0.0.5","workload_docker_memory_reserve_mb":0}`)
+	cfg, err = Load([]string{"-config", path}, noenv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if len(cfg.WorkloadDockerAllowedImages) != 2 || !cfg.WorkloadDockerAllowGatewayImages || cfg.WorkloadDockerMaxContainers != 3 ||
+		cfg.WorkloadRouterBind != "10.0.0.5" || cfg.WorkloadDockerMemoryReserveMB != 0 {
+		t.Fatalf("file = %+v", cfg)
+	}
+
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{
+		"OP_AGENT_WORKLOAD_DOCKER_ALLOWED_IMAGES":       " docker.io/library/nginx , ghcr.io/x/y ",
+		"OP_AGENT_WORKLOAD_DOCKER_ALLOW_GATEWAY_IMAGES": "false",
+		"OP_AGENT_WORKLOAD_DOCKER_MAX_CONTAINERS":       "5",
+		"OP_AGENT_WORKLOAD_ROUTER_BIND":                 " 127.0.0.1 ",
+		"OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB":    "2048",
+	}))
+	if err != nil {
+		t.Fatalf("Load(env over file): %v", err)
+	}
+	if !slices.Equal(cfg.WorkloadDockerAllowedImages, []string{"docker.io/library/nginx", "ghcr.io/x/y"}) || cfg.WorkloadDockerAllowGatewayImages ||
+		cfg.WorkloadDockerMaxContainers != 5 || cfg.WorkloadRouterBind != "127.0.0.1" || cfg.WorkloadDockerMemoryReserveMB != 2048 {
+		t.Fatalf("env over file = %+v", cfg)
+	}
+
+	if _, err := Load(base, envOf(map[string]string{"OP_AGENT_WORKLOAD_DOCKER_MAX_CONTAINERS": "0"})); err == nil {
+		t.Fatal("max containers 0 was accepted, want a startup error")
+	}
+	for _, flag := range []string{"-workload-docker-allowed-images=a", "-workload-docker-max-containers=2", "-workload-router-bind=x"} {
+		if _, err := Load(append(append([]string{}, base...), flag), noenv); err == nil {
+			t.Fatalf("flag %s was accepted; the settings are file or environment only", flag)
+		}
+	}
+}
+
+func TestWorkloadDockerAllowedImagesRejectsTagOrDigest(t *testing.T) {
+	c := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+		WorkloadDockerAllowedImages: []string{"ghcr.io/acme/app", "registry.example:5000/team/tool"},
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("baseline Validate: %v", err)
+	}
+	for _, bad := range []string{"ghcr.io/acme/secretapp:1.2", "ghcr.io/acme/secretapp@sha256:abc", "secretapp:latest"} {
+		c.WorkloadDockerAllowedImages = []string{bad}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "workload_docker_allowed_images") || strings.Contains(err.Error(), "secretapp") {
+			t.Fatalf("Validate(%q) = %v, want an error naming the setting but not the entry", bad, err)
+		}
+	}
+}

@@ -145,6 +145,9 @@ type ResourceGroupDTO struct {
 	// skipped (best-effort name resolution), never failing the whole DTO. Empty
 	// while the vendor-accounts module flag is off.
 	VendorAccounts []ResourceGroupVendorAccountRefDTO `json:"vendor_accounts"`
+	// ContainerIDs is the ids of the workload containers linked into the group,
+	// always non-nil; empty while the workload module is off.
+	ContainerIDs []string `json:"container_ids"`
 }
 
 // ResourceGroupVendorAccountRefDTO is a minimal, credential-free vendor-account
@@ -241,6 +244,10 @@ func (s *Service) resourceGroupDTO(ctx context.Context, rg routing.ResourceGroup
 	if err != nil {
 		return ResourceGroupDTO{}, err
 	}
+	containerIDs, err := s.resourceGroupContainerIDs(ctx, rg.ID)
+	if err != nil {
+		return ResourceGroupDTO{}, err
+	}
 	return ResourceGroupDTO{
 		ID:             rg.ID,
 		Name:           rg.Name,
@@ -249,6 +256,7 @@ func (s *Service) resourceGroupDTO(ctx context.Context, rg routing.ResourceGroup
 		AdminGroups:    adminGroups,
 		Servers:        servers,
 		VendorAccounts: vendorAccounts,
+		ContainerIDs:   containerIDs,
 	}, nil
 }
 

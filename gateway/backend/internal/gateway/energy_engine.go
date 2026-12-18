@@ -257,16 +257,14 @@ func siblingWindow(ev usage.Event) (time.Time, time.Time) {
 // mapping's own Wh/output-token coefficient (<=0 = unset, falls back to
 // sysDefaultWhPerToken).
 func ComputeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
-	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
-	end := ev.CreatedAt
-	pue := effectivePue(cfg, 0)
+	return computeEnergy(ev, hostEnergyInput{cfg: cfg, idleW: idleW, samples: samples, siblings: siblings}, mappingCoeff, sysDefaultWhPerToken)
+}
 
-	if end.After(start) {
-		if res, ok := measuredEnergy(start, end, samples, siblings, pue, idleW); ok {
-			return res
-		}
-	}
-	if res, ok := estimatedPart(start, end, siblings, cfg, pue, idleW); ok {
+// computeEnergy is ComputeEnergy on one host's inputs, with the host's
+// containers left out (in.containers, nil for a host without priced
+// container buckets: ComputeEnergy itself).
+func computeEnergy(ev usage.Event, in hostEnergyInput, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
+	if res, ok := energyTiers12(ev, in.samples, in.siblings, in.cfg, in.idleW, in.containers); ok {
 		return res
 	}
 	return modeledEnergy(ev, mappingCoeff, sysDefaultWhPerToken)
@@ -281,36 +279,53 @@ func ComputeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings [
 // a whole request, not one host's share of it. ok is false when neither tier
 // applies; the caller decides what that host's missing share means.
 func ComputeEnergyPart(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64) (EnergyResult, bool) {
+	return energyTiers12(ev, samples, siblings, cfg, idleW, nil)
+}
+
+// energyTiers12 applies Tier 1, else Tier 2, as ComputeEnergy and
+// ComputeEnergyPart do; ok is false when neither applies. Which tier applies
+// is judged on the host's raw inputs (samples, cfg.EstimatedWatts). adj, when
+// not nil, carries what the host's containers left of them
+// (containerAdjustment): the chosen tier then attributes from the lowered
+// samples, EstimatedWatts and idle draw, so a host the containers used up
+// entirely prices 0 Wh in the tier its inputs support rather than falling to
+// a lower one. Tier 2 multiplies the configured draw by the PUE as Tier 1
+// multiplies a measured reading -- the facility's overhead does not depend on
+// whether the server's own draw was measured or configured.
+func energyTiers12(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64, adj *containerAdjustment) (EnergyResult, bool) {
 	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
 	end := ev.CreatedAt
 	pue := effectivePue(cfg, 0)
+	var priced []routing.TelemetrySample
+	estimatedW, pricedIdleW := cfg.EstimatedWatts, idleW
+	if adj != nil {
+		priced, estimatedW, pricedIdleW = adj.samples, adj.estimatedWatts, adj.idleW
+	}
 	if end.After(start) {
-		if res, ok := measuredEnergy(start, end, samples, siblings, pue, idleW); ok {
+		if res, ok := measuredEnergyOver(start, end, samples, priced, siblings, pue, pricedIdleW); ok {
 			return res, true
 		}
 	}
-	return estimatedPart(start, end, siblings, cfg, pue, idleW)
-}
-
-// estimatedPart applies Tier 2 when cfg has an EstimatedWatts: the configured
-// draw times the PUE, as Tier 1 multiplies a measured reading -- the
-// facility's overhead does not depend on whether the server's own draw was
-// measured or configured.
-func estimatedPart(start, end time.Time, siblings []usage.Event, cfg ServerEnergyConfig, pue, idleW float64) (EnergyResult, bool) {
 	if cfg.EstimatedWatts <= 0 {
 		return EnergyResult{}, false
 	}
-	return estimatedEnergy(start, end, siblings, cfg.EstimatedWatts*pue, idleW), true
+	return estimatedEnergy(start, end, siblings, estimatedW*pue, pricedIdleW), true
 }
 
-// measuredEnergy attempts Tier 1: it sorts a copy of samples, checks that
-// they give gapless coverage of [start,end] with at least one positive
+// measuredEnergyOver attempts Tier 1: it sorts a copy of samples, checks
+// that they give gapless coverage of [start,end] with at least one positive
 // power reading in range, and — only if so — integrates power/concurrency
 // over the window. ok is false whenever Tier 1 does not apply (no samples, a
 // coverage gap wider than maxSampleGap, or every in-range reading is 0),
 // in which case res is the zero value and the caller falls through to
 // Tier 2/3.
-func measuredEnergy(start, end time.Time, samples []routing.TelemetrySample, siblings []usage.Event, pue, idleW float64) (EnergyResult, bool) {
+//
+// Which samples decide and which are integrated can differ: priced, when not
+// nil, holds copies of samples with the same timestamps and lowered power
+// (subtractContainerPower), and is integrated instead of samples, while the
+// decision stays on samples. A window whose priced power is all 0 is then
+// still Tier 1, at 0 Wh.
+func measuredEnergyOver(start, end time.Time, samples, priced []routing.TelemetrySample, siblings []usage.Event, pue, idleW float64) (EnergyResult, bool) {
 	if len(samples) == 0 {
 		return EnergyResult{}, false
 	}
@@ -334,6 +349,11 @@ func measuredEnergy(start, end time.Time, samples []routing.TelemetrySample, sib
 	}
 	if !anyPositive {
 		return EnergyResult{}, false
+	}
+	if priced != nil {
+		lowered := append([]routing.TelemetrySample(nil), priced...)
+		sort.Slice(lowered, func(i, j int) bool { return lowered[i].ReportedAt.Before(lowered[j].ReportedAt) })
+		steps = buildPowerSteps(start, end, lowered, pue)
 	}
 
 	cc := concurrencyBreakpoints(start, end, siblings)
@@ -375,8 +395,18 @@ func tier1CoverageOK(start, end time.Time, sorted []routing.TelemetrySample) boo
 // extended back to start, the last sample's power is extended forward to
 // end — the caller has already verified via tier1CoverageOK that those
 // extensions are within maxSampleGap). A degenerate (zero-width, after
-// clipping) step is dropped.
+// clipping) step is dropped. A step's watts are the sample's whole-server
+// power (serverPowerW) after PUE.
 func buildPowerSteps(start, end time.Time, sorted []routing.TelemetrySample, pue float64) []powerStep {
+	return buildPowerStepsWith(start, end, sorted, func(sample routing.TelemetrySample) float64 {
+		return serverPowerW(sample, pue)
+	})
+}
+
+// buildPowerStepsWith is buildPowerSteps with the per-sample power reading
+// supplied by the caller (a container bucket reads the CPU package watts
+// first, workloadPowerW).
+func buildPowerStepsWith(start, end time.Time, sorted []routing.TelemetrySample, power func(routing.TelemetrySample) float64) []powerStep {
 	n := len(sorted)
 	steps := make([]powerStep, 0, n)
 	for i := 0; i < n; i++ {
@@ -399,7 +429,7 @@ func buildPowerSteps(start, end time.Time, sorted []routing.TelemetrySample, pue
 		if !to.After(from) {
 			continue
 		}
-		steps = append(steps, powerStep{from: from, to: to, watts: serverPowerW(sorted[i], pue)})
+		steps = append(steps, powerStep{from: from, to: to, watts: power(sorted[i])})
 	}
 	return steps
 }

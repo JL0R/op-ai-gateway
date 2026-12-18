@@ -2482,14 +2482,19 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadMirrorCacheList := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorCacheList)
 	hadMirrorOCIPorts := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorOCIPorts)
 	hadMirrorSync := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorSync)
+	hadWorkloadDocker := s.AgentFeatures.Has(serverID, portal.AgentFeatureWorkloadDocker)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
 		s.AgentFeatures.Forget(serverID)
 	}
+	workloadCaps := workloadCapsOf(serverID, req.Workload)
 	if s.Portal != nil {
-		s.Portal.NoteWorkloadCaps(serverID, workloadCapsOf(serverID, req.Workload))
+		s.Portal.NoteWorkloadCaps(serverID, workloadCaps)
 	}
+	// The containers' CPU counters, read on the sample's own clock like the
+	// power telemetry their buckets are priced from (workload_energy.go).
+	s.noteWorkloadCPU(ctx, server, workloadCaps, sample.ReportedAt)
 	// The runtime-config document carries a replicable spec's instance
 	// settings only for an agent that declares runtime_instances
 	// (portal.Service.specAsPushed), and is held while the declaration is not
@@ -2532,6 +2537,24 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		slices.Contains(caps, portal.AgentFeatureMirrorCacheList) != hadMirrorCacheList ||
 		slices.Contains(caps, portal.AgentFeatureMirrorOCIPorts) != hadMirrorOCIPorts || mirrorSyncFlip) {
 		s.PushTransferDocument(serverID)
+	}
+	// The workload document is held while the declaration is unknown and
+	// pushed only to an agent that declares workload_docker; the router port in
+	// the access policy follows the same declaration. So a sample that makes the
+	// declaration known or flips workload_docker pushes the document and
+	// reconciles the policy.
+	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureWorkloadDocker) != hadWorkloadDocker) {
+		s.PushWorkloadDocument(serverID)
+		if s.Portal != nil {
+			s.Portal.ReconcileWorkloadRouterPolicy(serverID)
+		}
+	}
+	// An unreadable sample forgets the declaration: a router port opened for an
+	// agent that declared workload_docker closes (it is closed while unknown;
+	// only within the startup grace of portal.workloadRouterHeldPort is an
+	// open port kept, until the next readable sample or the grace's end).
+	if !capsReadable && knewFeatures && s.Portal != nil {
+		s.Portal.ReconcileWorkloadRouterPolicy(serverID)
 	}
 	// The AI servers routing to this server's mirror list it as an endpoint
 	// unless it is known to lack mirror_serve, so the same two moves of that

@@ -205,6 +205,18 @@ func (_d *APIWithTracing) AgentTransferDocument(ctx context.Context, s1 string) 
 	return _d.API.AgentTransferDocument(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentWorkloadDocument(ctx context.Context, s1 string) (a1 AgentWorkloadDocumentDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentWorkloadDocument")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentWorkloadDocument(ctx, s1)
+}
+
 func (_d *APIWithTracing) AllowedServerIDs(ctx context.Context, t1 auth.Token, sa1 []string) (m1 map[string]bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AllowedServerIDs")
 	defer span.End()
@@ -293,6 +305,18 @@ func (_d *APIWithTracing) AuthorizeServerManage(ctx context.Context, t1 auth.Tok
 		}
 	}()
 	return _d.API.AuthorizeServerManage(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) AuthorizeWorkloadContainer(ctx context.Context, t1 auth.Token, s1 string) (w1 routing.WorkloadContainer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AuthorizeWorkloadContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AuthorizeWorkloadContainer(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
@@ -542,6 +566,30 @@ func (_d *APIWithTracing) ConnectVendorAccountImport(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.ConnectVendorAccountImport(ctx, t1, s1, c2)
+}
+
+func (_d *APIWithTracing) ContainerAccess(ctx context.Context, t1 auth.Token, s1 string) (w1 routing.WorkloadContainer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ContainerAccess")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ContainerAccess(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ContainerRoute(ctx context.Context, w1 routing.WorkloadContainer) (c2 ContainerRouterTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ContainerRoute")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ContainerRoute(ctx, w1)
 }
 
 func (_d *APIWithTracing) CopyTargets(ctx context.Context, t1 auth.Token, s1 string, s2 string) (ca1 []CopyTargetDTO, err error) {
@@ -818,6 +866,18 @@ func (_d *APIWithTracing) CreateVendorAccountGroup(ctx context.Context, t1 auth.
 		}
 	}()
 	return _d.API.CreateVendorAccountGroup(ctx, t1, c2)
+}
+
+func (_d *APIWithTracing) CreateWorkloadContainer(ctx context.Context, t1 auth.Token, w1 WorkloadContainerRequest) (w2 WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateWorkloadContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateWorkloadContainer(ctx, t1, w1)
 }
 
 func (_d *APIWithTracing) CurrencyUsdPerEur(ctx context.Context) (f1 float64) {
@@ -1122,6 +1182,18 @@ func (_d *APIWithTracing) DeleteVendorAccountGroup(ctx context.Context, t1 auth.
 		}
 	}()
 	return _d.API.DeleteVendorAccountGroup(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DeleteWorkloadContainer(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteWorkloadContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteWorkloadContainer(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DemoteManager(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
@@ -1702,6 +1774,18 @@ func (_d *APIWithTracing) ListVendorAccounts(ctx context.Context, t1 auth.Token)
 		}
 	}()
 	return _d.API.ListVendorAccounts(ctx, t1)
+}
+
+func (_d *APIWithTracing) ListWorkloadContainers(ctx context.Context, t1 auth.Token) (wa1 []WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListWorkloadContainers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListWorkloadContainers(ctx, t1)
 }
 
 func (_d *APIWithTracing) ListWorkloadServers(ctx context.Context, t1 auth.Token) (s1 ServerListResponse, err error) {
@@ -2320,6 +2404,11 @@ func (_d *APIWithTracing) ReconcileRPCPolicies(ctx context.Context) (ra1 []RPCPo
 	return _d.API.ReconcileRPCPolicies(ctx)
 }
 
+func (_d *APIWithTracing) ReconcileWorkloadRouterPolicy(s1 string) {
+	_d.API.ReconcileWorkloadRouterPolicy(s1)
+	return
+}
+
 func (_d *APIWithTracing) RecordStorageInventory(ctx context.Context, s1 string, sa1 []StorageInventoryEntry) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordStorageInventory")
 	defer span.End()
@@ -2649,6 +2738,18 @@ func (_d *APIWithTracing) ResourceGroupAdminGroupCandidates(ctx context.Context,
 	return _d.API.ResourceGroupAdminGroupCandidates(ctx, t1)
 }
 
+func (_d *APIWithTracing) ResourceGroupContainerCandidates(ctx context.Context, t1 auth.Token, s1 string) (wa1 []WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResourceGroupContainerCandidates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResourceGroupContainerCandidates(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ResourceGroupProvisionCandidates(ctx context.Context, t1 auth.Token, s1 string) (r1 ResourceGroupProvisionCandidatesDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResourceGroupProvisionCandidates")
 	defer span.End()
@@ -2767,6 +2868,18 @@ func (_d *APIWithTracing) RotateServerMirrorKey(ctx context.Context, t1 auth.Tok
 		}
 	}()
 	return _d.API.RotateServerMirrorKey(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RotateServerWorkloadRouterToken(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RotateServerWorkloadRouterToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RotateServerWorkloadRouterToken(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) RotateServiceToken(ctx context.Context, t1 auth.Token, s1 string, s2 string) (c2 CreateServiceTokenResponse, err error) {
@@ -3109,6 +3222,18 @@ func (_d *APIWithTracing) SetResourceGroupAdminGroups(ctx context.Context, t1 au
 	return _d.API.SetResourceGroupAdminGroups(ctx, t1, s1, sa1)
 }
 
+func (_d *APIWithTracing) SetResourceGroupContainers(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (r1 ResourceGroupDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetResourceGroupContainers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetResourceGroupContainers(ctx, t1, s1, sa1)
+}
+
 func (_d *APIWithTracing) SetResourceGroupProvisions(ctx context.Context, t1 auth.Token, s1 string, ra1 []routing.ResourceGroupProvision) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetResourceGroupProvisions")
 	defer span.End()
@@ -3239,6 +3364,18 @@ func (_d *APIWithTracing) SetServerRoles(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.SetServerRoles(ctx, t1, s1, sa1)
+}
+
+func (_d *APIWithTracing) SetServerWorkloadRouterPort(ctx context.Context, t1 auth.Token, s1 string, i1 int) (s2 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerWorkloadRouterPort")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetServerWorkloadRouterPort(ctx, t1, s1, i1)
 }
 
 func (_d *APIWithTracing) SetServiceAdminGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (s2 ServiceDTO, err error) {
@@ -3395,6 +3532,42 @@ func (_d *APIWithTracing) SetVendorAccountShareUsage(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetVendorAccountShareUsage(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) SetWorkloadContainerAdminState(ctx context.Context, t1 auth.Token, s1 string, s2 string) (w1 WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetWorkloadContainerAdminState")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetWorkloadContainerAdminState(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) SetWorkloadContainerResourceGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (w1 WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetWorkloadContainerResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetWorkloadContainerResourceGroups(ctx, t1, s1, sa1)
+}
+
+func (_d *APIWithTracing) SetWorkloadContainerSecrets(ctx context.Context, t1 auth.Token, s1 string, m1 map[string]string, sa1 []string) (w1 WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetWorkloadContainerSecrets")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetWorkloadContainerSecrets(ctx, t1, s1, m1, sa1)
 }
 
 func (_d *APIWithTracing) SetWorkloadKinds(ctx context.Context, t1 auth.Token, s1 string, wa1 []routing.WorkloadKind) (s2 ServerDTO, err error) {
@@ -3782,6 +3955,18 @@ func (_d *APIWithTracing) UpdateVendorAccountGroup(ctx context.Context, t1 auth.
 	return _d.API.UpdateVendorAccountGroup(ctx, t1, s1, u1)
 }
 
+func (_d *APIWithTracing) UpdateWorkloadContainer(ctx context.Context, t1 auth.Token, s1 string, w1 WorkloadContainerRequest) (w2 WorkloadContainerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateWorkloadContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateWorkloadContainer(ctx, t1, s1, w1)
+}
+
 func (_d *APIWithTracing) UploadPriceList(ctx context.Context, t1 auth.Token, s1 string, r1 io.Reader) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UploadPriceList")
 	defer span.End()
@@ -4030,6 +4215,18 @@ func (_d *APIWithTracing) VoiceRunHistory(ctx context.Context, t1 auth.Token, s1
 		}
 	}()
 	return _d.API.VoiceRunHistory(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.Token, s1 string, i1 int) (w1 WorkloadContainerEnergyDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadContainerEnergy")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
 }
 
 func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, err error) {

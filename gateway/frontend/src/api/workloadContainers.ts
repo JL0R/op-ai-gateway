@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import {
+  type Fetcher,
+  buildQueryString,
+  request,
+  requestNoContent,
+  subscribeSSE,
+} from './transport';
+import type { PortalServer } from './servers';
+
+export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
+export type WorkloadContainerAdminState = '' | 'force_running' | 'force_stopped';
+
+// The agent's runtime states.
+export type WorkloadContainerAgentState =
+  | 'stopped'
+  | 'pulling'
+  | 'starting'
+  | 'running'
+  | 'stopping'
+  | 'backoff'
+  | 'start_failed'
+  | 'crashed'
+  | 'not_permitted';
+
+// The gateway-side precedence states that win over the agent's state, plus
+// `unknown` (the agent has not reported the container).
+export type WorkloadContainerGatewayState =
+  | 'server_missing_role'
+  | 'docker_not_enabled'
+  | 'agent_offline'
+  | 'agent_unsupported'
+  | 'docker_not_usable'
+  | 'unknown';
+
+export type WorkloadContainerState = WorkloadContainerAgentState | WorkloadContainerGatewayState;
+
+export const WORKLOAD_CONTAINER_STATES: readonly WorkloadContainerState[] = [
+  'stopped',
+  'pulling',
+  'starting',
+  'running',
+  'stopping',
+  'backoff',
+  'start_failed',
+  'crashed',
+  'not_permitted',
+  'server_missing_role',
+  'docker_not_enabled',
+  'agent_offline',
+  'agent_unsupported',
+  'docker_not_usable',
+  'unknown',
+];
+
+// Mirrors portal.WorkloadContainerDTO (internal/portal/service_workload_containers.go).
+export type WorkloadContainer = {
+  id: string;
+  slug: string;
+  name: string;
+  server_id: string;
+  server_name: string;
+  image: string;
+  port: number | null;
+  health_path: string;
+  args: string[];
+  env: Record<string, string>;
+  // Secret values and the registry credential are write-only: names and a flag.
+  secret_names: string[];
+  registry_auth_set: boolean;
+  memory_mb: number;
+  cpu_millis: number | null;
+  mode: WorkloadContainerMode;
+  admin_state: WorkloadContainerAdminState;
+  idle_timeout_seconds: number;
+  startup_timeout_seconds: number;
+  // "/containers/<slug>/", empty for a container without a port.
+  url_path: string;
+  state: WorkloadContainerState;
+  reason?: string;
+  since?: string;
+  restarts: number;
+  exit_code?: number;
+  memory_bytes: number;
+  resource_group_ids: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+// POST/PUT body (portal.WorkloadContainerRequest). slug is read on create only;
+// registry_auth: omitted/null keeps the stored credential, "" clears it.
+export type WorkloadContainerRequest = {
+  slug?: string;
+  name: string;
+  server_id: string;
+  image: string;
+  port: number | null;
+  health_path: string;
+  args: string[];
+  env: Record<string, string>;
+  memory_mb: number;
+  cpu_millis: number | null;
+  mode: WorkloadContainerMode;
+  idle_timeout_seconds: number;
+  startup_timeout_seconds: number;
+  registry_auth?: string | null;
+};
+
+export type WorkloadContainerEnergyDay = {
+  date: string;
+  energy_wh: number;
+  energy_marginal_wh: number;
+  cost_eur: number;
+  source: string;
+};
+
+// Mirrors portal.WorkloadContainerEnergyDTO.
+export type WorkloadContainerEnergy = {
+  days: WorkloadContainerEnergyDay[];
+  last_24h_wh: number;
+  last_30d_wh: number;
+  last_24h_cost_eur: number;
+  last_30d_cost_eur: number;
+};
+
+export type WorkloadContainerLogEntry = {
+  at?: string;
+  stream: string;
+  text?: string;
+  event?: string;
+  exit_code?: number;
+  dropped_bytes?: number;
+};
+
+export type WorkloadContainerLogBatch = {
+  entries: WorkloadContainerLogEntry[];
+  scrollback?: boolean;
+};
+
+export type WorkloadContainerLogState = 'streaming' | 'unsupported' | 'offline';
+
+const base = '/api/portal/workload-containers';
+const item = (id: string) => `${base}/${encodeURIComponent(id)}`;
+
+export function workloadContainersApi(fetcher: Fetcher) {
+  return {
+    listWorkloadContainers: () => request<WorkloadContainer[]>(fetcher, base),
+    getWorkloadContainer: (id: string) => request<WorkloadContainer>(fetcher, item(id)),
+    createWorkloadContainer: (body: WorkloadContainerRequest) =>
+      request<WorkloadContainer>(fetcher, base, { method: 'POST', body }),
+    updateWorkloadContainer: (id: string, body: WorkloadContainerRequest) =>
+      request<WorkloadContainer>(fetcher, item(id), { method: 'PUT', body }),
+    deleteWorkloadContainer: (id: string) =>
+      requestNoContent(fetcher, item(id), { method: 'DELETE' }),
+    // Write-only secrets: set maps name -> value, clear lists names to remove.
+    setWorkloadContainerSecrets: (id: string, set: Record<string, string>, clear: string[]) =>
+      request<WorkloadContainer>(fetcher, `${item(id)}/secrets`, {
+        method: 'PUT',
+        body: { set, clear },
+      }),
+    startWorkloadContainer: (id: string) =>
+      request<WorkloadContainer>(fetcher, `${item(id)}/start`, { method: 'POST' }),
+    stopWorkloadContainer: (id: string) =>
+      request<WorkloadContainer>(fetcher, `${item(id)}/stop`, { method: 'POST' }),
+    resetWorkloadContainer: (id: string) =>
+      request<WorkloadContainer>(fetcher, `${item(id)}/reset`, { method: 'POST' }),
+    setWorkloadContainerResourceGroups: (id: string, rgIds: string[]) =>
+      request<WorkloadContainer>(fetcher, `${item(id)}/resource-groups`, {
+        method: 'PUT',
+        body: { resource_group_ids: rgIds },
+      }),
+    workloadContainerEnergy: (id: string, days: number) =>
+      request<WorkloadContainerEnergy>(
+        fetcher,
+        `${item(id)}/energy${buildQueryString({ days: String(days) })}`,
+      ),
+    // Live stdout/stderr of one container: a `status` frame first, then a `log`
+    // frame per agent flush (retained scrollback first). Subscribing is what
+    // makes the agent stream; the returned unsubscribe turns it off again.
+    subscribeWorkloadContainerLogs: (
+      id: string,
+      onBatch: (batch: WorkloadContainerLogBatch) => void,
+      onState: (state: WorkloadContainerLogState) => void,
+      onStatus?: (status: 'open' | 'error') => void,
+    ): (() => void) =>
+      subscribeSSE(
+        `${item(id)}/logs`,
+        {
+          status: (e: MessageEvent) => {
+            try {
+              const parsed = JSON.parse(e.data) as { state?: WorkloadContainerLogState };
+              if (parsed.state) onState(parsed.state);
+            } catch {
+              // ignore a malformed frame
+            }
+          },
+          log: (e: MessageEvent) => {
+            try {
+              const parsed = JSON.parse(e.data) as Partial<WorkloadContainerLogBatch>;
+              onBatch({ ...parsed, entries: parsed.entries ?? [] });
+            } catch {
+              // ignore a malformed frame
+            }
+          },
+        },
+        { onOpen: () => onStatus?.('open'), onError: () => onStatus?.('error') },
+      ),
+    // port 0 = the default router port.
+    setServerWorkloadRouterPort: (id: string, port: number) =>
+      request<PortalServer>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(id)}/workload-router`,
+        { method: 'PUT', body: { port } },
+      ),
+    rotateServerWorkloadRouterToken: (id: string) =>
+      requestNoContent(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(id)}/workload-router/rotate`,
+        { method: 'POST' },
+      ),
+  };
+}

@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+)
+
+// ensurer is the part of *Runtime the router uses.
+type ensurer interface {
+	Ensure(ctx context.Context, id string) (string, func(), error)
+	Open(id string) func()
+}
+
+// ReasonUpstreamUnreachable: the container accepted no connection although the
+// runtime reported it ready.
+const ReasonUpstreamUnreachable = "upstream_unreachable"
+
+// RouterErrorHeader marks an answer the router wrote itself (an auth refusal,
+// an unknown container, a start that failed), as opposed to the container's
+// own response. The gateway rewraps marked answers into its error format and
+// passes everything else through untouched. Every X-OP-* header of a
+// container response is dropped, so a container cannot forge the marker.
+const RouterErrorHeader = "X-OP-Router-Error"
+
+// The error codes the router answers for a container the gateway may relay
+// (the gateway keeps only its known codes).
+const (
+	codeContainerUnavailable = "container.unavailable"
+	codeContainerNotFound    = "container.not_found"
+)
+
+// forwardedHeaders are set by the gateway; ReverseProxy strips them from the
+// outbound request before Rewrite, so the router copies them back untouched.
+var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix"}
+
+// NewRouter serves /c/<id>/<rest> by reverse-proxying to the container's
+// loopback address. Every request needs the bearer token (constant-time
+// compare). The router never writes a status before the container answers: no
+// heartbeats, no synthetic 200, no deadline of its own (Ensure bounds the
+// start wait); the response streams unbuffered and Upgrade requests are
+// passed through. The token is never logged.
+func NewRouter(rt *Runtime, token func() string) http.Handler {
+	return newRouter(rt, token, rt.upgraded.track)
+}
+
+// newRouter builds the handler; track (optional) registers an upgraded,
+// hijacked connection so the runtime can close it on a router stop or token
+// rotation.
+func newRouter(rt ensurer, token func() string, track func(net.Conn) net.Conn) http.Handler {
+	return &router{rt: rt, token: token, track: track}
+}
+
+type router struct {
+	rt    ensurer
+	token func() string
+	track func(net.Conn) net.Conn
+}
+
+// connSet holds the hijacked (upgraded) connections of the router.
+type connSet struct {
+	mu sync.Mutex
+	m  map[net.Conn]struct{}
+}
+
+type trackedConn struct {
+	net.Conn
+	set *connSet
+}
+
+func (c *trackedConn) Close() error {
+	c.set.mu.Lock()
+	delete(c.set.m, c.Conn)
+	c.set.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (s *connSet) track(c net.Conn) net.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[net.Conn]struct{}{}
+	}
+	s.m[c] = struct{}{}
+	return &trackedConn{Conn: c, set: s}
+}
+
+func (s *connSet) closeAll() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.m))
+	for c := range s.m {
+		conns = append(conns, c)
+	}
+	s.m = nil
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// hijackTracker registers the connection ReverseProxy hijacks for an Upgrade.
+type hijackTracker struct {
+	http.ResponseWriter
+	track func(net.Conn) net.Conn
+}
+
+func (h *hijackTracker) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return h.track(conn), brw, nil
+}
+
+func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if !rt.authorized(req) {
+		writeCode(w, http.StatusUnauthorized, "router.unauthorized", "")
+		return
+	}
+	id, rest, ok := splitPath(req.URL.EscapedPath())
+	if !ok {
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+		return
+	}
+	path, ok := unescapePath(rest)
+	if !ok {
+		writeCode(w, http.StatusBadRequest, "router.bad_path", "")
+		return
+	}
+	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
+	// with escapes simply is not found.
+	addr, release, err := rt.rt.Ensure(req.Context(), id)
+	if err != nil {
+		rt.ensureError(w, req, err)
+		return
+	}
+	defer release()
+	if isUpgrade(req) {
+		// Held for the whole upgraded connection: ServeHTTP returns only once
+		// the proxy has copied both ways to the end.
+		defer rt.rt.Open(id)()
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = "http"
+			pr.Out.URL.Host = addr
+			pr.Out.URL.Path, pr.Out.URL.RawPath = path, rest
+			// ReverseProxy rewrites ";" queries before Rewrite: restore the
+			// exact one.
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			pr.Out.Header.Del("Authorization")
+			for _, h := range forwardedHeaders {
+				if v, ok := pr.In.Header[h]; ok {
+					pr.Out.Header[h] = append([]string(nil), v...)
+				}
+			}
+		},
+		FlushInterval: -1,
+		ModifyResponse: func(res *http.Response) error {
+			stripOPHeaders(res.Header)
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				return // the caller went away
+			}
+			writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonUpstreamUnreachable)
+		},
+	}
+	if isUpgrade(req) && rt.track != nil {
+		w = &hijackTracker{ResponseWriter: w, track: rt.track}
+	}
+	proxy.ServeHTTP(w, req)
+}
+
+func (rt *router) authorized(req *http.Request) bool {
+	want := rt.token()
+	if want == "" {
+		return false
+	}
+	h := req.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(h) < len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(h[len(prefix):]), []byte(want)) == 1
+}
+
+func (rt *router) ensureError(w http.ResponseWriter, req *http.Request, err error) {
+	var un ErrUnavailable
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+	case errors.Is(err, ErrStartTimeout):
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonStartTimeout)
+	case errors.As(err, &un):
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, un.Reason)
+	case req.Context().Err() != nil:
+		// The caller is gone; nothing to answer.
+	default:
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonUpstreamUnreachable)
+	}
+}
+
+// splitPath splits the escaped path /c/<id>/<rest> into id and "/<rest>".
+func splitPath(p string) (id, rest string, ok bool) {
+	p, found := strings.CutPrefix(p, "/c/")
+	if !found || p == "" {
+		return "", "", false
+	}
+	id, rest, _ = strings.Cut(p, "/")
+	if id == "" {
+		return "", "", false
+	}
+	return id, "/" + rest, true
+}
+
+func unescapePath(escaped string) (string, bool) {
+	p, err := url.PathUnescape(escaped)
+	return p, err == nil
+}
+
+func isUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+		(r.Header.Get("Upgrade") != "" && headerHasToken(r.Header, "Connection", "upgrade"))
+}
+
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for _, t := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripOPHeaders drops every X-OP-* header (any case) of a container
+// response: that namespace belongs to the router and the gateway.
+func stripOPHeaders(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			delete(h, name)
+		}
+	}
+}
+
+// writeCode writes one of the router's own answers, marked with
+// RouterErrorHeader.
+func writeCode(w http.ResponseWriter, status int, code, reason string) {
+	body := map[string]string{"code": code}
+	if reason != "" {
+		body["reason"] = reason
+	}
+	w.Header().Set(RouterErrorHeader, "1")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}

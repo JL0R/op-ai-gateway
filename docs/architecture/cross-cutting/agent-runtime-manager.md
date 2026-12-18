@@ -3740,7 +3740,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-145-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-146-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -6484,7 +6484,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-eight
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-nine
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6496,7 +6496,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
 `mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions`,
 `storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks`,
-`installed_verify` and `workload_role`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`installed_verify`, `workload_role` and `workload_docker`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6561,7 +6561,7 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `storage_shared_packages` ([Storage Servers §16.4](storage-servers.md#164-the-target-pulls-verifies-and-installs)) and
 `storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)) and
 `install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
-`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`
+`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6596,6 +6596,18 @@ up-to-date agent with every opt-in off does not read as unsupported. The gateway
 of the effective state of a workload kind and keeps the block in memory only; an agent without the
 feature reads `agent_unsupported` for every enabled kind
 ([Workload Servers §6](workload-servers.md#6-the-in-memory-block-and-the-effective-state)).
+
+The **agent's** `workload_docker` says it runs the gateway's workload containers: it fetches and
+applies the workload document (`GET /api/agent/v1/workload-config` and the `workload_config`
+frame), serves the workload router, reports per-container state and CPU counters in the sample's
+`workload` block, and streams container logs (`workload_log_config` / `workload_log`). It too is
+declared **unconditionally**; whether `workload_allow_docker` is on travels in the `docker` kind
+block, and without it the agent builds no workload runtime. The gateway pushes the workload document
+and opens the router port in the NetBird policy only for an agent that declares it, holds the
+document (`503 workload_config.agent_features_pending`) while the declaration is unknown, and shows
+`agent_unsupported` for the containers of an older agent. The gateway declares nothing back
+([Workload Containers §2](workload-containers.md#2-the-workload-document-and-its-delivery),
+[ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)).
 
 The **agent's** `runtime_installed_binaries` says it keeps an install ledger, reports the
 `installed_packages` delta and carries out installed-package deletes; it does **not** say that
@@ -7767,6 +7779,17 @@ migration 145 and keeps the block in memory only; an agent without the feature i
 and reads `agent_unsupported`, so no upgrade order is needed
 ([Workload Servers](workload-servers.md),
 [ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)).
+
+**`0.35.0` → `0.36.0` (workload Docker runtime) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `workload_docker` (§7, declared unconditionally, constant
+`sinceWorkloadDocker`); the agent gained the workload runtime (`internal/wlrt`: the document source
+with its sealed cache, the Docker client, lifecycle, admission and adoption, the workload router,
+container logs) and the settings `workload_docker_allowed_images`,
+`workload_docker_allow_gateway_images`, `workload_docker_max_containers`, `workload_router_bind` and
+`workload_docker_memory_reserve_mb` (file and environment only, no flag form). The sample's
+`workload` block gained `containers` and `host_cpu_busy_nanos`. The gateway gained migration 146; an
+agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
+order is needed ([Workload Containers](workload-containers.md)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

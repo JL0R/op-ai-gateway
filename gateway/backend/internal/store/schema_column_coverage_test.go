@@ -193,3 +193,41 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 		}
 	})
 }
+
+// TestWorkloadDockerSchemaColumnsAllCovered is the #84 guard applied to the
+// migration 146 tables. workload_containers, workload_container_secrets and
+// resource_group_containers round-trip every column field by field through
+// TestConformanceWorkloadContainerCRUD, ...SecretsReplace and
+// TestConformanceResourceGroupContainers on all three drivers; the container
+// fixture carries a distinct non-zero value in each optional column.
+// workload_container_energy round-trips every column through
+// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice and ...Daily,
+// whose buckets carry distinct non-zero names, seconds and energy.
+func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"workload_containers": {
+			seeded: []string{
+				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
+				"idle_timeout_seconds", "image", "memory_mb", "mode", "name", "port", "registry_auth",
+				"server_id", "slug", "startup_timeout_seconds", "updated_at",
+			},
+		},
+		"workload_container_secrets": {
+			seeded: []string{"container_id", "name", "value"},
+		},
+		"resource_group_containers": {
+			seeded: []string{"container_id", "created_at", "resource_group_id"},
+		},
+		"workload_container_energy": {
+			seeded: []string{
+				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh", "energy_source",
+				"energy_wh", "host_busy_seconds", "server_id", "server_name",
+			},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}

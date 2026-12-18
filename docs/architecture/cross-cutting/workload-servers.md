@@ -6,18 +6,20 @@ processes, Docker containers or virtual machines. This chapter describes the fir
 sub-project of that programme, the **foundation**, and only that: the role, its own
 management right, a module switch, the **kinds** an operator enables on a server, the
 ServerAgent's **local opt-ins** and **host detection**, and the **effective state** the
-portal shows per kind. **Nothing is started yet**: the gateway cannot run a process, a
-container or a virtual machine on any server through this feature, and the agent starts
-none. Later sub-projects build on the state recorded here.
+portal shows per kind. **This foundation starts nothing** by itself: the gateway cannot run a
+process, a container or a virtual machine through it. Later sub-projects build on the state
+recorded here; the second, the Docker runtime, runs containers on servers with the `docker` kind
+([Workload Containers](workload-containers.md)).
 
 The programme context, in one paragraph and **planned, not built**: the workload servers
 epic ([issue #504](https://github.com/JL0R/op-ai-gateway/issues/504)) splits the work into sub-projects that each get their own design and pull request.
-After this foundation come a Docker runtime in the ServerAgent, an MCP gateway (an endpoint on
+After this foundation come a Docker runtime in the ServerAgent (**built**, described in
+[Workload Containers](workload-containers.md)), an MCP gateway (an endpoint on
 the gateway that offers MCP servers to agents and to external clients, with the calling
 gateway user identified to each MCP server), agent workloads (definitions, runs, per-run
 tokens that inherit from a parent API token), persistent volumes (encrypted snapshots kept on
-storage servers), QEMU virtual machines, and native workloads for special hardware. None of
-that exists in the code; this chapter does not describe it further.
+storage servers), QEMU virtual machines, and native workloads for special hardware. Apart from
+the Docker runtime none of that exists in the code; this chapter does not describe it further.
 
 The whole area is a **module**: an administrator switches `workload_enabled` on in the
 system settings, and it is off on a new installation. Off is a pause, never a deletion: the
@@ -37,7 +39,7 @@ itself). The role mechanics are those of
 The gateway already owns the models, the identities and the accounting. Running agents and
 their tools on hosts the operator controls, under the same identities and rights, is the
 goal of the programme. Controlling Docker or QEMU on a host is **root-equivalent** there, so
-the design treats these as failures even though nothing runs yet:
+the design treats these as failures even for a kind on which nothing runs:
 
 - any path by which the gateway alone, without an agent-local opt-in on the server, can make a
   host offer a kind as usable ([§5](#5-the-agent-opt-ins-and-host-detection),
@@ -78,8 +80,9 @@ the role needs no schema change.
 | `CreateAIServer` (`POST /api/portal/servers`, optional `roles`) | Sets the roles at creation; absent means `ai`. A server created with `workload` while the module is off is `409 workload.module_disabled`. |
 | `UpdateServerRoles` (`PUT /api/portal/servers/{id}/roles`) | The only later writer. Adding `workload` while the module is off is `409 workload.module_disabled`; keeping or removing it stays allowed, so an operator can always clean up. |
 
-**Removing the role is never refused**, because nothing uses it yet (a later sub-project adds
-`409 server.role_in_use` for running workloads). Removing it **deletes the server's kinds** in
+**Removing the role is never refused**, not even while containers are defined on the server: their
+definitions stay and read `server_missing_role`, the workload document empties and the agent stops
+them ([Workload Containers §11](workload-containers.md#11-failure-and-restart-behaviour)). Removing it **deletes the server's kinds** in
 the same transaction as the role change, so adding the role again starts from no kinds instead
 of a hidden configuration that silently comes back. Deleting the server removes its kinds with
 the row (`on delete cascade`) and drops its in-memory block ([§6](#6-the-in-memory-block-and-the-effective-state)).
@@ -108,20 +111,22 @@ The gates are those of `internal/portal/service_server_access.go`:
 
 The system setting `workload_enabled` (default **off**; absent, blank or unparseable reads
 off) is an ordinary row in `system_settings`, edited in the portal's System settings and
-returned and written by `GET` and `PUT /api/portal/system-settings` as `workload_enabled`. It is
+returned and written by `GET` and `PUT /api/system/settings` as `workload_enabled`. It is
 read through a 5 s cache that every settings write drops at once
 (`WorkloadModuleEnabled`); the guard itself (`RequireWorkloadModule`) reads fresh and **fails
 closed**: a read error counts as off.
 
 While it is off:
 
-- the workload routes answer `409 workload.module_disabled`: `GET /api/portal/workload-servers`
-  and `PUT /api/portal/servers/{id}/workload-kinds`. The guard answers right after the scope
+- the workload routes answer `409 workload.module_disabled`: `GET /api/portal/workload-servers`,
+  `PUT /api/portal/servers/{id}/workload-kinds`, and the container routes and container URL of
+  [Workload Containers](workload-containers.md#8-api). The guard answers right after the scope
   check, before the server is looked up;
 - adding the role is refused with the same code ([§1](#1-the-role));
 - the portal hides the workload view and the workload controls in other views;
-- every stored role, right and kind stays, and the agent keeps reporting. Switching the module
-  off has no guard and no side effect.
+- every stored role, right and kind stays, and the agent keeps reporting; containers keep running,
+  because the workload document does not depend on the switch. Switching the module off has no
+  guard and no side effect.
 
 Ordinary managers cannot read system settings, so the portal learns the switch through a probe
 readable by every authenticated user, `GET /api/portal/workload/enabled` (`{"enabled": bool}`).
@@ -135,7 +140,7 @@ A **kind** says how a workload server is meant to run workloads. The vocabulary 
 `native`, `docker` and `vm`. A `vm` carries a **hypervisor**, whose vocabulary is exactly
 `qemu`; the hypervisor is empty for `native` and `docker` and required for `vm`.
 
-`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-145-migrations))
+`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-146-migrations))
 has one row per enabled kind: `server_id` (cascading with `ai_servers`), `kind`,
 `hypervisor` (`''` when none) and `created_at`, primary key `(server_id, kind, hypervisor)`. A
 table rather than a comma-joined column, so later sub-projects can add per-kind settings as
@@ -156,6 +161,7 @@ yet. A body without `kinds`, or with `"kinds": null`, is the empty set and **cle
 | `workload.hypervisor_unknown` | 400 | A hypervisor other than `qemu` |
 | `workload.hypervisor_required` | 400 | A `vm` without a hypervisor |
 | `workload.hypervisor_unexpected` | 400 | A hypervisor on `native` or `docker` |
+| `server.workload_router_port_invalid` | 400 | The change enables `docker` while the server's effective workload router port (default 8790) is already opened by its access policy for something else ([Workload Containers §4.4](workload-containers.md#44-the-router-port-and-the-access-policy)) |
 | `server.not_found` | 404 | An unknown server, a server without the role, or a caller without the workload right |
 
 Enabling a kind in the portal is **one** of the two keys. It does not make the kind usable
@@ -181,8 +187,9 @@ only whether the setting is set.
 
 ### 5.2 Who probes
 
-The **agent process itself** probes Docker and QEMU, because the agent itself will control them
-in later sub-projects, and the detection must measure exactly what that process may do. The
+The **agent process itself** probes Docker and QEMU, because the agent itself controls them (Docker
+since the workload runtime, [Workload Containers §3](workload-containers.md#3-the-agent-runtime);
+QEMU in a later sub-project), and the detection must measure exactly what that process may do. The
 privileged root helper (`op-agent-helper`) is **not involved**: it starts no process and has no
 network by design, and widening it would undo that
 ([ADR-117](../09-architecture-decisions.md#adr-117--a-root-only-agent-helper-serves-rapl-counters-and-dimms-over-a-peer-checked-unix-socket-so-the-linux-agent-runs-unprivileged)).
@@ -274,7 +281,8 @@ portal that the agent never mentions reads `not_allowed`.
 | `/api/portal/workload/enabled` | GET | `gateway:use` | The module probe `{"enabled": bool}` ([§3](#3-the-module-switch)). |
 
 The **server DTO** gains, for a server carrying the role,
-`workload: {kinds: [{kind, hypervisor?, enabled, state, reason?, version?, rootless?, available?}]}`,
+`workload: {kinds: [{kind, hypervisor?, enabled, state, reason?, version?, rootless?, available?}], router_port}`
+(`router_port` is the effective workload router port, [Workload Containers §4.4](workload-containers.md#44-the-router-port-and-the-access-policy)),
 and its `roles` may contain `"workload"`. The block is absent for a server without the role;
 `available` is set on `not_enabled` entries only, and only while the agent is online. The group DTOs and the manager endpoints
 carry `can_manage_workload_servers`, and the system-settings DTO `workload_enabled`.
@@ -294,6 +302,8 @@ The reference rows are in [API surface](../reference/api-surface.md) and
   the agent user must join the `docker` or `kvm` group or `workload_docker_socket` must point at
   a rootless socket. A rootless Docker shows a "rootless" marker. The editor re-syncs when the
   server's kinds change underneath it.
+- For a server with the `docker` kind the editor also shows the workload router port and the token
+  rotation ([Workload Containers §9](workload-containers.md#9-portal)).
 - The Groups view has the co-manager flag "Manage workload servers".
 - System settings has the module switch.
 - Every string exists in German and English together.

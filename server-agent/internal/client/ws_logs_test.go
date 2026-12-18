@@ -282,3 +282,45 @@ func TestPostRuntimeLogEmptyPayloadIsANoOp(t *testing.T) {
 		t.Fatalf("an empty drain produced %d frames, want none", len(got))
 	}
 }
+
+// TestPostWorkloadLogWritesTheFrameVerbatim: the workload_log payload is
+// already marshaled and goes on the wire as is.
+func TestPostWorkloadLogWritesTheFrameVerbatim(t *testing.T) {
+	c := newFrameCollector()
+	ts := httptest.NewServer(c.handler())
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	payload := json.RawMessage(`{"container_id":"c1","scrollback":false,"more":false,"entries":[{"at":"2026-12-18T10:00:00Z","stream":"stdout","text":"hi\n"}]}`)
+	if err := s.PostWorkloadLog(context.Background(), payload); err != nil {
+		t.Fatalf("PostWorkloadLog: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		if got := c.byType("workload_log"); len(got) == 1 {
+			if string(got[0].Data) != string(payload) {
+				t.Fatalf("workload_log data = %s, want %s verbatim", got[0].Data, payload)
+			}
+			return
+		}
+		select {
+		case <-c.seen:
+		case <-deadline:
+			t.Fatal("no workload_log frame arrived")
+		}
+	}
+}
+
+// TestPostWorkloadLogWithNoConnectionDoesNotDial: late log output is worth
+// nothing, so a missing connection is an error, not a dial.
+func TestPostWorkloadLogWithNoConnectionDoesNotDial(t *testing.T) {
+	s := newTestWSSender(t, "ws://127.0.0.1:1")
+	defer s.Close()
+	if err := s.PostWorkloadLog(context.Background(), json.RawMessage(`{"container_id":"c"}`)); err == nil {
+		t.Fatal("PostWorkloadLog with no connection returned nil")
+	}
+}

@@ -27,6 +27,7 @@ function makeResourceGroup(overrides: Partial<ResourceGroup> = {}): ResourceGrou
     system_group: { id: 'sg_default', name: 'Default System Group' },
     admin_groups: [{ id: 'ag_default', name: 'Default Admin Group' }],
     servers: [],
+    container_ids: [],
     vendor_accounts: [],
     ...overrides,
   };
@@ -60,6 +61,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       sharingEnabled?: boolean;
       // The storage module switch as the shell reads it; on unless a test turns it off.
       storageEnabled?: boolean;
+      workloadEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -102,6 +104,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       setResourceGroupProvisions: vi.fn(async () => ({ ok: true })),
       resourceGroupStorageProvisions: vi.fn(async () => [] as ResourceGroupProvision[]),
       setResourceGroupStorageProvisions: vi.fn(async () => ({ ok: true })),
+      setResourceGroupContainers: vi.fn(async (id: string, ids: string[]) =>
+        makeResourceGroup({ id, container_ids: ids }),
+      ),
     };
     Object.assign(fakeApi, opts.overrides ?? {});
 
@@ -113,6 +118,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           role={opts.role ?? 'admin'}
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
           storageEnabled={opts.storageEnabled ?? true}
+          workloadEnabled={opts.workloadEnabled ?? true}
         />
       </ToastProvider>,
     );
@@ -139,6 +145,90 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(within(row).getByText('Ops System')).toBeInTheDocument();
       expect(within(row).getByText('Ops Admins')).toBeInTheDocument();
       expect(within(row).getByText('2')).toBeInTheDocument();
+    });
+
+    it('shows the linked-container count in its own column', async () => {
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ name: 'Apps', container_ids: ['c1', 'c2', 'c3'] })],
+      });
+      await screen.findByText('Apps');
+      const row = screen.getByText('Apps').closest('tr')!;
+      expect(
+        screen.getByRole('columnheader', { name: t.resourceGroupColContainers }),
+      ).toBeInTheDocument();
+      expect(within(row).getByText('3')).toBeInTheDocument();
+    });
+
+    it('hides the containers column and section while the workload module is off', async () => {
+      renderResourceGroupsView({ workloadEnabled: false });
+      await screen.findByText('Test Resource Group');
+      expect(
+        screen.queryByRole('columnheader', { name: t.resourceGroupColContainers }),
+      ).not.toBeInTheDocument();
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupServersSectionTitle);
+      expect(screen.queryByTestId('resource-group-containers')).not.toBeInTheDocument();
+    });
+
+    it('resource group editor lists linked containers, links and unlinks from the group side', async () => {
+      const { fakeApi } = renderResourceGroupsView({
+        groups: [makeResourceGroup({ name: 'Apps', container_ids: ['c1', 'c9'] })],
+        overrides: {
+          listWorkloadContainers: vi.fn(async () => [
+            { id: 'c1', name: 'Web', slug: 'web' },
+            { id: 'c2', name: 'Api', slug: 'api' },
+          ]) as unknown as PortalApi['listWorkloadContainers'],
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const panel = await screen.findByTestId('resource-group-containers');
+      expect(within(panel).getByText(t.resourceGroupContainersSectionTitle)).toBeInTheDocument();
+      expect(await within(panel).findByText('Web (web)')).toBeInTheDocument();
+      // A linked container the viewer cannot list stays, by id.
+      expect(within(panel).getByText('c9')).toBeInTheDocument();
+
+      // Link another visible container.
+      fireEvent.mouseDown(
+        within(panel).getByRole('combobox', { name: t.resourceGroupContainersLabel }),
+      );
+      fireEvent.click(await screen.findByRole('option', { name: 'Api (api)' }));
+      fireEvent.click(within(panel).getByRole('button', { name: t.resourceGroupContainersSave }));
+      await waitFor(() =>
+        expect(fakeApi.setResourceGroupContainers).toHaveBeenLastCalledWith('rgrp_1', [
+          'c1',
+          'c9',
+          'c2',
+        ]),
+      );
+      expect(await screen.findByText(t.resourceGroupContainersSaved)).toBeInTheDocument();
+
+      // Unlink Web; the unlistable c9 is still sent.
+      const chip = within(panel).getByText('Web (web)').closest('.MuiChip-root') as HTMLElement;
+      fireEvent.click(chip.querySelector('.MuiChip-deleteIcon') as Element);
+      fireEvent.click(within(panel).getByRole('button', { name: t.resourceGroupContainersSave }));
+      await waitFor(() =>
+        expect(fakeApi.setResourceGroupContainers).toHaveBeenLastCalledWith('rgrp_1', ['c9', 'c2']),
+      );
+    });
+
+    it('shows a rejected container save as an error and keeps the selection', async () => {
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ container_ids: ['c1'] })],
+        overrides: {
+          listWorkloadContainers: vi.fn(async () => [
+            { id: 'c1', name: 'Web', slug: 'web' },
+          ]) as unknown as PortalApi['listWorkloadContainers'],
+          setResourceGroupContainers: vi.fn(async () => {
+            throw new PortalApiError(404, 'container.not_found', 'nope');
+          }),
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const panel = await screen.findByTestId('resource-group-containers');
+      await within(panel).findByText('Web (web)');
+      fireEvent.click(within(panel).getByRole('button', { name: t.resourceGroupContainersSave }));
+      await screen.findByRole('alert');
+      expect(within(panel).getByText('Web (web)')).toBeInTheDocument();
     });
 
     it('shows the create action for an admin', async () => {
@@ -191,11 +281,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         setResourceGroupProvisions: vi.fn(async () => ({ ok: true })),
         resourceGroupStorageProvisions: vi.fn(async () => [] as ResourceGroupProvision[]),
         setResourceGroupStorageProvisions: vi.fn(async () => ({ ok: true })),
+        setResourceGroupContainers: vi.fn(async () => makeResourceGroup()),
       };
       render(
         <ToastProvider>
           <ResourceGroupsView
             storageEnabled
+            workloadEnabled={false}
             t={t}
             api={fakeApi}
             role="admin"

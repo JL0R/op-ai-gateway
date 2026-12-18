@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/wlrt/docker"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Agent states of a workload container.
+const (
+	StateStopped      = "stopped"
+	StatePulling      = "pulling"
+	StateStarting     = "starting"
+	StateRunning      = "running"
+	StateStopping     = "stopping"
+	StateBackoff      = "backoff"
+	StateStartFailed  = "start_failed"
+	StateCrashed      = "crashed"
+	StateNotPermitted = "not_permitted"
+)
+
+// Reason codes the runtime reports (besides the policy reasons
+// ReasonImageDigestRequired / ReasonImageNotAllowed and the Docker client's
+// reason classes).
+const (
+	ReasonUnsupportedOS   = "unsupported_os"
+	ReasonAdmissionWait   = "admission_wait"
+	ReasonStartTimeout    = "start_timeout"
+	ReasonForceStopped    = "force_stopped"
+	ReasonManual          = "manual"
+	ReasonIdle            = "idle"
+	ReasonExited          = "exited"
+	ReasonOOMKilled       = "oom_killed"
+	ReasonNoPort          = "no_port"
+	ReasonNotPermitted    = "not_permitted"
+	ReasonDockerNotUsable = "docker_not_usable"
+	ReasonAgentOffline    = "agent_offline"
+)
+
+// Lifecycle values of the gateway's container definition.
+const (
+	modeOnDemand     = "on_demand"
+	modePinned       = "pinned"
+	modeManual       = "manual"
+	adminForceRun    = "force_running"
+	adminForceStop   = "force_stopped"
+	defaultMaxCtrs   = 8
+	defaultIdleSecs  = 600
+	defaultStartSecs = 120
+)
+
+// Timing knobs (vars, so a test could shrink them; the fake clock makes that
+// unnecessary for the runtime's own tests).
+var (
+	backoffBase        = 1 * time.Second
+	backoffCap         = 60 * time.Second
+	stableRunThreshold = 60 * time.Second
+	idleScanInterval   = 15 * time.Second
+	stopGrace          = 10 * time.Second
+	healthInterval     = 500 * time.Millisecond
+	healthProbeTimeout = 2 * time.Second
+	// tcpSettle is how long a TCP readiness probe waits for the peer to
+	// close a fresh connection (Docker's port proxy does when nothing
+	// listens behind it).
+	tcpSettle = 250 * time.Millisecond
+	// maxPullExtension caps how far time spent pulling extends a waiter's
+	// startup_timeout_seconds deadline: the gateway waits for response
+	// headers startup_timeout_seconds + 600 s, so an answer always arrives
+	// within its budget.
+	maxPullExtension = 540 * time.Second
+	// monitorInterval is how often running containers are inspected for an
+	// exit (the client has no events/wait API).
+	monitorInterval = 5 * time.Second
+	// admitRecheckInterval re-evaluates admission_wait containers: live
+	// available memory changes without any runtime event.
+	admitRecheckInterval = 1 * time.Second
+	// adoptRetryInterval retries the startup adoption sweep after a Docker
+	// failure.
+	adoptRetryInterval = 5 * time.Second
+	// statsInterval is how often running containers' CPU and memory and the
+	// host's busy CPU time are read (cpu.go).
+	statsInterval = 10 * time.Second
+)
+
+// ErrNotFound: the id is not a container of the applied document.
+var ErrNotFound = errors.New("workload container not found")
+
+// ErrStartTimeout: the container did not become ready within its startup
+// timeout (or its start attempt failed).
+var ErrStartTimeout = errors.New("workload container did not become ready in time")
+
+// ErrUnavailable: the container cannot serve now; Reason is one of
+// force_stopped, not_permitted, no_port, docker_not_usable, agent_offline.
+type ErrUnavailable struct{ Reason string }
+
+func (e ErrUnavailable) Error() string { return "workload container unavailable: " + e.Reason }
+
+// dockerAPI is the Docker Engine surface the runtime uses (*docker.Client).
+type dockerAPI interface {
+	Pull(ctx context.Context, image, registryAuth string) error
+	CreateNetwork(ctx context.Context, name string, labels map[string]string) (string, error)
+	RemoveNetwork(ctx context.Context, id string) error
+	Create(ctx context.Context, name string, cfg docker.CreateConfig) (string, error)
+	Start(ctx context.Context, id string) error
+	Stop(ctx context.Context, id string, grace time.Duration) error
+	Remove(ctx context.Context, id string) error
+	Inspect(ctx context.Context, id string) (docker.ContainerInfo, error)
+	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
+	Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error)
+	Stats(ctx context.Context, id string) (docker.Stats, error)
+	RemoveImage(ctx context.Context, ref string) error
+}
+
+// timer and clock let a test drive every runtime timer.
+type timer interface{ Stop() bool }
+
+type clock interface {
+	Now() time.Time
+	AfterFunc(d time.Duration, f func()) timer
+}
+
+type realClock struct{ now func() time.Time }
+
+func (c realClock) Now() time.Time { return c.now() }
+
+func (realClock) AfterFunc(d time.Duration, f func()) timer { return time.AfterFunc(d, f) }
+
+// Options configures a Runtime.
+type Options struct {
+	// Docker is the Engine client; nil = Docker not usable (always nil on
+	// Windows, where every container is not_permitted/unsupported_os).
+	Docker             dockerAPI
+	AllowedImages      []string
+	AllowGatewayImages bool
+	// MaxContainers caps the containers holding a Docker container; 0 = 8.
+	MaxContainers int
+	// MemoryReserveMB is kept free of container memory limits.
+	MemoryReserveMB int
+	// AvailableMemoryMB returns live available host RAM. 0 = no reading
+	// (none yet, or unavailable on this host): the memory check is skipped
+	// and only MaxContainers applies. nil disables the memory check too.
+	AvailableMemoryMB func() int
+	GOOS              string
+	Now               func() time.Time
+
+	// HostCPUBusy reads the host's cumulative busy CPU time in nanoseconds
+	// (0 = no reading). nil = the gopsutil reading (cpu.go).
+	HostCPUBusy func(ctx context.Context) uint64
+
+	clock       clock                                             // tests only; default: real timers on Now
+	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
+}
+
+// Runtime runs the workload document's containers. One owner goroutine holds
+// all state and makes every decision; Docker calls, health probes and timers
+// run elsewhere and post closures back to it.
+type Runtime struct {
+	o      Options
+	clk    clock
+	health func(ctx context.Context, addr, path string) bool
+
+	cmds        chan func()
+	done        chan struct{}
+	transitions chan struct{}
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
+	ctx         context.Context
+	cancelCtx   context.CancelFunc
+
+	statusMu sync.Mutex
+	status   []sample.WorkloadContainerStatus
+
+	// logs holds every container's retained and live output (logs.go);
+	// hostBusy is the last host busy-CPU reading (cpu.go).
+	logs     *logHub
+	hostBusy atomic.Uint64
+
+	// The router (listener.go): token is the applied document's bearer secret.
+	token        atomic.Pointer[string]
+	routerMu     sync.Mutex
+	router       *routerListener
+	routerClosed bool
+	upgraded     connSet // hijacked router connections
+	// routerHandler replaces the router handler in tests.
+	routerHandler http.Handler
+	// The router's wanted binding and its bind retry (listener.go); guarded
+	// by routerMu.
+	routerWant     routerWant
+	routerRetry    *time.Timer
+	routerRetryGen uint64
+	routerBackoff  time.Duration
+	routerWarnedAt time.Time
+	routerRetryMin time.Duration
+	routerRetryMax time.Duration
+
+	// Owner-only state below.
+	ctrs      map[string]*ctr
+	timers    map[*tref]struct{}
+	pulled    map[string]bool // images this runtime pulled
+	applied   bool
+	adopt     adoptPhase
+	dockerErr string // reason of the last failed adoption sweep, "" when fine
+	adoptT    *tref
+	idleT     *tref
+	monitorT  *tref
+	statsT    *tref
+	admitT    *tref
+	stopped   bool
+}
+
+type adoptPhase int
+
+const (
+	adoptNone adoptPhase = iota
+	adoptRunning
+	adoptDone
+)
+
+// New starts the runtime's owner goroutine. It does nothing to Docker before
+// the first Apply.
+func New(o Options) *Runtime {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.MaxContainers <= 0 {
+		o.MaxContainers = defaultMaxCtrs
+	}
+	clk := o.clock
+	if clk == nil {
+		clk = realClock{now: o.Now}
+	}
+	health := o.healthCheck
+	if health == nil {
+		health = defaultHealthCheck
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Runtime{
+		o: o, clk: clk, health: health,
+		cmds:        make(chan func()),
+		done:        make(chan struct{}),
+		transitions: make(chan struct{}, 1),
+		ctx:         ctx, cancelCtx: cancel,
+		ctrs:   map[string]*ctr{},
+		timers: map[*tref]struct{}{},
+		pulled: map[string]bool{},
+		logs:   newLogHub(o.Now),
+
+		routerRetryMin: routerRetryMinDelay,
+		routerRetryMax: routerRetryMaxDelay,
+	}
+	go r.run()
+	return r
+}
+
+func (r *Runtime) run() {
+	defer close(r.done)
+	for !r.stopped {
+		f := <-r.cmds
+		f()
+		r.publish()
+	}
+}
+
+// post hands f to the owner, or drops it once the owner has stopped.
+func (r *Runtime) post(f func()) {
+	select {
+	case r.cmds <- f:
+	case <-r.done:
+	}
+}
+
+// call runs f on the owner and waits for it (false once closed).
+func (r *Runtime) call(f func()) bool {
+	ack := make(chan struct{})
+	r.post(func() { f(); close(ack) })
+	select {
+	case <-ack:
+		return true
+	case <-r.done:
+		return false
+	}
+}
+
+// tref is a cancellable owner timer: its closure runs on the owner only while
+// live, so a cancel that loses the race with the firing still wins.
+type tref struct {
+	t    timer
+	live bool
+}
+
+// after runs f on the owner after d unless cancelled first.
+func (r *Runtime) after(d time.Duration, f func()) *tref {
+	tr := &tref{live: true}
+	r.timers[tr] = struct{}{}
+	r.wg.Add(1)
+	tr.t = r.clk.AfterFunc(d, func() {
+		defer r.wg.Done()
+		r.post(func() {
+			if !tr.live {
+				return
+			}
+			tr.live = false
+			delete(r.timers, tr)
+			f()
+		})
+	})
+	return tr
+}
+
+// cancel stops *p (nil-safe) and clears it.
+func (r *Runtime) cancel(p **tref) {
+	tr := *p
+	if tr == nil {
+		return
+	}
+	*p = nil
+	tr.live = false
+	delete(r.timers, tr)
+	if tr.t.Stop() {
+		r.wg.Done()
+	}
+}
+
+// goDocker runs work off the owner; the closure it returns runs on the owner.
+func (r *Runtime) goDocker(work func(ctx context.Context) func()) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.post(work(r.ctx))
+	}()
+}
+
+// Apply reconciles the containers to doc. The first Apply also adopts or
+// removes the labelled containers a previous agent left behind.
+func (r *Runtime) Apply(doc Document) {
+	tok := doc.RouterToken
+	if old := r.token.Swap(&tok); old != nil && *old != tok {
+		r.upgraded.closeAll() // a rotated token ends the sessions it opened
+	}
+	r.call(func() { r.apply(doc) })
+}
+
+type ensureResult struct {
+	addr    string
+	release func()
+	err     error
+}
+
+// waiter is one blocked Ensure. Its own deadline is startup_timeout_seconds
+// from the Ensure call, extended by the container's pulling time since then
+// (at most maxPullExtension); t fires it.
+type waiter struct {
+	reply chan ensureResult
+	start time.Time
+	pull0 time.Duration
+	t     *tref
+}
+
+func noop() { /* nothing to release */ }
+
+// Ensure returns the loopback address of container id once it is running,
+// starting it when needed. It blocks until ready, a startup timeout
+// (ErrStartTimeout), a refusal (ErrUnavailable) or ctx ends. On success the
+// caller must call release; until then the container is pinned against the
+// idle stop.
+func (r *Runtime) Ensure(ctx context.Context, id string) (string, func(), error) {
+	w := &waiter{reply: make(chan ensureResult, 1)}
+	r.post(func() { r.ensure(id, w) })
+	select {
+	case res := <-w.reply:
+		return res.addr, res.release, res.err
+	case <-ctx.Done():
+		r.call(func() { r.dropWaiter(id, w) })
+		select {
+		case res := <-w.reply:
+			if res.err == nil {
+				res.release()
+			}
+		default:
+		}
+		return "", noop, ctx.Err()
+	case <-r.done:
+		select {
+		case res := <-w.reply:
+			return res.addr, res.release, res.err
+		default:
+		}
+		return "", noop, ErrUnavailable{Reason: ReasonAgentOffline}
+	}
+}
+
+// Open pins container id for the idle scan (an open WebSocket or stream)
+// until the returned release is called. Unknown ids get a no-op pin.
+func (r *Runtime) Open(id string) func() {
+	var rel func()
+	if !r.call(func() {
+		if c := r.ctrs[id]; c != nil && !c.removed {
+			rel = r.pin(c)
+		}
+	}) || rel == nil {
+		return noop
+	}
+	return rel
+}
+
+// pin counts one user of c and returns its idempotent release.
+func (r *Runtime) pin(c *ctr) func() {
+	c.pins++
+	c.lastUsed = r.clk.Now()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.post(func() {
+				if c.pins > 0 {
+					c.pins--
+				}
+				c.lastUsed = r.clk.Now()
+			})
+		})
+	}
+}
+
+// Status returns one entry per container of the applied document.
+func (r *Runtime) Status() []sample.WorkloadContainerStatus {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	out := make([]sample.WorkloadContainerStatus, len(r.status))
+	copy(out, r.status)
+	for i := range out {
+		if out[i].ExitCode != nil {
+			v := *out[i].ExitCode
+			out[i].ExitCode = &v
+		}
+	}
+	return out
+}
+
+// Transitions signals (coalesced, buffered 1) whenever Status changed.
+func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
+
+// Close stops the owner, cancels in-flight Docker calls and waits for every
+// side goroutine. Containers keep running: the next agent adopts them.
+func (r *Runtime) Close() {
+	r.stopRouter()
+	r.closeOnce.Do(func() {
+		r.post(r.handleClose)
+	})
+	<-r.done
+	r.wg.Wait()
+}
+
+func (r *Runtime) handleClose() {
+	r.cancelCtx()
+	for tr := range r.timers {
+		t := tr
+		r.cancel(&t)
+	}
+	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT = nil, nil, nil, nil, nil
+	for _, id := range r.sortedIDs() {
+		c := r.ctrs[id]
+		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonAgentOffline})
+	}
+	r.stopped = true
+}
+
+func (r *Runtime) sortedIDs() []string {
+	ids := make([]string, 0, len(r.ctrs))
+	for id := range r.ctrs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// apply merges doc into the container table.
+func (r *Runtime) apply(doc Document) {
+	now := r.clk.Now()
+	seen := make(map[string]bool, len(doc.Containers))
+	for _, s := range doc.Containers {
+		if s.ID == "" || seen[s.ID] {
+			continue
+		}
+		seen[s.ID] = true
+		c := r.ctrs[s.ID]
+		if c == nil {
+			c = &ctr{id: s.ID, state: StateStopped, since: now}
+			r.ctrs[s.ID] = c
+		} else if c.spec.SpecHash != s.SpecHash {
+			r.respec(c)
+		}
+		c.removed = false
+		c.spec = s
+		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
+	}
+	for id, c := range r.ctrs {
+		if !seen[id] {
+			c.removed = true
+			// Answer now, not after the stop: the id is gone.
+			r.failWaiters(c, ErrNotFound)
+		}
+	}
+	if !r.applied {
+		r.applied = true
+		r.armPeriodic()
+	}
+	if r.adopt == adoptNone && r.dockerUsable() {
+		r.beginAdoption()
+	}
+	r.reconcileAll()
+}
+
+// respec prepares c for a new spec: a fresh failure streak (an old backoff
+// no longer applies), and a container that is up or coming up under the old
+// one restarts.
+func (r *Runtime) respec(c *ctr) {
+	c.failures = 0
+	r.cancel(&c.backoffT)
+	switch c.state {
+	case StateBackoff, StateStartFailed, StateCrashed:
+		r.setState(c, StateStopped, "")
+	case StatePulling, StateStarting, StateRunning:
+		c.restart = !c.admitWait
+	}
+}
+
+func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
+
+func (r *Runtime) reconcileAll() {
+	for _, id := range r.sortedIDs() {
+		if c := r.ctrs[id]; c != nil {
+			r.reconcile(c)
+		}
+	}
+}
+
+// armPeriodic starts the idle scan and the exit monitor (after the first
+// Apply: before it the runtime does nothing).
+func (r *Runtime) armPeriodic() {
+	var idle, mon, stats func()
+	idle = func() {
+		r.idleT = r.after(idleScanInterval, idle)
+		r.scanIdle()
+	}
+	mon = func() {
+		r.monitorT = r.after(monitorInterval, mon)
+		r.monitor()
+	}
+	stats = func() {
+		r.statsT = r.after(statsInterval, stats)
+		r.pollStats()
+	}
+	r.statsT = r.after(statsInterval, stats)
+	r.idleT = r.after(idleScanInterval, idle)
+	r.monitorT = r.after(monitorInterval, mon)
+}
+
+// ensure is Ensure on the owner.
+func (r *Runtime) ensure(id string, w *waiter) {
+	c := r.ctrs[id]
+	if c == nil || c.removed {
+		w.reply <- ensureResult{release: noop, err: ErrNotFound}
+		return
+	}
+	if b := r.block(c); b != nil {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: b.unavailable}}
+		return
+	}
+	if c.spec.Port == nil || *c.spec.Port <= 0 {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
+		return
+	}
+	if r.dockerErr != "" {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
+		return
+	}
+	if c.state == StateRunning && c.hostPort > 0 && !c.busy {
+		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+		return
+	}
+	now := r.clk.Now()
+	w.start, w.pull0 = now, c.pullTotal(now)
+	c.waiters = append(c.waiters, w)
+	r.armWaiter(c, w)
+	r.reconcile(c)
+}
+
+// waiterDue is w's deadline at now and the pull extension it includes.
+func (r *Runtime) waiterDue(c *ctr, w *waiter, now time.Time) (time.Time, time.Duration) {
+	ext := min(c.pullTotal(now)-w.pull0, maxPullExtension)
+	return w.start.Add(c.startupTimeout() + ext), ext
+}
+
+// armWaiter (re)times w's deadline timer. While c pulls the deadline moves
+// with the clock, so the timer is set for when the extension would hit its
+// cap; leaving pulling re-times it exactly (setState).
+func (r *Runtime) armWaiter(c *ctr, w *waiter) {
+	r.cancel(&w.t)
+	now := r.clk.Now()
+	due, ext := r.waiterDue(c, w, now)
+	d := due.Sub(now)
+	if c.state == StatePulling {
+		d += maxPullExtension - ext
+	}
+	w.t = r.after(max(d, 0), func() { w.t = nil; r.checkWaiter(c, w) })
+}
+
+// checkWaiter answers ErrStartTimeout once w's deadline has passed; the
+// container keeps its own lifecycle.
+func (r *Runtime) checkWaiter(c *ctr, w *waiter) {
+	now := r.clk.Now()
+	due, ext := r.waiterDue(c, w, now)
+	if (c.state == StatePulling && ext < maxPullExtension) || now.Before(due) {
+		r.armWaiter(c, w)
+		return
+	}
+	for i, x := range c.waiters {
+		if x == w {
+			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			w.reply <- ensureResult{release: noop, err: ErrStartTimeout}
+			break
+		}
+	}
+	if c.admitWait && !now.Before(c.admitDue) {
+		// The admission wait is up at the same moment: it ends as
+		// start_failed/admission_wait, not as a plain stop for want of a
+		// waiter.
+		r.cancel(&c.startupT)
+		r.admissionTimedOut(c)
+	}
+	r.reconcile(c)
+}
+
+func (r *Runtime) dropWaiter(id string, w *waiter) {
+	c := r.ctrs[id]
+	if c == nil {
+		return
+	}
+	for i, x := range c.waiters {
+		if x == w {
+			r.cancel(&w.t)
+			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			break
+		}
+	}
+	r.reconcile(c)
+}
+
+// failWaiters answers every waiter of c with err.
+func (r *Runtime) failWaiters(c *ctr, err error) {
+	for _, w := range c.waiters {
+		r.cancel(&w.t)
+		w.reply <- ensureResult{release: noop, err: err}
+	}
+	c.waiters = nil
+}
+
+// serveWaiters answers every waiter of a running c with its address.
+func (r *Runtime) serveWaiters(c *ctr) {
+	for _, w := range c.waiters {
+		r.cancel(&w.t)
+		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
+	}
+	c.waiters = nil
+}
+
+func isDockerUnusable(reason string) bool {
+	return reason == docker.ReasonUnreachable || reason == docker.ReasonNoAccess
+}
+
+// startErr is what a waiter gets when a start attempt fails with reason.
+func startErr(reason string) error {
+	if isDockerUnusable(reason) {
+		return ErrUnavailable{Reason: ReasonDockerNotUsable}
+	}
+	return ErrStartTimeout
+}

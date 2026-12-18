@@ -128,6 +128,52 @@ func (s *Server) handlePortalServerWorkloadKinds(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handlePortalServerWorkloadRouter backs PUT /api/portal/servers/{id}/workload-router
+// with {"port":N} (0 = the default): it sets the port of the server's container
+// router (Portal.SetServerWorkloadRouterPort).
+func (s *Server) handlePortalServerWorkloadRouter(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Port int `json:"port"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetServerWorkloadRouterPort(r.Context(), token, serverID, req.Port)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalServerWorkloadRouterRotate backs POST
+// /api/portal/servers/{id}/workload-router/rotate: it replaces the router's
+// bearer token (Portal.RotateServerWorkloadRouterToken).
+func (s *Server) handlePortalServerWorkloadRouterRotate(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if err := s.Portal.RotateServerWorkloadRouterToken(r.Context(), token, serverID); err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // handlePortalServerRoles backs PUT /api/portal/servers/{id}/roles with
 // {"roles":[...]}: it replaces the server's roles (Portal.SetServerRoles).
 func (s *Server) handlePortalServerRoles(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
@@ -170,6 +216,14 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(parts) == 2 && parts[1] == "workload-kinds" && parts[0] != "" {
 		s.handlePortalServerWorkloadKinds(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "workload-router" && parts[0] != "" {
+		s.handlePortalServerWorkloadRouter(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 3 && parts[1] == "workload-router" && parts[2] == "rotate" && parts[0] != "" {
+		s.handlePortalServerWorkloadRouterRotate(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "mirror" && parts[0] != "" {
@@ -574,6 +628,7 @@ func (s *Server) handlePortalServerAdminGroups(w http.ResponseWriter, r *http.Re
 // sharedErrorMap instead. store.ErrNotFound maps to a different code in
 // other mappers, so it must stay here.
 var portalServerErrRows = []errRow{
+	{err: portal.ErrWorkloadRouterPortInvalid, status: http.StatusBadRequest, code: "server.workload_router_port_invalid", msg: "the workload router port must be 0 (the default) or 1024–65535, not used by another port of this server"},
 	{err: portal.ErrServerNameRequired, status: http.StatusBadRequest, code: "server.name_required", msg: "server name is required"},
 	{err: portal.ErrServerDomainRequired, status: http.StatusBadRequest, code: "server.domain_required", msg: "server domain is required"},
 	{err: portal.ErrServerStatusInvalid, status: http.StatusBadRequest, code: "server.status_invalid", msg: "server status is invalid"},

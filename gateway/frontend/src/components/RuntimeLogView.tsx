@@ -500,6 +500,26 @@ function LogLine({ entry, t }: Readonly<{ entry: RuntimeLogEntry; t: Translation
     );
   }
 
+  // A container's lifecycle event (the container source marks them with the
+  // `event` channel). The wording is OURS here too; a gap carried by the same
+  // entry (`dropped`) is the notice above.
+  if (entry.channel === 'event') {
+    const label = containerEventLabel(entry, t);
+    return (
+      <>
+        {gap}
+        {label !== null && (
+          <Box
+            component="span"
+            sx={{ color: 'text.secondary', fontStyle: 'italic', display: 'block', my: 0.5 }}
+          >
+            {`── ${label} ──`}
+          </Box>
+        )}
+      </>
+    );
+  }
+
   // A boundary between two runs of the same spec. The wording is OURS: the
   // backend allow-lists the event kind to a closed set precisely so that what
   // an operator reads as a portal statement cannot be text an agent chose.
@@ -543,12 +563,45 @@ function LogLine({ entry, t }: Readonly<{ entry: RuntimeLogEntry; t: Translation
       </>
     );
   }
+  if (entry.channel === 'stderr' && entry.text) {
+    return (
+      <>
+        {gap}
+        <Box component="span" title={t.workloadContainerLogStderr} sx={{ color: 'error.main' }}>
+          {entry.text}
+        </Box>
+      </>
+    );
+  }
   return (
     <>
       {gap}
       {entry.text}
     </>
   );
+}
+
+/**
+ * The portal's wording for a container lifecycle event, or null when the
+ * entry has nothing to say beyond its gap (`dropped`: the notice is the
+ * entry's `dropped_bytes`, rendered by the caller).
+ */
+function containerEventLabel(entry: RuntimeLogEntry, t: Translation): string | null {
+  switch (entry.event) {
+    case 'started':
+      return t.workloadContainerLogEventStarted;
+    case 'exited':
+      // No code when the agent could not read one: never claim 0.
+      return t.workloadContainerLogEventExited(entry.exit_code);
+    case 'stopped':
+      return t.workloadContainerLogEventStopped;
+    case 'dropped':
+    case undefined:
+    case '':
+      return null;
+    default:
+      return t.workloadContainerLogEventOther(entry.event);
+  }
 }
 
 /**
@@ -738,6 +791,19 @@ function opensWithoutACommand(entries: readonly RuntimeLogEntry[]): boolean {
   return firstOutput >= 0 && (firstOpening < 0 || firstOpening > firstOutput);
 }
 
+/**
+ * The subscription a view consumes: it starts the stream, reports batches,
+ * the stream's state and the connection status, and returns the unsubscribe.
+ * A runtime process builds it from `api.subscribeRuntimeLogs` (below); another
+ * source (a workload container) passes its own through `subscribe`. Pass a
+ * stable function (useCallback): a new identity re-subscribes.
+ */
+export type RuntimeLogSubscribe = (
+  onBatch: (batch: RuntimeLogBatch) => void,
+  onState: (state: RuntimeLogState) => void,
+  onStatus: (status: 'open' | 'error') => void,
+) => () => void;
+
 export function RuntimeLogView({
   open,
   onClose,
@@ -745,6 +811,10 @@ export function RuntimeLogView({
   t,
   serverId,
   specId,
+  subscribe,
+  commands = true,
+  heading,
+  intro,
   title,
   allInstances = false,
   instances = [],
@@ -757,10 +827,20 @@ export function RuntimeLogView({
   // Narrowed to the one call this view makes, matching the app's
   // Pick<PortalApi, …> prop convention: a component that can only subscribe
   // cannot accidentally grow a write.
-  api: Pick<PortalApi, 'subscribeRuntimeLogs'>;
+  api?: Pick<PortalApi, 'subscribeRuntimeLogs'>;
   t: Translation;
-  serverId: string;
-  specId: string;
+  // The runtime process to follow: `api` + `serverId` + `specId`, or --
+  // instead of all three -- `subscribe` for another log source.
+  serverId?: string;
+  specId?: string;
+  subscribe?: RuntimeLogSubscribe;
+  // Whether entries carry a resolved launch command. A source without one (a
+  // container) turns off the "command not retained" notice.
+  commands?: boolean;
+  // Wording overrides for a source that is not a model process: the dialog
+  // heading (before the title) and the intro sentence.
+  heading?: string;
+  intro?: string;
   title: string;
   // #340: the spec runs several instances, which all write into its one log
   // buffer -- instance k's lines prefixed [#k], instance 0's marked [#0] in
@@ -846,10 +926,11 @@ export function RuntimeLogView({
       setWindows((prev) => appendToStreams(prev, batch.entries, declaredRef.current));
     };
 
-    return api.subscribeRuntimeLogs(serverId, specId, onBatch, setState, (status) =>
-      setConnectionError(status === 'error'),
-    );
-  }, [api, open, serverId, specId]);
+    const onStatus = (status: 'open' | 'error') => setConnectionError(status === 'error');
+    if (subscribe) return subscribe(onBatch, setState, onStatus);
+    if (!api || serverId === undefined || specId === undefined) return undefined;
+    return api.subscribeRuntimeLogs(serverId, specId, onBatch, setState, onStatus);
+  }, [api, open, serverId, specId, subscribe]);
 
   // Every opening starts on the opening tab, whichever tab was selected when
   // the dialog last closed. Its own effect, because changing it must not
@@ -899,7 +980,7 @@ export function RuntimeLogView({
   const hasOutput = streamEntries.length > 0;
   // A file has no generation marker and no command, so only the process
   // output can be missing one.
-  const commandGap = !fileSource && opensWithoutACommand(entries);
+  const commandGap = commands && !fileSource && opensWithoutACommand(entries);
   const fileStatusText: Readonly<Record<FileStatus, string>> = {
     waiting: t.runtimeLogsFileWaiting,
     not_permitted: t.runtimeLogsFileNotPermitted,
@@ -940,7 +1021,7 @@ export function RuntimeLogView({
     return null;
   })();
 
-  const logLabel = fileSource ? t.runtimeLogs : t.runtimeLogsTitle;
+  const logLabel = fileSource ? t.runtimeLogs : (heading ?? t.runtimeLogsTitle);
 
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="lg">
@@ -987,7 +1068,7 @@ export function RuntimeLogView({
           </Tabs>
         )}
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          {fileSource ? t.runtimeLogsFileIntro(activeSource) : t.runtimeLogsIntro}
+          {fileSource ? t.runtimeLogsFileIntro(activeSource) : (intro ?? t.runtimeLogsIntro)}
         </Typography>
         {showTabs && (
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>

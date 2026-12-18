@@ -350,6 +350,35 @@
   // root-equivalent access. The path itself is never logged or reported.
   "workload_docker_socket": "",
 
+  // Image repositories (no tag, no digest) the gateway may run as Docker
+  // workload containers. File or environment only
+  // (OP_AGENT_WORKLOAD_DOCKER_ALLOWED_IMAGES, comma-separated), no flag. An
+  // entry with a tag or digest fails startup. Empty (the default) allows no
+  // image except through workload_docker_allow_gateway_images. Docker group
+  // membership is root-equivalent; rootless Docker is safer.
+  "workload_docker_allowed_images": [],
+
+  // Let the gateway run any digest-pinned image it names, whatever the list
+  // above says. File or environment only
+  // (OP_AGENT_WORKLOAD_DOCKER_ALLOW_GATEWAY_IMAGES), no flag. false (the
+  // default) means only the listed repositories run.
+  "workload_docker_allow_gateway_images": false,
+
+  // Most workload containers running at once. File or environment only
+  // (OP_AGENT_WORKLOAD_DOCKER_MAX_CONTAINERS), no flag. Default 8; at least 1.
+  "workload_docker_max_containers": 8,
+
+  // Bind host of the workload router that serves the containers to the
+  // gateway. File or environment only (OP_AGENT_WORKLOAD_ROUTER_BIND), no
+  // flag. Empty (the default) means the agent derives it from its mesh
+  // identity.
+  "workload_router_bind": "",
+
+  // Host memory in MiB kept free when the agent admits a workload container.
+  // File or environment only (OP_AGENT_WORKLOAD_DOCKER_MEMORY_RESERVE_MB), no
+  // flag. Default 1024; 0 reserves nothing.
+  "workload_docker_memory_reserve_mb": 1024,
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

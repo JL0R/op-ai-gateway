@@ -100,6 +100,8 @@ export function SystemSettings({
   // Storage module switch + its mirror sub-switch. Null = untouched.
   const [pendingStorageEnabled, setPendingStorageEnabled] = useState<boolean | null>(null);
   const [pendingWorkloadEnabled, setPendingWorkloadEnabled] = useState<boolean | null>(null);
+  // The container path's idle timeout (seconds). Null = untouched.
+  const [pendingWorkloadIdleTimeout, setPendingWorkloadIdleTimeout] = useState<string | null>(null);
   const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
   const [pendingVendorRoutingMode, setPendingVendorRoutingMode] =
     useState<VendorAccountRoutingMode | null>(null);
@@ -205,6 +207,13 @@ export function SystemSettings({
   // flag, kept and saved even while storage is off.
   const storageEnabled = pendingStorageEnabled ?? settings?.storage_enabled ?? false;
   const workloadEnabled = pendingWorkloadEnabled ?? settings?.workload_enabled ?? false;
+  const workloadIdleTimeoutValue =
+    pendingWorkloadIdleTimeout ?? String(settings?.workload_container_idle_timeout_seconds ?? 1800);
+  const workloadIdleTimeoutNum = Number(workloadIdleTimeoutValue);
+  const workloadIdleTimeoutValid =
+    Number.isInteger(workloadIdleTimeoutNum) &&
+    workloadIdleTimeoutNum >= 60 &&
+    workloadIdleTimeoutNum <= 86400;
   const mirrorEnabled = pendingMirrorEnabled ?? settings?.mirror_enabled ?? false;
   const vendorRoutingMode: VendorAccountRoutingMode =
     pendingVendorRoutingMode ?? settings?.vendor_account_routing_mode ?? 'vendor_first';
@@ -313,6 +322,11 @@ export function SystemSettings({
         storage_enabled: storageEnabled,
         mirror_enabled: mirrorEnabled,
         workload_enabled: workloadEnabled,
+        // Only when edited, like the version strings below: re-sending the loaded
+        // (effective) value would pin today's default.
+        ...(pendingWorkloadIdleTimeout !== null
+          ? { workload_container_idle_timeout_seconds: workloadIdleTimeoutNum }
+          : {}),
         vendor_account_routing_mode: vendorRoutingMode,
         // Only when edited: the loaded value is the EFFECTIVE one, so re-sending it
         // on every unrelated save would pin today's built-in default and stop a
@@ -359,6 +373,7 @@ export function SystemSettings({
       setPendingStorageEnabled(null);
       setPendingMirrorEnabled(null);
       setPendingWorkloadEnabled(null);
+      setPendingWorkloadIdleTimeout(null);
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
       setPendingCodexClientVersion(null);
@@ -635,6 +650,21 @@ export function SystemSettings({
             />
             <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemWorkloadEnabledNote}</FormHelperText>
           </Box>
+          <Field
+            id="system-workload-container-idle-timeout"
+            type="number"
+            label={t.systemWorkloadContainerIdleTimeoutLabel}
+            value={workloadIdleTimeoutValue}
+            onChange={(event) => setPendingWorkloadIdleTimeout(event.target.value)}
+            error={!workloadIdleTimeoutValid}
+            helperText={
+              workloadIdleTimeoutValid
+                ? t.systemWorkloadContainerIdleTimeoutHelp
+                : t.errorWorkloadContainerIdleTimeoutInvalid
+            }
+            inputProps={{ min: 60, max: 86400, step: 1 }}
+            sx={{ mt: 2 }}
+          />
         </Panel>
 
         {/* Vendor accounts ("Anbieter") MODULE: the master flag plus the routing
@@ -997,6 +1027,7 @@ export function SystemSettings({
               !retentionValid ||
               !intervalValid ||
               !agentPresenceTimeoutValid ||
+              !workloadIdleTimeoutValid ||
               !currencyFactorValid ||
               !energyPricePerKwhValid ||
               !energyPueValid ||

@@ -132,6 +132,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.agent_presence_timeout_invalid", "agent presence timeout must be 3-3600 seconds", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrWorkloadContainerIdleTimeoutInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.workload_container_idle_timeout_invalid", "container idle timeout must be 60-86400 seconds", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrTotpModeInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.totp_mode_invalid", "totp mode must be off, optional or required", ""))
 				return

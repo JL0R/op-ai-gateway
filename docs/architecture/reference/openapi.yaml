@@ -52,6 +52,8 @@ tags:
     description: gateway-connect distribution for workstations (/api/connect/v1/*, API-token bearer with gateway:use)
   - name: health
     description: Liveness and public infrastructure endpoints
+  - name: containers
+    description: Workload container proxy (/containers/<slug>/..., API-token bearer)
 
 security: []
 
@@ -98,6 +100,46 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /containers/{slug}/{path}:
+    parameters:
+      - { name: slug, in: path, required: true, schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,62}$' } }
+      - name: path
+        in: path
+        required: true
+        description: The remainder, forwarded verbatim (may be empty or contain slashes)
+        schema: { type: string }
+    get:
+      tags: [containers]
+      summary: Workload container proxy (any method, upgrades included)
+      description: >
+        Proxies any method (GET shown; POST, PUT, PATCH, DELETE and the others
+        behave alike) and WebSocket or other upgrades to the container's port
+        through the agent's workload router. Bearer only: an API token with
+        gateway:use or llm:invoke; no session cookie, no system bypass. The
+        grant is the workload right on the container's server or provisioning
+        into a resource group the container is linked into; refusals and
+        unknown slugs are 404 container.not_found. The caller's Authorization,
+        Cookie, Proxy-Authorization and X-OP-* headers are not forwarded;
+        Set-Cookie, Clear-Site-Data, Strict-Transport-Security,
+        Service-Worker-Allowed and X-OP-* response headers are dropped;
+        X-Content-Type-Options nosniff is added, and Content-Security-Policy
+        sandbox unless the container sent its own CSP. 503
+        container.unavailable carries error.reason (no_port, docker_not_usable,
+        agent_offline, not_permitted, force_stopped, start_timeout,
+        upstream_unreachable); 408 container.request_body_stalled; 400
+        container.bad_path; 502 container.router_error; 409
+        workload.module_disabled. No usage event, no limits, no capture.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: The streamed response of the container }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '502': { $ref: '#/components/responses/OpaqueJSON' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /v1/responses:
     post:
       tags: [inference]
@@ -5312,6 +5354,42 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/VendorAccountsUnavailable' }
+  /api/portal/resource-groups/{id}/containers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the workload containers linked into a resource group
+      description: >
+        Body {"container_ids": [...]}. Gated by the group (404
+        resource_group.not_found); adding a container also needs the workload
+        right on its server (an unknown id and one the caller may not manage
+        are both 404 container.not_found); dropping a link needs only the
+        group. Every check runs before the first write. Answers the group DTO,
+        whose container_ids lists the links. 409 workload.module_disabled
+        while the module is off.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/resource-groups/{id}/container-candidates:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Workload containers the caller may link into a resource group
+      description: >
+        {data: [WorkloadContainerDTO]}: the definitions the caller manages
+        whose server still carries the workload role, sorted by name then id.
+        Gated by the group (404 resource_group.not_found); 409
+        workload.module_disabled while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/resource-groups/{id}/vendor-account-candidates:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -5581,9 +5659,225 @@ paths:
         role or a caller without the workload right; 409
         workload.module_disabled while the module is off; 400
         workload.kind_unknown, workload.hypervisor_unknown,
-        workload.hypervisor_required or workload.hypervisor_unexpected.
+        workload.hypervisor_required or workload.hypervisor_unexpected; 400
+        server.workload_router_port_invalid when the change enables docker while
+        the server's effective router port (the default 8790 included) is
+        already opened by its access policy for something else.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/workload-router:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Set the workload router port of a workload server
+      description: >
+        Body {"port": N}. 0 is the default 8790; otherwise 1024 to 65535. The
+        effective port (the default included) must not be a port the server's
+        access policy already opens for an application, its HTTPS proxy or the
+        storage listener, else 400 server.workload_router_port_invalid. Keeps the router token, pushes the
+        workload document, reconciles the access policy and answers the server
+        DTO, whose workload.router_port is the effective port. 404 as for the
+        workload kinds; 409 workload.module_disabled while the module is off.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/workload-router/rotate:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Rotate the workload router token of a workload server
+      description: >
+        Replaces the per-server token the gateway uses towards the agent's
+        workload router and pushes the document. Until the agent applied it,
+        container requests answer 503 container.unavailable with reason
+        agent_offline. Same gates as the router port.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Rotated (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers:
+    get:
+      tags: [portal]
+      summary: Workload containers the caller manages
+      description: >
+        The definitions on servers the caller manages on the workload side
+        (system: all), as WorkloadContainerDTO {id, slug, name, server_id,
+        server_name, image, port, health_path, args, env, secret_names,
+        registry_auth_set, memory_mb, cpu_millis, mode, admin_state,
+        idle_timeout_seconds, startup_timeout_seconds, url_path, state, reason,
+        since, restarts, exit_code, memory_bytes, resource_group_ids,
+        created_at, updated_at}. state is computed: server_missing_role,
+        docker_not_enabled, agent_offline, agent_unsupported, docker_not_usable,
+        the agent's state, or unknown. 409 workload.module_disabled on every
+        container route while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    post:
+      tags: [portal]
+      summary: Create a workload container
+      description: >
+        Body {slug, name, server_id, image, port, health_path, args, env,
+        memory_mb, cpu_millis, mode, idle_timeout_seconds,
+        startup_timeout_seconds, registry_auth}. Needs the workload right on
+        server_id (404 server.not_found otherwise). image must be pinned by
+        @sha256 digest; slug 2 to 63 of [a-z0-9-], unique; mode on_demand,
+        pinned or manual (on_demand needs a port); memory_mb at least 16;
+        registry_auth empty or {"username","password"} JSON. 400 codes:
+        container.image_digest_required, slug_invalid, slug_taken,
+        port_required_for_on_demand, port_invalid, memory_required, cpu_invalid,
+        mode_invalid, env_invalid, timeout_invalid, health_path_invalid,
+        registry_auth_invalid, document_too_large (an env value over 32 KiB,
+        all args together over 32 KiB, registry_auth over 16 KiB, or the
+        server's workload document would exceed 768 KiB). An empty name becomes
+        the slug. Answers 201 with the DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Read a workload container
+      description: The DTO; 404 container.not_found for an unknown id or one the caller may not manage.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    put:
+      tags: [portal]
+      summary: Replace a workload container
+      description: >
+        Same body and validation as the create. The slug, the admin state and
+        the secrets are kept; registry_auth null or absent keeps the stored
+        credential, an empty string clears it; an empty name becomes the slug.
+        Moving to another server needs the workload right on both (the size
+        budget is checked on the target server).
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+    delete:
+      tags: [portal]
+      summary: Delete a workload container
+      description: Deletes the definition with its secrets and resource-group links; its energy history stays.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers/{id}/secrets:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Set and clear secret env values of a workload container
+      description: >
+        Body {"set": {NAME: value}, "clear": [NAME]}. Values are sealed and
+        never read back (the DTO lists secret_names only). A set value must be
+        non-empty and its name valid and not a plain env key of the container,
+        else 400 container.env_invalid; a value over 64 KiB, or a set after
+        which the server's workload document would exceed 768 KiB, is 400
+        container.document_too_large (a pure clear is never refused for size).
+        Answers the DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers/{id}/resource-groups:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the resource groups a workload container is linked into
+      description: >
+        Body {"resource_group_ids": [...]}. Needs the container right and the
+        manage right on every group added or removed (404
+        resource_group.not_found); every check runs before the first write.
+        Answers the DTO.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers/{id}/{action}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: action, in: path, required: true, schema: { type: string, enum: [start, stop, reset] } }
+    post:
+      tags: [portal]
+      summary: Set the admin state of a workload container
+      description: >
+        start sets force_running, stop force_stopped, reset returns the
+        container to its mode. Answers the DTO; another action is 400
+        container.action_invalid.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-containers/{id}/logs:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Live log stream of a workload container
+      description: >
+        Server-sent events: status {state: streaming, unsupported or offline}
+        and log {entries: [{at, stream, text, event, exit_code,
+        dropped_bytes}], scrollback}, a ping comment every 25 s. Secrets arrive
+        masked by the agent; nothing is stored. 404 before any byte for a
+        container the caller may not manage; 503 container.logs_too_many beyond
+        64 watched containers of one server.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/SSE' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/portal/workload-containers/{id}/energy:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: Energy of a workload container
+      description: >
+        {days: [{date, energy_wh, energy_marginal_wh, cost_eur, source}],
+        last_24h_wh, last_30d_wh, last_24h_cost_eur, last_30d_cost_eur}. days
+        lists the UTC days with buckets in the last N days, oldest first;
+        source is the weakest of the day. Costs are computed at request time
+        with each day's server's current price per kWh (else the system
+        default, else 0).
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - { name: days, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 90, default: 30 } }
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '400': { $ref: '#/components/responses/OpaqueJSON' }
@@ -6713,6 +7007,12 @@ paths:
       (empty = the built-in defaults 1.150.0/0.78.0; an omitted or null PUT
       value keeps the stored one, blank resets it; a malformed value is a 400
       system.vendor_copilot_editor_version_invalid).
+      They also include the workload module switch workload_enabled (default
+      false) and the integer workload_container_idle_timeout_seconds (default
+      1800): how long a proxied container connection may go without a byte in
+      either direction; on the PUT an omitted or null value keeps the stored
+      one, a value outside 60 to 86400 is a 400
+      system.workload_container_idle_timeout_invalid.
     get:
       tags: [system]
       summary: System-wide settings (SMTP, NetBird, certificate gates, currency, …)
@@ -7097,6 +7397,35 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/agent/v1/workload-config:
+    get:
+      tags: [agent]
+      summary: Workload document (desired containers) for the caller's own server
+      description: >
+        The server id comes only from the agent token. {etag, router_port,
+        router_token, containers: [{id, slug, name, image, port, health_path,
+        args, env, secrets, registry_auth, memory_mb, cpu_millis, mode,
+        admin_state, idle_timeout_seconds, startup_timeout_seconds,
+        spec_hash}]}, secrets and registry_auth decrypted. containers is empty,
+        router_token blank and router_port 0 (the agent does not listen)
+        unless the server carries the workload role with the docker kind
+        enabled. ETag-conditional; the validator appears in the
+        ETag header and as the in-body etag, because the same document is
+        pushed as a workload_config WebSocket frame. Held as 503
+        workload_config.agent_features_pending with Retry-After 1 while the
+        agent's feature declaration is unknown; a failed derivation is a static
+        500 workload_config.read_failed, never an empty document; so is a
+        document over 960 KiB, which the gateway neither serves nor pushes.
+        Cache-Control: no-store.
+      security: [{ agentToken: [] }]
+      parameters:
+        - { name: If-None-Match, in: header, required: false, schema: { type: string } }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '304': { description: Not modified (empty body) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/OpaqueJSON' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/agent/v1/transfers:
     get:
       tags: [agent]

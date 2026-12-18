@@ -30,6 +30,12 @@ const navItems: NavItem[] = [
     href: '/workload-servers',
     icon: Warehouse,
   },
+  {
+    id: 'workloadContainers',
+    labelKey: 'workloadContainers',
+    href: '/workload-containers',
+    icon: Warehouse,
+  },
   { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
   { id: 'system', labelKey: 'system', href: '/system', icon: SlidersHorizontal },
@@ -199,6 +205,26 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       cleanup();
       renderNav(true);
       expect(screen.getByRole('link', { name: t.workloadServers })).toBeInTheDocument();
+    });
+
+    it('shows the Workload containers item only while the workload module is on', () => {
+      const renderNav = (workloadEnabled: boolean) =>
+        render(
+          <NavSidebar
+            navItems={navItems}
+            view="dashboard"
+            onSelect={vi.fn()}
+            currentUser={asUser('user')}
+            expanded
+            workloadEnabled={workloadEnabled}
+            t={t}
+          />,
+        );
+      renderNav(false);
+      expect(screen.queryByRole('link', { name: t.workloadContainers })).not.toBeInTheDocument();
+      cleanup();
+      renderNav(true);
+      expect(screen.getByRole('link', { name: t.workloadContainers })).toBeInTheDocument();
     });
 
     it('hides the Mirror item from an elevated system admin while the mirror is off', () => {

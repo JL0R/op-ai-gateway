@@ -111,6 +111,18 @@ type MemoryStore struct {
 	installedPackages map[string]map[string]InstalledPackage
 	// workloadKinds mirrors workload_server_kinds (migration 145), canonical order.
 	workloadKinds map[string][]WorkloadKind
+	// workloadContainers, workloadContainerSecrets (containerID -> name ->
+	// sealed value) and resourceGroupContainers (resourceGroupID ->
+	// containerID -> link time, keyed like resourceGroupVendorAccounts)
+	// mirror workload_containers, workload_container_secrets and
+	// resource_group_containers (migration 146).
+	workloadContainers       map[string]WorkloadContainer
+	workloadContainerSecrets map[string]map[string]string
+	resourceGroupContainers  map[string]map[string]time.Time
+	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
+	// by container id and the bucket's UTC minute. No cascade: the history
+	// outlives the container and the server, like the table without an FK.
+	workloadEnergy map[workloadEnergyKey]WorkloadEnergyBucket
 	// mirrorSources, mirrorProfiles (+ their sources and prefill entries),
 	// storageMirror (+ served sources), mirrorIdentities, mirrorPrefillRuns
 	// (+ results and fills) and mirrorCacheDeletes mirror the storage-mirror
@@ -282,6 +294,10 @@ func NewMemoryStore() *MemoryStore {
 		transferCaps:                   map[string]TransferCapabilities{},
 		installedPackages:              map[string]map[string]InstalledPackage{},
 		workloadKinds:                  map[string][]WorkloadKind{},
+		workloadContainers:             map[string]WorkloadContainer{},
+		workloadContainerSecrets:       map[string]map[string]string{},
+		resourceGroupContainers:        map[string]map[string]time.Time{},
+		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},
 		storageMirror:                  map[string]StorageMirrorSettings{},
@@ -347,6 +363,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated.LANInterfaces = stored.LANInterfaces
 	updated.Roles = append([]string(nil), stored.Roles...)
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
+	updated.WorkloadRouterPort, updated.WorkloadRouterToken = stored.WorkloadRouterPort, stored.WorkloadRouterToken
 	m.servers[host.ID] = updated
 	return nil
 }
@@ -639,18 +656,23 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	// memory-mode dev/e2e driver then serves as if the server still existed.
 	m.deleteApplicationsForServerLocked(id)
 	delete(m.servers, id)
-	delete(m.owners, id)                  // server_owners
-	delete(m.agentTokens, id)             // agent_tokens (keyed by ServerID)
-	delete(m.serverAdminGroups, id)       // server_admin_groups
-	delete(m.telemetry, id)               // server_telemetry
-	delete(m.hardware, id)                // server_hardware
-	delete(m.samples, id)                 // server_telemetry_samples
-	delete(m.availSamples, id)            // server_availability_samples
-	delete(m.gpuBudgets, id)              // ai_server_gpu_budgets
-	delete(m.serverBinaries, id)          // server_binaries
-	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
-	delete(m.installedPackages, id)       // server_installed_packages
-	delete(m.workloadKinds, id)           // workload_server_kinds
+	delete(m.owners, id)                       // server_owners
+	delete(m.agentTokens, id)                  // agent_tokens (keyed by ServerID)
+	delete(m.serverAdminGroups, id)            // server_admin_groups
+	delete(m.telemetry, id)                    // server_telemetry
+	delete(m.hardware, id)                     // server_hardware
+	delete(m.samples, id)                      // server_telemetry_samples
+	delete(m.availSamples, id)                 // server_availability_samples
+	delete(m.gpuBudgets, id)                   // ai_server_gpu_budgets
+	delete(m.serverBinaries, id)               // server_binaries
+	m.deleteStorageForServerLocked(id)         // storage_packages, server_transfer_capabilities
+	delete(m.installedPackages, id)            // server_installed_packages
+	delete(m.workloadKinds, id)                // workload_server_kinds
+	for cid, c := range m.workloadContainers { // workload_containers (+ secrets, group links)
+		if c.ServerID == id {
+			m.deleteWorkloadContainerLocked(cid)
+		}
+	}
 	m.deleteMirrorForServerLocked(id)     // storage_mirror_settings/_sources, mirror_identities, mirror_cache_deletes
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports
@@ -2308,6 +2330,7 @@ func (m *MemoryStore) DeleteResourceGroup(_ context.Context, id string) error {
 	// group's own entry is the whole cascade (the account side is the reverse
 	// loop in DeleteVendorAccount).
 	delete(m.resourceGroupVendorAccounts, id) // cascade (FK on delete cascade)
+	delete(m.resourceGroupContainers, id)     // cascade (FK on delete cascade)
 	return nil
 }
 

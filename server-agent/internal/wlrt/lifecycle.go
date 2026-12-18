@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"op-ai-server-agent/internal/wlrt/docker"
+	"strconv"
+	"time"
+)
+
+// ctr is one container's owner-side state.
+type ctr struct {
+	id    string
+	spec  ContainerSpec
+	state string
+	// reason is the stable code shown with state.
+	reason   string
+	since    time.Time
+	restarts int
+	exitCode *int
+
+	// The Docker container this runtime holds for the spec ("" = none), the
+	// spec hash and image it was created from, and its published port.
+	dockerID     string
+	runningHash  string
+	runningImage string
+	imageDigest  string
+	hostPort     int
+	// leftover: a container or network may remain from a failed cleanup;
+	// the next stop pipeline sweeps by label.
+	leftover bool
+
+	// busy: a start or stop pipeline is in flight; gen invalidates the
+	// results of earlier attempts and probes.
+	busy        bool
+	gen         uint64
+	healthBusy  bool
+	inspectBusy bool
+
+	admitWait bool      // waiting in starting/admission_wait
+	admitDue  time.Time // when that wait times out
+	restart   bool      // start again after the current stop (spec hash change)
+	removed   bool      // no longer in the document: stop, clean up, forget
+
+	// attemptStarted: the latest attempt got as far as a started Docker
+	// container (a retry after it counts as a restart; a container that
+	// never ran, e.g. after an admission timeout, does not).
+	attemptStarted bool
+	// pullAccum is the total time spent in pulling, pullSince when the
+	// current pulling spell began: a waiter's deadline is extended by it.
+	pullAccum time.Duration
+	pullSince time.Time
+
+	failures int    // crash/start-failure streak (backoff exponent)
+	failKind string // StateCrashed or StateStartFailed: the state a lapsed backoff settles in
+
+	stopWhy stopWhy
+
+	// logCancel ends the log follower of the current Docker container.
+	follower *logFollower
+	// prevTail closes once the previous follower ended and its stop events
+	// were recorded; the next follower records its started event after it.
+	prevTail chan struct{}
+	// exitEvent: the container exited on its own with exitCode (nil =
+	// unknown); its exited event is recorded when the stop settles.
+	exitEvent     bool
+	exitEventCode *int
+	// cpuNanos and memBytes are the last stats reading of the Docker
+	// container statsID; statsBusy: a read is in flight.
+	cpuNanos, memBytes uint64
+	statsID            string
+	statsBusy          bool
+
+	pins     int
+	lastUsed time.Time
+	waiters  []*waiter
+
+	startupT, healthT, stableT, backoffT, sweepT *tref
+}
+
+// stopWhy says what a stop pipeline settles in: a plain stop (state stopped
+// with reason) or a failure (backoff).
+type stopWhy struct {
+	reason  string
+	failure bool
+	kind    string // StateCrashed or StateStartFailed when failure
+}
+
+func (c *ctr) addr() string { return "127.0.0.1:" + strconv.Itoa(c.hostPort) }
+
+func (c *ctr) protected() bool {
+	return c.spec.Mode == modePinned || c.spec.AdminState == adminForceRun
+}
+
+func (c *ctr) startupTimeout() time.Duration {
+	s := c.spec.StartupTimeoutSeconds
+	if s <= 0 {
+		s = defaultStartSecs
+	}
+	return time.Duration(s) * time.Second
+}
+
+func (c *ctr) idleTimeout() time.Duration {
+	s := c.spec.IdleTimeoutSeconds
+	if s <= 0 {
+		s = defaultIdleSecs
+	}
+	return time.Duration(s) * time.Second
+}
+
+// setState records a state (since moves only when the state changes).
+func (r *Runtime) setState(c *ctr, state, reason string) {
+	prev := c.state
+	if prev != state {
+		now := r.clk.Now()
+		c.since = now
+		switch {
+		case state == StatePulling:
+			c.pullSince = now
+		case prev == StatePulling:
+			c.pullAccum += now.Sub(c.pullSince)
+		}
+	}
+	c.state, c.reason = state, reason
+	if prev == StatePulling && state != StatePulling {
+		// The pull credit is final now: re-time every waiter's deadline.
+		for _, w := range c.waiters {
+			r.armWaiter(c, w)
+		}
+	}
+}
+
+// pullTotal is the container's cumulative pulling time at now.
+func (c *ctr) pullTotal(now time.Time) time.Duration {
+	if c.state == StatePulling {
+		return c.pullAccum + now.Sub(c.pullSince)
+	}
+	return c.pullAccum
+}
+
+// blocked describes why a container may not run at all.
+type blocked struct {
+	state, reason, unavailable string
+}
+
+func (r *Runtime) block(c *ctr) *blocked {
+	if r.o.GOOS == "windows" {
+		return &blocked{StateNotPermitted, ReasonUnsupportedOS, ReasonNotPermitted}
+	}
+	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
+		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
+	}
+	if r.o.Docker == nil {
+		return &blocked{StateStopped, ReasonDockerNotUsable, ReasonDockerNotUsable}
+	}
+	if c.spec.AdminState == adminForceStop {
+		return &blocked{StateStopped, ReasonForceStopped, ReasonForceStopped}
+	}
+	if c.spec.Mode == modeManual && c.spec.AdminState != adminForceRun {
+		// manual runs only under force_running: administratively stopped.
+		return &blocked{StateStopped, ReasonManual, ReasonForceStopped}
+	}
+	return nil
+}
+
+// reconcile moves c one step towards what the document wants. It is called
+// after every event that may change the answer and is idempotent.
+func (r *Runtime) reconcile(c *ctr) {
+	if c.busy {
+		return // re-run when the pipeline reports back
+	}
+	b := r.block(c)
+	if c.dockerID != "" {
+		r.reconcileRunning(c, b)
+		return
+	}
+	if c.leftover && (c.removed || b != nil) {
+		r.retryLeftoverSweep(c, b)
+		return
+	}
+	if c.removed {
+		r.forget(c)
+		return
+	}
+	if b != nil {
+		r.holdBlocked(c, b)
+		return
+	}
+	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
+		// The adoption sweep failed: nothing can start until it succeeds.
+		r.setState(c, StateStopped, ReasonDockerNotUsable)
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonDockerNotUsable})
+		return
+	}
+	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable)) {
+		r.setState(c, StateStopped, "")
+	}
+	if c.backoffT != nil {
+		return // the backoff (or start_failed retry) timer decides
+	}
+	r.admitIfWanted(c)
+}
+
+// reconcileRunning is reconcile for a c with a Docker container: it stops
+// one that was removed, is blocked (b) or runs an outdated spec.
+func (r *Runtime) reconcileRunning(c *ctr, b *blocked) {
+	switch {
+	case c.removed:
+		r.beginStop(c, stopWhy{})
+	case b != nil:
+		r.beginStop(c, stopWhy{reason: b.reason})
+	case c.runningHash != c.spec.SpecHash:
+		r.beginStop(c, stopWhy{})
+	}
+}
+
+// retryLeftoverSweep is reconcile for a c whose failed cleanup left
+// something behind while nothing will start (whose pipeline would sweep it):
+// it retries the sweep on its timer.
+func (r *Runtime) retryLeftoverSweep(c *ctr, b *blocked) {
+	if c.sweepT != nil {
+		return
+	}
+	reason := ""
+	if b != nil {
+		reason = b.reason
+	}
+	r.beginStop(c, stopWhy{reason: reason})
+}
+
+// holdBlocked is reconcile for a blocked c without a Docker container: no
+// timer, no pending admission, its blocked state, and every waiter failed.
+func (r *Runtime) holdBlocked(c *ctr, b *blocked) {
+	r.cancel(&c.backoffT)
+	r.cancel(&c.startupT)
+	c.admitWait, c.restart = false, false
+	r.setState(c, b.state, b.reason)
+	r.failWaiters(c, ErrUnavailable{Reason: b.unavailable})
+}
+
+// admitIfWanted is the last step of reconcile: a c that is protected, has
+// waiters or a pending restart is admitted once the adoption is done; any
+// other c drops a pending admission.
+func (r *Runtime) admitIfWanted(c *ctr) {
+	if !(c.protected() || len(c.waiters) > 0 || c.restart) {
+		if c.admitWait {
+			c.admitWait = false
+			r.cancel(&c.startupT)
+			r.setState(c, StateStopped, "")
+		}
+		return
+	}
+	if r.adopt != adoptDone {
+		return // never start before the leftovers are adopted or removed
+	}
+	r.tryAdmit(c)
+}
+
+// beginStart runs the start pipeline for an admitted c.
+func (r *Runtime) beginStart(c *ctr) {
+	if c.failures > 0 && c.attemptStarted {
+		c.restarts++
+	}
+	c.attemptStarted = false
+	c.busy, c.healthBusy, c.inspectBusy = true, false, false
+	c.gen++
+	gen := c.gen
+	c.restart = false
+	r.setState(c, StateStarting, "")
+	spec := c.spec
+	// The container and its network are both named op-wl-<id>: Docker keeps
+	// container and network names in separate namespaces, and the client
+	// refuses any network mode that is not op-wl-<id>.
+	network := docker.NetworkPrefix + c.id
+	cfg := BuildCreateConfig(spec, network, 0)
+	c.runningHash, c.runningImage = spec.SpecHash, spec.Image
+	d := r.o.Docker
+	id := c.id
+	progress := func(pulling bool) {
+		r.post(func() {
+			if !pulling {
+				r.pulled[spec.Image] = true
+			}
+			if c.gen != gen || !c.busy {
+				return
+			}
+			if pulling {
+				r.setState(c, StatePulling, "")
+			} else {
+				r.setState(c, StateStarting, "")
+			}
+		})
+	}
+	r.goDocker(func(ctx context.Context) func() {
+		res := startPipeline(ctx, d, startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, cfg: cfg, progress: progress})
+		return func() { r.startDone(c, gen, res) }
+	})
+}
+
+type startResult struct {
+	dockerID string
+	info     docker.ContainerInfo
+	err      error
+}
+
+// startJob is what startPipeline needs, captured on the owner: the
+// container id, its network, the image with its registry auth, the create
+// config, and progress (posts the pulling state back to the owner).
+type startJob struct {
+	id, network string
+	image, auth string
+	cfg         docker.CreateConfig
+	progress    func(pulling bool)
+}
+
+// startPipeline (off the owner): sweep leftovers of this id, recreate its
+// network, create (pulling on a missing image), start and inspect.
+func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
+	id, network, cfg := job.id, job.network, job.cfg
+	if err := sweep(ctx, d, id, network); err != nil {
+		return startResult{err: err}
+	}
+	labels := map[string]string{"op.workload": "1", "op.workload.container": id}
+	if _, err := d.CreateNetwork(ctx, network, labels); err != nil {
+		return startResult{err: err}
+	}
+	dockerID, err := d.Create(ctx, network, cfg)
+	if docker.ReasonOf(err) == docker.ReasonNotFound {
+		job.progress(true)
+		if err := d.Pull(ctx, job.image, job.auth); err != nil {
+			return startResult{err: err}
+		}
+		job.progress(false)
+		dockerID, err = d.Create(ctx, network, cfg)
+	}
+	if err != nil {
+		return startResult{err: err}
+	}
+	if err := d.Start(ctx, dockerID); err != nil {
+		return startResult{dockerID: dockerID, err: err}
+	}
+	info, err := d.Inspect(ctx, dockerID)
+	if err != nil {
+		return startResult{dockerID: dockerID, err: err}
+	}
+	return startResult{dockerID: dockerID, info: info}
+}
+
+// sweep removes every container labelled with this id and the id's network;
+// "not found" is success.
+func sweep(ctx context.Context, d dockerAPI, id, network string) error {
+	list, err := d.ListLabelled(ctx, "op.workload.container="+id)
+	if err != nil {
+		return err
+	}
+	for _, s := range list {
+		if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+			return err
+		}
+	}
+	if err := d.RemoveNetwork(ctx, network); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+		return err
+	}
+	return nil
+}
+
+func reasonOf(err error) string {
+	if reason := docker.ReasonOf(err); reason != "" {
+		return reason
+	}
+	return docker.ReasonDaemonError
+}
+
+func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
+	if c.gen != gen {
+		return
+	}
+	c.busy = false
+	if res.err != nil {
+		reason := reasonOf(res.err)
+		c.dockerID, c.leftover = res.dockerID, true
+		r.failWaiters(c, startErr(reason))
+		r.beginStop(c, stopWhy{reason: reason, failure: true, kind: StateStartFailed})
+		return
+	}
+	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
+	c.attemptStarted = true
+	r.followLogs(c)
+	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
+		r.reconcile(c)
+		return
+	}
+	if !res.info.Running {
+		// Exited at once (before the inspect): a failed start with its exit
+		// code, not a missing port.
+		r.exited(c, res.info, StateStartFailed)
+		return
+	}
+	if c.spec.Port == nil || *c.spec.Port <= 0 {
+		// Nothing to probe: running once Docker says so.
+		r.markRunning(c)
+		return
+	}
+	if c.hostPort == 0 {
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonNoPort})
+		r.beginStop(c, stopWhy{reason: ReasonNoPort, failure: true, kind: StateStartFailed})
+		return
+	}
+	c.startupT = r.after(c.startupTimeout(), func() { c.startupT = nil; r.readinessTimedOut(c, gen) })
+	r.probe(c)
+}
+
+// probe runs one health check off the owner; a failed one is retried after
+// healthInterval while c is starting.
+func (r *Runtime) probe(c *ctr) {
+	if c.healthBusy || c.state != StateStarting || c.busy || c.dockerID == "" {
+		return
+	}
+	c.healthBusy = true
+	gen, addr, path := c.gen, c.addr(), c.spec.HealthPath
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		ok := r.health(r.ctx, addr, path)
+		r.post(func() {
+			if c.gen != gen {
+				return
+			}
+			c.healthBusy = false
+			if c.state != StateStarting || c.busy {
+				return
+			}
+			if ok {
+				r.markRunning(c)
+				return
+			}
+			c.healthT = r.after(healthInterval, func() { c.healthT = nil; r.probe(c) })
+		})
+	}()
+}
+
+func (r *Runtime) markRunning(c *ctr) {
+	r.cancel(&c.startupT)
+	r.cancel(&c.healthT)
+	r.setState(c, StateRunning, "")
+	c.lastUsed = r.clk.Now()
+	r.cancel(&c.stableT)
+	c.stableT = r.after(stableRunThreshold, func() { c.stableT = nil; c.failures = 0 })
+	r.serveWaiters(c)
+}
+
+func (r *Runtime) readinessTimedOut(c *ctr, gen uint64) {
+	if c.gen != gen || c.busy || c.state != StateStarting {
+		return
+	}
+	r.failWaiters(c, ErrStartTimeout)
+	r.beginStop(c, stopWhy{reason: ReasonStartTimeout, failure: true, kind: StateStartFailed})
+}
+
+// beginStop runs the stop pipeline: stop with grace, remove, sweep the id's
+// labelled leftovers and its network.
+func (r *Runtime) beginStop(c *ctr, why stopWhy) {
+	r.cancel(&c.startupT)
+	r.cancel(&c.healthT)
+	r.cancel(&c.stableT)
+	c.admitWait = false
+	c.busy = true
+	c.gen++
+	gen := c.gen
+	c.stopWhy = why
+	switch {
+	case why.failure && why.kind == StateCrashed:
+		r.setState(c, StateCrashed, why.reason)
+	default:
+		r.setState(c, StateStopping, why.reason)
+	}
+	d, id, dockerID := r.o.Docker, c.id, c.dockerID
+	network := docker.NetworkPrefix + c.id
+	r.goDocker(func(ctx context.Context) func() {
+		err := stopPipeline(ctx, d, id, dockerID, network)
+		return func() { r.stopDone(c, gen, err) }
+	})
+}
+
+func stopPipeline(ctx context.Context, d dockerAPI, id, dockerID, network string) error {
+	var first error
+	keep := func(err error) {
+		if err != nil && first == nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+			first = err
+		}
+	}
+	if dockerID != "" {
+		keep(d.Stop(ctx, dockerID, stopGrace))
+		keep(d.Remove(ctx, dockerID))
+	}
+	keep(sweep(ctx, d, id, network))
+	return first
+}
+
+func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
+	if c.gen != gen {
+		return
+	}
+	c.busy = false
+	image := c.runningImage
+	c.dockerID, c.runningHash, c.runningImage, c.hostPort = "", "", "", 0
+	c.leftover = err != nil
+	why := c.stopWhy
+	c.stopWhy = stopWhy{}
+	exitEvent, exitCode := c.exitEvent, c.exitEventCode
+	c.exitEvent, c.exitEventCode = false, nil
+	id := c.id
+	r.stopFollow(c, func() {
+		switch {
+		case exitEvent:
+			r.logs.event(id, eventExited, exitCode)
+		case !why.failure:
+			r.logs.event(id, eventStopped, nil)
+		}
+	})
+	switch {
+	case why.failure && !c.removed:
+		r.enterBackoff(c, why.kind, why.reason)
+	default:
+		r.setState(c, StateStopped, why.reason)
+	}
+	r.maybeRemoveImage(image)
+	if c.leftover {
+		// Docker refused part of the cleanup: a later sweep (this timer, or
+		// the next start's own) collects it, never a tight retry loop.
+		r.cancel(&c.sweepT)
+		c.sweepT = r.after(adoptRetryInterval, func() {
+			c.sweepT = nil
+			if r.ctrs[c.id] == c {
+				r.reconcile(c)
+			}
+		})
+	}
+	r.reconcile(c)
+	r.retryAdmissions()
+}
+
+// enterBackoff counts a failure and waits the escalating delay.
+func (r *Runtime) enterBackoff(c *ctr, kind, reason string) {
+	c.failures++
+	c.failKind = kind
+	r.setState(c, StateBackoff, reason)
+	r.cancel(&c.backoffT)
+	c.backoffT = r.after(backoffDelayFor(c.failures), func() { c.backoffT = nil; r.backoffFire(c) })
+}
+
+// backoffDelayFor is the runtime manager's schedule (internal/runtime
+// backoffDelayFor): backoffBase doubling per failure, capped at backoffCap.
+func backoffDelayFor(failures int) time.Duration {
+	d := backoffBase
+	for i := 1; i < failures && d < backoffCap; i++ {
+		d *= 2
+	}
+	if d > backoffCap {
+		d = backoffCap
+	}
+	return d
+}
+
+func (r *Runtime) backoffFire(c *ctr) {
+	if r.ctrs[c.id] != c {
+		return
+	}
+	if c.state == StateBackoff && !(c.protected() || len(c.waiters) > 0 || c.restart) {
+		r.setState(c, c.failKind, c.reason)
+	}
+	r.reconcile(c)
+}
+
+// monitor inspects the containers that should be up and handles an exit.
+func (r *Runtime) monitor() {
+	for _, id := range r.sortedIDs() {
+		c := r.ctrs[id]
+		if c.dockerID == "" || c.busy || c.inspectBusy || (c.state != StateRunning && c.state != StateStarting) {
+			continue
+		}
+		c.inspectBusy = true
+		gen, d, dockerID := c.gen, r.o.Docker, c.dockerID
+		r.goDocker(func(ctx context.Context) func() {
+			info, err := d.Inspect(ctx, dockerID)
+			return func() { r.inspected(c, gen, info, err) }
+		})
+	}
+}
+
+func (r *Runtime) inspected(c *ctr, gen uint64, info docker.ContainerInfo, err error) {
+	if c.gen != gen {
+		return
+	}
+	c.inspectBusy = false
+	if c.busy || (c.state != StateRunning && c.state != StateStarting) {
+		return
+	}
+	if err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+		return // Docker hiccup: look again next time
+	}
+	if err == nil && info.Running {
+		return
+	}
+	if err != nil {
+		info = docker.ContainerInfo{ExitCode: -1} // vanished: no exit code to report
+	}
+	kind := StateCrashed
+	if c.state == StateStarting {
+		kind = StateStartFailed
+	}
+	r.exited(c, info, kind)
+}
+
+// exited handles a container that stopped on its own: record the exit code
+// (-1 = unknown, not recorded), answer waiters, clean up, back off.
+func (r *Runtime) exited(c *ctr, info docker.ContainerInfo, kind string) {
+	reason := ReasonExited
+	if info.ExitCode >= 0 {
+		code := info.ExitCode
+		c.exitCode = &code
+	}
+	if info.OOMKilled {
+		reason = ReasonOOMKilled
+	}
+	c.exitEvent, c.exitEventCode = true, c.exitCodeIf(info.ExitCode)
+	r.failWaiters(c, ErrStartTimeout)
+	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: kind})
+}
+
+// exitCodeIf is code as a pointer, nil when unknown (negative).
+func (c *ctr) exitCodeIf(code int) *int {
+	if code < 0 {
+		return nil
+	}
+	return &code
+}
+
+// scanIdle stops on_demand containers idle for their idle timeout with no
+// pin (in-flight request or open connection) and no waiter.
+func (r *Runtime) scanIdle() {
+	now := r.clk.Now()
+	for _, id := range r.sortedIDs() {
+		c := r.ctrs[id]
+		if c.state != StateRunning || c.busy || c.protected() || c.spec.Mode != modeOnDemand {
+			continue
+		}
+		if c.pins > 0 || len(c.waiters) > 0 || now.Sub(c.lastUsed) < c.idleTimeout() {
+			continue
+		}
+		r.beginStop(c, stopWhy{reason: ReasonIdle})
+	}
+}
+
+// maybeRemoveImage removes an image this runtime pulled once no current spec
+// and no held container references it. Images it did not pull are never
+// touched.
+func (r *Runtime) maybeRemoveImage(image string) {
+	if image == "" || !r.pulled[image] {
+		return
+	}
+	for _, c := range r.ctrs {
+		if (!c.removed && c.spec.Image == image) || c.runningImage == image {
+			return
+		}
+	}
+	delete(r.pulled, image)
+	d := r.o.Docker
+	r.goDocker(func(ctx context.Context) func() {
+		_ = d.RemoveImage(ctx, image) // best effort; in use or gone is fine
+		return func() { /* nothing to record */ }
+	})
+}
+
+// forget drops a removed container that holds nothing any more.
+func (r *Runtime) forget(c *ctr) {
+	r.cancel(&c.startupT)
+	r.cancel(&c.healthT)
+	r.cancel(&c.stableT)
+	r.cancel(&c.backoffT)
+	r.cancel(&c.sweepT)
+	r.failWaiters(c, ErrNotFound)
+	r.stopFollow(c, nil)
+	r.logs.forget(c.id)
+	delete(r.ctrs, c.id)
+	r.maybeRemoveImage(c.spec.Image)
+}
+
+var healthClient = &http.Client{
+	Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// defaultHealthCheck: HTTP GET path answering 2xx when a health path is set,
+// else a TCP connect to addr that the peer keeps open (see tcpReady).
+func defaultHealthCheck(ctx context.Context, addr, path string) bool {
+	ctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
+	if path == "" {
+		return tcpReady(ctx, addr)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, http.NoBody)
+	if err != nil {
+		return false
+	}
+	resp, err := healthClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+// tcpReady dials addr and then reads for tcpSettle. Docker's port proxy
+// accepts on the published port before the app listens and then closes the
+// connection (EOF or reset): that is not ready. A connection that stays open
+// quietly (read deadline) or sends data is ready.
+func tcpReady(ctx context.Context, addr string) bool {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close() }()
+	deadline := time.Now().Add(tcpSettle)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return false
+	}
+	var b [1]byte
+	_, err = conn.Read(b[:])
+	if err == nil {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}

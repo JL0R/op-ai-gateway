@@ -287,6 +287,12 @@ type AIServer struct {
 	// CreateAIServer and written afterwards only by UpdateServerRoles, never by
 	// UpdateAIServer.
 	Roles []string
+	// WorkloadRouterPort and WorkloadRouterToken (migration 146) are the
+	// agent's container router address and its sealed (enc:) bearer token.
+	// 0 / "" = not set. Written only by SetServerWorkloadRouter, never by
+	// UpdateAIServer. Routing never reads them.
+	WorkloadRouterPort  int
+	WorkloadRouterToken string
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
@@ -3985,6 +3991,8 @@ type Store interface {
 	LANInterfacesStore
 	ServerRolesStore
 	WorkloadKindsStore
+	WorkloadContainerStore
+	WorkloadEnergyStore
 	StorageCatalogStore
 	InstalledPackageStore
 	MirrorStore

@@ -1930,7 +1930,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-145-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-146-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2434,7 +2434,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-145-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-146-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
@@ -3328,6 +3328,29 @@ than left implied by `OutputTokens > 0`, because dividing `WhMarginal` by
 `billing_quantity` is the second surface ADR-041 names: it would write a
 per-image number into a per-token column and corrupt Tier 3 for every chat
 request on that mapping.
+
+**Workload containers have their own buckets, and AI energy excludes them.**
+A host that runs workload containers reports each container's cumulative CPU
+time and its own busy CPU time in the telemetry sample; the gateway turns them
+into per-minute buckets in `workload_container_energy` and this reconciler
+prices them **before** the AI events of the same pass, with the same settle
+delay and backfill window: the container's share of the host's busy CPU time
+times the PUE-scaled CPU package power (else system power) over the minute
+(`measured`), else times `EstimatedWatts` × PUE (`estimated`), else `unpriced`,
+plus a marginal figure on this engine's basis
+([Workload Containers §7](workload-containers.md#7-energy),
+[ADR-163](../09-architecture-decisions.md#adr-163--container-energy-is-priced-per-minute-by-cpu-share-and-ai-energy-excludes-it)).
+On a host with containers an AI event then waits until the overlapping minutes
+are written and, where something can price them, priced; it lowers each
+sample's `SystemPowerW` and `CPUPowerW` by the containers' raw watts in that
+minute (GPU readings kept unless the whole-server reading drops to 0, which
+zeroes the copy's CPU and GPU readings too), Tier 2's `EstimatedWatts` by their time-weighted
+share and the idle draw by the idle part the buckets carry, and then runs the
+tiers above unchanged. The tier is judged on the raw inputs, Tier 3 is
+untouched, and RPC member parts are treated per member host. **On a host
+without container buckets nothing changes.** The subtraction converts the
+buckets back to raw watts with the server's current PUE, so a PUE changed
+between pricing a bucket and pricing the AI event skews it slightly.
 
 ### 8.4.5 Cost and currency
 

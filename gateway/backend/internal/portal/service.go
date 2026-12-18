@@ -226,6 +226,26 @@ var (
 	// service_workload_module.go.
 	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
 
+	// Workload container definitions (service_workload_containers.go). The first
+	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
+	// id and for a definition the caller does not manage (no existence leak).
+	ErrContainerImageDigestRequired     = errors.New("container.image_digest_required")
+	ErrContainerSlugInvalid             = errors.New("container.slug_invalid")
+	ErrContainerSlugTaken               = errors.New("container.slug_taken")
+	ErrContainerPortRequiredForOnDemand = errors.New("container.port_required_for_on_demand")
+	ErrContainerMemoryRequired          = errors.New("container.memory_required")
+	ErrContainerModeInvalid             = errors.New("container.mode_invalid")
+	ErrContainerEnvInvalid              = errors.New("container.env_invalid")
+	ErrContainerPortInvalid             = errors.New("container.port_invalid")
+	ErrContainerCPUInvalid              = errors.New("container.cpu_invalid")
+	ErrContainerTimeoutInvalid          = errors.New("container.timeout_invalid")
+	ErrContainerHealthPathInvalid       = errors.New("container.health_path_invalid")
+	ErrContainerRegistryAuthInvalid     = errors.New("container.registry_auth_invalid")
+	ErrContainerActionInvalid           = errors.New("container.action_invalid")
+	ErrContainerNotFound                = errors.New("container.not_found")
+	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
+	ErrContainerDocumentTooLarge        = errors.New("container.document_too_large")
+
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
 	// (on by default) is off. api_key accounts are never affected. Mapped to a 409.
@@ -1068,6 +1088,10 @@ type Service struct {
 	// transferChanged is the transfer-document-changed hook (see
 	// SetTransferDocumentChangedHook); nil-safe via transferDocumentChanged.
 	transferChanged func(serverID string)
+	// workloadChanged is the workload-document-changed hook (see
+	// SetWorkloadContainerDocumentChangedHook); nil-safe via
+	// workloadDocumentChanged.
+	workloadChanged func(serverID string)
 	// storage is the volatile storage-role state (service_storage_document.go).
 	storage storageRuntime
 	// mirror is the storage mirror's write lock and its in-memory agent
@@ -1151,6 +1175,11 @@ type Service struct {
 // own servers/policies, so its own subsequent assertions are not racing an
 // unrelated, already-legitimate side effect of enabling the feature.
 func (s *Service) waitPolicySideEffects() { s.netbird.policySideEffectWG.Wait() }
+
+// WaitPolicySideEffects is waitPolicySideEffects for tests in other packages
+// (a t.Cleanup after a request that starts a background policy reconcile, so
+// none outlives the test). Production code never calls it.
+func (s *Service) WaitPolicySideEffects() { s.waitPolicySideEffects() }
 
 // waitNetbirdResolve blocks until any in-flight settings-triggered token-meta
 // resolve (the background goroutine UpdateSystemSettings spawns when a NetBird
@@ -1277,6 +1306,7 @@ func NewService(deps ServiceDeps) *Service {
 	// Bound after construction so the method value carries the finished Service.
 	svc.cert.issuer = svc.issueCertificate
 	svc.storage.processStart = svc.clock().UTC()
+	svc.workload.processStart = svc.storage.processStart
 	return svc
 }
 

@@ -165,6 +165,10 @@ type RuntimeLogEntryDTO struct {
 	// sends. Allow-listed by shape on ingest (validLogStreamName); an entry
 	// whose stream fails it is dropped.
 	Stream string `json:"stream,omitempty"`
+	// exitCodeKnown marks an "exited" marker of the workload relay whose
+	// agent reported an exit code (workloadBatchOf leaves ExitCode out
+	// otherwise); the runtime relay does not use it.
+	exitCodeKnown bool
 }
 
 // RuntimeLogCommandDTO is the RESOLVED launch command of ONE generation: what

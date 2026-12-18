@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import type { ReactNode } from 'react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  PortalApiError,
+  WORKLOAD_CONTAINER_STATES,
+  type PortalServer,
+  type WorkloadContainer,
+  type WorkloadContainerRequest,
+} from '../api';
+import { messages } from '../i18n';
+import { formatPortalError } from './shared/format';
+import { ToastProvider } from './shared/ToastProvider';
+import { workloadContainerStateKeys } from './shared/workloadContainerLabels';
+import { rowActionLabel } from './WorkloadContainerSecrets';
+import {
+  WorkloadContainersView,
+  shortImageDigest,
+  trimTrailingSlashes,
+} from './WorkloadContainersView';
+
+afterEach(cleanup);
+
+const HEX = 'ab12cd34ef56' + '0'.repeat(52);
+const IMAGE = `ghcr.io/acme/web@sha256:${HEX}`;
+
+function makeContainer(over: Partial<WorkloadContainer> = {}): WorkloadContainer {
+  return {
+    id: 'c1',
+    slug: 'web',
+    name: 'Web',
+    server_id: 'srv-d',
+    server_name: 'Docker host',
+    image: IMAGE,
+    port: 8080,
+    health_path: '/healthz',
+    args: [],
+    env: {},
+    secret_names: [],
+    registry_auth_set: false,
+    memory_mb: 256,
+    cpu_millis: null,
+    mode: 'on_demand',
+    admin_state: '',
+    idle_timeout_seconds: 600,
+    startup_timeout_seconds: 120,
+    url_path: '/containers/web/',
+    state: 'stopped',
+    restarts: 0,
+    memory_bytes: 0,
+    resource_group_ids: [],
+    created_at: '2026-12-18T00:00:00Z',
+    updated_at: '2026-12-18T00:00:00Z',
+    ...over,
+  };
+}
+
+function makeServer(id: string, name: string, docker: boolean): PortalServer {
+  return {
+    id,
+    name,
+    roles: ['workload'],
+    workload: {
+      kinds: [{ kind: 'docker', enabled: docker, state: docker ? 'usable' : 'not_enabled' }],
+    },
+  } as PortalServer;
+}
+
+describe('trimTrailingSlashes', () => {
+  it('drops every trailing slash and nothing else', () => {
+    expect(trimTrailingSlashes('https://gw.example')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example/')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example///')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example/base/')).toBe('https://gw.example/base');
+    expect(trimTrailingSlashes('https://gw.example/a//b')).toBe('https://gw.example/a//b');
+    expect(trimTrailingSlashes('///')).toBe('');
+    expect(trimTrailingSlashes('')).toBe('');
+  });
+});
+
+describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => {
+  const t = messages[locale];
+
+  function renderView(
+    containers: WorkloadContainer[],
+    opts: {
+      servers?: PortalServer[];
+      create?: (body: WorkloadContainerRequest) => Promise<WorkloadContainer>;
+      gatewayUrl?: string;
+      renderLogs?: (c: WorkloadContainer, onClose: () => void) => ReactNode;
+    } = {},
+  ) {
+    let current = containers;
+    const api = {
+      listWorkloadContainers: vi.fn(async () => current),
+      listWorkloadServers: vi.fn(async () => ({
+        data: opts.servers ?? [
+          makeServer('srv-d', 'Docker host', true),
+          makeServer('srv-n', 'Native host', false),
+        ],
+      })),
+      createWorkloadContainer: vi.fn(
+        opts.create ??
+          (async (body: WorkloadContainerRequest) => {
+            const created = makeContainer({ ...body, id: 'new-id', slug: body.slug ?? '' });
+            current = [...current, created];
+            return created;
+          }),
+      ),
+      updateWorkloadContainer: vi.fn(async (id: string, body: WorkloadContainerRequest) => {
+        const prev = current.find((c) => c.id === id) ?? makeContainer();
+        return { ...prev, ...body } as WorkloadContainer;
+      }),
+      deleteWorkloadContainer: vi.fn(async (_id: string) => {}),
+      setWorkloadContainerSecrets: vi.fn(
+        async (id: string, _set: Record<string, string>, _clear: string[]) =>
+          current.find((c) => c.id === id) ?? makeContainer({ id }),
+      ),
+      startWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
+      stopWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
+      resetWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
+      resourceGroups: vi.fn(async () => ({ data: [] })),
+      setWorkloadContainerResourceGroups: vi.fn(async (id: string, ids: string[]) =>
+        makeContainer({ id, resource_group_ids: ids }),
+      ),
+      workloadContainerEnergy: vi.fn(async (_id: string, _days: number) => ({
+        days: [],
+        last_24h_wh: 0,
+        last_30d_wh: 0,
+        last_24h_cost_eur: 0,
+        last_30d_cost_eur: 0,
+      })),
+      connectBinaries: vi.fn(async () => {
+        if (opts.gatewayUrl === undefined) throw new Error('unavailable');
+        return {
+          version: '',
+          go_version: '',
+          built_at: '',
+          binaries: [],
+          gateway_url: opts.gatewayUrl,
+        };
+      }),
+    };
+    render(
+      <ToastProvider>
+        <WorkloadContainersView t={t} api={api} pollIntervalMs={0} renderLogs={opts.renderLogs} />
+      </ToastProvider>,
+    );
+    return api;
+  }
+
+  async function clickRowAction(name: string) {
+    fireEvent.click(await screen.findByRole('button', { name: t.listRowMenu }));
+    fireEvent.click(await screen.findByRole('menuitem', { name }));
+  }
+
+  function field(label: string): HTMLInputElement {
+    return screen.getByLabelText(label) as HTMLInputElement;
+  }
+
+  async function chooseServer(name: string) {
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerServerLabel));
+    fireEvent.click(await screen.findByRole('option', { name }));
+  }
+
+  it('creates a container with the exact payload', async () => {
+    const api = renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+
+    // Only the managed servers with Docker enabled are offered.
+    fireEvent.mouseDown(screen.getByLabelText(t.workloadContainerServerLabel));
+    expect(await screen.findByRole('option', { name: 'Docker host' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Native host' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: 'Docker host' }));
+
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'web' } });
+    fireEvent.change(field(t.workloadContainerNameLabel), { target: { value: 'Web' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    fireEvent.change(field(t.workloadContainerPortLabel), { target: { value: '8080' } });
+    fireEvent.change(field(t.workloadContainerHealthPathLabel), {
+      target: { value: '/healthz' },
+    });
+    fireEvent.change(field(t.workloadContainerArgsLabel), {
+      target: { value: '--listen\n0.0.0.0:8080\n' },
+    });
+    fireEvent.change(field(t.workloadContainerMemoryLabel), { target: { value: '256' } });
+    fireEvent.change(field(t.workloadContainerCpuLabel), { target: { value: '500' } });
+
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerEnvAdd }));
+    const env = screen.getByTestId('workload-env-0');
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'LOG_LEVEL' },
+    });
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'debug' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    const secret = screen.getByTestId('workload-secret-new-0');
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'API_TOKEN' },
+    });
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 's3cret' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+
+    await waitFor(() => expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1));
+    const body = api.createWorkloadContainer.mock.calls[0][0];
+    expect(body).toStrictEqual({
+      slug: 'web',
+      name: 'Web',
+      server_id: 'srv-d',
+      image: IMAGE,
+      port: 8080,
+      health_path: '/healthz',
+      args: ['--listen', '0.0.0.0:8080'],
+      env: { LOG_LEVEL: 'debug' },
+      memory_mb: 256,
+      cpu_millis: 500,
+      mode: 'on_demand',
+      idle_timeout_seconds: 600,
+      startup_timeout_seconds: 120,
+    });
+    expect('registry_auth' in body).toBe(false);
+    await waitFor(() =>
+      expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith(
+        'new-id',
+        { API_TOKEN: 's3cret' },
+        [],
+      ),
+    );
+    // Back on the list, refreshed.
+    expect(await screen.findByText('web')).toBeInTheDocument();
+  });
+
+  it('rejects a tag-only image with the translated error', async () => {
+    const err = new PortalApiError(400, 'container.image_digest_required', 'digest required');
+    const api = renderView([], {
+      create: async () => {
+        throw err;
+      },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'web' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), {
+      target: { value: 'nginx:latest' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(formatPortalError(err, t));
+    expect(alert).toHaveTextContent(t.errorContainerImageDigestRequired);
+    expect(api.setWorkloadContainerSecrets).not.toHaveBeenCalled();
+    // Still on the form.
+    expect(field(t.workloadContainerImageLabel).value).toBe('nginx:latest');
+  });
+
+  it('secret rows never render stored values and send clear/replace correctly', async () => {
+    const api = renderView([
+      makeContainer({ secret_names: ['API_KEY', 'DB_PASSWORD'], registry_auth_set: true }),
+    ]);
+    await clickRowAction(t.workloadContainerEdit);
+    for (const name of ['API_KEY', 'DB_PASSWORD']) {
+      const row = screen.getByTestId(`workload-secret-${name}`);
+      expect(
+        (within(row).getByLabelText(t.workloadContainerEnvValueLabel) as HTMLInputElement).value,
+      ).toBe('');
+    }
+    // The stored registry credential is never shown either.
+    expect(field(t.workloadContainerRegistryUserLabel).value).toBe('');
+    expect(field(t.workloadContainerRegistryTokenLabel).value).toBe('');
+
+    fireEvent.change(
+      within(screen.getByTestId('workload-secret-API_KEY')).getByLabelText(
+        t.workloadContainerEnvValueLabel,
+      ),
+      { target: { value: 'rotated' } },
+    );
+    fireEvent.click(
+      within(screen.getByTestId('workload-secret-DB_PASSWORD')).getByRole('button', {
+        name: rowActionLabel(t.workloadContainerSecretClear, 'DB_PASSWORD'),
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    const [id, body] = api.updateWorkloadContainer.mock.calls[0];
+    expect(id).toBe('c1');
+    expect('slug' in body).toBe(false);
+    expect('registry_auth' in body).toBe(false);
+    // Clears before the definition, sets after it.
+    await waitFor(() => expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(2));
+    expect(api.setWorkloadContainerSecrets.mock.calls).toEqual([
+      ['c1', {}, ['DB_PASSWORD']],
+      ['c1', { API_KEY: 'rotated' }, []],
+    ]);
+  });
+
+  it('sends registry credentials as one JSON string and clears them', async () => {
+    const api = renderView([makeContainer({ registry_auth_set: true })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.change(field(t.workloadContainerRegistryUserLabel), { target: { value: 'bot' } });
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: 'pat' } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.updateWorkloadContainer.mock.calls[0][1].registry_auth).toBe(
+      JSON.stringify({ username: 'bot', password: 'pat' }),
+    );
+    // No secret changes: no secrets call.
+    expect(api.setWorkloadContainerSecrets).not.toHaveBeenCalled();
+
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerRegistryAuthClear }));
+    expect(screen.getByText(t.workloadContainerRegistryAuthCleared)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(2));
+    expect(api.updateWorkloadContainer.mock.calls[1][1].registry_auth).toBe('');
+  });
+
+  it('shows the URL only for containers with a port', async () => {
+    renderView(
+      [
+        makeContainer(),
+        makeContainer({ id: 'c2', slug: 'batch', name: 'Batch', port: null, url_path: '' }),
+      ],
+      { gatewayUrl: 'https://gw.example.test/' },
+    );
+    // The configured public gateway URL wins over the page origin.
+    const url = 'https://gw.example.test/containers/web/';
+    expect(await screen.findByText(url)).toBeInTheDocument();
+    expect(screen.queryByText(/\/containers\/batch\//)).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: t.workloadContainerCopyUrl })).toHaveLength(1);
+  });
+
+  it('falls back to the page origin without a public gateway URL', async () => {
+    renderView([makeContainer()]);
+    expect(
+      await screen.findByText(`${window.location.origin}/containers/web/`),
+    ).toBeInTheDocument();
+  });
+
+  it('blocks a partial registry credential', async () => {
+    renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    const save = screen.getByRole('button', { name: t.save });
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: 'pat' } });
+    expect(screen.getByText(t.workloadContainerRegistryAuthPartial)).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: '' } });
+    fireEvent.change(field(t.workloadContainerRegistryUserLabel), { target: { value: 'bot' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: 'pat' } });
+    expect(screen.queryByText(t.workloadContainerRegistryAuthPartial)).not.toBeInTheDocument();
+    expect(save).not.toBeDisabled();
+  });
+
+  it('blocks duplicate env names', async () => {
+    renderView([makeContainer({ env: { A: '1' } })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerEnvAdd }));
+    fireEvent.change(
+      within(screen.getByTestId('workload-env-1')).getByLabelText(t.workloadContainerEnvNameLabel),
+      { target: { value: 'A' } },
+    );
+    expect(screen.getByText(t.workloadContainerDuplicateNames('A'))).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+  });
+
+  it('moves a secret to the env in one save: clear, then definition', async () => {
+    const api = renderView([makeContainer({ secret_names: ['MOVED'] })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: rowActionLabel(t.workloadContainerSecretClear, 'MOVED'),
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerEnvAdd }));
+    const env = screen.getByTestId('workload-env-0');
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'MOVED' },
+    });
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'plain' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(1);
+    expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith('c1', {}, ['MOVED']);
+    expect(api.setWorkloadContainerSecrets.mock.invocationCallOrder[0]).toBeLessThan(
+      api.updateWorkloadContainer.mock.invocationCallOrder[0],
+    );
+    expect(api.updateWorkloadContainer.mock.calls[0][1].env).toEqual({ MOVED: 'plain' });
+  });
+
+  it('moves an env variable to the secrets in one save: definition, then set', async () => {
+    const api = renderView([makeContainer({ env: { MOVED: 'plain' } })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      screen.getByRole('button', { name: rowActionLabel(t.workloadContainerEnvRemove, 'MOVED') }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    const secret = screen.getByTestId('workload-secret-new-0');
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'MOVED' },
+    });
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'hidden' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() =>
+      expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith('c1', { MOVED: 'hidden' }, []),
+    );
+    expect(api.updateWorkloadContainer.mock.calls[0][1].env).toEqual({});
+    expect(api.updateWorkloadContainer.mock.invocationCallOrder[0]).toBeLessThan(
+      api.setWorkloadContainerSecrets.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('reports a saved container whose secrets failed and retries as an update', async () => {
+    const api = renderView([]);
+    const err = new PortalApiError(400, 'container.env_invalid', 'bad');
+    api.setWorkloadContainerSecrets.mockRejectedValueOnce(err);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'web' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    const secret = screen.getByTestId('workload-secret-new-0');
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'TOKEN' },
+    });
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'v' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      t.workloadContainerSecretsNotSaved(formatPortalError(err, t)),
+    );
+    // The panel is now the created container's edit form; the typed secret stays.
+    expect(screen.getByRole('heading', { name: t.workloadContainerEditTitle })).toBeInTheDocument();
+    expect(screen.queryByLabelText(t.workloadContainerSlugLabel)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() =>
+      expect(api.updateWorkloadContainer).toHaveBeenCalledWith('new-id', expect.any(Object)),
+    );
+    expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(2));
+    expect(api.setWorkloadContainerSecrets).toHaveBeenLastCalledWith('new-id', { TOKEN: 'v' }, []);
+  });
+
+  it('reloads the list when the form is cancelled', async () => {
+    const api = renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.cancel }));
+    await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows resource groups and energy in the edit view of a saved container only', async () => {
+    const api = renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    expect(await screen.findByText(t.workloadContainerEnergyTitle)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerResourceGroupsHelp)).toBeInTheDocument();
+    await waitFor(() => expect(api.workloadContainerEnergy).toHaveBeenCalledWith('c1', 30));
+    cleanup();
+    renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await screen.findByLabelText(t.workloadContainerSlugLabel);
+    expect(screen.queryByText(t.workloadContainerEnergyTitle)).not.toBeInTheDocument();
+  });
+
+  it('shows the short image digest', async () => {
+    renderView([makeContainer()]);
+    expect(await screen.findByText('ab12cd34ef56')).toBeInTheDocument();
+    expect(shortImageDigest('nginx:latest')).toBe('nginx:latest');
+  });
+
+  it('start/stop/reset call the API and refresh', async () => {
+    const api = renderView([makeContainer()]);
+    await screen.findByText('web');
+    expect(api.listWorkloadContainers).toHaveBeenCalledTimes(1);
+
+    await clickRowAction(t.workloadContainerStart);
+    await waitFor(() => expect(api.startWorkloadContainer).toHaveBeenCalledWith('c1'));
+    await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(2));
+
+    await clickRowAction(t.workloadContainerStop);
+    await waitFor(() => expect(api.stopWorkloadContainer).toHaveBeenCalledWith('c1'));
+    await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(3));
+
+    await clickRowAction(t.workloadContainerReset);
+    await waitFor(() => expect(api.resetWorkloadContainer).toHaveBeenCalledWith('c1'));
+    await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(4));
+  });
+
+  it('deletes a container only after confirmation', async () => {
+    const api = renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerDelete);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadContainerDeleteConfirm)).toBeInTheDocument();
+    expect(api.deleteWorkloadContainer).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.workloadContainerDelete }));
+    await waitFor(() => expect(api.deleteWorkloadContainer).toHaveBeenCalledWith('c1'));
+  });
+
+  it('opens the logs slot for a container', async () => {
+    const renderLogs = vi.fn((c: WorkloadContainer) => <div>logs of {c.slug}</div>);
+    renderView([makeContainer()], { renderLogs });
+    await clickRowAction(t.workloadContainerLogs);
+    expect(await screen.findByText('logs of web')).toBeInTheDocument();
+  });
+
+  it('state badge shows the explanation for each state', async () => {
+    for (const state of WORKLOAD_CONTAINER_STATES) {
+      renderView([makeContainer({ state })]);
+      const keys = workloadContainerStateKeys[state];
+      expect(await screen.findByText(t[keys.label])).toBeInTheDocument();
+      expect(screen.getByLabelText(t[keys.hint])).toBeInTheDocument();
+      cleanup();
+    }
+  });
+
+  it('disables the server choice when no managed server has Docker enabled', async () => {
+    renderView([], { servers: [makeServer('srv-n', 'Native host', false)] });
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    expect(await screen.findByText(t.workloadContainerNoDockerServers)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+  });
+});

@@ -1348,3 +1348,72 @@ func TestWSPostTransferReportWritesFrame(t *testing.T) {
 		}
 	}
 }
+
+// TestWSWorkloadConfigWake: a connect wakes WorkloadUpdates with nil, a
+// workload_config frame delivers its payload, and neither touches the transfer
+// or the log-watch doorbells.
+func TestWSWorkloadConfigWake(t *testing.T) {
+	g, up := newServerPusher()
+	ts := httptest.NewServer(g.handler(up))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	<-up
+	select {
+	case v := <-s.WorkloadUpdates():
+		if v != nil {
+			t.Fatalf("connect wake must be nil, got %s", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no connect wake on WorkloadUpdates()")
+	}
+	g.push(t, []byte(`{"type":"workload_config","data":{"etag":"w1"}}`))
+	select {
+	case got := <-s.WorkloadUpdates():
+		if string(got) != `{"etag":"w1"}` {
+			t.Fatalf("WorkloadUpdates() = %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("workload_config frame did not deliver its payload")
+	}
+	select {
+	case v := <-s.WorkloadLogWatchUpdates():
+		t.Fatalf("workload_config must not wake the log watch, got %s", v)
+	default:
+	}
+}
+
+// TestWSWorkloadLogConfigWake: workload_log_config delivers its raw payload on
+// WorkloadLogWatchUpdates (latest wins) and nothing else.
+func TestWSWorkloadLogConfigWake(t *testing.T) {
+	g, up := newServerPusher()
+	ts := httptest.NewServer(g.handler(up))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+
+	if err := s.Post(context.Background(), wsTestSample()); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	<-up
+	g.push(t, []byte(`{"type":"workload_log_config","data":{"container_ids":["a"],"epochs":{"a":1}}}`))
+	g.push(t, []byte(`{"type":"workload_log_config","data":{"container_ids":["a","b"],"epochs":{"a":1,"b":2}}}`))
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case got := <-s.WorkloadLogWatchUpdates():
+		if string(got) != `{"container_ids":["a","b"],"epochs":{"a":1,"b":2}}` {
+			t.Fatalf("WorkloadLogWatchUpdates() = %s", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("workload_log_config frame did not deliver its payload")
+	}
+	select {
+	case v := <-s.LogWatchUpdates():
+		t.Fatalf("workload_log_config must not wake the runtime log watch, got %s", v)
+	default:
+	}
+}

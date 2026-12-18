@@ -131,13 +131,27 @@ loopback peers; the gateway's access policy opens the port while the role is eff
 ([Storage Servers §4 and §9](cross-cutting/storage-servers.md#9-the-storage-listener)).
 
 **Workload role.** With a `workload_allow_*` opt-in set the agent probes the kinds the operator allowed and
-reports them with every sample ([Workload Servers §5](cross-cutting/workload-servers.md#5-the-agent-opt-ins-and-host-detection));
-it starts nothing yet. The **agent process itself** probes Docker and QEMU, so on Linux the operator
+reports them with every sample ([Workload Servers §5](cross-cutting/workload-servers.md#5-the-agent-opt-ins-and-host-detection)).
+The **agent process itself** probes Docker and QEMU, so on Linux the operator
 adds the agent user (`op-agent`) to the `docker` group (Docker) and the `kvm` group (QEMU, plus a
 `qemu-system-<arch>` binary). **Membership of the `docker` group is root-equivalent on that host.**
 **Rootless Docker or Podman** is the safer option: run the daemon as the agent user and set
 `workload_docker_socket` to its socket; the sample then carries the `rootless` marker. The privileged helper
 described next is **not involved**: it starts no process and has no network.
+
+**Workload containers.** With `workload_allow_docker` the agent also runs the gateway's workload
+containers on the host's Docker daemon, each on its own bridge network with its port published on
+`127.0.0.1` only, under the local image allowlist `workload_docker_allowed_images`, and serves them
+through its **workload router**: one listener per agent on the port the gateway's document names
+(default **8790**, settable per server), bound to `workload_router_bind` or else the mesh identity of
+the agent's leaf. It serves TLS with the leaf once one is loaded and otherwise plaintext only between
+NetBird mesh or loopback peers; every request carries the per-server router token. The NetBird access
+policy opens the router port while the server has the `workload` role and the `docker` kind and the
+agent declares `workload_docker`; without NetBird the host firewall must let the gateway reach it.
+Callers reach a container at `/containers/<slug>/` on the gateway's public listener; the bundled nginx
+has a dedicated location for it (upgrades, unbuffered both ways, no body cap, 24 h timeouts). Containers
+keep running across agent restarts and are adopted by the next agent
+([Workload Containers](cross-cutting/workload-containers.md)).
 
 **Optional host service for Proxmox VE.** On a hypervisor host the same binary
 can run as a systemd service in `server-agent hostpower` mode. It reads the

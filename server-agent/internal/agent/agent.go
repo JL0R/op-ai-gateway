@@ -28,6 +28,7 @@ import (
 	// alias every importer that needs both should use.
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wlrt"
 	"runtime"
 	"slices"
 	"sort"
@@ -666,7 +667,14 @@ import (
 // (cached, no Docker SDK) and reports them as the sample's workload block
 // with stable reason codes and never a path or raw error text. Without an
 // opt-in the block is absent.
-const Version = "0.35.0"
+//
+// 0.35.0 -> 0.36.0 is the single bump for the workload Docker runtime. MINOR:
+// agent.Features gains workload_docker, declared unconditionally; the agent
+// gains the settings workload_docker_allowed_images,
+// workload_docker_allow_gateway_images, workload_docker_max_containers,
+// workload_router_bind and workload_docker_memory_reserve_mb (file and
+// environment only).
+const Version = "0.36.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -872,6 +880,29 @@ type runtimeLogPort interface {
 	DrainLogFrames() []json.RawMessage
 }
 
+// workloadLogWaker, workloadLogPoster and workloadLogPort are the workload
+// counterparts of the runtime log trio: the gateway's workload_log_config
+// command, the workload_log frame writer and the runtime's watch/drain side
+// (*wlrt.Runtime). All three must be present, else the flush ticker is never
+// created and the workload log stays unstreamed.
+type workloadLogWaker interface {
+	WorkloadLogWatchUpdates() <-chan json.RawMessage
+}
+
+type workloadLogPoster interface {
+	PostWorkloadLog(ctx context.Context, raw json.RawMessage) error
+}
+
+type workloadLogPort interface {
+	SetLogWatch(raw json.RawMessage) error
+	DrainLogFrames() []json.RawMessage
+}
+
+// workloadHostCPU is the runtime's host busy-CPU reading for the sample.
+type workloadHostCPU interface {
+	HostCPUBusyNanos() uint64
+}
+
 // transferDriver is the optional storage-transfer hook: *transfer.Driver
 // satisfies it. Sync reconciles the transfer document (a pushed payload, or nil
 // to fetch over HTTP); Report returns the merged upward report, false when it
@@ -920,6 +951,31 @@ type mirrorHook interface {
 // payload on every (re)connect. Only *client.WSSender implements it.
 type transferWaker interface {
 	TransferUpdates() <-chan json.RawMessage
+}
+
+// workloadWaker is the optional interface a poster may implement to deliver
+// the workload document's doorbell: a pushed workload_config document or a nil
+// payload on every (re)connect. Only *client.WSSender implements it.
+type workloadWaker interface {
+	WorkloadUpdates() <-chan json.RawMessage
+}
+
+// workloadStatusSource is the optional status side of the workload runtime
+// (*wlrt.Runtime): its container states travel in Sample.Workload, and a
+// change rings Transitions for an immediate sample.
+type workloadStatusSource interface {
+	Status() []sample.WorkloadContainerStatus
+	Transitions() <-chan struct{}
+}
+
+// workloadDocSource is the workload document client (*wlrt.GatewaySource).
+type workloadDocSource interface {
+	Load(ctx context.Context) (wlrt.Document, bool, error)
+	ApplyPushed(raw []byte) (wlrt.Document, bool, error)
+	Held() bool
+	// RetryAfter returns, once, the delay after which the last Load asked to
+	// be repeated (the gateway does not know the agent's features yet), or 0.
+	RetryAfter() time.Duration
 }
 
 // transferReportPoster is the optional interface a poster may implement to
@@ -992,6 +1048,9 @@ const runtimePollInterval = 60 * time.Second
 // transferPollInterval is the transfer document's periodic backstop, the same
 // cadence and reasoning as runtimePollInterval.
 const transferPollInterval = 60 * time.Second
+
+// workloadPollInterval is the workload document's periodic backstop.
+const workloadPollInterval = 60 * time.Second
 
 // transferReportInterval is how often Run posts the transfer report while it is
 // non-empty. It is a var so a test can shrink it. The report is re-sent whole
@@ -1244,6 +1303,34 @@ type Agent struct {
 	// consumers right after Run. Add runs on Run's goroutine only (every
 	// triggerTransferSync call is Run's), never concurrently with the Wait.
 	transferWG sync.WaitGroup
+	// workloadDocs, workloadRuntime, workloadWake, workloadSync and
+	// workloadWG are the workload document's counterparts of the transfer
+	// fields: the source (nil = no Docker opt-in, nothing runs), the runtime
+	// it feeds (may be nil: the source still loads so the cache and etag
+	// work), the doorbell, the single-flight state and the in-flight counter.
+	// workloadRetry is the Retry-After timer's doorbell into Run's select (the
+	// timer never starts a sync itself: workloadWG.Add is Run's alone).
+	// workloadApplied is owned by the single sync goroutine.
+	workloadDocs    workloadDocSource
+	workloadRuntime wlrt.Applier
+	// workloadStatus is the runtime's status side (nil = none) and
+	// workloadTransitions its doorbell (nil channel = never fires).
+	workloadStatus workloadStatusSource
+	// The workload log trio (all three set, or none).
+	workloadLogWake     <-chan json.RawMessage
+	workloadLogPort     workloadLogPort
+	workloadLogPoster   workloadLogPoster
+	workloadTransitions <-chan struct{}
+	workloadWake        <-chan json.RawMessage
+	workloadSync        runtimeSyncState
+	workloadWG          sync.WaitGroup
+	workloadRetry       chan struct{}
+	// workloadRetryTimer is the one pending Retry-After timer (nil = none
+	// armed), under workloadRetryMu: a pending gateway must not accumulate
+	// timer chains however often a sync is triggered.
+	workloadRetryMu    sync.Mutex
+	workloadRetryTimer *time.Timer
+	workloadApplied    bool
 	// runtimeReportResender is the optional periodic file-mode-report
 	// resend hook derived from runtimeDriver (see the interface doc above);
 	// nil when there is no driver, or the driver does not implement it.
@@ -1380,6 +1467,13 @@ type Deps struct {
 	// for storage_role, storage_target, mirror_serve and mirror_client agents
 	// alike.
 	Transfers transferDriver
+	// WorkloadDocs is the workload document client and WorkloadRuntime the
+	// container runtime it drives (both nil without the workload_allow_docker
+	// opt-in; assign only proven-non-nil values). A source without a runtime
+	// still loads, so the disk cache and etag stay current; the runtime is
+	// applied only when the document changed or has not been applied yet.
+	WorkloadDocs    workloadDocSource
+	WorkloadRuntime wlrt.Applier
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
 	Storage storageHook
@@ -1521,6 +1615,24 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	if w, ok := d.Poster.(transferWaker); ok && d.Transfers != nil {
 		a.transferWake = w.TransferUpdates()
 	}
+	if d.WorkloadDocs != nil {
+		a.workloadDocs = d.WorkloadDocs
+		a.workloadRuntime = d.WorkloadRuntime
+		if st, ok := d.WorkloadRuntime.(workloadStatusSource); ok {
+			a.workloadStatus = st
+			a.workloadTransitions = st.Transitions()
+		}
+		a.workloadRetry = make(chan struct{}, 1)
+		lw, hasWake := d.Poster.(workloadLogWaker)
+		lp, hasPoster := d.Poster.(workloadLogPoster)
+		lt, hasPort := d.WorkloadRuntime.(workloadLogPort)
+		if hasWake && hasPoster && hasPort {
+			a.workloadLogWake, a.workloadLogPoster, a.workloadLogPort = lw.WorkloadLogWatchUpdates(), lp, lt
+		}
+		if w, ok := d.Poster.(workloadWaker); ok {
+			a.workloadWake = w.WorkloadUpdates()
+		}
+	}
 	if p, ok := d.Poster.(transferReportPoster); ok {
 		a.transferPoster = p
 	}
@@ -1592,6 +1704,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	// A transfer sync in flight finishes (bounded) before Run returns, so the
 	// consumers main closes after Run see no Apply racing their Close.
 	defer waitBounded(&a.transferWG, transferShutdownWait, "transfer sync")
+	defer waitBounded(&a.workloadWG, transferShutdownWait, "workload sync")
+	defer a.stopWorkloadRetry()
 	if a.rpcObs != nil {
 		// The observer and the head resolver reach into the relays and the
 		// runtime, so Run waits (bounded: a wedged connection listing must not
@@ -1640,6 +1754,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// fresh connect.
 	a.triggerRuntimeSync(ctx, nil)
 	a.triggerTransferSync(ctx, nil)
+	a.triggerWorkloadSync(ctx, nil)
 
 	a.collectOnce(ctx)
 	ticker := time.NewTicker(a.cfg.Interval)
@@ -1668,6 +1783,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	if transferPoll != nil {
 		defer transferPoll.Stop()
 	}
+	workloadPoll, workloadPollC := a.newWorkloadTicker(workloadPollInterval)
+	if workloadPoll != nil {
+		defer workloadPoll.Stop()
+	}
 	transferReport, transferReportC := a.newTransferReportTicker()
 	if transferReport != nil {
 		defer transferReport.Stop()
@@ -1675,6 +1794,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	logTicker, logTickerC := a.newRuntimeLogTicker()
 	if logTicker != nil {
 		defer logTicker.Stop()
+	}
+	var workloadLogC <-chan time.Time
+	if a.workloadLogPort != nil {
+		t := time.NewTicker(runtimeLogFlushInterval)
+		defer t.Stop()
+		workloadLogC = t.C
 	}
 	memRetry, memRetryC := a.newMemoryRetryTicker()
 	if memRetry != nil {
@@ -1719,6 +1844,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.triggerTransferSync(ctx, nil)
 		case data := <-a.transferWake:
 			a.triggerTransferSync(ctx, data)
+		case <-workloadPollC:
+			a.triggerWorkloadSync(ctx, nil)
+		case <-a.workloadRetry:
+			a.triggerWorkloadSync(ctx, nil)
+		case data := <-a.workloadWake:
+			a.triggerWorkloadSync(ctx, data)
 		case <-transferReportC:
 			a.postTransferReport(ctx)
 		case data := <-a.runtimeLogWake:
@@ -1729,6 +1860,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.runtimeLogPort.SetLogWatch(data)
 		case <-logTickerC:
 			a.flushRuntimeLogs(ctx)
+		case data := <-a.workloadLogWake:
+			if err := a.workloadLogPort.SetLogWatch(data); err != nil {
+				slog.Debug("workload log watch command ignored", "err", err)
+			}
+		case <-workloadLogC:
+			a.flushWorkloadLogs(ctx)
 		case <-memRetryC:
 			if a.retryMemoryModules(ctx) {
 				memRetry.Stop()
@@ -1744,6 +1881,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			// should feel like network latency, not the next 1s telemetry
 			// tick, and the gateway must not keep routing to a retired
 			// instance until then.
+			a.collectOnce(ctx)
+		case <-a.workloadTransitions:
+			// A workload container changed state: the portal and the
+			// router's view should not wait for the next telemetry tick.
 			a.collectOnce(ctx)
 		}
 	}
@@ -1830,6 +1971,122 @@ func (a *Agent) newTransferTicker(every time.Duration) (*time.Ticker, <-chan tim
 	}
 	t := time.NewTicker(every)
 	return t, t.C
+}
+
+// newWorkloadTicker builds the workload document's poll ticker, or a nil
+// ticker and channel when there is no workload source.
+func (a *Agent) newWorkloadTicker(every time.Duration) (*time.Ticker, <-chan time.Time) {
+	if a.workloadDocs == nil {
+		return nil, nil
+	}
+	t := time.NewTicker(every)
+	return t, t.C
+}
+
+// triggerWorkloadSync is triggerTransferSync for the workload document: at
+// most one sync at a time, never blocking Run, wakes during a sync coalesce
+// into one trailing sync carrying the last payload.
+func (a *Agent) triggerWorkloadSync(ctx context.Context, data json.RawMessage) {
+	if a.workloadDocs == nil {
+		return
+	}
+	s := &a.workloadSync
+	s.mu.Lock()
+	if s.running {
+		s.owed = true
+		s.next = data
+		s.mu.Unlock()
+		return
+	}
+	s.running = true
+	s.mu.Unlock()
+	a.workloadWG.Add(1)
+	go func() {
+		defer a.workloadWG.Done()
+		a.runWorkloadSyncs(ctx, data)
+	}()
+}
+
+// runWorkloadSyncs is runTransferSyncs for the workload source.
+func (a *Agent) runWorkloadSyncs(ctx context.Context, data json.RawMessage) {
+	s := &a.workloadSync
+	for {
+		a.syncWorkload(ctx, data)
+		s.mu.Lock()
+		if !s.owed || ctx.Err() != nil {
+			s.running, s.owed, s.next = false, false, nil
+			s.mu.Unlock()
+			return
+		}
+		data = s.next
+		s.owed, s.next = false, nil
+		s.mu.Unlock()
+	}
+}
+
+// syncWorkload adopts a pushed document (data non-nil) or conditionally
+// fetches it, then hands it to the runtime when it changed or the runtime has
+// not seen a document yet. A source that holds no document (the gateway's
+// features-pending 503, a failed first fetch) applies nothing: that is "not
+// yet", never an empty desired state. A Retry-After from the source re-arms a
+// retry through workloadRetry.
+func (a *Agent) syncWorkload(ctx context.Context, data json.RawMessage) {
+	var (
+		doc     wlrt.Document
+		changed bool
+		err     error
+	)
+	if data != nil {
+		doc, changed, err = a.workloadDocs.ApplyPushed(data)
+		if err != nil {
+			slog.Debug("workload: pushed document rejected", "err", err)
+			return
+		}
+	} else {
+		doc, changed, err = a.workloadDocs.Load(ctx)
+		if err != nil {
+			slog.Debug("workload: document load failed", "err", err)
+			return
+		}
+		if d := a.workloadDocs.RetryAfter(); d > 0 {
+			a.armWorkloadRetry(d)
+		}
+	}
+	if !a.workloadDocs.Held() || a.workloadRuntime == nil || ctx.Err() != nil {
+		return
+	}
+	if changed || !a.workloadApplied {
+		a.workloadRuntime.Apply(doc)
+		a.workloadApplied = true
+	}
+}
+
+// armWorkloadRetry arms the single retry timer unless one is already pending.
+func (a *Agent) armWorkloadRetry(d time.Duration) {
+	a.workloadRetryMu.Lock()
+	defer a.workloadRetryMu.Unlock()
+	if a.workloadRetryTimer != nil {
+		return
+	}
+	a.workloadRetryTimer = time.AfterFunc(d, func() {
+		a.workloadRetryMu.Lock()
+		a.workloadRetryTimer = nil
+		a.workloadRetryMu.Unlock()
+		select {
+		case a.workloadRetry <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// stopWorkloadRetry stops a pending retry timer (Run exit).
+func (a *Agent) stopWorkloadRetry() {
+	a.workloadRetryMu.Lock()
+	defer a.workloadRetryMu.Unlock()
+	if a.workloadRetryTimer != nil {
+		a.workloadRetryTimer.Stop()
+		a.workloadRetryTimer = nil
+	}
 }
 
 // newTransferReportTicker builds the report ticker, or a nil ticker and channel
@@ -1980,6 +2237,22 @@ func (a *Agent) flushRuntimeLogs(ctx context.Context) {
 			slog.Debug("runtime log frame not delivered", "err", err)
 			// One failure means the connection is gone; the rest of this
 			// batch would fail identically.
+			return
+		}
+	}
+}
+
+// flushWorkloadLogs writes one workload_log frame per watched container with
+// output since the last flush, inline on Run's goroutine (the one-writer
+// discipline flushRuntimeLogs documents). A failed write drops the rest of the
+// batch: a reconnect gets a fresh scrollback through the bumped epoch.
+func (a *Agent) flushWorkloadLogs(ctx context.Context) {
+	if a.workloadLogPort == nil || a.workloadLogPoster == nil {
+		return
+	}
+	for _, frame := range a.workloadLogPort.DrainLogFrames() {
+		if err := a.workloadLogPoster.PostWorkloadLog(ctx, frame); err != nil {
+			slog.Debug("workload log frame not delivered", "err", err)
 			return
 		}
 	}
@@ -3503,6 +3776,18 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	}
 	if a.workload != nil {
 		s.Workload = a.workload.Caps(ctx)
+	}
+	if a.workloadStatus != nil {
+		// Caps returns the prober's shared cached block: merge into a copy.
+		var caps sample.WorkloadCaps
+		if s.Workload != nil {
+			caps = *s.Workload
+		}
+		caps.Containers = a.workloadStatus.Status()
+		if h, ok := a.workloadRuntime.(workloadHostCPU); ok {
+			caps.HostCPUBusyNanos = h.HostCPUBusyNanos()
+		}
+		s.Workload = &caps
 	}
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.

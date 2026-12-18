@@ -6,10 +6,13 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"regexp"
+	"slices"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -18,6 +21,10 @@ import (
 // the workload block (which workload kinds the operator allowed on it and
 // whether each is available). It is declared unconditionally.
 const AgentFeatureWorkloadRole = "workload_role"
+
+// AgentFeatureWorkloadDocker is the feature an agent declares when it can run
+// workload containers (the Docker runtime). It is declared unconditionally.
+const AgentFeatureWorkloadDocker = "workload_docker"
 
 // Effective states of one workload kind on one server.
 const (
@@ -49,6 +56,81 @@ type WorkloadCaps struct {
 	Native *WorkloadKindCaps `json:"native"`
 	Docker *WorkloadKindCaps `json:"docker"`
 	QEMU   *WorkloadKindCaps `json:"qemu"`
+	// Containers is the agent's per-container status, already validated
+	// (ParseWorkloadCaps drops an invalid entry on its own).
+	Containers []WorkloadContainerStatus `json:"-"`
+	// HostCPUBusyNanos is the host's cumulative busy CPU time, the divisor of
+	// a container's energy share.
+	HostCPUBusyNanos uint64 `json:"-"`
+	// DroppedContainers counts the entries ParseWorkloadCaps rejected.
+	DroppedContainers int `json:"-"`
+}
+
+// Agent-reported container states, in the order of a container's life.
+var workloadAgentStates = []string{"stopped", "pulling", "starting", "running", "stopping", "backoff", "start_failed", "crashed", "not_permitted"}
+
+const (
+	maxWorkloadContainerEntries = 256
+	maxWorkloadContainerIDLen   = 128
+	maxWorkloadContainerRefLen  = 256
+)
+
+// WorkloadContainerStatus is the agent's report for one container. DockerID
+// and CPUNanos feed the energy accounting.
+type WorkloadContainerStatus struct {
+	ID          string
+	State       string
+	Reason      string
+	Since       time.Time
+	Restarts    int
+	ExitCode    *int
+	ImageDigest string
+	DockerID    string
+	MemoryBytes uint64
+	CPUNanos    uint64
+}
+
+type workloadContainerWire struct {
+	ID          string `json:"id"`
+	State       string `json:"state"`
+	Reason      string `json:"reason"`
+	Since       string `json:"since"`
+	Restarts    int    `json:"restarts"`
+	ExitCode    *int   `json:"exit_code"`
+	ImageDigest string `json:"image_digest"`
+	DockerID    string `json:"docker_id"`
+	MemoryBytes uint64 `json:"memory_bytes"`
+	CPUNanos    uint64 `json:"cpu_nanos"`
+}
+
+// parseWorkloadContainer validates one entry; false drops it.
+func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool) {
+	var w workloadContainerWire
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return WorkloadContainerStatus{}, false
+	}
+	if w.ID == "" || len(w.ID) > maxWorkloadContainerIDLen || !slices.Contains(workloadAgentStates, w.State) ||
+		(w.Reason != "" && !workloadReasonPattern.MatchString(w.Reason)) || w.Restarts < 0 ||
+		len(w.ImageDigest) > maxWorkloadContainerRefLen || len(w.DockerID) > maxWorkloadContainerRefLen {
+		return WorkloadContainerStatus{}, false
+	}
+	for _, r := range w.ID + w.ImageDigest + w.DockerID {
+		if !unicode.IsPrint(r) {
+			return WorkloadContainerStatus{}, false
+		}
+	}
+	var since time.Time
+	if w.Since != "" {
+		t, err := time.Parse(time.RFC3339Nano, w.Since)
+		if err != nil {
+			return WorkloadContainerStatus{}, false
+		}
+		since = t.UTC()
+	}
+	return WorkloadContainerStatus{
+		ID: w.ID, State: w.State, Reason: w.Reason, Since: since, Restarts: w.Restarts,
+		ExitCode: w.ExitCode, ImageDigest: w.ImageDigest, DockerID: w.DockerID, MemoryBytes: w.MemoryBytes, CPUNanos: w.CPUNanos,
+	}, true
 }
 
 // ParseWorkloadCaps parses and validates the block. A malformed block, a
@@ -58,6 +140,31 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 	var c WorkloadCaps
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, false
+	}
+	var extra struct {
+		Containers       json.RawMessage `json:"containers"`
+		HostCPUBusyNanos json.RawMessage `json:"host_cpu_busy_nanos"`
+	}
+	_ = json.Unmarshal(raw, &extra) // the object itself parsed above
+	if len(extra.HostCPUBusyNanos) > 0 {
+		// A wrong-typed counter loses that field only.
+		_ = json.Unmarshal(extra.HostCPUBusyNanos, &c.HostCPUBusyNanos)
+	}
+	var entries []json.RawMessage
+	if len(extra.Containers) > 0 && string(extra.Containers) != "null" {
+		if err := json.Unmarshal(extra.Containers, &entries); err != nil {
+			c.DroppedContainers++
+		}
+	}
+	seen := map[string]bool{}
+	for i, entry := range entries {
+		st, ok := parseWorkloadContainer(entry)
+		if i >= maxWorkloadContainerEntries || !ok || seen[st.ID] {
+			c.DroppedContainers++
+			continue
+		}
+		seen[st.ID] = true
+		c.Containers = append(c.Containers, st)
 	}
 	for _, k := range []*WorkloadKindCaps{c.Native, c.Docker, c.QEMU} {
 		if k == nil {
@@ -84,6 +191,15 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 type workloadRuntime struct {
 	mu   sync.RWMutex
 	caps map[string]*WorkloadCaps
+	// warnedDropped holds the servers whose rejected container entries were
+	// already logged, so a persistent fault is one line, not one per sample.
+	warnedDropped map[string]bool
+	// routerMu serializes the read-modify-write of a server's router port and
+	// token (first-need generation, port change, rotation).
+	routerMu sync.Mutex
+	// processStart is when this process started: the agents' declarations are
+	// unknown until their first samples (workloadRouterHeldPort).
+	processStart time.Time
 }
 
 // NoteWorkloadCaps replaces the in-memory workload block of serverID; nil
@@ -91,6 +207,15 @@ type workloadRuntime struct {
 func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 	s.workload.mu.Lock()
 	defer s.workload.mu.Unlock()
+	if caps == nil || caps.DroppedContainers == 0 {
+		delete(s.workload.warnedDropped, serverID)
+	} else if !s.workload.warnedDropped[serverID] {
+		if s.workload.warnedDropped == nil {
+			s.workload.warnedDropped = map[string]bool{}
+		}
+		s.workload.warnedDropped[serverID] = true
+		slog.Warn("workload container entries rejected", "server_id", serverID, "count", caps.DroppedContainers)
+	}
 	if caps == nil {
 		delete(s.workload.caps, serverID)
 		return
@@ -120,7 +245,22 @@ func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
 		v := *k
 		return &v
 	}
-	return &WorkloadCaps{Native: cp(c.Native), Docker: cp(c.Docker), QEMU: cp(c.QEMU)}
+	out := &WorkloadCaps{
+		Native: cp(c.Native), Docker: cp(c.Docker), QEMU: cp(c.QEMU),
+		HostCPUBusyNanos: c.HostCPUBusyNanos, DroppedContainers: c.DroppedContainers,
+	}
+	out.Containers = make([]WorkloadContainerStatus, len(c.Containers))
+	for i, st := range c.Containers {
+		if st.ExitCode != nil {
+			code := *st.ExitCode
+			st.ExitCode = &code
+		}
+		out.Containers[i] = st
+	}
+	if len(c.Containers) == 0 {
+		out.Containers = nil
+	}
+	return out
 }
 
 // workloadAgentState reports, for the effective workload state of server,
@@ -225,6 +365,9 @@ func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, onli
 // effective states.
 type ServerWorkloadDTO struct {
 	Kinds []WorkloadKindDTO `json:"kinds"`
+	// RouterPort is the port of the agent's container router (the default
+	// while none is configured).
+	RouterPort int `json:"router_port"`
 }
 
 // serverWorkloadDTO builds the workload block; nil for a server without the
@@ -238,7 +381,10 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 		return nil, err
 	}
 	online, featuresKnown, hasFeature := s.workloadAgentState(ctx, server, values, settingsOK)
-	return &ServerWorkloadDTO{Kinds: workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature)}, nil
+	return &ServerWorkloadDTO{
+		Kinds:      workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature),
+		RouterPort: server.EffectiveWorkloadRouterPort(),
+	}, nil
 }
 
 // ListWorkloadServers returns the workload-role servers the caller manages on
@@ -267,6 +413,8 @@ func (s *Service) ListWorkloadServers(ctx context.Context, principal auth.Token)
 // caller manages on the workload side. The module guard answers first (like
 // the other module guards); an unknown, role-less or unmanaged server is
 // ErrServerNotFound; an invalid set is one of the routing.ErrWorkload* errors.
+// Enabling docker while the server's effective router port is already used by
+// another port of the server is ErrWorkloadRouterPortInvalid.
 func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id string, kinds []routing.WorkloadKind) (ServerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return ServerDTO{}, err
@@ -275,8 +423,19 @@ func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id
 	if err != nil {
 		return ServerDTO{}, err
 	}
+	normalized, err := routing.NormalizeWorkloadKinds(kinds)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.checkEnabledWorkloadRouterPort(ctx, server, normalized); err != nil {
+		return ServerDTO{}, err
+	}
 	if err := s.routes.ReplaceWorkloadKinds(ctx, server.ID, kinds); err != nil {
 		return ServerDTO{}, err
 	}
+	// The document carries containers only while docker is enabled, and the
+	// router port is open in the access policy only then.
+	s.workloadDocumentChanged(server.ID)
+	s.reconcilePolicyAsync(server.ID)
 	return s.serverDTO(ctx, principal, server)
 }

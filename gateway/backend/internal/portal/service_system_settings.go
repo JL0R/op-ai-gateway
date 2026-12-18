@@ -228,6 +228,36 @@ const (
 	MaxAgentPresenceTimeoutSeconds     = 3600
 )
 
+// workloadContainerIdleTimeoutKey is the idle timeout of a proxied container
+// connection (no bytes in either direction).
+const workloadContainerIdleTimeoutKey = "workload_container_idle_timeout_seconds"
+
+// ErrWorkloadContainerIdleTimeoutInvalid rejects a container idle timeout
+// outside [MinWorkloadContainerIdleTimeoutSeconds,MaxWorkloadContainerIdleTimeoutSeconds].
+var ErrWorkloadContainerIdleTimeoutInvalid = errors.New("system.workload_container_idle_timeout_invalid")
+
+// DefaultWorkloadContainerIdleTimeoutSeconds is how long a proxied container
+// connection (an HTTP response after its headers, or a WebSocket session) may
+// go without a byte in either direction before the gateway closes it, used
+// when the setting is unset or invalid. min/max bound writes and clamp reads.
+const (
+	DefaultWorkloadContainerIdleTimeoutSeconds = 1800
+	MinWorkloadContainerIdleTimeoutSeconds     = 60
+	MaxWorkloadContainerIdleTimeoutSeconds     = 86400
+)
+
+// WorkloadContainerIdleTimeoutSeconds interprets the persisted
+// workload_container_idle_timeout_seconds value: a whole number of seconds
+// within [Min,Max]WorkloadContainerIdleTimeoutSeconds, else the default.
+func WorkloadContainerIdleTimeoutSeconds(values map[string]string) int {
+	if raw, ok := values[workloadContainerIdleTimeoutKey]; ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= MinWorkloadContainerIdleTimeoutSeconds && n <= MaxWorkloadContainerIdleTimeoutSeconds {
+			return n
+		}
+	}
+	return DefaultWorkloadContainerIdleTimeoutSeconds
+}
+
 // DefaultCaptureRetentionDays is the retention window used when the setting is
 // unset or invalid. minCaptureRetentionDays/maxCaptureRetentionDays bound writes.
 const (
@@ -943,6 +973,10 @@ type SystemSettingsDTO struct {
 	// override (0 = follow this) mirrors the health-check-interval pattern.
 	AgentPresenceTimeoutSeconds int `json:"agent_presence_timeout_seconds"`
 
+	// WorkloadContainerIdleTimeoutSeconds is the idle timeout of a proxied
+	// container connection (default 1800, at least 60).
+	WorkloadContainerIdleTimeoutSeconds int `json:"workload_container_idle_timeout_seconds"`
+
 	TOTPMode string `json:"totp_mode"`
 
 	VisionProbeMode string `json:"vision_probe_mode"`
@@ -1159,6 +1193,11 @@ type UpdateSystemSettingsRequest struct {
 	HealthCheckIntervalSeconds *int `json:"health_check_interval_seconds"`
 
 	AgentPresenceTimeoutSeconds *int `json:"agent_presence_timeout_seconds"`
+
+	// WorkloadContainerIdleTimeoutSeconds: nil = keep the stored value; else
+	// [MinWorkloadContainerIdleTimeoutSeconds,MaxWorkloadContainerIdleTimeoutSeconds]
+	// or ErrWorkloadContainerIdleTimeoutInvalid.
+	WorkloadContainerIdleTimeoutSeconds *int `json:"workload_container_idle_timeout_seconds"`
 
 	TOTPMode *string `json:"totp_mode"`
 
@@ -1716,6 +1755,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 
 		AgentPresenceTimeoutSeconds: s.activeAgentPresenceTimeoutSeconds(ctx),
 
+		WorkloadContainerIdleTimeoutSeconds: DefaultWorkloadContainerIdleTimeoutSeconds,
+
 		TOTPMode: s.activeTOTPMode(ctx),
 
 		VisionProbeMode: s.activeVisionProbeMode(ctx),
@@ -1742,6 +1783,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			storageFlags := ParseStorageModuleFlags(values)
 			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
 			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
+			dto.WorkloadContainerIdleTimeoutSeconds = WorkloadContainerIdleTimeoutSeconds(values)
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
 			dto.VendorAccountRoutingMode = VendorAccountRoutingMode(values)
@@ -1929,6 +1971,12 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, ErrAgentPresenceTimeoutInvalid
 		}
 		writes = append(writes, settingWrite{agentPresenceTimeoutKey, strconv.Itoa(*req.AgentPresenceTimeoutSeconds)})
+	}
+	if v := req.WorkloadContainerIdleTimeoutSeconds; v != nil {
+		if *v < MinWorkloadContainerIdleTimeoutSeconds || *v > MaxWorkloadContainerIdleTimeoutSeconds {
+			return SystemSettingsDTO{}, ErrWorkloadContainerIdleTimeoutInvalid
+		}
+		writes = append(writes, settingWrite{workloadContainerIdleTimeoutKey, strconv.Itoa(*v)})
 	}
 	if req.TOTPMode != nil {
 		if !isKnownTOTPMode(strings.TrimSpace(*req.TOTPMode)) {

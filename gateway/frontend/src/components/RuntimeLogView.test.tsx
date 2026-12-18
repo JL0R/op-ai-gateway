@@ -1339,3 +1339,23 @@ describe('fileStatus', () => {
     expect(fileStatus([{ event: 'file_not_permitted' }])).toBe('not_permitted');
   });
 });
+
+describe('RuntimeLogView with a custom subscription', () => {
+  it('feeds the view from the subscribe prop instead of the runtime API', () => {
+    const t = messages.en;
+    let pushBatch: (batch: RuntimeLogBatch) => void = () => {};
+    const stop = vi.fn();
+    const subscribe = vi.fn((onBatch: (batch: RuntimeLogBatch) => void) => {
+      pushBatch = onBatch;
+      return stop;
+    });
+    const view = render(
+      <RuntimeLogView open onClose={() => {}} t={t} title="web" subscribe={subscribe} />,
+    );
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    act(() => pushBatch({ spec_id: 'x', scrollback: true, entries: [{ text: 'hello\n' }] }));
+    expect(screen.getByRole('log')).toHaveTextContent('hello');
+    view.unmount();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+});

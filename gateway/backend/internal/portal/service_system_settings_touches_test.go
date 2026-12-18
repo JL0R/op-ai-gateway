@@ -34,6 +34,7 @@ var nonReconcileFields = []string{
 	"CaptureOverride",
 	"HealthCheckIntervalSeconds",
 	"AgentPresenceTimeoutSeconds",
+	"WorkloadContainerIdleTimeoutSeconds",
 	"TOTPMode",
 	"VisionProbeMode",
 	"RouteAffinitySessionMode",

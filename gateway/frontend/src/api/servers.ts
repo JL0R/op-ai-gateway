@@ -73,8 +73,10 @@ export type PortalServer = {
   // Optional on the type so the suite's server fixtures compile; the real wire
   // DTO always carries it and an absent value is read as ['ai'].
   roles?: ServerRole[];
-  // The kind rows of a workload-role server; absent for any other server.
-  workload?: { kinds: WorkloadKind[] };
+  // The kind rows of a workload-role server and the effective port of its agent's
+  // container router (the default 8790 while none is configured); absent for any
+  // other server. router_port is optional so the suite's fixtures compile.
+  workload?: { kinds: WorkloadKind[]; router_port?: number };
   name: string;
   domain: string;
   // Optional path suffix appended to the server URL (empty = none).

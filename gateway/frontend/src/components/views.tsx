@@ -24,6 +24,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Network,
+  Package,
   ScrollText,
   Server,
   ShieldCheck,
@@ -46,6 +47,8 @@ import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
+import { WorkloadContainersView } from './WorkloadContainersView';
+import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -313,6 +316,24 @@ export const viewRegistry: Record<View, ViewEntry> = {
       />
     ),
   },
+  // Docker containers defined in the portal and run on workload servers. Gated by
+  // the workload module switch like the workload servers.
+  workloadContainers: {
+    id: 'workloadContainers',
+    labelKey: 'workloadContainers',
+    href: '/workload-containers',
+    icon: Package,
+    gate: (ctx) => ctx.workloadEnabled,
+    render: (ctx) => (
+      <WorkloadContainersView
+        t={ctx.t}
+        api={ctx.api}
+        renderLogs={(container, onClose) => (
+          <WorkloadContainerLogs t={ctx.t} api={ctx.api} container={container} onClose={onClose} />
+        )}
+      />
+    ),
+  },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage
   // server), so the area is gated like the other system-admin views: an
@@ -367,6 +388,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         role={ctx.role}
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
         storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
       />
     ),
   },

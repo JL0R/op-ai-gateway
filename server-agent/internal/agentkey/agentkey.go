@@ -19,6 +19,9 @@ const (
 	// PurposeTransferCache derives the key that seals copy secrets in the
 	// transfer-document cache.
 	PurposeTransferCache = "op-ai-gateway/transfer-cache/v1"
+	// PurposeWorkloadCache derives the key that seals the router token, the
+	// container secrets and registry auth in the workload-document cache.
+	PurposeWorkloadCache = "op-ai-gateway/workload-cache/v1"
 
 	keyBytes = 32
 )

@@ -762,6 +762,10 @@ export interface RuntimeLogEntry {
   // The stream the entry belongs to (#430): absent for the process output,
   // otherwise a declared log file's name.
   stream?: string;
+  // Set by the container log source only (never on the wire of a runtime
+  // process): which channel an entry came from, so stderr and the lifecycle
+  // events render distinguishably from stdout.
+  channel?: 'stdout' | 'stderr' | 'event';
 }
 
 // The RESOLVED launch command of ONE generation: what the agent actually

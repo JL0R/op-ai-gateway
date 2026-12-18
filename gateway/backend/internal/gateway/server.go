@@ -305,6 +305,10 @@ type ServerDeps struct {
 	// document: portal.Service.SetTransferDocumentChangedHook, called once by
 	// cmd/gateway with the Server's PushTransferDocument.
 	SetTransferDocumentChangedHook func(func(serverID string))
+	// SetWorkloadDocumentChangedHook is the same conduit for the workload
+	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
+	// once by cmd/gateway with the Server's PushWorkloadDocument.
+	SetWorkloadDocumentChangedHook func(func(serverID string))
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -737,6 +741,10 @@ type Server struct {
 	// (runtime_logs.go); nil-safe. Volatile only -- nothing on that path is
 	// ever persisted.
 	RuntimeLogs *runtimeLogRegistry
+	// WorkloadLogs is the same relay for workload container output, keyed
+	// (server id, container id) (workload_logs.go). gateway.New builds it and
+	// wires its notify hook to AgentStreams.
+	WorkloadLogs *runtimeLogRegistry
 	// onAgentReactivated fires on an inactive->active ServerAgent edge; see
 	// ServerDeps.OnAgentReactivated. nil-safe (unset -> no trigger).
 	onAgentReactivated func(serverID string)
@@ -790,6 +798,13 @@ type Server struct {
 	// per-telemetry-ingest idle-tracker Observe hook does not read system_settings
 	// on every agent report.
 	energyPueDefault settingCache[float64]
+	// workloadCPU turns the agents' cumulative container CPU counters into
+	// per-minute bucket deltas (workload_energy.go); in memory only, and the
+	// zero value is ready, so a Server built directly needs nothing here.
+	workloadCPU workloadCPUAccumulator
+	// workloadEnergyCursor is where the next reconciler pass resumes walking
+	// the unpriced container buckets of the backfill window.
+	workloadEnergyCursor workloadEnergyCursor
 	// Limiter is the principal rate/quota/budget admission gate; see
 	// ServerDeps.Limiter. Nil-safe (Admit/Record on a nil *PrincipalLimiter
 	// always allow/no-op), so a bare &Server{} built without New still works.
@@ -925,11 +940,22 @@ type Server struct {
 	// Both are usable at their zero value.
 	transferPush    runtimeConfigPusher
 	storageProgress storageProgressRegistry
+	// workloadPush runs PushWorkloadDocument, one worker per server.
+	workloadPush runtimeConfigPusher
 
 	// storageListener relays upload chunks to storage listeners; built on
 	// first use (storageListenerClient), or set beforehand by a test.
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
+
+	// containerRouter proxies container URLs to agent workload routers;
+	// built on first use (containerRouterClient), or set by a test.
+	// containerHeaderTimeout and containerRecheckInterval replace the header
+	// budget rule and the 60 s session re-check in tests.
+	containerRouterOnce      sync.Once
+	containerRouter          *storageListenerClient
+	containerHeaderTimeout   func(startupSeconds int) time.Duration
+	containerRecheckInterval time.Duration
 
 	// settingsVolatile mirrors ServerDeps.SettingsVolatile — the volatile flag the
 	// subscription dispatch path passes to vendorauth.SealTokenSet when it reseals
@@ -1131,6 +1157,8 @@ func New(deps ServerDeps) *Server {
 	// registry knows HOW to reach the agent, and neither should have to know
 	// the other's type.
 	runtimeLogs.setNotify(agentStreams.NotifyRuntimeLogWatch)
+	workloadLogs := newRuntimeLogRegistry()
+	workloadLogs.setNotify(agentStreams.NotifyWorkloadLogWatch)
 	benchmarks := deps.Benchmarks
 	if benchmarks == nil {
 		benchmarks = NewBenchmarkRegistry()
@@ -1316,6 +1344,7 @@ func New(deps ServerDeps) *Server {
 		AgentFeatures:               agentFeatures,
 		RuntimeStatus:               runtimeStatus,
 		RuntimeLogs:                 runtimeLogs,
+		WorkloadLogs:                workloadLogs,
 		onAgentReactivated:          deps.OnAgentReactivated,
 		triggerCertReconcile:        deps.TriggerCertReconcile,
 		Benchmarks:                  benchmarks,
@@ -1714,6 +1743,12 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// NetBird mesh when netbird_only is on.
 		writeJSON(handler, http.StatusForbidden, apierror.Response("netbird.only",
 			"agent endpoint is restricted to the NetBird network", ""))
+	case public && strings.HasPrefix(r.URL.Path, containerPathPrefix):
+		// The container URL's remainder is forwarded verbatim ("//", "." and
+		// ".." included; the slug is validated, so nothing escapes
+		// /containers/<slug>), so ServeMux's path cleaning is bypassed.
+		r.Pattern = containerPathPrefix
+		s.handleContainerProxy(handler, r)
 	default:
 		mux.ServeHTTP(handler, r)
 	}
@@ -1900,8 +1935,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
+	// Public requests reach the container proxy straight from serveWith,
+	// before ServeMux would clean (301) a path with "//", "." or "..".
+	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
+	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)
+	s.mux.HandleFunc(pathPortalWorkloadContainers+"/", s.handlePortalWorkloadContainerItem)
 	s.mux.HandleFunc("/api/portal/storage-servers/", s.handlePortalStorageServerItem)
 	s.mux.HandleFunc("/api/portal/mirror/", s.handlePortalMirror)
 	s.mux.HandleFunc("/api/portal/storage-jobs/", s.handlePortalStorageJobItem)
@@ -2026,6 +2066,7 @@ func (s *Server) routes() {
 		{"/api/agent/v1/runtime-report", s.handleAgentRuntimeReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfers", s.handleAgentTransfers, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfer-report", s.handleAgentTransferReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		{"/api/agent/v1/workload-config", s.handleAgentWorkloadConfig, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 	}
 	for _, rt := range agentRoutes {
 		s.mux.HandleFunc(rt.path, s.gatedAgentRoute(rt.handler, rt.gate, rt.message))

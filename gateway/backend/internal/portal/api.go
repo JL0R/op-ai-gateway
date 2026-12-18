@@ -33,6 +33,10 @@ type API interface {
 	AgentProxyRoutes(context.Context, string) (AgentProxyRoutesDTO, error)
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
 	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
+	AgentWorkloadDocument(context.Context, string) (AgentWorkloadDocumentDTO, error)
+	ReconcileWorkloadRouterPolicy(string)
+	SetServerWorkloadRouterPort(context.Context, auth.Token, string, int) (ServerDTO, error)
+	RotateServerWorkloadRouterToken(context.Context, auth.Token, string) error
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
@@ -310,6 +314,8 @@ type API interface {
 	SetResourceGroupProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	SetResourceGroupServers(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
 	SetResourceGroupVendorAccounts(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
+	SetResourceGroupContainers(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
+	ResourceGroupContainerCandidates(context.Context, auth.Token, string) ([]WorkloadContainerDTO, error)
 	SetServerAdminGroups(context.Context, auth.Token, string, []string) (ServerDTO, error)
 	SetServerCertificateOverride(context.Context, auth.Token, string, string) (ServerDTO, error)
 	SetServerEnergyConfig(context.Context, auth.Token, string, float64, float64, float64, float64, string) (ServerDTO, error)
@@ -322,6 +328,17 @@ type API interface {
 	SetUserPreference(context.Context, string, string, json.RawMessage) error
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
+	ListWorkloadContainers(context.Context, auth.Token) ([]WorkloadContainerDTO, error)
+	CreateWorkloadContainer(context.Context, auth.Token, WorkloadContainerRequest) (WorkloadContainerDTO, error)
+	UpdateWorkloadContainer(context.Context, auth.Token, string, WorkloadContainerRequest) (WorkloadContainerDTO, error)
+	DeleteWorkloadContainer(context.Context, auth.Token, string) error
+	SetWorkloadContainerSecrets(context.Context, auth.Token, string, map[string]string, []string) (WorkloadContainerDTO, error)
+	SetWorkloadContainerAdminState(context.Context, auth.Token, string, string) (WorkloadContainerDTO, error)
+	SetWorkloadContainerResourceGroups(context.Context, auth.Token, string, []string) (WorkloadContainerDTO, error)
+	ContainerAccess(context.Context, auth.Token, string) (routing.WorkloadContainer, error)
+	ContainerRoute(context.Context, routing.WorkloadContainer) (ContainerRouterTarget, error)
+	AuthorizeWorkloadContainer(context.Context, auth.Token, string) (routing.WorkloadContainer, error)
+	WorkloadContainerEnergy(context.Context, auth.Token, string, int) (WorkloadContainerEnergyDTO, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
 	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)

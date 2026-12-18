@@ -35,6 +35,7 @@ import (
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/workload"
 	goruntime "runtime"
 	"slices"
@@ -607,6 +608,16 @@ func main() {
 		deps.Transfers = transfer.NewDriver(transferSrc, gate, consumers...)
 	}
 
+	// The workload document client and the container runtime it drives exist
+	// only with the Docker opt-in. Close leaves the containers running: the
+	// next agent adopts them.
+	if cfg.WorkloadAllowDocker {
+		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS)
+		defer workloadRuntime.Close()
+		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
+	}
+
 	a := agent.NewFromDeps(cfg, deps)
 	agentRef.Store(a)
 
@@ -977,6 +988,11 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"workload_allow_docker", cfg.WorkloadAllowDocker,
 		"workload_allow_qemu", cfg.WorkloadAllowQEMU,
 		"workload_docker_socket_set", cfg.WorkloadDockerSocket != "",
+		"workload_docker_allowed_images_count", len(cfg.WorkloadDockerAllowedImages),
+		"workload_docker_allow_gateway_images", cfg.WorkloadDockerAllowGatewayImages,
+		"workload_docker_max_containers", cfg.WorkloadDockerMaxContainers,
+		"workload_router_bind_set", cfg.WorkloadRouterBind != "",
+		"workload_docker_memory_reserve_mb", cfg.WorkloadDockerMemoryReserveMB,
 		"vram_headroom_mb", cfg.VRAMHeadroomMB,
 		"host_ram_reserve_mb", cfg.HostRAMReserveMB,
 		"wsl_ram_reserve_mb", cfg.WSLRAMReserveMB,

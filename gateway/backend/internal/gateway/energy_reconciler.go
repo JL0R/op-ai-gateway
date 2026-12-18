@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
@@ -78,17 +79,24 @@ func (s *Server) StartEnergyReconciler(ctx context.Context, interval time.Durati
 // event: a lookup/store error on ONE event is Debug-logged and that event is
 // skipped (left unpriced, retried on the reconciler's next pass) -- it never
 // aborts the rest of the batch.
+//
+// Before the events, the same pass prices the per-minute container CPU
+// buckets (reconcileWorkloadEnergy), which need only the routing store.
 func (s *Server) reconcileEnergyOnce(ctx context.Context, now time.Time) {
-	if s.Usage == nil || s.Routes == nil {
+	if s.Routes == nil {
 		return
 	}
-	settle := s.energySettleDelay
-	if settle <= 0 {
-		settle = defaultEnergySettleDelay
-	}
+	settle := s.energySettle()
 	backfill := s.energyBackfillWindow
 	if backfill <= 0 {
 		backfill = defaultEnergyBackfillWindow
+	}
+	// The container buckets are priced first, with the same settle delay and
+	// backfill window (workload_energy.go), so their energy is known before
+	// the AI events on the same hosts are priced.
+	s.reconcileWorkloadEnergy(ctx, now, settle, backfill)
+	if s.Usage == nil {
+		return
 	}
 	notAfter := now.Add(-settle)
 	notBefore := now.Add(-backfill)
@@ -119,6 +127,20 @@ func (s *Server) reconcileEnergyOnce(ctx context.Context, now time.Time) {
 	}
 }
 
+// energySettle is the settle delay: s.energySettleDelay, else
+// defaultEnergySettleDelay.
+func (s *Server) energySettle() time.Duration {
+	if s.energySettleDelay > 0 {
+		return s.energySettleDelay
+	}
+	return defaultEnergySettleDelay
+}
+
+// errContainerEnergyPending is hostEnergyInput's answer while the container
+// energy a host's share must leave out is not known yet: the event stays
+// unpriced and is retried on a later pass (applyContainerEnergy).
+var errContainerEnergyPending = errors.New("container energy pending")
+
 // reconcileEnergyEvent attributes + persists energy for exactly one usage
 // event: the event's own host as before (ComputeEnergy over the inputs
 // hostEnergyInput reads, honoring the engine's contracts), plus, for a
@@ -127,7 +149,8 @@ func (s *Server) reconcileEnergyOnce(ctx context.Context, now time.Time) {
 //
 // Any lookup/store error that is NOT "the referenced row no longer exists" is
 // treated as transient: the event is left unpriced (skipped, no stamp) and is
-// retried on the reconciler's next pass.
+// retried on the reconciler's next pass. So is an event whose head or member
+// host still waits for its containers' energy (errContainerEnergyPending).
 func (s *Server) reconcileEnergyEvent(ctx context.Context, ev usage.Event, now time.Time, sysDefaultPue, sysDefaultWhPerToken float64) {
 	mappingID, mappingCoeff := s.energyMappingCoeff(ctx, ev.RouteID)
 
@@ -149,12 +172,16 @@ func (s *Server) reconcileEnergyEvent(ctx context.Context, ev usage.Event, now t
 		return
 	}
 
-	head, err := s.hostEnergyInput(ctx, ev, server, sysDefaultPue)
+	head, err := s.hostEnergyInput(ctx, ev, server, sysDefaultPue, now)
+	if errors.Is(err, errContainerEnergyPending) {
+		slog.Debug("energy reconcile: waiting for container energy", "event_id", ev.ID, "server_id", ev.Host)
+		return
+	}
 	if err != nil {
 		slog.Debug("energy reconcile: host input lookup failed", "event_id", ev.ID, "server_id", ev.Host, "err", err)
 		return
 	}
-	res := ComputeEnergy(ev, head.samples, head.siblings, head.cfg, head.idleW, mappingCoeff, sysDefaultWhPerToken)
+	res := computeEnergy(ev, head, mappingCoeff, sysDefaultWhPerToken)
 
 	// A llama.cpp RPC cluster request lists the members its head held when
 	// it completed; each of their hosts adds its own part.
@@ -163,7 +190,7 @@ func (s *Server) reconcileEnergyEvent(ctx context.Context, ev usage.Event, now t
 		slog.Debug("energy reconcile: event hosts lookup failed", "event_id", ev.ID, "err", err)
 		return
 	}
-	parts, res, ok := s.clusterEnergyParts(ctx, ev, hosts, res, sysDefaultPue)
+	parts, res, ok := s.clusterEnergyParts(ctx, ev, hosts, res, sysDefaultPue, now)
 	if !ok {
 		return
 	}
@@ -261,6 +288,10 @@ type hostEnergyInput struct {
 	idleW    float64
 	samples  []routing.TelemetrySample
 	siblings []usage.Event
+	// containers is what the host's containers left of the inputs above
+	// (applyContainerEnergy); nil when no priced container bucket is near the
+	// window, and the inputs are then priced exactly as read.
+	containers *containerAdjustment
 }
 
 // hostEnergyInput reads server's inputs for pricing its share of ev. It
@@ -278,20 +309,20 @@ type hostEnergyInput struct {
 //  3. The effective idle wattage is resolved here -- the server's own
 //     IdleWatts override wins, else the emergent per-server rolling-minimum
 //     from s.EnergyIdle.
-func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server routing.AIServer, sysDefaultPue float64) (hostEnergyInput, error) {
-	in := hostEnergyInput{
-		cfg: ServerEnergyConfig{
-			EstimatedWatts: server.EstimatedWatts,
-			Pue:            effectivePue(ServerEnergyConfig{Pue: server.Pue}, sysDefaultPue),
-		},
-		idleW: server.IdleWatts,
-	}
-	if in.idleW <= 0 {
-		in.idleW = s.EnergyIdle.Idle(server.ID)
-	}
+//
+// The host's containers' priced energy in the window is then left out
+// (applyContainerEnergy), or errContainerEnergyPending says it is not known
+// yet. The containers' minute horizon is checked before any read, so an event
+// waiting for it costs no store round-trip per pass.
+func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server routing.AIServer, sysDefaultPue float64, now time.Time) (hostEnergyInput, error) {
+	var in hostEnergyInput
+	in.cfg, in.idleW = s.serverEnergyBasis(server, sysDefaultPue)
 
 	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
 	end := ev.CreatedAt
+	if s.containerHorizonPending(server.ID, start, end, now) {
+		return hostEnergyInput{}, errContainerEnergyPending
+	}
 
 	// Telemetry samples are only useful when Tier 1 could possibly apply
 	// (end > start); the engine itself gates Tier 1 on the same condition,
@@ -316,13 +347,131 @@ func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server rou
 		}
 		in.siblings = append(in.siblings, sib)
 	}
+	if err := s.applyContainerEnergy(ctx, &in, server, start, end, sysDefaultPue); err != nil {
+		return hostEnergyInput{}, err
+	}
 	return in, nil
+}
+
+// containerHorizonPending reports whether an event on serverID with the
+// window [start, end) must wait for its containers' last minute to reach the
+// store: the host has container activity (workloadCPUAccumulator.active) and
+// now is before the window's end rounded up to the minute plus settle plus
+// one minute. A bucket is written once its minute ended settle ago and priced
+// in the same or the next pass; the extra minute also covers the bucket of
+// the next minute an edge sample up to maxSampleGap after end falls into. The
+// check is in memory: buckets are made only from the accumulator's state, so
+// a host it holds nothing for cannot gain a bucket for a past minute, and a
+// host without containers keeps its old timing exactly. A window that is no
+// real span never waits (every tier attributes 0 Wh to it or prices it per
+// token).
+func (s *Server) containerHorizonPending(serverID string, start, end, now time.Time) bool {
+	if !end.After(start) || !s.workloadCPU.active(serverID) {
+		return false
+	}
+	horizon := end.Truncate(time.Minute)
+	if horizon.Before(end) {
+		horizon = horizon.Add(time.Minute)
+	}
+	return now.Before(horizon.Add(s.energySettle() + time.Minute))
+}
+
+// applyContainerEnergy keeps a host's AI share and its containers' energy
+// disjoint. It reads the host's container buckets from the minute of
+// start − maxSampleGap up to end + maxSampleGap -- every minute a sample the
+// engine reads for the window falls into -- and sets in.containers
+// (newContainerAdjustment): the samples lowered per minute, the
+// EstimatedWatts and the idle draw lowered by the priced buckets' time-weighted
+// share of the window. Tier 1 and Tier 2 then attribute only what the
+// containers did not use; Tier 3 is per token and untouched. A host without
+// priced buckets there keeps in exactly as it was read (containers nil).
+//
+// The bucket read runs on every host, not only on one the accumulator holds
+// state for: after a gateway restart the accumulator is empty while buckets
+// written before it still lie in the backfill window.
+//
+// It answers errContainerEnergyPending, so the event waits, while one of
+// those buckets is not priced yet but will be (containerBucketsPriceable).
+// One nothing can price is not waited for (it would hold the event for the
+// whole backfill window) and subtracts nothing, like a bucket stamped
+// unpriced.
+func (s *Server) applyContainerEnergy(ctx context.Context, in *hostEnergyInput, server routing.AIServer, start, end time.Time, sysDefaultPue float64) error {
+	if !end.After(start) {
+		return nil // no window: every tier attributes 0 Wh or prices per token
+	}
+	buckets, err := s.Routes.WorkloadEnergyBuckets(ctx, server.ID, start.Add(-maxSampleGap).Truncate(time.Minute), end.Add(maxSampleGap))
+	if err != nil {
+		return err
+	}
+	if len(buckets) == 0 {
+		return nil
+	}
+	pending, err := s.containerBucketsPriceable(ctx, server.ID, buckets, in.cfg, in.idleW, sysDefaultPue)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errContainerEnergyPending
+	}
+	in.containers = newContainerAdjustment(in.samples, buckets, in.cfg, in.idleW, start, end)
+	return nil
+}
+
+// containerBucketsPriceable reports whether any of buckets is not priced yet
+// (empty source) while the bucket pricer can price it: the server has an
+// EstimatedWatts, or telemetry covers the bucket's minute as
+// priceWorkloadEnergyBucket requires. Telemetry is read only when an
+// unpriced bucket remains to be judged.
+func (s *Server) containerBucketsPriceable(ctx context.Context, serverID string, buckets []routing.WorkloadEnergyBucket, cfg ServerEnergyConfig, idleW, sysDefaultPue float64) (bool, error) {
+	var unpriced []routing.WorkloadEnergyBucket
+	for _, b := range buckets {
+		if b.EnergySource == "" {
+			unpriced = append(unpriced, b)
+		}
+	}
+	if len(unpriced) == 0 {
+		return false, nil
+	}
+	if v := cfg.EstimatedWatts; v > 0 && !math.IsInf(v, 0) {
+		return true, nil
+	}
+	from, to := unpriced[0].BucketStart, unpriced[0].BucketStart
+	for _, b := range unpriced {
+		from, to = minTime(from, b.BucketStart), maxTime(to, b.BucketStart)
+	}
+	samples, err := s.Routes.TelemetrySamples(ctx, serverID, from.Add(-maxSampleGap), to.Add(time.Minute+maxSampleGap), 0)
+	if err != nil {
+		return false, err
+	}
+	for _, b := range unpriced {
+		if _, _, source := priceWorkloadEnergyBucket(b, samples, cfg, idleW, sysDefaultPue); source != routing.WorkloadEnergyUnpriced {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// serverEnergyBasis is server's energy configuration with the system PUE
+// default folded into Pue (engine contract 2 on hostEnergyInput), and its
+// effective idle draw: the operator's IdleWatts, else the emergent rolling
+// minimum from s.EnergyIdle (contract 3).
+func (s *Server) serverEnergyBasis(server routing.AIServer, sysDefaultPue float64) (ServerEnergyConfig, float64) {
+	cfg := ServerEnergyConfig{
+		EstimatedWatts: server.EstimatedWatts,
+		Pue:            effectivePue(ServerEnergyConfig{Pue: server.Pue}, sysDefaultPue),
+	}
+	idleW := server.IdleWatts
+	if idleW <= 0 {
+		idleW = s.EnergyIdle.Idle(server.ID)
+	}
+	return cfg, idleW
 }
 
 // clusterEnergyParts splits a cluster request's energy into per-host parts.
 // head is the head host's result, computed as for any request. An event
 // listing no host besides its own gets no parts and keeps head. ok is false
-// when a lookup failed: the event is left unpriced and retried.
+// when a lookup failed or a member host still waits for its containers'
+// energy: the event is left unpriced and retried.
 //
 // Otherwise each member host's part is its own Tier 1 or Tier 2 share of the
 // request (ComputeEnergyPart); a member with neither is a 0 Wh part marked
@@ -331,7 +480,7 @@ func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server rou
 // priced by Tier 3 (or unpriceable) gets no parts: a per-token figure is
 // calibrated from whole-cluster energy and already prices every host, so
 // adding member parts to it would count them twice.
-func (s *Server) clusterEnergyParts(ctx context.Context, ev usage.Event, hosts []usage.EventHost, head EnergyResult, sysDefaultPue float64) (parts []usage.EnergyPart, total EnergyResult, ok bool) {
+func (s *Server) clusterEnergyParts(ctx context.Context, ev usage.Event, hosts []usage.EventHost, head EnergyResult, sysDefaultPue float64, now time.Time) (parts []usage.EnergyPart, total EnergyResult, ok bool) {
 	members := make([]string, 0, len(hosts))
 	for _, h := range hosts {
 		if h.ServerID != ev.Host {
@@ -347,7 +496,11 @@ func (s *Server) clusterEnergyParts(ctx context.Context, ev usage.Event, hosts [
 	})
 	total = head
 	for _, member := range members {
-		part, err := s.memberEnergyPart(ctx, ev, member, sysDefaultPue)
+		part, err := s.memberEnergyPart(ctx, ev, member, sysDefaultPue, now)
+		if errors.Is(err, errContainerEnergyPending) {
+			slog.Debug("energy reconcile: waiting for a member's container energy", "event_id", ev.ID, "server_id", member)
+			return nil, EnergyResult{}, false
+		}
 		if err != nil {
 			slog.Debug("energy reconcile: member part lookup failed", "event_id", ev.ID, "server_id", member, "err", err)
 			return nil, EnergyResult{}, false
@@ -366,7 +519,7 @@ func (s *Server) clusterEnergyParts(ctx context.Context, ev usage.Event, hosts [
 // memberEnergyPart prices member's share of ev. A member server that no
 // longer exists can never report again, so it is unpriced rather than
 // retried.
-func (s *Server) memberEnergyPart(ctx context.Context, ev usage.Event, member string, sysDefaultPue float64) (EnergyResult, error) {
+func (s *Server) memberEnergyPart(ctx context.Context, ev usage.Event, member string, sysDefaultPue float64, now time.Time) (EnergyResult, error) {
 	server, err := s.Routes.AIServerByID(ctx, member)
 	if errors.Is(err, store.ErrNotFound) {
 		return EnergyResult{Source: energySourceMemberUnpriced}, nil
@@ -374,11 +527,11 @@ func (s *Server) memberEnergyPart(ctx context.Context, ev usage.Event, member st
 	if err != nil {
 		return EnergyResult{}, err
 	}
-	in, err := s.hostEnergyInput(ctx, ev, server, sysDefaultPue)
+	in, err := s.hostEnergyInput(ctx, ev, server, sysDefaultPue, now)
 	if err != nil {
 		return EnergyResult{}, err
 	}
-	if res, ok := ComputeEnergyPart(ev, in.samples, in.siblings, in.cfg, in.idleW); ok {
+	if res, ok := energyTiers12(ev, in.samples, in.siblings, in.cfg, in.idleW, in.containers); ok {
 		return res, nil
 	}
 	return EnergyResult{Source: energySourceMemberUnpriced}, nil

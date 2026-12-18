@@ -42,6 +42,9 @@ export type ResourceGroup = {
   // servers is the resource group's member AI-servers (id+name). Always a
   // non-nil slice ([] = no members yet).
   servers: ResourceGroupServerRef[];
+  // container_ids is the ids of the workload containers linked into the group
+  // (portal.ResourceGroupDTO.ContainerIDs). Always a non-nil slice.
+  container_ids: string[];
   // vendor_accounts is the resource group's linked shared vendor accounts
   // (id+name, credential-free). Always a non-nil slice. EVERY stored link is
   // listed -- one the manager may not operate and one whose account is no longer
@@ -175,6 +178,19 @@ export function resourceGroupsApi(fetcher: Fetcher) {
         {
           method: 'PUT',
           body: { server_ids: serverIds },
+        },
+      ),
+    // Workload containers linked into a resource group (manager side; the
+    // container-side twin is setWorkloadContainerResourceGroups). Replaces the
+    // set; adding needs the workload right on the container's server, dropping
+    // only the group right.
+    setResourceGroupContainers: (id: string, containerIds: string[]) =>
+      request<ResourceGroup>(
+        fetcher,
+        `/api/portal/resource-groups/${encodeURIComponent(id)}/containers`,
+        {
+          method: 'PUT',
+          body: { container_ids: containerIds },
         },
       ),
     // Shared vendor accounts ("Anbieter", #183, spec 2026-10-15 section 9): the
