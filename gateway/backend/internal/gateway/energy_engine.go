@@ -257,16 +257,13 @@ func siblingWindow(ev usage.Event) (time.Time, time.Time) {
 // mapping's own Wh/output-token coefficient (<=0 = unset, falls back to
 // sysDefaultWhPerToken).
 func ComputeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
-	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
-	end := ev.CreatedAt
-	pue := effectivePue(cfg, 0)
+	return computeEnergy(ev, samples, siblings, cfg, idleW, nil, mappingCoeff, sysDefaultWhPerToken)
+}
 
-	if end.After(start) {
-		if res, ok := measuredEnergy(start, end, samples, siblings, pue, idleW); ok {
-			return res
-		}
-	}
-	if res, ok := estimatedPart(start, end, siblings, cfg, pue, idleW); ok {
+// computeEnergy is ComputeEnergy with the host's containers left out (adj,
+// nil for a host without priced container buckets: ComputeEnergy itself).
+func computeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64, adj *containerAdjustment, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
+	if res, ok := energyTiers12(ev, samples, siblings, cfg, idleW, adj); ok {
 		return res
 	}
 	return modeledEnergy(ev, mappingCoeff, sysDefaultWhPerToken)
@@ -281,36 +278,53 @@ func ComputeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings [
 // a whole request, not one host's share of it. ok is false when neither tier
 // applies; the caller decides what that host's missing share means.
 func ComputeEnergyPart(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64) (EnergyResult, bool) {
+	return energyTiers12(ev, samples, siblings, cfg, idleW, nil)
+}
+
+// energyTiers12 applies Tier 1, else Tier 2, as ComputeEnergy and
+// ComputeEnergyPart do; ok is false when neither applies. Which tier applies
+// is judged on the host's raw inputs (samples, cfg.EstimatedWatts). adj, when
+// not nil, carries what the host's containers left of them
+// (containerAdjustment): the chosen tier then attributes from the lowered
+// samples, EstimatedWatts and idle draw, so a host the containers used up
+// entirely prices 0 Wh in the tier its inputs support rather than falling to
+// a lower one. Tier 2 multiplies the configured draw by the PUE as Tier 1
+// multiplies a measured reading -- the facility's overhead does not depend on
+// whether the server's own draw was measured or configured.
+func energyTiers12(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64, adj *containerAdjustment) (EnergyResult, bool) {
 	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
 	end := ev.CreatedAt
 	pue := effectivePue(cfg, 0)
+	var priced []routing.TelemetrySample
+	estimatedW, pricedIdleW := cfg.EstimatedWatts, idleW
+	if adj != nil {
+		priced, estimatedW, pricedIdleW = adj.samples, adj.estimatedWatts, adj.idleW
+	}
 	if end.After(start) {
-		if res, ok := measuredEnergy(start, end, samples, siblings, pue, idleW); ok {
+		if res, ok := measuredEnergyOver(start, end, samples, priced, siblings, pue, pricedIdleW); ok {
 			return res, true
 		}
 	}
-	return estimatedPart(start, end, siblings, cfg, pue, idleW)
-}
-
-// estimatedPart applies Tier 2 when cfg has an EstimatedWatts: the configured
-// draw times the PUE, as Tier 1 multiplies a measured reading -- the
-// facility's overhead does not depend on whether the server's own draw was
-// measured or configured.
-func estimatedPart(start, end time.Time, siblings []usage.Event, cfg ServerEnergyConfig, pue, idleW float64) (EnergyResult, bool) {
 	if cfg.EstimatedWatts <= 0 {
 		return EnergyResult{}, false
 	}
-	return estimatedEnergy(start, end, siblings, cfg.EstimatedWatts*pue, idleW), true
+	return estimatedEnergy(start, end, siblings, estimatedW*pue, pricedIdleW), true
 }
 
-// measuredEnergy attempts Tier 1: it sorts a copy of samples, checks that
-// they give gapless coverage of [start,end] with at least one positive
+// measuredEnergyOver attempts Tier 1: it sorts a copy of samples, checks
+// that they give gapless coverage of [start,end] with at least one positive
 // power reading in range, and — only if so — integrates power/concurrency
 // over the window. ok is false whenever Tier 1 does not apply (no samples, a
 // coverage gap wider than maxSampleGap, or every in-range reading is 0),
 // in which case res is the zero value and the caller falls through to
 // Tier 2/3.
-func measuredEnergy(start, end time.Time, samples []routing.TelemetrySample, siblings []usage.Event, pue, idleW float64) (EnergyResult, bool) {
+//
+// Which samples decide and which are integrated can differ: priced, when not
+// nil, holds copies of samples with the same timestamps and lowered power
+// (subtractContainerPower), and is integrated instead of samples, while the
+// decision stays on samples. A window whose priced power is all 0 is then
+// still Tier 1, at 0 Wh.
+func measuredEnergyOver(start, end time.Time, samples, priced []routing.TelemetrySample, siblings []usage.Event, pue, idleW float64) (EnergyResult, bool) {
 	if len(samples) == 0 {
 		return EnergyResult{}, false
 	}
@@ -334,6 +348,11 @@ func measuredEnergy(start, end time.Time, samples []routing.TelemetrySample, sib
 	}
 	if !anyPositive {
 		return EnergyResult{}, false
+	}
+	if priced != nil {
+		lowered := append([]routing.TelemetrySample(nil), priced...)
+		sort.Slice(lowered, func(i, j int) bool { return lowered[i].ReportedAt.Before(lowered[j].ReportedAt) })
+		steps = buildPowerSteps(start, end, lowered, pue)
 	}
 
 	cc := concurrencyBreakpoints(start, end, siblings)
@@ -541,100 +560,4 @@ func cleanNonNeg(v float64) float64 {
 		return 0
 	}
 	return v
-}
-
-// containerBucketPriced reports whether a container bucket carries a price
-// the AI side subtracts: measured or estimated. A bucket stamped unpriced, or
-// not priced yet, subtracts nothing.
-func containerBucketPriced(b routing.WorkloadEnergyBucket) bool {
-	return b.EnergySource == routing.WorkloadEnergyMeasured || b.EnergySource == routing.WorkloadEnergyEstimated
-}
-
-// containerWattsByMinute is the containers' average raw power (before the
-// PUE) per UTC minute (keyed by the minute's Unix seconds), from the priced
-// buckets: EnergyWh × 60 / pue, summed over the minute's containers. nil when
-// no bucket is priced.
-func containerWattsByMinute(buckets []routing.WorkloadEnergyBucket, pue float64) map[int64]float64 {
-	if !(pue > 0) || math.IsInf(pue, 0) {
-		pue = 1
-	}
-	var out map[int64]float64
-	for _, b := range buckets {
-		if !containerBucketPriced(b) {
-			continue
-		}
-		w := cleanNonNeg(b.EnergyWh * 60 / pue)
-		if w == 0 {
-			continue
-		}
-		if out == nil {
-			out = map[int64]float64{}
-		}
-		out[b.BucketStart.Truncate(time.Minute).Unix()] += w
-	}
-	return out
-}
-
-// subtractContainerPower lowers each sample's power by the containers'
-// average raw watts in that sample's UTC minute (containerWattsByMinute, with
-// pue the effective PUE the buckets were priced with), so the AI engine
-// attributes only what the containers did not use: SystemPowerW when the
-// sample has a reading (the measured whole-server source, serverPowerW) and
-// CPUPowerW, each floored at 0. GPU readings are left as they are: a
-// container's share is CPU time. The lowered samples are copies with their
-// own pointers; the input is never modified. Without a priced bucket the input
-// is returned as it is (identity).
-func subtractContainerPower(samples []routing.TelemetrySample, buckets []routing.WorkloadEnergyBucket, pue float64) []routing.TelemetrySample {
-	watts := containerWattsByMinute(buckets, pue)
-	if len(watts) == 0 {
-		return samples
-	}
-	out := make([]routing.TelemetrySample, len(samples))
-	for i, smp := range samples {
-		out[i] = smp
-		w := watts[smp.ReportedAt.Truncate(time.Minute).Unix()]
-		if w == 0 {
-			continue
-		}
-		if smp.SystemPowerW != nil {
-			if v := *smp.SystemPowerW; v > 0 && !math.IsInf(v, 0) {
-				lowered := math.Max(0, v-w)
-				out[i].SystemPowerW = &lowered
-			}
-		}
-		if smp.CPUPowerW != nil {
-			lowered := math.Max(0, sanitizeWatts(*smp.CPUPowerW)-w)
-			out[i].CPUPowerW = &lowered
-		}
-	}
-	return out
-}
-
-// subtractContainerEstimate is Tier 2's form of subtractContainerPower: it
-// lowers a server's configured EstimatedWatts by the containers' estimated
-// share of it, time-weighted over the event's window [start, end). In each
-// UTC minute the containers draw the sum of their priced buckets' shares
-// (workloadEnergyShare, at most the whole server) times estimatedW -- what an
-// estimated bucket is priced from, before the PUE. The result is floored at
-// 0. Without a priced bucket overlapping the window, or with no real window,
-// estimatedW is returned as it is (identity).
-func subtractContainerEstimate(estimatedW float64, buckets []routing.WorkloadEnergyBucket, start, end time.Time) float64 {
-	if !(estimatedW > 0) || math.IsInf(estimatedW, 0) || !end.After(start) {
-		return estimatedW
-	}
-	shares := map[int64]float64{}
-	for _, b := range buckets {
-		if containerBucketPriced(b) {
-			shares[b.BucketStart.Truncate(time.Minute).Unix()] += workloadEnergyShare(b)
-		}
-	}
-	var wattSeconds float64
-	for minute, share := range shares {
-		from := time.Unix(minute, 0)
-		wattSeconds += math.Min(1, share) * estimatedW * overlapSeconds(from, from.Add(time.Minute), start, end)
-	}
-	if wattSeconds == 0 {
-		return estimatedW
-	}
-	return math.Max(0, estimatedW-wattSeconds/end.Sub(start).Seconds())
 }

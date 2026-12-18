@@ -561,8 +561,11 @@ type WorkloadContainerEnergyDayDTO struct {
 // buckets (a day without container activity is absent, not zero).
 // Last24hWh sums the buckets of the rolling [now−24h, now), Last30dWh those of
 // [now−30d, now), whatever N is. Costs are Wh / 1000 × the price of the
-// container's current server (its PricePerKwh, else the system default, else
-// 0), read at request time.
+// server the energy was used on (its PricePerKwh, else the system default,
+// else 0), read at request time: each day at the server its buckets name (a
+// container moved to another server costs its earlier days at the earlier
+// server; a day it moved on is costed at one of the two), and the 24 h and
+// 30 d costs are the sums of their days' costs.
 type WorkloadContainerEnergyDTO struct {
 	Days           []WorkloadContainerEnergyDayDTO `json:"days"`
 	Last24hWh      float64                         `json:"last_24h_wh"`
@@ -596,8 +599,20 @@ func (s *Service) WorkloadContainerEnergy(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerEnergyDTO{}, err
 	}
-	price := s.resolveUsagePrice(ctx, c.ServerID, s.systemDefaultPricePerKwh(ctx))
-	cost := func(wh float64) float64 { return wh / 1000 * price }
+	sysDefault := s.systemDefaultPricePerKwh(ctx)
+	prices := map[string]float64{}
+	cost := func(d routing.WorkloadEnergyBucket) float64 {
+		serverID := d.ServerID
+		if serverID == "" {
+			serverID = c.ServerID
+		}
+		price, ok := prices[serverID]
+		if !ok {
+			price = s.resolveUsagePrice(ctx, serverID, sysDefault)
+			prices[serverID] = price
+		}
+		return d.EnergyWh / 1000 * price
+	}
 	out := WorkloadContainerEnergyDTO{Days: make([]WorkloadContainerEnergyDayDTO, 0, len(daily))}
 	for _, d := range daily {
 		source := d.EnergySource
@@ -606,15 +621,16 @@ func (s *Service) WorkloadContainerEnergy(ctx context.Context, principal auth.To
 		}
 		out.Days = append(out.Days, WorkloadContainerEnergyDayDTO{
 			Date: d.BucketStart.UTC().Format(time.DateOnly), EnergyWh: d.EnergyWh, EnergyMarginalWh: d.EnergyMarginalWh,
-			CostEUR: cost(d.EnergyWh), Source: source,
+			CostEUR: cost(d), Source: source,
 		})
 	}
 	for _, d := range last24h {
 		out.Last24hWh += d.EnergyWh
+		out.Last24hCostEUR += cost(d)
 	}
 	for _, d := range last30d {
 		out.Last30dWh += d.EnergyWh
+		out.Last30dCostEUR += cost(d)
 	}
-	out.Last24hCostEUR, out.Last30dCostEUR = cost(out.Last24hWh), cost(out.Last30dWh)
 	return out, nil
 }

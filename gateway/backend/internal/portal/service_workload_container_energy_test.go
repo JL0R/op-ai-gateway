@@ -18,7 +18,7 @@ import (
 // container only, and the cost from the server's price read at request time.
 func TestContainerEnergySummary(t *testing.T) {
 	f := newAccessFixture(t)
-	wlCM, _, _, wl, _ := addWorkloadFixture(t, f)
+	wlCM, _, _, wl, aiWl := addWorkloadFixture(t, f)
 	s, ctx := f.e.svc, f.e.ctx
 	s.cipher = newTestCipher(t)
 	now := time.Date(2026, 12, 18, 10, 30, 0, 0, time.UTC)
@@ -129,6 +129,47 @@ func TestContainerEnergySummary(t *testing.T) {
 		}
 		if !near(dto.Last30dCostEUR, 15.0/1000*0.2) {
 			t.Fatalf("system default price = %+v", dto)
+		}
+	})
+
+	t.Run("a container that moved costs each day at that day's server", func(t *testing.T) {
+		if err := f.e.routes.UpdateServerEnergyConfig(ctx, wl.ID, 0, 0, 0.5, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.e.routes.UpdateServerEnergyConfig(ctx, aiWl.ID, 0, 0, 2, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		// Ten days ago the container ran on the other server.
+		for _, b := range []routing.WorkloadEnergyBucket{
+			{BucketStart: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), EnergyWh: 10},
+		} {
+			b.ContainerID, b.ServerID, b.CPUSeconds, b.HostBusySeconds = c.ID, aiWl.ID, 1, 2
+			if err := f.e.routes.AddWorkloadEnergyCPU(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.e.routes.PriceWorkloadEnergyBucket(ctx, c.ID, b.BucketStart, b.EnergyWh, 0, routing.WorkloadEnergyMeasured); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dto, err := s.WorkloadContainerEnergy(ctx, wlCM, c.ID, 30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var moved *WorkloadContainerEnergyDayDTO
+		for i := range dto.Days {
+			if dto.Days[i].Date == "2026-12-08" {
+				moved = &dto.Days[i]
+			}
+		}
+		if moved == nil || !near(moved.CostEUR, 10.0/1000*2) {
+			t.Fatalf("moved day = %+v, want 10 Wh at 2/kWh", moved)
+		}
+		// 30 d: 15 Wh on this server (0.5) + 10 Wh on the other (2).
+		if !near(dto.Last30dWh, 25) || !near(dto.Last30dCostEUR, 15.0/1000*0.5+10.0/1000*2) {
+			t.Fatalf("30 d = %v Wh / %v", dto.Last30dWh, dto.Last30dCostEUR)
+		}
+		if !near(dto.Last24hWh, 7) || !near(dto.Last24hCostEUR, 7.0/1000*0.5) {
+			t.Fatalf("24 h = %v Wh / %v", dto.Last24hWh, dto.Last24hCostEUR)
 		}
 	})
 }

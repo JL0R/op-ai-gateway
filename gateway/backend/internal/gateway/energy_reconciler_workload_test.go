@@ -169,9 +169,25 @@ func TestAIEnergyUnchangedWithoutContainers(t *testing.T) {
 	})
 }
 
+// containerMarginalWhInWindow is containerWhInWindow for the marginal energy.
+func (f *energyFixture) containerMarginalWhInWindow(serverID string, start, end time.Time) float64 {
+	f.t.Helper()
+	bs, err := f.routes.WorkloadEnergyBuckets(context.Background(), serverID, start.Truncate(time.Minute), end)
+	if err != nil {
+		f.t.Fatalf("buckets: %v", err)
+	}
+	var wh float64
+	for _, b := range bs {
+		wh += b.EnergyMarginalWh * overlapSeconds(b.BucketStart, b.BucketStart.Add(time.Minute), start, end) / 60
+	}
+	return wh
+}
+
 // The AI events and the containers split the host's energy: over the event's
 // window, the AI energy plus the containers' energy is the host's energy
-// (within 1 %), on every measured basis and on Tier 2.
+// (within 1 %), on every measured basis and on Tier 2 -- and so is the
+// marginal energy: the idle draw is subtracted once, not once by the
+// containers and again in full by the AI side.
 func TestAIEnergySubtractsContainerShare(t *testing.T) {
 	start := wlAIBase.Add(30 * time.Second)
 	end := wlAIBase.Add(90 * time.Second)
@@ -183,16 +199,20 @@ func TestAIEnergySubtractsContainerShare(t *testing.T) {
 		hostW      float64 // raw host watts before the PUE
 		wantSource string
 	}{
-		{"measured on system watts", routing.AIServer{Pue: 1.5, IdleWatts: 50}, func(s *routing.TelemetrySample) {
+		{"measured on system watts, containers on CPU package watts", routing.AIServer{Pue: 1.5, IdleWatts: 50}, func(s *routing.TelemetrySample) {
 			s.SystemPowerW = fptr(200)
 			s.CPUPowerW = fptr(100)
 			s.GPUs = []routing.GPUSample{{PowerW: 60}}
 		}, 200, "measured"},
-		{"measured on GPU plus CPU package watts", routing.AIServer{Pue: 1.2}, func(s *routing.TelemetrySample) {
+		{"measured on system watts throughout", routing.AIServer{Pue: 1.5, IdleWatts: 50}, func(s *routing.TelemetrySample) {
+			s.SystemPowerW = fptr(200)
+			s.GPUs = []routing.GPUSample{{PowerW: 60}}
+		}, 200, "measured"},
+		{"measured on GPU plus CPU package watts", routing.AIServer{Pue: 1.2, IdleWatts: 40}, func(s *routing.TelemetrySample) {
 			s.CPUPowerW = fptr(100)
 			s.GPUs = []routing.GPUSample{{PowerW: 150}}
 		}, 250, "measured"},
-		{"estimated", routing.AIServer{EstimatedWatts: 120, Pue: 1.25}, nil, 120, "estimated"},
+		{"estimated", routing.AIServer{EstimatedWatts: 120, Pue: 1.25, IdleWatts: 30}, nil, 120, "estimated"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -227,8 +247,68 @@ func TestAIEnergySubtractsContainerShare(t *testing.T) {
 			if got.EnergyMarginalWh > got.EnergyWh {
 				t.Fatalf("marginal %v above total %v", got.EnergyMarginalWh, got.EnergyWh)
 			}
+			hostMarginalWh := (tc.hostW*pue - tc.server.IdleWatts) * window / 3600
+			containerMarginalWh := f.containerMarginalWhInWindow("srv_ai", start, end)
+			if sum := got.EnergyMarginalWh + containerMarginalWh; math.Abs(sum-hostMarginalWh) > 0.01*hostMarginalWh {
+				t.Fatalf("AI marginal %v + containers %v = %v, want host marginal %v (±1 %%)", got.EnergyMarginalWh, containerMarginalWh, sum, hostMarginalWh)
+			}
 		})
 	}
+
+	// Containers that used the whole host leave the AI event 0 Wh in the tier
+	// the host's inputs support: never the GPU readings a used-up system
+	// reading would fall back to, never Tier 2 or 3.
+	t.Run("containers using the whole host price 0 Wh in the same tier", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			server     routing.AIServer
+			fill       func(*routing.TelemetrySample)
+			wantSource string
+		}{
+			{"measured", routing.AIServer{EstimatedWatts: 80, IdleWatts: 10}, func(s *routing.TelemetrySample) {
+				s.SystemPowerW = fptr(100)
+				s.GPUs = []routing.GPUSample{{PowerW: 60}}
+			}, "measured"},
+			{"estimated", routing.AIServer{EstimatedWatts: 100, IdleWatts: 10}, nil, "estimated"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newEnergyFixture(t, 0, 0.01) // Tier 3 would price 1 Wh
+				f.createServer("srv_ai", tc.server)
+				if tc.fill != nil {
+					f.hostPower("srv_ai", wlAIBase.Add(-2*time.Second), wlAIBase.Add(62*time.Second), tc.fill)
+				}
+				f.addContainerBucket("srv_ai", "wc_a", wlAIBase, 60, 60) // the whole host's busy time
+				if err := f.usage.Record(usage.Event{ID: "ev1", Host: "srv_ai", CreatedAt: wlAIBase.Add(40 * time.Second), LatencyMS: 30000, OutputTokens: 100, BillingUnit: usage.BillingUnitTokens}); err != nil {
+					t.Fatal(err)
+				}
+				f.srv.reconcileEnergyOnce(context.Background(), wlAIBase.Add(5*time.Minute))
+				got := f.event("ev1")
+				// 0 up to floating-point rounding of the container's watts.
+				if got.EnergySource != tc.wantSource || got.EnergyWh > 1e-9 || got.EnergyMarginalWh > 1e-9 {
+					t.Fatalf("event = %v/%v %q, want ~0 Wh %s", got.EnergyWh, got.EnergyMarginalWh, got.EnergySource, tc.wantSource)
+				}
+			})
+		}
+	})
+
+	// A sample up to maxSampleGap before the window, in the previous minute,
+	// still sets the window's first step: it is lowered by that minute's
+	// containers too.
+	t.Run("edge samples in the neighbouring minute are lowered", func(t *testing.T) {
+		f := newEnergyFixture(t, 0, 0)
+		f.createServer("srv_ai", routing.AIServer{})
+		for at := wlAIBase.Add(-1500 * time.Millisecond); at.Before(wlAIBase.Add(122 * time.Second)); at = at.Add(time.Second) {
+			f.insertSample("srv_ai", routing.TelemetrySample{ReportedAt: at, SystemPowerW: fptr(200), CPUPowerW: fptr(100)})
+		}
+		f.addContainerBucket("srv_ai", "wc_a", wlAIBase, 30, 60)
+		f.addContainerBucket("srv_ai", "wc_a", wlAIBase.Add(time.Minute), 30, 60)
+		if err := f.usage.Record(usage.Event{ID: "ev1", Host: "srv_ai", CreatedAt: wlAIBase.Add(90 * time.Second), LatencyMS: 30000, OutputTokens: 100, BillingUnit: usage.BillingUnitTokens}); err != nil {
+			t.Fatal(err)
+		}
+		f.srv.reconcileEnergyOnce(context.Background(), wlAIBase.Add(5*time.Minute))
+		// (200 − 50) W over 30 s, the first half second from the 12:00:59.5 sample.
+		requireCloseWh(t, "AI energy", f.event("ev1").EnergyWh, 150.0*30/3600)
+	})
 
 	t.Run("container power is lowered per minute, floored at 0, on copies", func(t *testing.T) {
 		samples := []routing.TelemetrySample{
@@ -251,6 +331,13 @@ func TestAIEnergySubtractsContainerShare(t *testing.T) {
 		}
 		if *samples[0].SystemPowerW != 200 || *samples[0].CPUPowerW != 40 || *samples[1].CPUPowerW != 100 {
 			t.Fatalf("input samples modified: %+v", samples)
+		}
+
+		// A whole-server reading used up entirely stays on that basis at 0 W.
+		full := []routing.TelemetrySample{{ReportedAt: wlAIBase, SystemPowerW: fptr(50), CPUPowerW: fptr(20), GPUs: []routing.GPUSample{{PowerW: 25}}}}
+		used := subtractContainerPower(full, buckets[:1], 0.5) // 1 Wh at PUE 0.5 is 120 raw watts
+		if *used[0].SystemPowerW != 0 || serverPowerW(used[0], 1) != 0 || full[0].GPUs[0].PowerW != 25 {
+			t.Fatalf("used-up sample = %+v (server power %v), input GPU %v", used[0], serverPowerW(used[0], 1), full[0].GPUs[0].PowerW)
 		}
 	})
 }
@@ -329,6 +416,8 @@ func TestAIEventWaitsForUnpricedContainerBuckets(t *testing.T) {
 
 	t.Run("waits for the containers' minute horizon", func(t *testing.T) {
 		f := newEnergyFixture(t, 0, 0)
+		counting := &countingTelemetryRoutes{Store: f.routes}
+		f.srv.Routes = counting
 		f.createServer("srv_ai", routing.AIServer{EstimatedWatts: 100})
 		f.createServer("srv_idle", routing.AIServer{EstimatedWatts: 100})
 		// A running container on srv_ai: its next reading can still add CPU
@@ -345,6 +434,9 @@ func TestAIEventWaitsForUnpricedContainerBuckets(t *testing.T) {
 			if got := f.event("ev1"); got.EnergySource != "" {
 				t.Fatalf("priced at %v before the horizon %v: %+v", now, horizon, got)
 			}
+		}
+		if n, b := counting.telemetry.Load(), counting.buckets.Load(); n != 0 || b != 0 {
+			t.Fatalf("a waiting event read telemetry %d and buckets %d times, want none", n, b)
 		}
 		// A server without container activity is priced at once, as before.
 		f.srv.reconcileEnergyEvent(context.Background(), f.event("ev_idle"), end.Add(10*time.Second), 0, 0)

@@ -181,7 +181,7 @@ func (s *Server) reconcileEnergyEvent(ctx context.Context, ev usage.Event, now t
 		slog.Debug("energy reconcile: host input lookup failed", "event_id", ev.ID, "server_id", ev.Host, "err", err)
 		return
 	}
-	res := ComputeEnergy(ev, head.samples, head.siblings, head.cfg, head.idleW, mappingCoeff, sysDefaultWhPerToken)
+	res := computeEnergy(ev, head.samples, head.siblings, head.cfg, head.idleW, head.containers, mappingCoeff, sysDefaultWhPerToken)
 
 	// A llama.cpp RPC cluster request lists the members its head held when
 	// it completed; each of their hosts adds its own part.
@@ -288,6 +288,10 @@ type hostEnergyInput struct {
 	idleW    float64
 	samples  []routing.TelemetrySample
 	siblings []usage.Event
+	// containers is what the host's containers left of the inputs above
+	// (applyContainerEnergy); nil when no priced container bucket is near the
+	// window, and the inputs are then priced exactly as read.
+	containers *containerAdjustment
 }
 
 // hostEnergyInput reads server's inputs for pricing its share of ev. It
@@ -308,13 +312,17 @@ type hostEnergyInput struct {
 //
 // The host's containers' priced energy in the window is then left out
 // (applyContainerEnergy), or errContainerEnergyPending says it is not known
-// yet.
+// yet. The containers' minute horizon is checked before any read, so an event
+// waiting for it costs no store round-trip per pass.
 func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server routing.AIServer, sysDefaultPue float64, now time.Time) (hostEnergyInput, error) {
 	var in hostEnergyInput
 	in.cfg, in.idleW = s.serverEnergyBasis(server, sysDefaultPue)
 
 	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
 	end := ev.CreatedAt
+	if s.containerHorizonPending(server.ID, start, end, now) {
+		return hostEnergyInput{}, errContainerEnergyPending
+	}
 
 	// Telemetry samples are only useful when Tier 1 could possibly apply
 	// (end > start); the engine itself gates Tier 1 on the same condition,
@@ -339,47 +347,59 @@ func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server rou
 		}
 		in.siblings = append(in.siblings, sib)
 	}
-	if err := s.applyContainerEnergy(ctx, &in, server, start, end, sysDefaultPue, now); err != nil {
+	if err := s.applyContainerEnergy(ctx, &in, server, start, end, sysDefaultPue); err != nil {
 		return hostEnergyInput{}, err
 	}
 	return in, nil
 }
 
+// containerHorizonPending reports whether an event on serverID with the
+// window [start, end) must wait for its containers' last minute to reach the
+// store: the host has container activity (workloadCPUAccumulator.active) and
+// now is before the window's end rounded up to the minute plus settle plus
+// one minute. A bucket is written once its minute ended settle ago and priced
+// in the same or the next pass; the extra minute also covers the bucket of
+// the next minute an edge sample up to maxSampleGap after end falls into. The
+// check is in memory: buckets are made only from the accumulator's state, so
+// a host it holds nothing for cannot gain a bucket for a past minute, and a
+// host without containers keeps its old timing exactly. A window that is no
+// real span never waits (every tier attributes 0 Wh to it or prices it per
+// token).
+func (s *Server) containerHorizonPending(serverID string, start, end, now time.Time) bool {
+	if !end.After(start) || !s.workloadCPU.active(serverID) {
+		return false
+	}
+	horizon := end.Truncate(time.Minute)
+	if horizon.Before(end) {
+		horizon = horizon.Add(time.Minute)
+	}
+	return now.Before(horizon.Add(s.energySettle() + time.Minute))
+}
+
 // applyContainerEnergy keeps a host's AI share and its containers' energy
-// disjoint: the containers' priced buckets overlapping the window [start,
-// end) are taken out of the host's samples (subtractContainerPower) and out
-// of its EstimatedWatts (subtractContainerEstimate), so Tier 1 and Tier 2
-// attribute only what the containers did not use. Tier 3 is per token and
-// untouched. A host without such buckets keeps in exactly as it was read.
+// disjoint. It reads the host's container buckets from the minute of
+// start − maxSampleGap up to end + maxSampleGap -- every minute a sample the
+// engine reads for the window falls into -- and sets in.containers
+// (newContainerAdjustment): the samples lowered per minute, the
+// EstimatedWatts and the idle draw lowered by the priced buckets' time-weighted
+// share of the window. Tier 1 and Tier 2 then attribute only what the
+// containers did not use; Tier 3 is per token and untouched. A host without
+// priced buckets there keeps in exactly as it was read (containers nil).
 //
-// It answers errContainerEnergyPending, so the event waits, in two cases:
+// The bucket read runs on every host, not only on one the accumulator holds
+// state for: after a gateway restart the accumulator is empty while buckets
+// written before it still lie in the backfill window.
 //
-//   - The host has container activity (workloadCPUAccumulator.active) and the
-//     window's last minute may not have reached the store: a bucket is
-//     written once its minute ended settle ago and priced in the same or the
-//     next pass, so the event waits until its end rounded up to the minute
-//     plus settle plus one minute. The check is in memory: buckets are made
-//     only from the accumulator's state, so a host it holds nothing for
-//     cannot gain a bucket for a past minute, and a host without containers
-//     keeps its old timing exactly.
-//   - A bucket in the window is not priced yet but will be
-//     (containerBucketsPriceable). One nothing can price is not waited for
-//     (it would hold the event for the whole backfill window) and subtracts
-//     nothing, like a bucket stamped unpriced.
-func (s *Server) applyContainerEnergy(ctx context.Context, in *hostEnergyInput, server routing.AIServer, start, end time.Time, sysDefaultPue float64, now time.Time) error {
+// It answers errContainerEnergyPending, so the event waits, while one of
+// those buckets is not priced yet but will be (containerBucketsPriceable).
+// One nothing can price is not waited for (it would hold the event for the
+// whole backfill window) and subtracts nothing, like a bucket stamped
+// unpriced.
+func (s *Server) applyContainerEnergy(ctx context.Context, in *hostEnergyInput, server routing.AIServer, start, end time.Time, sysDefaultPue float64) error {
 	if !end.After(start) {
 		return nil // no window: every tier attributes 0 Wh or prices per token
 	}
-	if s.workloadCPU.active(server.ID) {
-		horizon := end.Truncate(time.Minute)
-		if horizon.Before(end) {
-			horizon = horizon.Add(time.Minute)
-		}
-		if now.Before(horizon.Add(s.energySettle() + time.Minute)) {
-			return errContainerEnergyPending
-		}
-	}
-	buckets, err := s.Routes.WorkloadEnergyBuckets(ctx, server.ID, start.Truncate(time.Minute), end)
+	buckets, err := s.Routes.WorkloadEnergyBuckets(ctx, server.ID, start.Add(-maxSampleGap).Truncate(time.Minute), end.Add(maxSampleGap))
 	if err != nil {
 		return err
 	}
@@ -393,8 +413,7 @@ func (s *Server) applyContainerEnergy(ctx context.Context, in *hostEnergyInput, 
 	if pending {
 		return errContainerEnergyPending
 	}
-	in.samples = subtractContainerPower(in.samples, buckets, in.cfg.Pue)
-	in.cfg.EstimatedWatts = subtractContainerEstimate(in.cfg.EstimatedWatts, buckets, start, end)
+	in.containers = newContainerAdjustment(in.samples, buckets, in.cfg, in.idleW, start, end)
 	return nil
 }
 
@@ -512,7 +531,7 @@ func (s *Server) memberEnergyPart(ctx context.Context, ev usage.Event, member st
 	if err != nil {
 		return EnergyResult{}, err
 	}
-	if res, ok := ComputeEnergyPart(ev, in.samples, in.siblings, in.cfg, in.idleW); ok {
+	if res, ok := energyTiers12(ev, in.samples, in.siblings, in.cfg, in.idleW, in.containers); ok {
 		return res, nil
 	}
 	return EnergyResult{Source: energySourceMemberUnpriced}, nil
