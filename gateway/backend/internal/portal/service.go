@@ -244,6 +244,7 @@ var (
 	ErrContainerActionInvalid           = errors.New("container.action_invalid")
 	ErrContainerNotFound                = errors.New("container.not_found")
 	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
+	ErrContainerDocumentTooLarge        = errors.New("container.document_too_large")
 
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
@@ -1175,6 +1176,11 @@ type Service struct {
 // unrelated, already-legitimate side effect of enabling the feature.
 func (s *Service) waitPolicySideEffects() { s.netbird.policySideEffectWG.Wait() }
 
+// WaitPolicySideEffects is waitPolicySideEffects for tests in other packages
+// (a t.Cleanup after a request that starts a background policy reconcile, so
+// none outlives the test). Production code never calls it.
+func (s *Service) WaitPolicySideEffects() { s.waitPolicySideEffects() }
+
 // waitNetbirdResolve blocks until any in-flight settings-triggered token-meta
 // resolve (the background goroutine UpdateSystemSettings spawns when a NetBird
 // token is (re)stored — see resolveStoredTokenMeta) has finished. Test-only.
@@ -1300,6 +1306,7 @@ func NewService(deps ServiceDeps) *Service {
 	// Bound after construction so the method value carries the finished Service.
 	svc.cert.issuer = svc.issueCertificate
 	svc.storage.processStart = svc.clock().UTC()
+	svc.workload.processStart = svc.storage.processStart
 	return svc
 }
 

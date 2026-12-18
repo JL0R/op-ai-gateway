@@ -11,18 +11,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrWorkloadRouterPortInvalid is a router port below 1024, above 65535 or
-// already opened by the server's access policy for something else (0 selects
-// the default).
+// (also for the default that 0 selects) already opened by the server's access
+// policy for something else.
 var ErrWorkloadRouterPortInvalid = errors.New("workload router port must be 0 (default) or between 1024 and 65535 and not used by another port of the server")
 
 // AgentWorkloadContainerDTO is one container of the workload document: every
@@ -52,9 +56,9 @@ type AgentWorkloadContainerDTO struct {
 
 // AgentWorkloadDocumentDTO is the desired state of one server's workload
 // containers (GET /api/agent/v1/workload-config and the workload_config
-// frame), plus the router's port and bearer token. RouterToken is empty, and
-// Containers empty, while the server lacks the workload role or docker is not
-// enabled on it.
+// frame), plus the router's port and bearer token. RouterPort is 0 (no
+// router), RouterToken empty and Containers empty while the server lacks the
+// workload role or docker is not enabled on it.
 type AgentWorkloadDocumentDTO struct {
 	ETag        string                      `json:"etag"`
 	RouterPort  int                         `json:"router_port"`
@@ -127,13 +131,19 @@ func (s *Service) workloadFeatureState(serverID string) (known, declared bool) {
 	return s.agentFeatures.Known(serverID), s.agentFeatures.Has(serverID, AgentFeatureWorkloadDocker)
 }
 
+// workloadRouterPolicyStartupGrace bounds how long after this process started
+// an unknown workload_docker declaration keeps a router port the access policy
+// already opens (activeAppPortsKeeping).
+const workloadRouterPolicyStartupGrace = 10 * time.Minute
+
 // workloadRouterPolicyPort is the router port the server's access policy must
 // open: the effective port while the server has the workload role with docker
 // enabled and its agent declares workload_docker. While the declaration is not
 // known in this process (a gateway restart, an unreadable sample) the port is
 // closed: an agent that never declares must not keep it open. It reopens on
 // the first sample that declares workload_docker (ReconcileWorkloadRouterPolicy).
-// 0 = closed.
+// 0 = closed. The one exception is the startup grace of workloadRouterHeldPort,
+// which keeps (never opens) the port across a gateway restart.
 func (s *Service) workloadRouterPolicyPort(ctx context.Context, srv routing.AIServer) (int, error) {
 	if !srv.HasRole(routing.ServerRoleWorkload) {
 		return 0, nil
@@ -148,24 +158,102 @@ func (s *Service) workloadRouterPolicyPort(ctx context.Context, srv routing.AISe
 	return srv.EffectiveWorkloadRouterPort(), nil
 }
 
-// checkWorkloadRouterPort refuses a configured port below 1024 and a port the
-// server's access policy already opens for something else (an application, its
-// HTTPS proxy or the storage listener). 0 selects the default and always passes.
-func (s *Service) checkWorkloadRouterPort(ctx context.Context, srv routing.AIServer, port int) error {
-	if port == 0 {
-		return nil
+// workloadRouterHeldPort is the effective router port a reconcile keeps open
+// although the agent's workload_docker declaration is unknown: within
+// workloadRouterPolicyStartupGrace of this process's start, for a server with
+// the workload role and docker enabled. After a gateway restart every
+// declaration is unknown until the agent's first sample, while the NetBird
+// reconcile loop runs at once; closing the port there only to reopen it on that
+// sample would churn the policy of every workload server. It only keeps: a
+// port the policy does not already open is not opened (activeAppPortsKeeping),
+// and past the grace an agent that never declared loses it. 0 = nothing held.
+func (s *Service) workloadRouterHeldPort(ctx context.Context, srv routing.AIServer) (int, error) {
+	if !srv.HasRole(routing.ServerRoleWorkload) {
+		return 0, nil
 	}
-	if port < 1024 || port > 65535 {
+	if known, _ := s.workloadFeatureState(srv.ID); known {
+		return 0, nil
+	}
+	if s.workload.processStart.IsZero() || s.clock().Sub(s.workload.processStart) >= workloadRouterPolicyStartupGrace {
+		return 0, nil
+	}
+	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	if err != nil || !enabled {
+		return 0, err
+	}
+	return srv.EffectiveWorkloadRouterPort(), nil
+}
+
+// activeAppPortsKeeping is activeAppPorts plus the held router port
+// (workloadRouterHeldPort) when the existing policy already opens it.
+func (s *Service) activeAppPortsKeeping(ctx context.Context, server routing.AIServer, existing *netbird.Policy) ([]string, bool) {
+	ports, ok := s.activeAppPorts(ctx, server)
+	if !ok || existing == nil {
+		return ports, ok
+	}
+	held, err := s.workloadRouterHeldPort(ctx, server)
+	if err != nil {
+		slog.Debug("policy reconcile: held workload router port", "server_id", server.ID, "error", err)
+		return nil, false
+	}
+	p := strconv.Itoa(held)
+	if held == 0 || slices.Contains(ports, p) || !policyOpensPort(*existing, p) {
+		return ports, true
+	}
+	ports = append(ports, p)
+	slices.SortFunc(ports, func(a, b string) int {
+		x, _ := strconv.Atoi(a)
+		y, _ := strconv.Atoi(b)
+		return x - y
+	})
+	return ports, true
+}
+
+// policyOpensPort reports whether any rule of p lists port.
+func policyOpensPort(p netbird.Policy, port string) bool {
+	for _, r := range p.Rules {
+		if slices.Contains(r.Ports, port) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkWorkloadRouterPort refuses a configured port below 1024 or above 65535,
+// and refuses the effective port (0 selects routing.DefaultWorkloadRouterPort)
+// when the server's access policy already opens it for something else (an
+// application, its HTTPS proxy or the storage listener).
+func (s *Service) checkWorkloadRouterPort(ctx context.Context, srv routing.AIServer, port int) error {
+	if port != 0 && (port < 1024 || port > 65535) {
 		return ErrWorkloadRouterPortInvalid
+	}
+	effective := port
+	if effective == 0 {
+		effective = routing.DefaultWorkloadRouterPort
 	}
 	used, ok := s.policyPorts(ctx, srv, 0)
 	if !ok {
 		return errors.New("workload router port: could not read the server's ports")
 	}
-	if slices.Contains(used, strconv.Itoa(port)) {
+	if slices.Contains(used, strconv.Itoa(effective)) {
 		return ErrWorkloadRouterPortInvalid
 	}
 	return nil
+}
+
+// checkEnabledWorkloadRouterPort checks the server's effective router port
+// (checkWorkloadRouterPort) when kindsAfter turns docker on for a server with
+// the workload role. Adding the role needs no check: dropping the role clears
+// the kinds, so docker is never enabled at the moment the role returns.
+func (s *Service) checkEnabledWorkloadRouterPort(ctx context.Context, srv routing.AIServer, kindsAfter []routing.WorkloadKind) error {
+	enabledBefore, err := s.workloadDockerEnabled(ctx, srv)
+	if err != nil {
+		return err
+	}
+	if enabledBefore || !srv.HasRole(routing.ServerRoleWorkload) || !slices.Contains(kindsAfter, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}) {
+		return nil
+	}
+	return s.checkWorkloadRouterPort(ctx, srv, srv.WorkloadRouterPort)
 }
 
 func newWorkloadRouterToken() (string, error) {
@@ -247,17 +335,87 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
 	}
+	return workloadContainerEntry(c, secrets, registry), nil
+}
+
+// workloadContainerEntry is c's document entry with the given plaintext
+// secrets and registry credential.
+func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]string, registry string) AgentWorkloadContainerDTO {
 	dto := AgentWorkloadContainerDTO{
 		ID: c.ID, Slug: c.Slug, Name: c.Name, Image: c.Image, Port: c.Port, HealthPath: c.HealthPath,
 		Args: append([]string{}, c.Args...), Env: map[string]string{}, Secrets: secrets, RegistryAuth: registry,
 		MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis, Mode: c.Mode, AdminState: c.AdminState,
 		IdleTimeoutSeconds: c.IdleTimeoutSeconds, StartupTimeoutSeconds: c.StartupTimeoutSeconds,
 	}
-	for k, v := range c.Env {
-		dto.Env[k] = v
-	}
+	maps.Copy(dto.Env, c.Env)
 	dto.SpecHash = workloadSpecHash(dto)
-	return dto, nil
+	return dto
+}
+
+// openForBudget opens a sealed value for the document budget. A value that
+// cannot be opened counts in its sealed form: the derivation itself fails on
+// it, and a write that repairs it must not be refused because of it.
+func (s *Service) openForBudget(v string) string {
+	if p, err := capture.OpenSecret(s.cipher, v); err == nil {
+		return p
+	}
+	return v
+}
+
+// budgetSecrets is the container's stored secrets in plaintext for the budget
+// (openForBudget).
+func (s *Service) budgetSecrets(ctx context.Context, id string) (map[string]string, error) {
+	stored, err := s.routes.WorkloadContainerSecrets(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(stored))
+	for _, sec := range stored {
+		out[sec.Name] = s.openForBudget(sec.Value)
+	}
+	return out, nil
+}
+
+// checkWorkloadDocumentBudget refuses a container write after which
+// serverID's workload document would exceed workloadDocumentBudgetBytes
+// (ErrContainerDocumentTooLarge). next is the container as it will be stored
+// (its registry credential sealed), secrets its plaintext secrets (nil = the
+// stored ones). The size is that of the document with docker enabled and a
+// full-length router token, whatever the server's state, so enabling docker
+// later never pushes it over. Concurrent writes are not serialized: the
+// budget's distance to the 1 MiB frame limit and the push path's own check
+// (gateway pushWorkloadDocumentPass) absorb that.
+func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID string, next routing.WorkloadContainer, secrets map[string]string) error {
+	defs, err := s.routes.WorkloadContainersByServer(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	full := strings.Repeat("0", 64)
+	doc := AgentWorkloadDocumentDTO{ETag: full, RouterPort: 65535, RouterToken: full, Containers: make([]AgentWorkloadContainerDTO, 0, len(defs)+1)}
+	for _, c := range defs {
+		if c.ID == next.ID {
+			continue
+		}
+		sec, err := s.budgetSecrets(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		doc.Containers = append(doc.Containers, workloadContainerEntry(c, sec, s.openForBudget(c.RegistryAuth)))
+	}
+	if secrets == nil {
+		if secrets, err = s.budgetSecrets(ctx, next.ID); err != nil {
+			return err
+		}
+	}
+	doc.Containers = append(doc.Containers, workloadContainerEntry(next, secrets, s.openForBudget(next.RegistryAuth)))
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	if len(raw) > workloadDocumentBudgetBytes {
+		return ErrContainerDocumentTooLarge
+	}
+	return nil
 }
 
 // agentWorkloadDocumentETag hashes doc with its own ETag blanked, mirroring
@@ -269,15 +427,16 @@ func agentWorkloadDocumentETag(doc AgentWorkloadDocumentDTO) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// AgentWorkloadDocument derives serverID's workload document: the router port
-// and token and, while the server has the workload role and docker enabled,
-// its container definitions with decrypted secrets. The document is held
+// AgentWorkloadDocument derives serverID's workload document: while the server
+// has the workload role and docker enabled, the router's effective port and
+// token and the container definitions with decrypted secrets; otherwise router
+// port 0 (the agent does not listen) and no containers. The document is held
 // (AwaitsAgentFeatures) while the agent's declaration is unknown. Any store or
 // decrypt error is returned: the agent treats the first document it applies as
 // authoritative, so one derived from a failed read must never be served as an
 // empty one.
 func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (AgentWorkloadDocumentDTO, error) {
-	doc := AgentWorkloadDocumentDTO{RouterPort: routing.DefaultWorkloadRouterPort, Containers: []AgentWorkloadContainerDTO{}}
+	doc := AgentWorkloadDocumentDTO{Containers: []AgentWorkloadContainerDTO{}}
 	if known, _ := s.workloadFeatureState(serverID); !known {
 		doc.AwaitsAgentFeatures = true
 		return doc, nil
@@ -290,7 +449,6 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 	if err != nil {
 		return AgentWorkloadDocumentDTO{}, err
 	}
-	doc.RouterPort = srv.EffectiveWorkloadRouterPort()
 	enabled, err := s.workloadDockerEnabled(ctx, srv)
 	if err != nil {
 		return AgentWorkloadDocumentDTO{}, err
@@ -299,6 +457,7 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 		doc.ETag = agentWorkloadDocumentETag(doc)
 		return doc, nil
 	}
+	doc.RouterPort = srv.EffectiveWorkloadRouterPort()
 	if doc.RouterToken, err = s.workloadRouterToken(ctx, serverID); err != nil {
 		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload router token: %w", err)
 	}

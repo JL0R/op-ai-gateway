@@ -444,3 +444,140 @@ func TestSetServerWorkloadRouterPortRefusesCollisions(t *testing.T) {
 		t.Fatalf("same port again = %v", err)
 	}
 }
+
+func TestAgentWorkloadDocumentRouterPortOnlyWhileDockerIsEnabled(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	on, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil || on.RouterPort != routing.DefaultWorkloadRouterPort {
+		t.Fatalf("enabled: %+v %v", on, err)
+	}
+	// Docker not enabled: port 0 tells the agent not to listen.
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if off, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID); err != nil || off.RouterPort != 0 {
+		t.Fatalf("docker not enabled: port %d %v", off.RouterPort, err)
+	}
+	// Role missing (docker still listed): no router either.
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.routes.UpdateServerRoles(x.ctx, x.wl.ID, []string{routing.ServerRoleAI}); err != nil {
+		t.Fatal(err)
+	}
+	if norole, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID); err != nil || norole.RouterPort != 0 {
+		t.Fatalf("no role: port %d %v", norole.RouterPort, err)
+	}
+	// Unknown server: no router.
+	x.s.agentFeatures = fakeAgentFeatures{"srv_gone": {AgentFeatureWorkloadDocker}}
+	if gone, err := x.s.AgentWorkloadDocument(x.ctx, "srv_gone"); err != nil || gone.RouterPort != 0 || gone.ETag == "" {
+		t.Fatalf("unknown server: %+v %v", gone, err)
+	}
+}
+
+func TestEffectiveDefaultRouterPortIsCollisionChecked(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	now := time.Now().UTC()
+	seedApp(t, x.s.routes.(*routing.MemoryStore), "app-8790", x.wl.ID, routing.DefaultWorkloadRouterPort, routing.ServerStatusActive, now)
+	// Resetting to the default (0) checks the effective port.
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 0); !errors.Is(err, ErrWorkloadRouterPortInvalid) {
+		t.Fatalf("default port taken by an application = %v", err)
+	}
+	// Enabling docker with the default port taken is refused too.
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	docker := []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}
+	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, docker); !errors.Is(err, ErrWorkloadRouterPortInvalid) {
+		t.Fatalf("enable docker on a taken default port = %v", err)
+	}
+	// With an explicit free port the same change passes.
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 9001); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, docker); err != nil {
+		t.Fatalf("enable docker on a free port = %v", err)
+	}
+	// Re-saving the kinds while docker stays enabled is not re-checked.
+	seedApp(t, x.s.routes.(*routing.MemoryStore), "app-9001", x.wl.ID, 9001, routing.ServerStatusActive, now)
+	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, docker); err != nil {
+		t.Fatalf("re-save with docker already enabled = %v", err)
+	}
+}
+
+// A gateway restart leaves every agent's declaration unknown until its first
+// sample, while Loop B reconciles at once: the router port the policy already
+// opens is kept through a bounded grace instead of being closed and reopened.
+func TestAccessPolicyKeepsRouterPortWhileDeclarationUnknownAfterStart(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	svc, routes := newNetbirdServerTestService(t, now)
+	t.Cleanup(svc.waitPolicySideEffects)
+	fake := newFakeNetbird(t)
+	fake.seedGroup("gw-portal", "op-gw-portal")
+	enableNetbirdPolicies(t, svc, fake.srv.URL, "all", false, false)
+	svc.waitPolicySideEffects()
+	ctx := context.Background()
+	if err := routes.CreateAIServer(ctx, routing.AIServer{
+		ID: "srvW", Name: "W", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload},
+		NetbirdEnabled: true, NetbirdGroupID: "track-W", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srvW", []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatal(err)
+	}
+	fake.seedPolicy("pol-W", NetbirdManagedPolicyPrefix+"srvW", true, []string{"8790"}, "gw-portal", "track-W")
+	svc.agentFeatures = fakeAgentFeatures{} // nothing heard since the start
+
+	svc.reconcileServerPolicy(ctx, "srvW")
+	if fake.wasPolicyDeleted("pol-W") || fake.policyUpdateCount() != 0 {
+		t.Fatalf("router port closed while the declaration is unknown after a start: deleted=%v updates=%d",
+			fake.wasPolicyDeleted("pol-W"), fake.policyUpdateCount())
+	}
+	// The grace keeps, never opens: a server whose policy lacks the port gets none.
+	if ports, ok := svc.activeAppPorts(ctx, mustServer(t, routes, "srvW")); !ok || len(ports) != 0 {
+		t.Fatalf("unknown declaration must not open the port: %v %v", ports, ok)
+	}
+	// Past the grace an agent that never declared loses the port.
+	svc.clock = func() time.Time { return now.Add(workloadRouterPolicyStartupGrace + time.Second) }
+	svc.reconcileServerPolicy(ctx, "srvW")
+	if !fake.wasPolicyDeleted("pol-W") {
+		t.Fatal("router port kept past the startup grace")
+	}
+}
+
+func TestAccessPolicyRouterPortGraceOnlyForUnknownDeclarations(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	svc, routes := newNetbirdServerTestService(t, now)
+	t.Cleanup(svc.waitPolicySideEffects)
+	fake := newFakeNetbird(t)
+	fake.seedGroup("gw-portal", "op-gw-portal")
+	enableNetbirdPolicies(t, svc, fake.srv.URL, "all", false, false)
+	svc.waitPolicySideEffects()
+	ctx := context.Background()
+	if err := routes.CreateAIServer(ctx, routing.AIServer{
+		ID: "srvW", Name: "W", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload},
+		NetbirdEnabled: true, NetbirdGroupID: "track-W", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srvW", []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+		t.Fatal(err)
+	}
+	fake.seedPolicy("pol-W", NetbirdManagedPolicyPrefix+"srvW", true, []string{"8790"}, "gw-portal", "track-W")
+	// Known without workload_docker: closed at once, grace or not.
+	svc.agentFeatures = fakeAgentFeatures{"srvW": {AgentFeatureWorkloadRole}}
+	svc.reconcileServerPolicy(ctx, "srvW")
+	if !fake.wasPolicyDeleted("pol-W") {
+		t.Fatal("an agent known to lack workload_docker kept the router port")
+	}
+}
+
+func mustServer(t *testing.T, routes *routing.MemoryStore, id string) routing.AIServer {
+	t.Helper()
+	srv, err := routes.AIServerByID(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}

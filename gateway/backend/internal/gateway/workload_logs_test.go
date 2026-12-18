@@ -275,3 +275,28 @@ func TestClampTextCutsOnRuneBoundary(t *testing.T) {
 		}
 	}
 }
+
+// An "exited" marker without an exit code (the agent could not read it)
+// stays without one end to end: the portal must not show "exited with code 0".
+func TestIngestWorkloadLogKeepsAnUnknownExitCodeUnknown(t *testing.T) {
+	srv := &Server{WorkloadLogs: newRuntimeLogRegistry()}
+	sub, unsub, _ := srv.WorkloadLogs.subscribe("srv-1", "ctr_1")
+	defer unsub()
+	srv.ingestWorkloadLog("srv-1", json.RawMessage(`{"container_id":"ctr_1","entries":[
+		{"stream":"event","event":"exited"},
+		{"stream":"event","event":"exited","exit_code":137}]}`))
+	out := workloadBatchOf(<-sub.ch)
+	if len(out.Entries) != 2 {
+		t.Fatalf("entries = %+v", out.Entries)
+	}
+	if out.Entries[0].ExitCode != nil {
+		t.Fatalf("an absent exit code became %d", *out.Entries[0].ExitCode)
+	}
+	if out.Entries[1].ExitCode == nil || *out.Entries[1].ExitCode != 137 {
+		t.Fatalf("a reported exit code was lost: %+v", out.Entries[1])
+	}
+	raw, _ := json.Marshal(out.Entries[0])
+	if strings.Contains(string(raw), "exit_code") {
+		t.Fatalf("an unknown exit code is on the wire: %s", raw)
+	}
+}

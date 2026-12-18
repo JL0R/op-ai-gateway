@@ -201,3 +201,34 @@ func TestIngestWorkloadDockerFlipPushesAndReconciles(t *testing.T) {
 	ingest(unreadable) // already unknown
 	want("still unknown", 0)
 }
+
+// An oversized document must never reach the agent as one frame (its read
+// limit closes the whole connection) nor as a response it cannot read: the
+// push refuses to send it and the fetch answers a static 500.
+func TestOversizedWorkloadDocumentIsNeitherPushedNorServed(t *testing.T) {
+	huge := portal.AgentWorkloadDocumentDTO{ETag: "wl-big", RouterPort: 8790, Containers: []portal.AgentWorkloadContainerDTO{{
+		ID: "ctr_big", Env: map[string]string{"BIG": strings.Repeat("x", maxWorkloadDocumentBytes)},
+	}}}
+	srv := NewTestServer()
+	seedTestAgentToken(t, srv, "agt_wl", workloadServerID, "wl-secret")
+	srv.Portal = &fakePortalWorkload{doc: huge}
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(workloadServerID, conn)
+	srv.AgentFeatures.Set(workloadServerID, []string{portal.AgentFeatureWorkloadDocker})
+
+	if srv.pushWorkloadDocumentPass(workloadServerID) {
+		t.Fatal("an oversized document was pushed")
+	}
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an oversized frame was enqueued (%d bytes)", len(raw))
+	}
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, transfersRequest(http.MethodGet, "/api/agent/v1/workload-config", "wl-secret", "", nil))
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "workload_config.read_failed") || rec.Header().Get("ETag") != "" {
+		t.Fatalf("oversized fetch: status %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	// The frame limit holds with the envelope.
+	if maxWorkloadDocumentBytes >= int(maxAgentFrameBytes) {
+		t.Fatalf("maxWorkloadDocumentBytes %d leaves no room under the frame limit %d", maxWorkloadDocumentBytes, maxAgentFrameBytes)
+	}
+}

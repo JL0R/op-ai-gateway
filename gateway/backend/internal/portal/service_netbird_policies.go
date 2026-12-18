@@ -433,7 +433,7 @@ func (s *Service) reconcileServerPolicyWith(ctx context.Context, ncfg netbird.Co
 			break
 		}
 	}
-	ports, ok := s.activeAppPorts(ctx, server)
+	ports, ok := s.activeAppPortsKeeping(ctx, server, existing)
 	if !ok {
 		// A transient ApplicationsByServer error must NOT tear down a healthy policy
 		// (reconcile-loop invariant: keep the resource on a transient dependency

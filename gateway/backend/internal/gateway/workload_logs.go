@@ -46,7 +46,8 @@ type workloadLogWatchFrame struct {
 }
 
 // WorkloadLogEntryDTO is one unit of container output as a portal viewer sees
-// it. ExitCode is set on an "exited" marker only; DroppedBytes means "this many
+// it. ExitCode is set on an "exited" marker only, and only when the agent
+// reported one (absent = unknown, never 0); DroppedBytes means "this many
 // bytes are missing immediately before this entry".
 type WorkloadLogEntryDTO struct {
 	At           string `json:"at,omitempty"`
@@ -126,7 +127,7 @@ func (s *Server) ingestWorkloadLog(serverID string, raw json.RawMessage) {
 			switch e.Event {
 			case "exited":
 				if e.ExitCode != nil {
-					entry.ExitCode = *e.ExitCode
+					entry.ExitCode, entry.exitCodeKnown = *e.ExitCode, true
 				}
 			case "dropped":
 				// The agent words the count ("N bytes dropped"); only the
@@ -150,7 +151,7 @@ func workloadBatchOf(b RuntimeLogBatchDTO) WorkloadLogBatchDTO {
 	out := WorkloadLogBatchDTO{Scrollback: b.Scrollback, Entries: make([]WorkloadLogEntryDTO, 0, len(b.Entries))}
 	for _, e := range b.Entries {
 		entry := WorkloadLogEntryDTO{At: e.At, Stream: e.Stream, Text: e.Text, Event: e.Event, DroppedBytes: e.DroppedBytes}
-		if e.Event == "exited" {
+		if e.Event == "exited" && e.exitCodeKnown {
 			code := e.ExitCode
 			entry.ExitCode = &code
 		}

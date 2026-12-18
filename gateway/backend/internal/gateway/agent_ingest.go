@@ -2550,7 +2550,9 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		}
 	}
 	// An unreadable sample forgets the declaration: a router port opened for an
-	// agent that declared workload_docker closes (it is closed while unknown).
+	// agent that declared workload_docker closes (it is closed while unknown;
+	// only within the startup grace of portal.workloadRouterHeldPort is an
+	// open port kept, until the next readable sample or the grace's end).
 	if !capsReadable && knewFeatures && s.Portal != nil {
 		s.Portal.ReconcileWorkloadRouterPolicy(serverID)
 	}

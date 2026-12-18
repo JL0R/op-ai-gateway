@@ -992,7 +992,8 @@ const de = {
   workloadContainerEnergySourceEstimated: 'Geschätzt',
   workloadContainerEnergySourceUnpriced: 'Ohne Preis',
   workloadContainerLogEventStarted: 'Container gestartet',
-  workloadContainerLogEventExited: (code: number) => `Container beendet (Exit-Code ${code})`,
+  workloadContainerLogEventExited: (code?: number) =>
+    code === undefined ? 'Container beendet' : `Container beendet (Exit-Code ${code})`,
   workloadContainerLogEventStopped: 'Container gestoppt',
   workloadContainerLogEventOther: (event: string) => `Ereignis: ${event}`,
   workloadContainerLogStderr: 'Standardfehlerausgabe',
@@ -1127,6 +1128,8 @@ const de = {
   errorContainerRegistryAuthInvalid: 'Der Registry-Zugang braucht einen Benutzer und ein Token.',
   errorContainerActionInvalid: 'Die Aktion muss Starten, Stoppen oder Zurücksetzen sein.',
   errorContainerDaysInvalid: 'Die Anzahl der Tage muss eine ganze Zahl zwischen 1 und 90 sein.',
+  errorContainerDocumentTooLarge:
+    'Ein Wert ist zu groß (ein Geheimnis höchstens 64 KiB, eine Variable 32 KiB, alle Argumente zusammen 32 KiB, der Registry-Zugang 16 KiB) oder die Container dieses Servers überschreiten zusammen 768 KiB.',
   errorContainerNotFound: 'Container nicht gefunden.',
   errorContainerUnavailable: 'Der Container ist nicht verfügbar.',
   errorContainerLogsTooMany: 'Für diesen Server werden zu viele Container gleichzeitig gestreamt.',
@@ -6840,7 +6843,8 @@ const en: PortalMessages = {
   workloadContainerEnergySourceEstimated: 'Estimated',
   workloadContainerEnergySourceUnpriced: 'Unpriced',
   workloadContainerLogEventStarted: 'Container started',
-  workloadContainerLogEventExited: (code: number) => `Container exited (exit code ${code})`,
+  workloadContainerLogEventExited: (code?: number) =>
+    code === undefined ? 'Container exited' : `Container exited (exit code ${code})`,
   workloadContainerLogEventStopped: 'Container stopped',
   workloadContainerLogEventOther: (event: string) => `Event: ${event}`,
   workloadContainerLogStderr: 'Standard error',
@@ -6971,6 +6975,8 @@ const en: PortalMessages = {
   errorContainerRegistryAuthInvalid: 'The registry credentials need both a user and a token.',
   errorContainerActionInvalid: 'The action must be start, stop or reset.',
   errorContainerDaysInvalid: 'The number of days must be a whole number between 1 and 90.',
+  errorContainerDocumentTooLarge:
+    "A value is too large (a secret at most 64 KiB, a variable 32 KiB, all arguments together 32 KiB, the registry credentials 16 KiB) or this server's containers together exceed 768 KiB.",
   errorContainerNotFound: 'Container not found.',
   errorContainerUnavailable: 'The container is unavailable.',
   errorContainerLogsTooMany: 'Too many containers are being streamed for this server.',

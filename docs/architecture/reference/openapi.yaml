@@ -5659,7 +5659,10 @@ paths:
         role or a caller without the workload right; 409
         workload.module_disabled while the module is off; 400
         workload.kind_unknown, workload.hypervisor_unknown,
-        workload.hypervisor_required or workload.hypervisor_unexpected.
+        workload.hypervisor_required or workload.hypervisor_unexpected; 400
+        server.workload_router_port_invalid when the change enables docker while
+        the server's effective router port (the default 8790 included) is
+        already opened by its access policy for something else.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -5674,10 +5677,10 @@ paths:
       tags: [portal]
       summary: Set the workload router port of a workload server
       description: >
-        Body {"port": N}. 0 is the default 8790; otherwise 1024 to 65535 and not
-        a port the server's access policy already opens for an application, its
-        HTTPS proxy or the storage listener, else 400
-        server.workload_router_port_invalid. Keeps the router token, pushes the
+        Body {"port": N}. 0 is the default 8790; otherwise 1024 to 65535. The
+        effective port (the default included) must not be a port the server's
+        access policy already opens for an application, its HTTPS proxy or the
+        storage listener, else 400 server.workload_router_port_invalid. Keeps the router token, pushes the
         workload document, reconciles the access policy and answers the server
         DTO, whose workload.router_port is the effective port. 404 as for the
         workload kinds; 409 workload.module_disabled while the module is off.
@@ -5737,7 +5740,10 @@ paths:
         container.image_digest_required, slug_invalid, slug_taken,
         port_required_for_on_demand, port_invalid, memory_required, cpu_invalid,
         mode_invalid, env_invalid, timeout_invalid, health_path_invalid,
-        registry_auth_invalid. Answers 201 with the DTO.
+        registry_auth_invalid, document_too_large (an env value over 32 KiB,
+        all args together over 32 KiB, registry_auth over 16 KiB, or the
+        server's workload document would exceed 768 KiB). An empty name becomes
+        the slug. Answers 201 with the DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -5763,8 +5769,9 @@ paths:
       description: >
         Same body and validation as the create. The slug, the admin state and
         the secrets are kept; registry_auth null or absent keeps the stored
-        credential, an empty string clears it. Moving to another server needs
-        the workload right on both.
+        credential, an empty string clears it; an empty name becomes the slug.
+        Moving to another server needs the workload right on both (the size
+        budget is checked on the target server).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -5791,7 +5798,10 @@ paths:
         Body {"set": {NAME: value}, "clear": [NAME]}. Values are sealed and
         never read back (the DTO lists secret_names only). A set value must be
         non-empty and its name valid and not a plain env key of the container,
-        else 400 container.env_invalid. Answers the DTO.
+        else 400 container.env_invalid; a value over 64 KiB, or a set after
+        which the server's workload document would exceed 768 KiB, is 400
+        container.document_too_large (a pure clear is never refused for size).
+        Answers the DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7396,14 +7406,16 @@ paths:
         router_token, containers: [{id, slug, name, image, port, health_path,
         args, env, secrets, registry_auth, memory_mb, cpu_millis, mode,
         admin_state, idle_timeout_seconds, startup_timeout_seconds,
-        spec_hash}]}, secrets and registry_auth decrypted. containers is empty
-        and router_token blank unless the server carries the workload role with
-        the docker kind enabled. ETag-conditional; the validator appears in the
+        spec_hash}]}, secrets and registry_auth decrypted. containers is empty,
+        router_token blank and router_port 0 (the agent does not listen)
+        unless the server carries the workload role with the docker kind
+        enabled. ETag-conditional; the validator appears in the
         ETag header and as the in-body etag, because the same document is
         pushed as a workload_config WebSocket frame. Held as 503
         workload_config.agent_features_pending with Retry-After 1 while the
         agent's feature declaration is unknown; a failed derivation is a static
-        500 workload_config.read_failed, never an empty document.
+        500 workload_config.read_failed, never an empty document; so is a
+        document over 960 KiB, which the gateway neither serves nor pushes.
         Cache-Control: no-store.
       security: [{ agentToken: [] }]
       parameters:

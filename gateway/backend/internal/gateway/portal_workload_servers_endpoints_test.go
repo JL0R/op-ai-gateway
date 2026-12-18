@@ -30,6 +30,16 @@ func seedWorkloadServer(t *testing.T, env moduleOffEnv, id string, roles []strin
 	}
 }
 
+// waitPortalPolicySideEffects registers a cleanup that waits for the
+// background access-policy reconciles a request started (the kinds, role and
+// router-port writes start one), so none outlives the test.
+func waitPortalPolicySideEffects(t *testing.T, srv *Server) {
+	t.Helper()
+	if p, ok := srv.Portal.(*portal.Service); ok {
+		t.Cleanup(p.WaitPolicySideEffects)
+	}
+}
+
 func TestWorkloadServersListEndpoint(t *testing.T) {
 	env := newModuleOffEnv(t, false, false)
 	seedWorkloadServer(t, env, "srv_wl", []string{routing.ServerRoleWorkload})
@@ -55,6 +65,7 @@ func TestWorkloadServersListEndpoint(t *testing.T) {
 
 func TestServerWorkloadKindsEndpointPut(t *testing.T) {
 	env := newModuleOffEnv(t, false, false)
+	waitPortalPolicySideEffects(t, env.srv)
 	seedWorkloadServer(t, env, "srv_wl", []string{routing.ServerRoleWorkload})
 	put := func(c *http.Cookie, id, body string) (int, string) {
 		rec := doJSON(t, env.srv, c, http.MethodPut, "/api/portal/servers/"+id+"/workload-kinds", body)
@@ -117,6 +128,7 @@ func TestServerWorkloadRouterEndpoints(t *testing.T) {
 	}
 	settings := portal.NewMemorySystemSettings()
 	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) { d.SystemSettings = settings; d.Cipher = cipher })
+	waitPortalPolicySideEffects(t, srv)
 	env := moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}
 	env.set(t, false, false)
 	seedWorkloadServer(t, env, "srv_wl", []string{routing.ServerRoleWorkload})

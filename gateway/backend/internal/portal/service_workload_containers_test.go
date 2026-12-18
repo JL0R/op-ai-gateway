@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"strings"
@@ -450,5 +451,117 @@ func TestWorkloadContainerRegistryAuthValidation(t *testing.T) {
 	clear.RegistryAuth = strPtr("")
 	if got, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, clear); err != nil || got.RegistryAuthSet {
 		t.Fatalf("clear: %+v %v", got, err)
+	}
+}
+
+func TestWorkloadContainerValueCaps(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	big := func(n int) string { return strings.Repeat("x", n) }
+	tests := []struct {
+		name string
+		edit func(*WorkloadContainerRequest)
+	}{
+		{"env value", func(r *WorkloadContainerRequest) {
+			r.Env = map[string]string{"BIG": big(maxContainerEnvValueBytes + 1)}
+		}},
+		{"args total", func(r *WorkloadContainerRequest) {
+			r.Args = []string{big(maxContainerArgsBytes / 2), big(maxContainerArgsBytes/2 + 1)}
+		}},
+		{"registry credential", func(r *WorkloadContainerRequest) {
+			v := `{"username":"u","password":"` + big(maxContainerRegistryAuthBytes) + `"}`
+			r.RegistryAuth = &v
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := validContainerRequest(x.wl.ID)
+			req.Slug = "too-big"
+			tc.edit(&req)
+			if _, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req); !errors.Is(err, ErrContainerDocumentTooLarge) {
+				t.Fatalf("create = %v, want ErrContainerDocumentTooLarge", err)
+			}
+			req.ServerID = x.wl.ID
+			if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.f.system, x.id, req); !errors.Is(err, ErrContainerDocumentTooLarge) {
+				t.Fatalf("update = %v, want ErrContainerDocumentTooLarge", err)
+			}
+		})
+	}
+	// At the caps the values pass.
+	req := validContainerRequest(x.wl.ID)
+	req.Slug = "at-cap"
+	req.Env = map[string]string{"AT": big(maxContainerEnvValueBytes)}
+	req.Args = []string{big(maxContainerArgsBytes)}
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req); err != nil {
+		t.Fatalf("values at the caps = %v", err)
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, map[string]string{"S": big(maxContainerSecretValueBytes + 1)}, nil); !errors.Is(err, ErrContainerDocumentTooLarge) {
+		t.Fatalf("secret over the cap = %v", err)
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, map[string]string{"S": big(maxContainerSecretValueBytes)}, nil); err != nil {
+		t.Fatalf("secret at the cap = %v", err)
+	}
+}
+
+func TestWorkloadDocumentBudgetIsCheckedOnWrite(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	big := strings.Repeat("y", maxContainerSecretValueBytes)
+	// Fill the server's document close to the budget with secrets of the
+	// fixture container, each within the per-value cap.
+	var err error
+	n := 0
+	for ; ; n++ {
+		_, err = x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, map[string]string{fmt.Sprintf("S%02d", n): big}, nil)
+		if err != nil {
+			break
+		}
+		if n > 64 {
+			t.Fatal("budget never reached")
+		}
+	}
+	if !errors.Is(err, ErrContainerDocumentTooLarge) {
+		t.Fatalf("secret beyond the budget = %v", err)
+	}
+	doc, derr := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if derr != nil {
+		t.Fatal(derr)
+	}
+	raw, _ := json.Marshal(doc)
+	if len(raw) > workloadDocumentBudgetBytes {
+		t.Fatalf("stored document is %d bytes, over the budget %d", len(raw), workloadDocumentBudgetBytes)
+	}
+	// Another container on the same server is refused once the rest no longer fits.
+	req := validContainerRequest(x.wl.ID)
+	req.Slug = "second"
+	req.Env = map[string]string{}
+	for i := 0; i < 4; i++ {
+		req.Env[fmt.Sprintf("E%d", i)] = strings.Repeat("z", maxContainerEnvValueBytes)
+	}
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req); !errors.Is(err, ErrContainerDocumentTooLarge) {
+		t.Fatalf("second container over the budget = %v", err)
+	}
+	// Clearing secrets frees the budget again (a shrinking write always passes).
+	clear := []string{}
+	for i := 0; i < n; i++ {
+		clear = append(clear, fmt.Sprintf("S%02d", i))
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, nil, clear); err != nil {
+		t.Fatalf("clearing secrets = %v", err)
+	}
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req); err != nil {
+		t.Fatalf("second container after clearing = %v", err)
+	}
+}
+
+func TestUpdateWorkloadContainerEmptyNameFallsBackToSlug(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	req := validContainerRequest(x.wl.ID)
+	req.Slug = "" // read on create only
+	req.Name = "  "
+	dto, err := x.s.UpdateWorkloadContainer(x.ctx, x.f.system, x.id, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Name != "app-one" {
+		t.Fatalf("name after an empty update = %q, want the slug like create", dto.Name)
 	}
 }

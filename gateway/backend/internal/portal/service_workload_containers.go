@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/routing"
@@ -22,6 +23,17 @@ const (
 	defaultContainerIdleSeconds   = 600
 	defaultContainerStartupSecond = 120
 	maxContainerStartupSeconds    = 3600
+
+	// Size caps keep every server's workload document well inside the 1 MiB
+	// the agent reads of one WebSocket frame or HTTP response (gwapi
+	// MaxWSFrameBytes / MaxResponseBytes). A value over its cap, and a write
+	// after which the server's document would exceed
+	// workloadDocumentBudgetBytes, is ErrContainerDocumentTooLarge.
+	maxContainerSecretValueBytes  = 64 << 10
+	maxContainerEnvValueBytes     = 32 << 10
+	maxContainerArgsBytes         = 32 << 10 // all arguments together
+	maxContainerRegistryAuthBytes = 16 << 10
+	workloadDocumentBudgetBytes   = 768 << 10
 )
 
 var (
@@ -115,7 +127,8 @@ func validRegistryAuth(raw string) bool {
 }
 
 // validateContainerRequest normalizes req in place and checks it. The slug is
-// validated only when checkSlug is set (create).
+// validated only when checkSlug is set (create). An empty name becomes the
+// slug (the caller of an update passes the stored slug).
 func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) error {
 	req.Slug = strings.TrimSpace(req.Slug)
 	req.Name = strings.TrimSpace(req.Name)
@@ -147,6 +160,9 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	if req.HealthPath != "" && !strings.HasPrefix(req.HealthPath, "/") {
 		return ErrContainerHealthPathInvalid
 	}
+	if req.RegistryAuth != nil && len(*req.RegistryAuth) > maxContainerRegistryAuthBytes {
+		return ErrContainerDocumentTooLarge
+	}
 	if req.RegistryAuth != nil && *req.RegistryAuth != "" && !validRegistryAuth(*req.RegistryAuth) {
 		return ErrContainerRegistryAuthInvalid
 	}
@@ -159,10 +175,20 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	if req.StartupTimeoutSeconds == 0 {
 		req.StartupTimeoutSeconds = defaultContainerStartupSecond
 	}
-	for name := range req.Env {
+	for name, value := range req.Env {
 		if !containerEnvNamePattern.MatchString(name) {
 			return ErrContainerEnvInvalid
 		}
+		if len(value) > maxContainerEnvValueBytes {
+			return ErrContainerDocumentTooLarge
+		}
+	}
+	argBytes := 0
+	for _, a := range req.Args {
+		argBytes += len(a)
+	}
+	if argBytes > maxContainerArgsBytes {
+		return ErrContainerDocumentTooLarge
 	}
 	if req.Name == "" {
 		req.Name = req.Slug
@@ -397,6 +423,9 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed,
 		CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
+	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, map[string]string{}); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	if err := s.routes.CreateWorkloadContainer(ctx, c); err != nil {
 		if errors.Is(err, storeerr.ErrConflict) {
 			return WorkloadContainerDTO{}, ErrContainerSlugTaken
@@ -434,6 +463,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	req.Slug = cur.Slug // the slug is kept; an empty name falls back to it as on create
 	if err := validateContainerRequest(&req, false); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
@@ -457,6 +487,9 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
 	cur.UpdatedAt = s.clock().UTC()
+	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, cur, nil); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	if err := s.routes.UpdateWorkloadContainer(ctx, cur); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return WorkloadContainerDTO{}, ErrContainerNotFound
@@ -491,7 +524,10 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 
 // SetWorkloadContainerSecrets sets (insert or overwrite) and clears secret env
 // values by name. Values are sealed and never read back. A secret name may not
-// also be a plain env key of the container.
+// also be a plain env key of the container. A value over
+// maxContainerSecretValueBytes, and a set after which the server's document
+// would exceed its budget, is ErrContainerDocumentTooLarge (a pure clear only
+// shrinks the document and is never refused for size).
 func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal auth.Token, id string, set map[string]string, clearNames []string) (WorkloadContainerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
@@ -508,6 +544,24 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 		if _, clash := c.Env[name]; clash {
 			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
 		}
+		if len(value) > maxContainerSecretValueBytes {
+			return WorkloadContainerDTO{}, ErrContainerDocumentTooLarge
+		}
+	}
+	if len(set) > 0 {
+		next, err := s.budgetSecrets(ctx, id)
+		if err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+		for _, name := range clearNames {
+			delete(next, name)
+		}
+		maps.Copy(next, set)
+		if err := s.checkWorkloadDocumentBudget(ctx, c.ServerID, c, next); err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+	}
+	for name, value := range set {
 		enc, err := capture.SealSecret(s.cipher, s.settingsVolatile, value)
 		if err != nil {
 			return WorkloadContainerDTO{}, err

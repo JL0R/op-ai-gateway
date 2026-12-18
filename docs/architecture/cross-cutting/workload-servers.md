@@ -161,6 +161,7 @@ yet. A body without `kinds`, or with `"kinds": null`, is the empty set and **cle
 | `workload.hypervisor_unknown` | 400 | A hypervisor other than `qemu` |
 | `workload.hypervisor_required` | 400 | A `vm` without a hypervisor |
 | `workload.hypervisor_unexpected` | 400 | A hypervisor on `native` or `docker` |
+| `server.workload_router_port_invalid` | 400 | The change enables `docker` while the server's effective workload router port (default 8790) is already opened by its access policy for something else ([Workload Containers §4.4](workload-containers.md#44-the-router-port-and-the-access-policy)) |
 | `server.not_found` | 404 | An unknown server, a server without the role, or a caller without the workload right |
 
 Enabling a kind in the portal is **one** of the two keys. It does not make the kind usable

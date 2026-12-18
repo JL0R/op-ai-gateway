@@ -97,6 +97,15 @@ describe.each(['de', 'en'] as const)('WorkloadContainerLogs [%s]', (locale) => {
     expect(screen.queryByText(t.runtimeCommandNotRetained)).not.toBeInTheDocument();
   });
 
+  it('shows an exit without a reported code as "exited", never as code 0', () => {
+    const h = setup();
+    h.state('streaming');
+    h.batch({ scrollback: true, entries: [{ stream: 'event', event: 'exited' }] });
+    const log = screen.getByRole('log');
+    expect(screen.getByText(`── ${t.workloadContainerLogEventExited()} ──`)).toBeInTheDocument();
+    expect(log).not.toHaveTextContent(t.workloadContainerLogEventExited(0));
+  });
+
   it('explains an unsupported agent and a lost connection', () => {
     const h = setup();
     h.state('unsupported');

@@ -197,6 +197,9 @@ type workloadRuntime struct {
 	// routerMu serializes the read-modify-write of a server's router port and
 	// token (first-need generation, port change, rotation).
 	routerMu sync.Mutex
+	// processStart is when this process started: the agents' declarations are
+	// unknown until their first samples (workloadRouterHeldPort).
+	processStart time.Time
 }
 
 // NoteWorkloadCaps replaces the in-memory workload block of serverID; nil
@@ -410,12 +413,21 @@ func (s *Service) ListWorkloadServers(ctx context.Context, principal auth.Token)
 // caller manages on the workload side. The module guard answers first (like
 // the other module guards); an unknown, role-less or unmanaged server is
 // ErrServerNotFound; an invalid set is one of the routing.ErrWorkload* errors.
+// Enabling docker while the server's effective router port is already used by
+// another port of the server is ErrWorkloadRouterPortInvalid.
 func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id string, kinds []routing.WorkloadKind) (ServerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return ServerDTO{}, err
 	}
 	server, err := s.authorizeWorkloadServer(ctx, principal, id)
 	if err != nil {
+		return ServerDTO{}, err
+	}
+	normalized, err := routing.NormalizeWorkloadKinds(kinds)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.checkEnabledWorkloadRouterPort(ctx, server, normalized); err != nil {
 		return ServerDTO{}, err
 	}
 	if err := s.routes.ReplaceWorkloadKinds(ctx, server.ID, kinds); err != nil {

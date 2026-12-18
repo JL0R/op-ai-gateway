@@ -5028,6 +5028,7 @@ describe('workload container i18n keys', () => {
       'container.port_required_for_on_demand',
       'container.memory_required',
       'container.days_invalid',
+      'container.document_too_large',
       'container.unavailable',
       'container.not_found',
       'server.workload_router_port_invalid',

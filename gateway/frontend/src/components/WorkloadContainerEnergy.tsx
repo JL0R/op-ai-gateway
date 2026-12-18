@@ -28,8 +28,9 @@ function sourceLabel(t: Translation, source: string): string {
   }
 }
 
-// Costs are in EUR at each day's server price (the backend prices a day when it
-// is written), shown as is; zero is an em dash, never "0".
+// Costs are in EUR at each day's server price as the backend reads it at
+// request time (a price change re-costs past days too), shown as is; zero is
+// an em dash, never "0".
 const eur = (v: number) => formatCost(v, 'eur', 1);
 
 function Tile({

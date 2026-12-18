@@ -591,7 +591,8 @@ function containerEventLabel(entry: RuntimeLogEntry, t: Translation): string | n
     case 'started':
       return t.workloadContainerLogEventStarted;
     case 'exited':
-      return t.workloadContainerLogEventExited(entry.exit_code ?? 0);
+      // No code when the agent could not read one: never claim 0.
+      return t.workloadContainerLogEventExited(entry.exit_code);
     case 'stopped':
       return t.workloadContainerLogEventStopped;
     case 'dropped':

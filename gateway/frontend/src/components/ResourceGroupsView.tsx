@@ -963,8 +963,8 @@ export function ResourceGroupsView({
           </Panel>
         </Box>
 
-        {/* The containers linked into this group (read-only: the link is edited
-            on the container). */}
+        {/* The containers linked into this group; the links are edited here as
+            well as on the container. */}
         {workloadEnabled && (
           <Box sx={{ mt: 3 }}>
             <ResourceGroupContainersPanel

@@ -80,6 +80,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'container.registry_auth_invalid': 'errorContainerRegistryAuthInvalid',
   'container.action_invalid': 'errorContainerActionInvalid',
   'container.days_invalid': 'errorContainerDaysInvalid',
+  'container.document_too_large': 'errorContainerDocumentTooLarge',
   'container.not_found': 'errorContainerNotFound',
   'container.unavailable': 'errorContainerUnavailable',
   'container.logs_too_many': 'errorContainerLogsTooMany',

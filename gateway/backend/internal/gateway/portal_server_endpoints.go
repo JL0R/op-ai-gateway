@@ -628,7 +628,7 @@ func (s *Server) handlePortalServerAdminGroups(w http.ResponseWriter, r *http.Re
 // sharedErrorMap instead. store.ErrNotFound maps to a different code in
 // other mappers, so it must stay here.
 var portalServerErrRows = []errRow{
-	{err: portal.ErrWorkloadRouterPortInvalid, status: http.StatusBadRequest, code: "server.workload_router_port_invalid", msg: "the workload router port must be between 0 and 65535"},
+	{err: portal.ErrWorkloadRouterPortInvalid, status: http.StatusBadRequest, code: "server.workload_router_port_invalid", msg: "the workload router port must be 0 (the default) or 1024–65535, not used by another port of this server"},
 	{err: portal.ErrServerNameRequired, status: http.StatusBadRequest, code: "server.name_required", msg: "server name is required"},
 	{err: portal.ErrServerDomainRequired, status: http.StatusBadRequest, code: "server.domain_required", msg: "server domain is required"},
 	{err: portal.ErrServerStatusInvalid, status: http.StatusBadRequest, code: "server.status_invalid", msg: "server status is invalid"},

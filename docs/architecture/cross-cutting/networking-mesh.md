@@ -146,7 +146,10 @@ when it holds a leaf ([Storage Servers §9](storage-servers.md#9-the-storage-lis
 `docker` kind enabled **and** its agent declares `workload_docker`, the policy also lists the
 server's effective workload router port (default 8790). Unlike the storage port it is closed while
 the agent's declaration is not known (after a gateway restart, or after a sample that could not be
-read), and the first sample that declares the feature reopens it. A server with no applications but
+read), and the first sample that declares the feature reopens it — except within 10 minutes of the
+gateway process's start, when an unknown declaration keeps (never opens) a router port the existing
+policy already lists, so the reconcile that runs at start does not close and reopen it
+([Workload Containers §4.4](workload-containers.md#44-the-router-port-and-the-access-policy)). A server with no applications but
 an open router port still gets a policy. The router accepts plaintext only from mesh or loopback peers
 and serves TLS when it holds a leaf ([Workload Containers §4](workload-containers.md#4-the-workload-router-and-its-transport)).
 

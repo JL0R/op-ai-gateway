@@ -73,12 +73,12 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 |---|---|
 | `id` | `ctr_` + 32 hex, generated |
 | `slug` | Set on create only, never changed: 2 to 63 characters of `[a-z0-9-]`, starting with a letter or digit, unique across the gateway (`container.slug_invalid`, `container.slug_taken`). It names the container URL |
-| `name` | Free text; on create an empty name becomes the slug |
+| `name` | Free text; an empty name becomes the slug, on create and on update alike |
 | `server_id` | The workload server it runs on; the caller needs the workload right on it (`404 server.not_found` otherwise). Moving a definition to another server needs the workload right on both |
 | `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`) |
 | `port` | The container port the URL proxies to, 1 to 65535 (`container.port_invalid`), or `null` for a container without a URL. Required for `on_demand` (`container.port_required_for_on_demand`) |
 | `health_path` | Optional, must start with `/` (`container.health_path_invalid`); the readiness probe ([§3.4](#34-lifecycle)) |
-| `args`, `env` | The command arguments and the plain environment; env names match `[A-Za-z_][A-Za-z0-9_]{0,127}` (`container.env_invalid`) |
+| `args`, `env` | The command arguments and the plain environment; env names match `[A-Za-z_][A-Za-z0-9_]{0,127}` (`container.env_invalid`). An env value may hold at most 32 KiB and all arguments together 32 KiB (`container.document_too_large`, [§1.7](#17-size-limits)) |
 | `memory_mb` | Required, at least 16 (`container.memory_required`); the hard memory limit, swap equal to it |
 | `cpu_millis` | Optional, at least 1 (`container.cpu_invalid`); 1000 = one CPU |
 | `mode` | `on_demand`, `pinned` or `manual` (`container.mode_invalid`) |
@@ -110,14 +110,15 @@ Secret env values live in `workload_container_secrets`, one row per name, the va
 through `capture.SealSecret`. `PUT /api/portal/workload-containers/{id}/secrets` takes
 `{"set": {NAME: value}, "clear": [NAME]}`: a set value must be non-empty and its name valid, and a
 secret name may not also be a plain env key of the container (and an update may not add a plain env
-key that a secret already uses), all `400 container.env_invalid`. The DTO shows only
-`secret_names`; values are never read back.
+key that a secret already uses), all `400 container.env_invalid`. A set value holds at most 64 KiB
+(`400 container.document_too_large`, [§1.7](#17-size-limits)). The DTO shows only `secret_names`;
+values are never read back.
 
 `registry_auth` is the pull credential for a private registry, a JSON object
 `{"username": …, "password": …}` with optional `serveraddress`. A non-empty value that is not such
 an object with a non-empty username and password is `400 container.registry_auth_invalid` (the agent
-would refuse every pull with it). On update `null` (or absent) keeps the stored credential, `""`
-clears it. It is sealed like a secret and the DTO shows only `registry_auth_set`.
+would refuse every pull with it); one over 16 KiB is `400 container.document_too_large`. On update
+`null` (or absent) keeps the stored credential, `""` clears it. It is sealed like a secret and the DTO shows only `registry_auth_set`.
 
 Secrets and the credential are decrypted only into the workload document
 ([§2](#2-the-workload-document-and-its-delivery)). A value that cannot be opened makes the whole
@@ -166,6 +167,26 @@ Only while the state comes from the agent does the DTO carry the agent's `since`
 `exit_code` and `memory_bytes`. The DTO also carries `url_path` (`/containers/<slug>/`, empty
 without a port), `server_name`, `secret_names`, `registry_auth_set` and `resource_group_ids`.
 
+### 1.7 Size limits
+
+The agent reads at most 1 MiB of one WebSocket frame and of one HTTP response
+(`gwapi.MaxWSFrameBytes`, `gwapi.MaxResponseBytes`), and one frame over its read limit closes the
+agent's whole connection. So every server's workload document ([§2](#2-the-workload-document-and-its-delivery))
+is kept well below that, all as `400 container.document_too_large`:
+
+- **Per value:** a secret value at most 64 KiB, an env value at most 32 KiB, all arguments of a
+  container together at most 32 KiB, the registry credential at most 16 KiB.
+- **Per server:** a create, an update (also a move, checked on the target server) or a secret set
+  after which the server's document would exceed **768 KiB** is refused. The size is measured as if
+  `docker` were enabled with a full router token, whatever the server's state, so enabling docker later
+  never crosses it; a value that cannot be decrypted counts in its sealed form, so a write that
+  repairs it is not refused because of it. A pure secret clear only shrinks the document and is never
+  refused for size. Concurrent writes are not serialized against each other; the distance to 1 MiB
+  absorbs that.
+- **Backstop:** the gateway neither pushes nor serves a marshalled document over 960 KiB (1 MiB less
+  room for the frame envelope). The push is skipped with a warning, the fetch answers the static
+  `500 workload_config.read_failed`, and the agent keeps the last document it applied.
+
 ## 2. The workload document and its delivery
 
 The gateway derives one **workload document** per server (`portal.AgentWorkloadDocument`), served
@@ -188,15 +209,17 @@ whole document each time:
 ```
 
 - **Containers** are listed only while the server carries the `workload` role and has the
-  `docker` kind enabled; otherwise the list is empty and `router_token` is `""`. The containers are
+  `docker` kind enabled; otherwise the list is empty, `router_token` is `""` and `router_port` is
+  `0`, which tells the agent not to listen at all (and to close a router it runs). The same holds
+  for a server the gateway does not know. The containers are
   sorted by id, so the ETag is stable. The workload module switch does not change the document:
   while the module is off the portal and the container URL refuse, but the agent keeps running
   what it was given.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
   the admin state, the timeouts, the health path, the names and the registry credential do not.
-- **`router_port`** is the server's `workload_router_port`, else `routing.DefaultWorkloadRouterPort`
-  (8790) — the single source the document, the proxy and the NetBird policy all read
+- **`router_port`** (while docker is enabled) is the server's `workload_router_port`, else
+  `routing.DefaultWorkloadRouterPort` (8790) — the single source the document, the proxy and the NetBird policy all read
   (`AIServer.EffectiveWorkloadRouterPort`).
 - **`router_token`** is generated on first need (32 random bytes, hex), stored sealed in
   `ai_servers.workload_router_token`, and serialized under a lock so two derivations never store
@@ -365,7 +388,8 @@ code, or non-printable text), logging the count once per server while it persist
 ### 4.1 The agent's router
 
 The agent serves one HTTP listener, the **workload router**, on the document's `router_port`
-(rebinding when it changes; it starts with the first applied document). It routes
+(rebinding when it changes, closing it when the port is `0`; it starts with the first applied
+document). It routes
 `/c/<container id>/<path…>` to the container's loopback address:
 
 - Every request needs `Authorization: Bearer <router_token>`, compared in constant time; while the
@@ -396,6 +420,17 @@ when the local and remote addresses are both loopback or both inside the NetBird
 re-read at most once a minute, so a first leaf or a renewal is picked up within a minute without a
 restart.
 
+**The bind heals itself.** A failed bind — typically the mesh address is not up yet because the
+agent started before NetBird, or the port is busy — is retried by the runtime on its own while the
+applied document still wants the router: after 2 s, doubling to at most every 30 s, without waiting
+for a new document (the agent applies a document only when it changed). A listener whose `Serve`
+dies is dropped and retried the same way. The first failure of a streak is logged at Warn with the
+retry interval, later ones at most every 10 minutes (Debug in between); the retry stops when the
+document sets port `0`, a successful bind resets the backoff, and the next document with the same
+host and port keeps the running listener. Until the bind succeeds every container of the server
+answers `503 container.unavailable` with reason `agent_offline`. The listening state is not part of
+the telemetry sample.
+
 ### 4.3 The gateway's side
 
 `portal.ContainerRoute` dials the router like the storage listener: the server's NetBird IP when
@@ -414,9 +449,13 @@ never falls back to plaintext.
 
 ### 4.4 The router port and the access policy
 
-`PUT /api/portal/servers/{id}/workload-router` `{"port": N}` sets the port (`0` = the default 8790;
-otherwise 1024 to 65535 and not a port the server's access policy already opens for an application,
-its HTTPS proxy or the storage listener, else `400 server.workload_router_port_invalid`). It keeps the
+`PUT /api/portal/servers/{id}/workload-router` `{"port": N}` sets the port (`0` = the default 8790,
+otherwise 1024 to 65535); the effective port — the default included — must not be a port the
+server's access policy already opens for an application, its HTTPS proxy or the storage listener,
+else `400 server.workload_router_port_invalid`. Enabling the `docker` kind
+(`PUT …/workload-kinds`) checks the effective port the same way, with the same `400`; re-saving the
+kinds while docker stays enabled does not (adding the role needs no check: dropping the role clears
+the kinds). It keeps the
 token, pushes the document and reconciles the policy. `POST …/workload-router/rotate` replaces the
 token (`204`); the agent closes the upgraded sessions the old token opened when it applies the new
 document, and until it has, its router refuses the gateway's new token — the caller sees
@@ -427,7 +466,12 @@ The NetBird access policy of the server opens the router port **only while** the
 `workload` role, has the `docker` kind enabled **and** its agent declares `workload_docker`. While the
 declaration is unknown in this process (after a gateway start, or after an unreadable sample) the port
 is closed; the first sample that declares the feature reopens it
-([Networking & Mesh](networking-mesh.md)). Without NetBird the operator's firewall must let the gateway
+([Networking & Mesh](networking-mesh.md)). One exception avoids churn after a gateway restart: the
+NetBird reconcile loop runs at once at start, before any agent has sent its first sample, so for
+**10 minutes after the gateway process started** an unknown declaration **keeps** a router port the
+server's existing policy already opens (role and docker still required). It never opens one; past
+the grace an agent that never declared loses it on the next reconcile, and an agent known to lack
+`workload_docker` loses it at once. Without NetBird the operator's firewall must let the gateway
 reach the port.
 
 ## 5. The container URL
@@ -557,7 +601,8 @@ The agent follows each running container's log and keeps a byte-bounded ring of 
 (whether or not anyone watches) and a 64 KiB live queue per watched container, and sends
 `workload_log` frames `{container_id, scrollback, more, entries: [{at, stream, text, event?,
 exit_code?}]}`. `stream` is `stdout`, `stderr` or `event`; events are the closed set `started`,
-`exited` (with `exit_code`), `stopped` and `dropped` (a typed byte count, never free text). Every
+`exited` (with `exit_code` when the agent could read one; without it the portal shows "exited"
+with no code, never code 0), `stopped` and `dropped` (a typed byte count, never free text). Every
 write is **masked first**: each secret value of at least 8 bytes becomes `${secret:NAME}`, the registry
 credential `${registry_auth}` and its password `${registry_password}`, including a value split across
 two writes (encoded forms are not detected: the guard is against a container echoing its environment,

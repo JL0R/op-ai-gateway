@@ -12,6 +12,15 @@ import (
 	"op-ai-gateway/internal/portal"
 )
 
+// maxWorkloadDocumentBytes bounds the marshalled workload document the gateway
+// sends: the agent reads at most 1 MiB of one WebSocket frame
+// (maxAgentFrameBytes, the agent's gwapi.MaxWSFrameBytes) and of one HTTP
+// response (gwapi.MaxResponseBytes), and a frame over its read limit closes
+// the agent's whole connection. The portal keeps every document under its
+// write-time budget (768 KiB); this is the backstop with room for the frame
+// envelope.
+const maxWorkloadDocumentBytes = int(maxAgentFrameBytes) - 64<<10
+
 // handleAgentWorkloadConfig serves ONE agent its workload document -- the
 // desired state of the Docker containers of its own server, with the router
 // port and token. Like handleAgentTransfers the server comes only from the
@@ -48,6 +57,13 @@ func (s *Server) handleAgentWorkloadConfig(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("workload_config.agent_features_pending", "the workload document is held until the agent declares its features", ""))
 		return
 	}
+	raw, err := json.Marshal(dto)
+	if err == nil && len(raw) > maxWorkloadDocumentBytes {
+		slog.Warn("agent workload document too large to serve; the agent keeps its last one",
+			"server_id", serverID, "bytes", len(raw), "max_bytes", maxWorkloadDocumentBytes)
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("workload_config.read_failed", "could not derive workload document", ""))
+		return
+	}
 	w.Header().Set("ETag", `"`+dto.ETag+`"`)
 	if etagMatches(r.Header.Get("If-None-Match"), dto.ETag) {
 		w.WriteHeader(http.StatusNotModified)
@@ -66,7 +82,8 @@ func (s *Server) PushWorkloadDocument(serverID string) {
 // pushWorkloadDocumentPass derives serverID's document and enqueues it as a
 // workload_config frame on every open connection of the server. It is gated on
 // the agent having declared workload_docker (a binary without it would not
-// understand the frame); a held, failed or timed-out derivation pushes nothing
+// understand the frame); a held, failed or timed-out derivation, and a
+// document over maxWorkloadDocumentBytes, pushes nothing
 // -- the agent's poll is the backstop and the gateway never pushes a document
 // it did not derive.
 func (s *Server) pushWorkloadDocumentPass(serverID string) (sent bool) {
@@ -91,6 +108,12 @@ func (s *Server) pushWorkloadDocumentPass(serverID string) (sent bool) {
 	b, err := json.Marshal(dto)
 	if err != nil {
 		slog.Debug("push workload document: marshal failed", "server_id", serverID, "err", err)
+		return false
+	}
+	if len(b) > maxWorkloadDocumentBytes {
+		// One frame over the agent's read limit would close its connection.
+		slog.Warn("push workload document: too large to push; the agent keeps its last one",
+			"server_id", serverID, "bytes", len(b), "max_bytes", maxWorkloadDocumentBytes)
 		return false
 	}
 	return s.AgentStreams.NotifyWorkloadDocument(serverID, b) > 0
