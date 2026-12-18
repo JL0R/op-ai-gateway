@@ -4324,13 +4324,17 @@ describe('ServerList workload section', () => {
     },
   };
 
-  function renderWorkload(workloadEnabled: boolean, section: 'ai' | 'workload' = 'workload') {
+  function renderWorkload(
+    workloadEnabled: boolean,
+    section: 'ai' | 'workload' = 'workload',
+    rows: PortalServer[] = [wlServer],
+  ) {
     const fakeApi = {
       ...baseServerListApi(),
       adminUsers: vi.fn(async () => ({ data: [] })),
       activeBenchmarks: vi.fn(async () => []),
       serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
-      listWorkloadServers: vi.fn(async () => ({ data: [wlServer] })),
+      listWorkloadServers: vi.fn(async () => ({ data: rows })),
       setWorkloadKinds: vi.fn(async () => wlServer),
     };
     render(
@@ -4341,7 +4345,7 @@ describe('ServerList workload section', () => {
           mirrorEnabled
           t={t}
           api={fakeApi}
-          servers={[]}
+          servers={section === 'ai' ? rows : []}
           setServers={vi.fn()}
           role="admin"
           section={section}
@@ -4379,6 +4383,38 @@ describe('ServerList workload section', () => {
     await clickRowAction(t.serverActionEdit);
     expect(await screen.findByText(t.workloadKindsTitle)).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: t.workloadKindNative })).toBeChecked();
+  });
+
+  it('keeps the workload role removable in the edit form while the module is off', async () => {
+    renderWorkload(false);
+    await screen.findByText('Server wl1');
+    await clickRowAction(t.serverActionEdit);
+    const box = await screen.findByRole('checkbox', { name: t.serverRoleWorkload });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    expect(box).not.toBeChecked();
+    // The kinds editor is only for a running module.
+    expect(screen.queryByText(t.workloadKindsTitle)).not.toBeInTheDocument();
+  });
+
+  it('offers the mirror and copy-jobs actions in the AI section only', async () => {
+    const dualWl = { ...wlServer, roles: ['ai' as const, 'workload' as const] };
+    const renderBoth = (section: 'ai' | 'workload') => {
+      const api = renderWorkload(true, section, [dualWl]);
+      return api;
+    };
+    renderBoth('ai');
+    await screen.findByText('Server wl1');
+    await openRowMenu();
+    expect(await screen.findByRole('menuitem', { name: t.mirrorServerAction })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.serverActionCopyJobs })).toBeInTheDocument();
+    cleanup();
+    renderBoth('workload');
+    await screen.findByText('Server wl1');
+    await openRowMenu();
+    await screen.findByRole('menuitem', { name: t.serverActionEdit });
+    expect(screen.queryByRole('menuitem', { name: t.mirrorServerAction })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: t.serverActionCopyJobs })).toBeNull();
   });
 });
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, Box, Button, Checkbox, Chip, FormControlLabel, Typography } from '@mui/material';
 import type {
   PortalServer,
@@ -117,6 +117,19 @@ export function WorkloadKindsEditor({
   }));
   // QEMU is the only hypervisor and is preselected.
   const [hypervisor, setHypervisor] = useState<'qemu'>(rowOf('vm')?.hypervisor ?? 'qemu');
+  // Follow the server prop (a refresh or a save changes the stored kinds): re-seed the
+  // local selection whenever the stored kinds' content changes.
+  const kindsSignature = rows.map((r) => `${r.kind}:${r.enabled}:${r.hypervisor ?? ''}`).join(',');
+  useEffect(() => {
+    setEnabled({
+      native: rowOf('native')?.enabled ?? false,
+      docker: rowOf('docker')?.enabled ?? false,
+      vm: rowOf('vm')?.enabled ?? false,
+    });
+    setHypervisor(rowOf('vm')?.hypervisor ?? 'qemu');
+    // rowOf is derived from the same rows the signature encodes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kindsSignature]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 

@@ -134,4 +134,29 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       within(screen.getByTestId('workload-kind-docker')).getByText(t.workloadRootless),
     ).toBeInTheDocument();
   });
+
+  it('follows new server props when re-rendered', () => {
+    const ui = (kinds: WorkloadKind[]) => (
+      <ToastProvider>
+        <WorkloadKindsEditor
+          t={t}
+          api={{ setWorkloadKinds: vi.fn() }}
+          server={serverWith(kinds)}
+          onSaved={vi.fn()}
+        />
+      </ToastProvider>
+    );
+    const { rerender } = render(ui(baseKinds));
+    expect(screen.getByRole('checkbox', { name: t.workloadKindDocker })).not.toBeChecked();
+    rerender(
+      ui([
+        { kind: 'native', enabled: true, state: 'usable' },
+        { kind: 'docker', enabled: true, state: 'usable' },
+        { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+      ]),
+    );
+    expect(screen.getByRole('checkbox', { name: t.workloadKindDocker })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: t.workloadKindNative })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: t.workloadKindVm })).not.toBeChecked();
+  });
 });
