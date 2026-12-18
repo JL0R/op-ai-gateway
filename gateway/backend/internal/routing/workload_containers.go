@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package routing
+
+import (
+	"context"
+	"time"
+)
+
+// Container modes: when the agent keeps a container running.
+const (
+	// WorkloadModeOnDemand starts the container on the first request and stops
+	// it after the idle timeout.
+	WorkloadModeOnDemand = "on_demand"
+	// WorkloadModePinned keeps the container running.
+	WorkloadModePinned = "pinned"
+	// WorkloadModeManual runs it only while the admin state forces it.
+	WorkloadModeManual = "manual"
+)
+
+// Container admin states: the manual start and stop. The empty state follows
+// the mode.
+const (
+	WorkloadAdminForceRunning = "force_running"
+	WorkloadAdminForceStopped = "force_stopped"
+)
+
+// WorkloadContainer is one Docker container definition on a workload server.
+// Image carries a sha256 digest. Port is nil for a container without a URL.
+// RegistryAuth is sealed (enc:); the plaintext never reaches the store.
+type WorkloadContainer struct {
+	ID                    string
+	Slug                  string
+	Name                  string
+	ServerID              string
+	Image                 string
+	Port                  *int
+	HealthPath            string
+	Args                  []string
+	Env                   map[string]string
+	MemoryMB              int
+	CPUMillis             *int
+	Mode                  string
+	AdminState            string
+	IdleTimeoutSeconds    int
+	StartupTimeoutSeconds int
+	RegistryAuth          string
+	CreatedBy             string
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+// WorkloadContainerSecret is one secret env value of a container; Value is
+// sealed (enc:).
+type WorkloadContainerSecret struct {
+	Name  string
+	Value string
+}
+
+// WorkloadContainerStore persists container definitions, their secrets and
+// their resource-group grants, plus the server's router address.
+type WorkloadContainerStore interface {
+	// CreateWorkloadContainer stores a new definition. A duplicate slug or id
+	// is ErrConflict; an unknown server is ErrNotFound.
+	CreateWorkloadContainer(ctx context.Context, c WorkloadContainer) error
+	// UpdateWorkloadContainer writes every column except id, slug, created_by
+	// and created_at. An unknown id is ErrNotFound.
+	UpdateWorkloadContainer(ctx context.Context, c WorkloadContainer) error
+	// DeleteWorkloadContainer removes the definition; its secrets and
+	// resource-group links go with it. An unknown id is ErrNotFound.
+	DeleteWorkloadContainer(ctx context.Context, id string) error
+	// WorkloadContainer returns the definition by id, or ErrNotFound.
+	WorkloadContainer(ctx context.Context, id string) (WorkloadContainer, error)
+	// WorkloadContainerBySlug returns the definition by slug, or ErrNotFound.
+	WorkloadContainerBySlug(ctx context.Context, slug string) (WorkloadContainer, error)
+	// WorkloadContainers lists every definition ordered by id; never nil.
+	WorkloadContainers(ctx context.Context) ([]WorkloadContainer, error)
+	// WorkloadContainersByServer lists a server's definitions ordered by id;
+	// never nil.
+	WorkloadContainersByServer(ctx context.Context, serverID string) ([]WorkloadContainer, error)
+	// WorkloadContainerSecrets lists the sealed secrets ordered by name; never
+	// nil.
+	WorkloadContainerSecrets(ctx context.Context, id string) ([]WorkloadContainerSecret, error)
+	// ReplaceWorkloadContainerSecrets sets (insert or overwrite) the named
+	// sealed values and deletes the cleared names in one transaction. An
+	// unknown container is ErrNotFound.
+	ReplaceWorkloadContainerSecrets(ctx context.Context, id string, set map[string]string, clearNames []string) error
+	// SetResourceGroupContainer links the container into the resource group,
+	// idempotent. An unknown group or container is ErrNotFound.
+	SetResourceGroupContainer(ctx context.Context, rgID, containerID string) error
+	// RemoveResourceGroupContainer unlinks; a no-op when not linked.
+	RemoveResourceGroupContainer(ctx context.Context, rgID, containerID string) error
+	// ResourceGroupContainers lists the container ids linked into rgID in
+	// link order; never nil.
+	ResourceGroupContainers(ctx context.Context, rgID string) ([]string, error)
+	// ResourceGroupsByContainer lists the groups the container is linked into,
+	// ordered by id; never nil.
+	ResourceGroupsByContainer(ctx context.Context, containerID string) ([]ResourceGroup, error)
+	// ContainerIDsInResourceGroups returns the distinct container ids linked
+	// into any of rgIDs, sorted; never nil.
+	ContainerIDsInResourceGroups(ctx context.Context, rgIDs []string) ([]string, error)
+	// SetServerWorkloadRouter writes the agent router's port and sealed bearer
+	// token on the server row (the only writer of both). An unknown server is
+	// ErrNotFound.
+	SetServerWorkloadRouter(ctx context.Context, serverID string, port int, sealedToken string) error
+}

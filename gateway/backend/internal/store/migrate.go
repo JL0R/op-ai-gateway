@@ -179,6 +179,7 @@ var migrations = []migration{
 	{version: 143, name: "storage_package_contents", up: migration143Up},
 	{version: 144, name: "storage_github", up: migration144Up},
 	{version: 145, name: "workload_servers_foundation", up: migration145Up},
+	{version: 146, name: "workload_docker_runtime", up: migration146Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6280,4 +6281,85 @@ func migration145Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		created_at `+dl.timestampType()+` not null,
 		primary key (server_id, kind, hypervisor)
 	)`)
+}
+
+// migration146Up lays the Docker runtime for workload servers.
+// workload_containers holds the definitions (image with digest, limits, mode,
+// admin state), cascading with the server. workload_container_secrets holds
+// the sealed env values, cascading with the container.
+// resource_group_containers is the twin of resource_group_vendor_accounts:
+// real foreign keys on both sides, both on delete cascade. The energy table
+// has NO foreign key to workload_containers so the history survives a deleted
+// definition; the container and server names are copied at the first write.
+// ai_servers gains the agent router's port and its sealed bearer token; both
+// are written only by SetServerWorkloadRouter.
+func migration146Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, col := range []string{
+		"workload_router_port integer not null default 0",
+		"workload_router_token text not null default ''",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "ai_servers", col); err != nil {
+			return err
+		}
+	}
+	stmts := []string{
+		`create table if not exists workload_containers (
+			id text primary key,
+			slug text not null unique,
+			name text not null,
+			server_id text not null references ai_servers(id) on delete cascade,
+			image text not null,
+			port integer,
+			health_path text,
+			args text not null default '[]',
+			env text not null default '{}',
+			memory_mb integer not null,
+			cpu_millis integer,
+			mode text not null,
+			idle_timeout_seconds integer not null default 0,
+			startup_timeout_seconds integer not null default 0,
+			admin_state text not null default '',
+			registry_auth text,
+			created_by text not null default '',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create index if not exists idx_workload_containers_server on workload_containers(server_id)`,
+		`create table if not exists workload_container_secrets (
+			container_id text not null references workload_containers(id) on delete cascade,
+			name text not null,
+			value text not null,
+			primary key (container_id, name)
+		)`,
+		`create table if not exists resource_group_containers (
+			resource_group_id text not null,
+			container_id text not null,
+			created_at ` + ts + ` not null,
+			unique(resource_group_id, container_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade,
+			foreign key(container_id) references workload_containers(id) on delete cascade
+		)`,
+		`create index if not exists idx_resource_group_containers_container on resource_group_containers(container_id)`,
+		`create table if not exists workload_container_energy (
+			container_id text not null,
+			server_id text not null,
+			container_name text,
+			server_name text,
+			bucket_start ` + ts + ` not null,
+			cpu_seconds double precision not null default 0,
+			host_busy_seconds double precision not null default 0,
+			energy_wh double precision not null default 0,
+			energy_marginal_wh double precision not null default 0,
+			energy_source text not null default 'unpriced',
+			unique(container_id, bucket_start)
+		)`,
+		`create index if not exists idx_workload_container_energy_server on workload_container_energy(server_id, bucket_start)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

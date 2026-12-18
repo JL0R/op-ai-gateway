@@ -22,7 +22,7 @@ func TestMigration142InstalledPackageShared(t *testing.T) {
 		if _, ok := tableColumnDecls(ctx, t, s, "server_installed_packages")["shared"]; ok {
 			t.Fatal("server_installed_packages already has shared at v141")
 		}
-		seedBinariesServer(ctx, t, s, "srv_m142", now)
+		seedM137Server(ctx, t, s, "srv_m142", "ai", now)
 		if _, err := s.exec(ctx, `insert into server_installed_packages
 			(server_id, install_job_id, kind, name, digest, path, files, bytes, installed_at)
 			values ('srv_m142', 'sjb_m142', 'binary', 'llama', ?, '/opt/bin/llama', 1, 2, ?)`, strings.Repeat("ab", 32), now); err != nil {

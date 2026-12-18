@@ -255,6 +255,20 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 		if err := s.ReplaceWorkloadKinds(ctx, "srv_casc", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
 			t.Fatalf("replace workload kinds: %v", err)
 		}
+		// Docker container definitions (migration 146): the definition, a
+		// sealed secret and a resource-group link all go with the server.
+		if err := s.CreateWorkloadContainer(ctx, routing.WorkloadContainer{
+			ID: "wc_casc", Slug: "casc", Name: "Cascade", ServerID: "srv_casc", Image: "img@sha256:casc",
+			MemoryMB: 64, Mode: routing.WorkloadModePinned, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("create workload container: %v", err)
+		}
+		if err := s.ReplaceWorkloadContainerSecrets(ctx, "wc_casc", map[string]string{"K": "enc:casc"}, nil); err != nil {
+			t.Fatalf("set workload container secret: %v", err)
+		}
+		if err := s.SetResourceGroupContainer(ctx, cascadeResourceGroupID, "wc_casc"); err != nil {
+			t.Fatalf("link workload container: %v", err)
+		}
 
 		// --- every read must see the seeded row BEFORE the delete, so a
 		// post-delete "empty" assertion is never vacuous.
@@ -496,6 +510,24 @@ func assertCascadeState(t *testing.T, ctx context.Context, s routing.Store, affi
 		t.Fatalf("%s: WorkloadKinds: %v", stage, err)
 	}
 	check("workload_server_kinds", len(workloadKinds) > 0)
+
+	containers, err := s.WorkloadContainersByServer(ctx, "srv_casc")
+	if err != nil {
+		t.Fatalf("%s: WorkloadContainersByServer: %v", stage, err)
+	}
+	check("workload_containers", len(containers) > 0)
+
+	containerSecrets, err := s.WorkloadContainerSecrets(ctx, "wc_casc")
+	if err != nil {
+		t.Fatalf("%s: WorkloadContainerSecrets: %v", stage, err)
+	}
+	check("workload_container_secrets", len(containerSecrets) > 0)
+
+	containerLinks, err := s.ResourceGroupContainers(ctx, cascadeResourceGroupID)
+	if err != nil {
+		t.Fatalf("%s: ResourceGroupContainers: %v", stage, err)
+	}
+	check("resource_group_containers", len(containerLinks) > 0)
 }
 
 // TestRoutingStoreDeleteApplicationAndMappingCascade covers the same defect
