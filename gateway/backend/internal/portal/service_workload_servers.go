@@ -167,7 +167,8 @@ func workloadKindCapsFor(caps *WorkloadCaps, kind routing.WorkloadKind) *Workloa
 
 // workloadKindStates lists every enabled kind with its effective state, plus
 // every kind the agent reports as allowed but that is not enabled (as
-// not_enabled, carrying what the agent reported), in canonical order.
+// not_enabled, carrying what the agent reported while it is online), in
+// canonical order.
 //
 // An enabled kind is, in precedence: agent_offline (agent not online or its
 // declaration unknown), agent_unsupported (no workload_role), not_allowed (no
@@ -194,9 +195,13 @@ func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, onli
 		switch {
 		case !isEnabled:
 			dto.State = WorkloadStateNotEnabled
-			available := kc.Available
-			dto.Available = &available
-			dto.Reason, dto.Version, dto.Rootless = kc.Reason, kc.Version, kc.Rootless
+			// The in-memory block is never aged out, so an agent that is not
+			// online (or whose features are unknown) reports nothing current.
+			if online && featuresKnown {
+				available := kc.Available
+				dto.Available = &available
+				dto.Reason, dto.Version, dto.Rootless = kc.Reason, kc.Version, kc.Rootless
+			}
 		case !online || !featuresKnown:
 			dto.State = WorkloadStateAgentOffline
 		case !hasFeature:

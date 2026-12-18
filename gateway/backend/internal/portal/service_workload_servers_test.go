@@ -67,6 +67,14 @@ func TestWorkloadKindStates(t *testing.T) {
 			[]WorkloadKindDTO{{Kind: "vm", Hypervisor: "qemu", Enabled: false, State: "not_enabled", Available: boolPtr(false), Reason: "kvm_missing"}},
 		},
 		{
+			"allowed but not enabled, agent offline hides the stale probe data", nil, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true, Version: "27.3.1", Rootless: true, Reason: "docker_no_access"}}, false, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", State: "not_enabled"}},
+		},
+		{
+			"allowed but not enabled, features unknown hides the stale probe data", nil, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true, Version: "27.3.1"}}, true, false, true,
+			[]WorkloadKindDTO{{Kind: "docker", State: "not_enabled"}},
+		},
+		{
 			"not enabled and not allowed is not listed", nil, &WorkloadCaps{Native: &WorkloadKindCaps{Allowed: false}}, true, true, true,
 			[]WorkloadKindDTO{},
 		},
