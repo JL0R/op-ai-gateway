@@ -297,6 +297,19 @@ type Config struct {
 	StorageModelsDir   string
 	InstallBinariesDir string
 	InstallModelsDir   string
+	// WorkloadAllowNative, WorkloadAllowDocker and WorkloadAllowQEMU are the
+	// operator's local opt-ins for the workload role: whether the gateway may
+	// run native processes, Docker containers or QEMU virtual machines on this
+	// server. All default to false. Same operator-only provenance as the
+	// runtime allowlists: they come ONLY from this local file or environment,
+	// never from the gateway, and have no flag form.
+	WorkloadAllowNative bool
+	WorkloadAllowDocker bool
+	WorkloadAllowQEMU   bool
+	// WorkloadDockerSocket is the optional absolute path of the Docker (or
+	// Podman) API socket the workload role uses. Empty means the platform
+	// default. File or environment only, no flag form. It is never logged.
+	WorkloadDockerSocket string
 	// InstallAllowScripts is the operator's opt-in for install scripts: a
 	// binary package whose op-package.json names one is installed only while
 	// it is on, and the script then runs at the package's final path (never
@@ -624,6 +637,11 @@ type fileConfig struct {
 	StorageModelsDir   string `json:"storage_models_dir"`
 	InstallBinariesDir string `json:"install_binaries_dir"`
 	InstallModelsDir   string `json:"install_models_dir"`
+	// The workload opt-ins: pointer bools so env > file > default works.
+	WorkloadAllowNative  *bool  `json:"workload_allow_native"`
+	WorkloadAllowDocker  *bool  `json:"workload_allow_docker"`
+	WorkloadAllowQEMU    *bool  `json:"workload_allow_qemu"`
+	WorkloadDockerSocket string `json:"workload_docker_socket"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
 	InstallAllowScripts *bool `json:"install_allow_scripts"`
 	// InstallDedupHardlinks: a pointer bool for the same reason.
@@ -800,6 +818,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		RuntimeWSLExe:                 resolveWSLExe(getenv("OP_AGENT_RUNTIME_WSL_EXE"), file.RuntimeWSLExe),
 		AgentKey:                      resolveTrimmed(getenv("OP_AGENT_AGENT_KEY"), file.AgentKey),
 		RuntimeWSLUser:                resolveTrimmed(getenv("OP_AGENT_RUNTIME_WSL_USER"), file.RuntimeWSLUser),
+		WorkloadAllowNative:           resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_NATIVE"), file.WorkloadAllowNative),
+		WorkloadAllowDocker:           resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_DOCKER"), file.WorkloadAllowDocker),
+		WorkloadAllowQEMU:             resolveBool(false, false, getenv("OP_AGENT_WORKLOAD_ALLOW_QEMU"), file.WorkloadAllowQEMU),
+		WorkloadDockerSocket:          resolveTrimmed(getenv("OP_AGENT_WORKLOAD_DOCKER_SOCKET"), file.WorkloadDockerSocket),
 		StorageBinariesDir:            resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
 		StorageModelsDir:              resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		InstallBinariesDir:            resolveTrimmed(getenv("OP_AGENT_INSTALL_BINARIES_DIR"), file.InstallBinariesDir),
@@ -1519,6 +1541,11 @@ func (c Config) validateStorageTokenEnvs() error {
 	return nil
 }
 
+// WorkloadConfigured reports whether any workload opt-in is on.
+func (c Config) WorkloadConfigured() bool {
+	return c.WorkloadAllowNative || c.WorkloadAllowDocker || c.WorkloadAllowQEMU
+}
+
 // StorageConfigured reports whether either storage directory is set.
 func (c Config) StorageConfigured() bool {
 	return c.StorageBinariesDir != "" || c.StorageModelsDir != ""
@@ -1790,6 +1817,11 @@ func (c Config) Validate() error {
 		if d.value != "" && !filepath.IsAbs(d.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", d.key, d.value)
 		}
+	}
+	// Not in the list above: its error must not echo the path (the socket
+	// location is never logged).
+	if c.WorkloadDockerSocket != "" && !filepath.IsAbs(c.WorkloadDockerSocket) {
+		return fmt.Errorf("workload_docker_socket must be an absolute path")
 	}
 	if c.MirrorConfigured() && !c.StorageConfigured() {
 		return fmt.Errorf("mirror_dir needs storage_binaries_dir or storage_models_dir: the mirror is served by the storage server")

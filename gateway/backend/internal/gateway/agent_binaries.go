@@ -728,6 +728,35 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // exactly one, and every entry needs a root.
   "install_wsl_helpers": [],
 
+  // Allow the gateway to run native processes as workloads on this server. File
+  // or environment only (OP_AGENT_WORKLOAD_ALLOW_NATIVE), no flag. false (the
+  // default) means this server offers no native workloads, whatever the
+  // gateway says. Only the local operator can turn it on; a native workload
+  // runs with the agent's own account.
+  "workload_allow_native": false,
+
+  // Allow the gateway to run Docker containers as workloads on this server.
+  // File or environment only (OP_AGENT_WORKLOAD_ALLOW_DOCKER), no flag. false
+  // (the default) means no Docker workloads. Docker control is root-equivalent:
+  // whoever can start containers can read and change the whole host. On Linux
+  // the agent's user must be in the docker group; rootless Docker or Podman
+  // through workload_docker_socket is the safer option.
+  "workload_allow_docker": false,
+
+  // Allow the gateway to run QEMU virtual machines as workloads on this server.
+  // File or environment only (OP_AGENT_WORKLOAD_ALLOW_QEMU), no flag. false
+  // (the default) means no virtual machines. Hardware virtualisation control is
+  // root-equivalent in effect: on Linux the agent's user must be in the kvm
+  // group, and a QEMU binary must be installed.
+  "workload_allow_qemu": false,
+
+  // Absolute path of the Docker (or Podman) API socket used for Docker
+  // workloads. File or environment only (OP_AGENT_WORKLOAD_DOCKER_SOCKET), no
+  // flag. Empty (the default) means the platform's standard Docker socket. A
+  // rootless Docker or Podman socket of the agent's own user avoids handing out
+  // root-equivalent access. The path itself is never logged or reported.
+  "workload_docker_socket": "",
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with
