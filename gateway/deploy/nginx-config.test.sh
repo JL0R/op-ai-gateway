@@ -18,12 +18,12 @@
 #  could keep an armed plaintext gate extinguished against the attacker) -- and
 #  X-OP-Edge-Scheme. The sixth is SET from $scheme and never blanked -- it is the
 #  gateway's only unforgeable statement about the last hop, and a "" would make it
-#  useless. Twenty-one blocks: server-80, server-443 and the five WebSocket locations (the
-#  agent stream, the live-transcription stream, the voice-chat stream and the two realtime
-#  locations, /v1/realtime and its /openai/ alias), in each of the three deployable
-#  configurations (the two compose variants share locations.conf, so the twenty-one live in
-#  sixteen physical text blocks: six server blocks, plus the five WebSocket locations in
-#  each of locations.conf and the ConfigMap).
+#  useless. Twenty-four blocks: server-80, server-443 and the six WebSocket locations (the
+#  agent stream, the live-transcription stream, the voice-chat stream, the two realtime
+#  locations, /v1/realtime and its /openai/ alias, and the /containers/ proxy), in each of
+#  the three deployable configurations (the two compose variants share locations.conf, so
+#  the twenty-four live in eighteen physical text blocks: six server blocks, plus the six
+#  WebSocket locations in each of locations.conf and the ConfigMap).
 #  It also pins the structural invariants: `listen 80` and the ACME challenge location
 #  survive, `listen 443 ssl` exists, and the shared include is NOT a *.conf under
 #  conf.d/ (nginx auto-includes those at HTTP level, where `location` is illegal).
@@ -179,15 +179,15 @@ for entry in $CONFIGURATIONS; do
     done < "$work/hb.txt"
   done
   note "$name: $blocks header-setting block(s), all six directives present"
-  [ "$blocks" -eq 7 ] \
-    || bad "$name: expected 7 header-setting blocks (server-80, server-443, the agent, live-transcription, voice-chat and the two realtime WebSocket locations), found $blocks"
+  [ "$blocks" -eq 8 ] \
+    || bad "$name: expected 8 header-setting blocks (server-80, server-443, the agent, live-transcription, voice-chat, the two realtime and the /containers/ WebSocket locations), found $blocks"
   total_blocks=$((total_blocks + blocks))
   IFS='
 '
 done
 IFS=$old_ifs
-note "total across the three configurations: $total_blocks (expected 21)"
-[ "$total_blocks" -eq 21 ] || bad "expected 21 header-setting blocks in total, found $total_blocks"
+note "total across the three configurations: $total_blocks (expected 24)"
+[ "$total_blocks" -eq 24 ] || bad "expected 24 header-setting blocks in total, found $total_blocks"
 
 # A blanked X-OP-Edge-Scheme anywhere is fatal, however it is written.
 for f in nginx/default.conf nginx/default.no-netbird.conf nginx/locations.conf "$CONFIGMAP"; do
@@ -291,6 +291,47 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
       sed 's/^/      /' "$work/rt.txt"
     fi
   done
+  # The workload container proxy (/containers/<slug>/...) carries a container's web UI:
+  # WebSockets, server-sent events and uploads of any size, idle for long stretches. The
+  # location must upgrade the connection, stream both directions unbuffered, lift the
+  # body cap and keep every idle limit at a day (the gateway's per-container idle timeout,
+  # at most 86400 s, is the intended fuse), and ^~ keeps a regex location from claiming it.
+  grep -q '^[[:space:]]*location \^~ /containers/ {' "$f" \
+    || bad "$f: the '^~ /containers/' location is gone -- the workload container proxy depends on it"
+  awk '
+       { line = $0; sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line) }
+       line == "location ^~ /containers/ {" { inb = 1; next }
+       inb && line ~ /^proxy_http_version[ \t]+1\.1;$/ { v11 = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Upgrade[ \t]+\$http_upgrade;$/ { up = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Connection[ \t]+"upgrade";$/ { conn = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+Host[ \t]+\$http_host;$/ { host = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-Auth[ \t]+"";$/ { ia = 1 }
+       inb && line ~ /^proxy_set_header[ \t]+X-OP-Internal-User[ \t]+"";$/ { iu = 1 }
+       inb && line ~ /^proxy_buffering[ \t]+off;$/ { buf = 1 }
+       inb && line ~ /^proxy_request_buffering[ \t]+off;$/ { rbuf = 1 }
+       inb && line ~ /^client_max_body_size[ \t]+0;$/ { cap = 1 }
+       inb && line ~ /^client_body_timeout[ \t]+86400s;$/ { cb = 1 }
+       inb && line ~ /^proxy_read_timeout[ \t]+86400s;$/ { rd = 1 }
+       inb && line ~ /^proxy_send_timeout[ \t]+86400s;$/ { sd = 1 }
+       inb && line == "}" { inb = 0 }
+       END {
+         if (!v11) print "proxy_http_version 1.1 missing"
+         if (!up) print "Upgrade $http_upgrade missing"
+         if (!conn) print "Connection \"upgrade\" missing"
+         if (!host) print "Host $http_host missing"
+         if (!ia) print "X-OP-Internal-Auth not blanked"
+         if (!iu) print "X-OP-Internal-User not blanked"
+         if (!buf) print "proxy_buffering off missing"
+         if (!rbuf) print "proxy_request_buffering off missing"
+         if (!cap) print "client_max_body_size 0 missing"
+         if (!cb) print "client_body_timeout 86400s missing"
+         if (!rd) print "proxy_read_timeout 86400s missing"
+         if (!sd) print "proxy_send_timeout 86400s missing"
+       }' "$f" > "$work/ct.txt"
+  if [ -s "$work/ct.txt" ]; then
+    bad "$f: the /containers/ location is incomplete:"
+    sed 's/^/      /' "$work/ct.txt"
+  fi
   # The bearer live endpoint is a chunked FULL-DUPLEX POST: without an unbuffered request
   # body nginx holds the PCM until the speaker stops and no transcript ever comes back.
   awk '/^[ \t]*location[ \t]+~[ \t]+\^\/\(\?:openai\/\)\?v1\/audio\/transcriptions\/live\$/ { inb = 1 }

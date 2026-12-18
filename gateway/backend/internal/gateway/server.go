@@ -941,9 +941,14 @@ type Server struct {
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
 
-	containerRouterOnce    sync.Once
-	containerRouter        *storageListenerClient
-	containerHeaderTimeout func(startupSeconds int) time.Duration
+	// containerRouter proxies container URLs to agent workload routers;
+	// built on first use (containerRouterClient), or set by a test.
+	// containerHeaderTimeout and containerRecheckInterval replace the header
+	// budget rule and the 60 s session re-check in tests.
+	containerRouterOnce      sync.Once
+	containerRouter          *storageListenerClient
+	containerHeaderTimeout   func(startupSeconds int) time.Duration
+	containerRecheckInterval time.Duration
 
 	// settingsVolatile mirrors ServerDeps.SettingsVolatile — the volatile flag the
 	// subscription dispatch path passes to vendorauth.SealTokenSet when it reseals
@@ -1731,6 +1736,12 @@ func (s *Server) serveWith(w http.ResponseWriter, r *http.Request, mux http.Hand
 		// NetBird mesh when netbird_only is on.
 		writeJSON(handler, http.StatusForbidden, apierror.Response("netbird.only",
 			"agent endpoint is restricted to the NetBird network", ""))
+	case public && strings.HasPrefix(r.URL.Path, containerPathPrefix):
+		// The container URL's remainder is forwarded verbatim ("//", "." and
+		// ".." included; the slug is validated, so nothing escapes
+		// /containers/<slug>), so ServeMux's path cleaning is bypassed.
+		r.Pattern = containerPathPrefix
+		s.handleContainerProxy(handler, r)
 	default:
 		mux.ServeHTTP(handler, r)
 	}
@@ -1917,7 +1928,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
-	s.mux.HandleFunc("/containers/", s.handleContainerProxy)
+	// Public requests reach the container proxy straight from serveWith,
+	// before ServeMux would clean (301) a path with "//", "." or "..".
+	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)

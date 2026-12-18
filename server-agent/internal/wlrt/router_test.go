@@ -351,3 +351,63 @@ func TestRouterTokenRotationClosesUpgradedConnections(t *testing.T) {
 		t.Fatal("connection stayed open after the token rotated")
 	}
 }
+
+// TestRouterMarksItsOwnAnswers: every answer the router writes itself carries
+// RouterErrorHeader; a container's own answer never does.
+func TestRouterMarksItsOwnAnswers(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer up.Close()
+	fe := &fakeEnsurer{addr: hostOf(up)}
+	srv := routerServer(t, fe)
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/c/abc/x", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 401 || resp.Header.Get(RouterErrorHeader) != "1" {
+		t.Fatalf("unauthorized: %d %v", resp.StatusCode, resp.Header)
+	}
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 503 || r.Header.Get(RouterErrorHeader) != "" {
+		t.Fatalf("container 503: %d %v", r.StatusCode, r.Header)
+	}
+	fe.err = ErrNotFound
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 404 || r.Header.Get(RouterErrorHeader) != "1" {
+		t.Fatalf("not found: %d %v", r.StatusCode, r.Header)
+	}
+	fe.err = ErrStartTimeout
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 503 || r.Header.Get(RouterErrorHeader) != "1" {
+		t.Fatalf("start timeout: %d %v", r.StatusCode, r.Header)
+	}
+	up.Close()
+	fe.err = nil
+	if r := authedGet(t, srv.URL+"/c/abc/x", nil); r.StatusCode != 503 || r.Header.Get(RouterErrorHeader) != "1" {
+		t.Fatalf("upstream unreachable: %d %v", r.StatusCode, r.Header)
+	}
+}
+
+// TestRouterStripsContainerOPHeaders: a container cannot forge the marker or
+// any other X-OP-* response header.
+func TestRouterStripsContainerOPHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-OP-Router-Error", "1")
+		w.Header()["x-op-lower"] = []string{"y"}
+		w.Header().Set("X-Op-Served-Instance", "forged")
+		w.Header().Set("X-App", "kept")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer up.Close()
+	srv := routerServer(t, &fakeEnsurer{addr: hostOf(up)})
+	resp := authedGet(t, srv.URL+"/c/abc/x", nil)
+	if resp.StatusCode != 404 || resp.Header.Get("X-App") != "kept" {
+		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
+	}
+	for name := range resp.Header {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			t.Fatalf("%s reached the gateway", name)
+		}
+	}
+}

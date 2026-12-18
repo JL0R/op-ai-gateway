@@ -4,7 +4,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,8 +18,8 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -33,10 +35,29 @@ const (
 	// for the response-header budget: the cold start plus a slow first answer.
 	containerHeaderGrace = 600 * time.Second
 
+	// containerRecheckEvery is how often a running response or WebSocket
+	// session re-checks the token, the grant and the module.
+	containerRecheckEvery = 60 * time.Second
+
+	// codeContainerBodyStalled answers a request whose body stopped arriving
+	// for the idle timeout before the container answered.
+	codeContainerBodyStalled = "container.request_body_stalled"
+
+	// routerErrorHeader marks an answer the agent's workload router wrote
+	// itself (server-agent wlrt.RouterErrorHeader); the router drops every
+	// X-OP-* header of a container response, so a container cannot forge it.
+	routerErrorHeader = "X-OP-Router-Error"
+	// maxRouterErrorBody bounds the router's own JSON answer.
+	maxRouterErrorBody = 4 << 10
+
 	containerRouterDialTimeout = 10 * time.Second
 	containerRouterTLSTimeout  = 10 * time.Second
 	containerRouterIdleConns   = 16
 )
+
+// containerProxyScopes are the token scopes that reach a container: users
+// carry gateway:use, services llm:invoke.
+var containerProxyScopes = []string{scopeGatewayUse, scopeLLMInvoke}
 
 // errContainerHeaderTimeout ends a request whose headers missed the budget.
 var errContainerHeaderTimeout = errors.New("container response headers timed out")
@@ -124,6 +145,65 @@ func writeContainerUnavailable(w http.ResponseWriter, reason string) {
 	writeJSON(w, http.StatusServiceUnavailable, body)
 }
 
+// rewrapRouterError turns an answer the agent router wrote itself (marked
+// with routerErrorHeader) into the gateway's error format. The router is
+// semi-trusted: only its known codes are kept, a reason only when it is a
+// plain identifier. router.unauthorized means the router has another token
+// than the gateway (a rotation the agent has not applied yet): the caller
+// sees 503 agent_offline and a Warn makes the mismatch visible. The marker
+// never reaches the caller (hardenContainerResponse drops X-OP-*).
+func rewrapRouterError(ctx context.Context, res *http.Response, c routing.WorkloadContainer) {
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxRouterErrorBody))
+	_ = res.Body.Close()
+	var agent struct {
+		Code   string `json:"code"`
+		Reason string `json:"reason"`
+	}
+	_ = json.Unmarshal(raw, &agent)
+	var body containerErrorBody
+	status := res.StatusCode
+	switch {
+	case agent.Code == "router.unauthorized" || status == http.StatusUnauthorized:
+		slog.WarnContext(ctx, "workload router refused the gateway's router token; the agent has not applied the current workload document",
+			"server_id", c.ServerID, "container_id", c.ID)
+		status = http.StatusServiceUnavailable
+		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, "the container is not available", portal.ContainerUnavailableAgentOffline
+	case agent.Code == codeContainerNotFound || status == http.StatusNotFound:
+		status = http.StatusNotFound
+		body.Error.Code, body.Error.Message = codeContainerNotFound, "container not found"
+	case agent.Code == codeContainerUnavailable:
+		status = http.StatusServiceUnavailable
+		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, "the container is not available", plainReason(agent.Reason)
+	case agent.Code == "router.bad_path":
+		status = http.StatusBadRequest
+		body.Error.Code, body.Error.Message = "container.bad_path", "the container path is not a valid escaped path"
+	default:
+		status = http.StatusBadGateway
+		body.Error.Code, body.Error.Message = "container.router_error", "the container router answered with an unexpected error"
+	}
+	out, _ := json.Marshal(body)
+	res.StatusCode, res.Status = status, ""
+	res.Body = io.NopCloser(bytes.NewReader(out))
+	res.ContentLength = int64(len(out))
+	res.Header = http.Header{}
+	res.Header.Set("Content-Type", "application/json")
+	res.Header.Set("Content-Length", strconv.Itoa(len(out)))
+}
+
+// plainReason keeps a reason of lowercase letters, digits and underscores (at
+// most 64), else "".
+func plainReason(r string) string {
+	if r == "" || len(r) > 64 {
+		return ""
+	}
+	for _, ch := range r {
+		if (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_' {
+			return ""
+		}
+	}
+	return r
+}
+
 // handleContainerProxy serves /containers/<slug>/<path...>: an API bearer token
 // (gateway:use or llm:invoke; no portal session, which would let a container
 // serve script under the portal origin), the workload module, the grant
@@ -138,10 +218,11 @@ func (s *Server) handleContainerProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, apierror.Response(codeContainerNotFound, "container not found", ""))
 		return
 	}
-	token, ok := s.requireAnyScope(w, r, scopeGatewayUse, scopeLLMInvoke)
+	token, ok := s.requireAnyScope(w, r, containerProxyScopes...)
 	if !ok || !s.requireWorkloadModule(w, r) {
 		return
 	}
+	credential := r.Header.Get("Authorization")
 	rec := &containerAccessWriter{ResponseWriter: w}
 	entry := newContainerAccessEntry(token, r.Method)
 	defer func() { entry.write(r.Context(), rec) }()
@@ -168,7 +249,7 @@ func (s *Server) handleContainerProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyContainer(rec, r, containerProxyTarget{
-		container: c, slug: slug, path: path, rawPath: rest, route: route,
+		container: c, slug: slug, path: path, rawPath: rest, route: route, credential: credential,
 	}, entry)
 }
 
@@ -178,14 +259,22 @@ type containerProxyTarget struct {
 	slug          string
 	path, rawPath string // the remainder after /containers/<slug>, unescaped and escaped
 	route         portal.ContainerRouterTarget
+	credential    string // the caller's Authorization value, for the session re-check; never logged
 }
 
 // proxyContainer forwards r to the agent router with the container timer
-// model: the response headers must arrive within the header budget; after
-// them there is no total deadline, only the idle timeout (no byte in either
-// direction), and the model path's stream watchdog never applies. Bodies
-// stream unbuffered (every write is flushed) and WebSocket upgrades are passed
-// through by httputil.ReverseProxy.
+// model (container_proxy_timers.go):
+//
+//   - while a request body uploads, the idle timeout applies to it;
+//   - once the body is complete (at once without one) the response headers
+//     must arrive within the header budget (startup_timeout_seconds + 600 s);
+//   - after the headers there is no total deadline, only the idle timeout (no
+//     byte in either direction), and a re-check of the token, the grant and
+//     the module every containerRecheckEvery;
+//   - the model path's stream watchdog never applies.
+//
+// Bodies stream unbuffered (every write is flushed) and WebSocket upgrades
+// are passed through by httputil.ReverseProxy.
 func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t containerProxyTarget, entry *containerAccessEntry) {
 	base, err := url.Parse(t.route.BaseURL)
 	if err != nil || base.Host == "" {
@@ -203,13 +292,61 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	idle := newIdleWatch(t.route.IdleTimeout, cancel)
+	var revoked, bodyDone atomic.Bool
+	hasBody := r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody
+	rc := http.NewResponseController(w)
+	// abort ends the exchange. The outbound transport returns only once its
+	// body writer stopped, so a body read that blocks on a stalled client is
+	// unblocked by an immediate read deadline (the body is not complete, so
+	// this is never an upgraded connection).
+	abort := cancel
+	if hasBody {
+		abort = func() {
+			cancel()
+			if !bodyDone.Load() {
+				_ = rc.SetReadDeadline(time.Now())
+			}
+		}
+	}
+	idle := newIdleWatch(t.route.IdleTimeout, abort)
 	defer idle.stop()
-	headers := newHeaderDeadline(s.containerHeaderBudget(t.container), cancel)
+	headers := newHeaderDeadline(s.containerHeaderBudget(t.container), abort)
 	defer headers.stop()
 
-	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = &countingBody{ReadCloser: r.Body, n: &entry.bytesIn, idle: idle}
+	if hasBody {
+		// Full duplex: a container may answer while the body still uploads,
+		// and net/http must not try to drain the body before the headers
+		// (it would block on a client that stopped sending).
+		_ = rc.EnableFullDuplex()
+		defer func() {
+			// A body left unread (an early answer, a stalled upload) must not
+			// hold the handler: net/http reads it after the handler, and the
+			// read deadline is lifted.
+			if !bodyDone.Load() {
+				_ = rc.SetReadDeadline(time.Now())
+			}
+		}()
+		idle.start()
+	} else {
+		headers.arm()
+	}
+	// closeIfBodyUnread ends the keep-alive connection when an answer goes
+	// out before the request body was read to its end: the rest of that body
+	// would otherwise be parsed as the connection's next request.
+	closeIfBodyUnread := func(h http.Header) {
+		if hasBody && !bodyDone.Load() {
+			h.Set("Connection", "close")
+		}
+	}
+	// The counting wrapper goes on the outbound copy only: net/http's own
+	// end-of-request bookkeeping keeps seeing the original body.
+	out := r.WithContext(ctx)
+	if hasBody {
+		out.Body = &countingBody{ReadCloser: r.Body, n: &entry.bytesIn, idle: idle, onEOF: func() {
+			bodyDone.Store(true)
+			idle.pause()
+			headers.arm()
+		}}
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport:     tr,
@@ -221,6 +358,9 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 			if !headers.arrived() {
 				return errContainerHeaderTimeout
 			}
+			if res.Header.Get(routerErrorHeader) != "" && res.StatusCode != http.StatusSwitchingProtocols {
+				rewrapRouterError(r.Context(), res, t.container)
+			}
 			hardenContainerResponse(res.Header)
 			if res.StatusCode == http.StatusSwitchingProtocols {
 				entry.status.Store(int64(res.StatusCode))
@@ -229,16 +369,28 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 				}
 			} else {
 				res.Body = &countingBody{ReadCloser: res.Body, idle: idle}
+				closeIfBodyUnread(res.Header)
 			}
-			idle.start()
+			idle.resumeFinal()
+			go s.recheckContainerSession(ctx, t, entry, func() {
+				revoked.Store(true)
+				abort()
+			})
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			closeIfBodyUnread(w.Header())
 			switch {
 			case headers.timedOut():
 				writeContainerUnavailable(w, "start_timeout")
-			case r.Context().Err() != nil || idle.fired():
-				// The caller went away, or the idle timeout ended it.
+			case idle.fired() && !headers.done():
+				// Before the caller-gone check: the read deadline that unblocks
+				// the stalled body also ends the request context.
+				writeJSON(w, http.StatusRequestTimeout, apierror.Response(codeContainerBodyStalled, "the request body stopped arriving", ""))
+			case r.Context().Err() != nil:
+				// The caller went away.
+			case idle.fired() || revoked.Load():
+				// The idle timeout or the session re-check ended it.
 			default:
 				slog.DebugContext(r.Context(), "container router unreachable", "container_id", t.container.ID, "error", err.Error())
 				writeContainerUnavailable(w, portal.ContainerUnavailableAgentOffline)
@@ -246,7 +398,64 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 		},
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
-	proxy.ServeHTTP(w, r.WithContext(ctx))
+	proxy.ServeHTTP(w, out)
+}
+
+// recheckContainerSession re-checks a running response or WebSocket session
+// every containerRecheckEvery (60 s): the caller's token must still resolve
+// with a container scope, the workload module must be on and the grant must
+// still hold for the same container. Any failure, a store error included
+// (fail closed: a client simply reconnects), ends the session. It returns
+// when ctx ends.
+func (s *Server) recheckContainerSession(ctx context.Context, t containerProxyTarget, entry *containerAccessEntry, end func()) {
+	every := s.containerRecheckInterval
+	if every <= 0 {
+		every = containerRecheckEvery
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		reason := s.containerSessionRefusal(ctx, t)
+		if reason == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.InfoContext(ctx, "container session closed",
+			"reason", reason, "container_id", t.container.ID,
+			"principal_id", entry.principalID, "principal_kind", entry.principalKind)
+		end()
+		return
+	}
+}
+
+// containerSessionRefusal is "" while the session may go on, else the reason
+// it must end.
+func (s *Server) containerSessionRefusal(ctx context.Context, t containerProxyTarget) string {
+	if s.Tokens == nil {
+		return "token_revoked"
+	}
+	token, ok := s.Tokens.LookupBearer(t.credential)
+	if !ok || !hasAnyScope(token, containerProxyScopes) {
+		return "token_revoked"
+	}
+	if err := s.Portal.RequireWorkloadModule(ctx); err != nil {
+		return "module_disabled"
+	}
+	c, err := s.Portal.ContainerAccess(ctx, token, t.slug)
+	switch {
+	case errors.Is(err, portal.ErrContainerNotFound) || (err == nil && c.ID != t.container.ID):
+		return "grant_revoked"
+	case err != nil:
+		return "grant_check_failed"
+	}
+	return ""
 }
 
 // rewriteContainerRequest builds the outbound request: the router URL with the
@@ -285,160 +494,27 @@ func rewriteContainerRequest(pr *httputil.ProxyRequest, base *url.URL, t contain
 	pr.Out.Header.Set("X-Forwarded-Prefix", strings.TrimSuffix(containerPathPrefix, "/")+"/"+t.slug)
 }
 
+// originScopedHeaders act on the whole gateway origin, not on the container's
+// path: cookies (the portal session lives there), site-data wipes, HSTS and
+// widening a service worker's scope. A container never sets them.
+var originScopedHeaders = []string{"Set-Cookie", "Clear-Site-Data", "Strict-Transport-Security", "Service-Worker-Allowed"}
+
 // hardenContainerResponse sandboxes what a container serves under the gateway
-// origin: a CSP of "sandbox" unless the container sent its own, and nosniff.
+// origin: the origin-scoped headers and every X-OP-* header are dropped, a
+// CSP of "sandbox" is added unless the container sent its own, and nosniff.
 func hardenContainerResponse(h http.Header) {
+	for _, name := range originScopedHeaders {
+		h.Del(name)
+	}
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			delete(h, name)
+		}
+	}
 	if len(h.Values("Content-Security-Policy")) == 0 {
 		h.Set("Content-Security-Policy", "sandbox")
 	}
 	h.Set("X-Content-Type-Options", "nosniff")
-}
-
-// headerDeadline cancels the request when the response headers miss the
-// budget. arrived and the timer decide exactly once which of the two won.
-type headerDeadline struct {
-	mu      sync.Mutex
-	done    bool // headers arrived
-	expired bool
-	timer   *time.Timer
-}
-
-func newHeaderDeadline(budget time.Duration, cancel context.CancelFunc) *headerDeadline {
-	d := &headerDeadline{}
-	d.timer = time.AfterFunc(budget, func() {
-		d.mu.Lock()
-		if d.done {
-			d.mu.Unlock()
-			return
-		}
-		d.expired = true
-		d.mu.Unlock()
-		cancel()
-	})
-	return d
-}
-
-// arrived records the headers; false when the budget had already run out.
-func (d *headerDeadline) arrived() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.expired {
-		return false
-	}
-	d.done = true
-	d.timer.Stop()
-	return true
-}
-
-func (d *headerDeadline) timedOut() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.expired
-}
-
-func (d *headerDeadline) stop() { d.timer.Stop() }
-
-// idleWatch cancels the request once no byte moved in either direction for
-// idle. It runs from start (the response headers) until stop; touch records
-// activity without resetting a timer on every read.
-type idleWatch struct {
-	idle   time.Duration
-	cancel context.CancelFunc
-	origin time.Time
-	last   atomic.Int64 // nanoseconds since origin
-
-	mu      sync.Mutex
-	timer   *time.Timer
-	stopped bool
-	expired atomic.Bool
-}
-
-func newIdleWatch(idle time.Duration, cancel context.CancelFunc) *idleWatch {
-	return &idleWatch{idle: idle, cancel: cancel, origin: time.Now()}
-}
-
-func (w *idleWatch) touch() { w.last.Store(int64(time.Since(w.origin))) }
-
-func (w *idleWatch) start() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.stopped || w.timer != nil || w.idle <= 0 {
-		return
-	}
-	w.touch()
-	w.timer = time.AfterFunc(w.idle, w.check)
-}
-
-func (w *idleWatch) check() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.stopped {
-		return
-	}
-	quiet := time.Since(w.origin) - time.Duration(w.last.Load())
-	if quiet < w.idle {
-		w.timer.Reset(w.idle - quiet)
-		return
-	}
-	w.stopped = true
-	w.expired.Store(true)
-	w.cancel()
-}
-
-func (w *idleWatch) fired() bool { return w.expired.Load() }
-
-func (w *idleWatch) stop() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.stopped = true
-	if w.timer != nil {
-		w.timer.Stop()
-	}
-}
-
-// countingBody counts (when n is set) the bytes read through it and marks
-// activity on every read that moved bytes.
-type countingBody struct {
-	io.ReadCloser
-	n    *atomic.Int64
-	idle *idleWatch
-}
-
-func (b *countingBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		if b.n != nil {
-			b.n.Add(int64(n))
-		}
-		b.idle.touch()
-	}
-	return n, err
-}
-
-// countingConn is the router side of an upgraded connection: reads are bytes
-// to the caller (out), writes bytes from the caller (in); both are activity.
-type countingConn struct {
-	io.ReadWriteCloser
-	in, out *atomic.Int64
-	idle    *idleWatch
-}
-
-func (c *countingConn) Read(p []byte) (int, error) {
-	n, err := c.ReadWriteCloser.Read(p)
-	if n > 0 {
-		c.out.Add(int64(n))
-		c.idle.touch()
-	}
-	return n, err
-}
-
-func (c *countingConn) Write(p []byte) (int, error) {
-	n, err := c.ReadWriteCloser.Write(p)
-	if n > 0 {
-		c.in.Add(int64(n))
-		c.idle.touch()
-	}
-	return n, err
 }
 
 // containerAccessWriter records the status and the body bytes the caller got

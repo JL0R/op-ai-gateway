@@ -131,6 +131,7 @@ func newFakeContainerRouter(t *testing.T, useTLS bool) *fakeContainerRouter {
 		switch {
 		case strings.HasPrefix(rest, "/ws"):
 			f.record(r, "")
+			setOriginScopedHeaders(w.Header())
 			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 			if err != nil {
 				return
@@ -180,16 +181,35 @@ func newFakeContainerRouter(t *testing.T, useTLS bool) *fakeContainerRouter {
 			f.record(r, "")
 			w.Header().Set("Content-Security-Policy", "default-src 'self'")
 			_, _ = io.WriteString(w, "own csp")
-		case strings.HasPrefix(rest, "/unavailable"):
+		case strings.HasPrefix(rest, "/router/"):
+			// The agent router's own answers: marked, in the agent's shape.
+			f.record(r, "")
+			answers := map[string]struct {
+				status int
+				body   string
+			}{
+				"unavailable":  {http.StatusServiceUnavailable, `{"code":"container.unavailable","reason":"start_timeout"}`},
+				"gone":         {http.StatusNotFound, `{"code":"container.not_found"}`},
+				"unauthorized": {http.StatusUnauthorized, `{"code":"router.unauthorized"}`},
+				"bad-reason":   {http.StatusServiceUnavailable, `{"code":"container.unavailable","reason":"<script>"}`},
+				"weird":        {http.StatusTeapot, `{"code":"router.something_new"}`},
+			}
+			a := answers[strings.TrimPrefix(rest, "/router/")]
+			w.Header().Set("X-OP-Router-Error", "1")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(a.status)
+			_, _ = io.WriteString(w, a.body)
+		case strings.HasPrefix(rest, "/own503"):
+			// The container's own 503, unmarked: passed through untouched.
 			f.record(r, "")
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "5")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"code":"container.unavailable","reason":"start_timeout"}`)
-		case strings.HasPrefix(rest, "/gone"):
+		case strings.HasPrefix(rest, "/hostile"):
 			f.record(r, "")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"code":"container.not_found"}`)
+			setOriginScopedHeaders(w.Header())
+			_, _ = io.WriteString(w, "hostile")
 		default:
 			body, _ := io.ReadAll(r.Body)
 			f.record(r, string(body))
@@ -206,7 +226,23 @@ func newFakeContainerRouter(t *testing.T, useTLS bool) *fakeContainerRouter {
 	return f
 }
 
+// setOriginScopedHeaders sets every header a container must not send to the
+// gateway origin, plus a gateway-namespace header.
+func setOriginScopedHeaders(h http.Header) {
+	h.Set("Set-Cookie", "op_ai_gateway_session=forged; Path=/")
+	h.Set("Clear-Site-Data", `"*"`)
+	h.Set("Strict-Transport-Security", "max-age=63072000")
+	h.Set("Service-Worker-Allowed", "/")
+	h.Set("X-OP-Served-Instance", "forged")
+}
+
+// containerServerTimeout mirrors the main listener's 30 s read and write
+// timeouts (cmd/gateway newHTTPServer), scaled below every budget the tests
+// wait for, so a test only passes when the proxy lifts them.
+const containerServerTimeout = 150 * time.Millisecond
+
 type containerProxyEnv struct {
+	tokens   *auth.TokenStore
 	srv      *Server
 	ts       *httptest.Server
 	portal   *fakeContainerPortal
@@ -241,9 +277,11 @@ func newContainerProxyEnv(t *testing.T, useTLS bool) *containerProxyEnv {
 		ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.srv.Certificate().Raw}))
 		srv.containerRouter = newContainerRouterClient(func(context.Context) (string, error) { return ca, nil })
 	}
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewUnstartedServer(srv)
+	ts.Config.ReadTimeout, ts.Config.WriteTimeout = containerServerTimeout, containerServerTimeout
+	ts.Start()
 	t.Cleanup(ts.Close)
-	return &containerProxyEnv{srv: srv, ts: ts, portal: fake, upstream: upstream}
+	return &containerProxyEnv{tokens: tokens, srv: srv, ts: ts, portal: fake, upstream: upstream}
 }
 
 func (e *containerProxyEnv) do(t *testing.T, method, path, secret string, body io.Reader, mutate func(*http.Request)) *http.Response {
@@ -441,6 +479,25 @@ func TestContainerProxyResponseHardening(t *testing.T) {
 		resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("own csp headers = %v", resp.Header)
 	}
+	resp = env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/hostile", "user-secret", nil, nil)
+	resp.Body.Close()
+	assertNoOriginScopedHeaders(t, resp.Header)
+}
+
+// assertNoOriginScopedHeaders fails when a container's origin-scoped or
+// X-OP-* header reached the caller.
+func assertNoOriginScopedHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	for _, name := range []string{"Set-Cookie", "Clear-Site-Data", "Strict-Transport-Security", "Service-Worker-Allowed"} {
+		if v := h.Values(name); len(v) != 0 {
+			t.Fatalf("%s reached the caller: %v", name, v)
+		}
+	}
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			t.Fatalf("%s reached the caller", name)
+		}
+	}
 }
 
 func TestContainerProxyUnavailableReasons(t *testing.T) {
@@ -474,18 +531,37 @@ func TestContainerProxyUnavailableReasons(t *testing.T) {
 	env.portal.routeErr = nil
 	env.portal.mu.Unlock()
 
-	// The agent's own answers pass through untouched.
-	resp = env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/unavailable", "user-secret", nil, nil)
-	raw, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"reason":"start_timeout"`) {
-		t.Fatalf("agent 503: %d %s", resp.StatusCode, raw)
+	// The agent router's own (marked) answers are rewrapped into the gateway
+	// error format; the marker never reaches the caller.
+	logs := captureContainerLogs(t)
+	for _, tc := range []struct {
+		path, code, reason string
+		status             int
+	}{
+		{"unavailable", "container.unavailable", "start_timeout", http.StatusServiceUnavailable},
+		{"gone", "container.not_found", "", http.StatusNotFound},
+		{"unauthorized", "container.unavailable", "agent_offline", http.StatusServiceUnavailable},
+		{"bad-reason", "container.unavailable", "", http.StatusServiceUnavailable},
+		{"weird", "container.router_error", "", http.StatusBadGateway},
+	} {
+		resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/router/"+tc.path, "user-secret", nil, nil)
+		if resp.StatusCode != tc.status || resp.Header.Get("X-OP-Router-Error") != "" || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			resp.Body.Close()
+			t.Fatalf("%s: status %d headers %v", tc.path, resp.StatusCode, resp.Header)
+		}
+		if code, reason := errorOf(t, resp); code != tc.code || reason != tc.reason {
+			t.Fatalf("%s: code %q reason %q", tc.path, code, reason)
+		}
 	}
-	resp = env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/gone", "user-secret", nil, nil)
+	if !strings.Contains(logs.String(), `"server_id":"srv_wl"`) || !strings.Contains(logs.String(), "refused the gateway's router token") {
+		t.Fatalf("no token mismatch warning: %s", logs.String())
+	}
+	// The container's own answers, unmarked, pass through untouched.
+	resp = env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/own503", "user-secret", nil, nil)
 	raw, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(raw), "container.not_found") {
-		t.Fatalf("agent 404: %d %s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusServiceUnavailable || string(raw) != `{"code":"container.unavailable","reason":"start_timeout"}` || resp.Header.Get("Retry-After") != "5" {
+		t.Fatalf("container 503: %d %s %v", resp.StatusCode, raw, resp.Header)
 	}
 
 	// A router that does not answer at all is agent_offline.
@@ -514,7 +590,6 @@ func readSSELine(r *bufio.Reader) (string, error) {
 
 func TestContainerProxyQuietSSEOutlivesStreamWatchdog(t *testing.T) {
 	env := newContainerProxyEnv(t, false)
-	env.srv.streamIdleTimeout = 50 * time.Millisecond // the model path's watchdog
 	env.portal.edit(func(f *fakeContainerPortal) { f.route.IdleTimeout = 400 * time.Millisecond })
 
 	resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/sse", "user-secret", nil, nil)
@@ -564,7 +639,6 @@ func TestContainerProxyQuietSSEOutlivesStreamWatchdog(t *testing.T) {
 
 func TestContainerProxySlowColdStartHeaders(t *testing.T) {
 	env := newContainerProxyEnv(t, false)
-	env.srv.streamIdleTimeout = 50 * time.Millisecond
 	env.portal.edit(func(f *fakeContainerPortal) { f.route.IdleTimeout = 100 * time.Millisecond }) // must not apply before the headers
 	// startup_timeout_seconds 3 -> 3 x 100 ms + a 300 ms grace (startup + 600 s, scaled).
 	env.portal.edit(func(f *fakeContainerPortal) { f.container.StartupTimeoutSeconds = 3 })
@@ -608,6 +682,7 @@ func TestContainerProxyWebSocket(t *testing.T) {
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("upgrade headers = %v", resp.Header)
 	}
+	assertNoOriginScopedHeaders(t, resp.Header)
 	got := env.upstream.last(t)
 	if got.header.Get("Authorization") != "Bearer "+containerProxyRouterToken || got.query != "room=1" {
 		t.Fatalf("router saw %v %q", got.header, got.query)
@@ -775,5 +850,183 @@ func TestContainerProxyIdleTimeoutSettingEndpoint(t *testing.T) {
 	}
 	if ok.Code != http.StatusOK || json.Unmarshal(ok.Body.Bytes(), &view) != nil || view.Idle != 900 {
 		t.Fatalf("900 s = %d %s", ok.Code, ok.Body.String())
+	}
+}
+
+func TestContainerProxyForwardsUncleanPathsVerbatim(t *testing.T) {
+	env := newContainerProxyEnv(t, false)
+	for _, p := range []string{"/a//b", "/a/./b", "/a/../b", "//x"} {
+		resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+p, "user-secret", nil, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d (a redirect means ServeMux cleaned it)", p, resp.StatusCode)
+		}
+		if got := env.upstream.last(t).path; got != "/c/"+containerProxyID+p {
+			t.Fatalf("%s: router saw %q", p, got)
+		}
+	}
+	// A dot slug never resolves, so nothing leaves /containers/<slug>.
+	before := env.upstream.count()
+	resp := env.do(t, http.MethodGet, "/containers/../api/portal/me", "user-secret", nil, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("dot slug: status %d", resp.StatusCode)
+	}
+	if code, _ := errorOf(t, resp); code != "container.not_found" || env.upstream.count() != before {
+		t.Fatalf("dot slug: code %q", code)
+	}
+}
+
+// waitContainerLog waits for a log line containing all parts.
+func waitContainerLog(t *testing.T, logs *lockedLogBuffer, parts ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for line := range strings.SplitSeq(logs.String(), "\n") {
+			all := true
+			for _, p := range parts {
+				all = all && strings.Contains(line, p)
+			}
+			if all {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no log line with %v in %s", parts, logs.String())
+}
+
+func TestContainerProxySessionRecheck(t *testing.T) {
+	t.Run("grant revoked ends a stream", func(t *testing.T) {
+		env := newContainerProxyEnv(t, false)
+		logs := captureContainerLogs(t)
+		env.srv.containerRecheckInterval = 100 * time.Millisecond
+		resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/sse", "user-secret", nil, nil)
+		defer resp.Body.Close()
+		reader := bufio.NewReader(resp.Body)
+		if line, err := readSSELine(reader); err != nil || line != "data: hello" {
+			t.Fatalf("first event %q %v", line, err)
+		}
+		time.Sleep(300 * time.Millisecond) // several re-checks pass while granted
+		env.portal.edit(func(f *fakeContainerPortal) { f.granted["tok_user"] = false })
+		if _, err := readSSELine(reader); err == nil {
+			t.Fatal("the stream went on after the grant was revoked")
+		}
+		waitContainerLog(t, logs, "container session closed", `"reason":"grant_revoked"`, `"principal_id":"usr_a"`)
+	})
+	t.Run("module off ends a stream", func(t *testing.T) {
+		env := newContainerProxyEnv(t, false)
+		logs := captureContainerLogs(t)
+		env.srv.containerRecheckInterval = 100 * time.Millisecond
+		resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/sse", "svc-secret", nil, nil)
+		defer resp.Body.Close()
+		reader := bufio.NewReader(resp.Body)
+		if _, err := readSSELine(reader); err != nil {
+			t.Fatal(err)
+		}
+		env.portal.edit(func(f *fakeContainerPortal) { f.moduleOff = true })
+		if _, err := readSSELine(reader); err == nil {
+			t.Fatal("the stream went on after the module was switched off")
+		}
+		waitContainerLog(t, logs, "container session closed", `"reason":"module_disabled"`)
+	})
+	t.Run("token revoked ends a websocket", func(t *testing.T) {
+		env := newContainerProxyEnv(t, false)
+		logs := captureContainerLogs(t)
+		env.srv.containerRecheckInterval = 100 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		hdr := http.Header{}
+		hdr.Set("Authorization", "Bearer user-secret")
+		conn, _, err := websocket.Dial(ctx, wsURL(env.ts.URL, "/containers/"+containerProxySlug+"/ws"), &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.CloseNow()
+		env.tokens.RemoveToken("tok_user")
+		start := time.Now()
+		if _, _, err := conn.Read(ctx); err == nil {
+			t.Fatal("read succeeded after the token was revoked")
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("closed after %v", d)
+		}
+		waitContainerLog(t, logs, "container session closed", `"reason":"token_revoked"`)
+	})
+}
+
+// slowBody feeds chunks with a pause before each, then ends (or stalls).
+func slowBody(chunks int, every time.Duration, stall bool) (io.Reader, func()) {
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		for i := range chunks {
+			select {
+			case <-done:
+				_ = pw.CloseWithError(io.ErrClosedPipe)
+				return
+			case <-time.After(every):
+			}
+			if _, err := pw.Write([]byte{byte('a' + i)}); err != nil {
+				return
+			}
+		}
+		if stall {
+			<-done
+		}
+		_ = pw.Close()
+	}()
+	var once sync.Once
+	return pr, func() { once.Do(func() { close(done) }) }
+}
+
+func TestContainerProxySlowUploadIsNotAStartTimeout(t *testing.T) {
+	env := newContainerProxyEnv(t, false)
+	env.portal.edit(func(f *fakeContainerPortal) { f.route.IdleTimeout = 400 * time.Millisecond })
+	env.srv.containerHeaderTimeout = func(int) time.Duration { return 300 * time.Millisecond }
+	// 8 chunks, 100 ms apart: the upload alone outlasts the header budget.
+	body, stop := slowBody(8, 100*time.Millisecond, false)
+	defer stop()
+	resp := env.do(t, http.MethodPost, "/containers/"+containerProxySlug+"/echo", "user-secret", body, nil)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(raw) != "ok:abcdefgh" {
+		t.Fatalf("slow upload: %d %q", resp.StatusCode, raw)
+	}
+
+	// A body that stops arriving is cut by the idle timeout, not reported as
+	// a slow start.
+	body, stop = slowBody(1, 10*time.Millisecond, true)
+	defer stop()
+	start := time.Now()
+	resp = env.do(t, http.MethodPost, "/containers/"+containerProxySlug+"/echo", "user-secret", body, nil)
+	stop()
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("stalled upload: status %d", resp.StatusCode)
+	}
+	// The unread rest of the body must never be parsed as a next request.
+	if !resp.Close {
+		t.Fatal("stalled upload: the connection is kept alive with an unread body")
+	}
+	if code, _ := errorOf(t, resp); code != "container.request_body_stalled" {
+		t.Fatalf("stalled upload: code %q", code)
+	}
+	if d := time.Since(start); d < 350*time.Millisecond || d > 3*time.Second {
+		t.Fatalf("stalled upload answered after %v, want the 400 ms idle timeout", d)
+	}
+
+	// Once the body is complete the header budget runs (and the idle watch,
+	// shorter here, does not): slow headers after an upload are a slow start.
+	env.srv.containerHeaderTimeout = func(int) time.Duration { return 600 * time.Millisecond }
+	env.upstream.slowHeaders = 3 * time.Second
+	start = time.Now()
+	resp = env.do(t, http.MethodPost, "/containers/"+containerProxySlug+"/slow", "user-secret", strings.NewReader("x"), nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("slow headers after an upload: status %d", resp.StatusCode)
+	}
+	if code, reason := errorOf(t, resp); code != "container.unavailable" || reason != "start_timeout" {
+		t.Fatalf("slow headers after an upload: code %q reason %q", code, reason)
+	}
+	if d := time.Since(start); d < 550*time.Millisecond || d > 2500*time.Millisecond {
+		t.Fatalf("slow headers after an upload answered after %v, want the 600 ms header budget", d)
 	}
 }

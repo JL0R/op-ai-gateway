@@ -27,6 +27,13 @@ type ensurer interface {
 // runtime reported it ready.
 const ReasonUpstreamUnreachable = "upstream_unreachable"
 
+// RouterErrorHeader marks an answer the router wrote itself (an auth refusal,
+// an unknown container, a start that failed), as opposed to the container's
+// own response. The gateway rewraps marked answers into its error format and
+// passes everything else through untouched. Every X-OP-* header of a
+// container response is dropped, so a container cannot forge the marker.
+const RouterErrorHeader = "X-OP-Router-Error"
+
 // forwardedHeaders are set by the gateway; ReverseProxy strips them from the
 // outbound request before Rewrite, so the router copies them back untouched.
 var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix"}
@@ -155,6 +162,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 		},
 		FlushInterval: -1,
+		ModifyResponse: func(res *http.Response) error {
+			stripOPHeaders(res.Header)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(r.Context().Err(), context.Canceled) {
 				return // the caller went away
@@ -231,11 +242,24 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
+// stripOPHeaders drops every X-OP-* header (any case) of a container
+// response: that namespace belongs to the router and the gateway.
+func stripOPHeaders(h http.Header) {
+	for name := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-op-") {
+			delete(h, name)
+		}
+	}
+}
+
+// writeCode writes one of the router's own answers, marked with
+// RouterErrorHeader.
 func writeCode(w http.ResponseWriter, status int, code, reason string) {
 	body := map[string]string{"code": code}
 	if reason != "" {
 		body["reason"] = reason
 	}
+	w.Header().Set(RouterErrorHeader, "1")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
