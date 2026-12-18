@@ -1103,6 +1103,43 @@ func TestDockerUnreachableAdoptionRetries(t *testing.T) {
 	h.waitState("a", StateRunning)
 }
 
+// An engine whose API range the client cannot speak says so on every
+// container (the waiters still get docker_not_usable), and the containers
+// start once a retry negotiates.
+func TestDockerAPIUnsupportedNamesTheReason(t *testing.T) {
+	fd := newFakeDocker()
+	fd.listErr = &docker.Error{Reason: docker.ReasonAPIVersionUnsupported}
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("a", "pinned"), wspec("o", "on_demand")))
+	h.waitFor("adoption attempt", func() bool { return len(fd.callsWith("list op.workload=1")) >= 1 })
+	h.settled()
+	_, _, err := h.r.Ensure(context.Background(), "o")
+	var u ErrUnavailable
+	if !errors.As(err, &u) || u.Reason != ReasonDockerNotUsable {
+		t.Fatalf("Ensure = %v, want ErrUnavailable{docker_not_usable}", err)
+	}
+	for _, id := range []string{"a", "o"} {
+		if st, _ := h.status(id); st.State != StateStopped || st.Reason != docker.ReasonAPIVersionUnsupported {
+			t.Fatalf("%s status = %+v, want stopped/%s", id, st, docker.ReasonAPIVersionUnsupported)
+		}
+	}
+	fd.mu.Lock()
+	fd.listErr = nil
+	fd.mu.Unlock()
+	h.adv(adoptRetryInterval)
+	h.waitState("a", StateRunning)
+	if st, _ := h.status("o"); st.Reason == docker.ReasonAPIVersionUnsupported {
+		t.Fatalf("o kept the reason after recovery: %+v", st)
+	}
+}
+
+func TestStartErrTreatsAnUnsupportedAPIAsDockerNotUsable(t *testing.T) {
+	var u ErrUnavailable
+	if err := startErr(docker.ReasonAPIVersionUnsupported); !errors.As(err, &u) || u.Reason != ReasonDockerNotUsable {
+		t.Fatalf("startErr = %v", err)
+	}
+}
+
 func TestStartFailureBacksOffAndSweepsLeftover(t *testing.T) {
 	fd := newFakeDocker()
 	fd.images[testImage] = true

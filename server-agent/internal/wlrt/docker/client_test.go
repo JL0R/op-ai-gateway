@@ -17,7 +17,25 @@ import (
 	"time"
 )
 
+// fakeEngine serves h behind an engine that reports API 1.47 (minimum 1.24)
+// on GET /version and /_ping, so the client negotiates 1.41.
 func fakeEngine(t *testing.T, h http.HandlerFunc) (*Client, string) {
+	t.Helper()
+	return fakeEngineRaw(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			_, _ = io.WriteString(w, `{"Version":"27.0.0","ApiVersion":"1.47","MinAPIVersion":"1.24"}`)
+		case "/_ping":
+			w.Header().Set("API-Version", "1.47")
+			_, _ = io.WriteString(w, "OK")
+		default:
+			h(w, r)
+		}
+	})
+}
+
+// fakeEngineRaw serves h as the whole engine, version endpoints included.
+func fakeEngineRaw(t *testing.T, h http.HandlerFunc) (*Client, string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "wl")
 	if err != nil {

@@ -674,7 +674,16 @@ import (
 // workload_docker_allow_gateway_images, workload_docker_max_containers,
 // workload_router_bind and workload_docker_memory_reserve_mb (file and
 // environment only).
-const Version = "0.36.0"
+//
+// 0.36.0 -> 0.36.1 is the single bump for the workload follow-ups of issues
+// #515 and #516. PATCH: what an operator and the gateway observe changes --
+// the Docker client negotiates the Engine API version (GET /version, else
+// /_ping) instead of a fixed /v1.41 and refuses an engine whose range does
+// not include 1.41 with docker_api_unsupported (container state reason and
+// the docker kind probe); a workload router port equal to the configured
+// storage listener's port no longer binds or retries, it logs a rate-limited
+// warning instead. No agent.Features entry is added.
+const Version = "0.36.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

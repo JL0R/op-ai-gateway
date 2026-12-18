@@ -7791,6 +7791,16 @@ container logs) and the settings `workload_docker_allowed_images`,
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
 
+**`0.36.0` → `0.36.1` (issues #515 and #516) is PATCH.** No `agent.Features` entry changed and no
+wire shape changed; what an operator and the gateway observe did. The workload Docker client
+negotiates the Engine API version (`GET /version`, else the `API-Version` header of `GET /_ping`)
+instead of a fixed `/v1.41`, and refuses an engine whose range does not include 1.41 with
+`docker_api_unsupported`, reported as the containers' `stopped` reason and by the `docker` kind probe
+([Workload Containers §3.1](workload-containers.md#31-wiring)). A workload router port equal to the
+configured storage listener's port no longer binds and retries: the storage listener keeps it and
+the agent logs a rate-limited warning
+([§4.4](workload-containers.md#44-the-router-port-and-the-access-policy)).
+
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
 `MessagesMode` (§11.5; [Compatibility & Inference

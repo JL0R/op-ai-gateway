@@ -18,18 +18,28 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	apiPrefix    = "/v1.41"
 	maxJSONBody  = 1 << 20
 	maxFrame     = 16 << 20
 	apiTimeout   = 10 * time.Second
 	pullTimeout  = 10 * time.Minute
 	stopSlack    = 10 * time.Second
 	errPeekBytes = 4096
+)
+
+// The Engine API versions the client speaks. The maximum is the version the
+// calls are written and tested against and is never exceeded, whatever the
+// engine offers. The minimum equals it: GET /containers/{id}/stats honours
+// one-shot only from 1.41, so an engine whose API ends at 1.40 would answer
+// every stats reading after a second collection cycle.
+const (
+	ClientMaxAPIVersion = "1.41"
+	ClientMinAPIVersion = "1.41"
 )
 
 // NetworkPrefix is the mandatory prefix of the per-container networks the
@@ -44,6 +54,9 @@ const (
 	ReasonLimitsUnsupported = "limits_unsupported"
 	ReasonNotFound          = "not_found"
 	ReasonDaemonError       = "docker_error"
+	// ReasonAPIVersionUnsupported: the engine's API range does not overlap
+	// the client's (ClientMinAPIVersion..ClientMaxAPIVersion).
+	ReasonAPIVersionUnsupported = "docker_api_unsupported"
 )
 
 // Error is a Docker failure reduced to its reason class.
@@ -76,6 +89,12 @@ func fail(reason string) error { return &Error{Reason: reason} }
 // Client talks to one Docker daemon.
 type Client struct {
 	hc *http.Client
+
+	// mu serializes the version negotiation; version is the negotiated API
+	// version ("" until negotiated, and again after a connection-level
+	// failure, so a restarted or upgraded daemon is negotiated afresh).
+	mu      sync.Mutex
+	version string
 }
 
 // New returns a client that reaches the daemon only through dial (network
@@ -148,9 +167,148 @@ type Stats struct {
 	MemoryBytes   uint64
 }
 
-// do sends one request and returns the response; transport failures are
-// classified, ctx errors pass through.
+// parseAPIVersion parses "<major>.<minor>".
+func parseAPIVersion(v string) (major, minor int, ok bool) {
+	a, b, found := strings.Cut(strings.TrimSpace(v), ".")
+	if !found {
+		return 0, 0, false
+	}
+	major, err1 := strconv.Atoi(a)
+	minor, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil || major < 0 || minor < 0 {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+// compareAPIVersions orders two parsed versions (-1, 0, 1).
+func compareAPIVersions(aMajor, aMinor, bMajor, bMinor int) int {
+	switch {
+	case aMajor != bMajor:
+		return cmpInt(aMajor, bMajor)
+	default:
+		return cmpInt(aMinor, bMinor)
+	}
+}
+
+func cmpInt(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// NegotiateAPIVersion picks the API version to speak with an engine whose API
+// ends at engineMax (its ApiVersion) and starts at engineMin (its
+// MinAPIVersion, "" when not reported): the lower of engineMax and
+// ClientMaxAPIVersion. It fails with docker_api_unsupported when the ranges
+// do not overlap (engineMax below ClientMinAPIVersion, or engineMin above
+// ClientMaxAPIVersion) or a version cannot be parsed.
+func NegotiateAPIVersion(engineMax, engineMin string) (string, error) {
+	maxMajor, maxMinor, ok := parseAPIVersion(engineMax)
+	if !ok {
+		return "", fail(ReasonAPIVersionUnsupported)
+	}
+	cMaxMajor, cMaxMinor, _ := parseAPIVersion(ClientMaxAPIVersion)
+	cMinMajor, cMinMinor, _ := parseAPIVersion(ClientMinAPIVersion)
+	if compareAPIVersions(maxMajor, maxMinor, cMinMajor, cMinMinor) < 0 {
+		return "", fail(ReasonAPIVersionUnsupported)
+	}
+	if engineMin != "" {
+		minMajor, minMinor, ok := parseAPIVersion(engineMin)
+		if !ok || compareAPIVersions(minMajor, minMinor, cMaxMajor, cMaxMinor) > 0 {
+			return "", fail(ReasonAPIVersionUnsupported)
+		}
+	}
+	if compareAPIVersions(maxMajor, maxMinor, cMaxMajor, cMaxMinor) >= 0 {
+		return ClientMaxAPIVersion, nil
+	}
+	return fmt.Sprintf("%d.%d", maxMajor, maxMinor), nil
+}
+
+// apiVersion returns the negotiated version, negotiating on first use. Only
+// a success is cached: a refusal or a failure is negotiated again on the
+// next call, so an engine upgraded in place is picked up.
+func (c *Client) apiVersion(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.version != "" {
+		return c.version, nil
+	}
+	v, err := c.negotiate(ctx)
+	if err != nil {
+		return "", err
+	}
+	c.version = v
+	return v, nil
+}
+
+// forgetVersion drops the negotiated version after a connection-level
+// failure: the daemon may come back as another version.
+func (c *Client) forgetVersion() {
+	c.mu.Lock()
+	c.version = ""
+	c.mu.Unlock()
+}
+
+// negotiate reads the engine's API range from the unversioned GET /version
+// (ApiVersion and MinAPIVersion: the only answer that reports the minimum)
+// and, when that answers no usable ApiVersion, the API-Version header of
+// GET /_ping (no minimum). A transport failure keeps its class
+// (docker_unreachable, docker_no_access); no version from either is
+// docker_error.
+func (c *Client) negotiate(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	resp, err := c.send(ctx, http.MethodGet, "/version", nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	var ver struct {
+		APIVersion    string `json:"ApiVersion"`
+		MinAPIVersion string `json:"MinAPIVersion"`
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_ = resp.Body.Close()
+		return "", fail(ReasonNoAccess)
+	}
+	decoded := resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(&ver) == nil
+	_ = resp.Body.Close()
+	if decoded && ver.APIVersion != "" {
+		return NegotiateAPIVersion(ver.APIVersion, ver.MinAPIVersion)
+	}
+	resp, err = c.send(ctx, http.MethodGet, "/_ping", nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, errPeekBytes))
+	_ = resp.Body.Close()
+	if h := resp.Header.Get("API-Version"); h != "" {
+		return NegotiateAPIVersion(h, "")
+	}
+	return "", fail(ReasonDaemonError)
+}
+
+// do sends one request to the negotiated API version and returns the
+// response; transport failures are classified (and drop the negotiated
+// version), ctx errors pass through.
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
+	v, err := c.apiVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(ctx, method, "/v"+v+path, q, hdr, body)
+	if r := ReasonOf(err); r == ReasonUnreachable || r == ReasonNoAccess {
+		c.forgetVersion()
+	}
+	return resp, err
+}
+
+// send sends one request to path as it is (no version prefix).
+func (c *Client) send(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -159,7 +317,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr 
 		}
 		rd = bytes.NewReader(b)
 	}
-	u := url.URL{Scheme: "http", Host: "docker", Path: apiPrefix + path, RawQuery: q.Encode()}
+	u := url.URL{Scheme: "http", Host: "docker", Path: path, RawQuery: q.Encode()}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), rd)
 	if err != nil {
 		return nil, fail(ReasonDaemonError)
@@ -277,7 +435,7 @@ func (c *Client) Pull(ctx context.Context, image, registryAuth string) error {
 	defer cancel()
 	resp, err := c.do(ctx, http.MethodPost, "/images/create", url.Values{"fromImage": {image}}, hdr, nil)
 	if err != nil {
-		if ReasonOf(err) == ReasonUnreachable || ReasonOf(err) == ReasonNoAccess || ctx.Err() != nil {
+		if r := ReasonOf(err); r == ReasonUnreachable || r == ReasonNoAccess || r == ReasonAPIVersionUnsupported || ctx.Err() != nil {
 			return err
 		}
 		return fail(ReasonImagePullFailed)

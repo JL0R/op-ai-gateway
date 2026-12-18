@@ -72,6 +72,7 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
   agent_offline: 'workloadContainerReasonAgentOffline',
   docker_unreachable: 'workloadContainerReasonDockerUnreachable',
   docker_no_access: 'workloadContainerReasonDockerNoAccess',
+  docker_api_unsupported: 'workloadContainerReasonDockerApiUnsupported',
   image_pull_failed: 'workloadContainerReasonImagePullFailed',
   limits_unsupported: 'workloadContainerReasonLimitsUnsupported',
   not_found: 'workloadContainerReasonNotFound',

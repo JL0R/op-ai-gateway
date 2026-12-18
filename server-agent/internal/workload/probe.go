@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"os"
 	"os/exec"
 	"strings"
@@ -24,9 +25,12 @@ const (
 	ReasonDockerSocketMissing = "docker_socket_missing"
 	ReasonDockerNoAccess      = "docker_no_access"
 	ReasonDockerUnreachable   = "docker_unreachable"
-	ReasonKVMMissing          = "kvm_missing"
-	ReasonKVMNoAccess         = "kvm_no_access"
-	ReasonQEMUBinaryMissing   = "qemu_binary_missing"
+	// ReasonDockerAPIUnsupported: Docker answers, but its Engine API range
+	// does not overlap the agent's Docker client's (docker.NegotiateAPIVersion).
+	ReasonDockerAPIUnsupported = docker.ReasonAPIVersionUnsupported
+	ReasonKVMMissing           = "kvm_missing"
+	ReasonKVMNoAccess          = "kvm_no_access"
+	ReasonQEMUBinaryMissing    = "qemu_binary_missing"
 )
 
 // cacheTTL is how long a probe result stays fresh.

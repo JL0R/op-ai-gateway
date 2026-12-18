@@ -207,12 +207,12 @@ dependency.
 | Kind | Result |
 |---|---|
 | `native` | Available whenever allowed (hardware is already in the GPU and CPU telemetry). |
-| `docker` | Windows: `unsupported_os`. Otherwise the socket path is checked (`docker_socket_missing` when absent, `docker_no_access` on `EACCES` or `EPERM`), then HTTP `GET /version` over the unix socket with a 3 s timeout, plain `net/http` with a unix dialer. A failure is `docker_no_access` on `EACCES` or `EPERM` and `docker_unreachable` for anything else (refused, timeout, a non-2xx status). On success `version` is reported (non-printable runes dropped, cut at 64 runes, the limit the gateway enforces), and `GET /info` refines `rootless`: `true` when `SecurityOptions` contains `name=rootless`; an `/info` failure reads `false`. |
+| `docker` | Windows: `unsupported_os`. Otherwise the socket path is checked (`docker_socket_missing` when absent, `docker_no_access` on `EACCES` or `EPERM`), then HTTP `GET /version` over the unix socket with a 3 s timeout, plain `net/http` with a unix dialer. A failure is `docker_no_access` on `EACCES` or `EPERM` and `docker_unreachable` for anything else (refused, timeout, a non-2xx status). On success `version` is reported (non-printable runes dropped, cut at 64 runes, the limit the gateway enforces). When the answer carries an `ApiVersion` whose range (with `MinAPIVersion`) the agent's Docker client cannot speak ([Workload Containers §3.1](workload-containers.md#31-wiring), `docker.NegotiateAPIVersion`), the kind is not available with `docker_api_unsupported` (the version still reported); an answer without `ApiVersion` is not judged. Otherwise `GET /info` refines `rootless`: `true` when `SecurityOptions` contains `name=rootless`; an `/info` failure reads `false`. |
 | `qemu` (reported for the kind `vm` with hypervisor `qemu`) | Not Linux: `unsupported_os`. Otherwise `/dev/kvm` must exist (`kvm_missing`) and open read-write (`kvm_no_access`), and a `qemu-system-<host arch>` binary must be on `PATH` (`qemu_binary_missing`); its first `--version` line is reported as `version`. **Limitation:** on RHEL, Rocky and Alma QEMU ships as `/usr/libexec/qemu-kvm`, not as `qemu-system-<arch>` on `PATH`, so detection reports `qemu_binary_missing`; the workaround is to provide a `qemu-system-<arch>` on `PATH`, for example a symlink to that binary. |
 
 The reason codes are exactly `not_allowed`, `unsupported_os`, `docker_socket_missing`,
-`docker_no_access`, `docker_unreachable`, `kvm_missing`, `kvm_no_access` and
-`qemu_binary_missing`: short stable codes, **never a path or raw error text**.
+`docker_no_access`, `docker_unreachable`, `docker_api_unsupported`, `kvm_missing`, `kvm_no_access`
+and `qemu_binary_missing`: short stable codes, **never a path or raw error text**.
 
 **Cadence.** The first sample probes synchronously, then the result is cached and a refresh
 runs in the background once it is older than five minutes; every sample carries the cached
@@ -330,6 +330,7 @@ The reference rows are in [API surface](../reference/api-surface.md) and
 | `docker_socket_missing` | No socket at the resolved path; start Docker or set `workload_docker_socket` |
 | `docker_no_access` | The agent user may not open the socket; `docker` group or a rootless socket |
 | `docker_unreachable` | The socket exists but the daemon did not answer `GET /version`: a timeout, a refused connection, a non-2xx status, or a socket stat error |
+| `docker_api_unsupported` | Docker answers, but its Engine API range does not include 1.41, the version the agent speaks: an engine older than Docker 20.10, or one whose minimum API is above 1.41 |
 | `kvm_missing`, `kvm_no_access` | No `/dev/kvm`, or the agent user may not open it read-write |
 | `qemu_binary_missing` | No `qemu-system-<arch>` on `PATH`; on RHEL-family hosts QEMU is `/usr/libexec/qemu-kvm`, so symlink it as `qemu-system-<arch>` onto `PATH` |
 | `unsupported_os` | Docker on Windows, or QEMU outside Linux |

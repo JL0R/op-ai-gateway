@@ -675,7 +675,7 @@ func (r *Runtime) serveWaiters(c *ctr) {
 }
 
 func isDockerUnusable(reason string) bool {
-	return reason == docker.ReasonUnreachable || reason == docker.ReasonNoAccess
+	return reason == docker.ReasonUnreachable || reason == docker.ReasonNoAccess || reason == docker.ReasonAPIVersionUnsupported
 }
 
 // startErr is what a waiter gets when a start attempt fails with reason.
