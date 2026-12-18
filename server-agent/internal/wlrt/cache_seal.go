@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"log/slog"
+	"op-ai-server-agent/internal/cacheseal"
+	"strings"
+)
+
+const sealedSecretPrefix = cacheseal.Prefix
+
+const routerTokenAAD = "router_token"
+
+// AADs bind a sealed value to its container and field, so a value moved to
+// another container or field does not open.
+func secretAAD(id, name string) string { return id + "/secret:" + name }
+func registryAAD(id string) string     { return id + "/registry_auth" }
+
+// sealCacheSecrets returns a copy of doc whose router token, every container
+// secret and registry auth are sealed with key. The input is never mutated.
+// An empty key leaves them in plaintext (the cache file is written 0600).
+func sealCacheSecrets(doc Document, key []byte) (Document, error) {
+	out := doc
+	if len(key) == 0 {
+		return out, nil
+	}
+	if doc.RouterToken != "" {
+		s, err := cacheseal.Seal(key, routerTokenAAD, doc.RouterToken)
+		if err != nil {
+			return Document{}, err
+		}
+		out.RouterToken = s
+	}
+	out.Containers = make([]ContainerSpec, len(doc.Containers))
+	copy(out.Containers, doc.Containers)
+	for i := range out.Containers {
+		c := &out.Containers[i]
+		if len(c.Secrets) > 0 {
+			m := make(map[string]string, len(c.Secrets))
+			for k, v := range c.Secrets {
+				if v == "" {
+					m[k] = v
+					continue
+				}
+				s, err := cacheseal.Seal(key, secretAAD(c.ID, k), v)
+				if err != nil {
+					return Document{}, err
+				}
+				m[k] = s
+			}
+			c.Secrets = m
+		}
+		if c.RegistryAuth != "" {
+			s, err := cacheseal.Seal(key, registryAAD(c.ID), c.RegistryAuth)
+			if err != nil {
+				return Document{}, err
+			}
+			c.RegistryAuth = s
+		}
+	}
+	return out, nil
+}
+
+// openCacheSecrets reverses sealCacheSecrets on a document read from the
+// cache. A value without the prefix is kept (an old or key-less plaintext
+// cache). A prefixed value that cannot be opened becomes "" and clears the
+// document's ETag, so the first fetch goes out without If-None-Match (the
+// gateway would answer 304 and never deliver the value again) and counts as
+// changed. It logs the container id, never a value.
+func openCacheSecrets(doc Document, key []byte) Document {
+	open := func(aad, v, what, id string) string {
+		if !strings.HasPrefix(v, sealedSecretPrefix) {
+			return v
+		}
+		plain, ok := cacheseal.Open(key, aad, v)
+		if !ok {
+			slog.Warn("wlrt: cached workload secret could not be opened; waiting for the gateway", "field", what, "container_id", id)
+			doc.ETag = ""
+		}
+		return plain
+	}
+	doc.RouterToken = open(routerTokenAAD, doc.RouterToken, "router_token", "")
+	for i := range doc.Containers {
+		c := &doc.Containers[i]
+		for k, v := range c.Secrets {
+			c.Secrets[k] = open(secretAAD(c.ID, k), v, "secret", c.ID)
+		}
+		c.RegistryAuth = open(registryAAD(c.ID), c.RegistryAuth, "registry_auth", c.ID)
+	}
+	return doc
+}

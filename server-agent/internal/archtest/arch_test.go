@@ -78,6 +78,7 @@ var allowedDeps = map[string][]string{
 		"internal/storage",
 		"internal/transfer",
 		"internal/trust",
+		"internal/wlrt",
 		"internal/workload",
 	},
 	"internal/agent": {
@@ -89,6 +90,7 @@ var allowedDeps = map[string][]string{
 		"internal/runtime",
 		"internal/sample",
 		"internal/transfer",
+		"internal/wlrt",
 		"internal/wslentry",
 	},
 	"internal/agentkey":  {},
@@ -117,7 +119,7 @@ var allowedDeps = map[string][]string{
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
 	"internal/workload":    {"internal/sample"},
-	"internal/wlrt":        {"internal/wlrt/docker"},
+	"internal/wlrt":        {"internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/wlrt/docker"},
 	"internal/wlrt/docker": {},
 	"internal/proxy": {
 		"internal/certfiles",

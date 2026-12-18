@@ -1704,6 +1704,12 @@ func parseWSLInstallList(key string, entries []string) ([]string, error) {
 	return distros, nil
 }
 
+// WorkloadCachePath is where the last known-good workload document is cached,
+// beside the runtime cache.
+func (c Config) WorkloadCachePath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-workload.cache.json")
+}
+
 // TransferCachePath is where the last known-good transfer document is cached,
 // beside the runtime cache.
 func (c Config) TransferCachePath() string {

@@ -35,6 +35,7 @@ import (
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/workload"
 	goruntime "runtime"
 	"slices"
@@ -605,6 +606,13 @@ func main() {
 			return ag != nil && ag.TransferGate()(ctx)
 		}
 		deps.Transfers = transfer.NewDriver(transferSrc, gate, consumers...)
+	}
+
+	// The workload document client exists only with the Docker opt-in; the
+	// container runtime that consumes it (deps.WorkloadRuntime) is wired
+	// separately, so without it the document is still fetched and cached.
+	if cfg.WorkloadAllowDocker {
+		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
 	}
 
 	a := agent.NewFromDeps(cfg, deps)
