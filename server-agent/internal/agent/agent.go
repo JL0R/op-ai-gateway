@@ -666,7 +666,14 @@ import (
 // (cached, no Docker SDK) and reports them as the sample's workload block
 // with stable reason codes and never a path or raw error text. Without an
 // opt-in the block is absent.
-const Version = "0.35.0"
+//
+// 0.35.0 -> 0.36.0 is the single bump for the workload Docker runtime. MINOR:
+// agent.Features gains workload_docker, declared unconditionally; the agent
+// gains the settings workload_docker_allowed_images,
+// workload_docker_allow_gateway_images, workload_docker_max_containers,
+// workload_router_bind and workload_docker_memory_reserve_mb (file and
+// environment only).
+const Version = "0.36.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

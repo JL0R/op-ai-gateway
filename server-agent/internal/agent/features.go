@@ -70,6 +70,10 @@ const sinceStorageVersions = "0.34.0"
 // workload block of the telemetry sample): the branch's single MINOR bump.
 const sinceWorkloadServers = "0.35.0"
 
+// sinceWorkloadDocker is the release that shipped the workload Docker
+// runtime: the branch's single MINOR bump.
+const sinceWorkloadDocker = "0.36.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -671,6 +675,13 @@ var Features = []Feature{
 	//
 	// Since is 0.35.0 (the workload servers bump).
 	{Name: FeatureWorkloadRole, Since: sinceWorkloadServers},
+	// workload_docker: this agent runs the gateway's workload containers on
+	// Docker and serves them through its router. Declared unconditionally,
+	// like workload_role: whether the host may run Docker workloads travels
+	// in Sample.Workload.
+	//
+	// Since is 0.36.0 (the workload Docker runtime bump).
+	{Name: FeatureWorkloadDocker, Since: sinceWorkloadDocker},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -783,6 +794,10 @@ const FeatureRuntimeInstalledBinaries = "runtime_installed_binaries"
 
 // FeatureWorkloadRole names the workload_role feature (see its registry entry).
 const FeatureWorkloadRole = "workload_role"
+
+// FeatureWorkloadDocker names the workload_docker feature (see its registry
+// entry).
+const FeatureWorkloadDocker = "workload_docker"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {
