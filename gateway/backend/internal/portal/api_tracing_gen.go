@@ -307,6 +307,18 @@ func (_d *APIWithTracing) AuthorizeServerManage(ctx context.Context, t1 auth.Tok
 	return _d.API.AuthorizeServerManage(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) AuthorizeWorkloadContainer(ctx context.Context, t1 auth.Token, s1 string) (w1 routing.WorkloadContainer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AuthorizeWorkloadContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AuthorizeWorkloadContainer(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
 	_d.API.AutoRefreshVendorAccountUsage(s1)
 	return

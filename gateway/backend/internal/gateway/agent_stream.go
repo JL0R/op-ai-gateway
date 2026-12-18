@@ -145,6 +145,9 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	// the gateway says on a connection is authoritative for that connection.
 	watched, epochs := s.RuntimeLogs.restate(serverID)
 	s.AgentStreams.NotifyRuntimeLogWatch(serverID, watched, epochs)
+	// The same restate for container output, for the same reasons.
+	wlWatched, wlEpochs := s.WorkloadLogs.restate(serverID)
+	s.AgentStreams.NotifyWorkloadLogWatch(serverID, wlWatched, wlEpochs)
 
 	slog.Debug("agent stream opened", "server_id", serverID)
 	// 5. Read loop. A background context (not s.baseCtx) so a shutdown cancel does not
@@ -230,6 +233,10 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 			// A malformed frame is skipped silently for the same reason a
 			// malformed telemetry frame is: latest-wins, keep streaming.
 			s.ingestRuntimeLog(serverID, f.Data)
+		case "workload_log":
+			// Relay only, like runtime_log: container output is never stored
+			// and never logged.
+			s.ingestWorkloadLog(serverID, f.Data)
 		default:
 			// Unknown frame type: ignore for forward-compat.
 			slog.Debug("agent stream: unknown frame type", "server_id", serverID, "type", f.Type)

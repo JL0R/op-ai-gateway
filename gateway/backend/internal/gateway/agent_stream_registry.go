@@ -448,6 +448,36 @@ func (r *AgentStreamRegistry) NotifyRuntimeLogWatch(serverID string, specIDs []s
 	}
 }
 
+// NotifyWorkloadLogWatch is NotifyRuntimeLogWatch for container output: it
+// tells every open agent connection for serverID the full set of containers to
+// stream right now (an empty set is the stop command) with a snapshot epoch
+// each. Not feature-gated, for the reason given there.
+func (r *AgentStreamRegistry) NotifyWorkloadLogWatch(serverID string, containerIDs []string, epochs map[string]uint64) {
+	if r == nil || serverID == "" {
+		return
+	}
+	if containerIDs == nil {
+		containerIDs = []string{}
+	}
+	b, err := marshalStreamFrame("workload_log_config", workloadLogWatchFrame{ContainerIDs: containerIDs, Epochs: epochs})
+	if err != nil {
+		slog.Debug("agent stream: workload_log_config marshal failed", "server_id", serverID, "err", err)
+		return
+	}
+	r.mu.RLock()
+	set := r.conns[serverID]
+	conns := make([]*agentStreamConn, 0, len(set))
+	for c := range set {
+		conns = append(conns, c)
+	}
+	r.mu.RUnlock()
+	for _, c := range conns {
+		if !c.enqueue(b) {
+			slog.Debug("agent stream: workload_log_config queue full, frame dropped", "server_id", serverID)
+		}
+	}
+}
+
 // hasConn reports whether serverID currently has at least one open agent
 // WebSocket. It is the difference between "this agent cannot do log streaming"
 // and "this agent is not reachable at all", which the portal's log view needs

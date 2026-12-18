@@ -11,6 +11,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -274,5 +275,50 @@ func TestDeleteServerClearsWorkloadCaps(t *testing.T) {
 	}
 	if got := s.workloadCapsOf(wl.ID); got != nil {
 		t.Fatalf("caps survive the delete: %+v", got)
+	}
+}
+
+func TestParseWorkloadCapsContainersDropsInvalidEntryOnly(t *testing.T) {
+	long := strings.Repeat("a", 129)
+	raw := `{"docker":{"allowed":true,"available":true},"host_cpu_busy_nanos":987654321,"containers":[
+		{"id":"ctr_ok","state":"running","reason":"","since":"2026-12-18T10:00:00Z","restarts":1,"exit_code":0,"image_digest":"sha256:abc","docker_id":"d0c","memory_bytes":1024,"cpu_nanos":55},
+		{"id":"ctr_badstate","state":"flying"},
+		{"id":"ctr_badreason","state":"crashed","reason":"/etc/passwd"},
+		{"id":"","state":"running"},
+		{"id":"` + long + `","state":"running"},
+		{"id":"ctr_neg","state":"running","restarts":-1},
+		{"id":"ctr_badsince","state":"running","since":"yesterday"},
+		"junk",
+		{"id":"ctr_ok","state":"stopped"},
+		{"id":"ctr_two","state":"backoff","reason":"exited","exit_code":2}]}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || caps.Docker == nil {
+		t.Fatalf("block rejected as a whole: ok=%v", ok)
+	}
+	if len(caps.Containers) != 2 || caps.Containers[0].ID != "ctr_ok" || caps.Containers[1].ID != "ctr_two" || caps.DroppedContainers != 8 {
+		t.Fatalf("containers = %+v dropped=%d", caps.Containers, caps.DroppedContainers)
+	}
+	first := caps.Containers[0]
+	if first.DockerID != "d0c" || first.CPUNanos != 55 || first.MemoryBytes != 1024 || first.ImageDigest != "sha256:abc" || first.ExitCode == nil || *first.ExitCode != 0 || first.Since.IsZero() {
+		t.Fatalf("fields lost: %+v", first)
+	}
+	if caps.HostCPUBusyNanos != 987654321 {
+		t.Fatalf("host busy = %d", caps.HostCPUBusyNanos)
+	}
+	if cp := cloneWorkloadCaps(caps); cp.HostCPUBusyNanos != caps.HostCPUBusyNanos || len(cp.Containers) != 2 || cp.Containers[0].DockerID != "d0c" || cp.Containers[0].ExitCode == caps.Containers[0].ExitCode {
+		t.Fatalf("clone = %+v", cp)
+	}
+
+	var many strings.Builder
+	many.WriteString(`{"containers":[`)
+	for i := range 300 {
+		if i > 0 {
+			many.WriteString(",")
+		}
+		many.WriteString(`{"id":"c` + strconv.Itoa(i) + `","state":"stopped"}`)
+	}
+	many.WriteString(`]}`)
+	if capped, ok := ParseWorkloadCaps(json.RawMessage(many.String())); !ok || len(capped.Containers) != 256 || capped.DroppedContainers != 44 {
+		t.Fatalf("cap: ok=%v n=%d dropped=%d", ok, len(capped.Containers), capped.DroppedContainers)
 	}
 }

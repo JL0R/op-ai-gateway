@@ -85,11 +85,17 @@ type WorkloadContainerDTO struct {
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
 	// State is the gateway-side part of the effective state; Reason refines it.
-	State            string    `json:"state"`
-	Reason           string    `json:"reason,omitempty"`
-	ResourceGroupIDs []string  `json:"resource_group_ids"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	// Since, Restarts, ExitCode and MemoryBytes are the agent's report; they
+	// are set only while the state itself comes from the agent.
+	Since            *time.Time `json:"since,omitempty"`
+	Restarts         int        `json:"restarts"`
+	ExitCode         *int       `json:"exit_code,omitempty"`
+	MemoryBytes      uint64     `json:"memory_bytes"`
+	ResourceGroupIDs []string   `json:"resource_group_ids"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // validateContainerRequest normalizes req in place and checks it. The slug is
@@ -169,6 +175,15 @@ func (s *Service) authorizeContainer(ctx context.Context, principal auth.Token, 
 	return c, nil
 }
 
+// AuthorizeWorkloadContainer reports the container the caller may manage (the
+// right the log stream is gated by); every refusal is ErrContainerNotFound.
+func (s *Service) AuthorizeWorkloadContainer(ctx context.Context, principal auth.Token, id string) (routing.WorkloadContainer, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return routing.WorkloadContainer{}, err
+	}
+	return s.authorizeContainer(ctx, principal, id)
+}
+
 // containerSecretNames lists the names of the stored secrets, sorted.
 func (s *Service) containerSecretNames(ctx context.Context, id string) ([]string, error) {
 	secrets, err := s.routes.WorkloadContainerSecrets(ctx, id)
@@ -223,6 +238,27 @@ func (s *Service) workloadContainerGatewayState(ctx context.Context, server rout
 	return containerStateUnknown, "", nil
 }
 
+// applyContainerStatus completes the last step of the effective-state
+// precedence: with every gateway-side condition clear, the agent's own state
+// (not_permitted included) is the state, and a container the agent has not
+// reported stays unknown.
+func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus) {
+	if st == nil {
+		dto.State, dto.Reason = containerStateUnknown, ""
+		return
+	}
+	dto.State, dto.Reason = st.State, st.Reason
+	if !st.Since.IsZero() {
+		since := st.Since
+		dto.Since = &since
+	}
+	dto.Restarts, dto.MemoryBytes = st.Restarts, st.MemoryBytes
+	if st.ExitCode != nil {
+		code := *st.ExitCode
+		dto.ExitCode = &code
+	}
+}
+
 func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (WorkloadContainerDTO, error) {
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
@@ -258,6 +294,18 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 	dto.State, dto.Reason, err = s.workloadContainerGatewayState(ctx, server, values, settingsOK)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
+	}
+	if dto.State == containerStateUnknown {
+		var status *WorkloadContainerStatus
+		if caps := s.workloadCapsOf(server.ID); caps != nil {
+			for i := range caps.Containers {
+				if caps.Containers[i].ID == c.ID {
+					status = &caps.Containers[i]
+					break
+				}
+			}
+		}
+		applyContainerStatus(&dto, status)
 	}
 	return dto, nil
 }

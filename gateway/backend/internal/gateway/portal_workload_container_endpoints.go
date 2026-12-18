@@ -5,11 +5,13 @@ package gateway
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"strings"
+	"time"
 )
 
 const (
@@ -138,6 +140,8 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 			return
 		}
 		writeJSON(w, http.StatusOK, dto)
+	case "logs":
+		s.handleWorkloadContainerLogs(w, r, token, id)
 	case "start", "stop", "reset":
 		if !requireMethod(w, r, http.MethodPost) {
 			return
@@ -150,6 +154,82 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusOK, dto)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// workloadLogStatusEventDTO is the SSE `status` payload: streaming,
+// unsupported or offline.
+type workloadLogStatusEventDTO struct {
+	State string `json:"state"`
+}
+
+// handleWorkloadContainerLogs streams GET
+// /api/portal/workload-containers/{id}/logs over SSE: a `status` event, then a
+// `log` event per agent flush (the retained scrollback first, then live
+// output). The gate is the container right (404 without it, nothing leaked)
+// and is checked before any stream byte; subscribing is what starts the
+// agent's stream and the deferred unsubscribe is the stop command.
+func (s *Server) handleWorkloadContainerLogs(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	c, err := s.Portal.AuthorizeWorkloadContainer(r.Context(), token, id)
+	if err != nil {
+		writeWorkloadContainerError(w, err)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("usage.stream_unsupported", "streaming unsupported", ""))
+		return
+	}
+	sub, unsub, ok := s.WorkloadLogs.subscribe(c.ServerID, c.ID)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, apierror.Response("container.logs_too_many", "too many containers are being streamed for this server", ""))
+		return
+	}
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	state := s.workloadLogState(c.ServerID)
+	if !writePerfEvent(w, flusher, "status", workloadLogStatusEventDTO{State: state}) {
+		return
+	}
+	statusTicker := time.NewTicker(runtimeLogStatusInterval)
+	defer statusTicker.Stop()
+	heartbeat := time.NewTicker(25 * time.Second)
+	defer heartbeat.Stop()
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sub.resync:
+			// Too far behind to keep a gap-free history: end the stream so the
+			// browser's reconnect re-snapshots.
+			return
+		case batch := <-sub.ch:
+			if !writePerfEvent(w, flusher, "log", workloadBatchOf(sub.take(batch))) {
+				return
+			}
+		case <-statusTicker.C:
+			if next := s.workloadLogState(c.ServerID); next != state {
+				state = next
+				if !writePerfEvent(w, flusher, "status", workloadLogStatusEventDTO{State: state}) {
+					return
+				}
+			}
+		case <-heartbeat.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
 	}
 }
 

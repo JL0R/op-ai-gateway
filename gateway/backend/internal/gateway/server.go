@@ -741,6 +741,10 @@ type Server struct {
 	// (runtime_logs.go); nil-safe. Volatile only -- nothing on that path is
 	// ever persisted.
 	RuntimeLogs *runtimeLogRegistry
+	// WorkloadLogs is the same relay for workload container output, keyed
+	// (server id, container id) (workload_logs.go). gateway.New builds it and
+	// wires its notify hook to AgentStreams.
+	WorkloadLogs *runtimeLogRegistry
 	// onAgentReactivated fires on an inactive->active ServerAgent edge; see
 	// ServerDeps.OnAgentReactivated. nil-safe (unset -> no trigger).
 	onAgentReactivated func(serverID string)
@@ -1137,6 +1141,8 @@ func New(deps ServerDeps) *Server {
 	// registry knows HOW to reach the agent, and neither should have to know
 	// the other's type.
 	runtimeLogs.setNotify(agentStreams.NotifyRuntimeLogWatch)
+	workloadLogs := newRuntimeLogRegistry()
+	workloadLogs.setNotify(agentStreams.NotifyWorkloadLogWatch)
 	benchmarks := deps.Benchmarks
 	if benchmarks == nil {
 		benchmarks = NewBenchmarkRegistry()
@@ -1322,6 +1328,7 @@ func New(deps ServerDeps) *Server {
 		AgentFeatures:               agentFeatures,
 		RuntimeStatus:               runtimeStatus,
 		RuntimeLogs:                 runtimeLogs,
+		WorkloadLogs:                workloadLogs,
 		onAgentReactivated:          deps.OnAgentReactivated,
 		triggerCertReconcile:        deps.TriggerCertReconcile,
 		Benchmarks:                  benchmarks,
