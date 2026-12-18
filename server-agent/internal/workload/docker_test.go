@@ -1,0 +1,106 @@
+package workload
+
+import (
+	"context"
+	"io/fs"
+	"net"
+	"net/http"
+	"op-ai-server-agent/internal/sample"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// serve starts a Docker-API stand-in on a short unix socket path.
+func serve(t *testing.T, h http.Handler) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "wl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock
+}
+
+func dockerOnly(sock string) Options {
+	return Options{AllowDocker: true, DockerSocket: sock, GOOS: "linux", GOARCH: "amd64"}
+}
+
+func noSlash(t *testing.T, c *sample.WorkloadKindCaps) {
+	t.Helper()
+	if strings.Contains(c.Reason, "/") {
+		t.Fatalf("reason %q contains a slash", c.Reason)
+	}
+}
+
+func TestDockerUsable(t *testing.T) {
+	sock := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/version":
+			_, _ = w.Write([]byte(`{"Version":"27.3.1"}`))
+		case "/info":
+			_, _ = w.Write([]byte(`{"SecurityOptions":["name=seccomp","name=rootless"]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	c := New(dockerOnly(sock)).Caps(context.Background())
+	d := c.Docker
+	if !d.Allowed || !d.Available || d.Version != "27.3.1" || !d.Rootless || d.Reason != "" {
+		t.Fatalf("docker = %+v", d)
+	}
+	if c.Native.Reason != "not_allowed" || c.QEMU.Reason != "not_allowed" {
+		t.Fatalf("other kinds = %+v %+v", c.Native, c.QEMU)
+	}
+}
+
+func TestDockerNoAccess(t *testing.T) {
+	o := dockerOnly("/var/run/docker.sock")
+	o.Stat = func(string) (fs.FileInfo, error) { return nil, nil }
+	o.Dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError("connect", syscall.EACCES)}
+	}
+	d := New(o).Caps(context.Background()).Docker
+	if d.Available || d.Reason != "docker_no_access" {
+		t.Fatalf("docker = %+v", d)
+	}
+	noSlash(t, d)
+}
+
+func TestDockerSocketMissing(t *testing.T) {
+	d := New(dockerOnly("/nonexistent/docker.sock")).Caps(context.Background()).Docker
+	if d.Available || d.Reason != "docker_socket_missing" {
+		t.Fatalf("docker = %+v", d)
+	}
+	noSlash(t, d)
+}
+
+func TestDockerUnreachable(t *testing.T) {
+	sock := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	d := New(dockerOnly(sock)).Caps(context.Background()).Docker
+	if d.Available || d.Reason != "docker_unreachable" {
+		t.Fatalf("docker = %+v", d)
+	}
+	noSlash(t, d)
+}
+
+func TestDockerWindowsUnsupported(t *testing.T) {
+	o := dockerOnly("/x")
+	o.GOOS = "windows"
+	d := New(o).Caps(context.Background()).Docker
+	if d.Available || d.Reason != "unsupported_os" || !d.Allowed {
+		t.Fatalf("docker = %+v", d)
+	}
+}

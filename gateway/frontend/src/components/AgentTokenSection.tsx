@@ -419,9 +419,9 @@ export function buildServerAgentConfig(
 
   // Allow the gateway to run QEMU virtual machines as workloads on this server.
   // File or environment only (OP_AGENT_WORKLOAD_ALLOW_QEMU), no flag. false
-  // (the default) means no virtual machines. Hardware virtualisation control is
-  // root-equivalent in effect: on Linux the agent's user must be in the kvm
-  // group, and a QEMU binary must be installed.
+  // (the default) means no virtual machines. A VM can reach whatever host
+  // resources you give it; on Linux the agent's user needs the kvm group for
+  // /dev/kvm, and a QEMU binary must be installed.
   "workload_allow_qemu": false,
 
   // Absolute path of the Docker (or Podman) API socket used for Docker

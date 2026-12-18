@@ -3385,7 +3385,7 @@ func TestValidateRejectsRelativeWorkloadDockerSocket(t *testing.T) {
 	}
 	c.WorkloadDockerSocket = "docker.sock"
 	err := c.Validate()
-	if err == nil || !strings.Contains(err.Error(), "workload_docker_socket") || strings.Contains(err.Error(), "docker.sock\"") {
+	if err == nil || !strings.Contains(err.Error(), "workload_docker_socket") || strings.Contains(err.Error(), "docker.sock") {
 		t.Fatalf("Validate = %v, want an error naming workload_docker_socket", err)
 	}
 	c.WorkloadDockerSocket = "/run/docker.sock"
