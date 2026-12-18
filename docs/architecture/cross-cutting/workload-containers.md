@@ -1,0 +1,748 @@
+# Workload Containers: Docker Runtime, Workload Router and Container Energy
+
+The second sub-project of the workload servers programme runs **Docker containers** on workload
+servers ([Workload Servers](workload-servers.md) describes the role, the right, the module switch,
+the kinds and the agent's opt-ins this chapter builds on). An operator defines a container in the
+portal (an image pinned by digest, limits, a mode); the gateway hands every container of a server
+to that server's agent in a **workload document**; the agent runs them on the host's Docker daemon
+in its own **workload runtime**, under a local image policy and a container config it builds
+itself; and a caller reaches a container's HTTP port through the gateway at
+**`/containers/<slug>/<path…>`**, which the gateway proxies to the agent's **workload router**.
+Each container's CPU time is priced per minute as energy, and the AI requests on the same host no
+longer carry that energy.
+
+Decision records:
+[ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)
+(a separate workload runtime on the runtime manager's pattern),
+[ADR-161](../09-architecture-decisions.md#adr-161--the-agent-builds-every-container-config-itself-digests-a-local-image-policy-and-hard-refusals)
+(the agent builds every container config itself),
+[ADR-162](../09-architecture-decisions.md#adr-162--container-urls-bearer-only-resource-group-grant-no-token-passthrough-an-own-timer-model)
+(container URLs) and
+[ADR-163](../09-architecture-decisions.md#adr-163--container-energy-is-priced-per-minute-by-cpu-share-and-ai-energy-excludes-it)
+(container energy). The two keys of
+[ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)
+still hold: nothing runs on a host whose agent lacks `workload_allow_docker`.
+
+The feature ships behind the agent feature flag `workload_docker` (agent **0.36.0**,
+[Agent runtime §7](agent-runtime-manager.md#7-feature-negotiation)), declared unconditionally. The
+gateway stores the definitions in migration 146
+([Data Model](../reference/data-model.md#workload-servers)).
+
+## Intent, guarantees and the approaches taken
+
+Controlling Docker is root-equivalent on a host, and a container URL serves third-party content
+under the gateway's own origin. The design treats these as failures:
+
+- the gateway alone making a host run an image the host's operator did not permit
+  ([§3.2](#32-the-local-image-policy));
+- a container config with privileges, host namespaces, devices, host mounts or no limits
+  ([§3.3](#33-hard-refusals-the-container-config-the-agent-builds));
+- a container URL that a portal session cookie reaches, that forwards the caller's own
+  credential to a container, or that lets a container set cookies or other origin-wide state
+  on the gateway origin ([§5](#5-the-container-url));
+- a secret value in the store, in a log line, in an error string, in the agent's cache in
+  plaintext or in the portal API ([§1.3](#13-secrets-and-the-registry-credential));
+- the AI requests of a host and its containers both claiming the same energy
+  ([§7.3](#73-ai-energy-excludes-container-energy)).
+
+**Not in scope:** volumes and bind mounts, images without a digest, private networks between
+containers, GPU devices, a container reachable without a published port, MCP and agent workloads,
+QEMU and native workloads, a usage event or a limit for container traffic, and refusing the
+removal of the `workload` role while containers are defined.
+
+| Question | Chosen | Rejected, and why |
+|---|---|---|
+| Where containers run | A **separate workload runtime** (`server-agent/internal/wlrt`) on the runtime manager's pattern: one owner goroutine, a desired-state document with ETag, push plus poll, a sealed disk cache, adoption on start ([§3](#3-the-agent-runtime), [ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)) | Containers as a new spec kind of the model runtime: it hangs off the AI server's `server_agent` application, which a workload-only server lacks, and is model-specific (VRAM, clusters), so every change would risk the model path. Leaving the lifecycle to Docker's restart policies: idle stop and on-demand start are needed anyway (its labels idea is kept) |
+| Who builds the Docker config | **The agent**, from a constrained spec; the gateway sends fields, never a Docker config ([§3.3](#33-hard-refusals-the-container-config-the-agent-builds)) | Passing a gateway-built config through: the gateway could then ask for any privilege |
+| Which images run | **Digest-pinned only**, and only a repository on the agent's local allowlist unless the operator lets the gateway name any image ([§3.2](#32-the-local-image-policy)) | Tags (an image can change under the same name) and gateway-side policy alone (one key) |
+| How a caller authenticates | **API bearer tokens only** (`gateway:use` or `llm:invoke`); the caller's credential is replaced by the router token ([§5.1](#51-authentication-and-the-grant)) | The portal session (a container could run script under the portal origin with the user's cookie) and token passthrough (a container would learn the caller's token) |
+| Who may call a container | The **managers** of its server on the workload side, and principals **provisioned into a linked resource group** ([§5.1](#51-authentication-and-the-grant)) | — |
+| How the gateway reaches the container | The agent's **workload router** on one port per server, behind a per-server bearer token, TLS with the agent's leaf ([§4](#4-the-workload-router-and-its-transport)) | — (container ports are published on loopback only) |
+| Timeouts | An **own timer model**: a header budget after the request body, then only an idle timeout ([§5.4](#54-timers)) | The model path's stream watchdog: a web UI or a WebSocket is quiet for long stretches |
+| Container energy | **Per-minute buckets priced by CPU share** of the host's power; the AI reconciler subtracts priced container energy ([§7](#7-energy)) | No container energy (the host's power would be attributed to AI requests that did not use it) |
+
+## 1. Definitions and rights
+
+### 1.1 The container definition
+
+A definition is a row of `workload_containers` (`routing.WorkloadContainer`), created on a server
+that carries the `workload` role. The server need not have the `docker` kind enabled yet: the
+definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effective-state)).
+
+| Field | Rule |
+|---|---|
+| `id` | `ctr_` + 32 hex, generated |
+| `slug` | Set on create only, never changed: 2 to 63 characters of `[a-z0-9-]`, starting with a letter or digit, unique across the gateway (`container.slug_invalid`, `container.slug_taken`). It names the container URL |
+| `name` | Free text; on create an empty name becomes the slug |
+| `server_id` | The workload server it runs on; the caller needs the workload right on it (`404 server.not_found` otherwise). Moving a definition to another server needs the workload right on both |
+| `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`) |
+| `port` | The container port the URL proxies to, 1 to 65535 (`container.port_invalid`), or `null` for a container without a URL. Required for `on_demand` (`container.port_required_for_on_demand`) |
+| `health_path` | Optional, must start with `/` (`container.health_path_invalid`); the readiness probe ([§3.4](#34-lifecycle)) |
+| `args`, `env` | The command arguments and the plain environment; env names match `[A-Za-z_][A-Za-z0-9_]{0,127}` (`container.env_invalid`) |
+| `memory_mb` | Required, at least 16 (`container.memory_required`); the hard memory limit, swap equal to it |
+| `cpu_millis` | Optional, at least 1 (`container.cpu_invalid`); 1000 = one CPU |
+| `mode` | `on_demand`, `pinned` or `manual` (`container.mode_invalid`) |
+| `idle_timeout_seconds` | How long an `on_demand` container may sit unused before the agent stops it; `0` = the default 600; negative is `container.timeout_invalid` |
+| `startup_timeout_seconds` | How long a start may take to become ready; `0` = the default 120; at most 3600 (`container.timeout_invalid`) |
+| `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
+| `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
+
+Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
+caller may not manage, are both `404 container.not_found`; any other failure is
+`500 container.request_failed`. Error messages never quote a request value.
+
+### 1.2 Rights
+
+A container is managed by whoever manages its server on the workload side
+(`authorizeContainer` → `authorizeWorkloadServer`: the `can_manage_workload_servers` right through
+an admin group, the server's owners, and system scope). System scope manages every definition,
+including one whose server has since lost the `workload` role. Every refusal of an existing definition is
+`404 container.not_found`, never a `403`, so nobody learns that a container exists; a target server the
+caller may not manage (on create or move) is `404 server.not_found`.
+
+Every container route also passes the workload module guard first: while `workload_enabled` is off
+they answer `409 workload.module_disabled` before any lookup
+([Workload Servers §3](workload-servers.md#3-the-module-switch)).
+
+### 1.3 Secrets and the registry credential
+
+Secret env values live in `workload_container_secrets`, one row per name, the value sealed `enc:`
+through `capture.SealSecret`. `PUT /api/portal/workload-containers/{id}/secrets` takes
+`{"set": {NAME: value}, "clear": [NAME]}`: a set value must be non-empty and its name valid, and a
+secret name may not also be a plain env key of the container (and an update may not add a plain env
+key that a secret already uses), all `400 container.env_invalid`. The DTO shows only
+`secret_names`; values are never read back.
+
+`registry_auth` is the pull credential for a private registry, a JSON object
+`{"username": …, "password": …}` with optional `serveraddress`. A non-empty value that is not such
+an object with a non-empty username and password is `400 container.registry_auth_invalid` (the agent
+would refuse every pull with it). On update `null` (or absent) keeps the stored credential, `""`
+clears it. It is sealed like a secret and the DTO shows only `registry_auth_set`.
+
+Secrets and the credential are decrypted only into the workload document
+([§2](#2-the-workload-document-and-its-delivery)). A value that cannot be opened makes the whole
+document derivation fail with an error naming the container, never the value.
+
+### 1.4 The admin actions
+
+`POST /api/portal/workload-containers/{id}/start`, `/stop` and `/reset` set `admin_state` to
+`force_running`, `force_stopped` or `""`. `force_running` keeps a container running whatever its
+mode (and lets a `manual` container run at all); `force_stopped` keeps it stopped and the container
+URL answers `503` with reason `force_stopped`; `reset` returns it to its mode. Any other action
+is `400 container.action_invalid`.
+
+### 1.5 Resource-group links
+
+`resource_group_containers` links a container into resource groups (the twin of
+`resource_group_vendor_accounts`; both foreign keys cascade). A link is a grant: a principal
+provisioned into a linked group may call the container ([§5.1](#51-authentication-and-the-grant)).
+It is edited from both sides, each a full replace:
+
+| Route | Gate |
+|---|---|
+| `PUT /api/portal/workload-containers/{id}/resource-groups` `{"resource_group_ids": […]}` | The container right, and the manage right on **every group added or removed** (`404 resource_group.not_found` otherwise). A group already linked is not re-checked when sent again |
+| `PUT /api/portal/resource-groups/{id}/containers` `{"container_ids": […]}` | The group right for the whole call; **adding** a container also needs the workload right on its server (an unknown id and one the caller may not manage are both `404 container.not_found`); dropping a link needs only the group |
+| `GET /api/portal/resource-groups/{id}/container-candidates` | The group right; lists the definitions the caller manages (those whose server still carries the role), sorted by name then id, so the picker never offers one the write would refuse |
+
+Every check runs before the first write, so a refused call changes nothing. The resource-group DTO
+carries `container_ids` (empty, and the store not read, while the module is off). The
+`resource_provisioning_enforce` switch is not read: a link always grants.
+
+### 1.6 The effective state
+
+The container DTO's `state` is computed when the DTO is built and never stored. The precedence is:
+
+| Order | State | When |
+|---|---|---|
+| 1 | `server_missing_role` | The server no longer carries the `workload` role |
+| 1 | `docker_not_enabled` | The server has the role but not the `docker` kind |
+| 2 | `agent_offline` | The agent is not active, or its feature declaration is not known yet |
+| 3 | `agent_unsupported` | The agent does not declare `workload_docker` (older than 0.36.0) |
+| 4 | `docker_not_usable` | The agent's `docker` kind block is absent, not allowed (`reason` `not_allowed`) or not available (`reason` is the probe's code, else `unavailable`) |
+| 5 | the agent's state | `stopped`, `pulling`, `starting`, `running`, `stopping`, `backoff`, `start_failed`, `crashed` or `not_permitted`, with the agent's `reason` ([§3.4](#34-lifecycle)) |
+| 6 | `unknown` | Everything above is clear but the agent has not reported this container |
+
+Only while the state comes from the agent does the DTO carry the agent's `since`, `restarts`,
+`exit_code` and `memory_bytes`. The DTO also carries `url_path` (`/containers/<slug>/`, empty
+without a port), `server_name`, `secret_names`, `registry_auth_set` and `resource_group_ids`.
+
+## 2. The workload document and its delivery
+
+The gateway derives one **workload document** per server (`portal.AgentWorkloadDocument`), served
+at `GET /api/agent/v1/workload-config` and pushed as the `workload_config` WebSocket frame, the
+whole document each time:
+
+```json
+{
+  "etag": "<sha256 of the document with etag blank>",
+  "router_port": 8790,
+  "router_token": "<64 hex>",
+  "containers": [{
+    "id": "ctr_…", "slug": "…", "name": "…", "image": "repo@sha256:…",
+    "port": 8080, "health_path": "/healthz", "args": [], "env": {},
+    "secrets": {"API_KEY": "<plaintext>"}, "registry_auth": "",
+    "memory_mb": 512, "cpu_millis": 500, "mode": "on_demand", "admin_state": "",
+    "idle_timeout_seconds": 600, "startup_timeout_seconds": 120, "spec_hash": "<sha256>"
+  }]
+}
+```
+
+- **Containers** are listed only while the server carries the `workload` role and has the
+  `docker` kind enabled; otherwise the list is empty and `router_token` is `""`. The containers are
+  sorted by id, so the ETag is stable. The workload module switch does not change the document:
+  while the module is off the portal and the container URL refuse, but the agent keeps running
+  what it was given.
+- **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
+  values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
+  the admin state, the timeouts, the names and the registry credential do not.
+- **`router_port`** is the server's `workload_router_port`, else `routing.DefaultWorkloadRouterPort`
+  (8790) — the single source the document, the proxy and the NetBird policy all read
+  (`AIServer.EffectiveWorkloadRouterPort`).
+- **`router_token`** is generated on first need (32 random bytes, hex), stored sealed in
+  `ai_servers.workload_router_token`, and serialized under a lock so two derivations never store
+  different tokens.
+
+The agent's server comes only from its agent token. A conditional GET with a matching
+`If-None-Match` answers `304`; every answer is `Cache-Control: no-store`, because the document
+carries secrets. A failed derivation is a static `500 workload_config.read_failed`: the gateway never
+serves a document it did not derive, because an empty one would make the agent stop every
+container. While the agent's feature declaration is unknown in this gateway process (after a
+gateway start, until the first readable sample) the document is **held**:
+`503 workload_config.agent_features_pending` with `Retry-After: 1`, no ETag, and no push.
+
+**Push.** Every write that changes a server's document (a definition created, updated, moved or
+deleted; secrets; an admin action; the kinds; the role; the router port or token) calls the
+workload-document-changed hook, which coalesces pushes on one worker per server. A push goes only
+to an agent that declares `workload_docker`. A telemetry sample that makes the declaration known
+or flips `workload_docker` pushes the document and reconciles the access policy.
+
+**The agent side** (`wlrt.GatewaySource`, created only with `workload_allow_docker`) fetches the
+document on every (re)connect, on every push and at least every **60 s**, with the document's own
+`etag` as `If-None-Match`. Every non-200 answer, transport error or unparseable body keeps the last
+known-good document, and a `503` arms one retry after its `Retry-After` (capped at 60 s). The last
+good document is cached beside the runtime cache (`server-agent-workload.cache.json`, `0600`),
+with the router token, every secret and the registry credential sealed `sealed:v1:`
+(`internal/cacheseal`, a subkey of the agent key, bound to the container and the field). A cache with
+any sealed value that does not open is discarded whole: the agent never starts containers with blank
+secrets. A cached document is applied at start even when the gateway cannot be reached, so the
+containers keep running across an agent restart without the gateway. The runtime applies a document
+only when it changed or none was applied yet.
+
+## 3. The agent runtime
+
+### 3.1 Wiring
+
+With `workload_allow_docker` on, the agent builds the runtime (`wlrt.Runtime`) and the document
+source; without it neither exists and nothing runs. The runtime reaches the daemon at the socket
+resolved as for the probe ([Workload Servers §5.1](workload-servers.md#51-the-opt-ins)) through its
+own Docker client (`wlrt/docker`): **no Docker SDK**, plain `net/http` over a unix dialer, API
+prefix `/v1.41`, no proxy, no redirects, JSON bodies capped at 1 MiB, a pull bounded at 10 minutes,
+and the socket path never logged. Daemon failures are reduced to stable reason codes
+(`docker_unreachable`, `docker_no_access`, `image_pull_failed`, `limits_unsupported`, `docker_error`),
+never daemon text.
+
+**Platforms.** Linux is supported and macOS best-effort (Docker Desktop; host memory readings may be
+missing, so admission then checks only the count). On **Windows** the runtime has no Docker client
+and reports every container `not_permitted` with reason `unsupported_os`.
+
+One owner goroutine holds all state and makes every decision; Docker calls, health probes and
+timers run elsewhere and post their results back. The runtime does **nothing to Docker before the
+first applied document**.
+
+### 3.2 The local image policy
+
+An image may run only when it carries an `@sha256:<64 hex>` digest (else `not_permitted` with reason
+`image_digest_required`) **and** either its repository is in the agent's
+`workload_docker_allowed_images` or the operator set `workload_docker_allow_gateway_images`
+(else `not_permitted`, reason `image_not_allowed`). Repositories compare case-insensitively, with
+tag and digest stripped and the Docker Hub prefixes `docker.io/` and `library/` dropped, so `nginx`,
+`library/nginx` and `docker.io/library/nginx` are the same entry. An allowlist entry with a tag or
+digest is a startup error. Both settings are file and environment only: no gateway document can widen
+them. The gateway validates the digest too, but the agent's check is the one that counts.
+
+### 3.3 Hard refusals: the container config the agent builds
+
+The agent builds the Engine create body itself (`BuildCreateConfig`) from the spec's fields. It only
+ever fills: `Image`, `Cmd` (the args), `Env` (env and secrets, secrets winning), the labels
+`op.workload=1`, `op.workload.container=<id>` and `op.workload.spec=<spec_hash>`, and a
+`HostConfig` with:
+
+- `Memory` = `memory_mb` MiB and `MemorySwap` equal to it (no swap beyond the limit);
+- `PidsLimit` 512;
+- `SecurityOpt: ["no-new-privileges"]`;
+- `NanoCpus` = `cpu_millis` × 10⁶ when `cpu_millis` is set;
+- `NetworkMode` = the container's own bridge network `op-wl-<id>`, created by the agent for it;
+- when a port is set, that port exposed and published **only on `127.0.0.1` with an ephemeral host
+  port**.
+
+It **never** sets `Privileged`, `CapAdd`, `Devices`, `DeviceRequests`, host network, PID, IPC or UTS
+namespaces, a `SecurityOpt` relaxation or any bind mount; the struct has no field for them. The client
+refuses a create without a memory and a PIDs limit (`limits_unsupported`) and any network mode that is
+not an `op-wl-<id>` network (so never `host`, `none`, `bridge` or `container:<x>`). When the daemon
+answers a create with a warning that it cannot enforce a limit (for example a host without cgroup
+memory or PIDs control), the container is removed again and the start fails with
+`limits_unsupported`.
+
+### 3.4 Lifecycle
+
+**Modes.** `on_demand` starts on the first request through the router and is stopped after
+`idle_timeout_seconds` without use (an idle scan every 15 s; an in-flight request, an open
+WebSocket or a waiting request pins it). `pinned` is kept running. `manual` runs only under
+`force_running`. `force_running` keeps any mode running; `force_stopped` keeps any mode stopped.
+
+**States and reasons** (reported per container in the telemetry sample):
+
+| State | Reason codes it may carry |
+|---|---|
+| `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable` |
+| `pulling` | — (the image is missing locally and is being pulled) |
+| `starting` | `""`, `admission_wait` ([§3.5](#35-admission)) |
+| `running` | — |
+| `stopping` | the reason of the stop (`idle`, `force_stopped`, …) |
+| `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, … |
+| `start_failed` | a start that never became ready (also `admission_wait` when the admission wait ran out) |
+| `crashed` | a running container that exited (`exited`, `oom_killed`) |
+| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os` |
+
+**Start pipeline.** Sweep every leftover labelled with the id and its network; create the network
+`op-wl-<id>`; create the container (on "image not found" pull it — state `pulling` — with the
+registry credential sent base64url-encoded as `X-Registry-Auth` for that pull only, then create
+again); start; inspect. A container that exited at once is a failed start with its exit code. With a
+port the agent then probes readiness every 500 ms (2 s per probe) until `startup_timeout_seconds`
+runs out: an HTTP `GET` of `health_path` answering 2xx, or without a health path a TCP connection to
+the published port that the peer keeps open for 250 ms (Docker's port proxy accepts and then closes
+while nothing listens behind it, which is not ready). A container without a port is running once
+Docker says so.
+
+**Failures.** A failed start, a readiness timeout or an exit stops and removes the container
+(10 s grace), sweeps its network, and enters `backoff` with the runtime manager's schedule: 1 s
+doubling per failure up to 60 s; 60 s of stable running resets the count. After the backoff a
+`pinned` or `force_running` container (or one a request waits for) starts again; any other ends in
+`start_failed` or `crashed`. Running containers are inspected every 5 s for an exit, since the client
+has no event stream. An image this runtime pulled is removed once no current spec and no held
+container uses it ([§10](#10-operator-notes)); images it did not pull are never touched.
+
+**A request waiting for a start** (`Ensure`) gets its own deadline: `startup_timeout_seconds` from
+its arrival, extended by the time the container then spends pulling, at most by 540 s. The gateway's
+header budget is `startup_timeout_seconds` + 600 s ([§5.4](#54-timers)), so the agent always answers
+first. A changed spec restarts a running container under the new one and starts a fresh failure
+streak.
+
+### 3.5 Admission
+
+A container may start when the containers already holding or acquiring a Docker container stay
+under `workload_docker_max_containers` (default 8) **and** its `memory_mb` fits the host's live
+available memory minus `workload_docker_memory_reserve_mb` (default 1024) minus the limits of the
+containers being pulled or created (their memory is not in the live reading yet). Without a memory
+reading only the count applies. There is no eviction: a container that does not fit waits in
+`starting` with reason `admission_wait`, re-checked every second, at most its startup timeout, then
+ends in `start_failed`/`admission_wait` (a `pinned` or `force_running` one retries after the
+backoff delay).
+
+### 3.6 Adoption
+
+The first applied document starts an adoption sweep over the containers labelled `op.workload=1`
+(and only those: unlabelled containers are never listed, so never touched). One whose id and spec
+hash match the document and that is running is **adopted** as it is — an agent restart or upgrade
+does not restart the containers. Every other labelled container is force-removed with its network.
+Nothing starts before the sweep finished; a failed sweep marks every container
+`stopped`/`docker_not_usable` and retries every 5 s. On shutdown the agent stops its router and its
+owner goroutine but **leaves the containers running** for the next agent to adopt.
+
+### 3.7 Status in the telemetry sample
+
+The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
+gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
+restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos}` — and
+`host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
+memory of running containers and the host's busy time are read every 10 s. A state change rings an
+immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
+256 entries; an id or reference over its length limit, an unknown state, a reason that is not a short
+code, or non-printable text), logging the count once per server while it persists.
+
+## 4. The workload router and its transport
+
+### 4.1 The agent's router
+
+The agent serves one HTTP listener, the **workload router**, on the document's `router_port`
+(rebinding when it changes; it starts with the first applied document). It routes
+`/c/<container id>/<path…>` to the container's loopback address:
+
+- Every request needs `Authorization: Bearer <router_token>`, compared in constant time; while the
+  document carries no token every request is refused (`401`, code `router.unauthorized`).
+- It calls `Ensure`, which starts the container when needed and blocks until it is ready, the
+  container's own deadline passes, or the container is refused. It **never commits a response
+  early**: no heartbeat, no synthetic `200`, no deadline of its own.
+- The remainder of the path is forwarded byte-exact (escaping and query kept); the `Authorization`
+  header is removed and the gateway's `X-Forwarded-*` headers are passed on untouched. Responses
+  stream unbuffered and WebSocket and other `Upgrade` requests pass through; an upgraded connection
+  pins the container for its whole life and is closed when the router stops or the token rotates.
+- Its own answers carry the marker header **`X-OP-Router-Error: 1`** and a JSON body `{code,
+  reason?}`: `404 container.not_found`, `503 container.unavailable` with `start_timeout`,
+  `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `agent_offline` or
+  `upstream_unreachable`, `400 router.bad_path`. It drops **every `X-OP-*` header** of a container
+  response, so a container cannot forge the marker.
+- `ReadHeaderTimeout` 10 s, `IdleTimeout` 60 s between kept-alive requests, 64 KiB of headers, no
+  read or write timeout.
+
+### 4.2 The listener and its transport security
+
+The bind host is `workload_router_bind` when set, else the mesh identity of the agent's leaf
+certificate (its first IP SAN, else first DNS SAN), read at process start; without either it binds
+all interfaces and logs a warning. The gateway never supplies the host. Once a leaf is loaded the
+router serves **TLS** (1.2 or later, HTTP/1.1) to any peer; until then it serves plaintext **only**
+when the local and remote addresses are both loopback or both inside the NetBird mesh prefix
+`100.64.0.0/10`, and closes every other connection at once (the storage listener's rule). The leaf is
+re-read at most once a minute, so a first leaf or a renewal is picked up within a minute without a
+restart.
+
+### 4.3 The gateway's side
+
+`portal.ContainerRoute` dials the router like the storage listener: the server's NetBird IP when
+NetBird is enabled for it, else its effective LAN address (or its domain). Whenever the gateway holds
+a certificate row for the server (the leaf it issued) the target is **TLS**, verified for the
+certificate's domain against the system roots plus the gateway's CA bundle. Without one the gateway
+uses plaintext **only** to a mesh or loopback address; anything else is `503 container.unavailable`
+with reason `agent_offline`, so the router token never crosses a LAN in clear. The transport reads no
+proxy from the environment, speaks HTTP/1.1 only and has no response-header or overall timeout of its
+own ([§5.4](#54-timers)).
+
+**The first-leaf window.** When the gateway has issued a leaf the agent has not loaded yet (the first
+minute after enrollment), the gateway dials TLS while the router still speaks plaintext: the handshake
+fails and the request answers `503 container.unavailable`, reason `agent_offline` — it fails closed,
+never falls back to plaintext.
+
+### 4.4 The router port and the access policy
+
+`PUT /api/portal/servers/{id}/workload-router` `{"port": N}` sets the port (`0` = the default 8790;
+otherwise 1024 to 65535 and not a port the server's access policy already opens for an application,
+its HTTPS proxy or the storage listener, else `400 server.workload_router_port_invalid`). It keeps the
+token, pushes the document and reconciles the policy. `POST …/workload-router/rotate` replaces the
+token (`204`); the agent closes the upgraded sessions the old token opened when it applies the new
+document, and until it has, its router refuses the gateway's new token — the caller sees
+`503`/`agent_offline` and the gateway logs a warning. Both routes need the workload right and the
+module. The server DTO's `workload` block carries the effective `router_port`.
+
+The NetBird access policy of the server opens the router port **only while** the server carries the
+`workload` role, has the `docker` kind enabled **and** its agent declares `workload_docker`. While the
+declaration is unknown in this process (after a gateway start, or after an unreadable sample) the port
+is closed; the first sample that declares the feature reopens it
+([Networking & Mesh](networking-mesh.md)). Without NetBird the operator's firewall must let the gateway
+reach the port.
+
+## 5. The container URL
+
+### 5.1 Authentication and the grant
+
+`/containers/<slug>/<path…>` is served on the public listener, dispatched before the mux would clean
+`//`, `.` or `..` out of the path (the remainder is forwarded verbatim; the slug is validated, so
+nothing escapes `/containers/<slug>`). In order:
+
+1. A slug that is not 2 to 63 characters of `[a-z0-9-]` is `404 container.not_found`.
+2. **Bearer only**: an API token with `gateway:use` (users) or `llm:invoke` (services), read from
+   `Authorization`. No portal session cookie, no internal loopback pair: a container must never run
+   script under the portal origin with the user's session. `401 auth.invalid_token`,
+   `403 auth.insufficient_scope`.
+3. The module guard (`409 workload.module_disabled`).
+4. **The grant** (`portal.ContainerAccess`): the principal manages the container's server on the
+   workload side (`authorizeWorkloadServer`, owners included), **or** is provisioned into a resource
+   group the container is linked into (`provisionedRGsForPrincipal`: a user directly or through a
+   group it is a member of, a service only directly). **System scope gets no bypass**: the scope is
+   stripped before the check. An unknown slug and a refused grant are the same
+   `404 container.not_found`; a store error is a `500` and never grants.
+5. The runnable checks (`portal.ContainerRoute`, [§5.2](#52-unavailable-answers)).
+
+A long response or a WebSocket session **re-checks every 60 s**: the caller's credential must still
+resolve, without side effects (`RecheckBearer`, which writes no last-used time), to the same token with
+a container scope, the module must be on and the grant must still hold for the same container. Any
+failure ends the session, a store error included (logged as `grant_check_failed`); the client simply
+reconnects.
+
+### 5.2 Unavailable answers
+
+| Status, code | Reason | Cause |
+|---|---|---|
+| `503 container.unavailable` | `no_port` | The definition has no port |
+| | `docker_not_usable` | The server lost the role or the `docker` kind, the agent does not declare `workload_docker`, or it reports Docker as not usable |
+| | `agent_offline` | The agent is not active or its declaration not known; no router token yet; no secure path to the router ([§4.3](#43-the-gateways-side)); the router is unreachable; or the router refused the gateway's token |
+| | `not_permitted` | The agent refused the container (its image policy) |
+| | `force_stopped` | An administrator stopped it (or the agent answers it for a `manual` container without `force_running`) |
+| | `start_timeout` | The start did not become ready in time, or the gateway's header budget ran out |
+| | `upstream_unreachable` and other agent reasons | Passed through from the router when the reason is a plain identifier |
+| `404 container.not_found` | — | Also when the router does not know the container (the agent has not applied the document yet) |
+| `400 container.bad_path` | — | The router could not unescape the path |
+| `408 container.request_body_stalled` | — | The request body stopped arriving for the idle timeout before the container answered |
+| `502 container.router_error` | — | The router answered with anything else marked as its own |
+
+The body is the gateway's error envelope with an extra `error.reason`. Every other agent state
+(`stopped`, `crashed`, `backoff`, …) is left to the router, which starts an `on_demand` container or
+answers itself. A router answer is recognised only by its marker and re-wrapped; only known codes are
+kept, and the marker never reaches the caller.
+
+### 5.3 Headers
+
+**Towards the container** the gateway removes `Authorization`, `Cookie`, `Proxy-Authorization` and every
+`X-OP-*` header, sets `Authorization: Bearer <router_token>` for the router (which removes it again),
+and sets:
+
+- `X-Forwarded-Prefix: /containers/<slug>`, `X-Forwarded-Host` (the request's host) and
+  `X-Forwarded-Proto` (from the edge's forwarded scheme, else the connection);
+- `X-Forwarded-For`: the incoming `X-Forwarded-For` values joined, with the gateway's peer address
+  appended. Behind the bundled nginx the edge appends the real client address
+  (`$proxy_add_x_forwarded_for`), so the **leftmost entries are whatever the client sent and are
+  client-controlled**; only the entries appended by the edge and the gateway are trustworthy. A
+  container that keys anything on the client address must read it from the right. The gateway's own
+  access log records no client address at all ([§5.5](#55-accounting-and-the-access-log)).
+
+**Towards the caller** the gateway drops the origin-scoped headers `Set-Cookie`, `Clear-Site-Data`,
+`Strict-Transport-Security` and `Service-Worker-Allowed` (they act on the whole gateway origin, where
+the portal session lives) and every `X-OP-*` header, adds `X-Content-Type-Options: nosniff`, and adds
+`Content-Security-Policy: sandbox` **unless the container sent a CSP of its own**. Any
+container-supplied `Content-Security-Policy` header replaces the gateway's sandbox policy for that
+response entirely: the gateway does not merge or check it, so a container that sends a permissive CSP
+serves unsandboxed content under the gateway origin. Interim `1xx` responses (`103 Early Hints`) are
+relayed by the reverse proxies without this filtering at either hop.
+
+When an answer goes out before the request body was read to its end, the response carries
+`Connection: close`, so the unread rest is never parsed as the next request.
+
+### 5.4 Timers
+
+The main listener's 30 s read and write deadlines are lifted for this path; the container path has
+its own model, and the model path's stream idle watchdog never applies:
+
+- While a **request body** uploads, the idle timeout applies to it (a stalled upload is
+  `408 container.request_body_stalled`).
+- Once the body is complete (at once without one) the **response headers** must arrive within
+  `startup_timeout_seconds` + 600 s (else `503`, reason `start_timeout`). A slow upload therefore never
+  counts as a slow start.
+- After the headers there is **no total deadline**, only the **idle timeout**: no byte in either
+  direction for `workload_container_idle_timeout_seconds` (system setting, default 1800, 60 to 86400,
+  [config](../reference/config-env.md#workload-module-system-setting-no-env-var-form)), and the 60 s
+  re-check ([§5.1](#51-authentication-and-the-grant)).
+
+The agent's container idle timeout (`idle_timeout_seconds`, [§3.4](#34-lifecycle)) is a different
+thing: when the agent stops an unused container, not when the gateway closes a quiet connection.
+
+### 5.5 Accounting and the access log
+
+Container traffic writes **no `usage_events` row**, takes **no principal limit** (rate, quota,
+budget) and is **never captured**. Each HTTP request, and each WebSocket session as a whole, writes
+one structured `container access` log line: `principal_id`, `principal_kind` (`user` or `service`),
+`token_id`, `container_id`, `method`, `status` (`101` for an upgraded session), `bytes_in`,
+`bytes_out` and `duration_ms` — never the path remainder, the query string, a header value or a body.
+
+### 5.6 The edge
+
+The bundled nginx (`gateway/deploy/nginx/locations.conf` and the Kubernetes config map) has a
+`location ^~ /containers/` that is a WebSocket location and an upload location at once: upgrade
+headers, `proxy_buffering off` and `proxy_request_buffering off` (server-sent events and uploads
+stream both ways), no body size cap, and 86400 s body, read and send timeouts, so the gateway's own
+idle timeout and re-check are the limits. It blanks the internal `X-OP-*` request headers like the
+other locations.
+
+## 6. Logs
+
+`GET /api/portal/workload-containers/{id}/logs` streams a container's output over server-sent events
+for whoever may manage the container (`404` otherwise, before any stream byte): a `status` event
+(`streaming`, `unsupported` — the agent does not declare `workload_docker` — or `offline`), then a `log`
+event per agent flush, the retained scrollback first, then live output, and a comment ping every
+25 s. It is the runtime-log relay keyed (server, container): subscribing is what makes the agent
+stream (`workload_log_config` `{"container_ids": […], "epochs": {id: n}}`, always the full watch set),
+the last viewer leaving stops it, and at most 64 containers of one server can be watched at once
+(`503 container.logs_too_many`).
+
+The agent follows each running container's log and keeps a byte-bounded ring of 256 KiB per container
+(whether or not anyone watches) and a 64 KiB live queue per watched container, and sends
+`workload_log` frames `{container_id, scrollback, more, entries: [{at, stream, text, event?,
+exit_code?}]}`. `stream` is `stdout`, `stderr` or `event`; events are the closed set `started`,
+`exited` (with `exit_code`), `stopped` and `dropped` (a typed byte count, never free text). Every
+write is **masked first**: each secret value of at least 8 bytes becomes `${secret:NAME}`, the registry
+credential `${registry_auth}` and its password `${registry_password}`, including a value split across
+two writes (encoded forms are not detected: the guard is against a container echoing its environment,
+not data-loss prevention). The gateway clamps each text to 64 KiB, relays only, and never stores or logs
+container output.
+
+## 7. Energy
+
+### 7.1 Per-minute CPU buckets
+
+`workload_container_energy` holds one bucket per container and **UTC minute**: `cpu_seconds` (the
+container's CPU time), `host_busy_seconds` (the host's busy CPU time over the same intervals), the
+priced `energy_wh` and `energy_marginal_wh`, and `energy_source` (`''` = not priced yet,
+`measured`, `estimated`, `unpriced`). The container and server names are copied at the first write
+and the table has **no foreign key**, so the history survives a deleted definition or server.
+
+The gateway's accumulator (`workloadCPUAccumulator`, in memory) turns each sample's cumulative
+`cpu_nanos` and `host_cpu_busy_nanos` into deltas, on the sample's own clock like the power telemetry
+it is priced from. A delta needs the same Docker id, a counter that did not go backwards and a gap of
+at most 5 minutes; a container delta counts only where the host's busy time is known over the same
+span, and a delta spanning minutes is split by time. An idle running container still gets its share
+of the host's busy time. Deltas are **summed in memory per (container, minute)** and written once the
+minute has passed (from the next sample, or from the reconciler tick for a server that stopped
+reporting): one write per container and minute. A failed write is kept for retry (at most 24 h of
+minutes per server) with a warning at most once a minute. An add to an already priced bucket reopens it
+for pricing.
+
+### 7.2 Pricing
+
+The energy reconciler ([Telemetry §8.4.4](telemetry-usage-observability.md#844-energy-attribution))
+prices container buckets **before** the AI events of the same pass, with the same settle delay and the
+168 h backfill window. `share = cpu_seconds / host_busy_seconds`, clamped to [0, 1]. Then:
+
+- **measured**: share × ∫ PUE × the host's CPU package watts over the minute, or, when not every
+  covering sample has those, the system watts (one basis per bucket, never mixed), when the samples
+  cover the minute by the Tier 1 rule;
+- **estimated**: share × `EstimatedWatts` × PUE × 1 minute;
+- otherwise **unpriced** at 0 Wh.
+
+The marginal figure is on the AI engine's basis: share × ∫ max(0, PUE-scaled whole-server power −
+idle draw) for measured, share × max(0, `EstimatedWatts` × PUE − idle draw) for estimated, clamped to
+the total. The walk over the unpriced buckets is in (minute, container id) order on a partial index
+that holds only unpriced rows, at most two pages of 500 per pass, resuming where the last pass stopped.
+A bucket no tier can price keeps its empty source inside the window, so it is priced if telemetry or an
+`EstimatedWatts` arrives later, and is stamped `unpriced` once the window has passed; a bucket of a
+deleted server is stamped `unpriced` at once.
+
+### 7.3 AI energy excludes container energy
+
+On a host with containers the AI reconciler keeps the AI share and the containers' energy disjoint;
+on every other host it is **unchanged**:
+
+- **Waiting.** While the accumulator holds activity for the host, an AI event waits until its window's
+  end, rounded up to the minute, plus the settle delay plus one minute has passed, so the overlapping
+  buckets are written and priced first. It then reads the host's buckets from start − 2 s to end + 2 s
+  (every minute a sample of the window falls into). While one of them is not priced yet **but could be**
+  (the server has an `EstimatedWatts`, or telemetry covers that bucket's minute) the event waits for it;
+  one nothing can price is not waited for and subtracts nothing. These checks run on every host, so
+  buckets written before a gateway restart still count.
+- **Subtracting** only priced buckets (`measured`, `estimated`): each sample's `SystemPowerW` and
+  `CPUPowerW` are lowered by the containers' average raw watts in that sample's minute
+  (`energy_wh × 60 / PUE`, floored at 0; GPU readings are kept); Tier 2's `EstimatedWatts` is lowered by
+  the containers' time-weighted share of it; and the idle draw is lowered by the idle part the buckets
+  already carry (`(energy_wh − energy_marginal_wh) × 60`, time-weighted), so AI marginal plus container
+  marginal is the host's marginal. Tier 3 (per token) is untouched. The tier is still judged on the raw
+  inputs, so a host the containers used up entirely is priced by its tier at 0 Wh, never by a lower one.
+  RPC cluster member parts get the same treatment per member host.
+- **Known limits.** The buckets are turned back into raw watts with the server's current PUE, so a PUE
+  changed between pricing a bucket and pricing the AI event skews the subtraction slightly.
+
+### 7.4 The read API
+
+`GET /api/portal/workload-containers/{id}/energy?days=N` (N 1 to 90, default 30; anything else is
+`400 container.days_invalid`) answers `{days: [{date, energy_wh, energy_marginal_wh, cost_eur,
+source}], last_24h_wh, last_30d_wh, last_24h_cost_eur, last_30d_cost_eur}`. `days` lists only the UTC
+days with buckets in the last N days, oldest first; `source` is the weakest of the day (a bucket not
+priced yet counts as `unpriced`). The 24 h and 30 d sums are rolling windows whatever N is. Costs are
+computed **at request time** from each day's server (the server its buckets name): Wh / 1000 × that
+server's `price_per_kwh`, else the system default, else 0; a day on which the container moved between
+servers is costed at one of the two. The container right gates it like every other container read.
+
+## 8. API
+
+| Route | Method | Gate | Effect |
+|---|---|---|---|
+| `/api/portal/workload-containers` | GET | `gateway:use` + module | The definitions on servers the caller manages on the workload side (system: all), as DTOs ([§1.6](#16-the-effective-state)) |
+| `/api/portal/workload-containers` | POST | `gateway:use` + module + workload right on `server_id` | Creates a definition ([§1.1](#11-the-container-definition)); `201` with the DTO |
+| `/api/portal/workload-containers/{id}` | GET, PUT, DELETE | `gateway:use` + module + container right | Reads, replaces (the slug, admin state and secrets are kept; `registry_auth` `null` keeps it) or deletes (`204`, secrets and links go with it; energy history stays) |
+| `/api/portal/workload-containers/{id}/secrets` | PUT | as above | `{set, clear}` ([§1.3](#13-secrets-and-the-registry-credential)); answers the DTO |
+| `/api/portal/workload-containers/{id}/resource-groups` | PUT | as above + group right per change | `{resource_group_ids}` ([§1.5](#15-resource-group-links)) |
+| `/api/portal/workload-containers/{id}/start`, `/stop`, `/reset` | POST | as above | Sets the admin state ([§1.4](#14-the-admin-actions)) |
+| `/api/portal/workload-containers/{id}/logs` | GET (SSE) | as above | The log stream ([§6](#6-logs)) |
+| `/api/portal/workload-containers/{id}/energy` | GET | as above | `?days=N` ([§7.4](#74-the-read-api)) |
+| `/api/portal/resource-groups/{id}/containers` | PUT | `gateway:use` + module + group right (+ workload right to add) | `{container_ids}` ([§1.5](#15-resource-group-links)); answers the group DTO |
+| `/api/portal/resource-groups/{id}/container-candidates` | GET | `gateway:use` + module + group right | `{data: [DTO]}` |
+| `/api/portal/servers/{id}/workload-router` | PUT | `gateway:use` + module + workload right | `{port}` ([§4.4](#44-the-router-port-and-the-access-policy)); answers the server DTO |
+| `/api/portal/servers/{id}/workload-router/rotate` | POST | as above | Rotates the router token; `204` |
+| `/api/system/settings` | GET, PUT | `system` | `workload_container_idle_timeout_seconds` (60 to 86400, else `400 system.workload_container_idle_timeout_invalid`) |
+| `/api/agent/v1/workload-config` | GET | agent token | The workload document ([§2](#2-the-workload-document-and-its-delivery)) |
+| `/containers/<slug>/<path…>` | any | bearer `gateway:use` or `llm:invoke` + module + grant | The container proxy ([§5](#5-the-container-url)) |
+
+WebSocket frames on `/api/agent/v1/stream`: `workload_config` and `workload_log_config` (gateway →
+agent), `workload_log` (agent → gateway). The reference rows are in
+[API surface](../reference/api-surface.md) and [openapi.yaml](../reference/openapi.yaml).
+
+## 9. Portal
+
+- A view **Workload containers** (shown while the module is on) lists the definitions with state,
+  image (short digest), server and URL (the public gateway URL, else the page's origin, plus
+  `/containers/<slug>/`, with a copy button), and the row actions start, stop, reset, logs, edit and
+  delete.
+- The editor has the definition's fields, write-only secret rows (a stored row shows only its name;
+  typing a value replaces it, a toggle clears it; duplicate names are blocked), a registry username and
+  password that must be given together, the container's resource groups, and its energy (last 24 h and
+  30 days and per-day rows with their source).
+- The **Workload kinds** editor of a server with Docker enabled shows the router port (its own save
+  button) and the token rotation behind a confirmation.
+- A resource group's view has a **Containers** panel that edits the links from the group side; it is
+  hidden while the module is off.
+- System settings has the container idle timeout.
+- The container log is the runtime log dialog fed by the SSE stream; secrets arrive already masked.
+- Every string exists in German and English together.
+
+## 10. Operator notes
+
+1. Do the steps of [Workload Servers §9](workload-servers.md#9-operator-notes): the module, the role,
+   `workload_allow_docker` on the host and the `docker` kind in the portal.
+2. List the image repositories the gateway may run in `workload_docker_allowed_images` (or set
+   `workload_docker_allow_gateway_images` to let the gateway choose), restart the agent, and define the
+   containers with digest-pinned images.
+3. Let the gateway reach the router port (8790 by default): NetBird opens it by itself; otherwise open it
+   in the host firewall. Give callers access by managing the server or by linking the container into a
+   resource group they are provisioned into.
+
+- **The `docker` group is root-equivalent.** Anyone who can talk to the daemon socket can start a
+  privileged container and own the host. The agent's own hard refusals bind only the agent; they do not
+  make membership safe. Prefer a **rootless Docker or Podman** daemon run as the agent user and point
+  `workload_docker_socket` at its socket.
+- **Rootless and cgroup v2.** The memory, PIDs and CPU limits are mandatory. A rootless daemon can enforce
+  them only on cgroup v2 with the controllers delegated to the user (systemd's `Delegate=` for
+  `memory pids cpu`); without that the daemon warns and every start fails with `limits_unsupported`.
+- **Secrets are visible to the docker group.** Secret values reach the container as environment
+  variables, so `docker inspect` shows them to anyone with daemon access, and the container sees them.
+  They are sealed in the gateway's store and the agent's cache and masked in logs, but not hidden on the
+  host itself.
+- **Image garbage collection.** The agent removes an image it pulled once no current spec and no held
+  container uses it; images it did not pull (and their layers) are never touched, and nothing prunes
+  build caches or dangling layers. Watch the disk of the Docker root.
+- The containers run on per-container bridge networks with outbound network access as the daemon
+  allows; nothing restricts egress.
+
+| Portal state or reason | Meaning and remedy |
+|---|---|
+| `docker_not_enabled` | Enable the `docker` kind of the server |
+| `agent_unsupported` | The agent is older than 0.36.0; update it |
+| `docker_not_usable` | The host's Docker kind is not allowed or not available ([Workload Servers §9](workload-servers.md#9-operator-notes)), or the adoption sweep failed |
+| `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
+| `not_permitted` / `image_digest_required` | The image carries no digest |
+| `not_permitted` / `unsupported_os` | Windows hosts run no containers |
+| `starting` / `admission_wait` | Over `workload_docker_max_containers`, or not enough free memory after the reserve |
+| `backoff` / `limits_unsupported` | The daemon cannot enforce the limits (cgroup v2 delegation) |
+| `backoff` / `image_pull_failed` | The pull failed: the digest, the registry, or the registry credential |
+| `crashed` / `oom_killed` | The container exceeded `memory_mb` |
+| URL answers `503` / `agent_offline` right after enrollment | The first-leaf window ([§4.3](#43-the-gateways-side)); it closes within a minute |
+
+## 11. Failure and restart behaviour
+
+- **Gateway restart:** definitions, links, the router port and token and the energy history are stored.
+  Until each agent's first readable sample its document is held (`503`), its router port is closed in
+  the access policy and its containers read `agent_offline`; the agent keeps running what it has. The
+  accumulator's open minutes are lost (at most the last minute of each running container), and the
+  first reading of every counter starts a new series.
+- **Agent restart or upgrade:** the cached document is applied at once and the adoption sweep keeps the
+  matching running containers; nothing restarts.
+- **Agent offline:** the containers keep running on the host; the container URL answers `503`
+  `agent_offline`; the energy of the time it did not report is not attributed.
+- **Docker daemon down:** starts fail with `docker_unreachable` and the containers back off; a failed
+  adoption sweep retries every 5 s.
+- **A document that cannot be derived** (a store error, a secret that does not open): the gateway serves
+  `500` and pushes nothing, and the agent keeps the last document it applied.
+- **Token rotation:** until the agent applied the new document its router refuses the gateway, which
+  answers `503` `agent_offline`; the old token's upgraded sessions are closed when it is applied.
+- **Module off:** the portal hides the views, the container API and the container URL answer `409`,
+  open sessions end at the next re-check, and the containers keep running; nothing is deleted.
+- **Role or `docker` kind removed:** the document empties, the agent stops and removes the containers
+  and the router refuses every request; the definitions stay (`server_missing_role` or
+  `docker_not_enabled`) and come back with the role or kind.
+- **Definition or server deleted:** the agent stops and removes the container; its secrets and links are
+  deleted with it and the energy history stays.

@@ -1362,6 +1362,32 @@ fail-open rule, and on a zero config reads no aggregate either. What the memory 
 *are* set is a separate question, answered in [Telemetry, Usage Analytics &
 Observability §8.4.5](telemetry-usage-observability.md#845-cost-and-currency).
 
+#### Workload containers: threats and defences
+
+The security summary of workload containers ([Workload Containers](workload-containers.md),
+[ADR-161](../09-architecture-decisions.md#adr-161--the-agent-builds-every-container-config-itself-digests-a-local-image-policy-and-hard-refusals),
+[ADR-162](../09-architecture-decisions.md#adr-162--container-urls-bearer-only-resource-group-grant-no-token-passthrough-an-own-timer-model)):
+
+| Threat | Defence |
+|---|---|
+| The gateway alone makes a host run Docker containers | Impossible without the agent-local `workload_allow_docker` opt-in; without it the agent builds no workload runtime at all ([ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)) |
+| The gateway makes a host run an image its operator did not permit | Only digest-pinned images run, and only from a repository on the agent's file- or environment-only `workload_docker_allowed_images`, unless the operator set `workload_docker_allow_gateway_images`; refused containers read `not_permitted` |
+| A container config with privileges, host namespaces, devices, host mounts or no limits | The agent builds the create body itself from a fixed set of fields; its config type has no field for privileges, capabilities, devices, namespaces or binds; it always sets a memory limit with no extra swap, a PIDs limit of 512 and `no-new-privileges`, uses the container's own bridge network and publishes the port on `127.0.0.1` only; a daemon that cannot enforce a limit makes the start fail (`limits_unsupported`) |
+| A container or the agent touches containers it did not create | Adoption, sweeps and removals act only on containers labelled `op.workload=1`; image garbage collection removes only images this runtime pulled |
+| A portal session reaches a container, so a container runs script under the portal origin with the user's cookie | The container URL takes API bearer tokens only (`gateway:use` or `llm:invoke`); the session cookie, the internal loopback pair and system scope give no access |
+| A container learns the caller's credential | The gateway removes `Authorization`, `Cookie`, `Proxy-Authorization` and every `X-OP-*` header and sends the per-server router token instead; the router removes that too |
+| A container sets origin-wide state on the gateway origin (cookies, HSTS, service workers, site-data clearing) | The gateway drops `Set-Cookie`, `Clear-Site-Data`, `Strict-Transport-Security`, `Service-Worker-Allowed` and every `X-OP-*` header and adds `X-Content-Type-Options: nosniff` |
+| A container serves active content under the gateway origin | `Content-Security-Policy: sandbox` is added to every response **without a CSP of its own**. **Residual:** any container-supplied `Content-Security-Policy` replaces the sandbox policy for that response entirely; the gateway neither merges nor checks it, so a container that sends a permissive CSP serves unsandboxed content under the gateway origin. Interim `1xx` responses (`103 Early Hints`) pass both hops unfiltered |
+| A container forges a router answer (for example a `401` that reads as a token problem) | Both the router and the gateway drop every `X-OP-*` header of a container response, so only the router can set `X-OP-Router-Error`; the gateway keeps only known codes |
+| Someone other than the gateway calls the router | Every router request needs the per-server router token (32 random bytes, sealed in the store and in the agent's cache, rotatable, compared in constant time); the router port is open in the NetBird policy only while the role, the `docker` kind and the agent's `workload_docker` declaration all hold |
+| The router token crosses a network in clear | TLS with the agent's leaf, verified against the gateway's CA; plaintext only when both ends are loopback or both inside the NetBird mesh. In the first-leaf window the gateway dials TLS while the agent still speaks plaintext, and the request fails closed (`503`, `agent_offline`) |
+| A caller reaches a container they were not given | The grant is the workload right on the container's server, or provisioning into a resource group the container is linked into; checked on every request and re-checked every 60 s on long responses and WebSocket sessions (token revoked, scope lost, grant removed or module off end the session; a store error fails closed); refusals and unknown slugs are the same `404` |
+| A client spoofs its address towards a container | `X-Forwarded-For` keeps the incoming entries and appends the gateway's peer address, so the leftmost entries are client-controlled; only the entries the edge and the gateway appended are trustworthy. The gateway's access log records no client address |
+| Path tricks reach another container or the router's own routes | The container URL is dispatched before path cleaning, the slug is validated, and the outbound path is `/c/<container id>` plus the remainder; the router splits the id off before unescaping |
+| A secret leaks | Sealed in `workload_container_secrets` and for the registry credential in `workload_containers`, never in a DTO, a log line or an error; sealed `sealed:v1:` in the agent's cache (a cache with any unopenable value is discarded whole); masked in the container log before it leaves the agent. **Residual:** secrets reach the container as environment variables, so `docker inspect` shows them to anyone in the `docker` group |
+| Container traffic hides from the audit trail | One `container access` log line per request or session (principal, token id, container, method, status, bytes, duration), never the path remainder, query, headers or body |
+| **Residual:** the `docker` group is root-equivalent | **Accepted by the operator with `workload_allow_docker`.** The agent's refusals bind only the agent; anyone with access to the daemon socket can start a privileged container. Rootless Docker or Podman with delegated cgroup v2 controllers is the safer option ([Workload Containers §10](workload-containers.md#10-operator-notes)) |
+
 ## 13. Secrets at rest
 
 Every secret the gateway must be able to *read back* (as opposed to a

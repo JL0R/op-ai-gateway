@@ -142,6 +142,14 @@ applications but an effective storage role still gets a policy. The listener its
 accepts plaintext only from mesh (`100.64.0.0/10`) or loopback peers and serves TLS to any peer
 when it holds a leaf ([Storage Servers §9](storage-servers.md#9-the-storage-listener)).
 
+**It also opens the workload router port.** While a server carries the `workload` role with the
+`docker` kind enabled **and** its agent declares `workload_docker`, the policy also lists the
+server's effective workload router port (default 8790). Unlike the storage port it is closed while
+the agent's declaration is not known (after a gateway restart, or after a sample that could not be
+read), and the first sample that declares the feature reopens it. A server with no applications but
+an open router port still gets a policy. The router accepts plaintext only from mesh or loopback peers
+and serves TLS when it holds a leaf ([Workload Containers §4](workload-containers.md#4-the-workload-router-and-its-transport)).
+
 A copy over the mesh needs a rule of its own, the `op-gw-storage-<id>` family
 ([§13](#13-storage-copy-policies-op-gw-storage)), and so does a storage mirror client, the
 `op-gw-mirror-<id>` family ([§14](#14-storage-mirror-policies-op-gw-mirror)); the access policy
