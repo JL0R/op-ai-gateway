@@ -2130,7 +2130,7 @@ export function ServerList({
           // NetBird) hide row actions, and a count-based inline cap would
           // flip the row layout whenever one of them changes.
           maxInlineActions={0}
-          storageKey={`op.${section === 'ai' ? 'servers' : `${section}Servers`}`}
+          storageKey={section === 'ai' ? 'op.servers' : `op.${section}Servers`}
           minWidth={860}
           labels={listTableLabels(t)}
           loading={ownsRows ? ownLoading : loading}
