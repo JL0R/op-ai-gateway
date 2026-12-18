@@ -3343,7 +3343,8 @@ plus a marginal figure on this engine's basis
 On a host with containers an AI event then waits until the overlapping minutes
 are written and, where something can price them, priced; it lowers each
 sample's `SystemPowerW` and `CPUPowerW` by the containers' raw watts in that
-minute (GPU readings kept), Tier 2's `EstimatedWatts` by their time-weighted
+minute (GPU readings kept unless the whole-server reading drops to 0, which
+zeroes the copy's CPU and GPU readings too), Tier 2's `EstimatedWatts` by their time-weighted
 share and the idle draw by the idle part the buckets carry, and then runs the
 tiers above unchanged. The tier is judged on the raw inputs, Tier 3 is
 untouched, and RPC member parts are treated per member host. **On a host

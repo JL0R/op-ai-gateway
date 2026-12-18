@@ -17690,8 +17690,8 @@ none of its routing, VRAM admission, instances or RPC clusters.
 - **Admission is a count cap and a memory check without eviction**; a container that does not fit waits.
 - The feature flag is `workload_docker` (agent 0.36.0), declared unconditionally.
 
-**Consequence:** a failure in one runtime cannot stall the other, and the model runtime stays free of container
-concepts, and the runtime works on a workload server that is no AI server; the two share the agent's mesh identity,
+**Consequence:** a failure in one runtime cannot stall the other, the model runtime stays free of container
+concepts, and the workload runtime works on a workload server that is no AI server. The two share the agent's mesh identity,
 its leaf and its cache seal. **Rejected:** containers as a new spec kind inside the model runtime (it hangs off the AI
 server's `server_agent` application, which a workload-only server does not have, and is model-specific, so every
 change would risk the model path), and leaving the lifecycle to Docker's restart policies (idle stop and on-demand

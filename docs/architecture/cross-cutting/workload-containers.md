@@ -82,8 +82,8 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `memory_mb` | Required, at least 16 (`container.memory_required`); the hard memory limit, swap equal to it |
 | `cpu_millis` | Optional, at least 1 (`container.cpu_invalid`); 1000 = one CPU |
 | `mode` | `on_demand`, `pinned` or `manual` (`container.mode_invalid`) |
-| `idle_timeout_seconds` | How long an `on_demand` container may sit unused before the agent stops it; `0` = the default 600; negative is `container.timeout_invalid` |
-| `startup_timeout_seconds` | How long a start may take to become ready; `0` = the default 120; at most 3600 (`container.timeout_invalid`) |
+| `idle_timeout_seconds` | How long an `on_demand` container may sit unused before the agent stops it; `0` in a request is stored as the default 600; negative is `container.timeout_invalid` |
+| `startup_timeout_seconds` | How long a start may take to become ready; `0` in a request is stored as the default 120; at most 3600 (`container.timeout_invalid`) |
 | `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
 
@@ -194,7 +194,7 @@ whole document each time:
   what it was given.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU. Changing any of them makes the agent recreate the container; the mode,
-  the admin state, the timeouts, the names and the registry credential do not.
+  the admin state, the timeouts, the health path, the names and the registry credential do not.
 - **`router_port`** is the server's `workload_router_port`, else `routing.DefaultWorkloadRouterPort`
   (8790) — the single source the document, the proxy and the NetBird policy all read
   (`AIServer.EffectiveWorkloadRouterPort`).
@@ -491,8 +491,8 @@ and sets:
   appended. Behind the bundled nginx the edge appends the real client address
   (`$proxy_add_x_forwarded_for`), so the **leftmost entries are whatever the client sent and are
   client-controlled**; only the entries appended by the edge and the gateway are trustworthy. A
-  container that keys anything on the client address must read it from the right. The gateway's own
-  access log records no client address at all ([§5.5](#55-accounting-and-the-access-log)).
+  container that keys anything on the client address must read it from the right. The `container
+  access` line records no client address ([§5.5](#55-accounting-and-the-access-log)); the generic debug-level `http request` line that the gateway writes for every request (and that feeds the portal Logs view while the level is debug) records the decoded path, including the container path remainder (never the query string), and `remote_addr`, the peer address of the connection (the edge behind nginx).
 
 **Towards the caller** the gateway drops the origin-scoped headers `Set-Cookie`, `Clear-Site-Data`,
 `Strict-Transport-Security` and `Service-Worker-Allowed` (they act on the whole gateway origin, where
@@ -530,7 +530,8 @@ Container traffic writes **no `usage_events` row**, takes **no principal limit**
 budget) and is **never captured**. Each HTTP request, and each WebSocket session as a whole, writes
 one structured `container access` log line: `principal_id`, `principal_kind` (`user` or `service`),
 `token_id`, `container_id`, `method`, `status` (`101` for an upgraded session), `bytes_in`,
-`bytes_out` and `duration_ms` — never the path remainder, the query string, a header value or a body.
+`bytes_out` and `duration_ms` — never the path remainder, the query string, a header value or a body,
+and no client address. Separately, the generic debug-level `http request` line that the gateway writes for every request (and that feeds the portal Logs view while the level is debug) records the decoded path, including the container path remainder (never the query string), and `remote_addr`, the peer address of the connection (the edge behind nginx).
 
 ### 5.6 The edge
 
@@ -577,8 +578,8 @@ The gateway's accumulator (`workloadCPUAccumulator`, in memory) turns each sampl
 `cpu_nanos` and `host_cpu_busy_nanos` into deltas, on the sample's own clock like the power telemetry
 it is priced from. A delta needs the same Docker id, a counter that did not go backwards and a gap of
 at most 5 minutes; a container delta counts only where the host's busy time is known over the same
-span, and a delta spanning minutes is split by time. An idle running container still gets its share
-of the host's busy time. Deltas are **summed in memory per (container, minute)** and written once the
+span, and a delta spanning minutes is split by time. An idle running container still records the
+host's busy time with zero CPU time, so its share is 0 and no energy is charged to it. Deltas are **summed in memory per (container, minute)** and written once the
 minute has passed (from the next sample, or from the reconciler tick for a server that stopped
 reporting): one write per container and minute. A failed write is kept for retry (at most 24 h of
 minutes per server) with a warning at most once a minute. An add to an already priced bucket reopens it
@@ -618,7 +619,9 @@ on every other host it is **unchanged**:
   buckets written before a gateway restart still count.
 - **Subtracting** only priced buckets (`measured`, `estimated`): each sample's `SystemPowerW` and
   `CPUPowerW` are lowered by the containers' average raw watts in that sample's minute
-  (`energy_wh × 60 / PUE`, floored at 0; GPU readings are kept); Tier 2's `EstimatedWatts` is lowered by
+  (`energy_wh × 60 / PUE`, floored at 0; GPU readings are kept, unless the whole-server reading drops
+  to 0, in which case the copy's CPU and GPU readings are zeroed too so the sample stays at 0 W on the
+  whole-server basis); Tier 2's `EstimatedWatts` is lowered by
   the containers' time-weighted share of it; and the idle draw is lowered by the idle part the buckets
   already carry (`(energy_wh − energy_marginal_wh) × 60`, time-weighted), so AI marginal plus container
   marginal is the host's marginal. Tier 3 (per token) is untouched. The tier is still judged on the raw
@@ -695,9 +698,10 @@ agent), `workload_log` (agent → gateway). The reference rows are in
   privileged container and own the host. The agent's own hard refusals bind only the agent; they do not
   make membership safe. Prefer a **rootless Docker or Podman** daemon run as the agent user and point
   `workload_docker_socket` at its socket.
-- **Rootless and cgroup v2.** The memory, PIDs and CPU limits are mandatory. A rootless daemon can enforce
+- **Rootless and cgroup v2.** The memory and PIDs limits are mandatory; a CPU limit is set only when
+  `cpu_millis` is, and then a daemon warning about it fails the start too. A rootless daemon can enforce
   them only on cgroup v2 with the controllers delegated to the user (systemd's `Delegate=` for
-  `memory pids cpu`); without that the daemon warns and every start fails with `limits_unsupported`.
+  `memory pids cpu`); without that the daemon warns and the start fails with `limits_unsupported`.
 - **Secrets are visible to the docker group.** Secret values reach the container as environment
   variables, so `docker inspect` shows them to anyone with daemon access, and the container sees them.
   They are sealed in the gateway's store and the agent's cache and masked in logs, but not hidden on the
@@ -727,7 +731,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 - **Gateway restart:** definitions, links, the router port and token and the energy history are stored.
   Until each agent's first readable sample its document is held (`503`), its router port is closed in
   the access policy and its containers read `agent_offline`; the agent keeps running what it has. The
-  accumulator's open minutes are lost (at most the last minute of each running container), and the
+  accumulator's unwritten minutes are lost: the open minute of each running container, plus any
+  minutes still pending retry (kept up to 24 h) if writes were failing; and the
   first reading of every counter starts a new series.
 - **Agent restart or upgrade:** the cached document is applied at once and the adoption sweep keeps the
   matching running containers; nothing restarts.
