@@ -260,7 +260,9 @@ precedence is:
 
 A kind that the agent reports as **allowed but that the portal has not enabled** is listed as
 `not_enabled`, with `enabled: false` and what the agent reported (`available`, `reason`,
-`version`, `rootless`), so the operator sees what the host could do. A kind enabled in the
+`version`, `rootless`), so the operator sees what the host could do. While the agent is
+offline (or its features are unknown) those reported fields are left out, because the
+in-memory block may be stale; the state stays `not_enabled`. A kind enabled in the
 portal that the agent never mentions reads `not_allowed`.
 
 ## 7. API
@@ -274,7 +276,7 @@ portal that the agent never mentions reads `not_allowed`.
 The **server DTO** gains, for a server carrying the role,
 `workload: {kinds: [{kind, hypervisor?, enabled, state, reason?, version?, rootless?, available?}]}`,
 and its `roles` may contain `"workload"`. The block is absent for a server without the role;
-`available` is set on `not_enabled` entries only. The group DTOs and the manager endpoints
+`available` is set on `not_enabled` entries only, and only while the agent is online. The group DTOs and the manager endpoints
 carry `can_manage_workload_servers`, and the system-settings DTO `workload_enabled`.
 The reference rows are in [API surface](../reference/api-surface.md) and
 [openapi.yaml](../reference/openapi.yaml).
