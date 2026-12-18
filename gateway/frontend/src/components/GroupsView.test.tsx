@@ -35,6 +35,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_resources: false,
       can_manage_vendor_accounts: false,
       can_manage_storage_servers: false,
+      can_manage_workload_servers: false,
       member_count: 0,
       manager_count: 0,
       ...overrides,
@@ -353,6 +354,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_resources: false,
       can_manage_vendor_accounts: false,
       can_manage_storage_servers: false,
+      can_manage_workload_servers: false,
       ...overrides,
     };
   }
@@ -598,6 +600,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         can_manage_resources: true,
         can_manage_vendor_accounts: false,
         can_manage_storage_servers: false,
+        can_manage_workload_servers: false,
       }),
       makeMember({ user_id: 'usr_plain', display_name: 'Plain Person' }),
     ];
@@ -659,6 +662,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: false,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
 
@@ -724,6 +728,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: false,
           canManageStorageServers: true,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -740,6 +745,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               display_name: 'Manager Person',
               is_manager: true,
               can_manage_storage_servers: true,
+              can_manage_workload_servers: false,
             }),
           ]),
         },
@@ -787,6 +793,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: false,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -819,6 +826,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: false,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -851,6 +859,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: false,
           canManageVendorAccounts: false,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -888,6 +897,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: true,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -918,6 +928,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               can_manage_resources: false,
               can_manage_vendor_accounts: true,
               can_manage_storage_servers: false,
+              can_manage_workload_servers: false,
             }),
           ]),
         },
@@ -945,6 +956,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: false,
           canManageVendorAccounts: true,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -972,6 +984,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
               can_manage_resources: false,
               can_manage_vendor_accounts: true,
               can_manage_storage_servers: false,
+              can_manage_workload_servers: false,
             }),
           ]),
         },
@@ -1010,6 +1023,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: false,
           canManageVendorAccounts: true,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });
@@ -1122,6 +1136,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           canManageResources: true,
           canManageVendorAccounts: false,
           canManageStorageServers: false,
+          canManageWorkloadServers: false,
         }),
       );
     });

@@ -81,6 +81,32 @@ describe('parseMetricInput', () => {
  * branches — mapped code, unmapped code, plain Error, non-Error — are pinned
  * separately, since they are what every call site actually reaches.
  */
+describe('workload error codes', () => {
+  it('maps the five workload codes to localized labels', () => {
+    const codes: [
+      string,
+      (
+        | 'errorWorkloadModuleDisabled'
+        | 'errorWorkloadKindUnknown'
+        | 'errorWorkloadHypervisorUnknown'
+        | 'errorWorkloadHypervisorRequired'
+        | 'errorWorkloadHypervisorUnexpected'
+      ),
+    ][] = [
+      ['workload.module_disabled', 'errorWorkloadModuleDisabled'],
+      ['workload.kind_unknown', 'errorWorkloadKindUnknown'],
+      ['workload.hypervisor_unknown', 'errorWorkloadHypervisorUnknown'],
+      ['workload.hypervisor_required', 'errorWorkloadHypervisorRequired'],
+      ['workload.hypervisor_unexpected', 'errorWorkloadHypervisorUnexpected'],
+    ];
+    for (const [code, key] of codes) {
+      const err = new PortalApiError(400, code, 'raw');
+      expect(formatPortalError(err, messages.de)).toBe(`${code}: ${messages.de[key]}`);
+      expect(formatPortalError(err, messages.en)).toBe(`${code}: ${messages.en[key]}`);
+    }
+  });
+});
+
 describe('formatPortalError', () => {
   it('renders a mapped code as "code: localized label", in both locales', () => {
     const err = new PortalApiError(409, 'mapping.gateway_name_conflict', 'raw server text');

@@ -361,6 +361,7 @@ function RoleCheckboxes({
   const labels: Record<ServerRole, string> = {
     ai: t.serverRoleAi,
     storage: t.serverRoleStorage,
+    workload: t.serverRoleWorkload,
   };
   return (
     <Box>

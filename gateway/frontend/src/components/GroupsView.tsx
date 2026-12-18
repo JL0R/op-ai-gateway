@@ -98,6 +98,7 @@ type ManagePermPatch = Partial<{
   canManageResources: boolean;
   canManageVendorAccounts: boolean;
   canManageStorageServers: boolean;
+  canManageWorkloadServers: boolean;
 }>;
 
 function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
@@ -507,6 +508,8 @@ export function GroupsView({
         canManageResources: patch.canManageResources ?? member.can_manage_resources,
         canManageVendorAccounts: patch.canManageVendorAccounts ?? member.can_manage_vendor_accounts,
         canManageStorageServers: patch.canManageStorageServers ?? member.can_manage_storage_servers,
+        canManageWorkloadServers:
+          patch.canManageWorkloadServers ?? member.can_manage_workload_servers,
       });
       await afterGroupChanged(group.id);
     } catch (err) {

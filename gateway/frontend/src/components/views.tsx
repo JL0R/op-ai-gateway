@@ -76,6 +76,9 @@ export type ViewGateCtx = {
   // views and the storage surfaces inside other views.
   storageEnabled: boolean;
   mirrorEnabled: boolean;
+  // The workload module switch (system setting workload_enabled). Optional until
+  // the workload views read it.
+  workloadEnabled?: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends

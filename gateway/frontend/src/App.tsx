@@ -94,6 +94,9 @@ export default function App() {
   // leaves the storage and mirror entries hidden.
   const [storageEnabled, setStorageEnabled] = useState(false);
   const [mirrorEnabled, setMirrorEnabled] = useState(false);
+  // Workload module switch (workload_enabled): off until the probe answers, a
+  // failing probe leaves it off.
+  const [workloadEnabled, setWorkloadEnabled] = useState(false);
   // The narrower vendor_subscriptions_enabled switch (on by default), read from
   // the same portal-scoped probe. It does not gate any nav item: the providers
   // page uses it to flag its subscription accounts as unusable while it is off.
@@ -352,6 +355,18 @@ export default function App() {
     if (authState === 'authenticated') refreshStorageModule();
   }, [authState, refreshStorageModule]);
 
+  // Workload module probe: same pattern as the storage probe (portal-scoped, any
+  // authenticated user); a failure leaves the flag off.
+  const refreshWorkloadModule = useCallback(() => {
+    api
+      .workloadModuleEnabled()
+      .then((r) => setWorkloadEnabled(Boolean(r.enabled)))
+      .catch(() => setWorkloadEnabled(false));
+  }, [api]);
+  useEffect(() => {
+    if (authState === 'authenticated') refreshWorkloadModule();
+  }, [authState, refreshWorkloadModule]);
+
   // System-admin mode auto-drop: while elevated with a known expiry, schedule a
   // session refetch right at that deadline so the UI de-elevates itself (every
   // systemAdminMode-gated nav item/view re-gates) without waiting for the next
@@ -470,6 +485,7 @@ export default function App() {
     vendorAccountsEnabled,
     storageEnabled,
     mirrorEnabled,
+    workloadEnabled,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -499,6 +515,7 @@ export default function App() {
       refreshCertificatesModule();
       refreshVendorAccountsModule();
       refreshStorageModule();
+      refreshWorkloadModule();
     },
     onSelectLocale: selectLocale,
   };

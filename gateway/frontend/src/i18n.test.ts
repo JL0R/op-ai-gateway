@@ -4927,3 +4927,45 @@ describe('runtime log files i18n keys (#430)', () => {
     }
   });
 });
+
+describe('workload server i18n keys', () => {
+  it('has a German and an English text for every workload key', () => {
+    const keys = [
+      'workloadServers',
+      'workloadServersIntro',
+      'workloadServerListTitle',
+      'serverRoleWorkload',
+      'workloadKindNative',
+      'workloadKindDocker',
+      'workloadKindVm',
+      'workloadHypervisorQemu',
+      'workloadStateUsable',
+      'workloadStateNotEnabled',
+      'workloadStateAgentOffline',
+      'workloadStateAgentUnsupported',
+      'workloadStateNotAllowed',
+      'workloadStateUnavailable',
+      'workloadReasonNotAllowed',
+      'workloadReasonUnsupportedOs',
+      'workloadReasonDockerSocketMissing',
+      'workloadReasonDockerNoAccess',
+      'workloadReasonDockerUnreachable',
+      'workloadReasonKvmMissing',
+      'workloadReasonKvmNoAccess',
+      'workloadReasonQemuBinaryMissing',
+      'workloadRootless',
+      'systemWorkloadEnabledLabel',
+      'systemWorkloadEnabledNote',
+      'groupsPermWorkloadServers',
+      'errorWorkloadModuleDisabled',
+      'errorWorkloadKindUnknown',
+      'errorWorkloadHypervisorUnknown',
+      'errorWorkloadHypervisorRequired',
+      'errorWorkloadHypervisorUnexpected',
+    ] as const;
+    for (const k of keys) {
+      expect(messages.de[k].length).toBeGreaterThan(0);
+      expect(messages.en[k].length).toBeGreaterThan(0);
+    }
+  });
+});

@@ -340,6 +340,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       can_manage_resources: false,
       can_manage_vendor_accounts: false,
       can_manage_storage_servers: false,
+      can_manage_workload_servers: false,
       member_count: 1,
       manager_count: 0,
       ...overrides,
