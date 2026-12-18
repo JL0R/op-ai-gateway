@@ -6,8 +6,11 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +53,14 @@ func TestWorkloadKindStates(t *testing.T) {
 		{
 			"unavailable", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Reason: "docker_no_access"}), true, true, true,
 			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "unavailable", Reason: "docker_no_access"}},
+		},
+		{
+			"enabled without caps, agent offline", docker, nil, false, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_offline"}},
+		},
+		{
+			"enabled without caps, no workload_role", docker, nil, true, true, false,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_unsupported"}},
 		},
 		{
 			"allowed but not enabled", nil, &WorkloadCaps{QEMU: &WorkloadKindCaps{Allowed: true, Reason: "kvm_missing"}}, true, true, true,
@@ -135,5 +146,125 @@ func TestWorkloadAgentState(t *testing.T) {
 	svc.agentFeatures = nil
 	if o, k, h := svc.workloadAgentState(ctx, on, nil, false); !o || !k || h {
 		t.Fatalf("nil reader = %v %v %v", o, k, h)
+	}
+}
+
+func kindsOf(dto ServerDTO) []string {
+	var out []string
+	if dto.Workload != nil {
+		for _, k := range dto.Workload.Kinds {
+			out = append(out, k.Kind)
+		}
+	}
+	return out
+}
+
+func TestServerDTOWorkloadBlock(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.agentFeatures = fakeAgentFeatures{wl.ID: {AgentFeatureWorkloadRole}}
+
+	dto, err := s.serverDTO(ctx, f.system, f.ai)
+	if err != nil || dto.Workload != nil {
+		t.Fatalf("ai-only: workload=%+v err=%v, want nil", dto.Workload, err)
+	}
+	if err := f.e.routes.ReplaceWorkloadKinds(ctx, wl.ID, []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+		t.Fatal(err)
+	}
+	dto, err = s.serverDTO(ctx, f.system, wl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Workload == nil || len(dto.Workload.Kinds) != 1 || dto.Workload.Kinds[0].Kind != "docker" || !dto.Workload.Kinds[0].Enabled {
+		t.Fatalf("workload = %+v", dto.Workload)
+	}
+	if !slices.Contains(dto.Roles, routing.ServerRoleWorkload) {
+		t.Fatalf("roles = %v, want workload", dto.Roles)
+	}
+	// A dual-role server carries the block next to ai; no kinds is an empty list.
+	dto, err = s.serverDTO(ctx, f.system, aiWl)
+	if err != nil || dto.Workload == nil || dto.Workload.Kinds == nil || len(dto.Workload.Kinds) != 0 {
+		t.Fatalf("dual no kinds: %+v err=%v", dto.Workload, err)
+	}
+}
+
+func TestListWorkloadServers(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, wlServerCM, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	for name, tc := range map[string]struct {
+		p    auth.Token
+		want []string
+	}{
+		"system":   {f.system, []string{wl.ID, aiWl.ID}},
+		"owner":    {f.owner, []string{wl.ID, aiWl.ID}},
+		"wlCM":     {wlCM, []string{wl.ID, aiWl.ID}},
+		"wlSrvCM":  {wlServerCM, []string{wl.ID, aiWl.ID}},
+		"aiCM":     {f.aiCM, nil},
+		"stCM":     {f.stCM, nil},
+		"stranger": {f.stranger, nil},
+	} {
+		got := listOf(t)(s.ListWorkloadServers(ctx, tc.p))
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s lists %v, want %v", name, got, tc.want)
+		}
+		for _, id := range tc.want {
+			if !got[id] {
+				t.Fatalf("%s lists %v, want %v", name, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestSetWorkloadKinds(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, aiCM, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	docker := []routing.WorkloadKind{{Kind: "docker"}}
+
+	dto, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, []routing.WorkloadKind{{Kind: "vm", Hypervisor: "qemu"}, {Kind: "docker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kindsOf(dto); !slices.Equal(got, []string{"docker", "vm"}) {
+		t.Fatalf("kinds = %v, want [docker vm]", got)
+	}
+	if _, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, []routing.WorkloadKind{{Kind: "vm"}}); !errors.Is(err, routing.ErrWorkloadHypervisorRequired) {
+		t.Fatalf("vm without hypervisor = %v", err)
+	}
+	stored, _ := f.e.routes.WorkloadKinds(ctx, wl.ID)
+	if len(stored) != 2 {
+		t.Fatalf("a rejected set changed the stored kinds: %v", stored)
+	}
+	for name, p := range map[string]auth.Token{"stranger": f.stranger, "stCM": f.stCM} {
+		if _, err := s.SetWorkloadKinds(ctx, p, wl.ID, docker); !errors.Is(err, ErrServerNotFound) {
+			t.Fatalf("%s = %v, want ErrServerNotFound", name, err)
+		}
+	}
+	// Review focus 4: the AI right does not reach the workload side of a dual-role server.
+	if _, err := s.SetWorkloadKinds(ctx, aiCM, aiWl.ID, docker); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("AI-only caller on a dual server = %v, want ErrServerNotFound", err)
+	}
+	// A server without the workload role is not found, even for system scope.
+	if _, err := s.SetWorkloadKinds(ctx, f.system, f.ai.ID, docker); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("ai-only server = %v, want ErrServerNotFound", err)
+	}
+	setWorkloadModule(t, s, false)
+	if _, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, docker); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Fatalf("module off = %v, want ErrWorkloadModuleDisabled", err)
+	}
+}
+
+func TestDeleteServerClearsWorkloadCaps(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.NoteWorkloadCaps(wl.ID, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true}})
+	if _, err := s.DeleteServer(ctx, f.system, wl.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.workloadCapsOf(wl.ID); got != nil {
+		t.Fatalf("caps survive the delete: %+v", got)
 	}
 }

@@ -1896,7 +1896,7 @@ type ServerDTO struct {
 	// ServerPathSuffix is an optional URL path segment appended to the origin
 	// (scheme://domain:port) when composing the reachable base URL. Empty = none.
 	ServerPathSuffix string `json:"server_path_suffix"`
-	// Roles are the roles the server carries (ai, storage), canonical order.
+	// Roles are the roles the server carries (ai, storage, workload), canonical order.
 	Roles        []string         `json:"roles"`
 	Status       string           `json:"status"`
 	HealthStatus string           `json:"health_status"`
@@ -2040,6 +2040,9 @@ type ServerDTO struct {
 	// use it. Always a non-nil list.
 	RPCMemberEnabled     bool     `json:"rpc_member_enabled"`
 	RPCAllowedHeadGroups []string `json:"rpc_allowed_head_groups"`
+	// Workload is the workload block, present only on a server that carries
+	// the workload role.
+	Workload *ServerWorkloadDTO `json:"workload,omitempty"`
 }
 
 type ServerListResponse struct {
@@ -2047,7 +2050,7 @@ type ServerListResponse struct {
 }
 
 type CreateServerRequest struct {
-	// Roles is what the server is for (ai, storage); empty means [ai]. A
+	// Roles is what the server is for (ai, storage, workload); empty means [ai]. A
 	// non-system caller needs the manage right of every requested role.
 	Roles            []string `json:"roles"`
 	Name             string   `json:"name"`
@@ -5319,6 +5322,8 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 	if err := s.routes.DeleteAIServer(ctx, server.ID); err != nil {
 		return false, err
 	}
+	// Its in-memory workload block goes with the row.
+	s.NoteWorkloadCaps(server.ID, nil)
 	// Its prefill work ends at once (a run it resolved, the fills it was to
 	// take), and the documents routing to it drop its endpoint. Deletion is
 	// not refused, as with copies.
@@ -5638,6 +5643,10 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 			systemGroupName = g.Name
 		}
 	}
+	workload, err := s.serverWorkloadDTO(ctx, server, values, settingsOK)
+	if err != nil {
+		return ServerDTO{}, err
+	}
 	return ServerDTO{
 		ID: server.ID, Name: server.Name, Domain: server.Domain, ServerPathSuffix: server.ServerPathSuffix, Status: server.Status,
 		HealthStatus: server.HealthStatus, Owners: owners, LastSeenAt: server.LastSeenAt, CreatedAt: server.CreatedAt,
@@ -5668,6 +5677,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		SystemGroupID:               server.SystemGroupID,
 		SystemGroupName:             systemGroupName,
 		Roles:                       serverRolesOf(server),
+		Workload:                    workload,
 		NetbirdIP:                   server.NetbirdIP,
 		LANAddress:                  server.LANAddress,
 		LANBindOnly:                 server.LANBindOnly,

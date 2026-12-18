@@ -213,6 +213,7 @@ type API interface {
 	ListTokens(context.Context, auth.Token) (TokenListResponse, error)
 	ListUsableVendorAccounts(context.Context, auth.Token, string) (VendorAccountListResponse, error)
 	ListVendorAccounts(context.Context, auth.Token) (VendorAccountListResponse, error)
+	ListWorkloadServers(context.Context, auth.Token) (ServerListResponse, error)
 	ManageableUserIDs(context.Context, auth.Token) (map[string]bool, error)
 	ManageModels(context.Context, auth.Token) ModelsResponse
 	MappingBenchmarks(context.Context, auth.Token, string, int) ([]BenchmarkRunDTO, error)
@@ -320,6 +321,7 @@ type API interface {
 	SetUserLimits(context.Context, auth.Token, string, LimitConfigDTO) (UserLimitsDTO, error)
 	SetUserPreference(context.Context, string, string, json.RawMessage) error
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
+	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
 	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)

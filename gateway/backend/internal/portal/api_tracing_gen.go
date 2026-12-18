@@ -1704,6 +1704,18 @@ func (_d *APIWithTracing) ListVendorAccounts(ctx context.Context, t1 auth.Token)
 	return _d.API.ListVendorAccounts(ctx, t1)
 }
 
+func (_d *APIWithTracing) ListWorkloadServers(ctx context.Context, t1 auth.Token) (s1 ServerListResponse, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListWorkloadServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListWorkloadServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) LoadPriceListFromURL(ctx context.Context, t1 auth.Token) (p1 PriceListStatusDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.LoadPriceListFromURL")
 	defer span.End()
@@ -3383,6 +3395,18 @@ func (_d *APIWithTracing) SetVendorAccountShareUsage(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetVendorAccountShareUsage(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) SetWorkloadKinds(ctx context.Context, t1 auth.Token, s1 string, wa1 []routing.WorkloadKind) (s2 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetWorkloadKinds")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetWorkloadKinds(ctx, t1, s1, wa1)
 }
 
 func (_d *APIWithTracing) StartMirrorPrefill(ctx context.Context, t1 auth.Token, s1 string) (m1 MirrorPrefillRunDTO, err error) {

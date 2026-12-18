@@ -14,7 +14,7 @@ Plan: `docs/superpowers/plans/2026-12-17-workload-servers-foundation.md`
 - [x] Task 4: Module switch `workload_enabled` and probe route
 - [x] Task 5: Workload kinds in the store
 - [x] Task 6: Agent `workload` block in memory and the effective state
-- [ ] Task 7: Server DTO, list route and kinds route
+- [x] Task 7: Server DTO, list route and kinds route
 
 ### Phase 2: ServerAgent
 
@@ -41,7 +41,8 @@ Plan: `docs/superpowers/plans/2026-12-17-workload-servers-foundation.md`
 
 ## Next step
 
-Task 7 (see the plan, Phase 2).
+Task 8 (see the plan, Phase 2).
 - Task 4 added `service_workload_module.go` (`workloadEnabledKey`, cached `WorkloadModuleEnabled`, raw-read fail-closed `RequireWorkloadModule`, `checkWorkloadRoleAddition` wired into `SetServerRoles` and `CreateServer`), `ErrWorkloadModuleDisabled`, the `workload_enabled` system setting (DTO, request, write, cache invalidation; classified in `nonReconcileFields`), the `portal.API` methods (wrapper regenerated), and `gateway/portal_workload_module_endpoints.go` (`requireWorkloadModule`, probe `GET /api/portal/workload/enabled` -> `{"enabled": bool}`, shared 409 row). Nothing calls `requireWorkloadModule` yet: Task 7 uses it on the workload routes. `newAccessFixture` now switches the workload module on (like storage), so role-right tests see rights errors, not the module guard.
 - Task 5 added `routing.WorkloadKind`, `NormalizeWorkloadKinds`, four typed errors (`*ServerRoleError`, German) and `WorkloadKindsStore` (`WorkloadKinds`, `ReplaceWorkloadKinds`), embedded in `routing.Store`; SQL in `store/sqlite_workload_kinds.go`, memory map `workloadKinds`. `UpdateServerRoles` is now one transaction (SQL) and clears the kinds when `workload` leaves the role set (memory too); `DeleteAIServer` clears the memory map, cascade test reads kinds. Tracing wrapper regenerated. Kinds are not validated against the server's role in the store: Task 7's route must require the workload role.
 - Task 6 added `portal/service_workload_servers.go`: `AgentFeatureWorkloadRole`, `WorkloadCaps`/`ParseWorkloadCaps`, in-memory registry (`Service.workload`, `NoteWorkloadCaps` in `portal.API`, `workloadCapsOf(serverID)` returns a copy), `workloadAgentState(ctx, server, values, settingsOK) (online, featuresKnown, hasFeature)`, `WorkloadKindDTO` and `workloadKindStates(enabled, caps, online, featuresKnown, hasFeature)`. Ingest notes the block on every sample (nil when absent/invalid). Task 7 wires these into the server DTO (use `workloadCapsOf`); the agent does not send the block yet (Task 10).
+- Task 7 added `ServerDTO.Workload` (`ServerWorkloadDTO{Kinds}`, only on servers carrying the role; filled in `serverDTOWith` via `serverWorkloadDTO`), `ListWorkloadServers`, `SetWorkloadKinds` (module guard, then `authorizeWorkloadServer`, then `ReplaceWorkloadKinds`), both in `portal.API` (wrapper regenerated), routes `GET /api/portal/workload-servers` and `PUT /api/portal/servers/{id}/workload-kinds` (order scope, module, method, service), four 400 error rows for the kind errors. `DeleteServer` now clears the in-memory workload caps. Two review rows added to `TestWorkloadKindStates`. Note: a Service with a nil `AgentFeatureReader` reports `agent_unsupported` for enabled kinds.

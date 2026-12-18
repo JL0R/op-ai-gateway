@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"regexp"
 	"sync"
@@ -212,4 +213,65 @@ func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, onli
 		out = append(out, dto)
 	}
 	return out
+}
+
+// ServerWorkloadDTO is the workload block of a server carrying the workload
+// role: its enabled kinds (and what the agent reports as allowed) with their
+// effective states.
+type ServerWorkloadDTO struct {
+	Kinds []WorkloadKindDTO `json:"kinds"`
+}
+
+// serverWorkloadDTO builds the workload block; nil for a server without the
+// workload role.
+func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer, values map[string]string, settingsOK bool) (*ServerWorkloadDTO, error) {
+	if !server.HasRole(routing.ServerRoleWorkload) {
+		return nil, nil
+	}
+	enabled, err := s.routes.WorkloadKinds(ctx, server.ID)
+	if err != nil {
+		return nil, err
+	}
+	online, featuresKnown, hasFeature := s.workloadAgentState(ctx, server, values, settingsOK)
+	return &ServerWorkloadDTO{Kinds: workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature)}, nil
+}
+
+// ListWorkloadServers returns the workload-role servers the caller manages on
+// the workload side (system: every server carrying the role).
+func (s *Service) ListWorkloadServers(ctx context.Context, principal auth.Token) (ServerListResponse, error) {
+	servers, err := s.workloadManagedServers(ctx, principal)
+	if err != nil {
+		return ServerListResponse{}, err
+	}
+	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	out := make([]ServerDTO, 0, len(servers))
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleWorkload) {
+			continue
+		}
+		dto, err := s.serverDTOWith(ctx, principal, srv, values, settingsOK)
+		if err != nil {
+			return ServerListResponse{}, err
+		}
+		out = append(out, dto)
+	}
+	return ServerListResponse{Data: out}, nil
+}
+
+// SetWorkloadKinds replaces the workload kinds of a workload-role server the
+// caller manages on the workload side. The module guard answers first (like
+// the other module guards); an unknown, role-less or unmanaged server is
+// ErrServerNotFound; an invalid set is one of the routing.ErrWorkload* errors.
+func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id string, kinds []routing.WorkloadKind) (ServerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return ServerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, id)
+	if err != nil {
+		return ServerDTO{}, err
+	}
+	if err := s.routes.ReplaceWorkloadKinds(ctx, server.ID, kinds); err != nil {
+		return ServerDTO{}, err
+	}
+	return s.serverDTO(ctx, principal, server)
 }
