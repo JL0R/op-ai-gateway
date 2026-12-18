@@ -4,6 +4,7 @@
 package docker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -31,6 +32,10 @@ const (
 	errPeekBytes = 4096
 )
 
+// NetworkPrefix is the mandatory prefix of the per-container networks the
+// agent creates; Create refuses any other network mode.
+const NetworkPrefix = "op-wl-"
+
 // Reason classes carried by *Error.
 const (
 	ReasonUnreachable       = "docker_unreachable"
@@ -42,9 +47,20 @@ const (
 )
 
 // Error is a Docker failure reduced to its reason class.
-type Error struct{ Reason string }
+type Error struct {
+	Reason string
+	// CleanupFailed is set when a follow-up cleanup (removing a container
+	// that was created but unusable) failed too; the caller's label sweep
+	// must then collect it.
+	CleanupFailed bool
+}
 
-func (e *Error) Error() string { return "docker: " + e.Reason }
+func (e *Error) Error() string {
+	if e.CleanupFailed {
+		return "docker: " + e.Reason + " (cleanup failed)"
+	}
+	return "docker: " + e.Reason
+}
 
 // ReasonOf returns err's reason class, or "" when err is not an *Error.
 func ReasonOf(err error) string {
@@ -205,7 +221,7 @@ func ok(resp *http.Response, codes ...int) bool {
 }
 
 // call performs a request that returns no body of interest.
-func (c *Client) call(ctx context.Context, timeout time.Duration, method, path string, q url.Values, success ...int) error {
+func (c *Client) call(ctx context.Context, timeout time.Duration, method, path string, q url.Values, limits bool, success ...int) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	resp, err := c.do(ctx, method, path, q, nil, nil)
@@ -214,14 +230,14 @@ func (c *Client) call(ctx context.Context, timeout time.Duration, method, path s
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !ok(resp, success...) {
-		return statusErr(resp, false)
+		return statusErr(resp, limits)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONBody))
 	return nil
 }
 
 // getJSON performs a request and decodes a capped JSON response into out.
-func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values, body any, out any, success ...int) error {
+func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values, body any, out any, limits bool, success ...int) error {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
 	resp, err := c.do(ctx, method, path, q, nil, body)
@@ -230,7 +246,7 @@ func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !ok(resp, success...) {
-		return statusErr(resp, strings.HasSuffix(path, "/create"))
+		return statusErr(resp, limits)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(out); err != nil {
 		return fail(ReasonDaemonError)
@@ -245,7 +261,12 @@ func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values,
 func (c *Client) Pull(ctx context.Context, image, registryAuth string) error {
 	hdr := http.Header{}
 	if registryAuth != "" {
-		if !json.Valid([]byte(registryAuth)) {
+		var a struct {
+			Username      string `json:"username"`
+			Password      string `json:"password"`
+			ServerAddress string `json:"serveraddress"`
+		}
+		if json.Unmarshal([]byte(registryAuth), &a) != nil || a.Username == "" {
 			return fail(ReasonImagePullFailed)
 		}
 		hdr.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString([]byte(registryAuth)))
@@ -263,25 +284,30 @@ func (c *Client) Pull(ctx context.Context, image, registryAuth string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fail(ReasonImagePullFailed)
 	}
-	dec := json.NewDecoder(resp.Body)
-	for {
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), maxJSONBody)
+	for sc.Scan() {
 		var line struct {
 			Error       string          `json:"error"`
 			ErrorDetail json.RawMessage `json:"errorDetail"`
 		}
-		if err := dec.Decode(&line); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
+			continue
+		}
+		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
 			return fail(ReasonImagePullFailed)
 		}
 		if line.Error != "" || len(line.ErrorDetail) > 0 {
 			return fail(ReasonImagePullFailed)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fail(ReasonImagePullFailed) // includes bufio.ErrTooLong
+	}
+	return nil
 }
 
 // CreateNetwork creates a bridge network and returns its id.
@@ -290,7 +316,7 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 		ID string `json:"Id"`
 	}
 	body := map[string]any{"Name": name, "Driver": "bridge", "Labels": labels}
-	if err := c.getJSON(ctx, http.MethodPost, "/networks/create", nil, body, &out, http.StatusCreated); err != nil {
+	if err := c.getJSON(ctx, http.MethodPost, "/networks/create", nil, body, &out, false, http.StatusCreated); err != nil {
 		return "", err
 	}
 	return out.ID, nil
@@ -298,29 +324,35 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 
 // RemoveNetwork removes a network.
 func (c *Client) RemoveNetwork(ctx context.Context, id string) error {
-	return c.call(ctx, apiTimeout, http.MethodDelete, "/networks/"+id, nil, http.StatusNoContent, http.StatusOK)
+	return c.call(ctx, apiTimeout, http.MethodDelete, "/networks/"+id, nil, false, http.StatusNoContent, http.StatusOK)
 }
 
 // Create creates a container. It refuses a config without memory and PIDs
-// limits, and removes the container again when the daemon reports that it
+// limits (limits_unsupported) or whose NetworkMode is not an op-wl-<id>
+// network (docker_error), and removes the container again when the daemon reports that it
 // could not enforce the limits (both yield limits_unsupported).
 func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (string, error) {
 	if cfg.HostConfig.Memory <= 0 || cfg.HostConfig.PidsLimit <= 0 {
 		return "", fail(ReasonLimitsUnsupported)
 	}
+	if !strings.HasPrefix(cfg.HostConfig.NetworkMode, NetworkPrefix) || len(cfg.HostConfig.NetworkMode) == len(NetworkPrefix) {
+		// Never attach to host, none, bridge, container:<x> or an unnamed
+		// network: only an agent-owned op-wl-<id> network is acceptable.
+		return "", fail(ReasonDaemonError)
+	}
 	var out struct {
 		ID       string   `json:"Id"`
 		Warnings []string `json:"Warnings"`
 	}
-	if err := c.getJSON(ctx, http.MethodPost, "/containers/create", url.Values{"name": {name}}, cfg, &out, http.StatusCreated); err != nil {
+	if err := c.getJSON(ctx, http.MethodPost, "/containers/create", url.Values{"name": {name}}, cfg, &out, true, http.StatusCreated); err != nil {
 		return "", err
 	}
 	for _, w := range out.Warnings {
 		if mentionsLimits(w) {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apiTimeout)
-			_ = c.Remove(rctx, out.ID)
+			rmErr := c.Remove(rctx, out.ID)
 			cancel()
-			return "", fail(ReasonLimitsUnsupported)
+			return "", &Error{Reason: ReasonLimitsUnsupported, CleanupFailed: rmErr != nil && ReasonOf(rmErr) != ReasonNotFound}
 		}
 	}
 	return out.ID, nil
@@ -328,19 +360,19 @@ func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (str
 
 // Start starts a container (already started is success).
 func (c *Client) Start(ctx context.Context, id string) error {
-	return c.call(ctx, apiTimeout, http.MethodPost, "/containers/"+id+"/start", nil, http.StatusNoContent, http.StatusNotModified)
+	return c.call(ctx, apiTimeout, http.MethodPost, "/containers/"+id+"/start", nil, true, http.StatusNoContent, http.StatusNotModified)
 }
 
 // Stop stops a container, waiting up to grace before the daemon kills it.
 func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error {
 	q := url.Values{"t": {strconv.Itoa(int(grace.Seconds()))}}
-	return c.call(ctx, grace+stopSlack, http.MethodPost, "/containers/"+id+"/stop", q, http.StatusNoContent, http.StatusNotModified)
+	return c.call(ctx, grace+stopSlack, http.MethodPost, "/containers/"+id+"/stop", q, false, http.StatusNoContent, http.StatusNotModified)
 }
 
 // Remove force-removes a container with its anonymous volumes.
 func (c *Client) Remove(ctx context.Context, id string) error {
 	q := url.Values{"force": {"true"}, "v": {"true"}}
-	return c.call(ctx, apiTimeout, http.MethodDelete, "/containers/"+id, q, http.StatusNoContent, http.StatusOK)
+	return c.call(ctx, apiTimeout, http.MethodDelete, "/containers/"+id, q, false, http.StatusNoContent, http.StatusOK)
 }
 
 // Inspect returns the container's state, exit code, published host port and
@@ -365,7 +397,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 			Ports map[string][]PortBinding `json:"Ports"`
 		} `json:"NetworkSettings"`
 	}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/json", nil, nil, &raw, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/json", nil, nil, &raw, false, http.StatusOK); err != nil {
 		return ContainerInfo{}, err
 	}
 	info := ContainerInfo{
@@ -410,7 +442,7 @@ func (c *Client) ListLabelled(ctx context.Context, label string) ([]ContainerSum
 		State  string            `json:"State"`
 		Labels map[string]string `json:"Labels"`
 	}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/json", q, nil, &raw, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, http.MethodGet, "/containers/json", q, nil, &raw, false, http.StatusOK); err != nil {
 		return nil, err
 	}
 	out := make([]ContainerSummary, 0, len(raw))
@@ -425,7 +457,9 @@ func (c *Client) ListLabelled(ctx context.Context, label string) ([]ContainerSum
 // deadline; cancel ctx or close the reader to stop.
 func (c *Client) Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error) {
 	q := url.Values{"stdout": {"1"}, "stderr": {"1"}, "follow": {"1"}}
-	q.Set("since", fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond()))
+	if !since.IsZero() {
+		q.Set("since", fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond()))
+	}
 	resp, err := c.do(ctx, http.MethodGet, "/containers/"+id+"/logs", q, nil, nil)
 	if err != nil {
 		return nil, err
@@ -479,7 +513,7 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 		} `json:"memory_stats"`
 	}
 	q := url.Values{"stream": {"false"}, "one-shot": {"true"}}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/stats", q, nil, &raw, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/stats", q, nil, &raw, false, http.StatusOK); err != nil {
 		return Stats{}, err
 	}
 	mem := raw.Mem.Usage
@@ -495,5 +529,5 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 
 // RemoveImage removes an image by reference or id.
 func (c *Client) RemoveImage(ctx context.Context, ref string) error {
-	return c.call(ctx, apiTimeout, http.MethodDelete, "/images/"+ref, nil, http.StatusOK)
+	return c.call(ctx, apiTimeout, http.MethodDelete, "/images/"+ref, nil, false, http.StatusOK)
 }

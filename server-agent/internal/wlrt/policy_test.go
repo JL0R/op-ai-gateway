@@ -1,7 +1,10 @@
 package wlrt
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -30,6 +33,14 @@ func TestImagePermitted(t *testing.T) {
 		{"entry normalised", "docker.io/library/nginx" + testDigest, []string{"nginx"}, false, true, ""},
 		{"entries trimmed, blanks ignored", "ghcr.io/acme/tool" + testDigest, []string{"", "  ", " ghcr.io/acme/tool "}, false, true, ""},
 		{"blank entry matches nothing", "ghcr.io/acme/tool" + testDigest, []string{"  "}, false, false, "image_not_allowed"},
+		{"foreign registry with library path", "evil.io/library/nginx" + testDigest, []string{"nginx"}, false, false, "image_not_allowed"},
+		{"docker.io short vs library entry", "docker.io/nginx" + testDigest, []string{"docker.io/library/nginx"}, false, true, ""},
+		{"uppercase hex digest", "nginx@sha256:" + strings.Repeat("A", 64), []string{"nginx"}, true, false, "image_digest_required"},
+		{"63 hex digest", "nginx@sha256:" + strings.Repeat("a", 63), []string{"nginx"}, true, false, "image_digest_required"},
+		{"65 hex digest", "nginx@sha256:" + strings.Repeat("a", 65), []string{"nginx"}, true, false, "image_digest_required"},
+		{"host port repo tag digest", "host:5000/repo:tag" + testDigest, []string{"host:5000/repo"}, false, true, ""},
+		{"surrounding whitespace", " nginx" + testDigest, []string{"nginx"}, true, false, "image_digest_required"},
+		{"trailing newline", "nginx" + testDigest + "\n", []string{"nginx"}, true, false, "image_digest_required"},
 		{"registry port is not a tag", "localhost:5000/tool" + testDigest, []string{"localhost:5000/tool"}, false, true, ""},
 	}
 	for _, r := range rows {
@@ -134,5 +145,31 @@ func TestContainerSpecDecodesGatewayDocument(t *testing.T) {
 	}
 	if s.Port != nil || s.CPUMillis != nil || s.MemoryMB != 128 || s.Secrets["S"] != "x" || s.StartupTimeoutSeconds != 30 || s.SpecHash != "h" {
 		t.Errorf("decoded %+v", s)
+	}
+}
+
+func TestContainerSpecFormattingRedacts(t *testing.T) {
+	s := spec()
+	s.RegistryAuth = `{"username":"u","password":"regpw-9"}`
+	for _, f := range []string{"%v", "%+v", "%#v", "%s"} {
+		out := fmt.Sprintf(f, s)
+		out2 := fmt.Sprintf(f, &s)
+		for _, o := range []string{out, out2} {
+			if strings.Contains(o, "s3cr3t") || strings.Contains(o, "regpw-9") {
+				t.Errorf("%s leaked: %s", f, o)
+			}
+		}
+	}
+	if !strings.Contains(fmt.Sprintf("%+v", s), "TOKEN") {
+		t.Error("secret names should stay visible")
+	}
+	var buf bytes.Buffer
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("x", "spec", s)
+	if strings.Contains(buf.String(), "s3cr3t") || strings.Contains(buf.String(), "regpw-9") {
+		t.Errorf("slog leaked: %s", buf.String())
+	}
+	raw, _ := json.Marshal(s)
+	if !strings.Contains(string(raw), "s3cr3t") {
+		t.Error("JSON form must stay intact")
 	}
 }

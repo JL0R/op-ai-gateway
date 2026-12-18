@@ -5,6 +5,7 @@ package wlrt
 
 import (
 	"fmt"
+	"log/slog"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"regexp"
 	"sort"
@@ -66,7 +67,9 @@ func repository(ref string) string {
 // @sha256:<64 hex> digest, and its repository must be in allowed (entries are
 // trimmed, blanks ignored) or allowGateway must be on.
 func ImagePermitted(image string, allowed []string, allowGateway bool) (bool, string) {
-	if !digestRe.MatchString(strings.TrimSpace(image)) {
+	// The string checked must be the string used: surrounding whitespace is
+	// refused (as image_digest_required) rather than trimmed.
+	if image != strings.TrimSpace(image) || !digestRe.MatchString(image) {
 		return false, ReasonImageDigestRequired
 	}
 	if allowGateway {
@@ -145,3 +148,30 @@ func buildEnv(spec ContainerSpec) []string {
 	}
 	return out
 }
+
+// redacted is a copy of the spec safe to print: secret values and the registry
+// credentials are replaced.
+func (s ContainerSpec) redacted() ContainerSpec {
+	if len(s.Secrets) > 0 {
+		m := make(map[string]string, len(s.Secrets))
+		for k := range s.Secrets {
+			m[k] = "[redacted]"
+		}
+		s.Secrets = m
+	}
+	if s.RegistryAuth != "" {
+		s.RegistryAuth = "[redacted]"
+	}
+	return s
+}
+
+type plainSpec ContainerSpec // no methods: avoids recursion in String
+
+// String redacts Secrets and RegistryAuth for %v, %+v and %s.
+func (s ContainerSpec) String() string { return fmt.Sprintf("%+v", plainSpec(s.redacted())) }
+
+// GoString redacts Secrets and RegistryAuth for %#v.
+func (s ContainerSpec) GoString() string { return fmt.Sprintf("%#v", plainSpec(s.redacted())) }
+
+// LogValue redacts Secrets and RegistryAuth for slog.
+func (s ContainerSpec) LogValue() slog.Value { return slog.StringValue(s.String()) }

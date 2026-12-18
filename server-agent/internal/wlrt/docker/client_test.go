@@ -173,7 +173,7 @@ func TestClientCreateRefusesMissingLimits(t *testing.T) {
 }
 
 func TestClientCreateLimitsUnsupported(t *testing.T) {
-	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1 << 28, MemorySwap: 1 << 28, PidsLimit: 1}}
+	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1 << 28, MemorySwap: 1 << 28, PidsLimit: 1, NetworkMode: "op-wl-c1"}}
 	removed := false
 	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -186,7 +186,7 @@ func TestClientCreateLimitsUnsupported(t *testing.T) {
 		}
 	})
 	_, err := c.Create(t.Context(), "n", cfg)
-	if reasonOf(t, err) != ReasonLimitsUnsupported || !removed {
+	if reasonOf(t, err) != ReasonLimitsUnsupported || !removed || strings.Contains(err.Error(), "cleanup") {
 		t.Fatalf("warning case: err %v removed %v", err, removed)
 	}
 	c2, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
@@ -367,4 +367,82 @@ func TestStatsParsesCPU(t *testing.T) {
 	if err != nil || s.CPUTotalNanos != 123456789 || s.MemoryBytes != 6000 {
 		t.Fatalf("%+v %v", s, err)
 	}
+}
+
+func TestClientPullRejectsBadRegistryAuth(t *testing.T) {
+	c, _ := fakeEngine(t, func(http.ResponseWriter, *http.Request) { t.Error("daemon must not be called") })
+	for _, a := range []string{`"x"`, `x`, `[]`, `{}`, `{"username":"","password":"p"}`, `null`} {
+		if err := c.Pull(t.Context(), "i@sha256:abc", a); reasonOf(t, err) != ReasonImagePullFailed {
+			t.Errorf("auth %q: err = %v", a, err)
+		}
+	}
+}
+
+func TestClientPullOversizeLine(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"`)
+		chunk := strings.Repeat("a", 64<<10)
+		for range 20 { // 1.25 MiB without a newline
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "\"}\n")
+	})
+	if err := c.Pull(t.Context(), "i@sha256:abc", ""); reasonOf(t, err) != ReasonImagePullFailed {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientStartLimitsAndNetworkCreateNotMapped(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		_, _ = io.WriteString(w, `{"message":"failed to write to cgroup memory.max: not supported"}`)
+	})
+	if err := c.Start(t.Context(), "a"); reasonOf(t, err) != ReasonLimitsUnsupported {
+		t.Fatalf("start err = %v", err)
+	}
+	if _, err := c.CreateNetwork(t.Context(), "n", nil); reasonOf(t, err) != ReasonDaemonError {
+		t.Fatalf("network err = %v", err)
+	}
+}
+
+func TestClientCreateRefusesForeignNetworks(t *testing.T) {
+	c, _ := fakeEngine(t, func(http.ResponseWriter, *http.Request) { t.Error("daemon must not be called") })
+	for _, n := range []string{"", "host", "none", "bridge", "container:abc", "op-wl-"} {
+		cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: n}}
+		if _, err := c.Create(t.Context(), "n", cfg); reasonOf(t, err) != ReasonDaemonError {
+			t.Errorf("network %q: err = %v", n, err)
+		}
+	}
+}
+
+func TestClientCreateCleanupFailureSurfaced(t *testing.T) {
+	cfg := CreateConfig{Image: "i", HostConfig: HostConfig{Memory: 1, MemorySwap: 1, PidsLimit: 1, NetworkMode: "op-wl-c1"}}
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(500)
+			return
+		}
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, `{"Id":"w1","Warnings":["No swap limit support"]}`)
+	})
+	_, err := c.Create(t.Context(), "n", cfg)
+	var e *Error
+	if !errors.As(err, &e) || e.Reason != ReasonLimitsUnsupported || !e.CleanupFailed {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientLogsOmitsZeroSince(t *testing.T) {
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, has := r.URL.Query()["since"]; has {
+			t.Errorf("since sent: %v", r.URL.Query())
+		}
+	})
+	rc, err := c.Logs(t.Context(), "a", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rc.Close()
 }
