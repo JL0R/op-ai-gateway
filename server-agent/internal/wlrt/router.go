@@ -4,14 +4,17 @@
 package wlrt
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // ensurer is the part of *Runtime the router uses.
@@ -35,16 +38,77 @@ var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Hos
 // start wait); the response streams unbuffered and Upgrade requests are
 // passed through. The token is never logged.
 func NewRouter(rt *Runtime, token func() string) http.Handler {
-	return newRouter(rt, token)
+	return newRouter(rt, token, rt.upgraded.track)
 }
 
-func newRouter(rt ensurer, token func() string) http.Handler {
-	return &router{rt: rt, token: token}
+// newRouter builds the handler; track (optional) registers an upgraded,
+// hijacked connection so the runtime can close it on a router stop or token
+// rotation.
+func newRouter(rt ensurer, token func() string, track func(net.Conn) net.Conn) http.Handler {
+	return &router{rt: rt, token: token, track: track}
 }
 
 type router struct {
 	rt    ensurer
 	token func() string
+	track func(net.Conn) net.Conn
+}
+
+// connSet holds the hijacked (upgraded) connections of the router.
+type connSet struct {
+	mu sync.Mutex
+	m  map[net.Conn]struct{}
+}
+
+type trackedConn struct {
+	net.Conn
+	set *connSet
+}
+
+func (c *trackedConn) Close() error {
+	c.set.mu.Lock()
+	delete(c.set.m, c.Conn)
+	c.set.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (s *connSet) track(c net.Conn) net.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[net.Conn]struct{}{}
+	}
+	s.m[c] = struct{}{}
+	return &trackedConn{Conn: c, set: s}
+}
+
+func (s *connSet) closeAll() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.m))
+	for c := range s.m {
+		conns = append(conns, c)
+	}
+	s.m = nil
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// hijackTracker registers the connection ReverseProxy hijacks for an Upgrade.
+type hijackTracker struct {
+	http.ResponseWriter
+	track func(net.Conn) net.Conn
+}
+
+func (h *hijackTracker) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+func (h *hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return h.track(conn), brw, nil
 }
 
 func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -57,6 +121,13 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		writeCode(w, http.StatusNotFound, "container.not_found", "")
 		return
 	}
+	path, ok := unescapePath(rest)
+	if !ok {
+		writeCode(w, http.StatusBadRequest, "router.bad_path", "")
+		return
+	}
+	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
+	// with escapes simply is not found.
 	addr, release, err := rt.rt.Ensure(req.Context(), id)
 	if err != nil {
 		rt.ensureError(w, req, err)
@@ -72,7 +143,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
-			pr.Out.URL.Path, pr.Out.URL.RawPath = unescapedPath(rest)
+			pr.Out.URL.Path, pr.Out.URL.RawPath = path, rest
+			// ReverseProxy rewrites ";" queries before Rewrite: restore the
+			// exact one.
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Header.Del("Authorization")
 			for _, h := range forwardedHeaders {
 				if v, ok := pr.In.Header[h]; ok {
@@ -87,6 +161,9 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 			writeCode(w, http.StatusServiceUnavailable, "container.unavailable", ReasonUpstreamUnreachable)
 		},
+	}
+	if isUpgrade(req) && rt.track != nil {
+		w = &hijackTracker{ResponseWriter: w, track: rt.track}
 	}
 	proxy.ServeHTTP(w, req)
 }
@@ -133,12 +210,9 @@ func splitPath(p string) (id, rest string, ok bool) {
 	return id, "/" + rest, true
 }
 
-func unescapedPath(escaped string) (path, raw string) {
-	u, err := url.Parse(escaped)
-	if err != nil {
-		return escaped, ""
-	}
-	return u.Path, u.RawPath
+func unescapePath(escaped string) (string, bool) {
+	p, err := url.PathUnescape(escaped)
+	return p, err == nil
 }
 
 func isUpgrade(r *http.Request) bool {

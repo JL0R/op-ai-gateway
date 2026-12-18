@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"sort"
@@ -177,6 +178,9 @@ type Runtime struct {
 	routerMu     sync.Mutex
 	router       *routerListener
 	routerClosed bool
+	upgraded     connSet // hijacked router connections
+	// routerHandler replaces the router handler in tests.
+	routerHandler http.Handler
 
 	// Owner-only state below.
 	ctrs      map[string]*ctr
@@ -314,7 +318,9 @@ func (r *Runtime) goDocker(work func(ctx context.Context) func()) {
 // removes the labelled containers a previous agent left behind.
 func (r *Runtime) Apply(doc Document) {
 	tok := doc.RouterToken
-	r.token.Store(&tok)
+	if old := r.token.Swap(&tok); old != nil && *old != tok {
+		r.upgraded.closeAll() // a rotated token ends the sessions it opened
+	}
 	r.call(func() { r.apply(doc) })
 }
 

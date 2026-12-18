@@ -4,9 +4,11 @@
 package wlrt
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,10 +26,14 @@ type fakeEnsurer struct {
 	opened   atomic.Int32
 	openRel  atomic.Int32
 	gotID    atomic.Value
+	block    chan struct{} // when set, Ensure waits for it to close
 }
 
 func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), error) {
 	f.gotID.Store(id)
+	if f.block != nil {
+		<-f.block
+	}
 	if f.err != nil {
 		return "", noop, f.err
 	}
@@ -41,18 +47,37 @@ func (f *fakeEnsurer) Open(string) func() {
 
 const testToken = "s3cret-token"
 
+// routerServer starts the real http.Server built by StartRouter with the
+// router handler over fe.
 func routerServer(t *testing.T, fe *fakeEnsurer) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(newRouter(fe, func() string { return testToken }))
-	t.Cleanup(srv.Close)
+	srv, _ := routerRuntime(t, fe)
 	return srv
+}
+
+func routerRuntime(t *testing.T, fe *fakeEnsurer) (*httptest.Server, *Runtime) {
+	t.Helper()
+	rt := New(Options{GOOS: "linux"})
+	t.Cleanup(rt.Close)
+	rt.Apply(Document{RouterToken: testToken})
+	rt.routerHandler = newRouter(fe, rt.routerToken, rt.upgraded.track)
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	if err := rt.StartRouter("127.0.0.1", port, nil); err != nil {
+		t.Fatal(err)
+	}
+	return &httptest.Server{URL: "http://" + rt.routerAddr()}, rt
 }
 
 func hostOf(s *httptest.Server) string { return strings.TrimPrefix(s.URL, "http://") }
 
 func authedGet(t *testing.T, url string, hdr map[string]string) *http.Response {
 	t.Helper()
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Authorization", "Bearer "+testToken)
 	for k, v := range hdr {
 		req.Header.Set(k, v)
@@ -98,7 +123,7 @@ func TestRouterProxiesAndStripsAuthorization(t *testing.T) {
 	defer up.Close()
 	fe := &fakeEnsurer{addr: hostOf(up)}
 	srv := routerServer(t, fe)
-	resp := authedGet(t, srv.URL+"/c/abc/a%2Fb/sub?x=1&y=two", map[string]string{
+	resp := authedGet(t, srv.URL+"/c/abc/a%2Fb/sub?x=1;y=two", map[string]string{
 		"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Prefix": "/containers/app", "X-Forwarded-Proto": "https",
 		"X-Forwarded-Host": "gw.example",
 	})
@@ -109,7 +134,7 @@ func TestRouterProxiesAndStripsAuthorization(t *testing.T) {
 	if got.Header.Get("Authorization") != "" {
 		t.Error("Authorization reached the container")
 	}
-	if got.URL.EscapedPath() != "/a%2Fb/sub" || got.URL.RawQuery != "x=1&y=two" {
+	if got.URL.EscapedPath() != "/a%2Fb/sub" || got.URL.RawQuery != "x=1;y=two" {
 		t.Errorf("target %s ? %s", got.URL.EscapedPath(), got.URL.RawQuery)
 	}
 	if got.Header.Get("X-Forwarded-For") != "203.0.113.9" || got.Header.Get("X-Forwarded-Prefix") != "/containers/app" ||
@@ -119,16 +144,64 @@ func TestRouterProxiesAndStripsAuthorization(t *testing.T) {
 	if fe.gotID.Load() != "abc" {
 		t.Errorf("id %v", fe.gotID.Load())
 	}
-	time.Sleep(50 * time.Millisecond)
-	if fe.released.Load() != 1 {
-		t.Errorf("released %d", fe.released.Load())
+	waitFor(t, func() bool { return fe.released.Load() == 1 }, "release")
+}
+
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cond() {
+		t.Errorf("timed out waiting for %s", what)
+	}
+}
+
+func TestRouterForwardsExactRemainder(t *testing.T) {
+	var uri string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uri = r.RequestURI
+	}))
+	defer up.Close()
+	srv := routerServer(t, &fakeEnsurer{addr: hostOf(up)})
+	for _, rest := range []string{"//foo/bar", "/a%2Fb", "/x?a=1;b=2", "/", "/p%20q?q=%zz"} {
+		authedGet(t, srv.URL+"/c/abc"+rest, nil)
+		if uri != rest {
+			t.Errorf("container saw %q, want %q", uri, rest)
+		}
+	}
+	conn, err := net.Dial("tcp", hostOf(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /c/abc/bad%zz HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+testToken+"\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || resp.StatusCode != 400 {
+		t.Errorf("bad escape: %v %v", resp, err)
 	}
 }
 
 func TestRouterNeverHealthyGives503StartTimeout(t *testing.T) {
-	fe := &fakeEnsurer{err: ErrStartTimeout}
+	fe := &fakeEnsurer{err: ErrStartTimeout, block: make(chan struct{})}
 	srv := routerServer(t, fe)
-	resp := authedGet(t, srv.URL+"/c/abc/", nil)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /c/abc/ HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+testToken+"\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	if n, _ := conn.Read(make([]byte, 1)); n != 0 {
+		t.Fatal("bytes arrived before the container answered")
+	}
+	close(fe.block)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b, _ := io.ReadAll(resp.Body)
 	var body map[string]string
 	if err := json.Unmarshal(b, &body); err != nil {
@@ -137,6 +210,7 @@ func TestRouterNeverHealthyGives503StartTimeout(t *testing.T) {
 	if resp.StatusCode != 503 || body["code"] != "container.unavailable" || body["reason"] != "start_timeout" {
 		t.Fatalf("status %d body %s", resp.StatusCode, b)
 	}
+	fe.block = nil
 	for _, c := range []struct {
 		err    error
 		status int
@@ -247,11 +321,33 @@ func TestRouterWebSocketEcho(t *testing.T) {
 		t.Errorf("while open: opened %d openRel %d released %d", fe.opened.Load(), fe.openRel.Load(), fe.released.Load())
 	}
 	_ = c.Close(websocket.StatusNormalClosure, "")
-	deadline := time.Now().Add(5 * time.Second)
-	for (fe.openRel.Load() != 1 || fe.released.Load() != 1) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	waitFor(t, func() bool { return fe.openRel.Load() == 1 && fe.released.Load() == 1 }, "pin release")
+}
+
+func TestRouterTokenRotationClosesUpgradedConnections(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer up.Close()
+	srv, rt := routerRuntime(t, &fakeEnsurer{addr: hostOf(up)})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/c/abc/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fe.openRel.Load() != 1 || fe.released.Load() != 1 {
-		t.Errorf("after close: openRel %d released %d", fe.openRel.Load(), fe.released.Load())
+	defer c.CloseNow()
+	rt.Apply(Document{RouterToken: "rotated"})
+	if _, _, err := c.Read(ctx); err == nil {
+		t.Fatal("read succeeded; the connection should have been closed")
+	} else if ctx.Err() != nil {
+		t.Fatal("connection stayed open after the token rotated")
 	}
 }

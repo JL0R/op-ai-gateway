@@ -18,8 +18,12 @@ import (
 
 const (
 	routerReadHeaderTimeout = 10 * time.Second
-	routerShutdownTimeout   = 5 * time.Second
-	routerMaxHeaderBytes    = 64 << 10
+	// routerIdleTimeout applies between requests on a kept-alive connection
+	// only; it never cuts a response or an upgraded stream. There are
+	// deliberately no read or write timeouts.
+	routerIdleTimeout     = 60 * time.Second
+	routerShutdownTimeout = 5 * time.Second
+	routerMaxHeaderBytes  = 64 << 10
 )
 
 // meshPrefix is the NetBird mesh range (RFC 6598 shared address space).
@@ -27,6 +31,7 @@ var meshPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // routerListener is the bound router; guarded by Runtime.routerMu.
 type routerListener struct {
+	rt   *Runtime
 	host string
 	port int
 	srv  *http.Server
@@ -40,22 +45,27 @@ type routerListener struct {
 // mesh or loopback peers (meshOrLoopbackOnly). The host is operator-chosen,
 // never gateway-supplied.
 func (r *Runtime) StartRouter(host string, port int, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) error {
+	old, err := r.startRouter(host, port, getCert)
+	shutdownRouter(old) // outside routerMu: a graceful stop can take seconds
+	return err
+}
+
+func (r *Runtime) startRouter(host string, port int, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*routerListener, error) {
 	r.routerMu.Lock()
 	defer r.routerMu.Unlock()
 	if r.routerClosed {
-		return errors.New("workload router: runtime closed")
+		return nil, errors.New("workload router: runtime closed")
 	}
 	if port <= 0 {
-		r.stopRouterLocked()
-		return nil
+		return r.takeRouterLocked(), nil
 	}
 	if cur := r.router; cur != nil && cur.port == port && cur.host == host {
-		return nil
+		return nil, nil
 	}
-	r.stopRouterLocked()
+	old := r.takeRouterLocked()
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
-		return fmt.Errorf("workload router: listen on port %d: %w", port, err)
+		return old, fmt.Errorf("workload router: listen on port %d: %w", port, err)
 	}
 	if host == "" {
 		slog.Warn("workload router binds all interfaces; set workload_router_bind to narrow it", "port", port)
@@ -69,13 +79,18 @@ func (r *Runtime) StartRouter(host string, port int, getCert func(*tls.ClientHel
 		}
 		return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: getCert, NextProtos: []string{"http/1.1"}}
 	}
+	h := r.routerHandler
+	if h == nil {
+		h = NewRouter(r, r.routerToken)
+	}
 	srv := &http.Server{
-		Handler:           NewRouter(r, r.routerToken),
+		Handler:           h,
 		ReadHeaderTimeout: routerReadHeaderTimeout,
+		IdleTimeout:       routerIdleTimeout,
 		MaxHeaderBytes:    routerMaxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
-	r.router = &routerListener{host: host, port: port, srv: srv, ln: ln}
+	r.router = &routerListener{rt: r, host: host, port: port, srv: srv, ln: ln}
 	go func() {
 		err := srv.Serve(meshOrLoopbackOnly(ln, tlsConf))
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -83,7 +98,7 @@ func (r *Runtime) StartRouter(host string, port int, getCert func(*tls.ClientHel
 		}
 	}()
 	slog.Info("workload router started", "addr", ln.Addr().String())
-	return nil
+	return old, nil
 }
 
 // routerAddr is the bound address ("" when not listening); for tests.
@@ -107,23 +122,31 @@ func (r *Runtime) routerToken() string {
 // stopRouter ends the listener for good.
 func (r *Runtime) stopRouter() {
 	r.routerMu.Lock()
-	defer r.routerMu.Unlock()
 	r.routerClosed = true
-	r.stopRouterLocked()
+	old := r.takeRouterLocked()
+	r.routerMu.Unlock()
+	shutdownRouter(old)
 }
 
-func (r *Runtime) stopRouterLocked() {
+// takeRouterLocked detaches the running listener; the caller shuts it down
+// after releasing routerMu.
+func (r *Runtime) takeRouterLocked() *routerListener {
 	cur := r.router
+	r.router = nil
+	return cur
+}
+
+func shutdownRouter(cur *routerListener) {
 	if cur == nil {
 		return
 	}
-	r.router = nil
 	ctx, cancel := context.WithTimeout(context.Background(), routerShutdownTimeout)
 	defer cancel()
 	if err := cur.srv.Shutdown(ctx); err != nil {
 		_ = cur.srv.Close()
 	}
 	_ = cur.ln.Close()
+	cur.rt.upgraded.closeAll() // Shutdown ignores hijacked connections
 }
 
 // meshOrLoopbackOnly wraps the raw listener and decides per accepted

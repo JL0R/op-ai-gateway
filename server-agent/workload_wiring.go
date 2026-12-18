@@ -102,17 +102,24 @@ func newWorkloadRouterApplier(cfg config.Config, rt *wlrt.Runtime) *workloadRout
 	a := &workloadRouterApplier{Runtime: rt, host: host}
 	if cfg.CertDir != "" {
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
-		var mu sync.Mutex
-		var last time.Time
-		a.getCert = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			mu.Lock()
-			if !leaf.Loaded() || time.Since(last) >= workloadRouterLeafRecheck {
-				last = time.Now()
-				_ = leaf.Reload() // keeps the previous leaf on error
-			}
-			mu.Unlock()
-			return leaf.GetCertificate(h)
-		}
+		a.getCert = throttledGetCert(leaf.Reload, leaf.GetCertificate, workloadRouterLeafRecheck, time.Now)
 	}
 	return a
+}
+
+// throttledGetCert re-reads the leaf at most once per every (also while none
+// is loaded yet: the router asks per accepted connection, before its peer
+// filter), then serves the current one.
+func throttledGetCert(reload func() error, get func(*tls.ClientHelloInfo) (*tls.Certificate, error), every time.Duration, now func() time.Time) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	var mu sync.Mutex
+	var last time.Time
+	return func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		if t := now(); last.IsZero() || t.Sub(last) >= every {
+			last = t
+			_ = reload() // keeps the previous leaf on error
+		}
+		mu.Unlock()
+		return get(h)
+	}
 }
