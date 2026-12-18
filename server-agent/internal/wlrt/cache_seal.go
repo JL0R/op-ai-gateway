@@ -65,19 +65,21 @@ func sealCacheSecrets(doc Document, key []byte) (Document, error) {
 
 // openCacheSecrets reverses sealCacheSecrets on a document read from the
 // cache. A value without the prefix is kept (an old or key-less plaintext
-// cache). A prefixed value that cannot be opened becomes "" and clears the
-// document's ETag, so the first fetch goes out without If-None-Match (the
-// gateway would answer 304 and never deliver the value again) and counts as
-// changed. It logs the container id, never a value.
-func openCacheSecrets(doc Document, key []byte) Document {
+// cache). If any prefixed value cannot be opened (another or no key, a corrupt
+// payload, a value moved to another container or field) ok is false and the
+// caller must discard the whole cached document: applying it would start
+// containers with blank secrets. It logs the container id and field name once
+// per failing value, never a value.
+func openCacheSecrets(doc Document, key []byte) (Document, bool) {
+	ok := true
 	open := func(aad, v, what, id string) string {
 		if !strings.HasPrefix(v, sealedSecretPrefix) {
 			return v
 		}
-		plain, ok := cacheseal.Open(key, aad, v)
-		if !ok {
-			slog.Warn("wlrt: cached workload secret could not be opened; waiting for the gateway", "field", what, "container_id", id)
-			doc.ETag = ""
+		plain, good := cacheseal.Open(key, aad, v)
+		if !good {
+			slog.Warn("wlrt: cached workload secret could not be opened; discarding the cache and waiting for the gateway", "field", what, "container_id", id)
+			ok = false
 		}
 		return plain
 	}
@@ -85,9 +87,9 @@ func openCacheSecrets(doc Document, key []byte) Document {
 	for i := range doc.Containers {
 		c := &doc.Containers[i]
 		for k, v := range c.Secrets {
-			c.Secrets[k] = open(secretAAD(c.ID, k), v, "secret", c.ID)
+			c.Secrets[k] = open(secretAAD(c.ID, k), v, "secret:"+k, c.ID)
 		}
 		c.RegistryAuth = open(registryAAD(c.ID), c.RegistryAuth, "registry_auth", c.ID)
 	}
-	return doc
+	return doc, ok
 }

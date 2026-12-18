@@ -101,9 +101,9 @@ func TestWorkloadSourceCacheSealsSecrets(t *testing.T) {
 		t.Fatal("cache file has no sealed value")
 	}
 
-	// Reload with the key: held, secrets back, etag kept.
+	// Reload with the key, before any Load: opened from the cache alone.
 	s2 := NewGatewaySource(srv.URL, "tok", nil, cache, key)
-	doc, _, _ := s2.Load(context.Background())
+	doc := s2.cached
 	if !s2.Held() || doc.RouterToken != "ROUTER-TOKEN-1" || doc.Containers[0].Secrets["DB_PASS"] != "SECRET-VALUE-1" || doc.Containers[0].RegistryAuth != "REGISTRY-AUTH-1" {
 		t.Fatalf("reload with key: %+v", doc)
 	}
@@ -111,13 +111,18 @@ func TestWorkloadSourceCacheSealsSecrets(t *testing.T) {
 		t.Fatalf("etag after good reload = %q", s2.etag)
 	}
 
-	// Wrong key: unopenable values clear the etag so the next load refetches.
-	s3 := NewGatewaySource(srv.URL, "tok", nil, cache, []byte("ffffffffffffffffffffffffffffffff"))
-	if !s3.Held() || s3.etag != "" {
-		t.Fatalf("wrong key: held=%v etag=%q", s3.Held(), s3.etag)
+	// Wrong key: the whole cache is discarded (never held with blank
+	// secrets), so nothing is applied until the gateway delivers a document.
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	s3 := NewGatewaySource(down.URL, "tok", nil, cache, []byte("ffffffffffffffffffffffffffffffff"))
+	if s3.Held() || s3.etag != "" || len(s3.cached.Containers) != 0 {
+		t.Fatalf("wrong key: held=%v etag=%q cached=%+v", s3.Held(), s3.etag, s3.cached)
 	}
-	if _, changed, _ := s3.Load(context.Background()); !changed {
-		t.Fatal("load after wrong key must count as changed")
+	if _, changed, _ := s3.Load(context.Background()); changed || s3.Held() {
+		t.Fatal("failed load after wrong key must stay not held")
 	}
 }
 

@@ -1286,7 +1286,12 @@ type Agent struct {
 	workloadSync    runtimeSyncState
 	workloadWG      sync.WaitGroup
 	workloadRetry   chan struct{}
-	workloadApplied bool
+	// workloadRetryTimer is the one pending Retry-After timer (nil = none
+	// armed), under workloadRetryMu: a pending gateway must not accumulate
+	// timer chains however often a sync is triggered.
+	workloadRetryMu    sync.Mutex
+	workloadRetryTimer *time.Timer
+	workloadApplied    bool
 	// runtimeReportResender is the optional periodic file-mode-report
 	// resend hook derived from runtimeDriver (see the interface doc above);
 	// nil when there is no driver, or the driver does not implement it.
@@ -1651,6 +1656,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// consumers main closes after Run see no Apply racing their Close.
 	defer waitBounded(&a.transferWG, transferShutdownWait, "transfer sync")
 	defer waitBounded(&a.workloadWG, transferShutdownWait, "workload sync")
+	defer a.stopWorkloadRetry()
 	if a.rpcObs != nil {
 		// The observer and the head resolver reach into the relays and the
 		// runtime, so Run waits (bounded: a wedged connection listing must not
@@ -1978,12 +1984,7 @@ func (a *Agent) syncWorkload(ctx context.Context, data json.RawMessage) {
 			return
 		}
 		if d := a.workloadDocs.RetryAfter(); d > 0 {
-			time.AfterFunc(d, func() {
-				select {
-				case a.workloadRetry <- struct{}{}:
-				default:
-				}
-			})
+			a.armWorkloadRetry(d)
 		}
 	}
 	if !a.workloadDocs.Held() || a.workloadRuntime == nil || ctx.Err() != nil {
@@ -1992,6 +1993,34 @@ func (a *Agent) syncWorkload(ctx context.Context, data json.RawMessage) {
 	if changed || !a.workloadApplied {
 		a.workloadRuntime.Apply(doc)
 		a.workloadApplied = true
+	}
+}
+
+// armWorkloadRetry arms the single retry timer unless one is already pending.
+func (a *Agent) armWorkloadRetry(d time.Duration) {
+	a.workloadRetryMu.Lock()
+	defer a.workloadRetryMu.Unlock()
+	if a.workloadRetryTimer != nil {
+		return
+	}
+	a.workloadRetryTimer = time.AfterFunc(d, func() {
+		a.workloadRetryMu.Lock()
+		a.workloadRetryTimer = nil
+		a.workloadRetryMu.Unlock()
+		select {
+		case a.workloadRetry <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// stopWorkloadRetry stops a pending retry timer (Run exit).
+func (a *Agent) stopWorkloadRetry() {
+	a.workloadRetryMu.Lock()
+	defer a.workloadRetryMu.Unlock()
+	if a.workloadRetryTimer != nil {
+		a.workloadRetryTimer.Stop()
+		a.workloadRetryTimer = nil
 	}
 }
 

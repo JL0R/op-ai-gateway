@@ -6,8 +6,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/wlrt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -22,12 +25,16 @@ type fakeWorkloadSource struct {
 	held       bool
 	loadChange bool
 	retry      time.Duration
+	retryEvery bool // answer every Load with a pending retry
 }
 
 func (f *fakeWorkloadSource) Load(context.Context) (wlrt.Document, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.loads++
+	if f.retryEvery {
+		f.retry = 100 * time.Millisecond
+	}
 	return f.doc, f.loadChange, nil
 }
 
@@ -191,5 +198,62 @@ func TestAgentNoWorkloadRuntimeWithoutOptIn(t *testing.T) {
 	}
 	if len(poster.wake) != 1 {
 		t.Fatal("agent consumed workload frames without opt-in")
+	}
+}
+
+func TestAgentWorkloadPendingKeepsOneRetryChain(t *testing.T) {
+	poster := &workloadPoster{wake: make(chan json.RawMessage, 1)}
+	src := &fakeWorkloadSource{retryEvery: true}
+	stop := runWorkloadAgent(t, poster, Deps{WorkloadDocs: src})
+	defer stop()
+	waitWorkload(t, "startup load", func() bool { return src.loadCount() >= 1 })
+	// Extra triggers while the gateway stays pending must not start chains.
+	for i := 0; i < 3; i++ {
+		poster.wake <- nil
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := src.loadCount()
+	time.Sleep(1050 * time.Millisecond)
+	// One chain at 100 ms => about 10 loads per second; two chains would be ~20.
+	if n := src.loadCount() - start; n > 13 {
+		t.Fatalf("%d loads in 1 s with a 100 ms Retry-After: more than one retry chain", n)
+	}
+}
+
+func TestAgentWorkloadStopsRetryTimerOnExit(t *testing.T) {
+	poster := &workloadPoster{wake: make(chan json.RawMessage, 1)}
+	src := &fakeWorkloadSource{retryEvery: true}
+	stop := runWorkloadAgent(t, poster, Deps{WorkloadDocs: src})
+	waitWorkload(t, "startup load", func() bool { return src.loadCount() >= 1 })
+	stop()
+	n := src.loadCount()
+	time.Sleep(300 * time.Millisecond)
+	if src.loadCount() != n {
+		t.Fatal("a load ran after Run exited")
+	}
+}
+
+func TestAgentWorkloadWrongKeyCacheAppliesNothing(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"etag":"v1","router_token":"T","containers":[{"id":"c1","secrets":{"K":"V"}}]}`))
+	}))
+	defer good.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer down.Close()
+	cache := filepath.Join(t.TempDir(), "wl.json")
+	seed := wlrt.NewGatewaySource(good.URL, "t", nil, cache, []byte("0123456789abcdef0123456789abcdef"))
+	if _, _, err := seed.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	src := wlrt.NewGatewaySource(down.URL, "t", nil, cache, []byte("ffffffffffffffffffffffffffffffff"))
+	rt := &fakeWorkloadRuntime{}
+	poster := &workloadPoster{wake: make(chan json.RawMessage, 1)}
+	stop := runWorkloadAgent(t, poster, Deps{WorkloadDocs: src, WorkloadRuntime: rt})
+	time.Sleep(200 * time.Millisecond)
+	stop()
+	if got := rt.etags(); len(got) != 0 {
+		t.Fatalf("applied a document from an unopenable cache: %v", got)
 	}
 }

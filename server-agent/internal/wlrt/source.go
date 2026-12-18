@@ -121,7 +121,11 @@ func loadCachedDocument(path string, key []byte) (Document, bool) {
 		slog.Debug("wlrt: disk cache parse failed; ignoring stale cache")
 		return Document{}, false
 	}
-	return openCacheSecrets(doc, key), true
+	doc, ok := openCacheSecrets(doc, key)
+	if !ok {
+		return Document{}, false // never hold a document with blank secrets
+	}
+	return doc, true
 }
 
 // Load fetches the document. Every non-200 outcome returns (current, false, nil).
