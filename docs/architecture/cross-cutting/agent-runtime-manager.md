@@ -6495,8 +6495,8 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `rpc_cluster_same_host`, `disk_telemetry`, `storage_role`, `storage_target`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
 `mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions`,
-`storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks` and
-`installed_verify`, `workload_role`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks`,
+`installed_verify` and `workload_role`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).

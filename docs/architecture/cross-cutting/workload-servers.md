@@ -147,7 +147,7 @@ PostgreSQL; `ReplaceWorkloadKinds` swaps the whole set atomically.
 answers the server DTO. The gate is `authorizeWorkloadServer`. The set is normalised first
 (trimmed, lowercased, duplicates collapsed without an error, sorted `native`, `docker`, then
 `vm` by hypervisor); an empty list is allowed and means a workload server with nothing enabled
-yet.
+yet. A body without `kinds`, or with `"kinds": null`, is the empty set and **clears all kinds**.
 
 | Error | Status | When |
 |---|---|---|
@@ -200,8 +200,8 @@ dependency.
 | Kind | Result |
 |---|---|
 | `native` | Available whenever allowed (hardware is already in the GPU and CPU telemetry). |
-| `docker` | Windows: `unsupported_os`. Otherwise the socket path is checked (`docker_socket_missing` when absent, `docker_no_access` on `EACCES` or `EPERM`), then HTTP `GET /version` over the unix socket with a 3 s timeout, plain `net/http` with a unix dialer. A failure is `docker_no_access` on `EACCES` or `EPERM` and `docker_unreachable` for anything else (refused, timeout, a non-2xx status). On success `version` is reported (truncated to 64 characters), and `GET /info` refines `rootless`: `true` when `SecurityOptions` contains `name=rootless`; an `/info` failure reads `false`. |
-| `qemu` (reported for the kind `vm` with hypervisor `qemu`) | Not Linux: `unsupported_os`. Otherwise `/dev/kvm` must exist (`kvm_missing`) and open read-write (`kvm_no_access`), and a `qemu-system-<host arch>` binary must be on `PATH` (`qemu_binary_missing`); its first `--version` line is reported as `version`. |
+| `docker` | Windows: `unsupported_os`. Otherwise the socket path is checked (`docker_socket_missing` when absent, `docker_no_access` on `EACCES` or `EPERM`), then HTTP `GET /version` over the unix socket with a 3 s timeout, plain `net/http` with a unix dialer. A failure is `docker_no_access` on `EACCES` or `EPERM` and `docker_unreachable` for anything else (refused, timeout, a non-2xx status). On success `version` is reported (non-printable runes dropped, cut at 64 runes, the limit the gateway enforces), and `GET /info` refines `rootless`: `true` when `SecurityOptions` contains `name=rootless`; an `/info` failure reads `false`. |
+| `qemu` (reported for the kind `vm` with hypervisor `qemu`) | Not Linux: `unsupported_os`. Otherwise `/dev/kvm` must exist (`kvm_missing`) and open read-write (`kvm_no_access`), and a `qemu-system-<host arch>` binary must be on `PATH` (`qemu_binary_missing`); its first `--version` line is reported as `version`. **Limitation:** on RHEL, Rocky and Alma QEMU ships as `/usr/libexec/qemu-kvm`, not as `qemu-system-<arch>` on `PATH`, so detection reports `qemu_binary_missing`; the workaround is to provide a `qemu-system-<arch>` on `PATH`, for example a symlink to that binary. |
 
 The reason codes are exactly `not_allowed`, `unsupported_os`, `docker_socket_missing`,
 `docker_no_access`, `docker_unreachable`, `kvm_missing`, `kvm_no_access` and
@@ -317,9 +317,9 @@ The reference rows are in [API surface](../reference/api-surface.md) and
 | `not_allowed` | The local opt-in is off, or the agent sends no workload block |
 | `docker_socket_missing` | No socket at the resolved path; start Docker or set `workload_docker_socket` |
 | `docker_no_access` | The agent user may not open the socket; `docker` group or a rootless socket |
-| `docker_unreachable` | The socket exists but the daemon did not answer `GET /version` in time |
+| `docker_unreachable` | The socket exists but the daemon did not answer `GET /version`: a timeout, a refused connection, a non-2xx status, or a socket stat error |
 | `kvm_missing`, `kvm_no_access` | No `/dev/kvm`, or the agent user may not open it read-write |
-| `qemu_binary_missing` | No `qemu-system-<arch>` on `PATH` |
+| `qemu_binary_missing` | No `qemu-system-<arch>` on `PATH`; on RHEL-family hosts QEMU is `/usr/libexec/qemu-kvm`, so symlink it as `qemu-system-<arch>` onto `PATH` |
 | `unsupported_os` | Docker on Windows, or QEMU outside Linux |
 
 ## 10. Failure and restart behaviour
