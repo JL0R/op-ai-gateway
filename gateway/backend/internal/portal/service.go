@@ -240,6 +240,7 @@ var (
 	ErrContainerCPUInvalid              = errors.New("container.cpu_invalid")
 	ErrContainerTimeoutInvalid          = errors.New("container.timeout_invalid")
 	ErrContainerHealthPathInvalid       = errors.New("container.health_path_invalid")
+	ErrContainerRegistryAuthInvalid     = errors.New("container.registry_auth_invalid")
 	ErrContainerActionInvalid           = errors.New("container.action_invalid")
 	ErrContainerNotFound                = errors.New("container.not_found")
 	ErrContainerDaysInvalid             = errors.New("container.days_invalid")

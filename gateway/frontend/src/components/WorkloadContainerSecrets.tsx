@@ -41,6 +41,32 @@ export function secretChanges(rows: readonly SecretRow[]): {
   return { set, clear };
 }
 
+// The trimmed non-empty names that occur more than once, in first-seen order.
+// The editor blocks Save on any, instead of letting a map collapse them.
+export function duplicateNames(names: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const dups: string[] = [];
+  for (const raw of names) {
+    const name = raw.trim();
+    if (name === '') continue;
+    if (seen.has(name) && !dups.includes(name)) dups.push(name);
+    seen.add(name);
+  }
+  return dups;
+}
+
+// The secret names that clash: a new row repeating another new row or a stored
+// name.
+export function duplicateSecretNames(rows: readonly SecretRow[]): string[] {
+  return duplicateNames(rows.map((r) => r.name));
+}
+
+// The accessible name of a per-row button: the action plus the row's variable.
+export function rowActionLabel(action: string, name: string): string {
+  const n = name.trim();
+  return n ? `${action}: ${n}` : action;
+}
+
 // Secret environment variables of a container: stored names with a write-only
 // replace input and a clear toggle, plus new name/value rows. Controlled: the
 // editor sends secretChanges(rows) after it saved the container.
@@ -55,6 +81,7 @@ export function WorkloadContainerSecrets({
 }>) {
   const update = (index: number, patch: Partial<SecretRow>) =>
     onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const dups = duplicateSecretNames(rows);
   let newIndex = 0;
   return (
     <Box sx={{ display: 'grid', gap: 1 }}>
@@ -90,6 +117,10 @@ export function WorkloadContainerSecrets({
                 type="button"
                 size="small"
                 color="secondary"
+                aria-label={rowActionLabel(
+                  row.cleared ? t.workloadContainerSecretUndoClear : t.workloadContainerSecretClear,
+                  row.name,
+                )}
                 onClick={() => update(index, { cleared: !row.cleared, value: '' })}
               >
                 {row.cleared ? t.workloadContainerSecretUndoClear : t.workloadContainerSecretClear}
@@ -126,6 +157,7 @@ export function WorkloadContainerSecrets({
               type="button"
               size="small"
               color="secondary"
+              aria-label={rowActionLabel(t.workloadContainerEnvRemove, row.name)}
               onClick={() => onChange(rows.filter((_, i) => i !== index))}
             >
               {t.workloadContainerEnvRemove}
@@ -133,6 +165,9 @@ export function WorkloadContainerSecrets({
           </Box>
         );
       })}
+      {dups.length > 0 && (
+        <FormHelperText error>{t.workloadContainerDuplicateNames(dups.join(', '))}</FormHelperText>
+      )}
       <Box>
         <Button
           type="button"

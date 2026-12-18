@@ -935,8 +935,6 @@ const de = {
   workloadContainerSecretsLabel: 'Geheimnisse',
   workloadContainerSecretsHelp:
     'Nur schreibbar: gespeicherte Werte werden nie angezeigt, nur die Namen.',
-  workloadContainerSecretsSave: 'Geheimnisse speichern',
-  workloadContainerSecretsSaved: 'Geheimnisse gespeichert.',
   workloadContainerRegistryAuthLabel: 'Registry-Zugang',
   workloadContainerRegistryAuthSet: 'Hinterlegt',
   workloadContainerMemoryLabel: 'Arbeitsspeicher (MB)',
@@ -1021,6 +1019,11 @@ const de = {
   workloadContainerRegistryAuthCleared: 'Der Registry-Zugang wird beim Speichern entfernt.',
   workloadContainerNoDockerServers:
     'Du verwaltest keinen Workload-Server, auf dem die Art Docker aktiviert ist.',
+  workloadContainerRegistryAuthPartial:
+    'Benutzer und Token gemeinsam angeben oder beide leer lassen.',
+  workloadContainerDuplicateNames: (names: string) => `Doppelte Namen: ${names}`,
+  workloadContainerSecretsNotSaved: (detail: string) =>
+    `Der Container wurde gespeichert, die Geheimnisse aber nicht: ${detail}`,
   systemWorkloadContainerIdleTimeoutLabel: 'Leerlaufzeit für Container-Verbindungen (s)',
   systemWorkloadContainerIdleTimeoutHelp:
     'Eine Verbindung zu einem Container wird beendet, wenn in dieser Zeit in keine Richtung Daten fließen. 60 bis 86400 Sekunden, Standard 1800.',
@@ -1100,6 +1103,7 @@ const de = {
   errorContainerTimeoutInvalid:
     'Zeiten dürfen nicht negativ sein, das Startzeit-Limit beträgt höchstens 3600 Sekunden.',
   errorContainerHealthPathInvalid: 'Der Health-Pfad muss mit einem Schrägstrich beginnen.',
+  errorContainerRegistryAuthInvalid: 'Der Registry-Zugang braucht einen Benutzer und ein Token.',
   errorContainerActionInvalid: 'Die Aktion muss Starten, Stoppen oder Zurücksetzen sein.',
   errorContainerDaysInvalid: 'Die Anzahl der Tage muss eine ganze Zahl zwischen 1 und 90 sein.',
   errorContainerNotFound: 'Container nicht gefunden.',
@@ -6759,8 +6763,6 @@ const en: PortalMessages = {
   workloadContainerEnvLabel: 'Environment variables',
   workloadContainerSecretsLabel: 'Secrets',
   workloadContainerSecretsHelp: 'Write-only: stored values are never shown, only the names.',
-  workloadContainerSecretsSave: 'Save secrets',
-  workloadContainerSecretsSaved: 'Secrets saved.',
   workloadContainerRegistryAuthLabel: 'Registry credentials',
   workloadContainerRegistryAuthSet: 'Stored',
   workloadContainerMemoryLabel: 'Memory (MB)',
@@ -6843,6 +6845,10 @@ const en: PortalMessages = {
   workloadContainerRegistryAuthClear: 'Remove credentials',
   workloadContainerRegistryAuthCleared: 'The registry credentials are removed on save.',
   workloadContainerNoDockerServers: 'You manage no workload server with the Docker kind enabled.',
+  workloadContainerRegistryAuthPartial: 'Fill in both user and token, or leave both empty.',
+  workloadContainerDuplicateNames: (names: string) => `Duplicate names: ${names}`,
+  workloadContainerSecretsNotSaved: (detail: string) =>
+    `The container was saved, but the secrets were not: ${detail}`,
   systemWorkloadContainerIdleTimeoutLabel: 'Idle timeout for container connections (s)',
   systemWorkloadContainerIdleTimeoutHelp:
     'A connection to a container is closed when no data flows in either direction for this long. 60 to 86400 seconds, default 1800.',
@@ -6920,6 +6926,7 @@ const en: PortalMessages = {
   errorContainerTimeoutInvalid:
     'Timeouts must not be negative and the startup limit is at most 3600 seconds.',
   errorContainerHealthPathInvalid: 'The health path must start with a slash.',
+  errorContainerRegistryAuthInvalid: 'The registry credentials need both a user and a token.',
   errorContainerActionInvalid: 'The action must be start, stop or reset.',
   errorContainerDaysInvalid: 'The number of days must be a whole number between 1 and 90.',
   errorContainerNotFound: 'Container not found.',

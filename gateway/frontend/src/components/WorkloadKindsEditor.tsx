@@ -156,6 +156,8 @@ function WorkloadRouterSettings({
   const [error, setError] = useState('');
   const [confirmRotate, setConfirmRotate] = useState(false);
   const valid = routerPortValid(port);
+  // Unchanged: saving would pin the shown (effective) port, the default included.
+  const unchanged = Number(port) === (stored ?? 0);
 
   async function savePort() {
     setBusy(true);
@@ -202,7 +204,7 @@ function WorkloadRouterSettings({
         <Button
           type="button"
           variant="outlined"
-          disabled={busy || !valid}
+          disabled={busy || !valid || unchanged}
           onClick={() => void savePort()}
         >
           {t.workloadRouterPortSave}

@@ -40,6 +40,7 @@ export type WorkloadContainersApi = WorkloadContainerEditorApi &
     | 'startWorkloadContainer'
     | 'stopWorkloadContainer'
     | 'resetWorkloadContainer'
+    | 'connectBinaries'
   >;
 
 type Mode = 'list' | 'create' | { edit: WorkloadContainer };
@@ -87,9 +88,10 @@ function reasonText(t: Translation, reason: string): string {
   return key ? t[key] : t.workloadReasonUnknown(reason);
 }
 
-// The container's public address: the gateway origin plus /containers/<slug>/.
-function containerUrl(row: WorkloadContainer): string {
-  return row.url_path ? `${window.location.origin}${row.url_path}` : '';
+// The container's public address: the gateway root (the configured public
+// gateway URL, else this page's origin) plus /containers/<slug>/.
+function containerUrl(base: string, row: WorkloadContainer): string {
+  return row.url_path ? `${base}${row.url_path}` : '';
 }
 
 // Docker containers defined in the portal and run on workload servers: the list
@@ -121,6 +123,30 @@ export function WorkloadContainersView({
   }, [error]);
 
   const [mode, setMode] = useState<Mode>('list');
+  // Remounts the form on every open, but not when a created container turns
+  // the open create form into its edit form.
+  const [formKey, setFormKey] = useState(0);
+  const openForm = (next: Mode) => {
+    setFormKey((k) => k + 1);
+    setMode(next);
+  };
+  // The public gateway root the connect manifest reports (the same source the
+  // connect-apps page uses); this page's origin until it arrives or without it.
+  const [gatewayBase, setGatewayBase] = useState(window.location.origin);
+  useEffect(() => {
+    let live = true;
+    api.connectBinaries().then(
+      (m) => {
+        if (live && m.gateway_url) setGatewayBase(m.gateway_url.replace(/\/+$/, ''));
+      },
+      () => {
+        // Keep the page origin.
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [api]);
   const [confirmingDelete, setConfirmingDelete] = useState<WorkloadContainer | null>(null);
   const [logsFor, setLogsFor] = useState<WorkloadContainer | null>(null);
 
@@ -225,10 +251,10 @@ export function WorkloadContainersView({
     {
       id: 'url',
       label: t.workloadContainerUrlLabel,
-      value: containerUrl,
+      value: (r) => containerUrl(gatewayBase, r),
       sortable: false,
       render: (r) => {
-        const url = containerUrl(r);
+        const url = containerUrl(gatewayBase, r);
         if (!url) return null;
         return (
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
@@ -251,7 +277,7 @@ export function WorkloadContainersView({
       key: 'edit',
       label: t.workloadContainerEdit,
       icon: <EditIcon fontSize="small" />,
-      onClick: () => setMode({ edit: row }),
+      onClick: () => openForm({ edit: row }),
     },
     {
       key: 'start',
@@ -298,7 +324,7 @@ export function WorkloadContainersView({
         <PageTitle title={t.workloadContainers} subtitle={t.workloadContainersIntro} />
         <Panel titleId="workload-container-form-heading" title={title}>
           <WorkloadContainerEditor
-            key={editing?.id ?? 'create'}
+            key={formKey}
             t={t}
             api={api}
             container={editing}
@@ -307,7 +333,11 @@ export function WorkloadContainersView({
               setMode('list');
               void reload();
             }}
-            onCancel={() => setMode('list')}
+            onCreated={(created) => setMode({ edit: created })}
+            onCancel={() => {
+              setMode('list');
+              void reload();
+            }}
           />
         </Panel>
       </>
@@ -326,7 +356,7 @@ export function WorkloadContainersView({
             size="small"
             startIcon={<AddIcon />}
             type="button"
-            onClick={() => setMode('create')}
+            onClick={() => openForm('create')}
           >
             {t.workloadContainerCreate}
           </Button>

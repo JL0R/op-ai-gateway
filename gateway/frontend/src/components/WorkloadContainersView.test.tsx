@@ -15,6 +15,7 @@ import { messages } from '../i18n';
 import { formatPortalError } from './shared/format';
 import { ToastProvider } from './shared/ToastProvider';
 import { workloadContainerStateKeys } from './shared/workloadContainerLabels';
+import { rowActionLabel } from './WorkloadContainerSecrets';
 import { WorkloadContainersView, shortImageDigest } from './WorkloadContainersView';
 
 afterEach(cleanup);
@@ -72,6 +73,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     opts: {
       servers?: PortalServer[];
       create?: (body: WorkloadContainerRequest) => Promise<WorkloadContainer>;
+      gatewayUrl?: string;
       renderLogs?: (c: WorkloadContainer, onClose: () => void) => ReactNode;
     } = {},
   ) {
@@ -104,6 +106,16 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       startWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
       stopWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
       resetWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
+      connectBinaries: vi.fn(async () => {
+        if (opts.gatewayUrl === undefined) throw new Error('unavailable');
+        return {
+          version: '',
+          go_version: '',
+          built_at: '',
+          binaries: [],
+          gateway_url: opts.gatewayUrl,
+        };
+      }),
     };
     render(
       <ToastProvider>
@@ -245,7 +257,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     );
     fireEvent.click(
       within(screen.getByTestId('workload-secret-DB_PASSWORD')).getByRole('button', {
-        name: t.workloadContainerSecretClear,
+        name: rowActionLabel(t.workloadContainerSecretClear, 'DB_PASSWORD'),
       }),
     );
     fireEvent.click(screen.getByRole('button', { name: t.save }));
@@ -255,11 +267,12 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(id).toBe('c1');
     expect('slug' in body).toBe(false);
     expect('registry_auth' in body).toBe(false);
-    await waitFor(() =>
-      expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith('c1', { API_KEY: 'rotated' }, [
-        'DB_PASSWORD',
-      ]),
-    );
+    // Clears before the definition, sets after it.
+    await waitFor(() => expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(2));
+    expect(api.setWorkloadContainerSecrets.mock.calls).toEqual([
+      ['c1', {}, ['DB_PASSWORD']],
+      ['c1', { API_KEY: 'rotated' }, []],
+    ]);
   });
 
   it('sends registry credentials as one JSON string and clears them', async () => {
@@ -284,14 +297,144 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
   });
 
   it('shows the URL only for containers with a port', async () => {
-    renderView([
-      makeContainer(),
-      makeContainer({ id: 'c2', slug: 'batch', name: 'Batch', port: null, url_path: '' }),
-    ]);
-    const url = `${window.location.origin}/containers/web/`;
+    renderView(
+      [
+        makeContainer(),
+        makeContainer({ id: 'c2', slug: 'batch', name: 'Batch', port: null, url_path: '' }),
+      ],
+      { gatewayUrl: 'https://gw.example.test/' },
+    );
+    // The configured public gateway URL wins over the page origin.
+    const url = 'https://gw.example.test/containers/web/';
     expect(await screen.findByText(url)).toBeInTheDocument();
     expect(screen.queryByText(/\/containers\/batch\//)).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: t.workloadContainerCopyUrl })).toHaveLength(1);
+  });
+
+  it('falls back to the page origin without a public gateway URL', async () => {
+    renderView([makeContainer()]);
+    expect(
+      await screen.findByText(`${window.location.origin}/containers/web/`),
+    ).toBeInTheDocument();
+  });
+
+  it('blocks a partial registry credential', async () => {
+    renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    const save = screen.getByRole('button', { name: t.save });
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: 'pat' } });
+    expect(screen.getByText(t.workloadContainerRegistryAuthPartial)).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: '' } });
+    fireEvent.change(field(t.workloadContainerRegistryUserLabel), { target: { value: 'bot' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(field(t.workloadContainerRegistryTokenLabel), { target: { value: 'pat' } });
+    expect(screen.queryByText(t.workloadContainerRegistryAuthPartial)).not.toBeInTheDocument();
+    expect(save).not.toBeDisabled();
+  });
+
+  it('blocks duplicate env names', async () => {
+    renderView([makeContainer({ env: { A: '1' } })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerEnvAdd }));
+    fireEvent.change(
+      within(screen.getByTestId('workload-env-1')).getByLabelText(t.workloadContainerEnvNameLabel),
+      { target: { value: 'A' } },
+    );
+    expect(screen.getByText(t.workloadContainerDuplicateNames('A'))).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+  });
+
+  it('moves a secret to the env in one save: clear, then definition', async () => {
+    const api = renderView([makeContainer({ secret_names: ['MOVED'] })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: rowActionLabel(t.workloadContainerSecretClear, 'MOVED'),
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerEnvAdd }));
+    const env = screen.getByTestId('workload-env-0');
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'MOVED' },
+    });
+    fireEvent.change(within(env).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'plain' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalledTimes(1));
+    expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(1);
+    expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith('c1', {}, ['MOVED']);
+    expect(api.setWorkloadContainerSecrets.mock.invocationCallOrder[0]).toBeLessThan(
+      api.updateWorkloadContainer.mock.invocationCallOrder[0],
+    );
+    expect(api.updateWorkloadContainer.mock.calls[0][1].env).toEqual({ MOVED: 'plain' });
+  });
+
+  it('moves an env variable to the secrets in one save: definition, then set', async () => {
+    const api = renderView([makeContainer({ env: { MOVED: 'plain' } })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      screen.getByRole('button', { name: rowActionLabel(t.workloadContainerEnvRemove, 'MOVED') }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    const secret = screen.getByTestId('workload-secret-new-0');
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'MOVED' },
+    });
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'hidden' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() =>
+      expect(api.setWorkloadContainerSecrets).toHaveBeenCalledWith('c1', { MOVED: 'hidden' }, []),
+    );
+    expect(api.updateWorkloadContainer.mock.calls[0][1].env).toEqual({});
+    expect(api.updateWorkloadContainer.mock.invocationCallOrder[0]).toBeLessThan(
+      api.setWorkloadContainerSecrets.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('reports a saved container whose secrets failed and retries as an update', async () => {
+    const api = renderView([]);
+    const err = new PortalApiError(400, 'container.env_invalid', 'bad');
+    api.setWorkloadContainerSecrets.mockRejectedValueOnce(err);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await waitFor(() => expect(api.listWorkloadServers).toHaveBeenCalled());
+    await chooseServer('Docker host');
+    fireEvent.change(field(t.workloadContainerSlugLabel), { target: { value: 'web' } });
+    fireEvent.change(field(t.workloadContainerImageLabel), { target: { value: IMAGE } });
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    const secret = screen.getByTestId('workload-secret-new-0');
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvNameLabel), {
+      target: { value: 'TOKEN' },
+    });
+    fireEvent.change(within(secret).getByLabelText(t.workloadContainerEnvValueLabel), {
+      target: { value: 'v' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      t.workloadContainerSecretsNotSaved(formatPortalError(err, t)),
+    );
+    // The panel is now the created container's edit form; the typed secret stays.
+    expect(screen.getByRole('heading', { name: t.workloadContainerEditTitle })).toBeInTheDocument();
+    expect(screen.queryByLabelText(t.workloadContainerSlugLabel)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() =>
+      expect(api.updateWorkloadContainer).toHaveBeenCalledWith('new-id', expect.any(Object)),
+    );
+    expect(api.createWorkloadContainer).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.setWorkloadContainerSecrets).toHaveBeenCalledTimes(2));
+    expect(api.setWorkloadContainerSecrets).toHaveBeenLastCalledWith('new-id', { TOKEN: 'v' }, []);
+  });
+
+  it('reloads the list when the form is cancelled', async () => {
+    const api = renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(screen.getByRole('button', { name: t.cancel }));
+    await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(2));
   });
 
   it('shows the short image digest', async () => {

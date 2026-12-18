@@ -34,6 +34,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerCPUInvalid, status: http.StatusBadRequest, code: "container.cpu_invalid", msg: "cpu_millis must be at least 1"},
 	{err: portal.ErrContainerTimeoutInvalid, status: http.StatusBadRequest, code: "container.timeout_invalid", msg: "timeouts must not be negative and the startup timeout is at most 3600 seconds"},
 	{err: portal.ErrContainerHealthPathInvalid, status: http.StatusBadRequest, code: "container.health_path_invalid", msg: "the health path must start with a slash"},
+	{err: portal.ErrContainerRegistryAuthInvalid, status: http.StatusBadRequest, code: "container.registry_auth_invalid", msg: `registry_auth must be "" or a JSON object with a non-empty username and password`},
 	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
 	{err: portal.ErrContainerDaysInvalid, status: http.StatusBadRequest, code: "container.days_invalid", msg: "days must be a whole number between 1 and 90"},
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},

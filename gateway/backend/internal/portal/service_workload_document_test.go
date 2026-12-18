@@ -27,6 +27,10 @@ type workloadDocFixture struct {
 // newWorkloadDocFixture is a workload server with docker enabled, a declared
 // workload_docker agent and one container with a secret and a registry
 // credential.
+
+// testRegistryAuth is a pull credential in the shape the agent accepts.
+const testRegistryAuth = `{"username":"user","password":"registry-pass"}`
+
 func newWorkloadDocFixture(t *testing.T) workloadDocFixture {
 	t.Helper()
 	f := newAccessFixture(t)
@@ -42,7 +46,7 @@ func newWorkloadDocFixture(t *testing.T) workloadDocFixture {
 	req := validContainerRequest(wl.ID)
 	req.Env = map[string]string{"PLAIN": "visible"}
 	req.Args = []string{"--serve"}
-	reg := "user:registry-pass"
+	reg := testRegistryAuth
 	req.RegistryAuth = &reg
 	dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
 	if err != nil {
@@ -68,7 +72,7 @@ func TestAgentWorkloadDocumentContent(t *testing.T) {
 	}
 	c := doc.Containers[0]
 	if c.ID != x.id || c.Slug != "app-one" || c.Image != testContainerImage || c.Env["PLAIN"] != "visible" ||
-		c.Secrets["API_KEY"] != "s3cr3t-one" || c.RegistryAuth != "user:registry-pass" || c.SpecHash == "" ||
+		c.Secrets["API_KEY"] != "s3cr3t-one" || c.RegistryAuth != testRegistryAuth || c.SpecHash == "" ||
 		c.MemoryMB != 256 || c.Mode != routing.WorkloadModeOnDemand || !reflect.DeepEqual(c.Args, []string{"--serve"}) {
 		t.Fatalf("container = %+v", c)
 	}

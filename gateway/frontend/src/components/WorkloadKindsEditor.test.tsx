@@ -277,6 +277,17 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     await waitFor(() => expect(rotateServerWorkloadRouterToken).toHaveBeenCalledWith('srv1'));
   });
 
+  it('keeps Save router port disabled while the port is unchanged', () => {
+    renderEditor(dockerOn, { routerPort: 8790 });
+    const save = screen.getByRole('button', { name: t.workloadRouterPortSave });
+    expect(save).toBeDisabled();
+    const port = screen.getByLabelText(t.workloadRouterPortLabel);
+    fireEvent.change(port, { target: { value: '0' } });
+    expect(save).not.toBeDisabled();
+    fireEvent.change(port, { target: { value: '8790' } });
+    expect(save).toBeDisabled();
+  });
+
   it('shows the backend refusal of a router port', async () => {
     const router = routerApi();
     const err = new PortalApiError(400, 'server.workload_router_port_invalid', 'taken');

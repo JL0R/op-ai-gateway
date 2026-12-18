@@ -16,7 +16,10 @@ import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
 import {
   WorkloadContainerSecrets,
+  duplicateNames,
+  duplicateSecretNames,
   initialSecretRows,
+  rowActionLabel,
   secretChanges,
   type SecretRow,
 } from './WorkloadContainerSecrets';
@@ -57,14 +60,16 @@ function modeHelp(t: Translation, mode: WorkloadContainerMode): string {
   }
 }
 
-// Create/edit form of one container definition. Saving writes the definition
-// first and then, when the secret rows changed anything, the write-only
-// secrets; a container created before a failed secrets call is updated (not
-// created again) on the next save.
+// Create/edit form of one container definition. Saving clears the removed
+// secrets, writes the definition and then sets the typed secrets: a name can
+// move between the secrets and the plain env in one save without the backend
+// seeing it in both. A container created before a failed secrets call is
+// reported via onCreated and updated (not created again) on the next save.
 export function WorkloadContainerEditor({
   t,
   api,
   container,
+  onCreated,
   onDone,
   onCancel,
 }: Readonly<{
@@ -72,6 +77,7 @@ export function WorkloadContainerEditor({
   api: WorkloadContainerEditorApi;
   // null on the create form.
   container: WorkloadContainer | null;
+  onCreated?: (created: WorkloadContainer) => void;
   onDone: () => void;
   onCancel: () => void;
 }>) {
@@ -132,6 +138,11 @@ export function WorkloadContainerEditor({
   }
   const noServers = servers !== null && serverOptions.length === 0;
   const registryStored = Boolean(container?.registry_auth_set) && !registryCleared;
+  // The agent refuses a pull credential without both parts, so the form does too.
+  const registryPartial =
+    !registryCleared && (registryUser.trim() === '') !== (registryToken === '');
+  const envDups = duplicateNames(env.map((r) => r.name));
+  const secretDups = duplicateSecretNames(secrets);
 
   function request(): WorkloadContainerRequest {
     const envMap: Record<string, string> = {};
@@ -158,7 +169,7 @@ export function WorkloadContainerEditor({
     // agent's pull credential {"username","password"} as one JSON string.
     if (registryCleared) {
       body.registry_auth = '';
-    } else if (registryUser !== '' || registryToken !== '') {
+    } else if (registryUser.trim() !== '' && registryToken !== '') {
       body.registry_auth = JSON.stringify({
         username: registryUser.trim(),
         password: registryToken,
@@ -170,21 +181,34 @@ export function WorkloadContainerEditor({
   async function save() {
     setBusy(true);
     setError('');
+    const { set, clear } = secretChanges(secrets);
+    let definitionSaved = false;
     try {
       let id = savedId;
       if (id) {
+        // Clears first: a name moving from the secrets to the plain env must be
+        // gone before the definition carrying it as a variable is written.
+        if (clear.length > 0) {
+          await api.setWorkloadContainerSecrets(id, {}, clear);
+          setSecrets((rows) => rows.filter((r) => !(r.stored && r.cleared)));
+        }
         await api.updateWorkloadContainer(id, request());
       } else {
-        id = (await api.createWorkloadContainer(request())).id;
+        const created = await api.createWorkloadContainer(request());
+        id = created.id;
         setSavedId(id);
+        onCreated?.(created);
       }
-      const { set, clear } = secretChanges(secrets);
-      if (Object.keys(set).length > 0 || clear.length > 0) {
-        await api.setWorkloadContainerSecrets(id, set, clear);
+      definitionSaved = true;
+      // Sets last: a name moving from the env to the secrets is no plain
+      // variable any more by now.
+      if (Object.keys(set).length > 0) {
+        await api.setWorkloadContainerSecrets(id, set, []);
       }
       onDone();
     } catch (err) {
-      setError(formatPortalError(err, t));
+      const msg = formatPortalError(err, t);
+      setError(definitionSaved ? t.workloadContainerSecretsNotSaved(msg) : msg);
     } finally {
       setBusy(false);
     }
@@ -292,12 +316,18 @@ export function WorkloadContainerEditor({
               type="button"
               size="small"
               color="secondary"
+              aria-label={rowActionLabel(t.workloadContainerEnvRemove, row.name)}
               onClick={() => setEnv((rows) => rows.filter((_, i) => i !== index))}
             >
               {t.workloadContainerEnvRemove}
             </Button>
           </Box>
         ))}
+        {envDups.length > 0 && (
+          <FormHelperText error>
+            {t.workloadContainerDuplicateNames(envDups.join(', '))}
+          </FormHelperText>
+        )}
         <Box>
           <Button
             type="button"
@@ -391,7 +421,13 @@ export function WorkloadContainerEditor({
             />
           </Box>
         )}
-        <FormHelperText sx={{ mt: 0 }}>{t.workloadContainerRegistryAuthHelp}</FormHelperText>
+        {registryPartial ? (
+          <FormHelperText error sx={{ mt: 0 }}>
+            {t.workloadContainerRegistryAuthPartial}
+          </FormHelperText>
+        ) : (
+          <FormHelperText sx={{ mt: 0 }}>{t.workloadContainerRegistryAuthHelp}</FormHelperText>
+        )}
         {container?.registry_auth_set && (
           <Box>
             <Button
@@ -417,7 +453,14 @@ export function WorkloadContainerEditor({
         <Button
           type="button"
           variant="contained"
-          disabled={busy || noServers || serverId === ''}
+          disabled={
+            busy ||
+            noServers ||
+            serverId === '' ||
+            registryPartial ||
+            envDups.length > 0 ||
+            secretDups.length > 0
+          }
           onClick={() => void save()}
         >
           {t.save}

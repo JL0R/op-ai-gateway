@@ -77,6 +77,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'container.cpu_invalid': 'errorContainerCpuInvalid',
   'container.timeout_invalid': 'errorContainerTimeoutInvalid',
   'container.health_path_invalid': 'errorContainerHealthPathInvalid',
+  'container.registry_auth_invalid': 'errorContainerRegistryAuthInvalid',
   'container.action_invalid': 'errorContainerActionInvalid',
   'container.days_invalid': 'errorContainerDaysInvalid',
   'container.not_found': 'errorContainerNotFound',

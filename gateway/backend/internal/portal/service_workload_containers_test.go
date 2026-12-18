@@ -51,6 +51,13 @@ func TestCreateWorkloadContainerValidation(t *testing.T) {
 		{"negative idle", func(r *WorkloadContainerRequest) { r.IdleTimeoutSeconds = -1 }, ErrContainerTimeoutInvalid},
 		{"cpu", func(r *WorkloadContainerRequest) { r.CPUMillis = intPtr(0) }, ErrContainerCPUInvalid},
 		{"health path", func(r *WorkloadContainerRequest) { r.HealthPath = "healthz" }, ErrContainerHealthPathInvalid},
+		{"registry auth not json", func(r *WorkloadContainerRequest) { r.RegistryAuth = strPtr("bot:pat") }, ErrContainerRegistryAuthInvalid},
+		{"registry auth token only", func(r *WorkloadContainerRequest) {
+			r.RegistryAuth = strPtr(`{"username":"","password":"pat"}`)
+		}, ErrContainerRegistryAuthInvalid},
+		{"registry auth user only", func(r *WorkloadContainerRequest) {
+			r.RegistryAuth = strPtr(`{"username":"bot"}`)
+		}, ErrContainerRegistryAuthInvalid},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -211,7 +218,7 @@ func TestWorkloadContainerRegistryAuthKeepClearSet(t *testing.T) {
 		}
 		return d
 	}
-	const cred = "user:pass-123"
+	const cred = `{"username":"user","password":"pass-123"}`
 	if !update(&[]string{cred}[0]).RegistryAuthSet {
 		t.Fatal("set did not stick")
 	}
@@ -416,5 +423,32 @@ func TestWorkloadContainerDTOMergesAgentStatus(t *testing.T) {
 	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}})
 	if dto, err = svc.workloadContainerDTO(ctx, c, nil, false); err != nil || dto.State != "unknown" {
 		t.Fatalf("unreported = %q err=%v", dto.State, err)
+	}
+}
+
+func TestWorkloadContainerRegistryAuthValidation(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+
+	req := validContainerRequest(wl.ID)
+	req.RegistryAuth = strPtr(`{"username":"bot","password":"pat","serveraddress":"ghcr.io"}`)
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
+	if err != nil || !dto.RegistryAuthSet {
+		t.Fatalf("create with credential: %+v %v", dto, err)
+	}
+	partial := validContainerRequest(wl.ID)
+	partial.RegistryAuth = strPtr(`{"username":"bot","password":""}`)
+	if _, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, partial); !errors.Is(err, ErrContainerRegistryAuthInvalid) {
+		t.Fatalf("update with partial credential = %v", err)
+	}
+	if got, err := s.AuthorizeWorkloadContainer(ctx, f.system, dto.ID); err != nil || got.RegistryAuth == "" {
+		t.Fatalf("refused update must keep the credential: %v", err)
+	}
+	clear := validContainerRequest(wl.ID)
+	clear.RegistryAuth = strPtr("")
+	if got, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, clear); err != nil || got.RegistryAuthSet {
+		t.Fatalf("clear: %+v %v", got, err)
 	}
 }

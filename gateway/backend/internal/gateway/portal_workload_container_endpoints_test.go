@@ -61,6 +61,7 @@ func TestPortalWorkloadContainersRoutes(t *testing.T) {
 		containerBody(func(m map[string]any) { m["mode"] = "x" }):                         "container.mode_invalid",
 		containerBody(func(m map[string]any) { m["env"] = map[string]string{"1x": "v"} }): "container.env_invalid",
 		containerBody(func(m map[string]any) { m["server_id"] = "srv_missing" }):          "server.not_found",
+		containerBody(func(m map[string]any) { m["registry_auth"] = `{"password":"p"}` }): "container.registry_auth_invalid",
 	} {
 		if code, ec, _ := do(http.MethodPost, "/api/portal/workload-containers", body); ec != want {
 			t.Fatalf("%s = %d %q, want %s", body, code, ec, want)

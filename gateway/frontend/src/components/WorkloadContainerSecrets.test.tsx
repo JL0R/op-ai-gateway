@@ -8,6 +8,7 @@ import { messages } from '../i18n';
 import {
   WorkloadContainerSecrets,
   initialSecretRows,
+  rowActionLabel,
   secretChanges,
   type SecretRow,
 } from './WorkloadContainerSecrets';
@@ -59,7 +60,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainerSecrets [%s]', (locale) =
     );
     fireEvent.click(
       within(screen.getByTestId('workload-secret-DB_PASSWORD')).getByRole('button', {
-        name: t.workloadContainerSecretClear,
+        name: rowActionLabel(t.workloadContainerSecretClear, 'DB_PASSWORD'),
       }),
     );
     expect(
@@ -84,7 +85,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainerSecrets [%s]', (locale) =
     // Undo restores the stored secret: nothing is cleared any more.
     fireEvent.click(
       within(screen.getByTestId('workload-secret-DB_PASSWORD')).getByRole('button', {
-        name: t.workloadContainerSecretUndoClear,
+        name: rowActionLabel(t.workloadContainerSecretUndoClear, 'DB_PASSWORD'),
       }),
     );
     expect(secretChanges(latest.rows).clear).toEqual([]);
@@ -105,5 +106,37 @@ describe.each(['de', 'en'] as const)('WorkloadContainerSecrets [%s]', (locale) =
     );
     expect(screen.queryByTestId('workload-secret-new-1')).not.toBeInTheDocument();
     expect(secretChanges(latest.rows)).toEqual({ set: {}, clear: [] });
+  });
+
+  it('names the variable in the per-row button labels', () => {
+    renderSecrets(['API_KEY']);
+    expect(
+      screen.getByRole('button', { name: `${t.workloadContainerSecretClear}: API_KEY` }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+    fireEvent.change(
+      within(screen.getByTestId('workload-secret-new-0')).getByLabelText(
+        t.workloadContainerEnvNameLabel,
+      ),
+      { target: { value: 'NEW' } },
+    );
+    expect(
+      screen.getByRole('button', { name: `${t.workloadContainerEnvRemove}: NEW` }),
+    ).toBeInTheDocument();
+  });
+
+  it('flags duplicate secret names instead of collapsing them', () => {
+    renderSecrets(['API_KEY']);
+    for (const name of ['API_KEY', 'OTHER', 'OTHER']) {
+      fireEvent.click(screen.getByRole('button', { name: t.workloadContainerSecretAdd }));
+      const rows = screen.getAllByTestId(/^workload-secret-new-/);
+      fireEvent.change(
+        within(rows[rows.length - 1]).getByLabelText(t.workloadContainerEnvNameLabel),
+        { target: { value: name } },
+      );
+    }
+    expect(
+      screen.getByText(t.workloadContainerDuplicateNames('API_KEY, OTHER')),
+    ).toBeInTheDocument();
   });
 });

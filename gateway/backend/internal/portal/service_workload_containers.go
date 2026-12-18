@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -98,6 +99,21 @@ type WorkloadContainerDTO struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
+// validRegistryAuth reports whether a registry credential is the pull
+// credential the agent accepts: a JSON object with a non-empty username and
+// password (serveraddress optional). The agent refuses every pull with
+// anything else, so the portal refuses to store it.
+func validRegistryAuth(raw string) bool {
+	var a struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if json.Unmarshal([]byte(raw), &a) != nil {
+		return false
+	}
+	return strings.TrimSpace(a.Username) != "" && a.Password != ""
+}
+
 // validateContainerRequest normalizes req in place and checks it. The slug is
 // validated only when checkSlug is set (create).
 func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) error {
@@ -130,6 +146,9 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	}
 	if req.HealthPath != "" && !strings.HasPrefix(req.HealthPath, "/") {
 		return ErrContainerHealthPathInvalid
+	}
+	if req.RegistryAuth != nil && *req.RegistryAuth != "" && !validRegistryAuth(*req.RegistryAuth) {
+		return ErrContainerRegistryAuthInvalid
 	}
 	if req.IdleTimeoutSeconds < 0 || req.StartupTimeoutSeconds < 0 || req.StartupTimeoutSeconds > maxContainerStartupSeconds {
 		return ErrContainerTimeoutInvalid
