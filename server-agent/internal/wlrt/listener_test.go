@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -110,5 +111,98 @@ func TestStartRouterIdempotentRebindAndStop(t *testing.T) {
 	}
 	if err := rt.StartRouter("127.0.0.1", 0, nil); err != nil || rt.routerAddr() != "" {
 		t.Fatalf("port 0 must stop: %v", err)
+	}
+}
+
+// fastRouterRetry shortens the router's bind retry for a test.
+func fastRouterRetry(rt *Runtime) {
+	rt.routerMu.Lock()
+	rt.routerRetryMin, rt.routerRetryMax = 10*time.Millisecond, 20*time.Millisecond
+	rt.routerMu.Unlock()
+}
+
+func TestStartRouterRetriesAFailedBindWithoutANewDocument(t *testing.T) {
+	rt := New(Options{GOOS: "linux"})
+	defer rt.Close()
+	fastRouterRetry(rt)
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := busy.Addr().(*net.TCPAddr).Port
+	if err := rt.StartRouter("127.0.0.1", port, nil); err == nil {
+		t.Fatal("bind on a busy port succeeded")
+	}
+	if rt.routerAddr() != "" {
+		t.Fatal("listening after a failed bind")
+	}
+	time.Sleep(50 * time.Millisecond) // a few retries against the busy port
+	if rt.routerAddr() != "" {
+		t.Fatal("listening while the port is still busy")
+	}
+	_ = busy.Close()
+	waitFor(t, func() bool { return rt.routerAddr() != "" }, "the retried bind")
+	// Port 0 ends the wish: no retry rebinds after it.
+	if err := rt.StartRouter("127.0.0.1", 0, nil); err != nil || rt.routerAddr() != "" {
+		t.Fatalf("port 0 must stop: %v", err)
+	}
+}
+
+func TestStartRouterRetryStopsWhenThePortIsWithdrawn(t *testing.T) {
+	rt := New(Options{GOOS: "linux"})
+	defer rt.Close()
+	fastRouterRetry(rt)
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := busy.Addr().(*net.TCPAddr).Port
+	_ = rt.StartRouter("127.0.0.1", port, nil)
+	if err := rt.StartRouter("127.0.0.1", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = busy.Close()
+	time.Sleep(60 * time.Millisecond)
+	if rt.routerAddr() != "" {
+		t.Fatal("a withdrawn port was bound by a stale retry")
+	}
+}
+
+func TestDeadRouterServeIsClearedAndRebound(t *testing.T) {
+	rt := New(Options{GOOS: "linux"})
+	defer rt.Close()
+	fastRouterRetry(rt)
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	if err := rt.StartRouter("127.0.0.1", port, nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.routerMu.Lock()
+	dead := rt.router
+	rt.routerMu.Unlock()
+	_ = dead.ln.Close() // Serve returns an error other than ErrServerClosed
+	waitFor(t, func() bool {
+		rt.routerMu.Lock()
+		defer rt.routerMu.Unlock()
+		return rt.router != nil && rt.router != dead
+	}, "the rebind after Serve died")
+	// The same document again keeps the new listener (idempotent).
+	rt.routerMu.Lock()
+	cur := rt.router
+	rt.routerMu.Unlock()
+	if err := rt.StartRouter("127.0.0.1", port, nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.routerMu.Lock()
+	same := rt.router == cur
+	rt.routerMu.Unlock()
+	if !same {
+		t.Fatal("same host and port must keep the running listener")
+	}
+	if c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second); err != nil {
+		t.Fatalf("rebound router not reachable: %v", err)
+	} else {
+		_ = c.Close()
 	}
 }

@@ -74,7 +74,8 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string) *wlrt.
 const workloadRouterLeafRecheck = time.Minute
 
 // workloadRouterApplier applies each workload document to the runtime and then
-// (re)binds the router to the document's effective port (0 = do not listen).
+// (re)binds the router to the document's effective port (0 = do not listen;
+// a failed bind is retried by the runtime without waiting for a new document).
 // The bind host is operator-controlled (workload_router_bind, else the leaf's
 // mesh identity), never gateway-supplied.
 //
@@ -88,8 +89,9 @@ type workloadRouterApplier struct {
 
 func (a *workloadRouterApplier) Apply(doc wlrt.Document) {
 	a.Runtime.Apply(doc)
+	// A failed bind is logged and retried with backoff by the runtime itself.
 	if err := a.StartRouter(a.host, doc.RouterPort, a.getCert); err != nil {
-		slog.Warn("workload router failed to start; the next document retries", "error", err.Error())
+		slog.Debug("workload router bind failed; the runtime retries it", "error", err.Error())
 	}
 }
 

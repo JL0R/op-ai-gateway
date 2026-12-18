@@ -193,6 +193,15 @@ type Runtime struct {
 	upgraded     connSet // hijacked router connections
 	// routerHandler replaces the router handler in tests.
 	routerHandler http.Handler
+	// The router's wanted binding and its bind retry (listener.go); guarded
+	// by routerMu.
+	routerWant     routerWant
+	routerRetry    *time.Timer
+	routerRetryGen uint64
+	routerBackoff  time.Duration
+	routerWarnedAt time.Time
+	routerRetryMin time.Duration
+	routerRetryMax time.Duration
 
 	// Owner-only state below.
 	ctrs      map[string]*ctr
@@ -245,6 +254,9 @@ func New(o Options) *Runtime {
 		timers: map[*tref]struct{}{},
 		pulled: map[string]bool{},
 		logs:   newLogHub(o.Now),
+
+		routerRetryMin: routerRetryMinDelay,
+		routerRetryMax: routerRetryMaxDelay,
 	}
 	go r.run()
 	return r
