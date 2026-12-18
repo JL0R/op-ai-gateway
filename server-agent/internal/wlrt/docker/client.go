@@ -232,6 +232,12 @@ func NegotiateAPIVersion(engineMax, engineMin string) (string, error) {
 // apiVersion returns the negotiated version, negotiating on first use. Only
 // a success is cached: a refusal or a failure is negotiated again on the
 // next call, so an engine upgraded in place is picked up.
+//
+// c.mu is held across the negotiation's two requests on purpose: concurrent
+// first calls wait for one negotiation instead of each sending their own,
+// and the wait is bounded by apiTimeout (negotiate's own deadline) or the
+// caller's ctx, whichever ends first. Once a version is cached the lock is
+// held only for the read.
 func (c *Client) apiVersion(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -303,8 +309,44 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr 
 	resp, err := c.send(ctx, method, "/v"+v+path, q, hdr, body)
 	if r := ReasonOf(err); r == ReasonUnreachable || r == ReasonNoAccess {
 		c.forgetVersion()
+		return nil, err
 	}
-	return resp, err
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		return resp, err
+	}
+	refused, resp := versionRefused(resp)
+	if !refused {
+		return resp, nil
+	}
+	// The daemon refused the version itself: it changed under a kept-alive
+	// or quietly redialled connection. Negotiate again; an engine that no
+	// longer overlaps fails this very call with docker_api_unsupported.
+	_ = resp.Body.Close()
+	c.forgetVersion()
+	nv, err := c.apiVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if nv == v {
+		// The engine claims to accept the version it just refused.
+		return nil, fail(ReasonDaemonError)
+	}
+	return c.send(ctx, method, "/v"+nv+path, q, hdr, body)
+}
+
+// versionRefused reports whether a 400 answer refuses the client's API
+// version (dockerd: "client version 1.41 is too old. Minimum supported API
+// version is …", or "… is too new"). It peeks at most errPeekBytes and
+// returns a response whose body still reads in full, so the caller's status
+// mapping sees the same bytes. Only that text triggers a re-negotiation: a
+// plain 400 (a bad create config) keeps the negotiated version.
+func versionRefused(resp *http.Response) (bool, *http.Response) {
+	peek, _ := io.ReadAll(io.LimitReader(resp.Body, errPeekBytes))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(peek), resp.Body), resp.Body}
+	return strings.Contains(strings.ToLower(string(peek)), "client version"), resp
 }
 
 // send sends one request to path as it is (no version prefix).

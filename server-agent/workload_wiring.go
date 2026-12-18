@@ -94,6 +94,8 @@ type workloadRouterApplier struct {
 	// configured, else 0.
 	storagePort int
 	now         func() time.Time
+	// startRouter is Runtime.StartRouter; a test may observe the calls.
+	startRouter func(host string, port int, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) error
 
 	mu                sync.Mutex
 	collisionWarnedAt time.Time
@@ -106,7 +108,11 @@ const workloadRouterCollisionWarnEvery = 10 * time.Minute
 func (a *workloadRouterApplier) Apply(doc wlrt.Document) {
 	a.Runtime.Apply(doc)
 	// A failed bind is logged and retried with backoff by the runtime itself.
-	if err := a.StartRouter(a.host, a.routerPort(doc.RouterPort), a.getCert); err != nil {
+	start := a.startRouter
+	if start == nil {
+		start = a.StartRouter
+	}
+	if err := start(a.host, a.routerPort(doc.RouterPort), a.getCert); err != nil {
 		slog.Debug("workload router bind failed; the runtime retries it", "error", err.Error())
 	}
 }

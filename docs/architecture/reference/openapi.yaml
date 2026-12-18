@@ -4304,6 +4304,32 @@ paths:
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/servers/{id}/applications:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: List a server's applications (inference backends)
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [portal]
+      summary: Create an application on a server
+      description: >
+        The body and the validation codes are in api-surface.md. A port or a
+        non-zero proxy_listen_port equal to the server's workload router port
+        while that port is in use (workload role, docker enabled) is 409
+        application.port_workload_router, the same refusal as on PATCH
+        /api/portal/applications/{id} for a changed port.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/applications/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -4328,8 +4354,9 @@ paths:
         api-surface.md, Decision endpoint modes. A changed port or a changed
         non-zero proxy_listen_port equal to the server's workload router port
         while that port is in use (workload role, docker enabled) is 409
-        application.port_workload_router; the create answers the same for
-        either port.
+        application.port_workload_router; the create (POST
+        /api/portal/servers/{id}/applications) answers the same for either
+        port.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

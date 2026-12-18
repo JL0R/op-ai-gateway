@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,6 +51,7 @@ type versionedEngine struct {
 	minAPIVersion string
 	versionStatus int    // non-zero: /version answers this status
 	pingHeader    string // /_ping's API-Version header ("" = none)
+	plain400      bool   // versioned calls answer a 400 that is not about the version
 	versionCalls  atomic.Int32
 	pingCalls     atomic.Int32
 	paths         []string
@@ -74,8 +76,27 @@ func (e *versionedEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "OK")
 	default:
 		e.paths = append(e.paths, r.URL.Path)
+		if e.plain400 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"invalid reference format"}`)
+			return
+		}
+		if tooOld(r.URL.Path, e.minAPIVersion) {
+			// What dockerd answers a client below its minimum.
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"message":"client version 1.41 is too old. Minimum supported API version is %s, please upgrade your client to a newer version"}`, e.minAPIVersion)
+			return
+		}
 		_, _ = io.WriteString(w, `{"Id":"a","State":{"Status":"running","Running":true}}`)
 	}
+}
+
+// tooOld reports whether the /v<x.y>/ prefix of path is below minimum.
+func tooOld(path, minimum string) bool {
+	v, _, _ := strings.Cut(strings.TrimPrefix(path, "/v"), "/")
+	pMajor, pMinor, ok1 := parseAPIVersion(v)
+	mMajor, mMinor, ok2 := parseAPIVersion(minimum)
+	return ok1 && ok2 && compareAPIVersions(pMajor, pMinor, mMajor, mMinor) < 0
 }
 
 func (e *versionedEngine) set(apiVersion, minAPIVersion string) {
@@ -219,5 +240,90 @@ func TestClientRenegotiatesAfterAConnectionFailure(t *testing.T) {
 	}
 	if n := e.versionCalls.Load(); n != 2 {
 		t.Fatalf("/version calls = %d, want 2", n)
+	}
+}
+
+// A daemon that raised its minimum without the client seeing a connection
+// failure (an in-place change, or a restart the transport redials quietly)
+// answers 400 "client version ... is too old": the client re-negotiates at
+// once and refuses that same call with docker_api_unsupported.
+func TestClientRenegotiatesOnAClientVersionRefusal(t *testing.T) {
+	c, e := newVersionedEngine(t, "1.47", "1.24")
+	if _, err := c.Inspect(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	e.set("1.50", "1.44")
+	for i := range 2 {
+		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
+			t.Fatalf("call %d: err = %v, want %s", i, err, ReasonAPIVersionUnsupported)
+		}
+	}
+	if err := c.Start(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
+		t.Fatalf("start: err = %v", err)
+	}
+	if n := e.versionCalls.Load(); n < 2 {
+		t.Fatalf("/version calls = %d, want re-negotiation", n)
+	}
+	// Accepting 1.41 again: the next call negotiates and succeeds.
+	e.set("1.47", "1.24")
+	if _, err := c.Inspect(t.Context(), "a"); err != nil {
+		t.Fatalf("after the engine accepted 1.41 again: %v", err)
+	}
+}
+
+// The review's reproduction: the daemon restarts with a higher minimum and
+// no call in between, so the transport redials without an error.
+func TestClientRenegotiatesAfterAQuietDaemonRestart(t *testing.T) {
+	dir, err := os.MkdirTemp("", "wl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := dir + "/d.sock"
+	e := &versionedEngine{apiVersion: "1.47", minAPIVersion: "1.24"}
+	start := func() *http.Server {
+		_ = os.Remove(sock)
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: e, ReadHeaderTimeout: time.Second}
+		go func() { _ = srv.Serve(ln) }()
+		return srv
+	}
+	srv := start()
+	c := New(sock, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	})
+	if _, err := c.Inspect(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Close()
+	e.set("1.50", "1.44")
+	srv = start()
+	t.Cleanup(func() { _ = srv.Close() })
+	for i := range 3 {
+		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonAPIVersionUnsupported {
+			t.Fatalf("call %d after the restart: err = %v, want %s", i, err, ReasonAPIVersionUnsupported)
+		}
+	}
+	if n := e.versionCalls.Load(); n < 2 {
+		t.Fatalf("/version calls = %d, want re-negotiation", n)
+	}
+}
+
+// A 400 that is not about the version (a bad request) stays docker_error and
+// does not re-negotiate.
+func TestClientPlainBadRequestKeepsTheVersion(t *testing.T) {
+	c, e := newVersionedEngine(t, "1.47", "1.24")
+	e.plain400 = true
+	for range 3 {
+		if _, err := c.Inspect(t.Context(), "a"); ReasonOf(err) != ReasonDaemonError {
+			t.Fatalf("err = %v, want %s", err, ReasonDaemonError)
+		}
+	}
+	if n := e.versionCalls.Load(); n != 1 {
+		t.Fatalf("/version calls = %d, want 1", n)
 	}
 }
