@@ -242,6 +242,7 @@ var (
 	ErrContainerHealthPathInvalid       = errors.New("container.health_path_invalid")
 	ErrContainerActionInvalid           = errors.New("container.action_invalid")
 	ErrContainerNotFound                = errors.New("container.not_found")
+	ErrContainerDaysInvalid             = errors.New("container.days_invalid")
 
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting

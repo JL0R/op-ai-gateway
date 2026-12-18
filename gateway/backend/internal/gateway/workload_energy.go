@@ -369,6 +369,26 @@ func (a *workloadCPUAccumulator) pendingSpan(serverID string) (oldest, newest ti
 	return oldest, newest, n
 }
 
+// active reports whether serverID has container activity that can still
+// produce or change a bucket: a container with a counter reading (its next
+// reading attributes CPU time back to the previous one, up to
+// workloadCPUMaxGap ago) or an open bucket not written yet. Without either,
+// no bucket of a past minute can appear for the server: a new series starts
+// with no delta.
+func (a *workloadCPUAccumulator) active(serverID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if st := a.servers[serverID]; st != nil && len(st.containers) > 0 {
+		return true
+	}
+	for key := range a.pending {
+		if key.serverID == serverID {
+			return true
+		}
+	}
+	return false
+}
+
 // warnDue reports whether serverID's write-failure warning is due at now (at
 // most once per workloadWriteWarnEvery), and records it when it is.
 func (a *workloadCPUAccumulator) warnDue(serverID string, now time.Time) bool {

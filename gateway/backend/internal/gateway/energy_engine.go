@@ -542,3 +542,99 @@ func cleanNonNeg(v float64) float64 {
 	}
 	return v
 }
+
+// containerBucketPriced reports whether a container bucket carries a price
+// the AI side subtracts: measured or estimated. A bucket stamped unpriced, or
+// not priced yet, subtracts nothing.
+func containerBucketPriced(b routing.WorkloadEnergyBucket) bool {
+	return b.EnergySource == routing.WorkloadEnergyMeasured || b.EnergySource == routing.WorkloadEnergyEstimated
+}
+
+// containerWattsByMinute is the containers' average raw power (before the
+// PUE) per UTC minute (keyed by the minute's Unix seconds), from the priced
+// buckets: EnergyWh × 60 / pue, summed over the minute's containers. nil when
+// no bucket is priced.
+func containerWattsByMinute(buckets []routing.WorkloadEnergyBucket, pue float64) map[int64]float64 {
+	if !(pue > 0) || math.IsInf(pue, 0) {
+		pue = 1
+	}
+	var out map[int64]float64
+	for _, b := range buckets {
+		if !containerBucketPriced(b) {
+			continue
+		}
+		w := cleanNonNeg(b.EnergyWh * 60 / pue)
+		if w == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[int64]float64{}
+		}
+		out[b.BucketStart.Truncate(time.Minute).Unix()] += w
+	}
+	return out
+}
+
+// subtractContainerPower lowers each sample's power by the containers'
+// average raw watts in that sample's UTC minute (containerWattsByMinute, with
+// pue the effective PUE the buckets were priced with), so the AI engine
+// attributes only what the containers did not use: SystemPowerW when the
+// sample has a reading (the measured whole-server source, serverPowerW) and
+// CPUPowerW, each floored at 0. GPU readings are left as they are: a
+// container's share is CPU time. The lowered samples are copies with their
+// own pointers; the input is never modified. Without a priced bucket the input
+// is returned as it is (identity).
+func subtractContainerPower(samples []routing.TelemetrySample, buckets []routing.WorkloadEnergyBucket, pue float64) []routing.TelemetrySample {
+	watts := containerWattsByMinute(buckets, pue)
+	if len(watts) == 0 {
+		return samples
+	}
+	out := make([]routing.TelemetrySample, len(samples))
+	for i, smp := range samples {
+		out[i] = smp
+		w := watts[smp.ReportedAt.Truncate(time.Minute).Unix()]
+		if w == 0 {
+			continue
+		}
+		if smp.SystemPowerW != nil {
+			if v := *smp.SystemPowerW; v > 0 && !math.IsInf(v, 0) {
+				lowered := math.Max(0, v-w)
+				out[i].SystemPowerW = &lowered
+			}
+		}
+		if smp.CPUPowerW != nil {
+			lowered := math.Max(0, sanitizeWatts(*smp.CPUPowerW)-w)
+			out[i].CPUPowerW = &lowered
+		}
+	}
+	return out
+}
+
+// subtractContainerEstimate is Tier 2's form of subtractContainerPower: it
+// lowers a server's configured EstimatedWatts by the containers' estimated
+// share of it, time-weighted over the event's window [start, end). In each
+// UTC minute the containers draw the sum of their priced buckets' shares
+// (workloadEnergyShare, at most the whole server) times estimatedW -- what an
+// estimated bucket is priced from, before the PUE. The result is floored at
+// 0. Without a priced bucket overlapping the window, or with no real window,
+// estimatedW is returned as it is (identity).
+func subtractContainerEstimate(estimatedW float64, buckets []routing.WorkloadEnergyBucket, start, end time.Time) float64 {
+	if !(estimatedW > 0) || math.IsInf(estimatedW, 0) || !end.After(start) {
+		return estimatedW
+	}
+	shares := map[int64]float64{}
+	for _, b := range buckets {
+		if containerBucketPriced(b) {
+			shares[b.BucketStart.Truncate(time.Minute).Unix()] += workloadEnergyShare(b)
+		}
+	}
+	var wattSeconds float64
+	for minute, share := range shares {
+		from := time.Unix(minute, 0)
+		wattSeconds += math.Min(1, share) * estimatedW * overlapSeconds(from, from.Add(time.Minute), start, end)
+	}
+	if wattSeconds == 0 {
+		return estimatedW
+	}
+	return math.Max(0, estimatedW-wattSeconds/end.Sub(start).Seconds())
+}

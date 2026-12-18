@@ -10,6 +10,7 @@ import (
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,6 +35,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerTimeoutInvalid, status: http.StatusBadRequest, code: "container.timeout_invalid", msg: "timeouts must not be negative and the startup timeout is at most 3600 seconds"},
 	{err: portal.ErrContainerHealthPathInvalid, status: http.StatusBadRequest, code: "container.health_path_invalid", msg: "the health path must start with a slash"},
 	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
+	{err: portal.ErrContainerDaysInvalid, status: http.StatusBadRequest, code: "container.days_invalid", msg: "days must be a whole number between 1 and 90"},
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 }
@@ -89,8 +91,9 @@ func (s *Server) handlePortalWorkloadContainers(w http.ResponseWriter, r *http.R
 }
 
 // handlePortalWorkloadContainerItem backs /api/portal/workload-containers/{id}
-// (GET, PUT, DELETE), .../secrets (PUT), .../resource-groups (PUT) and .../start|stop|reset (POST). The
-// module guard answers before any lookup.
+// (GET, PUT, DELETE), .../secrets (PUT), .../resource-groups (PUT), .../logs
+// and .../energy (GET) and .../start|stop|reset (POST). The module guard
+// answers before any lookup.
 func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok || !s.requireWorkloadModule(w, r) {
@@ -142,6 +145,8 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusOK, dto)
 	case "logs":
 		s.handleWorkloadContainerLogs(w, r, token, id)
+	case "energy":
+		s.handleWorkloadContainerEnergy(w, r, token, id)
 	case "start", "stop", "reset":
 		if !requireMethod(w, r, http.MethodPost) {
 			return
@@ -155,6 +160,33 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleWorkloadContainerEnergy backs GET
+// /api/portal/workload-containers/{id}/energy?days=N: the container's energy
+// per UTC day over the last N days (1..90, default 30) and its rolling 24 h
+// and 30 d sums (portal.WorkloadContainerEnergyDTO). A days value that is not
+// a whole number in range is 400 container.days_invalid; the container right
+// gates the read like every other container endpoint (404 without it).
+func (s *Server) handleWorkloadContainerEnergy(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	days := portal.DefaultContainerEnergyDays
+	if q := r.URL.Query(); q.Has("days") {
+		n, err := strconv.Atoi(q.Get("days"))
+		if err != nil {
+			writeWorkloadContainerError(w, portal.ErrContainerDaysInvalid)
+			return
+		}
+		days = n
+	}
+	dto, err := s.Portal.WorkloadContainerEnergy(r.Context(), token, id, days)
+	if err != nil {
+		writeWorkloadContainerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
 }
 
 // workloadLogStatusEventDTO is the SSE `status` payload: streaming,

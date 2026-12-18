@@ -4217,6 +4217,18 @@ func (_d *APIWithTracing) VoiceRunHistory(ctx context.Context, t1 auth.Token, s1
 	return _d.API.VoiceRunHistory(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.Token, s1 string, i1 int) (w1 WorkloadContainerEnergyDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadContainerEnergy")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
+}
+
 func (_d *APIWithTracing) WorkloadModuleEnabled(ctx context.Context) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadModuleEnabled")
 	defer span.End()

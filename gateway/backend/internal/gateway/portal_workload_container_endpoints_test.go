@@ -4,12 +4,15 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"testing"
+	"time"
 )
 
 const endpointContainerImage = "registry.example.test/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -244,5 +247,77 @@ func TestPortalWorkloadContainerResourceGroupRoutes(t *testing.T) {
 	setWorkloadSwitch(t, env.settings, false)
 	if code, ec, _ := do(env.owner, http.MethodPut, rpath+"/containers", `{"container_ids":[]}`); code != http.StatusConflict || ec != "workload.module_disabled" {
 		t.Fatalf("module off = %d %q", code, ec)
+	}
+}
+
+// TestContainerEnergyAPI pins GET /api/portal/workload-containers/{id}/energy:
+// the container right (404 container.not_found for a stranger and an unknown
+// id), days in 1..90 (default 30, anything else 400 container.days_invalid),
+// the sums over this container's buckets and the cost from the server price.
+func TestContainerEnergyAPI(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	ctx := context.Background()
+	rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/workload-containers", containerBody(nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d %s", rec.Code, rec.Body.String())
+	}
+	var c portal.WorkloadContainerDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for i, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(-3 * time.Hour), now.Add(-10 * 24 * time.Hour)} {
+		start := at.Truncate(time.Minute)
+		if err := env.srv.Routes.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{ContainerID: c.ID, ServerID: "srv_wl", BucketStart: start, CPUSeconds: 1, HostBusySeconds: 2}); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.srv.Routes.PriceWorkloadEnergyBucket(ctx, c.ID, start, float64(i+1), 0, routing.WorkloadEnergyMeasured); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.srv.Routes.UpdateServerEnergyConfig(ctx, "srv_wl", 0, 0, 0.4, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/portal/workload-containers/" + c.ID + "/energy"
+
+	rec = doJSON(t, env.srv, env.owner, http.MethodGet, path, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("energy = %d %s", rec.Code, rec.Body.String())
+	}
+	var dto portal.WorkloadContainerEnergyDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.Last24hWh != 3 || dto.Last30dWh != 6 || math.Abs(dto.Last30dCostEUR-6.0/1000*0.4) > 1e-12 || len(dto.Days) == 0 {
+		t.Fatalf("energy = %+v", dto)
+	}
+	for _, key := range []string{`"days"`, `"date"`, `"energy_wh"`, `"energy_marginal_wh"`, `"cost_eur"`, `"source"`, `"last_24h_wh"`, `"last_30d_wh"`, `"last_24h_cost_eur"`, `"last_30d_cost_eur"`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Fatalf("body lacks %s: %s", key, rec.Body.String())
+		}
+	}
+	rec = doJSON(t, env.srv, env.owner, http.MethodGet, path+"?days=1", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &dto); rec.Code != http.StatusOK || err != nil || len(dto.Days) > 1 {
+		t.Fatalf("days=1 = %d %s", rec.Code, rec.Body.String())
+	}
+
+	for _, q := range []string{"?days=0", "?days=91", "?days=abc", "?days=1.5", "?days="} {
+		rec := doJSON(t, env.srv, env.owner, http.MethodGet, path+q, "")
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "container.days_invalid" {
+			t.Fatalf("%s = %d %s", q, rec.Code, rec.Body.String())
+		}
+	}
+	for _, p := range []string{"/api/portal/workload-containers/missing/energy"} {
+		rec := doJSON(t, env.srv, env.owner, http.MethodGet, p, "")
+		if rec.Code != http.StatusNotFound || errorCode(t, rec) != "container.not_found" {
+			t.Fatalf("unknown = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec = doJSON(t, env.srv, env.stranger, http.MethodGet, path, "")
+	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "container.not_found" {
+		t.Fatalf("stranger = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPost, path, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST energy = %d", rec.Code)
 	}
 }

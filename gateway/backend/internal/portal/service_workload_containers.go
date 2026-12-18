@@ -537,3 +537,84 @@ func (s *Service) SetWorkloadContainerAdminState(ctx context.Context, principal 
 	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
 }
+
+// Bounds of the container energy read's days parameter.
+const (
+	DefaultContainerEnergyDays = 30
+	maxContainerEnergyDays     = 90
+)
+
+// WorkloadContainerEnergyDayDTO is one UTC day of a container's energy.
+// Source is the weakest of the day's buckets: measured, then estimated, then
+// unpriced (a bucket not priced yet counts as unpriced).
+type WorkloadContainerEnergyDayDTO struct {
+	Date             string  `json:"date"` // UTC, YYYY-MM-DD
+	EnergyWh         float64 `json:"energy_wh"`
+	EnergyMarginalWh float64 `json:"energy_marginal_wh"`
+	CostEUR          float64 `json:"cost_eur"`
+	Source           string  `json:"source"`
+}
+
+// WorkloadContainerEnergyDTO is a container's energy history
+// (GET /api/portal/workload-containers/{id}/energy?days=N). Days lists the
+// last N UTC days, today included, oldest first, and only the days that have
+// buckets (a day without container activity is absent, not zero).
+// Last24hWh sums the buckets of the rolling [now−24h, now), Last30dWh those of
+// [now−30d, now), whatever N is. Costs are Wh / 1000 × the price of the
+// container's current server (its PricePerKwh, else the system default, else
+// 0), read at request time.
+type WorkloadContainerEnergyDTO struct {
+	Days           []WorkloadContainerEnergyDayDTO `json:"days"`
+	Last24hWh      float64                         `json:"last_24h_wh"`
+	Last30dWh      float64                         `json:"last_30d_wh"`
+	Last24hCostEUR float64                         `json:"last_24h_cost_eur"`
+	Last30dCostEUR float64                         `json:"last_30d_cost_eur"`
+}
+
+// WorkloadContainerEnergy reads a container's energy for the caller who may
+// manage it (every refusal is ErrContainerNotFound, like the other container
+// reads). days must be in 1..90, else ErrContainerDaysInvalid.
+func (s *Service) WorkloadContainerEnergy(ctx context.Context, principal auth.Token, id string, days int) (WorkloadContainerEnergyDTO, error) {
+	if days < 1 || days > maxContainerEnergyDays {
+		return WorkloadContainerEnergyDTO{}, ErrContainerDaysInvalid
+	}
+	c, err := s.AuthorizeWorkloadContainer(ctx, principal, id)
+	if err != nil {
+		return WorkloadContainerEnergyDTO{}, err
+	}
+	now := s.clock().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	daily, err := s.routes.WorkloadEnergyDaily(ctx, c.ID, today.AddDate(0, 0, -(days-1)), now)
+	if err != nil {
+		return WorkloadContainerEnergyDTO{}, err
+	}
+	last24h, err := s.routes.WorkloadEnergyDaily(ctx, c.ID, now.Add(-24*time.Hour), now)
+	if err != nil {
+		return WorkloadContainerEnergyDTO{}, err
+	}
+	last30d, err := s.routes.WorkloadEnergyDaily(ctx, c.ID, now.AddDate(0, 0, -30), now)
+	if err != nil {
+		return WorkloadContainerEnergyDTO{}, err
+	}
+	price := s.resolveUsagePrice(ctx, c.ServerID, s.systemDefaultPricePerKwh(ctx))
+	cost := func(wh float64) float64 { return wh / 1000 * price }
+	out := WorkloadContainerEnergyDTO{Days: make([]WorkloadContainerEnergyDayDTO, 0, len(daily))}
+	for _, d := range daily {
+		source := d.EnergySource
+		if source == "" {
+			source = routing.WorkloadEnergyUnpriced
+		}
+		out.Days = append(out.Days, WorkloadContainerEnergyDayDTO{
+			Date: d.BucketStart.UTC().Format(time.DateOnly), EnergyWh: d.EnergyWh, EnergyMarginalWh: d.EnergyMarginalWh,
+			CostEUR: cost(d.EnergyWh), Source: source,
+		})
+	}
+	for _, d := range last24h {
+		out.Last24hWh += d.EnergyWh
+	}
+	for _, d := range last30d {
+		out.Last30dWh += d.EnergyWh
+	}
+	out.Last24hCostEUR, out.Last30dCostEUR = cost(out.Last24hWh), cost(out.Last30dWh)
+	return out, nil
+}
