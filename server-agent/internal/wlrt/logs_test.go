@@ -4,6 +4,7 @@
 package wlrt
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -373,14 +374,14 @@ func TestLogCapsEmitDroppedEvent(t *testing.T) {
 	hub.drain() // empty scrollback
 	line := []byte(strings.Repeat("x", 4<<10) + "\n")
 	for range 20 { // 80 KiB: over the 64 KiB live queue
-		hub.write("a", streamStdout, line, nil)
+		hub.write("a", streamStdout, line, &streamMask{})
 	}
 	live := hub.drain()
 	if len(live) != 1 || live[0].Scrollback || live[0].Entries[0].Event != eventDropped {
 		t.Fatalf("live drain = %+v, want a dropped event first", live)
 	}
 	for range 100 { // 400 KiB: over the 256 KiB ring
-		hub.write("a", streamStdout, line, nil)
+		hub.write("a", streamStdout, line, &streamMask{})
 	}
 	hub.drain()
 	hub.setWatch([]string{"a"}, map[string]uint64{"a": 2})
@@ -487,4 +488,26 @@ func TestLogsRestartEventOrder(t *testing.T) {
 		}
 		return strings.Join(order, ",") == "started,text,stopped,started"
 	})
+}
+
+// A follower started while the container's log did not exist has no mask and
+// fails closed: it records nothing, even once the log is re-added.
+func TestLogFollowerWithoutMaskFailsClosed(t *testing.T) {
+	fd := newFakeDocker()
+	fd.logStream = io.NopCloser(strings.NewReader(string(muxFrame(1, "leak s3cr3t-value\n"))))
+	hub := newLogHub(time.Now)
+	sm := hub.newStreamMask("x")
+	if sm != nil {
+		t.Fatal("mask found for an unknown container")
+	}
+	hub.configure("x", map[string]string{"TOKEN": "s3cr3t-value"}, "") // re-added within the grace
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	hub.follow(ctx, fd, "x", "d1", time.Now, sm)
+	hub.setWatch([]string{"x"}, map[string]uint64{"x": 1})
+	for _, b := range hub.drain() {
+		if len(b.Entries) != 0 {
+			t.Fatalf("unmasked follower recorded %+v", b.Entries)
+		}
+	}
 }

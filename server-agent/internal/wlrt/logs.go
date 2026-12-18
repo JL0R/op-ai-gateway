@@ -255,6 +255,9 @@ func (h *logHub) write(id, stream string, b []byte, sm *streamMask) {
 	if l == nil {
 		return
 	}
+	if sm == nil {
+		return // no mask known: fail closed, record nothing
+	}
 	h.recordLocked(id, l, stream, sm.mask(stream, b, false))
 }
 
@@ -272,16 +275,14 @@ func (h *logHub) flush(id, stream string, sm *streamMask) {
 
 // streamMask is one follower's masking state: the masker that was current
 // when the follower started and the bytes it holds back per stream. A nil
-// streamMask masks nothing.
+// streamMask (no container log existed when the follower started) fails
+// closed: its output is dropped, never recorded unmasked.
 type streamMask struct {
 	m     *secretMasker
 	carry [2]maskCarry // stdout, stderr
 }
 
 func (sm *streamMask) mask(stream string, b []byte, final bool) string {
-	if sm == nil {
-		return string(b)
-	}
 	return sm.m.mask(&sm.carry[streamIdx(stream)], b, final)
 }
 
@@ -638,6 +639,7 @@ func (r *Runtime) followLogs(c *ctr) {
 	prev := c.prevTail
 	c.prevTail = nil
 	if c.dockerID == "" || r.o.Docker == nil {
+		r.logs.event(c.id, eventStarted, nil)
 		return
 	}
 	sm := r.logs.newStreamMask(c.id)
