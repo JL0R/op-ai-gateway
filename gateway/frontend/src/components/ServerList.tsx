@@ -513,6 +513,8 @@ export function ServerList({
     | 'listStorageServers'
     | 'listWorkloadServers'
     | 'setWorkloadKinds'
+    | 'setServerWorkloadRouterPort'
+    | 'rotateServerWorkloadRouterToken'
     | 'servers'
     | 'setServerAdminGroups'
     | 'setServerRoles'

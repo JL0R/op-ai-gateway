@@ -2,7 +2,17 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Alert, Box, Button, Checkbox, Chip, FormControlLabel, Typography } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  Chip,
+  Divider,
+  FormControlLabel,
+  FormHelperText,
+  Typography,
+} from '@mui/material';
 import type {
   PortalServer,
   WorkloadKind,
@@ -12,6 +22,8 @@ import type {
   WorkloadReason,
 } from '../api';
 import type { BadgeStatus, PortalApi, Translation } from './shared/types';
+import { ConfirmDialog } from './shared/ConfirmDialog';
+import { Field } from './shared/Field';
 import { formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
 import { SelectField } from './shared/SelectField';
@@ -25,6 +37,13 @@ const ALLOW_SETTING: Record<WorkloadKindName, string> = {
   docker: 'workload_allow_docker',
   vm: 'workload_allow_qemu',
 };
+
+// The agent's container router port: 0 (the default port) or an unprivileged
+// port; the backend also refuses one another port of the server uses.
+function routerPortValid(value: string): boolean {
+  const n = Number(value);
+  return value.trim() !== '' && Number.isInteger(n) && (n === 0 || (n >= 1024 && n <= 65535));
+}
 
 function kindLabel(t: Translation, kind: WorkloadKindName): string {
   switch (kind) {
@@ -114,9 +133,111 @@ function rowHint(t: Translation, kind: WorkloadKindName, row: WorkloadKind): str
   }
 }
 
+// The container router of a server with Docker enabled: its port (own save
+// button) and the rotation of the gateway-to-agent router token.
+function WorkloadRouterSettings({
+  t,
+  api,
+  server,
+  onSaved,
+}: Readonly<{
+  t: Translation;
+  api: Pick<PortalApi, 'setServerWorkloadRouterPort' | 'rotateServerWorkloadRouterToken'>;
+  server: PortalServer;
+  onSaved: (updated: PortalServer) => void;
+}>) {
+  const { showSuccess } = useToast();
+  const stored = server.workload?.router_port;
+  const [port, setPort] = useState(stored === undefined ? '0' : String(stored));
+  useEffect(() => {
+    setPort(stored === undefined ? '0' : String(stored));
+  }, [stored]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const valid = routerPortValid(port);
+
+  async function savePort() {
+    setBusy(true);
+    setError('');
+    try {
+      onSaved(await api.setServerWorkloadRouterPort(server.id, Number(port)));
+      showSuccess(t.workloadRouterPortSaved);
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rotate() {
+    setConfirmRotate(false);
+    setBusy(true);
+    setError('');
+    try {
+      await api.rotateServerWorkloadRouterToken(server.id);
+      showSuccess(t.workloadRouterTokenRotated);
+    } catch (err) {
+      setError(formatPortalError(err, t));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Box data-testid="workload-router" sx={{ display: 'grid', gap: 1.5 }}>
+      <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+        <Field
+          id="workload-router-port"
+          type="number"
+          size="small"
+          label={t.workloadRouterPortLabel}
+          value={port}
+          onChange={(e) => setPort(e.target.value)}
+          error={!valid}
+          helperText={valid ? t.workloadRouterPortHelp : t.errorWorkloadRouterPortInvalid}
+          inputProps={{ min: 0, max: 65535, step: 1 }}
+          sx={{ minWidth: 240 }}
+        />
+        <Button
+          type="button"
+          variant="outlined"
+          disabled={busy || !valid}
+          onClick={() => void savePort()}
+        >
+          {t.workloadRouterPortSave}
+        </Button>
+      </Box>
+      <Box>
+        <Button
+          type="button"
+          variant="outlined"
+          color="secondary"
+          disabled={busy}
+          onClick={() => setConfirmRotate(true)}
+        >
+          {t.workloadRouterTokenRotate}
+        </Button>
+        <FormHelperText>{t.workloadRouterTokenRotateHelp}</FormHelperText>
+      </Box>
+      {error && <Alert severity="error">{error}</Alert>}
+      <ConfirmDialog
+        open={confirmRotate}
+        title={t.workloadRouterTokenRotateConfirm}
+        body={t.workloadRouterTokenRotateHelp}
+        confirmLabel={t.workloadRouterTokenRotate}
+        cancelLabel={t.cancel}
+        onConfirm={() => void rotate()}
+        onCancel={() => setConfirmRotate(false)}
+      />
+    </Box>
+  );
+}
+
 // Edit-form panel of a workload-role server: which kinds (native, Docker, virtual
 // machine) the operator wants it to run, each with its effective state badge and,
-// when the agent's probe failed, the reason hint. Saved by its own button.
+// when the agent's probe failed, the reason hint. Saved by its own button. A
+// server with Docker enabled also shows its container router settings.
 export function WorkloadKindsEditor({
   t,
   api,
@@ -124,7 +245,10 @@ export function WorkloadKindsEditor({
   onSaved,
 }: Readonly<{
   t: Translation;
-  api: Pick<PortalApi, 'setWorkloadKinds'>;
+  api: Pick<
+    PortalApi,
+    'setWorkloadKinds' | 'setServerWorkloadRouterPort' | 'rotateServerWorkloadRouterToken'
+  >;
   server: PortalServer;
   onSaved: (updated: PortalServer) => void;
 }>) {
@@ -236,6 +360,12 @@ export function WorkloadKindsEditor({
           {t.workloadKindsSave}
         </Button>
       </Box>
+      {rowOf('docker')?.enabled && (
+        <>
+          <Divider sx={{ my: 2 }} />
+          <WorkloadRouterSettings t={t} api={api} server={server} onSaved={onSaved} />
+        </>
+      )}
     </Panel>
   );
 }

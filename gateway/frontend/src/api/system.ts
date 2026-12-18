@@ -135,6 +135,9 @@ export type SystemSettings = {
   // Workload MODULE switch (off by default, absent = off): while off the workload
   // servers and their kind selection are paused (409 workload.module_disabled).
   workload_enabled: boolean;
+  // Idle timeout of a connection on the container path (no bytes either way),
+  // 60..86400 s, default 1800. Optional so older fixtures compile.
+  workload_container_idle_timeout_seconds?: number;
   // The package-mirror sub-switch, the RAW stored value (it only takes effect while
   // storage_enabled is on; the portal probe reports the effective one).
   mirror_enabled: boolean;
@@ -595,6 +598,8 @@ export function systemApi(fetcher: Fetcher) {
       // jobs or prefill runs are still active.
       storage_enabled?: boolean;
       workload_enabled?: boolean;
+      // 400 system.workload_container_idle_timeout_invalid outside 60..86400.
+      workload_container_idle_timeout_seconds?: number;
       mirror_enabled?: boolean;
       anthropic_prompt_caching_enabled?: boolean;
       vendor_account_routing_mode?: VendorAccountRoutingMode;

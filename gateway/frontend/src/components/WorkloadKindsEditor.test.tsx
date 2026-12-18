@@ -3,8 +3,9 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PortalServer, WorkloadKind } from '../api';
+import { PortalApiError, type PortalServer, type WorkloadKind } from '../api';
 import { messages } from '../i18n';
+import { formatPortalError } from './shared/format';
 import { ToastProvider } from './shared/ToastProvider';
 import { WorkloadKindsEditor } from './WorkloadKindsEditor';
 
@@ -13,24 +14,40 @@ afterEach(cleanup);
 describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
   const t = messages[locale];
 
-  function serverWith(kinds: WorkloadKind[]): PortalServer {
-    return { id: 'srv1', name: 'S', roles: ['workload'], workload: { kinds } } as PortalServer;
+  function serverWith(kinds: WorkloadKind[], routerPort?: number): PortalServer {
+    return {
+      id: 'srv1',
+      name: 'S',
+      roles: ['workload'],
+      workload: { kinds, router_port: routerPort },
+    } as PortalServer;
   }
 
-  function renderEditor(kinds: WorkloadKind[]) {
+  function routerApi() {
+    return {
+      setServerWorkloadRouterPort: vi.fn(async (_id: string, port: number) => serverWith([], port)),
+      rotateServerWorkloadRouterToken: vi.fn(async (_id: string) => {}),
+    };
+  }
+
+  function renderEditor(
+    kinds: WorkloadKind[],
+    opts: { routerPort?: number; router?: ReturnType<typeof routerApi> } = {},
+  ) {
     const setWorkloadKinds = vi.fn(async (_id: string, _k: unknown) => serverWith(kinds));
+    const router = opts.router ?? routerApi();
     const onSaved = vi.fn();
     render(
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds }}
-          server={serverWith(kinds)}
+          api={{ setWorkloadKinds, ...router }}
+          server={serverWith(kinds, opts.routerPort)}
           onSaved={onSaved}
         />
       </ToastProvider>,
     );
-    return { setWorkloadKinds, onSaved };
+    return { setWorkloadKinds, onSaved, ...router };
   }
 
   const baseKinds: WorkloadKind[] = [
@@ -208,7 +225,7 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       <ToastProvider>
         <WorkloadKindsEditor
           t={t}
-          api={{ setWorkloadKinds: vi.fn() }}
+          api={{ setWorkloadKinds: vi.fn(), ...routerApi() }}
           server={serverWith(kinds)}
           onSaved={vi.fn()}
         />
@@ -226,5 +243,57 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     expect(screen.getByRole('checkbox', { name: t.workloadKindDocker })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: t.workloadKindNative })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: t.workloadKindVm })).not.toBeChecked();
+  });
+  const dockerOn: WorkloadKind[] = [
+    { kind: 'native', enabled: false, state: 'not_enabled' },
+    { kind: 'docker', enabled: true, state: 'usable' },
+    { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+  ];
+
+  it('router port field saves and the rotate action calls the API', async () => {
+    const { setServerWorkloadRouterPort, rotateServerWorkloadRouterToken, onSaved } = renderEditor(
+      dockerOn,
+      { routerPort: 8790 },
+    );
+    const port = screen.getByLabelText(t.workloadRouterPortLabel) as HTMLInputElement;
+    expect(port.value).toBe('8790');
+
+    // Below 1024 (and not 0) is refused before the round trip.
+    fireEvent.change(port, { target: { value: '80' } });
+    expect(screen.getByRole('button', { name: t.workloadRouterPortSave })).toBeDisabled();
+    expect(screen.getByText(t.errorWorkloadRouterPortInvalid)).toBeInTheDocument();
+
+    fireEvent.change(port, { target: { value: '9100' } });
+    fireEvent.click(screen.getByRole('button', { name: t.workloadRouterPortSave }));
+    await waitFor(() => expect(setServerWorkloadRouterPort).toHaveBeenCalledWith('srv1', 9100));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+
+    // Rotation asks first.
+    fireEvent.click(screen.getByRole('button', { name: t.workloadRouterTokenRotate }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.workloadRouterTokenRotateConfirm)).toBeInTheDocument();
+    expect(rotateServerWorkloadRouterToken).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.workloadRouterTokenRotate }));
+    await waitFor(() => expect(rotateServerWorkloadRouterToken).toHaveBeenCalledWith('srv1'));
+  });
+
+  it('shows the backend refusal of a router port', async () => {
+    const router = routerApi();
+    const err = new PortalApiError(400, 'server.workload_router_port_invalid', 'taken');
+    router.setServerWorkloadRouterPort.mockRejectedValueOnce(err);
+    renderEditor(dockerOn, { routerPort: 8790, router });
+    fireEvent.change(screen.getByLabelText(t.workloadRouterPortLabel), {
+      target: { value: '9000' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: t.workloadRouterPortSave }));
+    expect(await screen.findByText(formatPortalError(err, t))).toBeInTheDocument();
+  });
+
+  it('offers the router settings only while Docker is enabled', () => {
+    renderEditor(baseKinds, { routerPort: 8790 });
+    expect(screen.queryByLabelText(t.workloadRouterPortLabel)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: t.workloadRouterTokenRotate }),
+    ).not.toBeInTheDocument();
   });
 });

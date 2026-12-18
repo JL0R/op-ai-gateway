@@ -24,6 +24,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Network,
+  Package,
   ScrollText,
   Server,
   ShieldCheck,
@@ -320,9 +321,9 @@ export const viewRegistry: Record<View, ViewEntry> = {
     id: 'workloadContainers',
     labelKey: 'workloadContainers',
     href: '/workload-containers',
-    icon: Boxes,
+    icon: Package,
     gate: (ctx) => ctx.workloadEnabled,
-    render: (ctx) => <WorkloadContainersView t={ctx.t} />,
+    render: (ctx) => <WorkloadContainersView t={ctx.t} api={ctx.api} />,
   },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage

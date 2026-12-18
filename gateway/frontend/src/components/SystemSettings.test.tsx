@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SystemSettings } from './SystemSettings';
 import { ToastProvider } from './shared/ToastProvider';
+import { formatPortalError } from './shared/format';
 import { ThemeControlsContext, type ThemeControls } from '../theme/useThemeControls';
 import { messages, type Locale } from '../i18n';
 import {
@@ -537,6 +538,46 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(screen.getByRole('button', { name: t.save }));
       await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
       expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ workload_enabled: true });
+    });
+  });
+
+  describe(`SystemSettings workload container idle timeout [${locale}]`, () => {
+    it('saves the idle timeout and shows its validation errors', async () => {
+      const err = new PortalApiError(
+        400,
+        'system.workload_container_idle_timeout_invalid',
+        'invalid',
+      );
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_container_idle_timeout_seconds: 1800 }),
+      );
+      const field = (await screen.findByLabelText(
+        t.systemWorkloadContainerIdleTimeoutLabel,
+      )) as HTMLInputElement;
+      expect(field.value).toBe('1800');
+      expect(screen.getByText(t.systemWorkloadContainerIdleTimeoutHelp)).toBeInTheDocument();
+      const save = screen.getByRole('button', { name: t.save });
+
+      // Out of range: the inline error replaces the help and Save is blocked.
+      fireEvent.change(field, { target: { value: '59' } });
+      expect(screen.getByText(t.errorWorkloadContainerIdleTimeoutInvalid)).toBeInTheDocument();
+      expect(save).toBeDisabled();
+      fireEvent.change(field, { target: { value: '86401' } });
+      expect(save).toBeDisabled();
+
+      fireEvent.change(field, { target: { value: '3600' } });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        workload_container_idle_timeout_seconds: 3600,
+      });
+
+      // A backend refusal is shown translated.
+      updateSystemSettings.mockRejectedValueOnce(err);
+      fireEvent.change(field, { target: { value: '120' } });
+      fireEvent.click(save);
+      expect(await screen.findByText(formatPortalError(err, t))).toBeInTheDocument();
     });
   });
 
