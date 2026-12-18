@@ -104,6 +104,11 @@ func TestMigration146WorkloadDockerRuntime(t *testing.T) {
 		if n := count("workload_container_energy"); n != 1 {
 			t.Errorf("energy rows after the server delete = %d, want 1 (no FK)", n)
 		}
+		// The reconciler's unpriced walk reads through this partial index
+		// instead of scanning every priced bucket.
+		if !indexExists(t, s, "idx_workload_container_energy_unpriced") {
+			t.Error("idx_workload_container_energy_unpriced missing")
+		}
 		if !slices.Contains(tableColumns(ctx, t, s, "workload_container_energy"), "server_name") {
 			t.Error("server_name missing")
 		}

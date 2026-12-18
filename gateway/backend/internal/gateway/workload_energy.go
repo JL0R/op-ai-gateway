@@ -30,6 +30,12 @@ const (
 	// workloadContainerRunning is the agent state whose idle intervals still
 	// carry the host's busy time (the divisor of the container's share).
 	workloadContainerRunning = "running"
+	// workloadPendingMaxAge caps how far back a server's buckets are kept in
+	// memory while their writes keep failing: older ones are dropped.
+	workloadPendingMaxAge = 24 * time.Hour
+	// workloadWriteWarnEvery limits the persistent write-failure warning to
+	// one per server and interval.
+	workloadWriteWarnEvery = time.Minute
 )
 
 // workloadCPUDelta is CPU time a container used in one UTC minute, with the
@@ -71,6 +77,8 @@ type workloadCPUAccumulator struct {
 	mu      sync.Mutex
 	servers map[string]*workloadCPUServer
 	pending map[workloadPendingKey]*routing.WorkloadEnergyBucket
+	// warned is when each server's write failure was last warned about.
+	warned map[string]time.Time
 }
 
 // workloadPendingKey is one open bucket: a container's UTC minute (Unix
@@ -117,9 +125,15 @@ func overlapSeconds(a, b, c, d time.Time) float64 {
 // observe records one sample's workload block for serverID at time at and
 // returns the deltas since the previous one. A container's delta needs the
 // same Docker id as before, a counter that did not go backwards and a gap of
-// at most workloadCPUMaxGap; anything else starts a new series. A delta over
-// several minutes is split by time proportion, and each piece carries the
-// host's busy time over the same span (0 when the host counter has no delta).
+// at most workloadCPUMaxGap; a new Docker id, a smaller counter or a longer
+// gap starts a new series. A reading not after the stored one (out of order,
+// or a clock step back) is dropped and leaves the stored reading as it is,
+// except that a new Docker id still starts the new container's series.
+//
+// CPU time counts only where the host's busy time is known over the same
+// span: each container delta is clipped to the host counter's own interval
+// (no host delta, no container delta), so the share is never inflated by a
+// missing divisor. A delta over several minutes is split by time proportion.
 // An idle running container still gets its pieces, so its buckets carry the
 // host's busy time it shared. A nil block forgets the server.
 func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadCaps, at time.Time) []workloadCPUDelta {
@@ -140,11 +154,12 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 	at = at.UTC()
 
 	// The host's busy time is a rate over its own interval, read back over
-	// each container's interval below. 0 is "no reading": the last one stays.
+	// each container's interval below. 0 is "no reading": the last one stays;
+	// so does it for a reading not after the stored one.
 	var hostRate float64
 	var hostFrom time.Time
 	hostOK := false
-	if caps.HostCPUBusyNanos > 0 {
+	if caps.HostCPUBusyNanos > 0 && (st.hostAt.IsZero() || at.After(st.hostAt)) {
 		if !st.hostAt.IsZero() {
 			var busy float64
 			if busy, hostOK = counterDelta(st.hostBusy, caps.HostCPUBusyNanos, st.hostAt, at); hostOK {
@@ -163,6 +178,9 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 		}
 		seen[c.ID] = true
 		prev := st.containers[c.ID]
+		if prev != nil && prev.dockerID == c.DockerID && !at.After(prev.at) {
+			continue // out of order: keep the newer reading
+		}
 		cur := &workloadCPUReading{dockerID: c.DockerID, cpuNanos: c.CPUNanos, at: at}
 		st.containers[c.ID] = cur
 		if prev == nil || prev.dockerID != c.DockerID {
@@ -170,19 +188,17 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 		}
 		cur.name, cur.named = prev.name, prev.named
 		cpu, ok := counterDelta(prev.cpuNanos, c.CPUNanos, prev.at, at)
-		if !ok {
+		if !ok || !hostOK {
 			continue
 		}
-		span := at.Sub(prev.at).Seconds()
-		for m := prev.at.Truncate(time.Minute); m.Before(at); m = m.Add(time.Minute) {
-			pieceFrom, pieceTo := maxTime(prev.at, m), minTime(at, m.Add(time.Minute))
-			if !pieceTo.After(pieceFrom) {
+		cpuRate := cpu / at.Sub(prev.at).Seconds()
+		from := maxTime(prev.at, hostFrom) // the span both counters cover
+		for m := from.Truncate(time.Minute); m.Before(at); m = m.Add(time.Minute) {
+			pieceS := overlapSeconds(from, at, m, m.Add(time.Minute))
+			if pieceS <= 0 {
 				continue
 			}
-			d := workloadCPUDelta{ContainerID: c.ID, BucketStart: m, CPUSeconds: cpu * pieceTo.Sub(pieceFrom).Seconds() / span}
-			if hostOK {
-				d.HostBusySeconds = hostRate * overlapSeconds(pieceFrom, pieceTo, hostFrom, at)
-			}
+			d := workloadCPUDelta{ContainerID: c.ID, BucketStart: m, CPUSeconds: cpuRate * pieceS, HostBusySeconds: hostRate * pieceS}
 			if d.CPUSeconds > 0 || (d.HostBusySeconds > 0 && c.State == workloadContainerRunning) {
 				out = append(out, d)
 			}
@@ -292,14 +308,80 @@ func (s *Server) noteWorkloadCPU(ctx context.Context, server routing.AIServer, c
 
 // flushWorkloadCPU writes the open buckets of serverID ("" = every server)
 // whose minute ended at or before until. A failed write puts the bucket back
-// for the next flush; the other buckets still land.
+// for the next flush (the other buckets still land) and warns, at most once a
+// minute per server; while writes keep failing a server keeps at most
+// workloadPendingMaxAge of minutes, the oldest dropped with a warning.
 func (s *Server) flushWorkloadCPU(ctx context.Context, serverID string, until time.Time) {
+	failed := map[string]error{}
 	for _, b := range s.workloadCPU.takeClosed(serverID, until) {
 		if err := s.Routes.AddWorkloadEnergyCPU(ctx, b); err != nil {
-			slog.Debug("workload energy: bucket add failed", "server_id", b.ServerID, "container_id", b.ContainerID, "err", err)
 			s.workloadCPU.addPending(b)
+			failed[b.ServerID] = err
 		}
 	}
+	now := time.Now()
+	for id, err := range failed {
+		dropped := s.workloadCPU.capPending(id)
+		if s.workloadCPU.warnDue(id, now) {
+			slog.Warn("workload energy: bucket writes failing; kept for retry", "server_id", id, "dropped_buckets", dropped, "err", err)
+		}
+	}
+}
+
+// capPending drops serverID's open buckets more than workloadPendingMaxAge
+// before its newest one and returns how many.
+func (a *workloadCPUAccumulator) capPending(serverID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var newest time.Time
+	for key, b := range a.pending {
+		if key.serverID == serverID && b.BucketStart.After(newest) {
+			newest = b.BucketStart
+		}
+	}
+	dropped := 0
+	for key, b := range a.pending {
+		if key.serverID == serverID && newest.Sub(b.BucketStart) > workloadPendingMaxAge {
+			delete(a.pending, key)
+			dropped++
+		}
+	}
+	return dropped
+}
+
+// pendingSpan is serverID's oldest and newest open minute and the number of
+// open buckets.
+func (a *workloadCPUAccumulator) pendingSpan(serverID string) (oldest, newest time.Time, n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for key, b := range a.pending {
+		if key.serverID != serverID {
+			continue
+		}
+		if n == 0 || b.BucketStart.Before(oldest) {
+			oldest = b.BucketStart
+		}
+		if b.BucketStart.After(newest) {
+			newest = b.BucketStart
+		}
+		n++
+	}
+	return oldest, newest, n
+}
+
+// warnDue reports whether serverID's write-failure warning is due at now (at
+// most once per workloadWriteWarnEvery), and records it when it is.
+func (a *workloadCPUAccumulator) warnDue(serverID string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if last, ok := a.warned[serverID]; ok && now.Sub(last) < workloadWriteWarnEvery {
+		return false
+	}
+	if a.warned == nil {
+		a.warned = map[string]time.Time{}
+	}
+	a.warned[serverID] = now
+	return true
 }
 
 // workloadContainerName is the definition's name, looked up once per series.
@@ -332,37 +414,89 @@ func workloadEnergyShare(b routing.WorkloadEnergyBucket) float64 {
 	return math.Min(1, b.CPUSeconds/b.HostBusySeconds)
 }
 
-// workloadPowerW is a sample's CPU power after PUE: the CPU package watts when
-// reported, else the system watts, else 0 (no reading for the CPU).
-func workloadPowerW(sample routing.TelemetrySample, pue float64) float64 {
-	for _, p := range []*float64{sample.CPUPowerW, sample.SystemPowerW} {
-		if p != nil {
-			if v := *p; v > 0 && !math.IsInf(v, 0) {
-				return v * pue
-			}
-		}
+// workloadPowerBasis reads one kind of CPU power from a sample: the CPU
+// package watts or the system watts; ok is false when the sample lacks it.
+type workloadPowerBasis func(routing.TelemetrySample) (float64, bool)
+
+func validWatts(p *float64) (float64, bool) {
+	if p == nil {
+		return 0, false
 	}
-	return 0
+	if v := *p; v > 0 && !math.IsInf(v, 0) {
+		return v, true
+	}
+	return 0, false
 }
 
-// measuredWorkloadWh integrates, when the samples cover [start, end) under
-// the Tier 1 rule (tier1CoverageOK, maxSampleGap) with at least one positive
-// CPU reading, the host's CPU energy (workloadPowerW) and its marginal energy
-// on the AI engine's basis: max(0, serverPowerW − idleW), with the
+func cpuPackageWatts(s routing.TelemetrySample) (float64, bool) { return validWatts(s.CPUPowerW) }
+func systemWatts(s routing.TelemetrySample) (float64, bool)     { return validWatts(s.SystemPowerW) }
+
+// coveringSamples returns the samples of sorted whose step falls into
+// [start, end): the last one at or before start (or the first one, which
+// buildPowerSteps extends back), and every one before end.
+func coveringSamples(start, end time.Time, sorted []routing.TelemetrySample) []routing.TelemetrySample {
+	first := 0
+	for i, smp := range sorted {
+		if !smp.ReportedAt.After(start) {
+			first = i
+		}
+	}
+	last := first
+	for i := first; i < len(sorted); i++ {
+		if sorted[i].ReportedAt.Before(end) {
+			last = i
+		}
+	}
+	return sorted[first : last+1]
+}
+
+// measuredWorkloadWh integrates the host's CPU energy over [start, end) on
+// one basis for the whole bucket, never mixed: the CPU package watts when
+// every sample covering the minute has them, else the system watts when
+// every one has those. A sample with neither reading is a hole in the
+// coverage (not 0 W) and is left out before the Tier 1 rule
+// (tier1CoverageOK, maxSampleGap) is checked. It also integrates the marginal
+// energy on the AI engine's basis: max(0, serverPowerW − idleW), with the
 // PUE-scaled whole-server power of buildPowerSteps and the idle draw as it is
 // (already PUE-scaled where it is observed, as integrateSteps takes it). ok is
-// false otherwise.
+// false when no basis covers the minute with a positive reading.
 func measuredWorkloadWh(start, end time.Time, samples []routing.TelemetrySample, pue, idleW float64) (hostWh, hostMarginalWh float64, ok bool) {
-	if len(samples) == 0 {
+	readable := make([]routing.TelemetrySample, 0, len(samples))
+	for _, smp := range samples {
+		_, hasCPU := cpuPackageWatts(smp)
+		_, hasSystem := systemWatts(smp)
+		if hasCPU || hasSystem {
+			readable = append(readable, smp)
+		}
+	}
+	if len(readable) == 0 {
 		return 0, 0, false
 	}
-	sorted := append([]routing.TelemetrySample(nil), samples...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ReportedAt.Before(sorted[j].ReportedAt) })
-	if !tier1CoverageOK(start, end, sorted) {
+	sort.Slice(readable, func(i, j int) bool { return readable[i].ReportedAt.Before(readable[j].ReportedAt) })
+	if !tier1CoverageOK(start, end, readable) {
 		return 0, 0, false
 	}
-	for _, st := range buildPowerStepsWith(start, end, sorted, func(sample routing.TelemetrySample) float64 {
-		return workloadPowerW(sample, pue)
+	covering := coveringSamples(start, end, readable)
+	var basis workloadPowerBasis
+	for _, candidate := range []workloadPowerBasis{cpuPackageWatts, systemWatts} {
+		all := true
+		for _, smp := range covering {
+			if _, has := candidate(smp); !has {
+				all = false
+				break
+			}
+		}
+		if all {
+			basis = candidate
+			break
+		}
+	}
+	if basis == nil {
+		return 0, 0, false
+	}
+	for _, st := range buildPowerStepsWith(start, end, readable, func(smp routing.TelemetrySample) float64 {
+		w, _ := basis(smp)
+		return w * pue
 	}) {
 		if st.watts > 0 {
 			ok = true
@@ -372,7 +506,7 @@ func measuredWorkloadWh(start, end time.Time, samples []routing.TelemetrySample,
 	if !ok {
 		return 0, 0, false
 	}
-	for _, st := range buildPowerSteps(start, end, sorted, pue) {
+	for _, st := range buildPowerSteps(start, end, readable, pue) {
 		hostMarginalWh += math.Max(0, st.watts-idleW) * st.to.Sub(st.from).Seconds() / 3600
 	}
 	return hostWh, hostMarginalWh, true
@@ -382,7 +516,8 @@ func measuredWorkloadWh(start, end time.Time, samples []routing.TelemetrySample,
 // container's CPU seconds over the host's busy seconds (workloadEnergyShare).
 //
 //   - measured: share × the integral of PUE × CPU package watts (else system
-//     watts) over the minute, when the samples cover it (maxSampleGap);
+//     watts, one basis per bucket) over the minute, when the samples cover it
+//     (maxSampleGap; a sample with neither reading is a hole);
 //   - estimated: share × EstimatedWatts × PUE × 60 s;
 //   - otherwise unpriced with 0 Wh; the caller decides whether to stamp it.
 //
@@ -412,38 +547,42 @@ func priceWorkloadEnergyBucket(b routing.WorkloadEnergyBucket, samples []routing
 }
 
 // workloadEnergyCursor is where the next pass resumes walking the unpriced
-// buckets inside the backfill window; zero restarts at the window's start.
+// buckets inside the backfill window: after the bucket (start, containerID).
+// The zero value restarts at the window's start.
 type workloadEnergyCursor struct {
-	mu   sync.Mutex
-	from time.Time
+	mu          sync.Mutex
+	start       time.Time
+	containerID string
 }
 
-func (c *workloadEnergyCursor) get() time.Time {
+func (c *workloadEnergyCursor) get() (time.Time, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.from
+	return c.start, c.containerID
 }
 
-func (c *workloadEnergyCursor) set(t time.Time) {
+func (c *workloadEnergyCursor) set(start time.Time, containerID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.from = t
+	c.start, c.containerID = start, containerID
 }
 
 // reconcileWorkloadEnergy prices the container buckets whose minute ended at
-// least settle ago. A bucket inside the backfill window that no tier can
-// price keeps its empty source, so it is priced when telemetry or an
+// least settle ago. It first writes the open buckets of every server whose
+// minute ended at least settle ago, so a server that stopped reporting leaves
+// nothing stranded in memory while one still reporting gets its late samples
+// into the same single write. A bucket inside the backfill window that no tier
+// can price keeps its empty source, so it is priced when telemetry or an
 // EstimatedWatts appears later; once the window has passed it is stamped
 // unpriced (0 Wh). A bucket of a deleted server is stamped unpriced at once.
 //
-// The window is walked oldest first, at most workloadEnergyPagesPerPass pages
-// per pass, resuming where the last pass stopped and starting over after the
-// newest bucket: retried buckets cost a bounded amount per pass and never keep
-// a newer bucket from being priced.
+// The window is walked in (minute, container id) order, at most
+// workloadEnergyPagesPerPass pages per pass, resuming after the last bucket
+// the previous pass read and starting over after the newest: retried buckets
+// cost a bounded amount per pass and never keep another bucket, in a later
+// minute or later in the same minute, from being priced.
 func (s *Server) reconcileWorkloadEnergy(ctx context.Context, now time.Time, settle, backfill time.Duration) {
-	// A server that stopped reporting leaves its last minutes open: write
-	// every minute that has ended, so none is stranded in memory.
-	s.flushWorkloadCPU(ctx, "", now)
+	s.flushWorkloadCPU(ctx, "", now.Add(-settle))
 	notAfter := now.Add(-settle).Add(-time.Minute)
 	notBefore := now.Add(-backfill)
 	p := &workloadPricer{s: s, servers: map[string]workloadPricerServer{}, samples: map[workloadSamplesKey][]routing.TelemetrySample{}}
@@ -456,16 +595,12 @@ func (s *Server) reconcileWorkloadEnergy(ctx context.Context, now time.Time, set
 		p.price(ctx, b, true)
 	}
 
-	from := s.workloadEnergyCursor.get()
-	if from.Before(notBefore) {
-		from = notBefore
+	after, afterID := s.workloadEnergyCursor.get()
+	if after.Before(notBefore) {
+		after, afterID = notBefore, ""
 	}
 	for page := 0; page < workloadEnergyPagesPerPass; page++ {
-		if from.After(notAfter) {
-			from = time.Time{}
-			break
-		}
-		rows, err := s.Routes.UnpricedWorkloadEnergyBuckets(ctx, from, notAfter, workloadEnergyBatchLimit)
+		rows, err := s.Routes.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, notAfter, workloadEnergyBatchLimit)
 		if err != nil {
 			slog.Debug("workload energy: list unpriced buckets failed", "err", err)
 			break
@@ -474,18 +609,13 @@ func (s *Server) reconcileWorkloadEnergy(ctx context.Context, now time.Time, set
 			p.price(ctx, b, false)
 		}
 		if len(rows) < workloadEnergyBatchLimit {
-			from = time.Time{}
+			after, afterID = time.Time{}, ""
 			break
 		}
-		// The next page starts at this page's last minute, whose buckets past
-		// the limit it has not seen; a page filled by one minute moves on.
-		next := rows[len(rows)-1].BucketStart
-		if !next.After(from) {
-			next = from.Add(time.Minute)
-		}
-		from = next
+		last := rows[len(rows)-1]
+		after, afterID = last.BucketStart, last.ContainerID
 	}
-	s.workloadEnergyCursor.set(from)
+	s.workloadEnergyCursor.set(after, afterID)
 }
 
 type workloadSamplesKey struct {

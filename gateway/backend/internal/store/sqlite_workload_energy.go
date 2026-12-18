@@ -47,6 +47,20 @@ func (s *SQLStore) UnpricedWorkloadEnergyBuckets(ctx context.Context, notBefore,
 		limit ?`, notBefore, notAfter, limit)
 }
 
+// UnpricedWorkloadEnergyBucketsAfter pages the unpriced buckets by
+// (bucket_start, container_id), strictly after the given pair, up to
+// notAfter.
+func (s *SQLStore) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) ([]routing.WorkloadEnergyBucket, error) {
+	if limit <= 0 {
+		limit = routing.DefaultWorkloadEnergyBatch
+	}
+	return s.listWorkloadEnergy(ctx, `select `+workloadEnergyColumns+` from workload_container_energy
+		where energy_source = '' and bucket_start >= ? and bucket_start <= ?
+			and (bucket_start > ? or container_id > ?)
+		order by bucket_start, container_id
+		limit ?`, afterStart, notAfter, afterStart, afterContainerID, limit)
+}
+
 // PriceWorkloadEnergyBucket stamps one bucket's energy and source; an unknown
 // bucket is a no-op.
 func (s *SQLStore) PriceWorkloadEnergyBucket(ctx context.Context, containerID string, bucketStart time.Time, wh, marginalWh float64, source string) error {

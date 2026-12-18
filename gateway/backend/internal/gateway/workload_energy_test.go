@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -79,18 +80,55 @@ func TestCPUAccumulatorCounterResetAndGaps(t *testing.T) {
 	assertDeltas(t, "six-minute gap", a.observe("srv", cpuCaps(500, "wc_a", "d2", 200.0), at(50+360)), nil)
 	assertDeltas(t, "after gap", a.observe("srv", cpuCaps(505, "wc_a", "d2", 201.0), at(50+365)),
 		map[string][2]float64{"wc_a@10:06": {1, 5}})
-	// A host counter that went backwards gives no host busy time; the
-	// container's own delta still counts, with no host seconds.
-	assertDeltas(t, "host decrease", a.observe("srv", cpuCaps(10, "wc_a", "d2", 202.0), at(50+370)),
-		map[string][2]float64{"wc_a@10:07": {1, 0}})
-	// A reading at or before the last one (a clock step back) is no delta.
+	// A host counter that went backwards gives no host busy time, and CPU
+	// time without host busy coverage is dropped (it would inflate the share).
+	assertDeltas(t, "host decrease", a.observe("srv", cpuCaps(10, "wc_a", "d2", 202.0), at(50+370)), nil)
+	// A reading at or before the last one (a clock step back) is dropped
+	// without replacing the stored readings: the next reading continues from
+	// the last good one.
 	assertDeltas(t, "time step back", a.observe("srv", cpuCaps(20, "wc_a", "d2", 203.0), at(50+360)), nil)
+	assertDeltas(t, "after step back", a.observe("srv", cpuCaps(30, "wc_a", "d2", 204.0), at(50+380)),
+		map[string][2]float64{"wc_a@10:07": {2, 20}})
 	// A container that left the sample starts over when it returns.
-	assertDeltas(t, "container gone", a.observe("srv", cpuCaps(30), at(50+380)), nil)
-	assertDeltas(t, "container back", a.observe("srv", cpuCaps(40, "wc_a", "d2", 210.0), at(50+390)), nil)
+	assertDeltas(t, "container gone", a.observe("srv", cpuCaps(40), at(50+390)), nil)
+	assertDeltas(t, "container back", a.observe("srv", cpuCaps(50, "wc_a", "d2", 210.0), at(50+400)), nil)
 	// No docker id or no counter (0 = no reading) is no series at all.
-	assertDeltas(t, "no docker id", a.observe("srv", cpuCaps(50, "wc_a", "", 211.0), at(50+400)), nil)
-	assertDeltas(t, "no docker id again", a.observe("srv", cpuCaps(60, "wc_a", "", 212.0), at(50+410)), nil)
+	assertDeltas(t, "no docker id", a.observe("srv", cpuCaps(60, "wc_a", "", 211.0), at(50+410)), nil)
+	assertDeltas(t, "no docker id again", a.observe("srv", cpuCaps(70, "wc_a", "", 212.0), at(50+420)), nil)
+}
+
+// Readings delivered out of order: an older one is dropped and the series
+// continues from the newest reading, except that an older reading with a new
+// Docker id still starts the new container's series; CPU time is counted only
+// where the host's busy time covers it.
+func TestCPUAccumulatorDropsOutOfOrderReadings(t *testing.T) {
+	var a workloadCPUAccumulator
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	host := func(s int) float64 { return float64(100 + s) } // one core busy
+
+	assertDeltas(t, "t+10", a.observe("srv", cpuCaps(host(10), "wc_a", "d1", 10.0), at(10)), nil)
+	assertDeltas(t, "t+5 late", a.observe("srv", cpuCaps(host(5), "wc_a", "d1", 9.5), at(5)), nil)
+	assertDeltas(t, "t+20", a.observe("srv", cpuCaps(host(20), "wc_a", "d1", 12.0), at(20)),
+		map[string][2]float64{"wc_a@10:00": {2, 10}})
+	assertDeltas(t, "t+30", a.observe("srv", cpuCaps(host(30), "wc_a", "d1", 13.0), at(30)),
+		map[string][2]float64{"wc_a@10:00": {1, 10}})
+	// A late reading of a restarted container (new Docker id): the series
+	// resets to it; the host's late reading is dropped.
+	assertDeltas(t, "t+25 new id", a.observe("srv", cpuCaps(host(25), "wc_a", "d2", 1.0), at(25)), nil)
+	// d2 grew 2 s over [t+25, t+35], but the host's busy time is known only
+	// over [t+30, t+35]: half of it counts.
+	assertDeltas(t, "t+35", a.observe("srv", cpuCaps(host(35), "wc_a", "d2", 3.0), at(35)),
+		map[string][2]float64{"wc_a@10:00": {1, 5}})
+}
+
+// warnDue limits a server's persistent write-failure warning to one a minute.
+func TestWorkloadEnergyWarnRateLimited(t *testing.T) {
+	var a workloadCPUAccumulator
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if !a.warnDue("srv", t0) || a.warnDue("srv", t0.Add(30*time.Second)) || !a.warnDue("other", t0) || !a.warnDue("srv", t0.Add(time.Minute)) {
+		t.Fatal("warnDue is not once a minute per server")
+	}
 }
 
 // A delta spanning minute boundaries is split by time proportion, the host's
@@ -167,6 +205,53 @@ func TestPriceBucketFallsBackToSystemWatts(t *testing.T) {
 	gpuOnly := minuteSamples(func(s *routing.TelemetrySample) { s.GPUs = []routing.GPUSample{{PowerW: 250}} })
 	if _, _, source := priceWorkloadEnergyBucket(priceBucket(30, 60), gpuOnly, ServerEnergyConfig{}, 0, 1.5); source != routing.WorkloadEnergyUnpriced {
 		t.Fatalf("gpu-only source = %q, want unpriced", source)
+	}
+}
+
+// The basis is picked per bucket and never mixed: CPU package watts only when
+// every sample covering the minute has them, else system watts when every one
+// has those. A sample with neither reading is a hole in the coverage, not 0 W.
+func TestPriceBucketPartialRAPLDropout(t *testing.T) {
+	samples := minuteSamples(func(s *routing.TelemetrySample) { s.CPUPowerW, s.SystemPowerW = fptr(100), fptr(300) })
+	dropout := append([]routing.TelemetrySample(nil), samples...)
+	for i := 10; i < 20; i++ {
+		dropout[i].CPUPowerW = nil
+	}
+	// Ten samples without RAPL: the whole minute reads system watts,
+	// 0.5 * 300 W * 60 s = 2.5 Wh (a per-sample mix would give 1.0833).
+	wh, _, source := priceWorkloadEnergyBucket(priceBucket(30, 60), dropout, ServerEnergyConfig{Pue: 1}, 0, 0)
+	if source != routing.WorkloadEnergyMeasured || !almostEqual(wh, 2.5, 1e-9) {
+		t.Fatalf("dropout: got %v / %q, want 2.5 / measured", wh, source)
+	}
+	// One sample with neither reading: a 2 s hole is still covered, and the
+	// remaining samples all have RAPL.
+	one := append([]routing.TelemetrySample(nil), samples...)
+	one[30].CPUPowerW, one[30].SystemPowerW = nil, nil
+	wh, _, source = priceWorkloadEnergyBucket(priceBucket(30, 60), one, ServerEnergyConfig{Pue: 1}, 0, 0)
+	if source != routing.WorkloadEnergyMeasured || !almostEqual(wh, 5.0/6, 1e-9) {
+		t.Fatalf("one hole: got %v / %q, want 0.8333 / measured", wh, source)
+	}
+	// Five samples with neither: a 6 s hole breaks the coverage.
+	hole := append([]routing.TelemetrySample(nil), samples...)
+	for i := 10; i < 15; i++ {
+		hole[i].CPUPowerW, hole[i].SystemPowerW = nil, nil
+		hole[i].GPUs = []routing.GPUSample{{PowerW: 250}}
+	}
+	if _, _, source := priceWorkloadEnergyBucket(priceBucket(30, 60), hole, ServerEnergyConfig{Pue: 1, EstimatedWatts: 60}, 0, 0); source != routing.WorkloadEnergyEstimated {
+		t.Fatalf("hole: source = %q, want estimated", source)
+	}
+	// Half the samples with only RAPL, half with only system watts: no single
+	// basis covers the minute.
+	mixed := append([]routing.TelemetrySample(nil), samples...)
+	for i := range mixed {
+		if i%2 == 0 {
+			mixed[i].SystemPowerW = nil
+		} else {
+			mixed[i].CPUPowerW = nil
+		}
+	}
+	if _, _, source := priceWorkloadEnergyBucket(priceBucket(30, 60), mixed, ServerEnergyConfig{Pue: 1}, 0, 0); source != routing.WorkloadEnergyUnpriced {
+		t.Fatalf("mixed: source = %q, want unpriced", source)
 	}
 }
 
@@ -391,6 +476,35 @@ func TestWorkloadEnergyReconcileReachesPastUnpriceableBacklog(t *testing.T) {
 	}
 }
 
+// More unpriceable buckets in one minute than a page holds never hide a
+// priceable bucket of the same minute: the walk pages by (minute, container).
+func TestWorkloadEnergyReconcileReachesPastSameMinuteBacklog(t *testing.T) {
+	f := newEnergyFixture(t, 0, 0)
+	ctx := context.Background()
+	f.createServer("srv_never", routing.AIServer{Name: "Never"})
+	f.createServer("srv_est", routing.AIServer{Name: "Estimated", EstimatedWatts: 60})
+	now := time.Date(2026, 12, 18, 12, 0, 30, 0, time.UTC)
+	minute := now.Add(-30 * time.Minute).Truncate(time.Minute)
+	for i := 0; i < workloadEnergyBatchLimit*workloadEnergyPagesPerPass+50; i++ {
+		if err := f.routes.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{
+			ContainerID: fmt.Sprintf("wc_%04d", i), ServerID: "srv_never", BucketStart: minute, CPUSeconds: 1, HostBusySeconds: 2,
+		}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+	}
+	if err := f.routes.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{
+		ContainerID: "wc_zzzz", ServerID: "srv_est", BucketStart: minute, CPUSeconds: 30, HostBusySeconds: 60,
+	}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	for pass := 0; pass < 3; pass++ {
+		f.srv.reconcileEnergyOnce(ctx, now)
+	}
+	if b := workloadBucket(t, f.routes, "srv_est", "wc_zzzz", minute); b.EnergySource != routing.WorkloadEnergyEstimated {
+		t.Fatalf("bucket after the same-minute backlog = %+v, want priced", b)
+	}
+}
+
 // The bucket history keeps the container's and the server's names after the
 // definition is deleted, and the deleted container's buckets are still priced.
 func TestEnergyHistorySurvivesContainerDelete(t *testing.T) {
@@ -407,23 +521,31 @@ func TestEnergyHistorySurvivesContainerDelete(t *testing.T) {
 	server, _ := f.routes.AIServerByID(ctx, "srv_w")
 	f.srv.noteWorkloadCPU(ctx, server, cpuCaps(100, "wc_a", "d1", 10.0), t0)
 	f.srv.noteWorkloadCPU(ctx, server, cpuCaps(110, "wc_a", "d1", 15.0), t0.Add(10*time.Second))
+	// 11:01:00 closes 11:00: its bucket is written before the delete.
+	f.srv.noteWorkloadCPU(ctx, server, cpuCaps(120, "wc_a", "d1", 20.0), t0.Add(50*time.Second))
+	minute := t0.Truncate(time.Minute)
+	if b := workloadBucket(t, f.routes, "srv_w", "wc_a", minute); b.ContainerName != "Alpha" {
+		t.Fatalf("bucket before the delete = %+v", b)
+	}
 	if err := f.routes.DeleteWorkloadContainer(ctx, "wc_a"); err != nil {
 		t.Fatalf("delete container: %v", err)
 	}
 	// The agent still reports it until it has removed it.
-	f.srv.noteWorkloadCPU(ctx, server, cpuCaps(120, "wc_a", "d1", 20.0), t0.Add(20*time.Second))
+	f.srv.noteWorkloadCPU(ctx, server, cpuCaps(130, "wc_a", "d1", 22.0), t0.Add(60*time.Second))
 
 	f.srv.reconcileEnergyOnce(ctx, t0.Add(10*time.Minute))
-	minute := t0.Truncate(time.Minute)
 	b := workloadBucket(t, f.routes, "srv_w", "wc_a", minute)
 	if b.ContainerName != "Alpha" || b.ServerName != "Worker" || !almostEqual(b.CPUSeconds, 10, 1e-9) || !almostEqual(b.HostBusySeconds, 20, 1e-9) {
-		t.Fatalf("bucket = %+v, want Alpha on Worker with 10 s of 20 s", b)
+		t.Fatalf("bucket after the delete = %+v, want Alpha on Worker with 10 s of 20 s", b)
 	}
 	if b.EnergySource != routing.WorkloadEnergyEstimated || !almostEqual(b.EnergyWh, 0.5*100/60, 1e-9) {
 		t.Fatalf("bucket price = %+v, want estimated", b)
 	}
+	if late := workloadBucket(t, f.routes, "srv_w", "wc_a", minute.Add(time.Minute)); late.ContainerName != "Alpha" || late.EnergySource != routing.WorkloadEnergyEstimated {
+		t.Fatalf("bucket written after the delete = %+v, want the name and a price", late)
+	}
 	days, err := f.routes.WorkloadEnergyDaily(ctx, "wc_a", minute.Add(-time.Hour), minute.Add(time.Hour))
-	if err != nil || len(days) != 1 || days[0].ContainerName != "Alpha" || !almostEqual(days[0].EnergyWh, b.EnergyWh, 1e-12) {
+	if err != nil || len(days) != 1 || days[0].ContainerName != "Alpha" || !almostEqual(days[0].CPUSeconds, 12, 1e-9) {
 		t.Fatalf("daily = %+v, %v", days, err)
 	}
 }
@@ -491,16 +613,47 @@ func TestWorkloadEnergyOneWritePerContainerMinute(t *testing.T) {
 	if !almostEqual(a.CPUSeconds, 11.5, 1e-9) || !almostEqual(b.CPUSeconds, 23, 1e-9) || !almostEqual(a.HostBusySeconds, 115, 1e-9) || a.ServerName != "Worker" {
 		t.Fatalf("buckets = %+v / %+v, want 11.5 s and 23 s of 115 s", a, b)
 	}
-	// The server goes quiet: the tick flushes 10:01 once it has ended.
+	// The server goes quiet: the tick flushes 10:01 once it has ended plus
+	// the settle delay (a late sample may still land in it until then).
 	srv.reconcileEnergyOnce(ctx, t0.Add(90*time.Second))
+	srv.reconcileEnergyOnce(ctx, t0.Add(2*time.Minute+defaultEnergySettleDelay-time.Second))
 	if routes.adds != 2 {
-		t.Fatalf("writes before 10:01 ended = %d, want 2", routes.adds)
+		t.Fatalf("writes before 10:01 ended plus the settle delay = %d, want 2", routes.adds)
 	}
-	srv.reconcileEnergyOnce(ctx, t0.Add(2*time.Minute))
+	srv.reconcileEnergyOnce(ctx, t0.Add(2*time.Minute+defaultEnergySettleDelay))
 	if routes.adds != 4 {
 		t.Fatalf("writes after the tick = %d, want 4", routes.adds)
 	}
 	if c := workloadBucket(t, routes, "srv_w", "wc_a", t0.Add(time.Minute)); !almostEqual(c.CPUSeconds, 0.5, 1e-9) {
 		t.Fatalf("10:01 bucket = %+v, want 0.5 s", c)
+	}
+}
+
+// failingBucketRoutes fails every bucket write.
+type failingBucketRoutes struct {
+	*routing.MemoryStore
+}
+
+func (failingBucketRoutes) AddWorkloadEnergyCPU(context.Context, routing.WorkloadEnergyBucket) error {
+	return errors.New("store down")
+}
+
+// Buckets whose write keeps failing stay pending, but never more than a day
+// of a server's minutes: the oldest are dropped beyond that.
+func TestWorkloadEnergyPendingCappedOnWriteFailure(t *testing.T) {
+	srv := &Server{Routes: failingBucketRoutes{MemoryStore: routing.NewMemoryStore()}}
+	ctx := context.Background()
+	server := routing.AIServer{ID: "srv_w", Name: "Worker"}
+	t0 := time.Date(2026, 12, 18, 0, 0, 30, 0, time.UTC)
+	const minutes = 26 * 60
+	for i := 0; i <= minutes; i++ {
+		srv.noteWorkloadCPU(ctx, server, cpuCaps(float64(100+60*i), "wc_a", "d1", float64(1+30*i)), t0.Add(time.Duration(i)*time.Minute))
+	}
+	oldest, newest, n := srv.workloadCPU.pendingSpan("srv_w")
+	if n == 0 || n > int(workloadPendingMaxAge/time.Minute)+1 {
+		t.Fatalf("pending buckets = %d, want at most a day's minutes", n)
+	}
+	if newest.Sub(oldest) > workloadPendingMaxAge {
+		t.Fatalf("pending span = %v .. %v, more than %v", oldest, newest, workloadPendingMaxAge)
 	}
 }

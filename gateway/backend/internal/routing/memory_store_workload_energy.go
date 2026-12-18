@@ -76,6 +76,32 @@ func (m *MemoryStore) UnpricedWorkloadEnergyBuckets(_ context.Context, notBefore
 	return out, nil
 }
 
+// UnpricedWorkloadEnergyBucketsAfter mirrors the SQL paging form: unpriced,
+// (start, container id) strictly after the given pair, start at most
+// notAfter, ordered and limited.
+func (m *MemoryStore) UnpricedWorkloadEnergyBucketsAfter(_ context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) ([]WorkloadEnergyBucket, error) {
+	if limit <= 0 {
+		limit = DefaultWorkloadEnergyBatch
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]WorkloadEnergyBucket, 0)
+	for _, b := range m.workloadEnergy {
+		if b.EnergySource != "" || b.BucketStart.Before(afterStart) || b.BucketStart.After(notAfter) {
+			continue
+		}
+		if b.BucketStart.Equal(afterStart) && b.ContainerID <= afterContainerID {
+			continue
+		}
+		out = append(out, b)
+	}
+	sortWorkloadEnergy(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 // PriceWorkloadEnergyBucket stamps one bucket; an unknown bucket is a no-op.
 func (m *MemoryStore) PriceWorkloadEnergyBucket(_ context.Context, containerID string, bucketStart time.Time, wh, marginalWh float64, source string) error {
 	m.mu.Lock()

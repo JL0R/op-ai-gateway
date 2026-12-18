@@ -48,6 +48,12 @@ type WorkloadEnergyStore interface {
 	// lies in [notBefore, notAfter] (both inclusive), oldest first (then by
 	// container id), at most limit (a non-positive limit means 500).
 	UnpricedWorkloadEnergyBuckets(ctx context.Context, notBefore, notAfter time.Time, limit int) ([]WorkloadEnergyBucket, error)
+	// UnpricedWorkloadEnergyBucketsAfter is the paging form of
+	// UnpricedWorkloadEnergyBuckets: the unpriced buckets strictly after
+	// (afterStart, afterContainerID) in (start, container id) order whose
+	// start is at most notAfter, at most limit (a non-positive limit means
+	// 500). An empty afterContainerID includes the buckets at afterStart.
+	UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) ([]WorkloadEnergyBucket, error)
 	// PriceWorkloadEnergyBucket stamps one bucket's energy and source; an
 	// unknown bucket is a no-op.
 	PriceWorkloadEnergyBucket(ctx context.Context, containerID string, bucketStart time.Time, wh, marginalWh float64, source string) error

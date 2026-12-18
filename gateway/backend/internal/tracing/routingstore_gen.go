@@ -2656,6 +2656,18 @@ func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBuckets(ctx context.Con
 	return _d.Store.UnpricedWorkloadEnergyBuckets(ctx, notBefore, notAfter, limit)
 }
 
+func (_d *RoutingStoreWithTracing) UnpricedWorkloadEnergyBucketsAfter(ctx context.Context, afterStart time.Time, afterContainerID string, notAfter time.Time, limit int) (wa1 []_sourceRouting.WorkloadEnergyBucket, err error) {
+	ctx, span := Start(ctx, "routing.Store.UnpricedWorkloadEnergyBucketsAfter")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UnpricedWorkloadEnergyBucketsAfter(ctx, afterStart, afterContainerID, notAfter, limit)
+}
+
 func (_d *RoutingStoreWithTracing) UpdateAIServer(ctx context.Context, host _sourceRouting.AIServer) (err error) {
 	ctx, span := Start(ctx, "routing.Store.UpdateAIServer")
 	defer span.End()

@@ -6355,6 +6355,10 @@ func migration146Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			unique(container_id, bucket_start)
 		)`,
 		`create index if not exists idx_workload_container_energy_server on workload_container_energy(server_id, bucket_start)`,
+		// The energy reconciler walks the unpriced buckets in (bucket_start,
+		// container_id) order; the partial index holds only those, so the walk
+		// never scans the priced history.
+		`create index if not exists idx_workload_container_energy_unpriced on workload_container_energy(bucket_start, container_id) where energy_source = ''`,
 	}
 	for _, stmt := range stmts {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {

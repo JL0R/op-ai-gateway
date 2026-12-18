@@ -212,3 +212,88 @@ func TestConformanceWorkloadEnergyDaily(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceWorkloadEnergyUnpricedAfter pins the composite cursor: rows
+// strictly after (afterStart, afterContainerID) in (bucket_start,
+// container_id) order, up to notAfter, so a walk pages through more unpriced
+// buckets in one minute than the limit without skipping any.
+func TestConformanceWorkloadEnergyUnpricedAfter(t *testing.T) {
+	min0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		for _, b := range []routing.WorkloadEnergyBucket{
+			{ContainerID: "wc_a", ServerID: "srv_w", BucketStart: min0},
+			{ContainerID: "wc_b", ServerID: "srv_w", BucketStart: min0},
+			{ContainerID: "wc_c", ServerID: "srv_w", BucketStart: min0},
+			{ContainerID: "wc_a", ServerID: "srv_w", BucketStart: min0.Add(time.Minute)},
+			{ContainerID: "wc_a", ServerID: "srv_w", BucketStart: min0.Add(2 * time.Minute)},
+		} {
+			b.CPUSeconds, b.HostBusySeconds = 1, 2
+			if err := s.AddWorkloadEnergyCPU(ctx, b); err != nil {
+				t.Fatalf("add: %v", err)
+			}
+		}
+		if err := s.PriceWorkloadEnergyBucket(ctx, "wc_b", min0, 1, 1, routing.WorkloadEnergyMeasured); err != nil {
+			t.Fatalf("price: %v", err)
+		}
+		keys := func(bs []routing.WorkloadEnergyBucket) []string {
+			out := []string{}
+			for _, b := range bs {
+				out = append(out, b.ContainerID+"@"+b.BucketStart.Format("15:04"))
+			}
+			return out
+		}
+		page := func(after time.Time, afterID string, limit int) []string {
+			t.Helper()
+			got, err := s.UnpricedWorkloadEnergyBucketsAfter(ctx, after, afterID, min0.Add(time.Minute), limit)
+			if err != nil {
+				t.Fatalf("after: %v", err)
+			}
+			return keys(got)
+		}
+		// From the start (an empty id sorts before every id), limit 1 per page.
+		if got := page(min0, "", 1); !reflect.DeepEqual(got, []string{"wc_a@10:00"}) {
+			t.Fatalf("page 1 = %v", got)
+		}
+		// The priced wc_b is skipped; the next page stays inside the minute.
+		if got := page(min0, "wc_a", 1); !reflect.DeepEqual(got, []string{"wc_c@10:00"}) {
+			t.Fatalf("page 2 = %v", got)
+		}
+		if got := page(min0, "wc_c", 5); !reflect.DeepEqual(got, []string{"wc_a@10:01"}) {
+			t.Fatalf("page 3 = %v; want the next minute and nothing past notAfter", got)
+		}
+		if got := page(min0.Add(time.Minute), "wc_a", 5); len(got) != 0 {
+			t.Fatalf("page 4 = %v, want empty", got)
+		}
+	})
+}
+
+// TestConformanceWorkloadEnergySurvivesContainerDelete pins that the energy
+// history has no FK to the definition: deleting the container keeps its
+// buckets and their names.
+func TestConformanceWorkloadEnergySurvivesContainerDelete(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		seedWorkloadServer(ctx, t, s, "srv_w", now)
+		if err := s.CreateWorkloadContainer(ctx, workloadContainerFixture("wc_a", "alpha", "srv_w", now)); err != nil {
+			t.Fatalf("create container: %v", err)
+		}
+		if err := s.AddWorkloadEnergyCPU(ctx, routing.WorkloadEnergyBucket{
+			ContainerID: "wc_a", ContainerName: "Name wc_a", ServerID: "srv_w", ServerName: "srv_w",
+			BucketStart: now, CPUSeconds: 1, HostBusySeconds: 2,
+		}); err != nil {
+			t.Fatalf("add: %v", err)
+		}
+		if err := s.DeleteWorkloadContainer(ctx, "wc_a"); err != nil {
+			t.Fatalf("delete container: %v", err)
+		}
+		got, err := s.WorkloadEnergyBuckets(ctx, "srv_w", now, now.Add(time.Minute))
+		if err != nil || len(got) != 1 || got[0].ContainerID != "wc_a" || got[0].ContainerName != "Name wc_a" {
+			t.Fatalf("buckets after delete = %+v, %v; want the row with its name", got, err)
+		}
+		if days, err := s.WorkloadEnergyDaily(ctx, "wc_a", now.Add(-time.Hour), now.Add(time.Hour)); err != nil || len(days) != 1 {
+			t.Fatalf("daily after delete = %+v, %v", days, err)
+		}
+	})
+}
