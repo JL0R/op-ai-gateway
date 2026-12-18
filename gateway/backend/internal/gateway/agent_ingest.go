@@ -2482,6 +2482,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	hadMirrorCacheList := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorCacheList)
 	hadMirrorOCIPorts := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorOCIPorts)
 	hadMirrorSync := s.AgentFeatures.Has(serverID, portal.AgentFeatureMirrorSync)
+	hadWorkloadDocker := s.AgentFeatures.Has(serverID, portal.AgentFeatureWorkloadDocker)
 	if capsReadable {
 		s.AgentFeatures.Set(serverID, caps)
 	} else {
@@ -2532,6 +2533,17 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		slices.Contains(caps, portal.AgentFeatureMirrorCacheList) != hadMirrorCacheList ||
 		slices.Contains(caps, portal.AgentFeatureMirrorOCIPorts) != hadMirrorOCIPorts || mirrorSyncFlip) {
 		s.PushTransferDocument(serverID)
+	}
+	// The workload document is held while the declaration is unknown and
+	// pushed only to an agent that declares workload_docker; the router port in
+	// the access policy follows the same declaration. So a sample that makes the
+	// declaration known or flips workload_docker pushes the document and
+	// reconciles the policy. An unreadable sample pushes nothing.
+	if capsReadable && (!knewFeatures || slices.Contains(caps, portal.AgentFeatureWorkloadDocker) != hadWorkloadDocker) {
+		s.PushWorkloadDocument(serverID)
+		if s.Portal != nil {
+			s.Portal.ReconcileWorkloadRouterPolicy(serverID)
+		}
 	}
 	// The AI servers routing to this server's mirror list it as an endpoint
 	// unless it is known to lack mirror_serve, so the same two moves of that

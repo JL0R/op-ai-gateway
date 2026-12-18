@@ -105,3 +105,17 @@ type WorkloadContainerStore interface {
 	// ErrNotFound.
 	SetServerWorkloadRouter(ctx context.Context, serverID string, port int, sealedToken string) error
 }
+
+// DefaultWorkloadRouterPort is the port of the agent's container router when
+// the server row has none set.
+const DefaultWorkloadRouterPort = 8790
+
+// EffectiveWorkloadRouterPort is the server's container router port: the
+// stored one, or DefaultWorkloadRouterPort while none is set. The single source
+// for the workload document and the NetBird access policy.
+func (s AIServer) EffectiveWorkloadRouterPort() int {
+	if s.WorkloadRouterPort > 0 {
+		return s.WorkloadRouterPort
+	}
+	return DefaultWorkloadRouterPort
+}

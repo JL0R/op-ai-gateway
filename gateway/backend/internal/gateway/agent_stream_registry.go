@@ -332,12 +332,26 @@ func (r *AgentStreamRegistry) NotifyRuntimeConfig(serverID string, payload json.
 // idempotent, last one wins). It returns the number of connections that took
 // the frame; an empty payload or server id is a no-op.
 func (r *AgentStreamRegistry) NotifyTransferDocument(serverID string, payload json.RawMessage) (enqueued int) {
+	return r.notifyDocumentFrame("transfer_config", serverID, payload)
+}
+
+// NotifyWorkloadDocument is NotifyTransferDocument for the workload document:
+// every open connection of serverID gets a workload_config frame whose payload
+// is the WHOLE document, already marshalled by the caller.
+func (r *AgentStreamRegistry) NotifyWorkloadDocument(serverID string, payload json.RawMessage) (enqueued int) {
+	return r.notifyDocumentFrame("workload_config", serverID, payload)
+}
+
+// notifyDocumentFrame enqueues one frameType frame carrying payload on every
+// open connection of serverID and returns how many took it; an empty payload
+// or server id is a no-op.
+func (r *AgentStreamRegistry) notifyDocumentFrame(frameType, serverID string, payload json.RawMessage) (enqueued int) {
 	if r == nil || serverID == "" || len(payload) == 0 {
 		return 0
 	}
-	b, err := marshalStreamFrame("transfer_config", payload)
+	b, err := marshalStreamFrame(frameType, payload)
 	if err != nil {
-		slog.Debug("agent stream: transfer_config marshal failed", "server_id", serverID, "err", err)
+		slog.Debug("agent stream: frame marshal failed", "frame", frameType, "server_id", serverID, "err", err)
 		return 0
 	}
 	r.mu.RLock()
@@ -349,7 +363,7 @@ func (r *AgentStreamRegistry) NotifyTransferDocument(serverID string, payload js
 	r.mu.RUnlock()
 	for _, c := range conns {
 		if !c.enqueue(b) {
-			slog.Debug("agent stream: transfer_config queue full, frame dropped", "server_id", serverID)
+			slog.Debug("agent stream: queue full, frame dropped", "frame", frameType, "server_id", serverID)
 			continue
 		}
 		enqueued++

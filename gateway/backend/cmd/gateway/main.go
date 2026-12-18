@@ -435,6 +435,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetTransferDocumentChangedHook != nil {
 		deps.SetTransferDocumentChangedHook(srv.PushTransferDocument)
 	}
+	// The workload document's push, wired the same way and for the same reason.
+	if deps.SetWorkloadDocumentChangedHook != nil {
+		deps.SetWorkloadDocumentChangedHook(srv.PushWorkloadDocument)
+	}
 	// The same conduit, for the same reason, in the other direction: the
 	// portal's launch-spec write refuses while a benchmark run holds that
 	// server's reservation, and the BenchmarkRegistry that knows only exists
@@ -1165,6 +1169,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		// why this indirection exists instead of a direct field value.
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
+		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,

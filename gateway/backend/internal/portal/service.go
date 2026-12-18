@@ -1085,6 +1085,10 @@ type Service struct {
 	// transferChanged is the transfer-document-changed hook (see
 	// SetTransferDocumentChangedHook); nil-safe via transferDocumentChanged.
 	transferChanged func(serverID string)
+	// workloadChanged is the workload-document-changed hook (see
+	// SetWorkloadContainerDocumentChangedHook); nil-safe via
+	// workloadDocumentChanged.
+	workloadChanged func(serverID string)
 	// storage is the volatile storage-role state (service_storage_document.go).
 	storage storageRuntime
 	// mirror is the storage mirror's write lock and its in-memory agent

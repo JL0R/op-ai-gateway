@@ -339,6 +339,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.workloadDocumentChanged(server.ID)
 	return s.reloadContainerDTO(ctx, c.ID)
 }
 
@@ -384,6 +385,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 			return WorkloadContainerDTO{}, err
 		}
 	}
+	previousServer := cur.ServerID
 	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
@@ -394,6 +396,10 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.workloadDocumentChanged(server.ID)
+	if previousServer != server.ID {
+		s.workloadDocumentChanged(previousServer)
+	}
 	return s.reloadContainerDTO(ctx, id)
 }
 
@@ -402,7 +408,8 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return err
 	}
-	if _, err := s.authorizeContainer(ctx, principal, id); err != nil {
+	c, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
 		return err
 	}
 	if err := s.routes.DeleteWorkloadContainer(ctx, id); err != nil {
@@ -411,6 +418,7 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 		}
 		return err
 	}
+	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }
 
@@ -445,6 +453,7 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
 }
 
@@ -477,5 +486,6 @@ func (s *Service) SetWorkloadContainerAdminState(ctx context.Context, principal 
 		}
 		return WorkloadContainerDTO{}, err
 	}
+	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
 }

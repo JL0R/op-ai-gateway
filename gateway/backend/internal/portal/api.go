@@ -33,6 +33,10 @@ type API interface {
 	AgentProxyRoutes(context.Context, string) (AgentProxyRoutesDTO, error)
 	AgentRuntimeConfig(context.Context, string) (AgentRuntimeConfigDTO, error)
 	AgentTransferDocument(context.Context, string) (AgentTransferDocumentDTO, error)
+	AgentWorkloadDocument(context.Context, string) (AgentWorkloadDocumentDTO, error)
+	ReconcileWorkloadRouterPolicy(string)
+	SetServerWorkloadRouterPort(context.Context, auth.Token, string, int) (ServerDTO, error)
+	RotateServerWorkloadRouterToken(context.Context, auth.Token, string) error
 	RecordTransferReport(context.Context, string, AgentTransferReport) ([]AgentTransferJobReport, error)
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error

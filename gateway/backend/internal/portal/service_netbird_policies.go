@@ -288,6 +288,14 @@ func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) (
 	if (st.Effective || (undeclaredUnknown && (st.BinariesDir || st.ModelsDir))) && st.ListenPort > 0 {
 		extra = append(extra, st.ListenPort)
 	}
+	routerPort, err := s.workloadRouterPolicyPort(ctx, server)
+	if err != nil {
+		slog.Debug("policy reconcile: workload router port", "server_id", server.ID, "error", err)
+		return nil, false
+	}
+	if routerPort > 0 {
+		extra = append(extra, routerPort)
+	}
 	return activePortStrings(apps, extra...), true
 }
 

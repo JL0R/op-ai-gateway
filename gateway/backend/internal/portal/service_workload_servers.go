@@ -88,6 +88,9 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 type workloadRuntime struct {
 	mu   sync.RWMutex
 	caps map[string]*WorkloadCaps
+	// routerMu serializes the read-modify-write of a server's router port and
+	// token (first-need generation, port change, rotation).
+	routerMu sync.Mutex
 }
 
 // NoteWorkloadCaps replaces the in-memory workload block of serverID; nil
@@ -229,6 +232,9 @@ func workloadKindStates(enabled []routing.WorkloadKind, caps *WorkloadCaps, onli
 // effective states.
 type ServerWorkloadDTO struct {
 	Kinds []WorkloadKindDTO `json:"kinds"`
+	// RouterPort is the port of the agent's container router (the default
+	// while none is configured).
+	RouterPort int `json:"router_port"`
 }
 
 // serverWorkloadDTO builds the workload block; nil for a server without the
@@ -242,7 +248,10 @@ func (s *Service) serverWorkloadDTO(ctx context.Context, server routing.AIServer
 		return nil, err
 	}
 	online, featuresKnown, hasFeature := s.workloadAgentState(ctx, server, values, settingsOK)
-	return &ServerWorkloadDTO{Kinds: workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature)}, nil
+	return &ServerWorkloadDTO{
+		Kinds:      workloadKindStates(enabled, s.workloadCapsOf(server.ID), online, featuresKnown, hasFeature),
+		RouterPort: server.EffectiveWorkloadRouterPort(),
+	}, nil
 }
 
 // ListWorkloadServers returns the workload-role servers the caller manages on
@@ -282,5 +291,9 @@ func (s *Service) SetWorkloadKinds(ctx context.Context, principal auth.Token, id
 	if err := s.routes.ReplaceWorkloadKinds(ctx, server.ID, kinds); err != nil {
 		return ServerDTO{}, err
 	}
+	// The document carries containers only while docker is enabled, and the
+	// router port is open in the access policy only then.
+	s.workloadDocumentChanged(server.ID)
+	s.reconcilePolicyAsync(server.ID)
 	return s.serverDTO(ctx, principal, server)
 }

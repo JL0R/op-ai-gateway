@@ -205,6 +205,18 @@ func (_d *APIWithTracing) AgentTransferDocument(ctx context.Context, s1 string) 
 	return _d.API.AgentTransferDocument(ctx, s1)
 }
 
+func (_d *APIWithTracing) AgentWorkloadDocument(ctx context.Context, s1 string) (a1 AgentWorkloadDocumentDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AgentWorkloadDocument")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AgentWorkloadDocument(ctx, s1)
+}
+
 func (_d *APIWithTracing) AllowedServerIDs(ctx context.Context, t1 auth.Token, sa1 []string) (m1 map[string]bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AllowedServerIDs")
 	defer span.End()
@@ -2368,6 +2380,11 @@ func (_d *APIWithTracing) ReconcileRPCPolicies(ctx context.Context) (ra1 []RPCPo
 	return _d.API.ReconcileRPCPolicies(ctx)
 }
 
+func (_d *APIWithTracing) ReconcileWorkloadRouterPolicy(s1 string) {
+	_d.API.ReconcileWorkloadRouterPolicy(s1)
+	return
+}
+
 func (_d *APIWithTracing) RecordStorageInventory(ctx context.Context, s1 string, sa1 []StorageInventoryEntry) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RecordStorageInventory")
 	defer span.End()
@@ -2827,6 +2844,18 @@ func (_d *APIWithTracing) RotateServerMirrorKey(ctx context.Context, t1 auth.Tok
 		}
 	}()
 	return _d.API.RotateServerMirrorKey(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RotateServerWorkloadRouterToken(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RotateServerWorkloadRouterToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RotateServerWorkloadRouterToken(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) RotateServiceToken(ctx context.Context, t1 auth.Token, s1 string, s2 string) (c2 CreateServiceTokenResponse, err error) {
@@ -3311,6 +3340,18 @@ func (_d *APIWithTracing) SetServerRoles(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.SetServerRoles(ctx, t1, s1, sa1)
+}
+
+func (_d *APIWithTracing) SetServerWorkloadRouterPort(ctx context.Context, t1 auth.Token, s1 string, i1 int) (s2 ServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetServerWorkloadRouterPort")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetServerWorkloadRouterPort(ctx, t1, s1, i1)
 }
 
 func (_d *APIWithTracing) SetServiceAdminGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (s2 ServiceDTO, err error) {

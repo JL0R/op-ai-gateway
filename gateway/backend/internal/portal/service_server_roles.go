@@ -48,6 +48,11 @@ func (s *Service) SetServerRoles(ctx context.Context, principal auth.Token, id s
 		// The document's storage section appears or disappears with the role.
 		s.transferDocumentChanged(id)
 	}
+	if server.HasRole(routing.ServerRoleWorkload) != slices.Contains(desired, routing.ServerRoleWorkload) {
+		// The document's containers and the router port follow the role.
+		s.workloadDocumentChanged(id)
+		s.reconcilePolicyAsync(id)
+	}
 	server.Roles = desired
 	return s.serverDTO(ctx, principal, server)
 }

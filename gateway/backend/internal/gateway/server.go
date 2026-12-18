@@ -305,6 +305,10 @@ type ServerDeps struct {
 	// document: portal.Service.SetTransferDocumentChangedHook, called once by
 	// cmd/gateway with the Server's PushTransferDocument.
 	SetTransferDocumentChangedHook func(func(serverID string))
+	// SetWorkloadDocumentChangedHook is the same conduit for the workload
+	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
+	// once by cmd/gateway with the Server's PushWorkloadDocument.
+	SetWorkloadDocumentChangedHook func(func(serverID string))
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -925,6 +929,8 @@ type Server struct {
 	// Both are usable at their zero value.
 	transferPush    runtimeConfigPusher
 	storageProgress storageProgressRegistry
+	// workloadPush runs PushWorkloadDocument, one worker per server.
+	workloadPush runtimeConfigPusher
 
 	// storageListener relays upload chunks to storage listeners; built on
 	// first use (storageListenerClient), or set beforehand by a test.
@@ -2028,6 +2034,7 @@ func (s *Server) routes() {
 		{"/api/agent/v1/runtime-report", s.handleAgentRuntimeReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfers", s.handleAgentTransfers, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 		{"/api/agent/v1/transfer-report", s.handleAgentTransferReport, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
+		{"/api/agent/v1/workload-config", s.handleAgentWorkloadConfig, func(ctx context.Context) bool { return s.Portal.NetbirdOnly(ctx) }, agentGateMessage},
 	}
 	for _, rt := range agentRoutes {
 		s.mux.HandleFunc(rt.path, s.gatedAgentRoute(rt.handler, rt.gate, rt.message))
