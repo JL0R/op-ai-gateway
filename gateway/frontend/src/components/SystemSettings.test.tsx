@@ -525,6 +525,21 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`SystemSettings workload module [${locale}]`, () => {
+    it('saves the workload switch as workload_enabled', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_enabled: false }),
+      );
+      const box = (await screen.findByLabelText(t.systemWorkloadEnabledLabel)) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      expect(screen.getByText(t.systemWorkloadEnabledNote)).toBeInTheDocument();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ workload_enabled: true });
+    });
+  });
+
   describe(`SystemSettings vendor subscriptions [${locale}]`, () => {
     it('places the subscriptions toggle directly beneath the providers toggle, ON by default', async () => {
       renderSystemSettings(makeSettings());

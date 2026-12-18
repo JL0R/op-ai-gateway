@@ -56,6 +56,8 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       sharingEnabled?: boolean;
       // The storage module switch as the shell reads it; on unless a test turns it off.
       storageEnabled?: boolean;
+      // The workload module switch; on unless a test turns it off.
+      workloadEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -106,6 +108,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           systemAdminMode={opts.systemAdminMode ?? false}
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
           storageEnabled={opts.storageEnabled ?? true}
+          workloadEnabled={opts.workloadEnabled ?? true}
         />
       </ToastProvider>,
     );
@@ -691,6 +694,47 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(
         screen.getByRole('checkbox', { name: `${t.groupsPermServers} – Manager Person` }),
       ).toBeInTheDocument();
+    });
+
+    it('hides the workload-server permission column while the module is off', async () => {
+      renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        workloadEnabled: false,
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+      await openMembers();
+      await screen.findByText('Manager Person');
+      expect(
+        screen.queryByRole('checkbox', {
+          name: `${t.groupsPermWorkloadServers} – Manager Person`,
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    it('owner: toggling the workload-server flag PATCHes canManageWorkloadServers=true', async () => {
+      const { fakeApi } = renderGroupsView({
+        role: 'user',
+        landscape: makeOwnedGroupLandscape(),
+        overrides: { groupMembers: vi.fn(async () => permRoster()) },
+      });
+      await openMembers();
+      await screen.findByText('Manager Person');
+      const box = screen.getByRole('checkbox', {
+        name: `${t.groupsPermWorkloadServers} – Manager Person`,
+      });
+      expect(box).not.toBeChecked();
+      fireEvent.click(box);
+      await waitFor(() =>
+        expect(fakeApi.setManagerPermissions).toHaveBeenCalledWith(
+          'ugrp_1',
+          'usr_manager',
+          expect.objectContaining({
+            canManageWorkloadServers: true,
+            canManageStorageServers: false,
+          }),
+        ),
+      );
     });
 
     // The storage-server flag (new write right, default off): its own column,

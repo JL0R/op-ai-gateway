@@ -88,7 +88,8 @@ type ManagePermFlag =
   | 'can_manage_services'
   | 'can_manage_resources'
   | 'can_manage_vendor_accounts'
-  | 'can_manage_storage_servers';
+  | 'can_manage_storage_servers'
+  | 'can_manage_workload_servers';
 
 type ManagePermPatch = Partial<{
   canManageUsers: boolean;
@@ -117,6 +118,8 @@ function managePermChecked(member: GroupMember, flag: ManagePermFlag): boolean {
       return member.can_manage_vendor_accounts;
     case 'can_manage_storage_servers':
       return member.can_manage_storage_servers;
+    case 'can_manage_workload_servers':
+      return member.can_manage_workload_servers;
   }
 }
 
@@ -136,6 +139,8 @@ function managePermLabel(flag: ManagePermFlag, t: Translation): string {
       return t.groupsPermVendorAccounts;
     case 'can_manage_storage_servers':
       return t.groupsPermStorageServers;
+    case 'can_manage_workload_servers':
+      return t.groupsPermWorkloadServers;
   }
 }
 
@@ -155,6 +160,8 @@ function managePermPatch(flag: ManagePermFlag, checked: boolean): ManagePermPatc
       return { canManageVendorAccounts: checked };
     case 'can_manage_storage_servers':
       return { canManageStorageServers: checked };
+    case 'can_manage_workload_servers':
+      return { canManageWorkloadServers: checked };
   }
 }
 
@@ -184,6 +191,7 @@ export function GroupsView({
   systemAdminMode = false,
   vendorAccountSharingEnabled,
   storageEnabled,
+  workloadEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -225,6 +233,9 @@ export function GroupsView({
       permission column is hidden; the stored flag is untouched (every permission
       patch carries it over unchanged). */
   storageEnabled: boolean;
+  /** The workload module switch: while off the "manage workload servers"
+      permission column is hidden; the stored flag is untouched. */
+  workloadEnabled: boolean;
 }>) {
   const { showError } = useToast();
   const {
@@ -1025,6 +1036,18 @@ export function GroupsView({
                       m.is_manager ? String(m.can_manage_storage_servers) : '',
                     searchable: false,
                     render: (m: GroupMember) => memberPermCell(m, 'can_manage_storage_servers'),
+                  },
+                ]
+              : []),
+            ...(workloadEnabled
+              ? [
+                  {
+                    id: 'perm-workload-servers',
+                    label: t.groupsPermWorkloadServers,
+                    value: (m: GroupMember) =>
+                      m.is_manager ? String(m.can_manage_workload_servers) : '',
+                    searchable: false,
+                    render: (m: GroupMember) => memberPermCell(m, 'can_manage_workload_servers'),
                   },
                 ]
               : []),

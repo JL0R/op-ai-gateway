@@ -66,6 +66,7 @@ import { StorageCatalogSection } from './StorageCatalogSection';
 import { InstalledPackagesSection } from './InstalledPackagesSection';
 import { StorageJobsSection } from './StorageJobsSection';
 import { StorageMirrorSection } from './StorageMirrorSection';
+import { WorkloadKindsEditor } from './WorkloadKindsEditor';
 import { ServerMirrorSection } from './ServerMirrorSection';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
 import type { RowAction } from './shared/RowActionsMenu';
@@ -313,7 +314,7 @@ type Mode =
   | { kind: 'storageMirror'; server: PortalServer }
   | { kind: 'serverMirror'; server: PortalServer };
 
-const SERVER_ROLES: ServerRole[] = ['ai', 'storage'];
+const SERVER_ROLES: ServerRole[] = ['ai', 'storage', 'workload'];
 
 // A server's roles; a row without the field (a pre-roles payload) is an AI server.
 function rolesOf(server: Pick<PortalServer, 'roles'>): ServerRole[] {
@@ -321,7 +322,7 @@ function rolesOf(server: Pick<PortalServer, 'roles'>): ServerRole[] {
   return roles && roles.length > 0 ? roles : ['ai'];
 }
 
-// The roles in canonical order (ai, storage), as the backend stores them.
+// The roles in canonical order (ai, storage, workload), as the backend stores them.
 function canonicalRoles(roles: readonly ServerRole[]): ServerRole[] {
   return SERVER_ROLES.filter((r) => roles.includes(r));
 }
@@ -330,11 +331,11 @@ function canonicalRoles(roles: readonly ServerRole[]): ServerRole[] {
 function candidateRolesKeyFor(
   mode: Mode,
   createRoles: readonly ServerRole[],
-  isStorage: boolean,
+  section: ServerRole,
 ): string {
   if (mode === 'create') return createRoles.join(',');
   if (typeof mode !== 'string' && mode.kind === 'edit') return rolesOf(mode.server).join(',');
-  return isStorage ? 'storage' : 'ai';
+  return section;
 }
 
 function toggleRole(roles: readonly ServerRole[], role: ServerRole, on: boolean): ServerRole[] {
@@ -354,7 +355,7 @@ function RoleCheckboxes({
   roles: readonly ServerRole[];
   onChange: (next: ServerRole[]) => void;
   idPrefix: string;
-  // Roles not offered (the storage role while the storage module is off, unless the
+  // Roles not offered (the storage / workload role while its module is off, unless the
   // server already holds it); a hidden role that is selected stays selected.
   hiddenRoles?: readonly ServerRole[];
 }>) {
@@ -399,6 +400,7 @@ export function ServerList({
   pollIntervalMs,
   section = 'ai',
   storageEnabled,
+  workloadEnabled,
   mirrorEnabled,
 }: Readonly<{
   t: Translation;
@@ -509,6 +511,8 @@ export function ServerList({
     | 'serverPerfHistory'
     | 'serverResourceGroups'
     | 'listStorageServers'
+    | 'listWorkloadServers'
+    | 'setWorkloadKinds'
     | 'servers'
     | 'setServerAdminGroups'
     | 'setServerRoles'
@@ -537,26 +541,36 @@ export function ServerList({
   // 'storage' lists the storage-role servers (own list, loaded here from
   // listStorageServers; the servers/setServers props belong to the AI section)
   // and presets the create form's role to storage.
-  section?: 'ai' | 'storage';
+  // 'workload' does the same for the workload-role servers (listWorkloadServers).
+  section?: 'ai' | 'storage' | 'workload';
   // The storage module switch and the EFFECTIVE mirror state (the shell's probe).
   // While storage is off the storage-role features (catalog, jobs, copies) and the
   // storage role itself (unless already held) are not offered; while the mirror is
   // off neither mirror action is.
   storageEnabled: boolean;
+  // The workload module switch: while it is off the workload role is not offered
+  // (unless the server already holds it).
+  workloadEnabled: boolean;
   mirrorEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const isStorage = section === 'storage';
-  const sectionTitle = isStorage ? t.storageServers : t.servers;
-  // The storage section owns its rows; the AI section keeps the app-held list.
-  const [storageRows, setStorageRows] = useState<PortalServer[]>([]);
-  const [storageLoading, setStorageLoading] = useState(isStorage);
-  const servers = isStorage ? storageRows : aiServers;
-  const setServers = isStorage ? setStorageRows : setAiServers;
-  const fetchServers = useCallback(
-    () => (isStorage ? api.listStorageServers() : api.servers()),
-    [api, isStorage],
-  );
+  const isWorkload = section === 'workload';
+  const sectionTitle = (() => {
+    if (isStorage) return t.storageServers;
+    return isWorkload ? t.workloadServers : t.servers;
+  })();
+  // The storage and workload sections own their rows; the AI section keeps the
+  // app-held list.
+  const ownsRows = isStorage || isWorkload;
+  const [ownRows, setOwnRows] = useState<PortalServer[]>([]);
+  const [ownLoading, setOwnLoading] = useState(ownsRows);
+  const servers = ownsRows ? ownRows : aiServers;
+  const setServers = ownsRows ? setOwnRows : setAiServers;
+  const fetchServers = useCallback(() => {
+    if (isStorage) return api.listStorageServers();
+    return isWorkload ? api.listWorkloadServers() : api.servers();
+  }, [api, isStorage, isWorkload]);
   const { showError, showSuccess } = useToast();
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
   const [mode, setMode] = useState<Mode>('list');
@@ -608,7 +622,7 @@ export function ServerList({
   const [serverGroupCandidates, setServerGroupCandidates] = useState<AdminGroupCandidate[]>([]);
   // Roles the new server will carry (create form; preset from the section) and
   // the edit form's role editor (saved by its own button, error shown inline).
-  const [createRoles, setCreateRoles] = useState<ServerRole[]>([isStorage ? 'storage' : 'ai']);
+  const [createRoles, setCreateRoles] = useState<ServerRole[]>([section]);
   const [editRoles, setEditRoles] = useState<ServerRole[]>(['ai']);
   const [rolesBusy, setRolesBusy] = useState(false);
   const [rolesError, setRolesError] = useState('');
@@ -719,7 +733,7 @@ export function ServerList({
   // The admin-group candidates depend on the roles the server carries (the
   // groups whose managers hold the right of every role): the selected roles on
   // create, the server's own roles on edit, the section's role otherwise.
-  const candidateRolesKey = candidateRolesKeyFor(mode, createRoles, isStorage);
+  const candidateRolesKey = candidateRolesKeyFor(mode, createRoles, section);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -855,26 +869,25 @@ export function ServerList({
     };
   }, [api, mode]);
 
-  // The storage section loads its own rows once on mount (the AI section's rows
-  // come from the app shell); the poll below keeps them live afterwards.
+  // The storage and workload sections load their own rows once on mount (the AI
+  // section's rows come from the app shell); the poll below keeps them live.
   useEffect(() => {
-    if (!isStorage) return;
+    if (!ownsRows) return;
     let cancelled = false;
-    api
-      .listStorageServers()
+    fetchServers()
       .then((res) => {
-        if (!cancelled) setStorageRows(res.data);
+        if (!cancelled) setOwnRows(res.data);
       })
       .catch(() => {
         /* non-blocking -- the poll reads the list again */
       })
       .finally(() => {
-        if (!cancelled) setStorageLoading(false);
+        if (!cancelled) setOwnLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, isStorage]);
+  }, [fetchServers, ownsRows]);
 
   // Poll the server list every ~5s while the list view is shown so status / health /
   // netbird-connection stay live (the list endpoint already returns freshly-read state). Gated on
@@ -911,7 +924,7 @@ export function ServerList({
     setManagedRuntimeOnlySeed(false);
     setCreateSystemGroupId('');
     setCreateAdminGroupIds([]);
-    setCreateRoles([isStorage ? 'storage' : 'ai']);
+    setCreateRoles([section]);
     setNetbirdChecked(netbirdOnly);
     // Pre-select the opt-in only under selected scope + deny-by-default (the forced
     // case) AND when policy management is on — else no control renders, so a stale
@@ -1326,7 +1339,7 @@ export function ServerList({
           } as RowAction,
         ]
       : []),
-    ...(mirrorEnabled && !isStorage && rolesOf(server).includes('ai')
+    ...(mirrorEnabled && section === 'ai' && rolesOf(server).includes('ai')
       ? [
           {
             key: 'server-mirror',
@@ -1337,7 +1350,7 @@ export function ServerList({
         ]
       : []),
     // The AI section's view of the copies onto this server.
-    ...(storageEnabled && !isStorage && rolesOf(server).includes('ai')
+    ...(storageEnabled && section === 'ai' && rolesOf(server).includes('ai')
       ? [
           {
             key: 'copy-jobs',
@@ -1675,7 +1688,10 @@ export function ServerList({
                   roles={createRoles}
                   onChange={setCreateRoles}
                   idPrefix="server-create-role"
-                  hiddenRoles={storageEnabled ? [] : ['storage']}
+                  hiddenRoles={[
+                    ...(storageEnabled ? [] : ['storage' as const]),
+                    ...(workloadEnabled ? [] : ['workload' as const]),
+                  ]}
                 />
               </Box>
             )}
@@ -1946,7 +1962,7 @@ export function ServerList({
           onSaved={applyServerUpdate}
         />
 
-        {/* Role editor: which roles (ai / storage) the server carries. Saved by its
+        {/* Role editor: which roles (ai / storage / workload) the server carries. Saved by its
             own button; the backend refusals (role in use, right missing) show
             inline. Hidden on create (the create form has the role checkboxes). */}
         {isAdmin && editServer && (
@@ -1959,9 +1975,14 @@ export function ServerList({
                 setRolesError('');
               }}
               idPrefix="server-edit-role"
-              hiddenRoles={
-                storageEnabled || rolesOf(editServer).includes('storage') ? [] : ['storage']
-              }
+              hiddenRoles={[
+                ...(storageEnabled || rolesOf(editServer).includes('storage')
+                  ? []
+                  : ['storage' as const]),
+                ...(workloadEnabled || rolesOf(editServer).includes('workload')
+                  ? []
+                  : ['workload' as const]),
+              ]}
             />
             {rolesError && (
               <Alert severity="error" sx={{ mt: 1 }}>
@@ -1979,6 +2000,18 @@ export function ServerList({
               </Button>
             </Box>
           </Panel>
+        )}
+
+        {/* Workload kinds: which kinds (native / Docker / VM) a workload-role server
+            runs, with the effective state of each. Own save button. */}
+        {isAdmin && editServer && workloadEnabled && rolesOf(editServer).includes('workload') && (
+          <WorkloadKindsEditor
+            key={editServer.id}
+            t={t}
+            api={api}
+            server={editServer}
+            onSaved={applyServerUpdate}
+          />
         )}
 
         {/* Admin-groups editor (Phase B, spec 2026-08-10): add/remove the
@@ -2062,7 +2095,10 @@ export function ServerList({
     <>
       <PageTitle
         title={sectionTitle}
-        subtitle={isStorage ? t.storageServersIntro : t.serversIntro}
+        subtitle={(() => {
+          if (isStorage) return t.storageServersIntro;
+          return isWorkload ? t.workloadServersIntro : t.serversIntro;
+        })()}
         action={
           // NOT gated on serverGroupCandidates here (that fetch is async and
           // resolves after mount) -- the entry action always opens the create
@@ -2080,7 +2116,10 @@ export function ServerList({
       />
       <Panel
         titleId="server-heading"
-        title={isStorage ? t.storageServerListTitle : t.serverListTitle}
+        title={(() => {
+          if (isStorage) return t.storageServerListTitle;
+          return isWorkload ? t.workloadServerListTitle : t.serverListTitle;
+        })()}
       >
         <ListTable
           rows={servers}
@@ -2091,10 +2130,10 @@ export function ServerList({
           // NetBird) hide row actions, and a count-based inline cap would
           // flip the row layout whenever one of them changes.
           maxInlineActions={0}
-          storageKey={isStorage ? 'op.storageServers' : 'op.servers'}
+          storageKey={`op.${section === 'ai' ? 'servers' : `${section}Servers`}`}
           minWidth={860}
           labels={listTableLabels(t)}
-          loading={isStorage ? storageLoading : loading}
+          loading={ownsRows ? ownLoading : loading}
         />
       </Panel>
 

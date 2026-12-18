@@ -626,6 +626,7 @@ export default function App() {
                 certificatesModuleEnabled={certificatesModuleEnabled}
                 vendorAccountsEnabled={vendorAccountsEnabled}
                 storageEnabled={storageEnabled}
+                workloadEnabled={workloadEnabled}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}

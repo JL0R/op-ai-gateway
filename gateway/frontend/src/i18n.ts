@@ -893,8 +893,14 @@ const de = {
   workloadStateAgentUnsupported: 'Agent zu alt',
   workloadStateNotAllowed: 'Auf dem Server nicht erlaubt',
   workloadStateUnavailable: 'Nicht verfügbar',
-  workloadReasonNotAllowed:
-    'Der Server erlaubt diese Art nicht: in der Agent-Konfiguration workload_allow_<Art> setzen.',
+  workloadReasonNotAllowed: (setting: string) =>
+    `Der Server erlaubt diese Art nicht: in der Agent-Konfiguration ${setting} auf true setzen.`,
+  workloadKindsTitle: 'Workload-Arten',
+  workloadKindsHint:
+    'Die Arten, die dieser Server ausführen soll. Eine Art ist nutzbar, wenn der Agent sie auf dem Server erlaubt und der Test erfolgreich war.',
+  workloadHypervisorLabel: 'Hypervisor',
+  workloadKindsSave: 'Workload-Arten speichern',
+  workloadKindsSaved: 'Workload-Arten gespeichert.',
   workloadReasonUnsupportedOs: 'Das Betriebssystem des Servers unterstützt diese Art nicht.',
   workloadReasonDockerSocketMissing: 'Der Docker-Socket wurde nicht gefunden.',
   workloadReasonDockerNoAccess:
@@ -4793,6 +4799,7 @@ const de = {
   systemMirrorEnabledLabel: 'Paket-Mirror aktivieren',
   systemMirrorEnabledNote:
     'Spiegelt Paketquellen (pip, npm, apt, OCI …) auf Storage-Servern für Offline-Installationen. Nur wirksam, solange Storage aktiv ist.',
+  systemWorkloadTitle: 'Workloads',
   systemWorkloadEnabledLabel: 'Workloads aktivieren',
   systemWorkloadEnabledNote:
     'Workload-Server und die Auswahl ihrer Workload-Arten (nativ, Docker, virtuelle Maschine). Ausschalten pausiert die Funktion; gespeicherte Einstellungen bleiben erhalten.',
@@ -6512,8 +6519,14 @@ const en: PortalMessages = {
   workloadStateAgentUnsupported: 'Agent too old',
   workloadStateNotAllowed: 'Not allowed on the server',
   workloadStateUnavailable: 'Unavailable',
-  workloadReasonNotAllowed:
-    'The server does not allow this kind: set workload_allow_<kind> in the agent configuration.',
+  workloadReasonNotAllowed: (setting: string) =>
+    `The server does not allow this kind: set ${setting} to true in the agent configuration.`,
+  workloadKindsTitle: 'Workload kinds',
+  workloadKindsHint:
+    'The kinds this server should run. A kind is usable when the agent allows it on the server and its probe succeeded.',
+  workloadHypervisorLabel: 'Hypervisor',
+  workloadKindsSave: 'Save workload kinds',
+  workloadKindsSaved: 'Workload kinds saved.',
   workloadReasonUnsupportedOs: "The server's operating system does not support this kind.",
   workloadReasonDockerSocketMissing: 'The Docker socket was not found.',
   workloadReasonDockerNoAccess:
@@ -10229,6 +10242,7 @@ const en: PortalMessages = {
   systemMirrorEnabledLabel: 'Enable package mirror',
   systemMirrorEnabledNote:
     'Mirrors package sources (pip, npm, apt, OCI …) on storage servers for offline installs. Only takes effect while storage is enabled.',
+  systemWorkloadTitle: 'Workloads',
   systemWorkloadEnabledLabel: 'Enable workloads',
   systemWorkloadEnabledNote:
     'Workload servers and the selection of their workload kinds (native, Docker, virtual machine). Switching off pauses the feature; stored settings are kept.',

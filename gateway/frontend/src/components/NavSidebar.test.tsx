@@ -24,6 +24,12 @@ const navItems: NavItem[] = [
   { id: 'chat', labelKey: 'chat', href: '/chat', icon: MessageSquare },
   { id: 'providers', labelKey: 'providers', href: '/providers', icon: Cloud },
   { id: 'storageServers', labelKey: 'storageServers', href: '/storage-servers', icon: Warehouse },
+  {
+    id: 'workloadServers',
+    labelKey: 'workloadServers',
+    href: '/workload-servers',
+    icon: Warehouse,
+  },
   { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
   { id: 'system', labelKey: 'system', href: '/system', icon: SlidersHorizontal },
@@ -173,6 +179,26 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       );
       fireEvent.click(screen.getByRole('link', { name: t.mirrorNav }));
       expect(onSelect).toHaveBeenCalledWith('mirror');
+    });
+
+    it('shows the Workload-Server item only while the workload module is on', () => {
+      const renderNav = (workloadEnabled: boolean) =>
+        render(
+          <NavSidebar
+            navItems={navItems}
+            view="dashboard"
+            onSelect={vi.fn()}
+            currentUser={asUser('user')}
+            expanded
+            workloadEnabled={workloadEnabled}
+            t={t}
+          />,
+        );
+      renderNav(false);
+      expect(screen.queryByRole('link', { name: t.workloadServers })).not.toBeInTheDocument();
+      cleanup();
+      renderNav(true);
+      expect(screen.getByRole('link', { name: t.workloadServers })).toBeInTheDocument();
     });
 
     it('hides the Mirror item from an elevated system admin while the mirror is off', () => {
