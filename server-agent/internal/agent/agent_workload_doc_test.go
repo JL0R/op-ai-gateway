@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt"
 	"path/filepath"
 	"sync"
@@ -255,5 +256,52 @@ func TestAgentWorkloadWrongKeyCacheAppliesNothing(t *testing.T) {
 	stop()
 	if got := rt.etags(); len(got) != 0 {
 		t.Fatalf("applied a document from an unopenable cache: %v", got)
+	}
+}
+
+type statusWorkloadRuntime struct {
+	fakeWorkloadRuntime
+	mu    sync.Mutex
+	st    []sample.WorkloadContainerStatus
+	trans chan struct{}
+}
+
+func (r *statusWorkloadRuntime) Status() []sample.WorkloadContainerStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]sample.WorkloadContainerStatus(nil), r.st...)
+}
+
+func (r *statusWorkloadRuntime) Transitions() <-chan struct{} { return r.trans }
+
+type sharedWorkloadCaps struct{ caps *sample.WorkloadCaps }
+
+func (h sharedWorkloadCaps) Caps(context.Context) *sample.WorkloadCaps { return h.caps }
+
+func TestAgentWorkloadStatusInSampleAndDoorbell(t *testing.T) {
+	poster := &workloadPoster{wake: make(chan json.RawMessage, 1)}
+	shared := &sample.WorkloadCaps{Docker: &sample.WorkloadKindCaps{Allowed: true, Available: true}}
+	rt := &statusWorkloadRuntime{trans: make(chan struct{}, 1)}
+	stop := runWorkloadAgent(t, poster, Deps{
+		WorkloadDocs: &fakeWorkloadSource{}, WorkloadRuntime: rt, Workload: sharedWorkloadCaps{shared},
+	})
+	defer stop()
+	waitWorkload(t, "first sample", func() bool { return poster.count() >= 1 })
+	n := poster.count()
+
+	rt.mu.Lock()
+	rt.st = []sample.WorkloadContainerStatus{{ID: "c1", State: "running", DockerID: "d1"}}
+	rt.mu.Unlock()
+	rt.trans <- struct{}{}
+	waitWorkload(t, "doorbell sample", func() bool { return poster.count() > n })
+	s := poster.last()
+	if s.Workload == nil || len(s.Workload.Containers) != 1 || s.Workload.Containers[0].ID != "c1" {
+		t.Fatalf("sample workload = %+v", s.Workload)
+	}
+	if s.Workload.Docker == nil || !s.Workload.Docker.Available {
+		t.Fatalf("kind caps lost in the merge: %+v", s.Workload)
+	}
+	if shared.Containers != nil {
+		t.Fatal("the prober's shared caps were mutated")
 	}
 }

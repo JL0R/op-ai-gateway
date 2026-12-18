@@ -608,11 +608,14 @@ func main() {
 		deps.Transfers = transfer.NewDriver(transferSrc, gate, consumers...)
 	}
 
-	// The workload document client exists only with the Docker opt-in; the
-	// container runtime that consumes it (deps.WorkloadRuntime) is wired
-	// separately, so without it the document is still fetched and cached.
+	// The workload document client and the container runtime it drives exist
+	// only with the Docker opt-in. Close leaves the containers running: the
+	// next agent adopts them.
 	if cfg.WorkloadAllowDocker {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS)
+		defer workloadRuntime.Close()
+		deps.WorkloadRuntime = workloadRuntime
 	}
 
 	a := agent.NewFromDeps(cfg, deps)

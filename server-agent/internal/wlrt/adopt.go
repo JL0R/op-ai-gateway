@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"op-ai-server-agent/internal/wlrt/docker"
+	"sort"
+)
+
+// adopted is a labelled container that matches the document and runs.
+type adopted struct {
+	hash  string
+	image string
+	info  docker.ContainerInfo
+}
+
+type adoptResult struct {
+	adopted map[string]adopted // by container id
+	err     error
+}
+
+// beginAdoption sweeps the containers labelled op.workload=1 against the
+// applied document (spec §8.4): one whose id and spec hash match and that is
+// running is adopted as is; every other one is stopped and removed with its
+// network. Unlabelled containers are never listed, so never touched.
+func (r *Runtime) beginAdoption() {
+	r.adopt = adoptRunning
+	want := make(map[string]string, len(r.ctrs))
+	for id, c := range r.ctrs {
+		if !c.removed && r.block(c) == nil {
+			want[id] = c.spec.SpecHash
+		}
+	}
+	d := r.o.Docker
+	r.goDocker(func(ctx context.Context) func() {
+		res := adoptPipeline(ctx, d, want)
+		return func() { r.adoptDone(res) }
+	})
+}
+
+func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string) adoptResult {
+	list, err := d.ListLabelled(ctx, "op.workload=1")
+	if err != nil {
+		return adoptResult{err: err}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	res := adoptResult{adopted: map[string]adopted{}}
+	var stale []docker.ContainerSummary
+	for _, s := range list {
+		id, hash := s.Labels["op.workload.container"], s.Labels["op.workload.spec"]
+		if _, dup := res.adopted[id]; id != "" && hash != "" && want[id] == hash && !dup {
+			info, err := d.Inspect(ctx, s.ID)
+			if err == nil && info.Running {
+				res.adopted[id] = adopted{hash: hash, image: s.Image, info: info}
+				continue
+			}
+		}
+		stale = append(stale, s)
+	}
+	for _, s := range stale {
+		_ = d.Stop(ctx, s.ID, stopGrace) // best effort; Remove forces
+		if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
+			continue // the next start's sweep of that id retries
+		}
+		id := s.Labels["op.workload.container"]
+		if _, kept := res.adopted[id]; id != "" && !kept {
+			_ = d.RemoveNetwork(ctx, docker.NetworkPrefix+id) // gone or still in use: both fine
+		}
+	}
+	return res
+}
+
+func (r *Runtime) adoptDone(res adoptResult) {
+	if res.err != nil {
+		r.adopt = adoptNone
+		r.dockerErr = reasonOf(res.err)
+		if isDockerUnusable(r.dockerErr) {
+			for _, id := range r.sortedIDs() {
+				r.failWaiters(r.ctrs[id], ErrUnavailable{Reason: ReasonDockerNotUsable})
+			}
+		}
+		r.cancel(&r.adoptT)
+		r.adoptT = r.after(adoptRetryInterval, func() {
+			r.adoptT = nil
+			if r.adopt == adoptNone {
+				r.beginAdoption()
+			}
+		})
+		return
+	}
+	r.dockerErr = ""
+	ids := make([]string, 0, len(res.adopted))
+	for id := range res.adopted {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		a := res.adopted[id]
+		c := r.ctrs[id]
+		if c == nil {
+			// Forgotten while the sweep ran: hold it as removed so the
+			// reconcile below stops and removes it.
+			c = &ctr{id: id, state: StateStopped, since: r.clk.Now(), removed: true}
+			r.ctrs[id] = c
+		}
+		if c.busy || c.dockerID != "" {
+			continue
+		}
+		c.dockerID, c.hostPort, c.imageDigest = a.info.ID, a.info.HostPort, a.info.ImageDigest
+		c.runningHash, c.runningImage = a.hash, a.image
+		if c.runningHash == c.spec.SpecHash && !c.removed {
+			c.runningImage = c.spec.Image
+		}
+		r.markRunning(c)
+	}
+	r.adopt = adoptDone
+	r.reconcileAll()
+}

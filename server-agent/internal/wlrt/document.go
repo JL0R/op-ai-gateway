@@ -15,10 +15,11 @@ type Document struct {
 	Containers  []ContainerSpec `json:"containers"`
 }
 
-// Runtime is what the agent drives with the held document: Apply reconciles
+// Applier is what the agent drives with the held document: Apply reconciles
 // the containers to doc (the agent calls it only when the document changed or
-// has not been applied yet), Close stops the runtime on shutdown.
-type Runtime interface {
+// has not been applied yet), Close stops the runtime on shutdown. *Runtime
+// implements it.
+type Applier interface {
 	Apply(doc Document)
 	Close()
 }

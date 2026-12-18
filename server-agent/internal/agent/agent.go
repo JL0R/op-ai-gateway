@@ -937,6 +937,14 @@ type workloadWaker interface {
 	WorkloadUpdates() <-chan json.RawMessage
 }
 
+// workloadStatusSource is the optional status side of the workload runtime
+// (*wlrt.Runtime): its container states travel in Sample.Workload, and a
+// change rings Transitions for an immediate sample.
+type workloadStatusSource interface {
+	Status() []sample.WorkloadContainerStatus
+	Transitions() <-chan struct{}
+}
+
 // workloadDocSource is the workload document client (*wlrt.GatewaySource).
 type workloadDocSource interface {
 	Load(ctx context.Context) (wlrt.Document, bool, error)
@@ -1281,11 +1289,15 @@ type Agent struct {
 	// timer never starts a sync itself: workloadWG.Add is Run's alone).
 	// workloadApplied is owned by the single sync goroutine.
 	workloadDocs    workloadDocSource
-	workloadRuntime wlrt.Runtime
-	workloadWake    <-chan json.RawMessage
-	workloadSync    runtimeSyncState
-	workloadWG      sync.WaitGroup
-	workloadRetry   chan struct{}
+	workloadRuntime wlrt.Applier
+	// workloadStatus is the runtime's status side (nil = none) and
+	// workloadTransitions its doorbell (nil channel = never fires).
+	workloadStatus      workloadStatusSource
+	workloadTransitions <-chan struct{}
+	workloadWake        <-chan json.RawMessage
+	workloadSync        runtimeSyncState
+	workloadWG          sync.WaitGroup
+	workloadRetry       chan struct{}
 	// workloadRetryTimer is the one pending Retry-After timer (nil = none
 	// armed), under workloadRetryMu: a pending gateway must not accumulate
 	// timer chains however often a sync is triggered.
@@ -1434,7 +1446,7 @@ type Deps struct {
 	// still loads, so the disk cache and etag stay current; the runtime is
 	// applied only when the document changed or has not been applied yet.
 	WorkloadDocs    workloadDocSource
-	WorkloadRuntime wlrt.Runtime
+	WorkloadRuntime wlrt.Applier
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
 	Storage storageHook
@@ -1579,6 +1591,10 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	if d.WorkloadDocs != nil {
 		a.workloadDocs = d.WorkloadDocs
 		a.workloadRuntime = d.WorkloadRuntime
+		if st, ok := d.WorkloadRuntime.(workloadStatusSource); ok {
+			a.workloadStatus = st
+			a.workloadTransitions = st.Transitions()
+		}
 		a.workloadRetry = make(chan struct{}, 1)
 		if w, ok := d.Poster.(workloadWaker); ok {
 			a.workloadWake = w.WorkloadUpdates()
@@ -1820,6 +1836,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			// should feel like network latency, not the next 1s telemetry
 			// tick, and the gateway must not keep routing to a retired
 			// instance until then.
+			a.collectOnce(ctx)
+		case <-a.workloadTransitions:
+			// A workload container changed state: the portal and the
+			// router's view should not wait for the next telemetry tick.
 			a.collectOnce(ctx)
 		}
 	}
@@ -3695,6 +3715,15 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	}
 	if a.workload != nil {
 		s.Workload = a.workload.Caps(ctx)
+	}
+	if a.workloadStatus != nil {
+		// Caps returns the prober's shared cached block: merge into a copy.
+		var caps sample.WorkloadCaps
+		if s.Workload != nil {
+			caps = *s.Workload
+		}
+		caps.Containers = a.workloadStatus.Status()
+		s.Workload = &caps
 	}
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.

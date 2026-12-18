@@ -212,6 +212,31 @@ type WorkloadCaps struct {
 	Native *WorkloadKindCaps `json:"native,omitempty"`
 	Docker *WorkloadKindCaps `json:"docker,omitempty"`
 	QEMU   *WorkloadKindCaps `json:"qemu,omitempty"`
+	// Containers is the Docker workload runtime's status, one entry per
+	// container of the applied workload document (feature
+	// "workload_docker"). Absent without a runtime.
+	Containers []WorkloadContainerStatus `json:"containers,omitempty"`
+	// HostCPUBusyNanos is the host's cumulative busy CPU time, the
+	// denominator of the per-container energy share. 0 = no reading.
+	HostCPUBusyNanos uint64 `json:"host_cpu_busy_nanos,omitempty"`
+}
+
+// WorkloadContainerStatus is one workload container as the agent runs it.
+// State is the agent state (stopped, pulling, starting, running, stopping,
+// backoff, start_failed, crashed, not_permitted); Reason is a stable code,
+// never raw daemon text. ExitCode is the last exit code (nil = none seen).
+// MemoryBytes and CPUNanos are cumulative readings, 0 = no reading.
+type WorkloadContainerStatus struct {
+	ID          string    `json:"id"`
+	State       string    `json:"state"`
+	Reason      string    `json:"reason,omitempty"`
+	Since       time.Time `json:"since"`
+	Restarts    int       `json:"restarts"`
+	ExitCode    *int      `json:"exit_code,omitempty"`
+	ImageDigest string    `json:"image_digest,omitempty"`
+	DockerID    string    `json:"docker_id,omitempty"`
+	MemoryBytes uint64    `json:"memory_bytes,omitempty"`
+	CPUNanos    uint64    `json:"cpu_nanos,omitempty"`
 }
 
 // WorkloadKindCaps is one kind's state: Allowed is the local opt-in, Available
