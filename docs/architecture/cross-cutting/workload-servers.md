@@ -11,7 +11,7 @@ container or a virtual machine on any server through this feature, and the agent
 none. Later sub-projects build on the state recorded here.
 
 The programme context, in one paragraph and **planned, not built**: the workload servers
-epic splits the work into sub-projects that each get their own design and pull request.
+epic ([issue #504](https://github.com/JL0R/op-ai-gateway/issues/504)) splits the work into sub-projects that each get their own design and pull request.
 After this foundation come a Docker runtime in the ServerAgent, an MCP gateway (an endpoint on
 the gateway that offers MCP servers to agents and to external clients, with the calling
 gateway user identified to each MCP server), agent workloads (definitions, runs, per-run
