@@ -89,6 +89,28 @@ function reasonHint(t: Translation, kind: WorkloadKindName, reason: WorkloadReas
       return t.workloadReasonKvmNoAccess;
     case 'qemu_binary_missing':
       return t.workloadReasonQemuBinaryMissing;
+    default:
+      // The gateway forwards any short lowercase code an agent reports.
+      return t.workloadReasonUnknown(String(reason));
+  }
+}
+
+// The short explanation under a kind row: the probe's reason when the row
+// carries one (unavailable, or not_enabled with the last report), else the hint
+// of the state itself (the backend sends no reason for these).
+function rowHint(t: Translation, kind: WorkloadKindName, row: WorkloadKind): string | undefined {
+  if (row.reason) {
+    return reasonHint(t, kind, row.reason);
+  }
+  switch (row.state) {
+    case 'not_allowed':
+      return t.workloadReasonNotAllowed(ALLOW_SETTING[kind]);
+    case 'agent_offline':
+      return t.workloadStateHintAgentOffline;
+    case 'agent_unsupported':
+      return t.workloadStateHintAgentUnsupported;
+    default:
+      return undefined;
   }
 }
 
@@ -160,6 +182,7 @@ export function WorkloadKindsEditor({
           const row = rowOf(kind);
           // A kind the operator has not selected shows the host state it would have.
           const state: WorkloadKindState = row?.state ?? 'not_enabled';
+          const hint = row ? rowHint(t, kind, row) : undefined;
           return (
             <Box key={kind} data-testid={`workload-kind-${kind}`}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -174,6 +197,11 @@ export function WorkloadKindsEditor({
                   label={kindLabel(t, kind)}
                 />
                 <StatusChip status={stateBadge(state)} label={stateLabel(t, state)} />
+                {row?.version && (
+                  <Typography variant="caption" color="text.secondary">
+                    {row.version}
+                  </Typography>
+                )}
                 {row?.rootless && (
                   <Chip size="small" variant="outlined" label={t.workloadRootless} />
                 )}
@@ -189,9 +217,9 @@ export function WorkloadKindsEditor({
                   </SelectField>
                 )}
               </Box>
-              {row?.reason && (
+              {hint && (
                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                  {reasonHint(t, kind, row.reason)}
+                  {hint}
                 </Typography>
               )}
             </Box>

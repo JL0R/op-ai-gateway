@@ -101,15 +101,9 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
 
   it('names the concrete agent setting in the not_allowed hint', () => {
     renderEditor([
-      { kind: 'native', enabled: true, state: 'not_allowed', reason: 'not_allowed' },
-      { kind: 'docker', enabled: true, state: 'not_allowed', reason: 'not_allowed' },
-      {
-        kind: 'vm',
-        hypervisor: 'qemu',
-        enabled: true,
-        state: 'not_allowed',
-        reason: 'not_allowed',
-      },
+      { kind: 'native', enabled: true, state: 'not_allowed' },
+      { kind: 'docker', enabled: true, state: 'not_allowed' },
+      { kind: 'vm', hypervisor: 'qemu', enabled: true, state: 'not_allowed' },
     ]);
     for (const [kind, setting] of [
       ['native', 'workload_allow_native'],
@@ -122,6 +116,80 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
       expect(hint.textContent).toContain(setting);
       expect(hint.textContent).not.toMatch(/[<>]/);
     }
+  });
+
+  it('explains agent_offline and agent_unsupported rows, which carry no reason', () => {
+    renderEditor([
+      { kind: 'native', enabled: true, state: 'agent_offline' },
+      { kind: 'docker', enabled: true, state: 'agent_unsupported' },
+      { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-native')).getByText(t.workloadStateHintAgentOffline),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('workload-kind-docker')).getByText(
+        t.workloadStateHintAgentUnsupported,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows the reason hint of a not_enabled row that carries one', () => {
+    renderEditor([
+      { kind: 'native', enabled: false, state: 'not_enabled' },
+      {
+        kind: 'docker',
+        enabled: false,
+        state: 'not_enabled',
+        available: false,
+        reason: 'docker_socket_missing',
+      },
+      { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-docker')).getByText(
+        t.workloadReasonDockerSocketMissing,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('names an unknown reason code instead of leaving the caption empty', () => {
+    renderEditor([
+      { kind: 'native', enabled: false, state: 'not_enabled' },
+      {
+        kind: 'docker',
+        enabled: true,
+        state: 'unavailable',
+        reason: 'podman_exploded' as WorkloadKind['reason'],
+      },
+      { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-docker')).getByText(
+        t.workloadReasonUnknown('podman_exploded'),
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows the reported version next to the badge', () => {
+    renderEditor([
+      { kind: 'native', enabled: false, state: 'not_enabled' },
+      { kind: 'docker', enabled: true, state: 'usable', version: '27.3.1', rootless: true },
+      {
+        kind: 'vm',
+        hypervisor: 'qemu',
+        enabled: false,
+        state: 'not_enabled',
+        available: true,
+        version: 'QEMU emulator version 9.1.0',
+      },
+    ]);
+    expect(
+      within(screen.getByTestId('workload-kind-docker')).getByText('27.3.1'),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('workload-kind-vm')).getByText('QEMU emulator version 9.1.0'),
+    ).toBeInTheDocument();
   });
 
   it('marks a rootless kind', () => {
