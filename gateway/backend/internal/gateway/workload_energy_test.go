@@ -186,25 +186,48 @@ func TestPriceBucketEstimated(t *testing.T) {
 	}
 }
 
+// The marginal figure uses the AI engine's basis: share × the integral of
+// max(0, PUE-scaled whole-server power − idle), the idle draw taken as it is
+// (it is already PUE-scaled where it is observed), clamped to the total.
 func TestPriceBucketMarginalSubtractsIdle(t *testing.T) {
 	samples := minuteSamples(func(s *routing.TelemetrySample) { s.CPUPowerW = fptr(100) })
-	// share 0.5: 0.5 * 100 W * 60 s = 5/6 Wh; idle 40 W -> 0.5 * 40 * 60 s =
-	// 1/3 Wh off.
+	// share 0.5: 0.5 * 100 W * 60 s = 5/6 Wh; marginal 0.5 * (100 - 40) W *
+	// 60 s = 0.5 Wh.
 	wh, marginal, _ := priceWorkloadEnergyBucket(priceBucket(30, 60), samples, ServerEnergyConfig{Pue: 1}, 40, 0)
 	if !almostEqual(wh, 5.0/6, 1e-9) || !almostEqual(marginal, 0.5, 1e-9) {
 		t.Fatalf("measured: got %v / %v, want 0.8333 / 0.5", wh, marginal)
 	}
-	// The idle share is PUE-scaled too: PUE 2 doubles both.
+	// PUE 2: the power doubles, the idle does not (no second PUE on it):
+	// 0.5 * (200 - 40) W * 60 s = 4/3 Wh, not 0.5 * (200 - 80) W * 60 s = 1.
 	wh, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), samples, ServerEnergyConfig{Pue: 2}, 40, 0)
-	if !almostEqual(wh, 10.0/6, 1e-9) || !almostEqual(marginal, 1, 1e-9) {
-		t.Fatalf("measured pue 2: got %v / %v, want 1.6667 / 1", wh, marginal)
+	if !almostEqual(wh, 10.0/6, 1e-9) || !almostEqual(marginal, 4.0/3, 1e-9) {
+		t.Fatalf("measured pue 2: got %v / %v, want 1.6667 / 1.3333", wh, marginal)
 	}
-	// Estimated: 0.5 * 120 W * 60 s = 1 Wh, minus 0.5 * 60 W * 60 s = 0.5 Wh.
+	// The marginal reads the whole-server power (system watts here) like the
+	// AI engine, while the total reads the CPU package: 0.5 * (300 - 250) W *
+	// 60 s = 5/12 Wh under a 5/6 Wh total.
+	both := minuteSamples(func(s *routing.TelemetrySample) { s.CPUPowerW, s.SystemPowerW = fptr(100), fptr(300) })
+	wh, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), both, ServerEnergyConfig{Pue: 1}, 250, 0)
+	if !almostEqual(wh, 5.0/6, 1e-9) || !almostEqual(marginal, 5.0/12, 1e-9) {
+		t.Fatalf("measured system basis: got %v / %v, want 0.8333 / 0.4167", wh, marginal)
+	}
+	// Clamped to the total: 0.5 * (300 - 50) W * 60 s = 25/12 Wh exceeds it.
+	wh, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), both, ServerEnergyConfig{Pue: 1}, 50, 0)
+	if !almostEqual(marginal, wh, 1e-12) || !almostEqual(wh, 5.0/6, 1e-9) {
+		t.Fatalf("clamp: got %v / %v, want marginal == total 0.8333", wh, marginal)
+	}
+	// Estimated: 0.5 * 120 W * 60 s = 1 Wh, marginal 0.5 * (120 - 60) W * 60 s.
 	_, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), nil, ServerEnergyConfig{EstimatedWatts: 120}, 60, 1)
 	if !almostEqual(marginal, 0.5, 1e-9) {
 		t.Fatalf("estimated marginal = %v, want 0.5", marginal)
 	}
-	// Floored at 0 when the idle share exceeds the energy.
+	// Estimated with PUE 2: 0.5 * (240 - 60) W * 60 s = 1.5 Wh, the idle
+	// again not PUE-scaled.
+	wh, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), nil, ServerEnergyConfig{EstimatedWatts: 120, Pue: 2}, 60, 1)
+	if !almostEqual(wh, 2, 1e-9) || !almostEqual(marginal, 1.5, 1e-9) {
+		t.Fatalf("estimated pue 2: got %v / %v, want 2 / 1.5", wh, marginal)
+	}
+	// Floored at 0 when the idle exceeds the power.
 	wh, marginal, _ = priceWorkloadEnergyBucket(priceBucket(30, 60), samples, ServerEnergyConfig{Pue: 1}, 500, 0)
 	if marginal != 0 || wh <= 0 {
 		t.Fatalf("floor: got %v / %v, want >0 / 0", wh, marginal)
@@ -330,7 +353,7 @@ func TestWorkloadEnergyReconcileMeasured(t *testing.T) {
 	f.srv.reconcileEnergyOnce(ctx, now)
 	b := workloadBucket(t, f.routes, "srv_w", "wc_a", minute)
 	wantWh := 0.75 * 80 * 1.2 / 60
-	wantMarginal := wantWh - 0.75*20*1.2/60
+	wantMarginal := 0.75 * (80*1.2 - 20) / 60
 	if b.EnergySource != routing.WorkloadEnergyMeasured || !almostEqual(b.EnergyWh, wantWh, 1e-9) || !almostEqual(b.EnergyMarginalWh, wantMarginal, 1e-9) {
 		t.Fatalf("bucket = %+v, want measured %v / %v", b, wantWh, wantMarginal)
 	}
@@ -415,7 +438,9 @@ func TestWorkloadEnergyIngestFeedsAccumulator(t *testing.T) {
 			`"containers":[{"id":"wc_a","state":"running","docker_id":"d1","cpu_nanos":%d}]}}`,
 			at.Format(time.RFC3339Nano), busy, cpu)
 	}
-	for i, b := range []string{body(t0, 100e9, 10e9), body(t0.Add(10*time.Second), 110e9, 14e9)} {
+	// The third sample (unchanged counters) crosses the minute's end and
+	// flushes the minute's bucket.
+	for i, b := range []string{body(t0, 100e9, 10e9), body(t0.Add(10*time.Second), 110e9, 14e9), body(t0.Add(time.Minute), 110e9, 14e9)} {
 		req, raw := ingestReq(t, b)
 		if err := srv.ingestTelemetrySample(ctx, "mock-host-qwen", req, raw); err != nil {
 			t.Fatalf("ingest %d: %v", i, err)
@@ -427,5 +452,55 @@ func TestWorkloadEnergyIngestFeedsAccumulator(t *testing.T) {
 	}
 	if bs[0].ServerName == "" {
 		t.Fatalf("bucket server name empty: %+v", bs[0])
+	}
+}
+
+// countingRoutes counts the bucket writes.
+type countingRoutes struct {
+	*routing.MemoryStore
+	adds int
+}
+
+func (c *countingRoutes) AddWorkloadEnergyCPU(ctx context.Context, b routing.WorkloadEnergyBucket) error {
+	c.adds++
+	return c.MemoryStore.AddWorkloadEnergyCPU(ctx, b)
+}
+
+// A minute's deltas are summed in memory and written once per container, when
+// a later sample passes the minute's end; the reconciler tick flushes the last
+// open minute of a server that stopped reporting.
+func TestWorkloadEnergyOneWritePerContainerMinute(t *testing.T) {
+	routes := &countingRoutes{MemoryStore: routing.NewMemoryStore()}
+	srv := &Server{Routes: routes, EnergyIdle: newIdleTracker(time.Hour)}
+	ctx := context.Background()
+	server := routing.AIServer{ID: "srv_w", Name: "Worker"}
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 12; i++ { // 10:00:00 .. 10:00:55, every 5 s
+		srv.noteWorkloadCPU(ctx, server, cpuCaps(float64(100+10*i), "wc_a", "d1", float64(1+i), "wc_b", "d2", float64(1+2*i)), t0.Add(time.Duration(5*i)*time.Second))
+	}
+	if routes.adds != 0 {
+		t.Fatalf("writes inside the minute = %d, want 0", routes.adds)
+	}
+	srv.noteWorkloadCPU(ctx, server, cpuCaps(220, "wc_a", "d1", 13.0, "wc_b", "d2", 25.0), t0.Add(65*time.Second))
+	if routes.adds != 2 {
+		t.Fatalf("writes after the boundary = %d, want 2 (one per container)", routes.adds)
+	}
+	a := workloadBucket(t, routes, "srv_w", "wc_a", t0)
+	b := workloadBucket(t, routes, "srv_w", "wc_b", t0)
+	// 10:00:00 .. 10:00:55 is 11 deltas, plus 5 of the 10 s to 10:01:05.
+	if !almostEqual(a.CPUSeconds, 11.5, 1e-9) || !almostEqual(b.CPUSeconds, 23, 1e-9) || !almostEqual(a.HostBusySeconds, 115, 1e-9) || a.ServerName != "Worker" {
+		t.Fatalf("buckets = %+v / %+v, want 11.5 s and 23 s of 115 s", a, b)
+	}
+	// The server goes quiet: the tick flushes 10:01 once it has ended.
+	srv.reconcileEnergyOnce(ctx, t0.Add(90*time.Second))
+	if routes.adds != 2 {
+		t.Fatalf("writes before 10:01 ended = %d, want 2", routes.adds)
+	}
+	srv.reconcileEnergyOnce(ctx, t0.Add(2*time.Minute))
+	if routes.adds != 4 {
+		t.Fatalf("writes after the tick = %d, want 4", routes.adds)
+	}
+	if c := workloadBucket(t, routes, "srv_w", "wc_a", t0.Add(time.Minute)); !almostEqual(c.CPUSeconds, 0.5, 1e-9) {
+		t.Fatalf("10:01 bucket = %+v, want 0.5 s", c)
 	}
 }
