@@ -67,6 +67,15 @@ var (
 	stopGrace          = 10 * time.Second
 	healthInterval     = 500 * time.Millisecond
 	healthProbeTimeout = 2 * time.Second
+	// tcpSettle is how long a TCP readiness probe waits for the peer to
+	// close a fresh connection (Docker's port proxy does when nothing
+	// listens behind it).
+	tcpSettle = 250 * time.Millisecond
+	// maxPullExtension caps how far time spent pulling extends a waiter's
+	// startup_timeout_seconds deadline: the gateway waits for response
+	// headers startup_timeout_seconds + 600 s, so an answer always arrives
+	// within its budget.
+	maxPullExtension = 540 * time.Second
 	// monitorInterval is how often running containers are inspected for an
 	// exit (the client has no events/wait API).
 	monitorInterval = 5 * time.Second
@@ -132,8 +141,9 @@ type Options struct {
 	MaxContainers int
 	// MemoryReserveMB is kept free of container memory limits.
 	MemoryReserveMB int
-	// AvailableMemoryMB returns live available host RAM (0 = unknown, which
-	// admits nothing); nil disables the memory check.
+	// AvailableMemoryMB returns live available host RAM. 0 = no reading
+	// (none yet, or unavailable on this host): the memory check is skipped
+	// and only MaxContainers applies. nil disables the memory check too.
 	AvailableMemoryMB func() int
 	GOOS              string
 	Now               func() time.Time
@@ -305,7 +315,15 @@ type ensureResult struct {
 	err     error
 }
 
-type waiter struct{ reply chan ensureResult }
+// waiter is one blocked Ensure. Its own deadline is startup_timeout_seconds
+// from the Ensure call, extended by the container's pulling time since then
+// (at most maxPullExtension); t fires it.
+type waiter struct {
+	reply chan ensureResult
+	start time.Time
+	pull0 time.Duration
+	t     *tref
+}
 
 func noop() { /* nothing to release */ }
 
@@ -455,6 +473,8 @@ func (r *Runtime) apply(doc Document) {
 	for id, c := range r.ctrs {
 		if !seen[id] {
 			c.removed = true
+			// Answer now, not after the stop: the id is gone.
+			r.failWaiters(c, ErrNotFound)
 		}
 	}
 	if !r.applied {
@@ -508,7 +528,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
-	if r.dockerErr != "" && isDockerUnusable(r.dockerErr) {
+	if r.dockerErr != "" {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}
@@ -516,7 +536,49 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
 		return
 	}
+	now := r.clk.Now()
+	w.start, w.pull0 = now, c.pullTotal(now)
 	c.waiters = append(c.waiters, w)
+	r.armWaiter(c, w)
+	r.reconcile(c)
+}
+
+// waiterDue is w's deadline at now and the pull extension it includes.
+func (r *Runtime) waiterDue(c *ctr, w *waiter, now time.Time) (time.Time, time.Duration) {
+	ext := min(c.pullTotal(now)-w.pull0, maxPullExtension)
+	return w.start.Add(c.startupTimeout() + ext), ext
+}
+
+// armWaiter (re)times w's deadline timer. While c pulls the deadline moves
+// with the clock, so the timer is set for when the extension would hit its
+// cap; leaving pulling re-times it exactly (setState).
+func (r *Runtime) armWaiter(c *ctr, w *waiter) {
+	r.cancel(&w.t)
+	now := r.clk.Now()
+	due, ext := r.waiterDue(c, w, now)
+	d := due.Sub(now)
+	if c.state == StatePulling {
+		d += maxPullExtension - ext
+	}
+	w.t = r.after(max(d, 0), func() { w.t = nil; r.checkWaiter(c, w) })
+}
+
+// checkWaiter answers ErrStartTimeout once w's deadline has passed; the
+// container keeps its own lifecycle.
+func (r *Runtime) checkWaiter(c *ctr, w *waiter) {
+	now := r.clk.Now()
+	due, ext := r.waiterDue(c, w, now)
+	if (c.state == StatePulling && ext < maxPullExtension) || now.Before(due) {
+		r.armWaiter(c, w)
+		return
+	}
+	for i, x := range c.waiters {
+		if x == w {
+			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			w.reply <- ensureResult{release: noop, err: ErrStartTimeout}
+			break
+		}
+	}
 	r.reconcile(c)
 }
 
@@ -527,6 +589,7 @@ func (r *Runtime) dropWaiter(id string, w *waiter) {
 	}
 	for i, x := range c.waiters {
 		if x == w {
+			r.cancel(&w.t)
 			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
 			break
 		}
@@ -537,6 +600,7 @@ func (r *Runtime) dropWaiter(id string, w *waiter) {
 // failWaiters answers every waiter of c with err.
 func (r *Runtime) failWaiters(c *ctr, err error) {
 	for _, w := range c.waiters {
+		r.cancel(&w.t)
 		w.reply <- ensureResult{release: noop, err: err}
 	}
 	c.waiters = nil
@@ -545,6 +609,7 @@ func (r *Runtime) failWaiters(c *ctr, err error) {
 // serveWaiters answers every waiter of a running c with its address.
 func (r *Runtime) serveWaiters(c *ctr) {
 	for _, w := range c.waiters {
+		r.cancel(&w.t)
 		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
 	}
 	c.waiters = nil

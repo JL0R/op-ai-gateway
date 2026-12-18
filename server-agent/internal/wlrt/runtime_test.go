@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"slices"
@@ -113,6 +116,9 @@ type fakeDocker struct {
 	healthCalls int
 	createErr   error
 	listErr     error
+	exitOnStart bool          // Start runs the container, which exits at once with code 1
+	listGate    chan struct{} // when set, ListLabelled waits for it
+	pullGate    chan struct{} // when set, Pull waits for it (or ctx)
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -142,7 +148,17 @@ func (f *fakeDocker) allCalls() []string {
 	return append([]string(nil), f.calls...)
 }
 
-func (f *fakeDocker) Pull(_ context.Context, image, _ string) error {
+func (f *fakeDocker) Pull(ctx context.Context, image, _ string) error {
+	f.mu.Lock()
+	gate := f.pullGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("pull " + image)
@@ -209,7 +225,10 @@ func (f *fakeDocker) Start(_ context.Context, id string) error {
 	if c == nil {
 		return &docker.Error{Reason: docker.ReasonNotFound}
 	}
-	c.running = true
+	c.running = !f.exitOnStart
+	if f.exitOnStart {
+		c.exit = 1
+	}
 	f.seq++
 	c.port = 40000 + f.seq
 	return nil
@@ -253,10 +272,24 @@ func (f *fakeDocker) Inspect(_ context.Context, id string) (docker.ContainerInfo
 	if i := strings.LastIndexByte(c.image, '@'); i >= 0 {
 		digest = c.image[i+1:]
 	}
-	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: c.port, ImageDigest: digest, Labels: c.labels}, nil
+	port := c.port
+	if !c.running {
+		port = 0 // Docker publishes no port for a stopped container
+	}
+	return docker.ContainerInfo{ID: c.id, State: st, Running: c.running, ExitCode: c.exit, HostPort: port, ImageDigest: digest, Labels: c.labels}, nil
 }
 
-func (f *fakeDocker) ListLabelled(_ context.Context, label string) ([]docker.ContainerSummary, error) {
+func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error) {
+	f.mu.Lock()
+	gate := f.listGate
+	f.mu.Unlock()
+	if gate != nil && label == "op.workload=1" {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("list " + label)
@@ -645,6 +678,13 @@ func TestCrashBackoffEscalatesAndResets(t *testing.T) {
 
 	crashAndWait := func(dockerID string, wantDelay time.Duration) {
 		t.Helper()
+		// An Inspect dispatched by an earlier monitor tick may still be in
+		// flight and would report the pre-crash state; let it land first.
+		h.waitFor("no inspect in flight", func() bool {
+			var busy bool
+			h.r.call(func() { busy = h.r.ctrs["p"].inspectBusy })
+			return !busy
+		})
 		fd.crash(dockerID, 3)
 		h.adv(monitorInterval)
 		b := h.waitState("p", StateBackoff)
@@ -703,8 +743,9 @@ func TestAdmissionWaitThenStartFailed(t *testing.T) {
 	t.Run("memory", func(t *testing.T) {
 		fd := newFakeDocker()
 		h := newHarness(t, fd, func(o *Options) { o.AvailableMemoryMB = func() int { return 1024 + 255 } })
-		h.r.Apply(docOf(wspec("o", "on_demand")))
+		h.r.Apply(docOf(wspec("o", "pinned")))
 		ch := h.ensureAsync("o")
+		waitWaiters(h, "o", 1)
 		st := h.waitState("o", StateStarting)
 		if st.Reason != ReasonAdmissionWait {
 			t.Fatalf("reason = %q", st.Reason)
@@ -811,6 +852,10 @@ func TestSpecHashChangeRestartsOnlyOnChange(t *testing.T) {
 	run := fd.running()
 	if len(run) != 1 || run[0].labels["op.workload.spec"] != "h2" {
 		t.Fatalf("running = %+v", run)
+	}
+	h.settled()
+	if got := fd.callsWith("start "); len(got) != 2 {
+		t.Fatalf("starts = %v, want exactly two", got)
 	}
 }
 
@@ -976,6 +1021,11 @@ func TestDockerUnreachableAdoptionRetries(t *testing.T) {
 	if !errors.As(err, &u) || u.Reason != ReasonDockerNotUsable {
 		t.Fatalf("Ensure = %v, want ErrUnavailable{docker_not_usable}", err)
 	}
+	for _, id := range []string{"a", "o"} {
+		if st, _ := h.status(id); st.Reason != ReasonDockerNotUsable {
+			t.Fatalf("%s status while adoption fails = %+v", id, st)
+		}
+	}
 	if len(fd.callsWith("create ")) != 0 {
 		t.Fatal("started before the adoption sweep succeeded")
 	}
@@ -1016,5 +1066,331 @@ func TestRemovedWhileStartingIsCleanedUp(t *testing.T) {
 	h.r.call(func() { n = len(h.r.ctrs) + len(h.r.timers) })
 	if n != 2 { // only the idle scan and the monitor remain
 		t.Fatalf("owner still holds %d containers+timers", n)
+	}
+}
+
+func waitWaiters(h *harness, id string, n int) {
+	h.t.Helper()
+	h.waitFor(fmt.Sprintf("%d waiters on %s", n, id), func() bool {
+		var got int
+		h.r.call(func() {
+			if c := h.r.ctrs[id]; c != nil {
+				got = len(c.waiters)
+			}
+		})
+		return got == n
+	})
+}
+
+func TestEnsureWaiterBoundedDuringBackoff(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("p", "pinned")))
+	st := h.waitState("p", StateRunning)
+	h.r.call(func() { h.r.ctrs["p"].failures = 6 }) // the next failure backs off 60 s
+	fd.crash(st.DockerID, 2)
+	h.adv(monitorInterval)
+	h.waitState("p", StateBackoff)
+	ch := h.ensureAsync("p")
+	waitWaiters(h, "p", 1)
+	h.adv(29 * time.Second)
+	select {
+	case r := <-ch:
+		t.Fatalf("returned early: %+v", r)
+	default:
+	}
+	h.adv(time.Second)
+	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
+		t.Fatalf("Ensure = %v, want ErrStartTimeout", res.err)
+	}
+	if st, _ := h.status("p"); st.State != StateBackoff {
+		t.Fatalf("the container's own lifecycle changed: %+v", st)
+	}
+}
+
+func TestAdoptionFailureAnswersWaiters(t *testing.T) {
+	fd := newFakeDocker()
+	fd.listGate = make(chan struct{})
+	fd.listErr = &docker.Error{Reason: docker.ReasonDaemonError}
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("o", "on_demand")))
+	ch := h.ensureAsync("o")
+	waitWaiters(h, "o", 1)
+	close(fd.listGate)
+	res := recvEnsure(t, ch)
+	var u ErrUnavailable
+	if !errors.As(res.err, &u) || u.Reason != ReasonDockerNotUsable {
+		t.Fatalf("Ensure = %v, want ErrUnavailable{docker_not_usable}", res.err)
+	}
+	if st := h.waitState("o", StateStopped); st.Reason != ReasonDockerNotUsable {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestRemoveAnswersWaitersNotFound(t *testing.T) {
+	fd := newFakeDocker()
+	fd.setHealthy(false)
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("o", "on_demand")))
+	ch := h.ensureAsync("o")
+	h.waitFor("probe", func() bool { return fd.probes() >= 1 })
+	h.r.Apply(docOf())
+	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrNotFound) {
+		t.Fatalf("Ensure = %v, want ErrNotFound", res.err)
+	}
+}
+
+func TestLongPullExtendsDeadlineWithinCap(t *testing.T) {
+	fd := newFakeDocker()
+	fd.pullGate = make(chan struct{})
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("o", "on_demand")))
+	ch := h.ensureAsync("o")
+	h.waitState("o", StatePulling)
+	h.adv(100 * time.Second) // well past startup (30 s): the pull extends it
+	select {
+	case r := <-ch:
+		t.Fatalf("returned during the pull: %+v", r)
+	default:
+	}
+	h.adv(469 * time.Second) // 569 s after Ensure, still pulling
+	select {
+	case r := <-ch:
+		t.Fatalf("returned before startup+540 s: %+v", r)
+	default:
+	}
+	h.adv(time.Second) // startup + 540 s: the cap, although still pulling
+	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
+		t.Fatalf("Ensure = %v, want ErrStartTimeout", res.err)
+	}
+	close(fd.pullGate)
+}
+
+func TestPullEndRetimesDeadline(t *testing.T) {
+	fd := newFakeDocker()
+	fd.pullGate = make(chan struct{})
+	fd.setHealthy(false)
+	h := newHarness(t, fd, func(o *Options) {})
+	s := wspec("o", "on_demand")
+	s.StartupTimeoutSeconds = 300 // the container's own readiness timeout is longer
+	h.r.Apply(docOf(s))
+	ch := h.ensureAsync("o")
+	h.waitState("o", StatePulling)
+	h.adv(100 * time.Second)
+	close(fd.pullGate)
+	h.waitState("o", StateStarting)
+	h.waitFor("probe", func() bool { return fd.probes() >= 1 })
+	h.adv(299 * time.Second) // 399 s after Ensure: 300 + 100 s pull credit not yet up
+	select {
+	case r := <-ch:
+		t.Fatalf("returned early: %+v", r)
+	default:
+	}
+	h.adv(time.Second)
+	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
+		t.Fatalf("Ensure = %v, want ErrStartTimeout", res.err)
+	}
+}
+
+func TestExitsAtOnceBacksOffToCap(t *testing.T) {
+	fd := newFakeDocker()
+	fd.exitOnStart = true
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("p", "pinned")))
+	starts := func() int { return len(fd.callsWith("start ")) }
+	failures := func() (n int) { h.r.call(func() { n = h.r.ctrs["p"].failures }); return n }
+	delays := []time.Duration{1, 2, 4, 8, 16, 32, 60, 60}
+	for i, d := range delays {
+		d *= time.Second
+		h.waitFor(fmt.Sprintf("backoff %d", i+1), func() bool {
+			st, _ := h.status("p")
+			return st.State == StateBackoff && starts() == i+1 && failures() == i+1
+		})
+		st, _ := h.status("p")
+		if st.Reason != ReasonExited || st.ExitCode == nil || *st.ExitCode != 1 {
+			t.Fatalf("status = %+v, want exited with code 1", st)
+		}
+		h.adv(d - time.Millisecond)
+		h.settled()
+		if starts() != i+1 {
+			t.Fatalf("step %d: started before the %v backoff elapsed", i+1, d)
+		}
+		h.adv(time.Millisecond)
+	}
+	h.waitFor("last restart", func() bool { return starts() == len(delays)+1 })
+	if backoffDelayFor(100) != backoffCap {
+		t.Fatalf("cap = %v", backoffDelayFor(100))
+	}
+}
+
+func TestWaiterOnCrashWhileStarting(t *testing.T) {
+	fd := newFakeDocker()
+	fd.setHealthy(false)
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("o", "on_demand")))
+	ch := h.ensureAsync("o")
+	h.waitFor("probe", func() bool { return fd.probes() >= 1 })
+	run := fd.running()
+	if len(run) != 1 {
+		t.Fatalf("running = %+v", run)
+	}
+	fd.crash(run[0].id, 137)
+	h.adv(monitorInterval)
+	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
+		t.Fatalf("Ensure = %v, want ErrStartTimeout", res.err)
+	}
+	st := h.waitState("o", StateBackoff)
+	if st.ExitCode == nil || *st.ExitCode != 137 || st.Restarts != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestEnsureCancelDuringAdmissionWait(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) { o.MaxContainers = 1 })
+	h.r.Apply(docOf(wspec("a", "pinned"), wspec("o", "on_demand")))
+	h.waitState("a", StateRunning)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.r.Ensure(ctx, "o")
+		done <- err
+	}()
+	h.waitState("o", StateStarting)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Ensure = %v", err)
+	}
+	h.waitState("o", StateStopped)
+	var admitWait, startup bool
+	h.r.call(func() {
+		c := h.r.ctrs["o"]
+		admitWait, startup = c.admitWait, c.startupT != nil
+	})
+	if admitWait || startup {
+		t.Fatalf("admission wait left behind: admitWait=%v startupT=%v", admitWait, startup)
+	}
+}
+
+func TestUnknownMemoryReadingSkipsMemoryCheck(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, func(o *Options) {
+		o.AvailableMemoryMB = func() int { return 0 }
+		o.MaxContainers = 1
+	})
+	h.r.Apply(docOf(wspec("a", "pinned"), wspec("b", "pinned")))
+	h.waitState("a", StateRunning)
+	if st := h.waitState("b", StateStarting); st.Reason != ReasonAdmissionWait {
+		t.Fatalf("count limit not applied: %+v", st)
+	}
+}
+
+func TestAdmissionTimeoutDoesNotCountRestart(t *testing.T) {
+	fd := newFakeDocker()
+	avail := 0
+	var mu sync.Mutex
+	h := newHarness(t, fd, func(o *Options) {
+		o.AvailableMemoryMB = func() int { mu.Lock(); defer mu.Unlock(); return avail }
+	})
+	mu.Lock()
+	avail = 1100 // below reserve + 256
+	mu.Unlock()
+	h.r.Apply(docOf(wspec("p", "pinned")))
+	h.waitState("p", StateStarting)
+	h.adv(30 * time.Second)
+	h.waitState("p", StateStartFailed)
+	mu.Lock()
+	avail = 16384
+	mu.Unlock()
+	h.adv(backoffBase)
+	st := h.waitState("p", StateRunning)
+	if st.Restarts != 0 {
+		t.Fatalf("restarts = %d for a container that never ran before", st.Restarts)
+	}
+}
+
+func TestPendingMemoryCountsOnlyNotYetRunning(t *testing.T) {
+	fd := newFakeDocker()
+	fd.setHealthy(false) // a stays starting, but its container runs in Docker
+	h := newHarness(t, fd, func(o *Options) { o.AvailableMemoryMB = func() int { return 1024 + 300 } })
+	a := wspec("a", "pinned")
+	b := wspec("b", "pinned")
+	h.r.Apply(docOf(a))
+	h.waitFor("a probing", func() bool { return fd.probes() >= 1 })
+	h.r.Apply(docOf(a, b))
+	h.waitFor("b created", func() bool { return len(fd.callsWith("start ")) == 2 })
+}
+
+func TestDefaultHealthCheckTCP(t *testing.T) {
+	serve := func(t *testing.T, hold bool) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		var conns []net.Conn
+		var mu sync.Mutex
+		t.Cleanup(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		})
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				if !hold {
+					_ = c.Close() // what Docker's port proxy does with no app behind it
+					continue
+				}
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	if defaultHealthCheck(context.Background(), serve(t, false), "") {
+		t.Fatal("accept-and-close reported ready")
+	}
+	if !defaultHealthCheck(context.Background(), serve(t, true), "") {
+		t.Fatal("accept-and-hold reported not ready")
+	}
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	if defaultHealthCheck(context.Background(), addr, "") {
+		t.Fatal("refused connection reported ready")
+	}
+}
+
+func TestDefaultHealthCheckHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			w.WriteHeader(http.StatusNoContent)
+		case "/redirect":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if !defaultHealthCheck(context.Background(), addr, "/ok") {
+		t.Fatal("2xx reported not ready")
+	}
+	if defaultHealthCheck(context.Background(), addr, "/fail") {
+		t.Fatal("5xx reported ready")
+	}
+	if defaultHealthCheck(context.Background(), addr, "/redirect") {
+		t.Fatal("a redirect was followed or counted as ready")
+	}
+	srv.Close()
+	if defaultHealthCheck(context.Background(), addr, "/ok") {
+		t.Fatal("closed server reported ready")
 	}
 }

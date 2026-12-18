@@ -5,6 +5,7 @@ package wlrt
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -45,6 +46,15 @@ type ctr struct {
 	admitWait bool // waiting in starting/admission_wait
 	restart   bool // start again after the current stop (spec hash change)
 	removed   bool // no longer in the document: stop, clean up, forget
+
+	// attemptStarted: the latest attempt got as far as a started Docker
+	// container (a retry after it counts as a restart; a container that
+	// never ran, e.g. after an admission timeout, does not).
+	attemptStarted bool
+	// pullAccum is the total time spent in pulling, pullSince when the
+	// current pulling spell began: a waiter's deadline is extended by it.
+	pullAccum time.Duration
+	pullSince time.Time
 
 	failures int    // crash/start-failure streak (backoff exponent)
 	failKind string // StateCrashed or StateStartFailed: the state a lapsed backoff settles in
@@ -90,10 +100,32 @@ func (c *ctr) idleTimeout() time.Duration {
 
 // setState records a state (since moves only when the state changes).
 func (r *Runtime) setState(c *ctr, state, reason string) {
-	if c.state != state {
-		c.since = r.clk.Now()
+	prev := c.state
+	if prev != state {
+		now := r.clk.Now()
+		c.since = now
+		switch {
+		case state == StatePulling:
+			c.pullSince = now
+		case prev == StatePulling:
+			c.pullAccum += now.Sub(c.pullSince)
+		}
 	}
 	c.state, c.reason = state, reason
+	if prev == StatePulling && state != StatePulling {
+		// The pull credit is final now: re-time every waiter's deadline.
+		for _, w := range c.waiters {
+			r.armWaiter(c, w)
+		}
+	}
+}
+
+// pullTotal is the container's cumulative pulling time at now.
+func (c *ctr) pullTotal(now time.Time) time.Duration {
+	if c.state == StatePulling {
+		return c.pullAccum + now.Sub(c.pullSince)
+	}
+	return c.pullAccum
 }
 
 // blocked describes why a container may not run at all.
@@ -163,6 +195,12 @@ func (r *Runtime) reconcile(c *ctr) {
 		r.failWaiters(c, ErrUnavailable{Reason: b.unavailable})
 		return
 	}
+	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
+		// The adoption sweep failed: nothing can start until it succeeds.
+		r.setState(c, StateStopped, ReasonDockerNotUsable)
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonDockerNotUsable})
+		return
+	}
 	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable)) {
 		r.setState(c, StateStopped, "")
 	}
@@ -185,15 +223,19 @@ func (r *Runtime) reconcile(c *ctr) {
 
 // beginStart runs the start pipeline for an admitted c.
 func (r *Runtime) beginStart(c *ctr) {
-	if c.failures > 0 {
+	if c.failures > 0 && c.attemptStarted {
 		c.restarts++
 	}
+	c.attemptStarted = false
 	c.busy, c.healthBusy, c.inspectBusy = true, false, false
 	c.gen++
 	gen := c.gen
 	c.restart = false
 	r.setState(c, StateStarting, "")
 	spec := c.spec
+	// The container and its network are both named op-wl-<id>: Docker keeps
+	// container and network names in separate namespaces, and the client
+	// refuses any network mode that is not op-wl-<id>.
 	network := docker.NetworkPrefix + c.id
 	cfg := BuildCreateConfig(spec, network, 0)
 	c.runningHash, c.runningImage = spec.SpecHash, spec.Image
@@ -296,8 +338,15 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 		return
 	}
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
+	c.attemptStarted = true
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)
+		return
+	}
+	if !res.info.Running {
+		// Exited at once (before the inspect): a failed start with its exit
+		// code, not a missing port.
+		r.exited(c, res.info, StateStartFailed)
 		return
 	}
 	if c.spec.Port == nil || *c.spec.Port <= 0 {
@@ -495,19 +544,28 @@ func (r *Runtime) inspected(c *ctr, gen uint64, info docker.ContainerInfo, err e
 	if err == nil && info.Running {
 		return
 	}
-	reason := ReasonExited
-	if err == nil {
-		code := info.ExitCode
-		c.exitCode = &code
-		if info.OOMKilled {
-			reason = ReasonOOMKilled
-		}
+	if err != nil {
+		info = docker.ContainerInfo{ExitCode: -1} // vanished: no exit code to report
 	}
 	kind := StateCrashed
 	if c.state == StateStarting {
 		kind = StateStartFailed
-		r.failWaiters(c, ErrStartTimeout)
 	}
+	r.exited(c, info, kind)
+}
+
+// exited handles a container that stopped on its own: record the exit code
+// (-1 = unknown, not recorded), answer waiters, clean up, back off.
+func (r *Runtime) exited(c *ctr, info docker.ContainerInfo, kind string) {
+	reason := ReasonExited
+	if info.ExitCode >= 0 {
+		code := info.ExitCode
+		c.exitCode = &code
+	}
+	if info.OOMKilled {
+		reason = ReasonOOMKilled
+	}
+	r.failWaiters(c, ErrStartTimeout)
 	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: kind})
 }
 
@@ -567,18 +625,12 @@ var healthClient = &http.Client{
 }
 
 // defaultHealthCheck: HTTP GET path answering 2xx when a health path is set,
-// else a TCP connect to addr.
+// else a TCP connect to addr that the peer keeps open (see tcpReady).
 func defaultHealthCheck(ctx context.Context, addr, path string) bool {
 	ctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
 	defer cancel()
 	if path == "" {
-		var d net.Dialer
-		conn, err := d.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
+		return tcpReady(ctx, addr)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, http.NoBody)
 	if err != nil {
@@ -591,4 +643,31 @@ func defaultHealthCheck(ctx context.Context, addr, path string) bool {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+// tcpReady dials addr and then reads for tcpSettle. Docker's port proxy
+// accepts on the published port before the app listens and then closes the
+// connection (EOF or reset): that is not ready. A connection that stays open
+// quietly (read deadline) or sends data is ready.
+func tcpReady(ctx context.Context, addr string) bool {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close() }()
+	deadline := time.Now().Add(tcpSettle)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return false
+	}
+	var b [1]byte
+	_, err = conn.Read(b[:])
+	if err == nil {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

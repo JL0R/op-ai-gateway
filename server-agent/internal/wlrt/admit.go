@@ -18,7 +18,9 @@ func (r *Runtime) admit(c *ctr) bool {
 			continue
 		}
 		held++
-		if o.state == StateStarting || o.state == StatePulling {
+		if o.busy && o.dockerID == "" && (o.state == StateStarting || o.state == StatePulling) {
+			// Being pulled or created: its memory is not in the live
+			// reading yet. One already running in Docker is.
 			pendingMB += o.spec.MemoryMB
 		}
 	}
@@ -30,7 +32,9 @@ func (r *Runtime) admit(c *ctr) bool {
 	}
 	avail := r.o.AvailableMemoryMB()
 	if avail <= 0 {
-		return false // no reading yet: wait for one
+		// No reading (none yet, or a host where it is unavailable, macOS
+		// being best-effort): only the count limit applies.
+		return true
 	}
 	return c.spec.MemoryMB <= avail-r.o.MemoryReserveMB-pendingMB
 }
@@ -73,6 +77,7 @@ func (r *Runtime) admissionTimedOut(c *ctr) {
 	c.admitWait = false
 	c.failures++
 	c.failKind = StateStartFailed
+	c.attemptStarted = false // never ran: its retry is not a restart
 	r.setState(c, StateStartFailed, ReasonAdmissionWait)
 	r.failWaiters(c, ErrStartTimeout)
 	if c.protected() {

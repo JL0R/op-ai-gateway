@@ -23,7 +23,7 @@ type adoptResult struct {
 
 // beginAdoption sweeps the containers labelled op.workload=1 against the
 // applied document (spec §8.4): one whose id and spec hash match and that is
-// running is adopted as is; every other one is stopped and removed with its
+// running is adopted as is; every other one is force-removed with its
 // network. Unlabelled containers are never listed, so never touched.
 func (r *Runtime) beginAdoption() {
 	r.adopt = adoptRunning
@@ -60,7 +60,9 @@ func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string) ado
 		stale = append(stale, s)
 	}
 	for _, s := range stale {
-		_ = d.Stop(ctx, s.ID, stopGrace) // best effort; Remove forces
+		// A force remove, no graceful stop: a stale container belongs to no
+		// current spec, and a 10 s grace per container would hold every
+		// start behind a long sweep.
 		if err := d.Remove(ctx, s.ID); err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
 			continue // the next start's sweep of that id retries
 		}
@@ -76,11 +78,9 @@ func (r *Runtime) adoptDone(res adoptResult) {
 	if res.err != nil {
 		r.adopt = adoptNone
 		r.dockerErr = reasonOf(res.err)
-		if isDockerUnusable(r.dockerErr) {
-			for _, id := range r.sortedIDs() {
-				r.failWaiters(r.ctrs[id], ErrUnavailable{Reason: ReasonDockerNotUsable})
-			}
-		}
+		// Any failure: nothing can start until a retry succeeds, so no
+		// waiter is left hanging and every container says why.
+		r.reconcileAll()
 		r.cancel(&r.adoptT)
 		r.adoptT = r.after(adoptRetryInterval, func() {
 			r.adoptT = nil
