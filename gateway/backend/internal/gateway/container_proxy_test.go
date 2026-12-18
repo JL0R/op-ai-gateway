@@ -19,6 +19,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -949,6 +950,109 @@ func TestContainerProxySessionRecheck(t *testing.T) {
 		}
 		if d := time.Since(start); d > 3*time.Second {
 			t.Fatalf("closed after %v", d)
+		}
+		waitContainerLog(t, logs, "container session closed", `"reason":"token_revoked"`)
+	})
+}
+
+// recheckProbeStore is the env's token store as an auth.BearerRechecker
+// whose re-check answer a test can steer, counting LookupBearer calls.
+type recheckProbeStore struct {
+	*auth.TokenStore
+	lookups atomic.Int32
+
+	mu       sync.Mutex
+	err      error  // RecheckBearer's error when set
+	swapToID string // RecheckBearer answers with this token ID when set
+}
+
+func (p *recheckProbeStore) LookupBearer(header string) (auth.Token, bool) {
+	p.lookups.Add(1)
+	return p.TokenStore.LookupBearer(header)
+}
+
+func (p *recheckProbeStore) RecheckBearer(ctx context.Context, header string) (auth.Token, error) {
+	p.mu.Lock()
+	err, swap := p.err, p.swapToID
+	p.mu.Unlock()
+	if err != nil {
+		return auth.Token{}, err
+	}
+	token, err := p.TokenStore.RecheckBearer(ctx, header)
+	if err == nil && swap != "" {
+		token.ID = swap
+	}
+	return token, err
+}
+
+func (p *recheckProbeStore) set(err error, swapToID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err, p.swapToID = err, swapToID
+}
+
+// lookupOnlyStore hides the token store's BearerRechecker.
+type lookupOnlyStore struct{ tokens *auth.TokenStore }
+
+func (l lookupOnlyStore) LookupBearer(header string) (auth.Token, bool) {
+	return l.tokens.LookupBearer(header)
+}
+
+// TestContainerProxyBearerRecheck pins the session re-check's credential
+// half: a BearerRechecker is asked instead of LookupBearer (which may write
+// the token's last use), only ErrBearerRefused and a different token are a
+// revoked token, and any other store error closes as grant_check_failed.
+func TestContainerProxyBearerRecheck(t *testing.T) {
+	openStream := func(t *testing.T, env *containerProxyEnv) *bufio.Reader {
+		t.Helper()
+		env.srv.containerRecheckInterval = 100 * time.Millisecond
+		resp := env.do(t, http.MethodGet, "/containers/"+containerProxySlug+"/sse", "user-secret", nil, nil)
+		t.Cleanup(func() { resp.Body.Close() })
+		reader := bufio.NewReader(resp.Body)
+		if line, err := readSSELine(reader); err != nil || line != "data: hello" {
+			t.Fatalf("first event %q %v", line, err)
+		}
+		return reader
+	}
+	cases := []struct {
+		name, reason string
+		err          error
+		swapToID     string
+	}{
+		{"refused bearer", "token_revoked", auth.ErrBearerRefused, ""},
+		{"a different token", "token_revoked", nil, "tok_other"},
+		{"transient store error", "grant_check_failed", errors.New("database is locked"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newContainerProxyEnv(t, false)
+			probe := &recheckProbeStore{TokenStore: env.tokens}
+			env.srv.Tokens = probe
+			logs := captureContainerLogs(t)
+			reader := openStream(t, env)
+			admitted := probe.lookups.Load()
+			time.Sleep(350 * time.Millisecond) // several re-checks pass
+			if n := probe.lookups.Load(); n != admitted {
+				t.Fatalf("the re-check called LookupBearer %d time(s); a BearerRechecker store must be re-checked side-effect free", n-admitted)
+			}
+			probe.set(tc.err, tc.swapToID)
+			if _, err := readSSELine(reader); err == nil {
+				t.Fatal("the stream went on after the re-check refused")
+			}
+			waitContainerLog(t, logs, "container session closed", `"reason":"`+tc.reason+`"`)
+			if n := probe.lookups.Load(); n != admitted {
+				t.Fatalf("LookupBearer called %d time(s) on re-check", n-admitted)
+			}
+		})
+	}
+	t.Run("a store without RecheckBearer falls back to LookupBearer", func(t *testing.T) {
+		env := newContainerProxyEnv(t, false)
+		env.srv.Tokens = lookupOnlyStore{tokens: env.tokens}
+		logs := captureContainerLogs(t)
+		reader := openStream(t, env)
+		env.tokens.RemoveToken("tok_user")
+		if _, err := readSSELine(reader); err == nil {
+			t.Fatal("the stream went on after the token was removed")
 		}
 		waitContainerLog(t, logs, "container session closed", `"reason":"token_revoked"`)
 	})

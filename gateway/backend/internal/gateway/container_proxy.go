@@ -249,7 +249,8 @@ func (s *Server) handleContainerProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyContainer(rec, r, containerProxyTarget{
-		container: c, slug: slug, path: path, rawPath: rest, route: route, credential: credential,
+		container: c, slug: slug, path: path, rawPath: rest, route: route,
+		credential: credential, tokenID: token.ID,
 	}, entry)
 }
 
@@ -260,6 +261,7 @@ type containerProxyTarget struct {
 	path, rawPath string // the remainder after /containers/<slug>, unescaped and escaped
 	route         portal.ContainerRouterTarget
 	credential    string // the caller's Authorization value, for the session re-check; never logged
+	tokenID       string // the admitted token; the re-check must resolve to the same one
 }
 
 // proxyContainer forwards r to the agent router with the container timer
@@ -292,21 +294,23 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	var revoked, bodyDone atomic.Bool
+	var revoked, bodyDone, upgraded atomic.Bool
 	hasBody := r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody
 	rc := http.NewResponseController(w)
+	// unblockBody ends a request-body read that waits on a stalled client.
+	// It never touches an upgraded connection: after a 101 the connection
+	// belongs to the WebSocket relay, which ends on cancel alone.
+	unblockBody := func() {
+		if hasBody && !bodyDone.Load() && !upgraded.Load() {
+			_ = rc.SetReadDeadline(time.Now())
+		}
+	}
 	// abort ends the exchange. The outbound transport returns only once its
 	// body writer stopped, so a body read that blocks on a stalled client is
-	// unblocked by an immediate read deadline (the body is not complete, so
-	// this is never an upgraded connection).
-	abort := cancel
-	if hasBody {
-		abort = func() {
-			cancel()
-			if !bodyDone.Load() {
-				_ = rc.SetReadDeadline(time.Now())
-			}
-		}
+	// unblocked by an immediate read deadline.
+	abort := func() {
+		cancel()
+		unblockBody()
 	}
 	idle := newIdleWatch(t.route.IdleTimeout, abort)
 	defer idle.stop()
@@ -318,14 +322,10 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 		// and net/http must not try to drain the body before the headers
 		// (it would block on a client that stopped sending).
 		_ = rc.EnableFullDuplex()
-		defer func() {
-			// A body left unread (an early answer, a stalled upload) must not
-			// hold the handler: net/http reads it after the handler, and the
-			// read deadline is lifted.
-			if !bodyDone.Load() {
-				_ = rc.SetReadDeadline(time.Now())
-			}
-		}()
+		// A body left unread (an early answer, a stalled upload) must not
+		// hold the handler: net/http reads it after the handler, and the read
+		// deadline is lifted.
+		defer unblockBody()
 		idle.start()
 	} else {
 		headers.arm()
@@ -363,6 +363,7 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 			}
 			hardenContainerResponse(res.Header)
 			if res.StatusCode == http.StatusSwitchingProtocols {
+				upgraded.Store(true)
 				entry.status.Store(int64(res.StatusCode))
 				if conn, ok := res.Body.(io.ReadWriteCloser); ok {
 					res.Body = &countingConn{ReadWriteCloser: conn, in: &entry.bytesIn, out: &entry.bytesOut, idle: idle}
@@ -402,8 +403,9 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 }
 
 // recheckContainerSession re-checks a running response or WebSocket session
-// every containerRecheckEvery (60 s): the caller's token must still resolve
-// with a container scope, the workload module must be on and the grant must
+// every containerRecheckEvery (60 s): the caller's credential must still
+// resolve to the admitted token with a container scope (containerBearerRecheck),
+// the workload module must be on and the grant must
 // still hold for the same container. Any failure, a store error included
 // (fail closed: a client simply reconnects), ends the session. It returns
 // when ctx ends.
@@ -438,12 +440,9 @@ func (s *Server) recheckContainerSession(ctx context.Context, t containerProxyTa
 // containerSessionRefusal is "" while the session may go on, else the reason
 // it must end.
 func (s *Server) containerSessionRefusal(ctx context.Context, t containerProxyTarget) string {
-	if s.Tokens == nil {
-		return "token_revoked"
-	}
-	token, ok := s.Tokens.LookupBearer(t.credential)
-	if !ok || !hasAnyScope(token, containerProxyScopes) {
-		return "token_revoked"
+	token, reason := s.containerBearerRecheck(ctx, t)
+	if reason != "" {
+		return reason
 	}
 	if err := s.Portal.RequireWorkloadModule(ctx); err != nil {
 		return "module_disabled"
@@ -456,6 +455,38 @@ func (s *Server) containerSessionRefusal(ctx context.Context, t containerProxyTa
 		return "grant_check_failed"
 	}
 	return ""
+}
+
+// containerBearerRecheck re-resolves the session's credential. A store that
+// implements auth.BearerRechecker is asked side-effect free and with ctx
+// (LookupBearer may record the token's use, uncancellably); only
+// auth.ErrBearerRefused is a definite refusal, any other error is a failed
+// read (grant_check_failed, still fail closed). The credential must resolve
+// to the admitted token with a container scope.
+func (s *Server) containerBearerRecheck(ctx context.Context, t containerProxyTarget) (auth.Token, string) {
+	if s.Tokens == nil {
+		return auth.Token{}, "token_revoked"
+	}
+	var token auth.Token
+	if rechecker, ok := s.Tokens.(auth.BearerRechecker); ok {
+		var err error
+		token, err = rechecker.RecheckBearer(ctx, t.credential)
+		switch {
+		case errors.Is(err, auth.ErrBearerRefused):
+			return auth.Token{}, "token_revoked"
+		case err != nil:
+			return auth.Token{}, "grant_check_failed"
+		}
+	} else {
+		var ok bool
+		if token, ok = s.Tokens.LookupBearer(t.credential); !ok {
+			return auth.Token{}, "token_revoked"
+		}
+	}
+	if token.ID != t.tokenID || !hasAnyScope(token, containerProxyScopes) {
+		return auth.Token{}, "token_revoked"
+	}
+	return token, ""
 }
 
 // rewriteContainerRequest builds the outbound request: the router URL with the
