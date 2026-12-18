@@ -65,6 +65,11 @@ const sinceMirrorPhase5 = "0.33.0"
 // variants and platforms in the storage layout.
 const sinceStorageVersions = "0.34.0"
 
+// sinceWorkloadServers is the release that shipped the workload-server
+// foundation (the workload opt-in settings, the capability probe and the
+// workload block of the telemetry sample): the branch's single MINOR bump.
+const sinceWorkloadServers = "0.35.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -657,6 +662,15 @@ var Features = []Feature{
 	//
 	// Since is 0.34.0 (the storage package versions bump).
 	{Name: FeatureInstalledVerify, Since: sinceStorageVersions},
+	// workload_role: this agent reports the workload block (which of the
+	// native, docker and vm kinds the host offers and why not) so the gateway
+	// can offer it as a workload server. Declared unconditionally, like
+	// storage_role: whether an opt-in is set and what the probe found travels
+	// in Sample.Workload (absent without any opt-in), not here: the registry
+	// is static, so no capabilities template bit is needed.
+	//
+	// Since is 0.35.0 (the workload servers bump).
+	{Name: FeatureWorkloadRole, Since: sinceWorkloadServers},
 }
 
 // FeatureStorageVersions names the storage_versions feature (see its
@@ -766,6 +780,9 @@ const FeatureStorageTarget = "storage_target"
 // FeatureRuntimeInstalledBinaries names the runtime_installed_binaries feature
 // (see its registry entry).
 const FeatureRuntimeInstalledBinaries = "runtime_installed_binaries"
+
+// FeatureWorkloadRole names the workload_role feature (see its registry entry).
+const FeatureWorkloadRole = "workload_role"
 
 // FeatureNames returns every feature name in Features, in registry order.
 func FeatureNames() []string {

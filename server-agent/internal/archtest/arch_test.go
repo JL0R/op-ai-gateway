@@ -78,6 +78,7 @@ var allowedDeps = map[string][]string{
 		"internal/storage",
 		"internal/transfer",
 		"internal/trust",
+		"internal/workload",
 	},
 	"internal/agent": {
 		"internal/certinstall",

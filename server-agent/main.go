@@ -35,6 +35,7 @@ import (
 	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
+	"op-ai-server-agent/internal/workload"
 	goruntime "runtime"
 	"slices"
 
@@ -121,6 +122,19 @@ func main() {
 	deps := agent.Deps{Host: host, GPUs: gpus, Scraper: scraper, Loaded: loaded, Power: power, Temp: temp, Disks: collector.NewDiskCollector(), CertSync: certInstaller}
 	if trustRefresher != nil {
 		deps.TrustSync = trustRefresher
+	}
+	// The workload prober exists only with at least one opt-in, so
+	// deps.Workload stays a genuine nil interface otherwise (no block on the
+	// wire).
+	if cfg.WorkloadConfigured() {
+		deps.Workload = workload.New(workload.Options{
+			AllowNative:  cfg.WorkloadAllowNative,
+			AllowDocker:  cfg.WorkloadAllowDocker,
+			AllowQEMU:    cfg.WorkloadAllowQEMU,
+			DockerSocket: workload.ResolveDockerSocket(cfg.WorkloadDockerSocket, os.Getenv),
+			GOOS:         goruntime.GOOS,
+			GOARCH:       goruntime.GOARCH,
+		})
 	}
 
 	// cert_mode=proxy: stand up the agent-side TLS-terminating reverse proxy and

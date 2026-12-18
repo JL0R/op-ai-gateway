@@ -91,7 +91,11 @@ func New(o Options) *Prober {
 func runVersion(ctx context.Context, bin string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	// A child that keeps stdout open past the kill must not outlive the
+	// timeout: Wait gives up on the pipe after WaitDelay.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	return string(out), err
 }
 

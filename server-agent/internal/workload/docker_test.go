@@ -96,6 +96,21 @@ func TestDockerUnreachable(t *testing.T) {
 	noSlash(t, d)
 }
 
+// TestDockerRefusedDial: a socket file that exists but whose daemon is gone
+// (connect ECONNREFUSED, wrapped the way net.Dial returns it) is unreachable.
+func TestDockerRefusedDial(t *testing.T) {
+	o := dockerOnly("/run/docker.sock")
+	o.Stat = func(string) (os.FileInfo, error) { return nil, nil }
+	o.Dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	}
+	d := New(o).Caps(context.Background()).Docker
+	if d.Available || d.Reason != "docker_unreachable" || !d.Allowed {
+		t.Fatalf("docker = %+v", d)
+	}
+	noSlash(t, d)
+}
+
 func TestDockerWindowsUnsupported(t *testing.T) {
 	o := dockerOnly("/x")
 	o.GOOS = "windows"

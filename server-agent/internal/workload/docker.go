@@ -39,6 +39,7 @@ func (p *Prober) probeDocker(ctx context.Context) *sample.WorkloadKindCaps {
 	ctx, cancel := context.WithTimeout(ctx, dockerTimeout)
 	defer cancel()
 	client := p.dockerClient()
+	defer client.CloseIdleConnections()
 	var ver struct {
 		Version string `json:"Version"`
 	}

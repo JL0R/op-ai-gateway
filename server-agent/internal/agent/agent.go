@@ -656,7 +656,17 @@ import (
 // file-system error; they name the job and the error class (fsx.PathFree), a
 // replaced blob by its SHA-256. Job reports, codes and messages are
 // unchanged. No agent.Features entry is added.
-const Version = "0.34.2"
+//
+// 0.34.2 -> 0.35.0 is the single bump for the workload-server foundation.
+// MINOR: agent.Features gains workload_role, declared unconditionally; the
+// agent gains the opt-in settings workload_allow_native,
+// workload_allow_docker, workload_allow_qemu and workload_docker_socket
+// (file and environment only), and a host with at least one opt-in probes
+// its native, Docker and QEMU capabilities at start and every five minutes
+// (cached, no Docker SDK) and reports them as the sample's workload block
+// with stable reason codes and never a path or raw error text. Without an
+// opt-in the block is absent.
+const Version = "0.35.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -879,6 +889,12 @@ type storageHook interface {
 	Caps() *sample.StorageCaps
 	PendingInventory() (*[]sample.StoragePackageInventory, func())
 	ResendInventory()
+}
+
+// workloadHook is the optional workload capability probe: its cached result
+// travels on every sample (nil = no opt-in). *workload.Prober satisfies it.
+type workloadHook interface {
+	Caps(ctx context.Context) *sample.WorkloadCaps
 }
 
 // installHook is the optional copy-target role: its capabilities travel on
@@ -1217,6 +1233,7 @@ type Agent struct {
 	// triggerTransferSync, the same type and rules as runtimeSync.
 	transfers      transferDriver
 	storage        storageHook
+	workload       workloadHook
 	install        installHook
 	mirror         mirrorHook
 	transferWake   <-chan json.RawMessage
@@ -1366,6 +1383,9 @@ type Deps struct {
 	// Storage is the storage-server role (nil = absent; assign only a
 	// proven-non-nil value).
 	Storage storageHook
+	// Workload is the workload capability probe (nil = no workload opt-in;
+	// assign only a proven-non-nil value).
+	Workload workloadHook
 	// Install is the copy-target role (nil = absent, e.g. the installer
 	// failed to open its dirs; assign only a proven-non-nil value).
 	Install installHook
@@ -1494,6 +1514,7 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 	}
 	a.transfers = d.Transfers
 	a.storage = d.Storage
+	a.workload = d.Workload
 	a.install = d.Install
 	a.mirror = d.Mirror
 	a.certReloaders = d.CertReloaders
@@ -3479,6 +3500,9 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	if a.storage != nil {
 		s.Storage = a.storage.Caps()
 		s.StorageInventory, storageDelivered = a.storage.PendingInventory()
+	}
+	if a.workload != nil {
+		s.Workload = a.workload.Caps(ctx)
 	}
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.
