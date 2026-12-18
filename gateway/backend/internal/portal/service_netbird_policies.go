@@ -272,6 +272,18 @@ func activePortStrings(apps []routing.Application, extra ...int) []string {
 // server -- only to reopen it seconds later. An agent that declares its features
 // without storage_role closes it on the next reconcile.
 func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) ([]string, bool) {
+	routerPort, err := s.workloadRouterPolicyPort(ctx, server)
+	if err != nil {
+		slog.Debug("policy reconcile: workload router port", "server_id", server.ID, "error", err)
+		return nil, false
+	}
+	return s.policyPorts(ctx, server, routerPort)
+}
+
+// policyPorts is the server's active port set (see activeAppPorts) with
+// routerPort (0 = none) added as an extra. Without the router port it is the
+// set the router port must not collide with.
+func (s *Service) policyPorts(ctx context.Context, server routing.AIServer, routerPort int) ([]string, bool) {
 	apps, err := s.routes.ApplicationsByServer(ctx, server.ID)
 	if err != nil {
 		slog.Debug("policy reconcile: list apps", "server_id", server.ID, "error", err)
@@ -287,11 +299,6 @@ func (s *Service) activeAppPorts(ctx context.Context, server routing.AIServer) (
 	undeclaredUnknown := s.agentFeatures != nil && !s.agentFeatures.Known(server.ID)
 	if (st.Effective || (undeclaredUnknown && (st.BinariesDir || st.ModelsDir))) && st.ListenPort > 0 {
 		extra = append(extra, st.ListenPort)
-	}
-	routerPort, err := s.workloadRouterPolicyPort(ctx, server)
-	if err != nil {
-		slog.Debug("policy reconcile: workload router port", "server_id", server.ID, "error", err)
-		return nil, false
 	}
 	if routerPort > 0 {
 		extra = append(extra, routerPort)

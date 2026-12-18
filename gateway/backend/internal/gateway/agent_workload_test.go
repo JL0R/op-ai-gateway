@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -128,4 +129,75 @@ func TestPushWorkloadDocumentGatedOnFeature(t *testing.T) {
 	if raw, ok := confirmNoFrameArrives(conn); ok {
 		t.Fatalf("a failed derivation pushed: %s", raw)
 	}
+}
+
+type reconcileRecorder struct {
+	portal.API
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *reconcileRecorder) ReconcileWorkloadRouterPolicy(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, id)
+}
+
+func (r *reconcileRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.calls
+	r.calls = nil
+	return out
+}
+
+// TestIngestWorkloadDockerFlipPushesAndReconciles: the first sample that makes
+// the declaration known, a flip of workload_docker and an unreadable sample that
+// forgets a known declaration reconcile the access policy; an unchanged sample
+// does not. The first two also push the document.
+func TestIngestWorkloadDockerFlipPushesAndReconciles(t *testing.T) {
+	ctx := context.Background()
+	srv := NewTestServer()
+	rec := &reconcileRecorder{API: srv.Portal}
+	srv.Portal = rec
+	conn := &agentStreamConn{out: make(chan []byte, agentStreamQueueCapacity)}
+	srv.AgentStreams.add(workloadServerID, conn)
+	ingest := func(body string) {
+		t.Helper()
+		req, raw := ingestReq(t, body)
+		if err := srv.ingestTelemetrySample(ctx, workloadServerID, req, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const withDocker = `{"host":{"cpu_util_pct":1},"capabilities":{"features":["workload_docker"]}}`
+	const without = `{"host":{"cpu_util_pct":1},"capabilities":{"features":["runtime_manager"]}}`
+	const unreadable = `{"host":{"cpu_util_pct":1},"capabilities":"x"}`
+	want := func(name string, n int) {
+		t.Helper()
+		if got := rec.take(); len(got) != n {
+			t.Fatalf("%s: reconciles = %v, want %d", name, got, n)
+		}
+	}
+
+	ingest(withDocker) // first known declaration, declares docker
+	want("first known", 1)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("first declaring sample pushed no workload_config frame")
+	}
+	ingest(withDocker)
+	want("unchanged", 0)
+	ingest(without) // flip off
+	want("flip off", 1)
+	ingest(withDocker) // flip on
+	want("flip on", 1)
+	if _, ok := waitForFrame(conn); !ok {
+		t.Fatal("flip on pushed no frame")
+	}
+	ingest(unreadable) // forgets a known declaration
+	want("forgotten", 1)
+	if raw, ok := confirmNoFrameArrives(conn); ok {
+		t.Fatalf("an unreadable sample pushed a document: %s", raw)
+	}
+	ingest(unreadable) // already unknown
+	want("still unknown", 0)
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,8 @@ func newWorkloadDocFixture(t *testing.T) workloadDocFixture {
 		t.Fatal(err)
 	}
 	s.agentFeatures = fakeAgentFeatures{wl.ID: {AgentFeatureWorkloadDocker}}
+	// Mutators start background policy reconciles; none may outlive the test.
+	t.Cleanup(s.waitPolicySideEffects)
 	req := validContainerRequest(wl.ID)
 	req.Env = map[string]string{"PLAIN": "visible"}
 	req.Args = []string{"--serve"}
@@ -293,6 +296,7 @@ func TestSetServerWorkloadRouterPort(t *testing.T) {
 func TestServerAccessPolicyOpensWorkloadRouterPort(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	svc, routes := newNetbirdServerTestService(t, now)
+	t.Cleanup(svc.waitPolicySideEffects)
 	ctx := context.Background()
 	srv := routing.AIServer{ID: "srvW", Name: "W", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now}
 	if err := routes.CreateAIServer(ctx, srv); err != nil {
@@ -333,10 +337,10 @@ func TestServerAccessPolicyOpensWorkloadRouterPort(t *testing.T) {
 	if got := ports(); len(got) != 0 {
 		t.Fatalf("no feature registry: %v", got)
 	}
-	// While the declaration is unknown (gateway restart) the port stays open,
-	// like the storage listener port, so the policy is not deleted and recreated.
+	// While the declaration is unknown (gateway restart, unreadable sample) the
+	// port is closed: it opens on the first sample that declares workload_docker.
 	svc.agentFeatures = fakeAgentFeatures{}
-	if got := ports(); !reflect.DeepEqual(got, def) {
+	if got := ports(); len(got) != 0 {
 		t.Fatalf("declaration unknown: %v", got)
 	}
 	// A configured port wins; the role missing closes it.
@@ -352,5 +356,87 @@ func TestServerAccessPolicyOpensWorkloadRouterPort(t *testing.T) {
 	}
 	if got := ports(); len(got) != 0 {
 		t.Fatalf("role missing: %v", got)
+	}
+}
+
+func TestAgentWorkloadDocumentOpenFailures(t *testing.T) {
+	t.Run("registry credential", func(t *testing.T) {
+		x := newWorkloadDocFixture(t)
+		c, err := x.s.routes.WorkloadContainer(x.ctx, x.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.RegistryAuth = "enc:!!broken-registry!!"
+		if err := x.s.routes.UpdateWorkloadContainer(x.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		_, err = x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+		if err == nil || strings.Contains(err.Error(), "broken-registry") {
+			t.Fatalf("registry credential failure = %v", err)
+		}
+	})
+	t.Run("router token", func(t *testing.T) {
+		x := newWorkloadDocFixture(t)
+		if err := x.s.routes.SetServerWorkloadRouter(x.ctx, x.wl.ID, 0, "enc:!!broken-token!!"); err != nil {
+			t.Fatal(err)
+		}
+		doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+		if err == nil || strings.Contains(err.Error(), "broken-token") {
+			t.Fatalf("router token failure = %v (doc %+v)", err, doc)
+		}
+	})
+}
+
+// reversedContainersStore returns a server's containers in reverse id order.
+type reversedContainersStore struct {
+	*routing.MemoryStore
+}
+
+func (r reversedContainersStore) WorkloadContainersByServer(ctx context.Context, id string) ([]routing.WorkloadContainer, error) {
+	list, err := r.MemoryStore.WorkloadContainersByServer(ctx, id)
+	slices.Reverse(list)
+	return list, err
+}
+
+func TestAgentWorkloadDocumentETagIndependentOfStoreOrder(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	req := validContainerRequest(x.wl.ID)
+	req.Slug = "app-two"
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.f.system, req); err != nil {
+		t.Fatal(err)
+	}
+	a, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil || len(a.Containers) != 2 {
+		t.Fatalf("doc = %+v %v", a, err)
+	}
+	mem, ok := x.s.routes.(*routing.MemoryStore)
+	if !ok {
+		t.Skip("memory store expected")
+	}
+	x.s.routes = reversedContainersStore{mem}
+	b, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil || b.ETag != a.ETag || b.Containers[0].ID != a.Containers[0].ID {
+		t.Fatalf("a reordered store result moved the document: %q vs %q", a.ETag, b.ETag)
+	}
+}
+
+func TestSetServerWorkloadRouterPortRefusesCollisions(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	for _, port := range []int{22, 80, 1023} {
+		if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, port); !errors.Is(err, ErrWorkloadRouterPortInvalid) {
+			t.Fatalf("port %d = %v", port, err)
+		}
+	}
+	now := time.Now().UTC()
+	seedApp(t, x.s.routes.(*routing.MemoryStore), "app-9090", x.wl.ID, 9090, routing.ServerStatusActive, now)
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 9090); !errors.Is(err, ErrWorkloadRouterPortInvalid) {
+		t.Fatalf("application port = %v", err)
+	}
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 9091); err != nil {
+		t.Fatalf("free port = %v", err)
+	}
+	// Moving the router off its own port is not a collision with itself.
+	if _, err := x.s.SetServerWorkloadRouterPort(x.ctx, x.f.system, x.wl.ID, 9091); err != nil {
+		t.Fatalf("same port again = %v", err)
 	}
 }

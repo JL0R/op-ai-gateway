@@ -6,8 +6,10 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,5 +106,77 @@ func TestServerWorkloadKindsEndpointPut(t *testing.T) {
 	}
 	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/servers/srv_wl/workload-kinds", ""); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET = %d, want 405", rec.Code)
+	}
+}
+
+func TestServerWorkloadRouterEndpoints(t *testing.T) {
+	// A cipher, so the router token can be sealed on rotation.
+	cipher, err := capture.New(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := portal.NewMemorySystemSettings()
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) { d.SystemSettings = settings; d.Cipher = cipher })
+	env := moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}
+	env.set(t, false, false)
+	seedWorkloadServer(t, env, "srv_wl", []string{routing.ServerRoleWorkload})
+	const base = "/api/portal/servers/srv_wl/workload-router"
+	call := func(c *http.Cookie, method, path, body string) (int, string) {
+		rec := doJSON(t, env.srv, c, method, path, body)
+		if rec.Code >= 400 {
+			return rec.Code, errorCode(t, rec)
+		}
+		return rec.Code, ""
+	}
+	if code, ec := call(env.owner, http.MethodPut, base, `{"port":9001}`); code != http.StatusConflict || ec != "workload.module_disabled" {
+		t.Fatalf("module off PUT = %d %q", code, ec)
+	}
+	if code, ec := call(env.owner, http.MethodPost, base+"/rotate", ``); code != http.StatusConflict || ec != "workload.module_disabled" {
+		t.Fatalf("module off rotate = %d %q", code, ec)
+	}
+	setWorkloadSwitch(t, env.settings, true)
+
+	rec := doJSON(t, env.srv, env.owner, http.MethodPut, base, `{"port":9001}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d %s", rec.Code, rec.Body.String())
+	}
+	var dto portal.ServerDTO
+	decodeRolesBody(t, rec, &dto)
+	if dto.Workload == nil || dto.Workload.RouterPort != 9001 {
+		t.Fatalf("workload = %+v", dto.Workload)
+	}
+	for _, body := range []string{`{"port":22}`, `{"port":1023}`, `{"port":65536}`, `{"port":-1}`} {
+		if code, ec := call(env.owner, http.MethodPut, base, body); code != http.StatusBadRequest || ec != "server.workload_router_port_invalid" {
+			t.Fatalf("%s = %d %q", body, code, ec)
+		}
+	}
+	if code, _ := call(env.owner, http.MethodPut, base, `{`); code != http.StatusBadRequest {
+		t.Fatalf("bad json = %d", code)
+	}
+	if code, _ := call(env.owner, http.MethodPost, base+"/rotate", ``); code != http.StatusNoContent {
+		t.Fatalf("rotate = %d", code)
+	}
+	if code, _ := call(env.owner, http.MethodGet, base, ``); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET = %d", code)
+	}
+	if code, _ := call(env.owner, http.MethodGet, base+"/rotate", ``); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET rotate = %d", code)
+	}
+	for name, c := range map[string]struct {
+		cookie *http.Cookie
+		id     string
+	}{
+		"unknown":  {env.owner, "srv_missing"},
+		"no role":  {env.owner, env.aiServer},
+		"ai-only":  {env.aiMgr, "srv_wl"},
+		"stranger": {env.stranger, "srv_wl"},
+	} {
+		p := "/api/portal/servers/" + c.id + "/workload-router"
+		if code, _ := call(c.cookie, http.MethodPut, p, `{"port":9002}`); code != http.StatusNotFound {
+			t.Fatalf("%s PUT = %d, want 404", name, code)
+		}
+		if code, _ := call(c.cookie, http.MethodPost, p+"/rotate", ``); code != http.StatusNotFound {
+			t.Fatalf("%s rotate = %d, want 404", name, code)
+		}
 	}
 }
