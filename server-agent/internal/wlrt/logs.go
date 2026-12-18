@@ -4,6 +4,7 @@
 package wlrt
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -95,12 +96,59 @@ type clog struct {
 	masker *secretMasker
 	carry  [2]maskCarry // stdout, stderr
 
-	ring    []logEntry
-	bytes   int
-	pending []logEntry
-	pendB   int
-	dropped int64 // bytes lost from pending since the last drain
+	ring        entryQ
+	ringDropped int64 // text bytes evicted from the ring so far
+	pending     entryQ
+	dropped     int64 // text bytes lost from pending since the last drain
 }
+
+// entryQ is a FIFO of entries with a byte charge. Trimming advances a head
+// index and compacts only when half the backing slice is dead, so a push onto
+// a full queue is amortised O(1) (no copy of the retained entries per line).
+type entryQ struct {
+	buf   []logEntry
+	head  int
+	bytes int
+}
+
+func (q *entryQ) len() int          { return len(q.buf) - q.head }
+func (q *entryQ) items() []logEntry { return q.buf[q.head:] }
+
+func (q *entryQ) push(e logEntry) {
+	q.buf = append(q.buf, e)
+	q.bytes += e.size()
+}
+
+// pop removes the n oldest entries.
+func (q *entryQ) pop(n int) (text int64) {
+	for ; n > 0 && q.head < len(q.buf); n-- {
+		e := q.buf[q.head]
+		q.buf[q.head] = logEntry{}
+		q.head++
+		q.bytes -= e.size()
+		text += int64(len(e.Text))
+	}
+	if q.head == len(q.buf) {
+		q.buf, q.head, q.bytes = q.buf[:0], 0, 0
+	} else if q.head >= 64 && q.head*2 >= len(q.buf) {
+		n := copy(q.buf, q.buf[q.head:])
+		clear(q.buf[n:])
+		q.buf, q.head = q.buf[:n], 0
+	}
+	return text
+}
+
+// trim drops the oldest entries while the charge exceeds max (the newest
+// always stays) and returns the text bytes dropped.
+func (q *entryQ) trim(maxBytes int) (text int64) {
+	n, b := 0, q.bytes
+	for it := q.items(); b > maxBytes && n < len(it)-1; n++ {
+		b -= it[n].size()
+	}
+	return q.pop(n)
+}
+
+func (q *entryQ) reset() { *q = entryQ{} }
 
 // logHub holds every container's log state under one mutex: writers are the
 // per-container follow goroutines, readers the agent's flush loop.
@@ -265,38 +313,23 @@ func (h *logHub) recordLocked(id string, l *clog, stream, text string) {
 // appendLocked adds e to the ring (trimmed to its cap) and, for a watched
 // container, to the live queue (oldest dropped and counted past its cap).
 func (h *logHub) appendLocked(id string, l *clog, e logEntry) {
-	l.ring = append(l.ring, e)
-	l.bytes += e.size()
-	cut := 0
-	for l.bytes > logRingBytes && cut < len(l.ring)-1 {
-		l.bytes -= l.ring[cut].size()
-		cut++
-	}
-	if cut > 0 {
-		l.ring = append([]logEntry(nil), l.ring[cut:]...)
-	}
+	l.ring.push(e)
+	l.ringDropped += l.ring.trim(logRingBytes)
 	if !h.watching[id] {
 		return
 	}
-	l.pending = append(l.pending, e)
-	l.pendB += e.size()
-	cut = 0
-	for l.pendB > logPendingBytes && cut < len(l.pending)-1 {
-		l.pendB -= l.pending[cut].size()
-		l.dropped += int64(len(l.pending[cut].Text))
-		cut++
-	}
-	if cut > 0 {
-		l.pending = append([]logEntry(nil), l.pending[cut:]...)
-	}
+	l.pending.push(e)
+	l.dropped += l.pending.trim(logPendingBytes)
 }
 
-// forget drops a container's history (it left the document).
+// forget drops a container's history (it left the document). The watch
+// request stays: a container that returns under the same id is streamed again.
 func (h *logHub) forget(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.logs, id)
-	h.dropWatchLocked(id)
+	delete(h.replay, id)
+	delete(h.ready, id)
 }
 
 func (h *logHub) dropWatchLocked(id string) {
@@ -306,7 +339,8 @@ func (h *logHub) dropWatchLocked(id string) {
 	delete(h.replay, id)
 	delete(h.ready, id)
 	if l := h.logs[id]; l != nil {
-		l.pending, l.pendB, l.dropped = nil, 0, 0
+		l.pending.reset()
+		l.dropped = 0
 	}
 }
 
@@ -342,6 +376,8 @@ func (h *logHub) setWatch(ids []string, epochs map[string]uint64) {
 // drain returns the batches queued since the last call: per watched
 // container either the next chunk of its history replay or its live output.
 // Nothing watched means nothing returned, however much the containers write.
+// A watched id the hub has no state for gets an empty scrollback and creates
+// nothing.
 func (h *logHub) drain() []logBatch {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -358,20 +394,28 @@ func (h *logHub) drain() []logBatch {
 	for _, id := range ids {
 		l := h.logs[id]
 		if l == nil {
-			l = &clog{}
-			h.logs[id] = l
+			l = &clog{} // scratch: never stored
 		}
 		if hadViewer, due := h.due[id]; due {
-			if cut := h.takeLive(id, l, &budget); hadViewer && cut != nil {
+			if hadViewer && l.pending.len() > 0 && budget > 0 {
 				// The existing viewer is still owed its live output: it goes
 				// out first and the replay begins next interval.
-				out = append(out, *cut)
+				out = append(out, *h.takeLive(id, l, &budget))
 				continue
 			}
 			delete(h.due, id)
-			h.replay[id] = append([]logEntry(nil), l.ring...)
+			snap := make([]logEntry, 0, l.ring.len()+1)
+			if l.ringDropped > 0 {
+				at := h.now()
+				if l.ring.len() > 0 {
+					at = l.ring.items()[0].At
+				}
+				snap = append(snap, droppedEntry(at, l.ringDropped))
+			}
+			h.replay[id] = append(snap, l.ring.items()...)
 			h.ready[id] = true
-			l.pending, l.pendB, l.dropped = nil, 0, 0
+			l.pending.reset()
+			l.dropped = 0
 		}
 		if h.ready[id] {
 			chunk, rest := splitChunk(h.replay[id], logBatchBytes)
@@ -384,44 +428,37 @@ func (h *logHub) drain() []logBatch {
 			out = append(out, logBatch{ContainerID: id, Scrollback: true, More: len(rest) > 0, Entries: nonNil(chunk)})
 			continue
 		}
-		if b := h.takeLive(id, l, &budget); b != nil {
-			out = append(out, *b)
+		if l.pending.len() == 0 && l.dropped == 0 || budget <= 0 {
+			continue
 		}
+		out = append(out, *h.takeLive(id, l, &budget))
 	}
 	return out
 }
 
-// takeLive cuts up to the remaining budget (and one batch) from l's queue.
-func (h *logHub) takeLive(id string, l *clog, budget *int) *logBatch {
-	if len(l.pending) == 0 && l.dropped == 0 {
-		return nil
-	}
-	if *budget <= 0 {
-		return nil
-	}
-	var entries []logEntry
-	if l.dropped > 0 {
-		entries = append(entries, logEntry{At: l.pending0At(h.now()), Stream: streamEvent, Event: eventDropped, Text: strconv.FormatInt(l.dropped, 10) + " bytes dropped"})
-		l.dropped = 0
-	}
-	chunk, rest := splitChunk(l.pending, min(*budget, logBatchBytes))
-	entries = append(entries, chunk...)
-	for _, e := range chunk {
-		*budget -= e.size()
-		l.pendB -= e.size()
-	}
-	l.pending = rest
-	if len(rest) == 0 {
-		l.pending, l.pendB = nil, 0
-	}
-	return &logBatch{ContainerID: id, Entries: entries}
+func droppedEntry(at time.Time, n int64) logEntry {
+	return logEntry{At: at, Stream: streamEvent, Event: eventDropped, Text: strconv.FormatInt(n, 10) + " bytes dropped"}
 }
 
-func (l *clog) pending0At(def time.Time) time.Time {
-	if len(l.pending) > 0 {
-		return l.pending[0].At
+// takeLive cuts up to the remaining budget (and one batch) from l's queue.
+// The caller checked that there is something to take.
+func (h *logHub) takeLive(id string, l *clog, budget *int) *logBatch {
+	var entries []logEntry
+	if l.dropped > 0 {
+		at := h.now()
+		if l.pending.len() > 0 {
+			at = l.pending.items()[0].At
+		}
+		entries = append(entries, droppedEntry(at, l.dropped))
+		l.dropped = 0
 	}
-	return def
+	chunk, _ := splitChunk(l.pending.items(), min(*budget, logBatchBytes))
+	entries = append(entries, chunk...) // copies: pop zeroes the queue's slots
+	for _, e := range chunk {
+		*budget -= e.size()
+	}
+	l.pending.pop(len(chunk))
+	return &logBatch{ContainerID: id, Entries: nonNil(entries)}
 }
 
 // splitChunk takes entries from the front while their charged size fits max
@@ -490,74 +527,140 @@ func (r *Runtime) DrainLogFrames() []json.RawMessage {
 // ---- follow ----
 
 var (
-	// logRetryDelay paces re-attaching to a log stream that broke.
-	logRetryDelay = 2 * time.Second
-	// logMaxRetries bounds consecutive failed attaches.
-	logMaxRetries = 5
-	// logTailGrace is how long a follow of a removed container may keep
-	// reading the output the daemon still has queued.
+	// logBackoffFloor and logBackoffCeil pace re-attaching to a log stream that
+	// ended or broke while the container is still the running one: the delay
+	// doubles from min to max and resets once a stream delivered bytes.
+	logBackoffFloor = 1 * time.Second
+	logBackoffCeil  = 30 * time.Second
+	// logTailGrace is how long a follower of a stopped or removed container
+	// may keep reading the output the daemon still has queued, before it is
+	// cancelled; the stop events are recorded after it ends.
 	logTailGrace = 2 * time.Second
 )
 
+// maxLastLine bounds the remembered last line used to drop a duplicate after
+// a re-attach.
+const maxLastLine = 4 << 10
+
 // follow copies the output of Docker container dockerID into container id's
-// log until the stream ends cleanly (the container exited), ctx ends, or
-// attaching keeps failing. Output is masked per write; what the masker holds
-// back is released when a stream ends.
+// log until ctx ends (the owner cancels it when the container stops, is
+// removed, or the runtime closes). A stream that ends cleanly or breaks is
+// re-attached with a bounded backoff: while the container runs, a gap in its
+// log must not be permanent. Output is masked per write; what the masker
+// holds back is released whenever a stream ends. It returns once ctx ends or
+// the daemon no longer knows the container.
+//
+// Re-attaching asks for output since the last chunk received (nanosecond
+// granular). Residual risk: a line the daemon stamped before that instant
+// but delivered after it is missed, and a line straddling it may repeat. The
+// last complete line of each stream is remembered and dropped from the start
+// of the replay when it repeats exactly, which covers the common case.
 func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time) {
 	var since time.Time
-	fails := 0
+	backoff := logBackoffFloor
+	var last [2][]byte // last complete line per stream
+	var dedupe [2]bool // the next chunk per stream may repeat last
 	for ctx.Err() == nil {
 		rc, err := d.Logs(ctx, dockerID, since)
 		if err == nil {
-			err = docker.Demux(rc, func(stream string, b []byte) { h.write(id, stream, b) })
+			got := false
+			// Cancelling ctx must end a read blocked on a quiet stream.
+			unhook := context.AfterFunc(ctx, func() { _ = rc.Close() })
+			err = docker.Demux(rc, func(stream string, b []byte) {
+				i := streamIdx(stream)
+				if dedupe[i] {
+					dedupe[i] = false
+					if len(last[i]) > 0 && bytes.HasPrefix(b, last[i]) {
+						b = b[len(last[i]):]
+					}
+				}
+				if len(b) == 0 {
+					return
+				}
+				got = true
+				since = now()
+				if b[len(b)-1] == '\n' {
+					start := bytes.LastIndexByte(b[:len(b)-1], '\n') + 1
+					if len(b)-start <= maxLastLine {
+						last[i] = append(last[i][:0], b[start:]...)
+					}
+				}
+				h.write(id, stream, b)
+			})
+			unhook()
 			_ = rc.Close()
 			h.flush(id, streamStdout)
 			h.flush(id, streamStderr)
-			if err == nil {
-				return
+			dedupe = [2]bool{true, true}
+			if got {
+				backoff = logBackoffFloor
 			}
-			fails = 0
 		}
-		if ctx.Err() != nil || docker.ReasonOf(err) == docker.ReasonNotFound {
+		if ctx.Err() != nil || (err != nil && docker.ReasonOf(err) == docker.ReasonNotFound) {
 			return
 		}
-		fails++
-		if fails > logMaxRetries {
-			return
-		}
-		since = now()
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(logRetryDelay):
+		case <-time.After(backoff):
 		}
+		backoff = min(backoff*2, logBackoffCeil)
 	}
+}
+
+// logFollower is the running follow goroutine of one Docker container.
+type logFollower struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // followLogs starts reading c's Docker container (owner only). An earlier
 // follower of the same container is superseded.
 func (r *Runtime) followLogs(c *ctr) {
-	r.stopFollow(c)
+	r.stopFollow(c, nil)
 	if c.dockerID == "" || r.o.Docker == nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	c.logCancel = cancel
+	f := &logFollower{cancel: cancel, done: make(chan struct{})}
+	c.follower = f
 	id, dockerID, d, now := c.id, c.dockerID, r.o.Docker, r.o.Now
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer close(f.done)
 		defer cancel()
 		r.logs.follow(ctx, d, id, dockerID, now)
 	}()
 }
 
-// stopFollow lets c's follower finish what the daemon still has queued, then
-// cancels it (owner only).
-func (r *Runtime) stopFollow(c *ctr) {
-	if c.logCancel == nil {
+// stopFollow lets c's follower finish what the daemon still has queued (at
+// most logTailGrace), cancels it, and then runs after, so lifecycle events
+// land behind the last output (owner only; after may be nil). Without a
+// follower after runs at once.
+func (r *Runtime) stopFollow(c *ctr, after func()) {
+	f := c.follower
+	c.follower = nil
+	if f == nil {
+		if after != nil {
+			after()
+		}
 		return
 	}
-	time.AfterFunc(logTailGrace, c.logCancel)
-	c.logCancel = nil
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		t := time.NewTimer(logTailGrace)
+		defer t.Stop()
+		select {
+		case <-f.done:
+		case <-t.C:
+		case <-r.ctx.Done():
+		}
+		f.cancel()
+		<-f.done
+		if after != nil {
+			after()
+		}
+	}()
 }

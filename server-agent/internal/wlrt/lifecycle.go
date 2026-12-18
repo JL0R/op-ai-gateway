@@ -63,7 +63,11 @@ type ctr struct {
 	stopWhy stopWhy
 
 	// logCancel ends the log follower of the current Docker container.
-	logCancel context.CancelFunc
+	follower *logFollower
+	// exitEvent: the container exited on its own with exitCode (nil =
+	// unknown); its exited event is recorded when the stop settles.
+	exitEvent     bool
+	exitEventCode *int
 	// cpuNanos and memBytes are the last stats reading of the Docker
 	// container statsID; statsBusy: a read is in flight.
 	cpuNanos, memBytes uint64
@@ -471,10 +475,17 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	c.leftover = err != nil
 	why := c.stopWhy
 	c.stopWhy = stopWhy{}
-	r.stopFollow(c)
-	if !why.failure {
-		r.logs.event(c.id, eventStopped, nil)
-	}
+	exitEvent, exitCode := c.exitEvent, c.exitEventCode
+	c.exitEvent, c.exitEventCode = false, nil
+	id := c.id
+	r.stopFollow(c, func() {
+		switch {
+		case exitEvent:
+			r.logs.event(id, eventExited, exitCode)
+		case !why.failure:
+			r.logs.event(id, eventStopped, nil)
+		}
+	})
 	switch {
 	case why.failure && !c.removed:
 		r.enterBackoff(c, why.kind, why.reason)
@@ -580,7 +591,7 @@ func (r *Runtime) exited(c *ctr, info docker.ContainerInfo, kind string) {
 	if info.OOMKilled {
 		reason = ReasonOOMKilled
 	}
-	r.logs.event(c.id, eventExited, c.exitCodeIf(info.ExitCode))
+	c.exitEvent, c.exitEventCode = true, c.exitCodeIf(info.ExitCode)
 	r.failWaiters(c, ErrStartTimeout)
 	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: kind})
 }
@@ -637,7 +648,7 @@ func (r *Runtime) forget(c *ctr) {
 	r.cancel(&c.backoffT)
 	r.cancel(&c.sweepT)
 	r.failWaiters(c, ErrNotFound)
-	r.stopFollow(c)
+	r.stopFollow(c, nil)
 	r.logs.forget(c.id)
 	delete(r.ctrs, c.id)
 	r.maybeRemoveImage(c.spec.Image)

@@ -72,3 +72,40 @@ func TestCPUReadingDoesNotRingTransitions(t *testing.T) {
 	default:
 	}
 }
+
+// After a restart the old Docker container's reading is not shown for the new
+// one: it is hidden until the new container's first poll.
+func TestStatsReadingHiddenAfterRestart(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	s := wspec("a", modePinned)
+	h.r.Apply(docOf(s))
+	first := h.waitState("a", StateRunning)
+	fd.setStats(docker.Stats{CPUTotalNanos: 5_000})
+	h.adv(statsInterval)
+	h.waitFor("reading", func() bool { st, _ := h.status("a"); return st.CPUNanos == 5_000 })
+	s.SpecHash = "h2"
+	h.r.Apply(docOf(s))
+	h.waitFor("restarted", func() bool {
+		st, _ := h.status("a")
+		return st.State == StateRunning && st.DockerID != "" && st.DockerID != first.DockerID
+	})
+	if st, _ := h.status("a"); st.CPUNanos != 0 || st.MemoryBytes != 0 {
+		t.Fatalf("stale reading shown for the new container: %+v", st)
+	}
+}
+
+func TestOnlyRunningContainersPolled(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("a", modePinned), wspec("b", modeOnDemand)))
+	a := h.waitState("a", StateRunning)
+	h.waitState("b", StateStopped)
+	h.adv(statsInterval)
+	h.waitFor("a polled", func() bool { return len(fd.statsFor()) >= 1 })
+	for _, id := range fd.statsFor() {
+		if id != a.DockerID {
+			t.Fatalf("polled %q, want only the running container %q", id, a.DockerID)
+		}
+	}
+}

@@ -116,6 +116,9 @@ type fakeDocker struct {
 	healthCalls int
 	logStream   io.ReadCloser // handed out by the next Logs call
 	stats       docker.Stats
+	logQueue    []io.ReadCloser // handed out first, one per Logs call
+	logCalls    int
+	statsCalls  []string
 	createErr   error
 	listErr     error
 	exitOnStart bool          // Start runs the container, which exits at once with code 1
@@ -330,6 +333,12 @@ func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.C
 func (f *fakeDocker) Logs(context.Context, string, time.Time) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.logCalls++
+	if len(f.logQueue) > 0 {
+		rc := f.logQueue[0]
+		f.logQueue = f.logQueue[1:]
+		return rc, nil
+	}
 	if f.logStream != nil {
 		rc := f.logStream
 		f.logStream = nil
@@ -338,10 +347,23 @@ func (f *fakeDocker) Logs(context.Context, string, time.Time) (io.ReadCloser, er
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
-func (f *fakeDocker) Stats(context.Context, string) (docker.Stats, error) {
+func (f *fakeDocker) Stats(_ context.Context, id string) (docker.Stats, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statsCalls = append(f.statsCalls, id)
 	return f.stats, nil
+}
+
+func (f *fakeDocker) logAttaches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.logCalls
+}
+
+func (f *fakeDocker) statsFor() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.statsCalls...)
 }
 
 func (f *fakeDocker) setStats(s docker.Stats) {

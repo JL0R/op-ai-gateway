@@ -10,7 +10,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func init() {
+	logTailGrace = 30 * time.Millisecond
+	logBackoffFloor, logBackoffCeil = 2*time.Millisecond, 10*time.Millisecond
+}
 
 // muxFrame is one Docker multiplexed log frame (1 = stdout, 2 = stderr).
 func muxFrame(stream byte, text string) []byte {
@@ -199,6 +205,12 @@ func TestLogWatchCappedAt64(t *testing.T) {
 	if n := len(h.r.DrainLogFrames()); n != 64 {
 		t.Fatalf("watched %d containers, want the cap of 64", n)
 	}
+	h.r.logs.mu.Lock()
+	n := len(h.r.logs.logs)
+	h.r.logs.mu.Unlock()
+	if n != 1 { // only the real container "a": watched unknown ids create no state
+		t.Fatalf("hub holds %d container logs, want 1", n)
+	}
 }
 
 func TestLogsRecordExitEvent(t *testing.T) {
@@ -217,4 +229,194 @@ func TestLogsRecordExitEvent(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func mux(frames ...[]byte) io.ReadCloser {
+	var b []byte
+	for _, f := range frames {
+		b = append(b, f...)
+	}
+	return io.NopCloser(strings.NewReader(string(b)))
+}
+
+func TestLogFollowerReattachesAfterCleanEOF(t *testing.T) {
+	fd := newFakeDocker()
+	pr, pw := io.Pipe()
+	fd.logQueue = []io.ReadCloser{mux(muxFrame(1, "one\n")), pr}
+	h := newHarness(t, fd, nil)
+	t.Cleanup(func() { _ = pw.Close() })
+	h.r.Apply(docOf(wspec("a", modePinned)))
+	h.waitState("a", StateRunning)
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	h.waitFor("second attach", func() bool { return fd.logAttaches() >= 2 })
+	_, _ = pw.Write(muxFrame(1, "two\n"))
+	var all strings.Builder
+	h.waitFor("both lines", func() bool {
+		all.WriteString(h.drainAll().text())
+		return strings.Contains(all.String(), "one") && strings.Contains(all.String(), "two")
+	})
+}
+
+// A replay that repeats the last line before the break does not duplicate it.
+func TestLogFollowerDropsRepeatedLastLineOnReattach(t *testing.T) {
+	fd := newFakeDocker()
+	fd.logQueue = []io.ReadCloser{mux(muxFrame(1, "a\nb\n")), mux(muxFrame(1, "b\nc\n"))}
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("a", modePinned)))
+	h.waitState("a", StateRunning)
+	h.waitFor("two attaches", func() bool { return fd.logAttaches() >= 3 })
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	if got := h.drainAll().text(); got != "a\nb\nc\n" {
+		t.Fatalf("history = %q, want a b c once each", got)
+	}
+}
+
+func TestLogFollowerEndsAfterStopAndRemoval(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	s := wspec("a", modePinned)
+	h.r.Apply(docOf(s))
+	h.waitState("a", StateRunning)
+	s.AdminState, s.SpecHash = adminForceStop, "h2"
+	h.r.Apply(docOf(s))
+	h.waitState("a", StateStopped)
+	h.waitFor("follower ended", func() bool {
+		n := fd.logAttaches()
+		time.Sleep(60 * time.Millisecond)
+		return fd.logAttaches() == n
+	})
+	h.r.Apply(docOf())
+	h.waitFor("forgotten", func() bool { var n int; h.r.call(func() { n = len(h.r.ctrs) }); return n == 0 })
+	n := fd.logAttaches()
+	time.Sleep(60 * time.Millisecond)
+	if fd.logAttaches() != n {
+		t.Fatal("log attaches continue after removal")
+	}
+}
+
+// Output written by a follower after its container was removed is never
+// recorded, masked or not, and watching unknown ids creates no state.
+func TestLogsNothingRecordedAfterRemoval(t *testing.T) {
+	old := logTailGrace
+	logTailGrace = 500 * time.Millisecond
+	t.Cleanup(func() { logTailGrace = old })
+	h, pw := logRun(t, nil)
+	h.r.Apply(docOf())
+	h.waitFor("forgotten", func() bool { var n int; h.r.call(func() { n = len(h.r.ctrs) }); return n == 0 })
+	go func() { _, _ = pw.Write(muxFrame(1, "late s3cr3t-value\n")) }()
+	time.Sleep(30 * time.Millisecond)
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	d := h.drainAll()
+	if strings.Contains(d.text(), "s3cr3t") || len(d.entries) != 0 {
+		t.Fatalf("recorded after removal: %+v", d.entries)
+	}
+	h.r.logs.mu.Lock()
+	n := len(h.r.logs.logs)
+	h.r.logs.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("hub still holds %d container logs", n)
+	}
+}
+
+func TestLogsEventFollowsLastOutput(t *testing.T) {
+	h, pw := logRun(t, nil)
+	_, _ = pw.Write(muxFrame(1, "last words\n"))
+	s := wspec("a", modePinned)
+	s.AdminState, s.SpecHash = adminForceStop, "h2"
+	h.r.Apply(docOf(s))
+	h.waitState("a", StateStopped)
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	var order []string
+	h.waitFor("stopped event", func() bool {
+		for _, e := range h.drainAll().entries {
+			if e.Text != "" {
+				order = append(order, "text")
+			}
+			if e.Event != "" {
+				order = append(order, e.Event)
+			}
+		}
+		return len(order) > 0 && order[len(order)-1] == eventStopped
+	})
+	if strings.Join(order, ",") != "started,text,stopped" {
+		t.Fatalf("order = %v, want started,text,stopped", order)
+	}
+}
+
+func TestLogsMaskSecretSplitOnStderr(t *testing.T) {
+	h, pw := logRun(t, nil)
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	h.drainAll()
+	_, _ = pw.Write(muxFrame(2, "err s3cr3t"))
+	_, _ = pw.Write(muxFrame(2, "-value end\n"))
+	got := h.waitText("end")
+	if strings.Contains(got, "s3cr3t") || !strings.Contains(got, "err ${secret:TOKEN} end") {
+		t.Fatalf("stderr text = %q", got)
+	}
+}
+
+// Policy: values shorter than 8 bytes are not masked (they would shred output).
+func TestLogsShortSecretNotMasked(t *testing.T) {
+	h, pw := logRun(t, func(s *ContainerSpec) { s.Secrets = map[string]string{"PIN": "1234567"} })
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	h.drainAll()
+	_, _ = pw.Write(muxFrame(1, "pin=1234567 end\n"))
+	if got := h.waitText("end"); !strings.Contains(got, "1234567") {
+		t.Fatalf("short secret was masked: %q", got)
+	}
+}
+
+func TestLogCapsEmitDroppedEvent(t *testing.T) {
+	hub := newLogHub(time.Now)
+	hub.configure("a", nil, "")
+	hub.setWatch([]string{"a"}, map[string]uint64{"a": 1})
+	hub.drain() // empty scrollback
+	line := []byte(strings.Repeat("x", 4<<10) + "\n")
+	for range 20 { // 80 KiB: over the 64 KiB live queue
+		hub.write("a", streamStdout, line)
+	}
+	live := hub.drain()
+	if len(live) != 1 || live[0].Scrollback || live[0].Entries[0].Event != eventDropped {
+		t.Fatalf("live drain = %+v, want a dropped event first", live)
+	}
+	for range 100 { // 400 KiB: over the 256 KiB ring
+		hub.write("a", streamStdout, line)
+	}
+	hub.drain()
+	hub.setWatch([]string{"a"}, map[string]uint64{"a": 2})
+	var scroll []logBatch
+	for {
+		b := hub.drain()
+		scroll = append(scroll, b...)
+		if len(b) == 0 || !b[0].More {
+			break
+		}
+	}
+	if len(scroll) < 2 || !scroll[0].Scrollback || scroll[0].Entries[0].Event != eventDropped {
+		t.Fatalf("scrollback = %d batches, first %+v, want chunks led by a dropped event", len(scroll), scroll[0].Entries[0])
+	}
+	if !scroll[0].More || scroll[len(scroll)-1].More {
+		t.Fatal("scrollback chunk flags wrong")
+	}
+}
+
+// A push onto a full ring must not copy the retained entries.
+func TestLogRingAppendIsAmortised(t *testing.T) {
+	hub := newLogHub(time.Now)
+	hub.configure("a", nil, "")
+	hub.setWatch([]string{"a"}, map[string]uint64{"a": 1})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	l := hub.logs["a"]
+	e := logEntry{Stream: streamStdout, Text: "line of output"}
+	for range 10000 { // fill both queues past their caps
+		hub.appendLocked("a", l, e)
+	}
+	allocs := testing.AllocsPerRun(5000, func() { hub.appendLocked("a", l, e) })
+	if allocs > 0.1 {
+		t.Fatalf("append to a full ring allocates %.2f times per line, want amortised ~0", allocs)
+	}
+	if l.ring.bytes > logRingBytes {
+		t.Fatalf("ring holds %d bytes, over its cap", l.ring.bytes)
+	}
 }
