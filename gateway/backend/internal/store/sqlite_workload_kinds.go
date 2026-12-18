@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"time"
 )
 
@@ -51,13 +52,23 @@ func (s *SQLStore) ReplaceWorkloadKinds(ctx context.Context, serverID string, ki
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var existing string
-	err = tx.QueryRowContext(ctx, s.dl.rebind(`select id from ai_servers where id = ?`), serverID).Scan(&existing)
+	// Re-check the role inside the transaction. Postgres locks the server row
+	// so a concurrent role removal, replace or delete waits for this commit;
+	// SQLite serializes writers and needs no lock clause.
+	lock := ""
+	if s.dl.name() == "postgres" {
+		lock = " for update"
+	}
+	var stored string
+	err = tx.QueryRowContext(ctx, s.dl.rebind(`select roles from ai_servers where id = ?`+lock), serverID).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("check server: %w", err)
+	}
+	if !slices.Contains(decodeServerRoles(stored), routing.ServerRoleWorkload) {
+		return ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, s.dl.rebind(`delete from workload_server_kinds where server_id = ?`), serverID); err != nil {
 		return fmt.Errorf("clear workload kinds: %w", err)

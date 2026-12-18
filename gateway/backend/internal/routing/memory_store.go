@@ -515,8 +515,8 @@ func (m *MemoryStore) WorkloadKinds(_ context.Context, serverID string) ([]Workl
 	return append([]WorkloadKind{}, m.workloadKinds[serverID]...), nil
 }
 
-// ReplaceWorkloadKinds mirrors the SQL replace transaction. An unknown server
-// is ErrNotFound.
+// ReplaceWorkloadKinds mirrors the SQL replace transaction. An unknown server,
+// or one without the workload role, is ErrNotFound.
 func (m *MemoryStore) ReplaceWorkloadKinds(_ context.Context, serverID string, kinds []WorkloadKind) error {
 	normalized, err := NormalizeWorkloadKinds(kinds)
 	if err != nil {
@@ -524,7 +524,8 @@ func (m *MemoryStore) ReplaceWorkloadKinds(_ context.Context, serverID string, k
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.servers[serverID]; !ok {
+	server, ok := m.servers[serverID]
+	if !ok || !server.HasRole(ServerRoleWorkload) {
 		return storeerr.ErrNotFound
 	}
 	if len(normalized) == 0 {

@@ -87,7 +87,7 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 
 		if err := s.CreateAIServer(ctx, routing.AIServer{
 			ID: "srv_casc", Name: "Cascade", Domain: "casc.example.test", Provider: routing.ProviderMock,
-			Endpoint: "mock://casc", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy,
+			Endpoint: "mock://casc", Roles: []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy,
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			t.Fatalf("create server: %v", err)

@@ -65,6 +65,9 @@ func TestConformanceWorkloadKindsRoundTrip(t *testing.T) {
 	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
 		ctx := context.Background()
 		srv := seedNarrowWriterServer(ctx, t, s, now)
+		if err := s.UpdateServerRoles(ctx, srv.ID, []string{routing.ServerRoleWorkload}); err != nil {
+			t.Fatal(err)
+		}
 		got, err := s.WorkloadKinds(ctx, srv.ID)
 		if err != nil || got == nil || len(got) != 0 {
 			t.Fatalf("initial kinds = %#v, %v; want empty non-nil", got, err)
@@ -97,6 +100,23 @@ func TestConformanceWorkloadKindsRoundTrip(t *testing.T) {
 		}
 		if err := s.ReplaceWorkloadKinds(ctx, "srv_nope", []routing.WorkloadKind{{Kind: "docker"}}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// TestConformanceReplaceWorkloadKindsNeedsWorkloadRole pins that the replace
+// re-checks the role in its own transaction: a server without the workload
+// role is ErrNotFound and no row is written.
+func TestConformanceReplaceWorkloadKindsNeedsWorkloadRole(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		srv := seedNarrowWriterServer(ctx, t, s, now)
+		if err := s.ReplaceWorkloadKinds(ctx, srv.ID, []routing.WorkloadKind{{Kind: "docker"}}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("role-less server = %v, want ErrNotFound", err)
+		}
+		if got, err := s.WorkloadKinds(ctx, srv.ID); err != nil || len(got) != 0 {
+			t.Fatalf("rows after rejected replace = %v, %v; want none", got, err)
 		}
 	})
 }
