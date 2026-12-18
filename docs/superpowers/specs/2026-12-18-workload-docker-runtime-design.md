@@ -34,6 +34,8 @@ groups.
 4. Access to that URL through resource groups. Managers of the server on the workload
    side always have access.
 5. State and live logs in the portal.
+6. **Energy per container, measured and stored** from the first running container on
+   (§8.6, §6.7), so a later statistic can show total cost: workload plus AI.
 
 ## 3. Non-goals (this sub-project)
 
@@ -43,8 +45,13 @@ groups.
 - A "no internet" switch per container (egress is allowed, §7.4).
 - Identity propagation to the container (JWT per target, #507).
 - MCP-specific behaviour, agent runs and child tokens (#507, #508).
-- Usage or cost accounting, principal limits and payload capture for container traffic
-  (§6.3: an access-log line only; #507 decides MCP accounting).
+- Usage or cost accounting **per request**, principal limits and payload capture for
+  container traffic (§6.3: an access-log line only; #507 decides MCP accounting).
+  Energy **per container** is in scope (§6.7).
+- The total-cost statistic and its portal view: workload plus AI, per user, group or
+  token. It gets its own issue (§15). Per-user split of a shared container's energy is
+  part of that issue, using the access log.
+- Energy for memory, network or GPU: only CPU energy is attributed (§6.7).
 - Windows hosts. Linux is supported; macOS (Docker Desktop) works best-effort.
 - Portal-session (browser cookie) access to container URLs (§6.3).
 
@@ -200,6 +207,46 @@ memory only**, like the runtime registry, and merges it into the definition DTOs
 definition whose server has not reported it reads `unknown`; an offline agent reads
 `agent_offline`.
 
+### 6.7 Energy per container
+
+**Inputs.** The existing per-server power telemetry and energy configuration
+(Telemetry §8.2.3, §8.4.4: CPU package watts, system watts, `EstimatedWatts`, idle
+watts, PUE, `price_per_kwh`), plus the agent's per-container CPU counters (§8.6).
+
+**Attribution.** For every interval between two counter readings on a server:
+- each container's share is its CPU-time delta divided by the host's total CPU-time
+  delta (all cores, busy plus idle time excluded: busy time only);
+- **measured** (Tier 1): the share applies to the PUE-scaled **CPU package** watts
+  when the server reports them, else to the PUE-scaled system watts, integrated over
+  the interval with the existing coverage rule (gaps over 2× cadence break coverage);
+- **estimated** (Tier 2): without power coverage, the share applies to the server's
+  `EstimatedWatts` × PUE;
+- without either, the bucket stores the CPU seconds with 0 Wh and source `unpriced`, so
+  it can be priced if configuration appears later (a backfill horizon like the AI
+  reconciler's);
+- **marginal** energy subtracts the share of the idle baseline (the same idle source as
+  the AI side: operator `IdleWatts`, else the rolling minimum).
+
+**Storage.** A new table `workload_container_energy`: `container_id` (no FK, so energy
+history survives a deleted definition; the definition's name and server are copied at
+first write), `server_id`, `bucket_start` (one-minute buckets, UTC), `cpu_seconds`,
+`energy_wh`, `energy_marginal_wh`, `energy_source` (`measured` | `estimated` |
+`unpriced`), unique `(container_id, bucket_start)`. Cost is energy × the server's
+`price_per_kwh` at read time, the way energy cost is shown today. A small read API
+(per container, per day) and a line in the container's detail view (energy and cost,
+last 24 h and 30 days) are part of this sub-project.
+
+**No double counting with AI requests.** The AI energy reconciler today splits a
+server's power among its concurrent requests. On a server where containers ran in a
+request's window, the AI side prices against the server's power **minus the
+container energy already attributed for that window**:
+- the container buckets are computed first, and an AI event whose window overlaps
+  unpriced container intervals waits, like waiting for settled telemetry;
+- on servers with no running container the AI computation is unchanged, byte for byte;
+- the per-host parts of RPC clusters follow the same rule for each host.
+
+This is the one change to existing behaviour, and it gets an ADR.
+
 ## 7. ServerAgent: policy and hard refusals
 
 ### 7.1 Opt-ins (the local key)
@@ -322,6 +369,18 @@ It never touches unlabelled containers.
   frame names `workload_log_config` and `workload_log`; the gateway side reuses the
   runtime log plumbing where it fits.
 
+### 8.6 CPU counters for energy
+
+About every 10 s (on the owner loop's schedule, off the hot path), the agent reads:
+- each running container's **cumulative** CPU usage (Docker stats API, one-shot) and
+  memory usage;
+- the host's cumulative busy CPU time.
+
+It reports them in the sample's `workload.containers[]` entries plus one host value.
+Cumulative counters make a lost sample harmless: the gateway uses deltas, and a
+counter reset (container restart) starts a new series identified by the Docker
+container id.
+
 ## 9. Effective state in the portal
 
 Precedence for a definition:
@@ -390,6 +449,13 @@ Validation errors are 400 with stable codes: `container.image_digest_required`,
 - Image GC bookkeeping details.
 - Exact error-code list beyond the ones named.
 - Whether the portal polls or uses SSE for container state.
+
+## 15. Follow-up issue: total-cost statistic
+
+To be filed with the operator's approval of its text: a statistic of **total cost**,
+workload energy plus AI cost (energy and vendor cost), per user, group, token and
+server, with a portal view. It splits a shared container's energy over its callers
+from the access log, and includes agent runs once #508 exists.
 
 ## 14. Programme note for #508 (agent workloads)
 
