@@ -46,6 +46,7 @@ import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
+import { WorkloadContainersView } from './WorkloadContainersView';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -312,6 +313,16 @@ export const viewRegistry: Record<View, ViewEntry> = {
         mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
+  },
+  // Docker containers defined in the portal and run on workload servers. Gated by
+  // the workload module switch like the workload servers.
+  workloadContainers: {
+    id: 'workloadContainers',
+    labelKey: 'workloadContainers',
+    href: '/workload-containers',
+    icon: Boxes,
+    gate: (ctx) => ctx.workloadEnabled,
+    render: (ctx) => <WorkloadContainersView t={ctx.t} />,
   },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage

@@ -22,6 +22,7 @@ export type View =
   | 'servers'
   | 'storageServers'
   | 'workloadServers'
+  | 'workloadContainers'
   | 'mirror'
   | 'providers'
   | 'resourceGroups'

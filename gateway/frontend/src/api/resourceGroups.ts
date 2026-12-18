@@ -42,6 +42,9 @@ export type ResourceGroup = {
   // servers is the resource group's member AI-servers (id+name). Always a
   // non-nil slice ([] = no members yet).
   servers: ResourceGroupServerRef[];
+  // container_ids is the ids of the workload containers linked into the group
+  // (portal.ResourceGroupDTO.ContainerIDs). Always a non-nil slice.
+  container_ids: string[];
   // vendor_accounts is the resource group's linked shared vendor accounts
   // (id+name, credential-free). Always a non-nil slice. EVERY stored link is
   // listed -- one the manager may not operate and one whose account is no longer

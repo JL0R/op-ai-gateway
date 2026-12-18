@@ -3,6 +3,12 @@
 
 import { describe, expect, it } from 'vitest';
 import { messages, type Locale } from './i18n';
+import { PortalApiError, WORKLOAD_CONTAINER_STATES } from './api';
+import { formatPortalError } from './components/shared/format';
+import {
+  workloadContainerReasonKeys,
+  workloadContainerStateKeys,
+} from './components/shared/workloadContainerLabels';
 import {
   vramCardCheckLabelKey,
   vramFingerprintKinds,
@@ -4966,6 +4972,70 @@ describe('workload server i18n keys', () => {
     for (const k of keys) {
       expect(messages.de[k].length).toBeGreaterThan(0);
       expect(messages.en[k].length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('workload container i18n keys', () => {
+  const nonEmpty = (key: keyof typeof messages.de) => {
+    for (const locale of ['de', 'en'] as const) {
+      const value = messages[locale][key];
+      expect(
+        typeof value === 'string' ? value.length : 1,
+        `${locale}.${String(key)}`,
+      ).toBeGreaterThan(0);
+    }
+  };
+
+  it('has a label and an explanation for every container state', () => {
+    for (const state of WORKLOAD_CONTAINER_STATES) {
+      nonEmpty(workloadContainerStateKeys[state].label);
+      nonEmpty(workloadContainerStateKeys[state].hint);
+    }
+    expect(Object.keys(workloadContainerStateKeys).sort()).toEqual(
+      [...WORKLOAD_CONTAINER_STATES].sort(),
+    );
+  });
+
+  it('has a text for every reason', () => {
+    const reasons = Object.keys(workloadContainerReasonKeys);
+    expect(reasons.length).toBeGreaterThan(0);
+    for (const reason of reasons) nonEmpty(workloadContainerReasonKeys[reason]);
+  });
+
+  it('has the view, router and idle-timeout setting keys', () => {
+    for (const key of [
+      'workloadContainers',
+      'workloadContainersIntro',
+      'workloadRouterPortLabel',
+      'workloadRouterPortHelp',
+      'workloadRouterTokenRotate',
+      'systemWorkloadContainerIdleTimeoutLabel',
+      'systemWorkloadContainerIdleTimeoutHelp',
+      'workloadContainerStart',
+      'workloadContainerStop',
+      'workloadContainerReset',
+    ] as const) {
+      nonEmpty(key);
+    }
+  });
+
+  it('labels every container error code', () => {
+    for (const code of [
+      'container.image_digest_required',
+      'container.slug_invalid',
+      'container.slug_taken',
+      'container.port_required_for_on_demand',
+      'container.memory_required',
+      'container.days_invalid',
+      'container.unavailable',
+      'container.not_found',
+      'server.workload_router_port_invalid',
+    ]) {
+      const err = new PortalApiError(400, code, 'raw backend text');
+      for (const locale of ['de', 'en'] as const) {
+        expect(formatPortalError(err, messages[locale])).not.toContain('raw backend text');
+      }
     }
   });
 });

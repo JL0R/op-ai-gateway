@@ -27,6 +27,7 @@ function makeResourceGroup(overrides: Partial<ResourceGroup> = {}): ResourceGrou
     system_group: { id: 'sg_default', name: 'Default System Group' },
     admin_groups: [{ id: 'ag_default', name: 'Default Admin Group' }],
     servers: [],
+    container_ids: [],
     vendor_accounts: [],
     ...overrides,
   };
