@@ -812,6 +812,8 @@ export function RuntimeLogView({
   specId,
   subscribe,
   commands = true,
+  heading,
+  intro,
   title,
   allInstances = false,
   instances = [],
@@ -834,6 +836,10 @@ export function RuntimeLogView({
   // Whether entries carry a resolved launch command. A source without one (a
   // container) turns off the "command not retained" notice.
   commands?: boolean;
+  // Wording overrides for a source that is not a model process: the dialog
+  // heading (before the title) and the intro sentence.
+  heading?: string;
+  intro?: string;
   title: string;
   // #340: the spec runs several instances, which all write into its one log
   // buffer -- instance k's lines prefixed [#k], instance 0's marked [#0] in
@@ -1014,7 +1020,7 @@ export function RuntimeLogView({
     return null;
   })();
 
-  const logLabel = fileSource ? t.runtimeLogs : t.runtimeLogsTitle;
+  const logLabel = fileSource ? t.runtimeLogs : (heading ?? t.runtimeLogsTitle);
 
   return (
     <Dialog open={open} onClose={onClose} fullWidth maxWidth="lg">
@@ -1061,7 +1067,7 @@ export function RuntimeLogView({
           </Tabs>
         )}
         <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-          {fileSource ? t.runtimeLogsFileIntro(activeSource) : t.runtimeLogsIntro}
+          {fileSource ? t.runtimeLogsFileIntro(activeSource) : (intro ?? t.runtimeLogsIntro)}
         </Typography>
         {showTabs && (
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>

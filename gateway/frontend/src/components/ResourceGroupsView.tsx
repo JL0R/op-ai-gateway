@@ -294,6 +294,7 @@ export function ResourceGroupsView({
   role,
   vendorAccountSharingEnabled,
   storageEnabled,
+  workloadEnabled,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -313,6 +314,7 @@ export function ResourceGroupsView({
     | 'setResourceGroupServers'
     | 'setResourceGroupVendorAccounts'
     | 'updateResourceGroup'
+    | 'setResourceGroupContainers'
   > &
     // Resolves the linked containers' names; without it (or without access to
     // the workload module) the panel lists their ids.
@@ -327,6 +329,9 @@ export function ResourceGroupsView({
   // shown and its list is not requested (the backend answers 409); the stored
   // provisions are paused, not removed.
   storageEnabled: boolean;
+  // The workload module switch. While it is off the containers column and
+  // section are not shown.
+  workloadEnabled: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const { showError, showSuccess } = useToast();
@@ -729,12 +734,16 @@ export function ResourceGroupsView({
       value: (g) => String(g.servers.length),
       numeric: true,
     },
-    {
-      id: 'containers',
-      label: t.resourceGroupColContainers,
-      value: (g) => String(g.container_ids.length),
-      numeric: true,
-    },
+    ...(workloadEnabled
+      ? [
+          {
+            id: 'containers',
+            label: t.resourceGroupColContainers,
+            value: (g: ResourceGroup) => String(g.container_ids.length),
+            numeric: true,
+          },
+        ]
+      : []),
   ];
 
   const rowActions = (group: ResourceGroup): RowAction[] => [
@@ -956,9 +965,21 @@ export function ResourceGroupsView({
 
         {/* The containers linked into this group (read-only: the link is edited
             on the container). */}
-        <Box sx={{ mt: 3 }}>
-          <ResourceGroupContainersPanel t={t} api={api} group={group} />
-        </Box>
+        {workloadEnabled && (
+          <Box sx={{ mt: 3 }}>
+            <ResourceGroupContainersPanel
+              t={t}
+              api={api}
+              group={group}
+              onSaved={(updated) => {
+                setGroupsData((current) =>
+                  (current ?? []).map((g) => (g.id === updated.id ? updated : g)),
+                );
+                setMode({ kind: 'detail', group: updated });
+              }}
+            />
+          </Box>
+        )}
 
         {/* Provider-account ("Anbieter") editor (#183, spec 2026-10-15 sections 9
             and 14): add/remove the shared accounts this group offers its members,

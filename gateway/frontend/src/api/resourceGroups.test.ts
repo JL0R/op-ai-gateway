@@ -80,3 +80,15 @@ describe('resourceGroupsApi storage provisions', () => {
     });
   });
 });
+
+describe('resourceGroupsApi containers', () => {
+  it('PUTs the container_ids set to the group containers route, id URL-encoded', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ id: 'rg/1', container_ids: ['c1'] }));
+    const resp = await createPortalApi(fetcher).setResourceGroupContainers('rg/1', ['c1']);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/resource-groups/rg%2F1/containers');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({ container_ids: ['c1'] });
+    expect(resp.container_ids).toEqual(['c1']);
+  });
+});

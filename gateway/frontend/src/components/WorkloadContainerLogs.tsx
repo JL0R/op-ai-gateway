@@ -61,6 +61,8 @@ export function WorkloadContainerLogs({
       title={container.name || container.slug}
       subscribe={subscribe}
       commands={false}
+      heading={t.workloadContainerLogsDialogTitle}
+      intro={t.workloadContainerLogsIntro}
     />
   );
 }

@@ -999,8 +999,14 @@ const de = {
   resourceGroupColContainers: 'Container',
   resourceGroupContainersSectionTitle: 'Container',
   resourceGroupContainersHelp:
-    'Container, die dieser Ressourcengruppe zugeordnet sind. Die Zuordnung wird am Container unter „Ressourcengruppen“ geändert.',
+    'Container, die dieser Ressourcengruppe zugeordnet sind. Hinzufügen kann nur, wer den Server des Containers verwaltet; Entfernen genügt das Recht an der Gruppe.',
   resourceGroupContainersEmpty: 'Dieser Ressourcengruppe sind keine Container zugeordnet.',
+  resourceGroupContainersLabel: 'Container dieser Ressourcengruppe',
+  resourceGroupContainersSave: 'Container speichern',
+  resourceGroupContainersSaved: 'Container gespeichert.',
+  workloadContainerLogsDialogTitle: 'Container-Ausgabe',
+  workloadContainerLogsIntro:
+    'Standardausgabe und Standardfehlerausgabe des Containers sowie seine Start-, Beendigungs- und Stopp-Ereignisse, so wie sie geschrieben wurden. Der Agent hält sie im Arbeitsspeicher vor und überträgt sie nur, solange dieses Fenster offen ist. Geheimnisse sind bereits maskiert. Nichts davon wird gespeichert.',
   workloadRouterPortLabel: 'Container-Router-Port',
   workloadRouterPortHelp:
     'Port, auf dem der Agent Anfragen an Container annimmt; 0 bedeutet den Standard (8790).',
@@ -6841,8 +6847,14 @@ const en: PortalMessages = {
   resourceGroupColContainers: 'Containers',
   resourceGroupContainersSectionTitle: 'Containers',
   resourceGroupContainersHelp:
-    'Containers linked to this resource group. The link is changed on the container under "Resource groups".',
+    "Containers linked to this resource group. Adding one needs the right to manage the container's server; removing needs only the right on the group.",
   resourceGroupContainersEmpty: 'No containers are linked to this resource group.',
+  resourceGroupContainersLabel: 'Containers in this resource group',
+  resourceGroupContainersSave: 'Save containers',
+  resourceGroupContainersSaved: 'Containers saved.',
+  workloadContainerLogsDialogTitle: 'Container output',
+  workloadContainerLogsIntro:
+    'Standard output and standard error of the container plus its start, exit and stop events, as they were written. The agent keeps them in memory and streams them only while this window is open. Secrets are already masked. Nothing is stored.',
   workloadRouterPortLabel: 'Container router port',
   workloadRouterPortHelp:
     'Port on which the agent accepts requests for containers; 0 means the default (8790).',

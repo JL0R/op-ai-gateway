@@ -180,6 +180,19 @@ export function resourceGroupsApi(fetcher: Fetcher) {
           body: { server_ids: serverIds },
         },
       ),
+    // Workload containers linked into a resource group (manager side; the
+    // container-side twin is setWorkloadContainerResourceGroups). Replaces the
+    // set; adding needs the workload right on the container's server, dropping
+    // only the group right.
+    setResourceGroupContainers: (id: string, containerIds: string[]) =>
+      request<ResourceGroup>(
+        fetcher,
+        `/api/portal/resource-groups/${encodeURIComponent(id)}/containers`,
+        {
+          method: 'PUT',
+          body: { container_ids: containerIds },
+        },
+      ),
     // Shared vendor accounts ("Anbieter", #183, spec 2026-10-15 section 9): the
     // resource-group MANAGER side, mirroring the server pair above. The accounts
     // the caller may ADD to resource group id -- those they operate that are

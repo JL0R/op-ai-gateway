@@ -105,6 +105,13 @@ describe.each(['de', 'en'] as const)('WorkloadContainerLogs [%s]', (locale) => {
     expect(screen.getByText(t.runtimeLogsDisconnected)).toBeInTheDocument();
   });
 
+  it('uses container wording for the title and intro', () => {
+    setup();
+    expect(screen.getByText(`${t.workloadContainerLogsDialogTitle} — Web`)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerLogsIntro)).toBeInTheDocument();
+    expect(screen.queryByText(t.runtimeLogsIntro)).not.toBeInTheDocument();
+  });
+
   it('unsubscribes when unmounted', () => {
     const h = setup();
     h.view.unmount();

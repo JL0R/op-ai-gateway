@@ -388,6 +388,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         role={ctx.role}
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
         storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
       />
     ),
   },
