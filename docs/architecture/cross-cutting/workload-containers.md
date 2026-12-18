@@ -455,12 +455,27 @@ server's access policy already opens for an application, its HTTPS proxy or the 
 else `400 server.workload_router_port_invalid`. Enabling the `docker` kind
 (`PUT …/workload-kinds`) checks the effective port the same way, with the same `400`; re-saving the
 kinds while docker stays enabled does not (adding the role needs no check: dropping the role clears
-the kinds). It keeps the
-token, pushes the document and reconciles the policy. `POST …/workload-router/rotate` replaces the
-token (`204`); the agent closes the upgraded sessions the old token opened when it applies the new
-document, and until it has, its router refuses the gateway's new token — the caller sees
-`503`/`agent_offline` and the gateway logs a warning. Both routes need the workload right and the
-module. The server DTO's `workload` block carries the effective `router_port`.
+the kinds).
+
+The reverse direction holds too. While the router port is in use (the server has the `workload` role
+and the `docker` kind enabled), an application create or update whose `port` or explicit non-zero
+`proxy_listen_port` equals the effective router port is refused with
+`409 application.port_workload_router`; an update checks only a port it changes, so an application
+stored on the port before docker was enabled stays editable. An automatically assigned HTTPS proxy port
+([Certificates & TLS §6](certificates-tls.md#6-the-agent-side-tls-terminating-reverse-proxy-cert_modeproxy)) skips the
+in-use router port; one already assigned is kept. The storage listener's port is configured on the
+agent (`storage_listen_port`), so the gateway cannot refuse it: when a document's router port equals
+the port of a configured storage listener, the agent leaves the port to the storage listener, does
+not bind the router (as with port `0`, no bind retries) and logs a warning naming both ports, at
+most every 10 minutes, telling the operator to change the router port in the portal; the server's
+containers then answer `503 container.unavailable`, reason `agent_offline`.
+
+Setting the router port keeps the token, pushes the document and reconciles the policy.
+`POST …/workload-router/rotate` replaces the token (`204`); the agent closes the upgraded sessions the old
+token opened when it applies the new document, and until it has, its router refuses the gateway's
+new token — the caller sees `503`/`agent_offline` and the gateway logs a warning. Both routes need
+the workload right and the module. The server DTO's `workload` block carries the effective
+`router_port`.
 
 The NetBird access policy of the server opens the router port **only while** the server carries the
 `workload` role, has the `docker` kind enabled **and** its agent declares `workload_docker`. While the
@@ -762,6 +777,7 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `docker_not_enabled` | Enable the `docker` kind of the server |
 | `agent_unsupported` | The agent is older than 0.36.0; update it |
 | `docker_not_usable` | The host's Docker kind is not allowed or not available ([Workload Servers §9](workload-servers.md#9-operator-notes)), or the adoption sweep failed |
+| URL answers `503` / `agent_offline`, agent log warns that the router port is the storage listener's port | Change the server's workload router port in the portal |
 | `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
 | `not_permitted` / `image_digest_required` | The image carries no digest |
 | `not_permitted` / `unsupported_os` | Windows hosts run no containers |

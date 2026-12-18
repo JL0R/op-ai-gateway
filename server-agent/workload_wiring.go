@@ -79,20 +79,57 @@ const workloadRouterLeafRecheck = time.Minute
 // The bind host is operator-controlled (workload_router_bind, else the leaf's
 // mesh identity), never gateway-supplied.
 //
+// A router port equal to the storage listener's port is treated like no
+// router: the storage listener keeps the port (the gateway cannot refuse a
+// port only the agent configures), the router does not bind or retry, and the
+// operator is warned at most every workloadRouterCollisionWarnEvery.
+//
 // It embeds the runtime so the status feed (Status, Transitions) and Close
 // pass through.
 type workloadRouterApplier struct {
 	*wlrt.Runtime
 	host    string
 	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	// storagePort is the storage listener's port while the storage role is
+	// configured, else 0.
+	storagePort int
+	now         func() time.Time
+
+	mu                sync.Mutex
+	collisionWarnedAt time.Time
 }
+
+// workloadRouterCollisionWarnEvery rate-limits the router/storage port
+// collision warning while documents keep carrying the colliding port.
+const workloadRouterCollisionWarnEvery = 10 * time.Minute
 
 func (a *workloadRouterApplier) Apply(doc wlrt.Document) {
 	a.Runtime.Apply(doc)
 	// A failed bind is logged and retried with backoff by the runtime itself.
-	if err := a.StartRouter(a.host, doc.RouterPort, a.getCert); err != nil {
+	if err := a.StartRouter(a.host, a.routerPort(doc.RouterPort), a.getCert); err != nil {
 		slog.Debug("workload router bind failed; the runtime retries it", "error", err.Error())
 	}
+}
+
+// routerPort is the port the router binds for a document's port: 0 when it is
+// the storage listener's port (warned, rate-limited), else the port itself.
+func (a *workloadRouterApplier) routerPort(port int) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if port <= 0 || port != a.storagePort {
+		a.collisionWarnedAt = time.Time{}
+		return port
+	}
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	if a.collisionWarnedAt.IsZero() || now.Sub(a.collisionWarnedAt) >= workloadRouterCollisionWarnEvery {
+		a.collisionWarnedAt = now
+		slog.Warn("workload router port is the storage listener's port; the router does not listen, change the server's workload router port in the portal",
+			"router_port", port, "storage_listen_port", a.storagePort)
+	}
+	return 0
 }
 
 // newWorkloadRouterApplier wraps rt with the router wiring of cfg.
@@ -101,7 +138,10 @@ func newWorkloadRouterApplier(cfg config.Config, rt *wlrt.Runtime) *workloadRout
 	if host == "" {
 		host = proxy.DeriveBindHost(cfg.CertDir)
 	}
-	a := &workloadRouterApplier{Runtime: rt, host: host}
+	a := &workloadRouterApplier{Runtime: rt, host: host, now: time.Now}
+	if cfg.StorageConfigured() {
+		a.storagePort = cfg.StorageListenPort
+	}
 	if cfg.CertDir != "" {
 		leaf := proxy.NewLeafHolder(cfg.CertDir)
 		a.getCert = throttledGetCert(leaf.Reload, leaf.GetCertificate, workloadRouterLeafRecheck, time.Now)

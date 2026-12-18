@@ -4325,7 +4325,11 @@ paths:
         and audio servers, server_agent): 400
         application.decision_emulation_unsupported when the request sends
         type, else 409 application.decision_emulation_conflict. See
-        api-surface.md, Decision endpoint modes.
+        api-surface.md, Decision endpoint modes. A changed port or a changed
+        non-zero proxy_listen_port equal to the server's workload router port
+        while that port is in use (workload role, docker enabled) is 409
+        application.port_workload_router; the create answers the same for
+        either port.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

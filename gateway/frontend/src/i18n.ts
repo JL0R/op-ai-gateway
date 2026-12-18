@@ -2627,6 +2627,8 @@ const de = {
   errorApplicationFlavorInvalid: 'Ungültige API-Variante',
   errorApplicationStatusInvalid: 'Ungültiger Anwendungsstatus',
   errorApplicationConflict: 'Port wird bereits verwendet',
+  errorApplicationPortWorkloadRouter:
+    'Dieser Port ist der Workload-Router-Port des Servers. Wähle einen anderen Port oder ändere den Router-Port.',
   errorApplicationSyncFailed: 'Modellabgleich fehlgeschlagen',
   errorMappingNotFound: 'Zuordnung nicht gefunden',
   errorMappingGatewayNameRequired: 'Gateway-Modellname ist erforderlich',
@@ -8367,6 +8369,8 @@ const en: PortalMessages = {
   errorApplicationFlavorInvalid: 'Invalid API flavor',
   errorApplicationStatusInvalid: 'Invalid application status',
   errorApplicationConflict: 'Port is already in use',
+  errorApplicationPortWorkloadRouter:
+    "This port is the server's workload router port. Choose another port or change the router port.",
   errorApplicationSyncFailed: 'Model sync failed',
   errorMappingNotFound: 'Mapping not found',
   errorMappingGatewayNameRequired: 'Gateway model name is required',

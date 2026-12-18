@@ -5032,6 +5032,7 @@ describe('workload container i18n keys', () => {
       'container.unavailable',
       'container.not_found',
       'server.workload_router_port_invalid',
+      'application.port_workload_router',
     ]) {
       const err = new PortalApiError(400, code, 'raw backend text');
       for (const locale of ['de', 'en'] as const) {

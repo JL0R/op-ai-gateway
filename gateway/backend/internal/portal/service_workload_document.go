@@ -119,6 +119,19 @@ func (s *Service) workloadDockerEnabled(ctx context.Context, srv routing.AIServe
 	return slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}), nil
 }
 
+// workloadRouterPortInUse returns the server's effective workload router port
+// (AIServer.EffectiveWorkloadRouterPort) and whether it is in use: the server
+// carries the workload role with the docker kind enabled, so the agent's
+// container router listens there. Application ports and auto-assigned proxy
+// ports must avoid it.
+func (s *Service) workloadRouterPortInUse(ctx context.Context, srv routing.AIServer) (int, bool, error) {
+	enabled, err := s.workloadDockerEnabled(ctx, srv)
+	if err != nil || !enabled {
+		return 0, false, err
+	}
+	return srv.EffectiveWorkloadRouterPort(), true, nil
+}
+
 // workloadFeatureState reads the agent's workload_docker declaration. A nil
 // feature reader counts every agent as known without any feature
 // (AgentFeatureReader), for the document and the access policy alike: the

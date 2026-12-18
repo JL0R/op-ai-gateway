@@ -1374,14 +1374,21 @@ func EffectiveHealthCheckMode(app Application) string {
 // application never reassigns or churns its port. Otherwise it picks the
 // lowest port >= base that is not already used as ProxyListenPort by another
 // application in serverApps (typically every application on app's server,
-// e.g. from Store.ApplicationsByServer), so the result is unique per server.
-// It does not persist anything; the caller writes the result back via
-// UpdateApplication.
-func AssignProxyListenPort(serverApps []Application, app Application, base int) int {
+// e.g. from Store.ApplicationsByServer), so the result is unique per server,
+// and not one of reserved (ports the server uses for something else, such as
+// its in-use workload router port; zero entries reserve nothing). An already
+// assigned port is kept even when it is reserved. It does not persist
+// anything; the caller writes the result back via UpdateApplication.
+func AssignProxyListenPort(serverApps []Application, app Application, base int, reserved ...int) int {
 	if app.ProxyListenPort != 0 {
 		return app.ProxyListenPort
 	}
-	taken := make(map[int]struct{}, len(serverApps))
+	taken := make(map[int]struct{}, len(serverApps)+len(reserved))
+	for _, port := range reserved {
+		if port != 0 {
+			taken[port] = struct{}{}
+		}
+	}
 	for _, other := range serverApps {
 		if other.ID == app.ID {
 			continue

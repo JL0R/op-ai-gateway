@@ -110,6 +110,12 @@ func (s *Service) AgentProxyRoutes(ctx context.Context, serverID string) (AgentP
 		return AgentProxyRoutesDTO{}, err
 	}
 	base := CertProxyListenPortBase(values)
+	// The in-use workload router port is never handed out as a proxy port
+	// (0 reserves nothing while docker is off).
+	routerPort, _, err := s.workloadRouterPortInUse(ctx, server)
+	if err != nil {
+		return AgentProxyRoutesDTO{}, err
+	}
 	out := make([]AgentProxyRouteDTO, 0, len(apps))
 	for i, app := range apps {
 		// Only real proxy-switch candidates get a listener: a NOT-EXCLUDED,
@@ -138,7 +144,7 @@ func (s *Service) AgentProxyRoutes(ctx context.Context, serverID string) (AgentP
 		if !isProxySwitchCandidate(app) {
 			continue
 		}
-		assigned := routing.AssignProxyListenPort(apps, app, base)
+		assigned := routing.AssignProxyListenPort(apps, app, base, routerPort)
 		if assigned != app.ProxyListenPort {
 			app.ProxyListenPort = assigned
 			if err := s.routes.UpdateApplication(ctx, app); err != nil {
