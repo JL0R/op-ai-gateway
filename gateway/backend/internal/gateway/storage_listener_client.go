@@ -68,8 +68,14 @@ type uploadChunkResult struct {
 // gateway's CA bundle. Plaintext (mesh or loopback only, decided by the
 // portal) shares one transport. No transport ever reads a proxy from the
 // environment: listeners are reached directly.
+//
+// The container proxy reuses the same client, trust model and cache for the
+// agents' workload routers (newContainerRouterClient); only its base
+// transport differs.
 type storageListenerClient struct {
 	caBundle func(context.Context) (string, error)
+	// base builds a transport without TLS settings (baseStorageTransport).
+	base func() *http.Transport
 
 	mu         sync.Mutex
 	transports map[storageTransportKey]*http.Transport
@@ -83,7 +89,7 @@ type storageTransportKey struct {
 }
 
 func newStorageListenerClient(caBundle func(context.Context) (string, error)) *storageListenerClient {
-	return &storageListenerClient{caBundle: caBundle, transports: map[storageTransportKey]*http.Transport{}}
+	return &storageListenerClient{caBundle: caBundle, base: baseStorageTransport, transports: map[storageTransportKey]*http.Transport{}}
 }
 
 func baseStorageTransport() *http.Transport {
@@ -116,9 +122,10 @@ func (c *storageListenerClient) internalCABundle(ctx context.Context) (string, e
 	}
 }
 
-// newStorageTLSTransport builds a transport that verifies the listener's leaf
-// for serverName against the system roots plus the internal CA bundle.
-func newStorageTLSTransport(serverName, bundle string) *http.Transport {
+// newStorageTLSTransport builds a transport from base that verifies the
+// listener's leaf for serverName against the system roots plus the internal
+// CA bundle.
+func newStorageTLSTransport(base func() *http.Transport, serverName, bundle string) *http.Transport {
 	roots, err := x509.SystemCertPool()
 	if err != nil || roots == nil {
 		roots = x509.NewCertPool()
@@ -126,7 +133,7 @@ func newStorageTLSTransport(serverName, bundle string) *http.Transport {
 	if bundle != "" {
 		roots.AppendCertsFromPEM([]byte(bundle))
 	}
-	tr := baseStorageTransport()
+	tr := base()
 	tr.TLSClientConfig = &tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12}
 	return tr
 }
@@ -151,7 +158,7 @@ func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageL
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.plain == nil {
-			c.plain = baseStorageTransport()
+			c.plain = c.base()
 		}
 		return c.plain, nil
 	}
@@ -172,7 +179,7 @@ func (c *storageListenerClient) transport(ctx context.Context, t portal.StorageL
 		}
 		return tr, nil
 	}
-	tr := newStorageTLSTransport(t.ServerName, bundle)
+	tr := newStorageTLSTransport(c.base, t.ServerName, bundle)
 	c.evictOldestTransportLocked()
 	c.transports[key] = tr
 	c.order = append(c.order, key)

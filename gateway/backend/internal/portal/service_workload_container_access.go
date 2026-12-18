@@ -6,11 +6,16 @@ package portal
 import (
 	"context"
 	"errors"
+	"net"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // SetWorkloadContainerResourceGroups replaces the set of resource groups a
@@ -208,4 +213,146 @@ func (s *Service) ContainerAccess(ctx context.Context, principal auth.Token, slu
 		}
 	}
 	return routing.WorkloadContainer{}, ErrContainerNotFound
+}
+
+// ErrContainerUnavailable is the class of every ContainerUnavailableError: the
+// container cannot be reached for a reason the gateway itself can tell (503
+// container.unavailable with the reason).
+var ErrContainerUnavailable = errors.New("container.unavailable")
+
+// Reasons of a ContainerUnavailableError (the agent adds start_timeout).
+const (
+	ContainerUnavailableNoPort          = "no_port"
+	ContainerUnavailableAgentOffline    = "agent_offline"
+	ContainerUnavailableDockerNotUsable = "docker_not_usable"
+	ContainerUnavailableForceStopped    = "force_stopped"
+	ContainerUnavailableNotPermitted    = "not_permitted"
+)
+
+// ContainerUnavailableError says why a granted container cannot be proxied
+// to; Reason is one of the ContainerUnavailable* values.
+type ContainerUnavailableError struct {
+	Reason string
+}
+
+func (e *ContainerUnavailableError) Error() string { return "container unavailable: " + e.Reason }
+
+// Is makes every ContainerUnavailableError match ErrContainerUnavailable.
+func (e *ContainerUnavailableError) Is(target error) bool { return target == ErrContainerUnavailable }
+
+func containerUnavailable(reason string) error { return &ContainerUnavailableError{Reason: reason} }
+
+// ContainerRouterTarget is where the container proxy sends a request: the
+// agent router's base URL (scheme, dial host and router port), the name its
+// leaf is verified against (TLS only), the router's bearer token (opened per
+// request, never logged) and the idle timeout of the connection.
+type ContainerRouterTarget struct {
+	BaseURL     string
+	ServerName  string
+	TLS         bool
+	Token       string
+	IdleTimeout time.Duration
+}
+
+// ContainerRoute runs the runnable checks for a container the caller was
+// granted (ContainerAccess) and resolves its agent router. A check that fails
+// is a *ContainerUnavailableError:
+//
+//   - no_port: the definition publishes no port;
+//   - docker_not_usable: the server lost the workload role, docker is not
+//     enabled on it, its agent does not declare workload_docker, or the
+//     agent reports docker as not usable;
+//   - agent_offline: the agent is not reporting, has no router token yet, or
+//     the gateway has no secure path to the router (below);
+//   - not_permitted: the agent refused the container (its policy);
+//   - force_stopped: an administrator stopped it.
+//
+// Every other agent state (stopped, crashed, backoff, ...) is left to the
+// agent, which starts an on-demand container or answers with its own 503.
+//
+// The router is dialled like the storage listener (storageDialAddress): the
+// NetBird address of a NetBird-enabled server, else its effective LAN address.
+// Whenever the gateway holds a valid certificate for the server -- the leaf it
+// issued, which the agent's router serves -- the target is TLS, verified for
+// the certificate's domain. Without one the router speaks plaintext, which the
+// gateway accepts only to a mesh or loopback address (meshOrLoopbackHost), so
+// the router token never crosses a LAN in the clear. Store errors are returned
+// as they are.
+func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContainer) (ContainerRouterTarget, error) {
+	if c.Port == nil {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableNoPort)
+	}
+	srv, err := s.routes.AIServerByID(ctx, c.ServerID)
+	if err != nil {
+		return ContainerRouterTarget{}, err
+	}
+	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	state, _, err := s.workloadContainerGatewayState(ctx, srv, values, settingsOK)
+	if err != nil {
+		return ContainerRouterTarget{}, err
+	}
+	switch state {
+	case containerStateUnknown:
+	case containerStateAgentOffline:
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
+	default: // server_missing_role, docker_not_enabled, agent_unsupported, docker_not_usable
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableDockerNotUsable)
+	}
+	if caps := s.workloadCapsOf(srv.ID); caps != nil {
+		for _, st := range caps.Containers {
+			if st.ID == c.ID && st.State == ContainerUnavailableNotPermitted {
+				return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableNotPermitted)
+			}
+		}
+	}
+	if c.AdminState == routing.WorkloadAdminForceStopped {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableForceStopped)
+	}
+	if srv.WorkloadRouterToken == "" {
+		// No document carried a token yet, so the router accepts nothing.
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
+	}
+	t, err := s.containerRouterEndpoint(ctx, srv)
+	if err != nil {
+		return ContainerRouterTarget{}, err
+	}
+	if t.Token, err = capture.OpenSecret(s.cipher, srv.WorkloadRouterToken); err != nil {
+		return ContainerRouterTarget{}, errors.New("open the workload router token")
+	}
+	t.IdleTimeout = time.Duration(WorkloadContainerIdleTimeoutSeconds(values)) * time.Second
+	return t, nil
+}
+
+// containerRouterEndpoint resolves the base URL and certificate name of srv's
+// workload router (see ContainerRoute). No dial address, or plaintext to an
+// address outside the mesh and loopback, is agent_offline.
+func (s *Service) containerRouterEndpoint(ctx context.Context, srv routing.AIServer) (ContainerRouterTarget, error) {
+	var host string
+	switch {
+	case srv.NetbirdEnabled && srv.NetbirdIP != "":
+		host = srv.NetbirdIP
+	default:
+		res := LANResolutionOf(srv)
+		if res.Address != "" {
+			host = res.Address
+		} else if res.Source == LANSourceDomain {
+			host = strings.TrimSpace(srv.Domain)
+		}
+	}
+	if host == "" {
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
+	}
+	var t ContainerRouterTarget
+	scheme := "http"
+	cert, err := s.agentCertRow(ctx, srv.ID)
+	switch {
+	case err == nil:
+		t.TLS, t.ServerName, scheme = true, cert.Domain, "https"
+	case !errors.Is(err, ErrCertificateNotFound):
+		return ContainerRouterTarget{}, err
+	case !meshOrLoopbackHost(srv, host):
+		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableAgentOffline)
+	}
+	t.BaseURL = scheme + "://" + net.JoinHostPort(host, strconv.Itoa(srv.EffectiveWorkloadRouterPort()))
+	return t, nil
 }

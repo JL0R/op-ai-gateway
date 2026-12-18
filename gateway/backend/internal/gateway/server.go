@@ -941,6 +941,10 @@ type Server struct {
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
 
+	containerRouterOnce    sync.Once
+	containerRouter        *storageListenerClient
+	containerHeaderTimeout func(startupSeconds int) time.Duration
+
 	// settingsVolatile mirrors ServerDeps.SettingsVolatile — the volatile flag the
 	// subscription dispatch path passes to vendorauth.SealTokenSet when it reseals
 	// a refreshed OAuth token (enc: with a cipher, plain: on the keyless memory
@@ -1913,6 +1917,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
+	s.mux.HandleFunc("/containers/", s.handleContainerProxy)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)

@@ -580,6 +580,18 @@ func (_d *APIWithTracing) ContainerAccess(ctx context.Context, t1 auth.Token, s1
 	return _d.API.ContainerAccess(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ContainerRoute(ctx context.Context, w1 routing.WorkloadContainer) (c2 ContainerRouterTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ContainerRoute")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ContainerRoute(ctx, w1)
+}
+
 func (_d *APIWithTracing) CopyTargets(ctx context.Context, t1 auth.Token, s1 string, s2 string) (ca1 []CopyTargetDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CopyTargets")
 	defer span.End()

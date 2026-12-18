@@ -336,6 +336,7 @@ type API interface {
 	SetWorkloadContainerAdminState(context.Context, auth.Token, string, string) (WorkloadContainerDTO, error)
 	SetWorkloadContainerResourceGroups(context.Context, auth.Token, string, []string) (WorkloadContainerDTO, error)
 	ContainerAccess(context.Context, auth.Token, string) (routing.WorkloadContainer, error)
+	ContainerRoute(context.Context, routing.WorkloadContainer) (ContainerRouterTarget, error)
 	AuthorizeWorkloadContainer(context.Context, auth.Token, string) (routing.WorkloadContainer, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
