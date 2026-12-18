@@ -221,6 +221,11 @@ var (
 	ErrStorageModuleInUse    = errors.New("storage.module_in_use")
 	ErrMirrorModuleInUse     = errors.New("mirror.module_in_use")
 
+	// ErrWorkloadModuleDisabled is the 409 guard while the workload module switch
+	// (system setting workload_enabled, off by default) is off. See
+	// service_workload_module.go.
+	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
+
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
 	// (on by default) is off. api_key accounts are never affected. Mapped to a 409.
@@ -1068,6 +1073,8 @@ type Service struct {
 	// mirror is the storage mirror's write lock and its in-memory agent
 	// capabilities (service_mirror.go).
 	mirror mirrorRuntime
+	// workload is the agents' latest workload blocks (service_workload_servers.go).
+	workload workloadRuntime
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
@@ -1098,6 +1105,9 @@ type Service struct {
 	// storageModuleFlags is the 5 s, invalidatable cache of the storage module
 	// switches (see service_storage_module.go). Zero value ready.
 	storageModuleFlags ttlcache.Cache[storageModuleFlagsResult]
+	// workloadModule is the 5 s, invalidatable cache of the workload module switch
+	// (see service_workload_module.go). Zero value ready.
+	workloadModule ttlcache.Cache[workloadModuleResult]
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
@@ -1886,7 +1896,7 @@ type ServerDTO struct {
 	// ServerPathSuffix is an optional URL path segment appended to the origin
 	// (scheme://domain:port) when composing the reachable base URL. Empty = none.
 	ServerPathSuffix string `json:"server_path_suffix"`
-	// Roles are the roles the server carries (ai, storage), canonical order.
+	// Roles are the roles the server carries (ai, storage, workload), canonical order.
 	Roles        []string         `json:"roles"`
 	Status       string           `json:"status"`
 	HealthStatus string           `json:"health_status"`
@@ -2030,6 +2040,9 @@ type ServerDTO struct {
 	// use it. Always a non-nil list.
 	RPCMemberEnabled     bool     `json:"rpc_member_enabled"`
 	RPCAllowedHeadGroups []string `json:"rpc_allowed_head_groups"`
+	// Workload is the workload block, present only on a server that carries
+	// the workload role.
+	Workload *ServerWorkloadDTO `json:"workload,omitempty"`
 }
 
 type ServerListResponse struct {
@@ -2037,7 +2050,7 @@ type ServerListResponse struct {
 }
 
 type CreateServerRequest struct {
-	// Roles is what the server is for (ai, storage); empty means [ai]. A
+	// Roles is what the server is for (ai, storage, workload); empty means [ai]. A
 	// non-system caller needs the manage right of every requested role.
 	Roles            []string `json:"roles"`
 	Name             string   `json:"name"`
@@ -4635,6 +4648,9 @@ func (s *Service) CreateServer(ctx context.Context, principal auth.Token, req Cr
 	if err := s.checkStorageRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
 		return ServerDTO{}, err
 	}
+	if err := s.checkWorkloadRoleAddition(ctx, routing.AIServer{}, roles); err != nil {
+		return ServerDTO{}, err
+	}
 	if !isSystem(principal) {
 		// Each requested role needs its own right somewhere; the groups the
 		// server may be linked into are narrowed to the intersection later.
@@ -5306,6 +5322,8 @@ func (s *Service) DeleteServer(ctx context.Context, principal auth.Token, id str
 	if err := s.routes.DeleteAIServer(ctx, server.ID); err != nil {
 		return false, err
 	}
+	// Its in-memory workload block goes with the row.
+	s.NoteWorkloadCaps(server.ID, nil)
 	// Its prefill work ends at once (a run it resolved, the fills it was to
 	// take), and the documents routing to it drop its endpoint. Deletion is
 	// not refused, as with copies.
@@ -5625,6 +5643,10 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 			systemGroupName = g.Name
 		}
 	}
+	workload, err := s.serverWorkloadDTO(ctx, server, values, settingsOK)
+	if err != nil {
+		return ServerDTO{}, err
+	}
 	return ServerDTO{
 		ID: server.ID, Name: server.Name, Domain: server.Domain, ServerPathSuffix: server.ServerPathSuffix, Status: server.Status,
 		HealthStatus: server.HealthStatus, Owners: owners, LastSeenAt: server.LastSeenAt, CreatedAt: server.CreatedAt,
@@ -5655,6 +5677,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		SystemGroupID:               server.SystemGroupID,
 		SystemGroupName:             systemGroupName,
 		Roles:                       serverRolesOf(server),
+		Workload:                    workload,
 		NetbirdIP:                   server.NetbirdIP,
 		LANAddress:                  server.LANAddress,
 		LANBindOnly:                 server.LANBindOnly,

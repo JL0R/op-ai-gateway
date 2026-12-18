@@ -99,6 +99,7 @@ export function SystemSettings({
     useState<boolean | null>(null);
   // Storage module switch + its mirror sub-switch. Null = untouched.
   const [pendingStorageEnabled, setPendingStorageEnabled] = useState<boolean | null>(null);
+  const [pendingWorkloadEnabled, setPendingWorkloadEnabled] = useState<boolean | null>(null);
   const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
   const [pendingVendorRoutingMode, setPendingVendorRoutingMode] =
     useState<VendorAccountRoutingMode | null>(null);
@@ -203,6 +204,7 @@ export function SystemSettings({
   // server that does not send them implies off); the mirror one is the RAW stored
   // flag, kept and saved even while storage is off.
   const storageEnabled = pendingStorageEnabled ?? settings?.storage_enabled ?? false;
+  const workloadEnabled = pendingWorkloadEnabled ?? settings?.workload_enabled ?? false;
   const mirrorEnabled = pendingMirrorEnabled ?? settings?.mirror_enabled ?? false;
   const vendorRoutingMode: VendorAccountRoutingMode =
     pendingVendorRoutingMode ?? settings?.vendor_account_routing_mode ?? 'vendor_first';
@@ -310,6 +312,7 @@ export function SystemSettings({
         anthropic_prompt_caching_enabled: anthropicPromptCaching,
         storage_enabled: storageEnabled,
         mirror_enabled: mirrorEnabled,
+        workload_enabled: workloadEnabled,
         vendor_account_routing_mode: vendorRoutingMode,
         // Only when edited: the loaded value is the EFFECTIVE one, so re-sending it
         // on every unrelated save would pin today's built-in default and stop a
@@ -355,6 +358,7 @@ export function SystemSettings({
       setPendingVendorSubscriptionSharingEnabled(null);
       setPendingStorageEnabled(null);
       setPendingMirrorEnabled(null);
+      setPendingWorkloadEnabled(null);
       setPendingVendorRoutingMode(null);
       setPendingAnthropicPromptCaching(null);
       setPendingCodexClientVersion(null);
@@ -615,6 +619,22 @@ export function SystemSettings({
               <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemMirrorEnabledNote}</FormHelperText>
             </Box>
           </Stack>
+        </Panel>
+
+        {/* Workload MODULE: the switch for workload servers and their kind selection. */}
+        <Panel titleId="system-workload-heading" title={t.systemWorkloadTitle}>
+          <Box>
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={workloadEnabled}
+                  onChange={(e) => setPendingWorkloadEnabled(e.target.checked)}
+                />
+              }
+              label={t.systemWorkloadEnabledLabel}
+            />
+            <FormHelperText sx={{ ml: 0, mt: 0.25 }}>{t.systemWorkloadEnabledNote}</FormHelperText>
+          </Box>
         </Panel>
 
         {/* Vendor accounts ("Anbieter") MODULE: the master flag plus the routing

@@ -1528,6 +1528,18 @@ func (_d *RoutingStoreWithTracing) ReplaceRPCMemberSpec(ctx context.Context, s _
 	return _d.Store.ReplaceRPCMemberSpec(ctx, s, gpus)
 }
 
+func (_d *RoutingStoreWithTracing) ReplaceWorkloadKinds(ctx context.Context, serverID string, kinds []_sourceRouting.WorkloadKind) (err error) {
+	ctx, span := Start(ctx, "routing.Store.ReplaceWorkloadKinds")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ReplaceWorkloadKinds(ctx, serverID, kinds)
+}
+
 func (_d *RoutingStoreWithTracing) ResourceGroupAdminGroups(ctx context.Context, rgID string) (sa1 []string, err error) {
 	ctx, span := Start(ctx, "routing.Store.ResourceGroupAdminGroups")
 	defer span.End()
@@ -3398,4 +3410,16 @@ func (_d *RoutingStoreWithTracing) VendorCreditReadings(ctx context.Context, acc
 		}
 	}()
 	return _d.Store.VendorCreditReadings(ctx, accountID, from, to)
+}
+
+func (_d *RoutingStoreWithTracing) WorkloadKinds(ctx context.Context, serverID string) (wa1 []_sourceRouting.WorkloadKind, err error) {
+	ctx, span := Start(ctx, "routing.Store.WorkloadKinds")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.WorkloadKinds(ctx, serverID)
 }

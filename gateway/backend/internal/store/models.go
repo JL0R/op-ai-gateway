@@ -83,6 +83,10 @@ type UserGroupManagerPerm struct {
 	// to the group's admin tier (migration 126). Unlike the six flags above it
 	// defaults to false: a new write right is granted explicitly.
 	CanManageStorageServers bool
+	// CanManageWorkloadServers gates managing the workload-role servers
+	// linked to the group's admin tier (migration 145). Defaults to false,
+	// like CanManageStorageServers.
+	CanManageWorkloadServers bool
 }
 
 // Project groups work across people; users + user-groups are assigned to it,

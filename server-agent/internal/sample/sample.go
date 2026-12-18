@@ -106,6 +106,10 @@ type Sample struct {
 	// Storage reports the storage-server capabilities and live state (feature
 	// "storage_role"). Absent when no storage directory is configured.
 	Storage *StorageCaps `json:"storage,omitempty"`
+	// Workload reports, per workload kind, whether the local opt-in allows it
+	// and whether this host can run it (feature "workload_role"). Absent when
+	// no workload opt-in is set.
+	Workload *WorkloadCaps `json:"workload,omitempty"`
 	// Install reports the copy-target capabilities (feature "storage_target").
 	// Absent when no install directory is configured.
 	Install *InstallCaps `json:"install,omitempty"`
@@ -200,6 +204,25 @@ type StorageCaps struct {
 	HFTokenConfigured      bool `json:"hf_token_configured"`
 	MaxConcurrentTransfers int  `json:"max_concurrent_transfers"`
 	MaxTransferMbps        int  `json:"max_transfer_mbps"`
+}
+
+// WorkloadCaps describes the workload kinds this agent may and can run. When
+// any opt-in is set all three kinds are present.
+type WorkloadCaps struct {
+	Native *WorkloadKindCaps `json:"native,omitempty"`
+	Docker *WorkloadKindCaps `json:"docker,omitempty"`
+	QEMU   *WorkloadKindCaps `json:"qemu,omitempty"`
+}
+
+// WorkloadKindCaps is one kind's state: Allowed is the local opt-in, Available
+// whether the host can run it. Reason is a stable code (never a path or raw
+// error text) set when the kind is not available.
+type WorkloadKindCaps struct {
+	Allowed   bool   `json:"allowed"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Rootless  bool   `json:"rootless,omitempty"`
 }
 
 // InstallCaps describes this agent's copy-target role.

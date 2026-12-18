@@ -87,7 +87,7 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 
 		if err := s.CreateAIServer(ctx, routing.AIServer{
 			ID: "srv_casc", Name: "Cascade", Domain: "casc.example.test", Provider: routing.ProviderMock,
-			Endpoint: "mock://casc", Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy,
+			Endpoint: "mock://casc", Roles: []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy,
 			CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			t.Fatalf("create server: %v", err)
@@ -250,6 +250,10 @@ func TestRoutingStoreDeleteAIServerCascadesEverything(t *testing.T) {
 			ID: "mdel_casc", ServerID: "srv_casc", SourceName: "pypi", State: routing.MirrorCacheDeleteQueued, CreatedAt: now,
 		}); err != nil {
 			t.Fatalf("create mirror cache delete: %v", err)
+		}
+
+		if err := s.ReplaceWorkloadKinds(ctx, "srv_casc", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+			t.Fatalf("replace workload kinds: %v", err)
 		}
 
 		// --- every read must see the seeded row BEFORE the delete, so a
@@ -486,6 +490,12 @@ func assertCascadeState(t *testing.T, ctx context.Context, s routing.Store, affi
 		}
 	}
 	check("mirror_cache_deletes", hasCacheDelete)
+
+	workloadKinds, err := s.WorkloadKinds(ctx, "srv_casc")
+	if err != nil {
+		t.Fatalf("%s: WorkloadKinds: %v", stage, err)
+	}
+	check("workload_server_kinds", len(workloadKinds) > 0)
 }
 
 // TestRoutingStoreDeleteApplicationAndMappingCascade covers the same defect

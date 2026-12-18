@@ -3330,3 +3330,66 @@ func TestInstallDedupHardlinks(t *testing.T) {
 		t.Error("a -install-dedup-hardlinks flag was accepted, want none (file or environment only)")
 	}
 }
+
+func TestLoadWorkloadSettings(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	noenv := func(string) string { return "" }
+	envOf := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	cfg, err := Load(base, noenv)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WorkloadAllowNative || cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU || cfg.WorkloadDockerSocket != "" || cfg.WorkloadConfigured() {
+		t.Fatalf("defaults = %+v, want all off and empty", cfg)
+	}
+
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","workload_allow_native":true,"workload_allow_docker":true,"workload_allow_qemu":true,"workload_docker_socket":"/run/user/1000/docker.sock"}`)
+	cfg, err = Load([]string{"-config", path}, noenv)
+	if err != nil {
+		t.Fatalf("Load(file): %v", err)
+	}
+	if !cfg.WorkloadAllowNative || !cfg.WorkloadAllowDocker || !cfg.WorkloadAllowQEMU || cfg.WorkloadDockerSocket != "/run/user/1000/docker.sock" || !cfg.WorkloadConfigured() {
+		t.Fatalf("file = %+v, want all on with the socket", cfg)
+	}
+
+	cfg, err = Load([]string{"-config", path}, envOf(map[string]string{"OP_AGENT_WORKLOAD_ALLOW_DOCKER": "false"}))
+	if err != nil || cfg.WorkloadAllowDocker || !cfg.WorkloadAllowNative {
+		t.Fatalf("env-over-file docker = %v native = %v (err %v), want false/true", cfg.WorkloadAllowDocker, cfg.WorkloadAllowNative, err)
+	}
+
+	cfg, err = Load(base, envOf(map[string]string{
+		"OP_AGENT_WORKLOAD_ALLOW_QEMU":    "true",
+		"OP_AGENT_WORKLOAD_DOCKER_SOCKET": " /var/run/docker.sock ",
+	}))
+	if err != nil || !cfg.WorkloadAllowQEMU || cfg.WorkloadDockerSocket != "/var/run/docker.sock" || !cfg.WorkloadConfigured() {
+		t.Fatalf("env = %+v (err %v)", cfg, err)
+	}
+
+	for _, flag := range []string{"-workload-allow-native", "-workload-allow-docker", "-workload-allow-qemu", "-workload-docker-socket=/x"} {
+		if _, err := Load(append(append([]string{}, base...), flag), noenv); err == nil {
+			t.Fatalf("flag %s was accepted; the settings are file or environment only", flag)
+		}
+	}
+}
+
+func TestValidateRejectsRelativeWorkloadDockerSocket(t *testing.T) {
+	c := Config{
+		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second, Transport: TransportWebSocket, CertMode: CertModeOff,
+		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("baseline Validate: %v", err)
+	}
+	c.WorkloadDockerSocket = "docker.sock"
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "workload_docker_socket") || strings.Contains(err.Error(), "docker.sock") {
+		t.Fatalf("Validate = %v, want an error naming workload_docker_socket", err)
+	}
+	c.WorkloadDockerSocket = "/run/docker.sock"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("absolute socket: %v", err)
+	}
+}

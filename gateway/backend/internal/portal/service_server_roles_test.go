@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
@@ -407,5 +408,134 @@ func TestSetServerRolesStorageModuleOff(t *testing.T) {
 	dto, err = f.e.svc.SetServerRoles(f.e.ctx, f.owner, f.both.ID, []string{routing.ServerRoleAI})
 	if err != nil || !slices.Equal(dto.Roles, []string{routing.ServerRoleAI}) {
 		t.Fatalf("remove storage while off = (%v, %v)", dto.Roles, err)
+	}
+}
+
+func TestManagerWorkloadFlagRoundTrip(t *testing.T) {
+	f := newAccessFixture(t)
+	e := f.e
+	e.createUser("usr_wl", "admin")
+	e.mustAddMembers(f.system, f.sg.ID, "usr_wl")
+	e.mustAddMembers(f.agOwner, f.ag.ID, "usr_wl")
+	flagOf := func() (workload, storage bool) {
+		t.Helper()
+		members, err := e.svc.GroupMembers(e.ctx, f.agOwner, f.ag.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range members {
+			if m.UserID == "usr_wl" {
+				return m.CanManageWorkloadServers, m.CanManageStorageServers
+			}
+		}
+		t.Fatal("member row missing")
+		return
+	}
+	dtoFlag := func(tok auth.Token) bool {
+		t.Helper()
+		groups, err := e.svc.ListGroups(e.ctx, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range groups.Admin {
+			if g.ID == f.ag.ID {
+				return g.CanManageWorkloadServers
+			}
+		}
+		t.Fatal("group not visible")
+		return false
+	}
+	// The owner holds the right implicitly; so does the system admin.
+	if !dtoFlag(f.agOwner) || !dtoFlag(f.system) {
+		t.Fatal("owner/system group DTO CanManageWorkloadServers = false")
+	}
+	// A co-manager promoted without the flag does not hold it.
+	if err := e.svc.PromoteManager(e.ctx, f.agOwner, f.ag.ID, "usr_wl", ManagerPermissions{CanManageStorageServers: true}); err != nil {
+		t.Fatal(err)
+	}
+	if wl, st := flagOf(); wl || !st {
+		t.Fatalf("after promote workload/storage = %v/%v, want false/true", wl, st)
+	}
+	if dtoFlag(token("usr_wl", "admin")) {
+		t.Fatal("co-manager DTO CanManageWorkloadServers = true before the grant")
+	}
+	// Granting it round-trips and shows in the manager's own DTO.
+	if err := e.svc.SetManagerPermissions(e.ctx, f.agOwner, f.ag.ID, "usr_wl", ManagerPermissions{CanManageWorkloadServers: true}); err != nil {
+		t.Fatal(err)
+	}
+	if wl, st := flagOf(); !wl || st {
+		t.Fatalf("after grant workload/storage = %v/%v, want true/false", wl, st)
+	}
+	if !dtoFlag(token("usr_wl", "admin")) {
+		t.Fatal("co-manager DTO CanManageWorkloadServers = false after the grant")
+	}
+}
+
+func TestManageGroupsForRolesWorkload(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, bothWL, _, _, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	for _, tc := range []struct {
+		name  string
+		who   auth.Token
+		roles []string
+		want  bool
+	}{
+		{"workload flag, [workload]", wlCM, []string{routing.ServerRoleWorkload}, true},
+		{"workload flag, [ai,workload]", wlCM, []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, false},
+		{"ai+workload flags, [ai,workload]", bothWL, []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, true},
+		{"ai flag, [workload]", f.aiCM, []string{routing.ServerRoleWorkload}, false},
+		{"storage flag, [workload]", f.stCM, []string{routing.ServerRoleWorkload}, false},
+		{"stranger, [workload]", f.stranger, []string{routing.ServerRoleWorkload}, false},
+	} {
+		got, err := s.manageGroupsForRoles(ctx, tc.who, tc.roles)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got[f.ag.ID] != tc.want {
+			t.Fatalf("%s: groups = %v, want admin group held = %v", tc.name, got, tc.want)
+		}
+	}
+	// The candidates endpoint path (ServerAdminGroupCandidates) accepts workload.
+	cands, err := s.ServerAdminGroupCandidates(ctx, wlCM, []string{routing.ServerRoleWorkload})
+	if err != nil || len(cands) != 1 || cands[0].ID != f.ag.ID {
+		t.Fatalf("candidates = (%v, %v), want the admin group", cands, err)
+	}
+	cands, err = s.ServerAdminGroupCandidates(ctx, f.aiCM, []string{routing.ServerRoleWorkload})
+	if err != nil || len(cands) != 0 {
+		t.Fatalf("ai co-manager candidates = (%v, %v), want none", cands, err)
+	}
+}
+
+func TestSetServerRolesAddWorkloadNeedsRight(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, bothWL, _, _, _ := addWorkloadFixture(t, f)
+	withWL := []string{routing.ServerRoleAI, routing.ServerRoleWorkload}
+	_, err := f.e.svc.SetServerRoles(f.e.ctx, f.aiCM, f.ai.ID, withWL)
+	wantErr(t, "aiCM adds workload", err, ErrServerRoleRightMissing)
+	_, err = f.e.svc.SetServerRoles(f.e.ctx, f.stranger, f.ai.ID, withWL)
+	wantErr(t, "stranger", err, ErrServerNotFound)
+	dto, err := f.e.svc.SetServerRoles(f.e.ctx, bothWL, f.ai.ID, withWL)
+	if err != nil || !slices.Equal(dto.Roles, withWL) {
+		t.Fatalf("ai+workload co-manager adds workload = (%v, %v)", dto.Roles, err)
+	}
+	// A workload-only co-manager cannot reach an ai server at all.
+	_, err = f.e.svc.SetServerRoles(f.e.ctx, wlCM, f.both.ID, []string{routing.ServerRoleAI, routing.ServerRoleStorage, routing.ServerRoleWorkload})
+	wantErr(t, "wlCM on server it does not see", err, ErrServerNotFound)
+}
+
+func TestCreateServerWorkloadRoleNeedsRight(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, _, _, _ := addWorkloadFixture(t, f)
+	roles := []string{routing.ServerRoleWorkload}
+	_, err := f.e.svc.CreateServer(f.e.ctx, f.aiCM, CreateServerRequest{
+		Name: "wl-denied", Domain: "wl-denied.example.test", AdminGroupIDs: []string{f.ag.ID}, Roles: roles,
+	})
+	wantErr(t, "aiCM creates workload server", err, ErrServerForbidden)
+	dto, err := f.e.svc.CreateServer(f.e.ctx, wlCM, CreateServerRequest{
+		Name: "wl-ok", Domain: "wl-ok.example.test", AdminGroupIDs: []string{f.ag.ID}, Roles: roles,
+	})
+	if err != nil || !slices.Equal(dto.Roles, roles) {
+		t.Fatalf("workload co-manager creates = (%v, %v)", dto.Roles, err)
 	}
 }

@@ -178,6 +178,7 @@ var migrations = []migration{
 	{version: 142, name: "installed_package_shared", up: migration142Up},
 	{version: 143, name: "storage_package_contents", up: migration143Up},
 	{version: 144, name: "storage_github", up: migration144Up},
+	{version: 145, name: "workload_servers_foundation", up: migration145Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6259,4 +6260,24 @@ func migration144Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration145Up lays the workload-servers foundation.
+// user_group_managers.can_manage_workload_servers is the co-manager right over
+// workload-role servers; like can_manage_storage_servers it defaults to 0 (a
+// new write right is granted explicitly). workload_server_kinds holds the
+// kinds (native, docker, vm) a workload server has enabled, with the
+// hypervisor (qemu) for kind vm and the empty string otherwise; the rows go
+// with the server.
+func migration145Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if err := addColumnIfMissing(ctx, tx, dl, "user_group_managers", "can_manage_workload_servers integer not null default 0"); err != nil {
+		return err
+	}
+	return execTx(ctx, tx, dl, `create table if not exists workload_server_kinds (
+		server_id text not null references ai_servers(id) on delete cascade,
+		kind text not null,
+		hypervisor text not null default '',
+		created_at `+dl.timestampType()+` not null,
+		primary key (server_id, kind, hypervisor)
+	)`)
 }

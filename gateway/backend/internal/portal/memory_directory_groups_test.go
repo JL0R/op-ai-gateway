@@ -263,3 +263,29 @@ func TestMemoryDirectoryManagerStorageFlagDefaultsOff(t *testing.T) {
 		t.Fatalf("flag did not round-trip: %+v", perms[0])
 	}
 }
+
+// TestMemoryDirectoryManagerWorkloadFlagDefaultsOff mirrors the SQL
+// conformance for can_manage_workload_servers.
+func TestMemoryDirectoryManagerWorkloadFlagDefaultsOff(t *testing.T) {
+	ctx := context.Background()
+	d := NewMemoryDirectory(nil)
+	if err := d.SetUserGroupManager(ctx, "ugrp_w", "usr_w"); err != nil {
+		t.Fatal(err)
+	}
+	perms, err := d.UserGroupManagerPerms(ctx, "ugrp_w")
+	if err != nil || len(perms) != 1 {
+		t.Fatalf("perms = %+v err=%v", perms, err)
+	}
+	if perms[0].CanManageWorkloadServers || !perms[0].CanManageServers {
+		t.Fatalf("defaults workload=%v servers=%v, want false/true", perms[0].CanManageWorkloadServers, perms[0].CanManageServers)
+	}
+	p := perms[0]
+	p.CanManageWorkloadServers = true
+	if err := d.SetUserGroupManagerPermissions(ctx, "ugrp_w", p); err != nil {
+		t.Fatal(err)
+	}
+	perms, _ = d.UserGroupManagerPerms(ctx, "ugrp_w")
+	if !perms[0].CanManageWorkloadServers || perms[0].CanManageStorageServers {
+		t.Fatalf("after set: %+v", perms[0])
+	}
+}

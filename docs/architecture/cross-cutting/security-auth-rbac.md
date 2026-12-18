@@ -975,10 +975,10 @@ when the Load starter would authorize it. The same no-existence-leak collapsing 
 management (`ManageableUserIDs`) and every resource type below.
 
 **Server roles and the infrastructure rule.** A server carries the role `ai`,
-`storage` or both, and each role has its own right (`can_manage_servers`,
-`can_manage_storage_servers`). The AI-side choke point above stays
+`storage`, `workload` or a combination, and each role has its own right (`can_manage_servers`,
+`can_manage_storage_servers`, `can_manage_workload_servers`). The AI-side choke point above stays
 `authorizeServer`, which now also requires the `ai` role; `authorizeStorageServer`
-is its storage twin and `authorizeServerView` admits a holder of any carried
+is its storage twin, `authorizeWorkloadServer` the workload twin (404 without the role or the right) and `authorizeServerView` admits a holder of any carried
 role. The view gate serves only read-only server surfaces (the server DTO, ping,
 telemetry and hardware, the agent-token status); everything AI-side behind a server
 stays on `authorizeServer`, including the runtime status and runtime log streams,
@@ -997,6 +997,16 @@ running storage job (an upload, import or package delete, or a copy it serves).
 Owners and `system` always pass, and an `ai`-only server behaves exactly as before
 ([Storage Servers §2](storage-servers.md#2-rights),
 [ADR-131](../09-architecture-decisions.md#adr-131--server-roles-and-the-per-role-infrastructure-rule)).
+The workload right `can_manage_workload_servers` is off by default (in the SQL default, the memory
+directory and the portal's default permission set), is held implicitly by owners and system scope, and is
+independent of the other two flags: neither grants it and it grants neither. Controlling Docker or QEMU on a
+host is root-equivalent there, so a workload kind is usable only with **two keys**, the portal enablement and
+the agent's local opt-in, which only the host's operator can set (file or environment, no flag form); the
+agent process itself probes the host and the root helper is not involved, and the agent's report is kept in
+gateway memory only so that withdrawing every opt-in takes effect at once
+([Workload Servers](workload-servers.md),
+[ADR-159](../09-architecture-decisions.md#adr-159--a-workload-kind-needs-both-keys-portal-enablement-and-an-agent-opt-in-probed-by-the-agent-process-itself)).
+
 Storage-access provisions on a resource group are a separate set that needs the
 storage right on a storage server in the group
 ([ADR-132](../09-architecture-decisions.md#adr-132--storage-access-provisions-are-a-separate-set-and-never-grant-routing)).

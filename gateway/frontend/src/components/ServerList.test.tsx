@@ -67,6 +67,7 @@ function makeSystemSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemS
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
     storage_enabled: true,
+    workload_enabled: false,
     mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
@@ -450,6 +451,8 @@ function baseServerListApi(): ServerListApi {
     serverResourceGroups: vi.fn(async () => []),
     servers: vi.fn(async () => ({ data: [] })),
     listStorageServers: vi.fn(async () => ({ data: [] })),
+    listWorkloadServers: vi.fn(async () => ({ data: [] })),
+    setWorkloadKinds: vi.fn(),
     setServerRoles: vi.fn(),
     setServerAdminGroups: vi.fn(async () => makeServer('srv_1', 'healthy')),
     setServerCertificateOverride: vi.fn(async () => makeServer('srv_1', 'healthy')),
@@ -493,6 +496,7 @@ function renderList(
     <ToastProvider>
       <ServerList
         storageEnabled={modules.storageEnabled}
+        workloadEnabled={false}
         mirrorEnabled={modules.mirrorEnabled}
         t={t}
         api={fakeApi}
@@ -557,6 +561,7 @@ describe('ServerList Agent column', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -668,6 +673,7 @@ describe('ServerList path suffix', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -722,6 +728,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -772,6 +779,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -821,6 +829,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -878,6 +887,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -919,6 +929,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -985,6 +996,7 @@ describe('ServerList energy config', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1038,6 +1050,7 @@ describe('ServerList admin-group picker (Phase B, spec 2026-08-10)', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1185,6 +1198,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1231,6 +1245,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1285,6 +1300,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1344,6 +1360,7 @@ describe('ServerList edit-form admin-groups editor (Phase B, spec 2026-08-10)', 
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1394,6 +1411,7 @@ describe('ServerList performance sub-view', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1453,6 +1471,7 @@ describe('ServerList benchmark', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1492,6 +1511,7 @@ describe('ServerList benchmark', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -1598,6 +1618,7 @@ describe('ServerList NetBird', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -2968,6 +2989,7 @@ describe('ServerList certificate override', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -3079,6 +3101,7 @@ describe('ServerList https-switch override (P4 Task 11)', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -3212,6 +3235,7 @@ describe('ServerList live poll', () => {
         <ToastProvider>
           <ServerList
             storageEnabled
+            workloadEnabled={false}
             mirrorEnabled
             t={t}
             api={fakeApi}
@@ -3242,6 +3266,7 @@ describe('ServerList live poll', () => {
         <ToastProvider>
           <ServerList
             storageEnabled
+            workloadEnabled={false}
             mirrorEnabled
             t={t}
             api={fakeApi}
@@ -3282,6 +3307,7 @@ describe('ServerList managed_runtime_only control', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={api}
@@ -3846,6 +3872,7 @@ describe('ServerList storage section and roles', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -3936,6 +3963,7 @@ describe('ServerList storage section and roles', () => {
       <ToastProvider>
         <ServerList
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
           t={t}
           api={fakeApi}
@@ -4055,6 +4083,7 @@ describe('ServerList copy jobs action', () => {
           role="admin"
           section={section}
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
         />
       </ToastProvider>,
@@ -4111,6 +4140,7 @@ describe('ServerList mirror action', () => {
           role="admin"
           section={section}
           storageEnabled
+          workloadEnabled={false}
           mirrorEnabled
         />
       </ToastProvider>,
@@ -4223,6 +4253,7 @@ describe('ServerList follows the storage and mirror switches', () => {
           setServers={vi.fn()}
           role="admin"
           section={section}
+          workloadEnabled={false}
           {...flags}
         />
       </ToastProvider>,
@@ -4272,5 +4303,129 @@ describe('ServerList follows the storage and mirror switches', () => {
       await screen.findByRole('menuitem', { name: t.storageActionCatalog }),
     ).toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: t.mirrorServerAction })).toBeNull();
+  });
+});
+
+describe('ServerList workload section', () => {
+  const wlServer = {
+    ...makeServer('wl1', 'healthy'),
+    roles: ['workload' as const],
+    workload: {
+      kinds: [
+        { kind: 'native' as const, enabled: true, state: 'usable' as const },
+        { kind: 'docker' as const, enabled: false, state: 'not_enabled' as const },
+        {
+          kind: 'vm' as const,
+          hypervisor: 'qemu' as const,
+          enabled: false,
+          state: 'not_enabled' as const,
+        },
+      ],
+    },
+  };
+
+  function renderWorkload(
+    workloadEnabled: boolean,
+    section: 'ai' | 'workload' = 'workload',
+    rows: PortalServer[] = [wlServer],
+  ) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      serverAdminGroupCandidates: vi.fn(async () => defaultAdminGroupCandidates),
+      listWorkloadServers: vi.fn(async () => ({ data: rows })),
+      setWorkloadKinds: vi.fn(async () => wlServer),
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          storageEnabled
+          workloadEnabled={workloadEnabled}
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={section === 'ai' ? rows : []}
+          setServers={vi.fn()}
+          role="admin"
+          section={section}
+        />
+      </ToastProvider>,
+    );
+    return fakeApi;
+  }
+
+  it('lists the workload servers from listWorkloadServers', async () => {
+    const fakeApi = renderWorkload(true);
+    expect(await screen.findByText('Server wl1')).toBeInTheDocument();
+    expect(fakeApi.listWorkloadServers).toHaveBeenCalled();
+    expect(fakeApi.servers).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: t.workloadServers })).toBeInTheDocument();
+  });
+
+  it('presets the workload role on create', async () => {
+    renderWorkload(true);
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    expect(screen.getByRole('checkbox', { name: t.serverRoleWorkload })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: t.serverRoleAi })).not.toBeChecked();
+  });
+
+  it('hides the workload role checkbox in the create form while the module is off', async () => {
+    renderWorkload(false, 'ai');
+    fireEvent.click(await screen.findByRole('button', { name: t.serverCreate }));
+    expect(screen.getByRole('checkbox', { name: t.serverRoleAi })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: t.serverRoleWorkload })).not.toBeInTheDocument();
+  });
+
+  it('shows the kind editor in the edit form of a workload server', async () => {
+    renderWorkload(true);
+    await screen.findByText('Server wl1');
+    await clickRowAction(t.serverActionEdit);
+    expect(await screen.findByText(t.workloadKindsTitle)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: t.workloadKindNative })).toBeChecked();
+  });
+
+  it('keeps the workload role removable in the edit form while the module is off', async () => {
+    renderWorkload(false);
+    await screen.findByText('Server wl1');
+    await clickRowAction(t.serverActionEdit);
+    const box = await screen.findByRole('checkbox', { name: t.serverRoleWorkload });
+    expect(box).toBeChecked();
+    fireEvent.click(box);
+    expect(box).not.toBeChecked();
+    // The kinds editor is only for a running module.
+    expect(screen.queryByText(t.workloadKindsTitle)).not.toBeInTheDocument();
+  });
+
+  it('offers the mirror and copy-jobs actions in the AI section only', async () => {
+    const dualWl = { ...wlServer, roles: ['ai' as const, 'workload' as const] };
+    const renderBoth = (section: 'ai' | 'workload') => {
+      const api = renderWorkload(true, section, [dualWl]);
+      return api;
+    };
+    renderBoth('ai');
+    await screen.findByText('Server wl1');
+    await openRowMenu();
+    expect(await screen.findByRole('menuitem', { name: t.mirrorServerAction })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: t.serverActionCopyJobs })).toBeInTheDocument();
+    cleanup();
+    renderBoth('workload');
+    await screen.findByText('Server wl1');
+    await openRowMenu();
+    await screen.findByRole('menuitem', { name: t.serverActionEdit });
+    expect(screen.queryByRole('menuitem', { name: t.mirrorServerAction })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: t.serverActionCopyJobs })).toBeNull();
+  });
+});
+
+describe('workload-servers view registration', () => {
+  it('is a nav entry at /workload-servers gated by the workload switch', async () => {
+    const { navItems, viewRegistry } = await import('./views');
+    const item = navItems.find((i) => i.id === 'workloadServers');
+    expect(item?.href).toBe('/workload-servers');
+    expect(messages.de.workloadServers).toBe('Workload-Server');
+    const gateCtx = { workloadEnabled: true } as Parameters<typeof viewRegistry.servers.gate>[0];
+    expect(viewRegistry.workloadServers.gate(gateCtx)).toBe(true);
+    expect(viewRegistry.workloadServers.gate({ ...gateCtx, workloadEnabled: false })).toBe(false);
   });
 });

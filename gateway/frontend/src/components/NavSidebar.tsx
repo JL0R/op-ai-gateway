@@ -19,6 +19,7 @@ export function NavSidebar({
   certificatesModuleEnabled = false,
   vendorAccountsEnabled = false,
   storageEnabled = false,
+  workloadEnabled = false,
   mirrorEnabled = false,
   systemAdminMode = false,
   t,
@@ -41,6 +42,8 @@ export function NavSidebar({
   // item (the EFFECTIVE mirror state: storage AND the mirror sub-switch, plus the
   // system-admin check in the registry).
   storageEnabled?: boolean;
+  // Gates the "workloadServers" item (the workload module switch).
+  workloadEnabled?: boolean;
   mirrorEnabled?: boolean;
   // System-admin step-up mode: a system_admin session starts as a plain admin
   // (system scope withheld) until it elevates. The system/netbird/certificates/
@@ -63,6 +66,7 @@ export function NavSidebar({
     certificatesModuleEnabled,
     vendorAccountsEnabled,
     storageEnabled,
+    workloadEnabled,
     mirrorEnabled,
   };
   const visible = navItems.filter((item) => viewRegistry[item.id].gate(gateCtx));

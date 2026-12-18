@@ -29,7 +29,8 @@ func (f accessFixture) principals() map[string]auth.Token {
 func newAccessFixture(t *testing.T) accessFixture {
 	t.Helper()
 	e := newGroupTestEnv(t)
-	enableStorageModules(t, e.svc) // storage roles can only be added while the module is on
+	enableStorageModules(t, e.svc)    // storage roles can only be added while the module is on
+	setWorkloadModule(t, e.svc, true) // likewise the workload role
 	for _, id := range []string{"usr_s", "usr_owner", "usr_agowner", "usr_ai", "usr_st", "usr_both"} {
 		role := "admin"
 		if id == "usr_s" {
@@ -216,4 +217,142 @@ func TestInfraCallersUseInfraGate(t *testing.T) {
 	wantErr(t, "ServerHardware", err, nil)
 	_, err = s.AgentTokenStatus(ctx, f.aiCM, id)
 	wantErr(t, "AgentTokenStatus", err, nil)
+}
+
+// addWorkloadFixture adds co-managers of the admin group with exactly the
+// given flags and workload-carrying servers, on top of the access fixture.
+func addWorkloadFixture(t *testing.T, f accessFixture) (wlCM, wlServerCM, wlAI auth.Token, wl, aiWl routing.AIServer) {
+	t.Helper()
+	e := f.e
+	for _, id := range []string{"usr_wl", "usr_wlsrv"} {
+		e.createUser(id, "admin")
+	}
+	e.mustAddMembers(f.system, f.sg.ID, "usr_wl", "usr_wlsrv")
+	e.mustAddMembers(f.agOwner, f.ag.ID, "usr_wl", "usr_wlsrv")
+	for uid, perm := range map[string]store.UserGroupManagerPerm{
+		"usr_wl":    {CanManageWorkloadServers: true},
+		"usr_wlsrv": {CanManageServers: true, CanManageWorkloadServers: true},
+	} {
+		if err := e.svc.PromoteManager(e.ctx, f.agOwner, f.ag.ID, uid, ManagerPermissions{}); err != nil {
+			t.Fatalf("promote %s: %v", uid, err)
+		}
+		perm.UserID = uid
+		if err := e.dir.SetUserGroupManagerPermissions(e.ctx, f.ag.ID, perm); err != nil {
+			t.Fatalf("perms %s: %v", uid, err)
+		}
+	}
+	mk := func(id string, roles []string) routing.AIServer {
+		srv := mustCreateAIServer(t, e, routing.AIServer{ID: id, Name: id, Roles: roles})
+		if err := e.routes.SetServerOwners(e.ctx, id, []string{"usr_owner"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.routes.SetServerAdminGroup(e.ctx, id, f.ag.ID); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	wl = mk("srv_wl", []string{routing.ServerRoleWorkload})
+	aiWl = mk("srv_aiwl", []string{routing.ServerRoleAI, routing.ServerRoleWorkload})
+	return token("usr_wl", "admin"), token("usr_wlsrv", "admin"), f.aiCM, wl, aiWl
+}
+
+func TestAuthorizeWorkloadServer(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	srv, err := s.authorizeWorkloadServer(ctx, wlCM, wl.ID)
+	wantErr(t, "workload co-manager", err, nil)
+	if srv.ID != wl.ID {
+		t.Fatalf("server = %q, want %q", srv.ID, wl.ID)
+	}
+	for name, p := range map[string]auth.Token{"owner": f.owner, "system": f.system} {
+		_, err = s.authorizeWorkloadServer(ctx, p, wl.ID)
+		wantErr(t, name, err, nil)
+	}
+	// No workload flag: AI, storage and both-flag co-managers and strangers.
+	for name, p := range map[string]auth.Token{"aiCM": f.aiCM, "stCM": f.stCM, "bothCM": f.bothCM, "stranger": f.stranger} {
+		_, err = s.authorizeWorkloadServer(ctx, p, wl.ID)
+		wantErr(t, name+" without the workload flag", err, ErrServerNotFound)
+	}
+	// An ai-only server is not a workload server for anyone, system included.
+	for name, p := range f.principals() {
+		_, err = s.authorizeWorkloadServer(ctx, p, f.ai.ID)
+		wantErr(t, name+" on ai-only server", err, ErrServerNotFound)
+	}
+	_, err = s.authorizeWorkloadServer(ctx, wlCM, f.ai.ID)
+	wantErr(t, "workload co-manager on ai-only server", err, ErrServerNotFound)
+	_, err = s.authorizeWorkloadServer(ctx, wlCM, "srv_missing")
+	wantErr(t, "unknown id", err, ErrServerNotFound)
+}
+
+func TestAuthorizeServerInfraDualRoleWorkload(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, bothWL, _, _, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	_, err := s.authorizeServerInfra(ctx, f.aiCM, aiWl.ID)
+	wantErr(t, "ai right only", err, ErrServerRoleRightMissing)
+	_, err = s.authorizeServerInfra(ctx, wlCM, aiWl.ID)
+	wantErr(t, "workload right only", err, ErrServerRoleRightMissing)
+	_, err = s.authorizeServerInfra(ctx, bothWL, aiWl.ID)
+	wantErr(t, "both rights", err, nil)
+	for name, p := range map[string]auth.Token{"owner": f.owner, "system": f.system} {
+		_, err = s.authorizeServerInfra(ctx, p, aiWl.ID)
+		wantErr(t, name, err, nil)
+	}
+	_, err = s.authorizeServerInfra(ctx, f.stCM, aiWl.ID)
+	wantErr(t, "no matching right", err, ErrServerNotFound)
+	_, err = s.authorizeServerInfra(ctx, f.stranger, aiWl.ID)
+	wantErr(t, "stranger", err, ErrServerNotFound)
+}
+
+func TestAuthorizeServerViewWorkloadSide(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	for _, id := range []string{wl.ID, aiWl.ID} {
+		_, err := s.authorizeServerView(ctx, wlCM, id)
+		wantErr(t, "workload right sees "+id, err, nil)
+	}
+	_, err := s.authorizeServerView(ctx, wlCM, f.ai.ID)
+	wantErr(t, "workload right on ai-only server", err, ErrServerNotFound)
+	_, err = s.authorizeServerView(ctx, f.aiCM, wl.ID)
+	wantErr(t, "ai right on workload-only server", err, ErrServerNotFound)
+	// The workload right never grants the AI or storage side.
+	_, err = s.authorizeServer(ctx, wlCM, aiWl.ID)
+	wantErr(t, "workload right authorizeServer", err, ErrServerNotFound)
+}
+
+func TestWorkloadManagedServers(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	ids := func(p auth.Token) map[string]bool {
+		servers, err := s.workloadManagedServers(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, srv := range servers {
+			out[srv.ID] = true
+		}
+		return out
+	}
+	// Role filtering is the caller's job; the set is every server in a group
+	// the principal manages on the workload side.
+	got := ids(wlCM)
+	if !got[wl.ID] || !got[aiWl.ID] {
+		t.Fatalf("workload co-manager manages %v, want the workload servers", got)
+	}
+	if got := ids(f.stranger); len(got) != 0 {
+		t.Fatalf("stranger manages %v, want none", got)
+	}
+	if got := ids(f.aiCM); got[wl.ID] || got[aiWl.ID] {
+		t.Fatalf("ai co-manager manages %v on the workload side", got)
+	}
+	if got := ids(f.system); !got[wl.ID] || !got[f.ai.ID] {
+		t.Fatalf("system manages %v, want every server", got)
+	}
+	if got := ids(f.owner); !got[wl.ID] || !got[aiWl.ID] {
+		t.Fatalf("owner manages %v, want the owned servers", got)
+	}
 }

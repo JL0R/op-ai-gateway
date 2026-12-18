@@ -42,3 +42,40 @@ describe('serversApi storage-server routes', () => {
     ]);
   });
 });
+
+describe('serversApi workload-server routes', () => {
+  it('listWorkloadServers GETs /api/portal/workload-servers', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: [] }));
+    await createPortalApi(fetcher).listWorkloadServers();
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/workload-servers');
+  });
+
+  it('setWorkloadKinds PUTs the kinds to /api/portal/servers/{id}/workload-kinds', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ id: 'srv/1', roles: ['workload'] }));
+    await createPortalApi(fetcher).setWorkloadKinds('srv/1', [
+      { kind: 'docker' },
+      { kind: 'vm', hypervisor: 'qemu' },
+    ]);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(url).toBe('/api/portal/servers/srv%2F1/workload-kinds');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({
+      kinds: [{ kind: 'docker' }, { kind: 'vm', hypervisor: 'qemu' }],
+    });
+  });
+
+  it('workloadModuleEnabled GETs /api/portal/workload/enabled', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ enabled: true }));
+    const r = await createPortalApi(fetcher).workloadModuleEnabled();
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/workload/enabled');
+    expect(r).toEqual({ enabled: true });
+  });
+
+  it('serverAdminGroupCandidates carries the workload role in the roles query', async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({ data: [] }));
+    await createPortalApi(fetcher).serverAdminGroupCandidates(['workload']);
+    expect(fetcher.mock.calls[0][0]).toBe(
+      '/api/portal/server-admin-group-candidates?roles=workload',
+    );
+  });
+});

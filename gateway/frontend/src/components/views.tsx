@@ -16,6 +16,7 @@ import {
   Bot,
   Boxes,
   Cloud,
+  Container,
   Cpu,
   FolderKanban,
   HardDrive,
@@ -76,6 +77,9 @@ export type ViewGateCtx = {
   // views and the storage surfaces inside other views.
   storageEnabled: boolean;
   mirrorEnabled: boolean;
+  // The workload module switch (system setting workload_enabled); gates the
+  // workload-servers view and the workload surfaces inside other views.
+  workloadEnabled: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -250,6 +254,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         onModelsChanged={ctx.onModelsChanged}
         loading={ctx.loading}
         storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
         mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
@@ -276,6 +281,34 @@ export const viewRegistry: Record<View, ViewEntry> = {
         loading={ctx.loading}
         section="storage"
         storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
+        mirrorEnabled={ctx.mirrorEnabled}
+      />
+    ),
+  },
+  // Workload servers: the same ServerList component in its workload section, which
+  // loads its own list (GET /api/portal/workload-servers). Gated by the workload
+  // module switch (the backend answers 409 workload.module_disabled while it is off).
+  workloadServers: {
+    id: 'workloadServers',
+    labelKey: 'workloadServers',
+    href: '/workload-servers',
+    icon: Container,
+    gate: (ctx) => ctx.workloadEnabled,
+    render: (ctx) => (
+      <ServerList
+        key="workload"
+        t={ctx.t}
+        api={ctx.api}
+        servers={ctx.servers}
+        setServers={ctx.setServers}
+        role={ctx.role}
+        isSystemAdmin={ctx.systemAdminMode}
+        onModelsChanged={ctx.onModelsChanged}
+        loading={ctx.loading}
+        section="workload"
+        storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
         mirrorEnabled={ctx.mirrorEnabled}
       />
     ),
@@ -384,6 +417,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
         systemAdminMode={ctx.systemAdminMode}
         vendorAccountSharingEnabled={ctx.vendorAccountSharingEnabled}
         storageEnabled={ctx.storageEnabled}
+        workloadEnabled={ctx.workloadEnabled}
       />
     ),
   },

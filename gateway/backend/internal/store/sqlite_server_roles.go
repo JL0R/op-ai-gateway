@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 )
 
@@ -34,15 +35,33 @@ func decodeServerRoles(stored string) []string {
 }
 
 // UpdateServerRoles writes only roles, with a targeted UPDATE. An invalid set
-// is rejected before any write; an unknown id is ErrNotFound.
+// is rejected before any write; an unknown id is ErrNotFound. When the new set
+// lacks the workload role the server's workload kinds go in the same
+// transaction, so re-adding the role later starts from none.
 func (s *SQLiteStore) UpdateServerRoles(ctx context.Context, id string, roles []string) error {
 	normalized, err := routing.NormalizeServerRoles(roles)
 	if err != nil {
 		return err
 	}
-	result, err := s.exec(ctx, `update ai_servers set roles = ? where id = ?`, strings.Join(normalized, ","), id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("update server roles tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, s.dl.rebind(`update ai_servers set roles = ? where id = ?`), strings.Join(normalized, ","), id)
 	if err != nil {
 		return fmt.Errorf("update server roles: %w", err)
 	}
-	return requireAffected(result)
+	if err := requireAffected(result); err != nil {
+		return err
+	}
+	if !slices.Contains(normalized, routing.ServerRoleWorkload) {
+		if _, err := tx.ExecContext(ctx, s.dl.rebind(`delete from workload_server_kinds where server_id = ?`), id); err != nil {
+			return fmt.Errorf("clear workload kinds: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit server roles: %w", err)
+	}
+	return nil
 }

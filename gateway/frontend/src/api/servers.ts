@@ -30,16 +30,51 @@ export type AgentStatus = 'active' | 'inactive' | 'unconfigured';
 // this data layer stays import-free, matching the rest of the file.
 export type CurrencyUnit = 'eur' | 'eur_cent' | 'usd' | 'usd_cent';
 
-// Server roles (canonical order ai, storage; at least one). Mirrors the
-// backend's routing.ServerRole values.
-export type ServerRole = 'ai' | 'storage';
+// Server roles (canonical order ai, storage, workload; at least one). Mirrors
+// the backend's routing.ServerRole values.
+export type ServerRole = 'ai' | 'storage' | 'workload';
+
+// The workload kinds a workload-role server can run, the effective state the
+// gateway derives per kind, and the agent probe's reason code. Mirror the
+// backend vocabulary exactly.
+export type WorkloadKindName = 'native' | 'docker' | 'vm';
+export type WorkloadKindState =
+  'usable' | 'not_enabled' | 'agent_offline' | 'agent_unsupported' | 'not_allowed' | 'unavailable';
+export type WorkloadReason =
+  | 'not_allowed'
+  | 'unsupported_os'
+  | 'docker_socket_missing'
+  | 'docker_no_access'
+  | 'docker_unreachable'
+  | 'kvm_missing'
+  | 'kvm_no_access'
+  | 'qemu_binary_missing';
+
+// One kind row of a workload-role server: the operator's choice (enabled), the
+// effective state and, when the agent reported one, the probe details.
+export type WorkloadKind = {
+  kind: WorkloadKindName;
+  // Only for kind 'vm'.
+  hypervisor?: 'qemu';
+  enabled: boolean;
+  state: WorkloadKindState;
+  reason?: WorkloadReason;
+  version?: string;
+  rootless?: boolean;
+  available?: boolean;
+};
+
+// The operator's kind selection sent to PUT /servers/{id}/workload-kinds.
+export type WorkloadKindSelection = { kind: WorkloadKindName; hypervisor?: 'qemu' };
 
 export type PortalServer = {
   id: string;
-  // The roles the server carries (ai and/or storage); existing servers are ai.
+  // The roles the server carries (ai, storage and/or workload); existing servers are ai.
   // Optional on the type so the suite's server fixtures compile; the real wire
   // DTO always carries it and an absent value is read as ['ai'].
   roles?: ServerRole[];
+  // The kind rows of a workload-role server; absent for any other server.
+  workload?: { kinds: WorkloadKind[] };
   name: string;
   domain: string;
   // Optional path suffix appended to the server URL (empty = none).
@@ -820,6 +855,19 @@ export function serversApi(fetcher: Fetcher) {
     // shape as servers()).
     listStorageServers: () =>
       request<{ data: PortalServer[] }>(fetcher, '/api/portal/storage-servers'),
+    // The servers carrying the workload role the caller may see (same response
+    // shape as servers()). 409 workload.module_disabled while the module is off.
+    listWorkloadServers: () =>
+      request<{ data: PortalServer[] }>(fetcher, '/api/portal/workload-servers'),
+    // Replaces a workload server's selected kinds. 400 workload.kind_unknown /
+    // hypervisor_unknown / hypervisor_required / hypervisor_unexpected, 404,
+    // 409 workload.module_disabled.
+    setWorkloadKinds: (id: string, kinds: WorkloadKindSelection[]) =>
+      request<PortalServer>(
+        fetcher,
+        `/api/portal/servers/${encodeURIComponent(id)}/workload-kinds`,
+        { method: 'PUT', body: { kinds } },
+      ),
     // Replaces a server's roles. 409 server.role_in_use (ai role with
     // applications), 403 server.role_right_missing, 400 server.roles_empty /
     // server.role_unknown.

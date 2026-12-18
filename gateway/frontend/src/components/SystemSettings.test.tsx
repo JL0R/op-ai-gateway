@@ -70,6 +70,7 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
     storage_enabled: true,
+    workload_enabled: false,
     mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',
@@ -521,6 +522,21 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(
         await screen.findByText(`storage.module_in_use: ${t.errorStorageModuleInUse}`),
       ).toBeInTheDocument();
+    });
+  });
+
+  describe(`SystemSettings workload module [${locale}]`, () => {
+    it('saves the workload switch as workload_enabled', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_enabled: false }),
+      );
+      const box = (await screen.findByLabelText(t.systemWorkloadEnabledLabel)) as HTMLInputElement;
+      expect(box.checked).toBe(false);
+      expect(screen.getByText(t.systemWorkloadEnabledNote)).toBeInTheDocument();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({ workload_enabled: true });
     });
   });
 

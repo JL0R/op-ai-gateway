@@ -973,6 +973,8 @@ type SystemSettingsDTO struct {
 	// the mirror only takes effect while storage is on.
 	StorageEnabled bool `json:"storage_enabled"`
 	MirrorEnabled  bool `json:"mirror_enabled"`
+	// WorkloadEnabled is the workload_enabled module switch (default false).
+	WorkloadEnabled bool `json:"workload_enabled"`
 	// VendorSubscriptionSharingEnabled is the vendor_subscription_sharing_enabled
 	// switch for whether SUBSCRIPTION-type vendor accounts may be shared (the
 	// subscription path is ToS-restricted); default false (opt-in, fail-closed).
@@ -1177,6 +1179,8 @@ type UpdateSystemSettingsRequest struct {
 	// StorageEnabled / MirrorEnabled: nil = keep the stored value (plain booleans).
 	StorageEnabled *bool `json:"storage_enabled"`
 	MirrorEnabled  *bool `json:"mirror_enabled"`
+	// WorkloadEnabled: nil = keep the stored value (a plain boolean).
+	WorkloadEnabled *bool `json:"workload_enabled"`
 	// VendorSubscriptionSharingEnabled: nil = keep the stored value (a plain boolean).
 	VendorSubscriptionSharingEnabled *bool `json:"vendor_subscription_sharing_enabled"`
 	// AnthropicPromptCachingEnabled: nil = keep the stored value.
@@ -1737,6 +1741,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.VendorAccountSharingEnabled = VendorAccountSharingEnabled(values)
 			storageFlags := ParseStorageModuleFlags(values)
 			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
+			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
 			dto.VendorAccountRoutingMode = VendorAccountRoutingMode(values)
@@ -1859,6 +1864,7 @@ func (s *Service) persistSystemSettings(ctx context.Context, writes []settingWri
 	}
 	defer s.invalidateVendorSharingFlags()
 	defer s.invalidateStorageModuleFlags()
+	defer s.invalidateWorkloadModule()
 	now := s.clock()
 	if batch, ok := s.settings.(atomicSystemSettingsStore); ok {
 		values := make(map[string]string, len(writes))
@@ -1955,6 +1961,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 		writes = append(writes, settingWrite{vendorSubscriptionSharingEnabledKey, strconv.FormatBool(*req.VendorSubscriptionSharingEnabled)})
 	}
 	writes = appendStorageModuleWrites(writes, req)
+	writes = appendWorkloadModuleWrites(writes, req)
 	if req.AnthropicPromptCachingEnabled != nil {
 		writes = append(writes, settingWrite{anthropicPromptCachingEnabledKey, strconv.FormatBool(*req.AnthropicPromptCachingEnabled)})
 	}

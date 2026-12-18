@@ -37,6 +37,7 @@ type API interface {
 	RecordTransferCapabilities(context.Context, string, *string, *string, *string, *string) error
 	RecordStorageInventory(context.Context, string, []StorageInventoryEntry) error
 	NoteInstalledPackagesReported(string, time.Time)
+	NoteWorkloadCaps(string, *WorkloadCaps)
 	SweepStorageJobs(context.Context, time.Time, func(jobID string) (time.Time, bool))
 	CreateVendorAccountGroup(context.Context, auth.Token, CreateVendorAccountGroupRequest) (VendorAccountGroupDTO, error)
 	DeleteVendorAccountGroup(context.Context, auth.Token, string) error
@@ -212,6 +213,7 @@ type API interface {
 	ListTokens(context.Context, auth.Token) (TokenListResponse, error)
 	ListUsableVendorAccounts(context.Context, auth.Token, string) (VendorAccountListResponse, error)
 	ListVendorAccounts(context.Context, auth.Token) (VendorAccountListResponse, error)
+	ListWorkloadServers(context.Context, auth.Token) (ServerListResponse, error)
 	ManageableUserIDs(context.Context, auth.Token) (map[string]bool, error)
 	ManageModels(context.Context, auth.Token) ModelsResponse
 	MappingBenchmarks(context.Context, auth.Token, string, int) ([]BenchmarkRunDTO, error)
@@ -319,6 +321,7 @@ type API interface {
 	SetUserLimits(context.Context, auth.Token, string, LimitConfigDTO) (UserLimitsDTO, error)
 	SetUserPreference(context.Context, string, string, json.RawMessage) error
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
+	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
 	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)
@@ -364,6 +367,8 @@ type API interface {
 	VendorAccountSharingEnabled(context.Context) bool
 	StorageModuleFlags(context.Context) (StorageModuleFlags, error)
 	RequireStorageModule(context.Context) error
+	WorkloadModuleEnabled(context.Context) (bool, error)
+	RequireWorkloadModule(context.Context) error
 	RequireMirrorModule(context.Context) error
 	VendorAccountsEnabled(context.Context) bool
 	VendorAccountsForRouting(context.Context, auth.Token) ([]routing.VendorAccount, error)

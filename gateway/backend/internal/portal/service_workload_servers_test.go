@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWorkloadKindStates(t *testing.T) {
+	docker := []routing.WorkloadKind{{Kind: "docker"}}
+	dockerCaps := func(k *WorkloadKindCaps) *WorkloadCaps { return &WorkloadCaps{Docker: k} }
+	tests := []struct {
+		name                    string
+		enabled                 []routing.WorkloadKind
+		caps                    *WorkloadCaps
+		online, known, hasFeatr bool
+		want                    []WorkloadKindDTO
+	}{
+		{
+			"usable", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Available: true, Version: "27.3.1", Rootless: true}), true, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "usable", Version: "27.3.1", Rootless: true}},
+		},
+		{
+			"nil caps is not_allowed", docker, nil, true, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "not_allowed"}},
+		},
+		{
+			"not allowed by the operator", docker, dockerCaps(&WorkloadKindCaps{Allowed: false, Reason: "not_allowed"}), true, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "not_allowed"}},
+		},
+		{
+			"features unknown is offline", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Available: true}), true, false, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_offline"}},
+		},
+		{
+			"offline", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Available: true}), false, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_offline"}},
+		},
+		{
+			"feature missing", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Available: true}), true, true, false,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_unsupported"}},
+		},
+		{
+			"unavailable", docker, dockerCaps(&WorkloadKindCaps{Allowed: true, Reason: "docker_no_access"}), true, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "unavailable", Reason: "docker_no_access"}},
+		},
+		{
+			"enabled without caps, agent offline", docker, nil, false, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_offline"}},
+		},
+		{
+			"enabled without caps, no workload_role", docker, nil, true, true, false,
+			[]WorkloadKindDTO{{Kind: "docker", Enabled: true, State: "agent_unsupported"}},
+		},
+		{
+			"allowed but not enabled", nil, &WorkloadCaps{QEMU: &WorkloadKindCaps{Allowed: true, Reason: "kvm_missing"}}, true, true, true,
+			[]WorkloadKindDTO{{Kind: "vm", Hypervisor: "qemu", Enabled: false, State: "not_enabled", Available: boolPtr(false), Reason: "kvm_missing"}},
+		},
+		{
+			"allowed but not enabled, agent offline hides the stale probe data", nil, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true, Version: "27.3.1", Rootless: true, Reason: "docker_no_access"}}, false, true, true,
+			[]WorkloadKindDTO{{Kind: "docker", State: "not_enabled"}},
+		},
+		{
+			"allowed but not enabled, features unknown hides the stale probe data", nil, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true, Version: "27.3.1"}}, true, false, true,
+			[]WorkloadKindDTO{{Kind: "docker", State: "not_enabled"}},
+		},
+		{
+			"not enabled and not allowed is not listed", nil, &WorkloadCaps{Native: &WorkloadKindCaps{Allowed: false}}, true, true, true,
+			[]WorkloadKindDTO{},
+		},
+		{
+			"canonical order",
+			[]routing.WorkloadKind{{Kind: "vm", Hypervisor: "qemu"}, {Kind: "native"}},
+			&WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true, Version: "1"}}, true, true, true,
+			[]WorkloadKindDTO{
+				{Kind: "native", Enabled: true, State: "not_allowed"},
+				{Kind: "docker", State: "not_enabled", Available: boolPtr(true), Version: "1"},
+				{Kind: "vm", Hypervisor: "qemu", Enabled: true, State: "not_allowed"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := workloadKindStates(tt.enabled, tt.caps, tt.online, tt.known, tt.hasFeatr)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseWorkloadCaps(t *testing.T) {
+	caps, ok := ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true,"available":true,"version":"27.3.1","rootless":true},"qemu":{"allowed":true,"available":false,"reason":"kvm_missing"}}`))
+	if !ok || caps.Native != nil || caps.Docker == nil || !caps.Docker.Rootless || caps.QEMU == nil || caps.QEMU.Reason != "kvm_missing" {
+		t.Fatalf("valid block: ok=%v caps=%+v", ok, caps)
+	}
+	for name, raw := range map[string]string{
+		"path reason":  `{"docker":{"allowed":true,"reason":"/var/run/docker.sock"}}`,
+		"long version": `{"docker":{"allowed":true,"version":"` + strings.Repeat("1", 65) + `"}}`,
+		"control char": `{"docker":{"allowed":true,"version":"1\u0000"}}`,
+		"not object":   `"x"`,
+	} {
+		if got, ok := ParseWorkloadCaps(json.RawMessage(raw)); ok || got != nil {
+			t.Errorf("%s: ok=%v caps=%+v, want invalid", name, ok, got)
+		}
+	}
+}
+
+func TestNoteWorkloadCapsReplacesAndClears(t *testing.T) {
+	svc := &Service{}
+	in := &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true}}
+	svc.NoteWorkloadCaps("s1", in)
+	in.Docker.Allowed = false // the registry holds its own copy
+	if got := svc.workloadCapsOf("s1"); got == nil || !got.Docker.Allowed {
+		t.Fatalf("stored = %+v", got)
+	}
+	svc.NoteWorkloadCaps("s1", &WorkloadCaps{Native: &WorkloadKindCaps{Allowed: true}})
+	if got := svc.workloadCapsOf("s1"); got.Docker != nil || got.Native == nil {
+		t.Fatalf("not replaced: %+v", got)
+	}
+	svc.NoteWorkloadCaps("s1", nil)
+	if got := svc.workloadCapsOf("s1"); got != nil {
+		t.Fatalf("not cleared: %+v", got)
+	}
+}
+
+func TestWorkloadAgentState(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"on": true}}
+	svc, _ := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	on, off := routing.AIServer{ID: "on"}, routing.AIServer{ID: "off"}
+
+	svc.agentFeatures = fakeAgentFeatures{"on": {AgentFeatureWorkloadRole}, "off": {}}
+	if o, k, h := svc.workloadAgentState(ctx, on, nil, false); !o || !k || !h {
+		t.Fatalf("on = %v %v %v", o, k, h)
+	}
+	if o, k, h := svc.workloadAgentState(ctx, off, nil, false); o || !k || h {
+		t.Fatalf("off = %v %v %v", o, k, h)
+	}
+	if o, k, h := svc.workloadAgentState(ctx, routing.AIServer{ID: "new"}, nil, false); o || k || h {
+		t.Fatalf("unknown = %v %v %v", o, k, h)
+	}
+	svc.agentFeatures = nil
+	if o, k, h := svc.workloadAgentState(ctx, on, nil, false); !o || !k || h {
+		t.Fatalf("nil reader = %v %v %v", o, k, h)
+	}
+}
+
+func kindsOf(dto ServerDTO) []string {
+	var out []string
+	if dto.Workload != nil {
+		for _, k := range dto.Workload.Kinds {
+			out = append(out, k.Kind)
+		}
+	}
+	return out
+}
+
+func TestServerDTOWorkloadBlock(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.agentFeatures = fakeAgentFeatures{wl.ID: {AgentFeatureWorkloadRole}}
+
+	dto, err := s.serverDTO(ctx, f.system, f.ai)
+	if err != nil || dto.Workload != nil {
+		t.Fatalf("ai-only: workload=%+v err=%v, want nil", dto.Workload, err)
+	}
+	if err := f.e.routes.ReplaceWorkloadKinds(ctx, wl.ID, []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+		t.Fatal(err)
+	}
+	dto, err = s.serverDTO(ctx, f.system, wl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Workload == nil || len(dto.Workload.Kinds) != 1 || dto.Workload.Kinds[0].Kind != "docker" || !dto.Workload.Kinds[0].Enabled {
+		t.Fatalf("workload = %+v", dto.Workload)
+	}
+	if !slices.Contains(dto.Roles, routing.ServerRoleWorkload) {
+		t.Fatalf("roles = %v, want workload", dto.Roles)
+	}
+	// A dual-role server carries the block next to ai; no kinds is an empty list.
+	dto, err = s.serverDTO(ctx, f.system, aiWl)
+	if err != nil || dto.Workload == nil || dto.Workload.Kinds == nil || len(dto.Workload.Kinds) != 0 {
+		t.Fatalf("dual no kinds: %+v err=%v", dto.Workload, err)
+	}
+}
+
+func TestListWorkloadServers(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, wlServerCM, _, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	for name, tc := range map[string]struct {
+		p    auth.Token
+		want []string
+	}{
+		"system":   {f.system, []string{wl.ID, aiWl.ID}},
+		"owner":    {f.owner, []string{wl.ID, aiWl.ID}},
+		"wlCM":     {wlCM, []string{wl.ID, aiWl.ID}},
+		"wlSrvCM":  {wlServerCM, []string{wl.ID, aiWl.ID}},
+		"aiCM":     {f.aiCM, nil},
+		"stCM":     {f.stCM, nil},
+		"stranger": {f.stranger, nil},
+	} {
+		got := listOf(t)(s.ListWorkloadServers(ctx, tc.p))
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s lists %v, want %v", name, got, tc.want)
+		}
+		for _, id := range tc.want {
+			if !got[id] {
+				t.Fatalf("%s lists %v, want %v", name, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestSetWorkloadKinds(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, aiCM, wl, aiWl := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	docker := []routing.WorkloadKind{{Kind: "docker"}}
+
+	dto, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, []routing.WorkloadKind{{Kind: "vm", Hypervisor: "qemu"}, {Kind: "docker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kindsOf(dto); !slices.Equal(got, []string{"docker", "vm"}) {
+		t.Fatalf("kinds = %v, want [docker vm]", got)
+	}
+	if _, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, []routing.WorkloadKind{{Kind: "vm"}}); !errors.Is(err, routing.ErrWorkloadHypervisorRequired) {
+		t.Fatalf("vm without hypervisor = %v", err)
+	}
+	stored, _ := f.e.routes.WorkloadKinds(ctx, wl.ID)
+	if len(stored) != 2 {
+		t.Fatalf("a rejected set changed the stored kinds: %v", stored)
+	}
+	for name, p := range map[string]auth.Token{"stranger": f.stranger, "stCM": f.stCM} {
+		if _, err := s.SetWorkloadKinds(ctx, p, wl.ID, docker); !errors.Is(err, ErrServerNotFound) {
+			t.Fatalf("%s = %v, want ErrServerNotFound", name, err)
+		}
+	}
+	// Review focus 4: the AI right does not reach the workload side of a dual-role server.
+	if _, err := s.SetWorkloadKinds(ctx, aiCM, aiWl.ID, docker); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("AI-only caller on a dual server = %v, want ErrServerNotFound", err)
+	}
+	// A server without the workload role is not found, even for system scope.
+	if _, err := s.SetWorkloadKinds(ctx, f.system, f.ai.ID, docker); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("ai-only server = %v, want ErrServerNotFound", err)
+	}
+	setWorkloadModule(t, s, false)
+	if _, err := s.SetWorkloadKinds(ctx, wlCM, wl.ID, docker); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Fatalf("module off = %v, want ErrWorkloadModuleDisabled", err)
+	}
+}
+
+func TestDeleteServerClearsWorkloadCaps(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.NoteWorkloadCaps(wl.ID, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true}})
+	if _, err := s.DeleteServer(ctx, f.system, wl.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.workloadCapsOf(wl.ID); got != nil {
+		t.Fatalf("caps survive the delete: %+v", got)
+	}
+}

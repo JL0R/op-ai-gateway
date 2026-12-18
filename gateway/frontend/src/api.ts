@@ -34,6 +34,7 @@ import { binariesApi } from './api/binaries';
 import { storageApi } from './api/storage';
 import { mirrorApi } from './api/mirror';
 import { storageModuleApi } from './api/storageModule';
+import { workloadModuleApi } from './api/workloadModule';
 
 export { PortalApiError, buildQueryString } from './api/transport';
 
@@ -86,6 +87,7 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...storageApi(fetcher),
     ...mirrorApi(fetcher),
     ...storageModuleApi(fetcher),
+    ...workloadModuleApi(fetcher),
   };
 }
 

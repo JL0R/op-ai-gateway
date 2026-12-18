@@ -132,6 +132,9 @@ export type SystemSettings = {
   // while off the storage servers, package catalog, uploads, Hugging Face import
   // and copies are paused (409 storage.module_disabled); stored data is kept.
   storage_enabled: boolean;
+  // Workload MODULE switch (off by default, absent = off): while off the workload
+  // servers and their kind selection are paused (409 workload.module_disabled).
+  workload_enabled: boolean;
   // The package-mirror sub-switch, the RAW stored value (it only takes effect while
   // storage_enabled is on; the portal probe reports the effective one).
   mirror_enabled: boolean;
@@ -591,6 +594,7 @@ export function systemApi(fetcher: Fetcher) {
       // storage.module_in_use / mirror.module_in_use refuse a switch-off while
       // jobs or prefill runs are still active.
       storage_enabled?: boolean;
+      workload_enabled?: boolean;
       mirror_enabled?: boolean;
       anthropic_prompt_caching_enabled?: boolean;
       vendor_account_routing_mode?: VendorAccountRoutingMode;

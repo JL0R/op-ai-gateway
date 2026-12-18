@@ -4208,12 +4208,15 @@ paths:
       tags: [portal]
       summary: Replace the roles of a server
       description: >
-        Body {"roles": ["ai", "storage"]} (at least one; canonical order is
+        Body {"roles": ["ai", "storage", "workload"]} (at least one; canonical order is
         applied). Needs the right of every role the server carries: 404 when
         none is held, 403 server.role_right_missing when only some are.
         409 server.role_in_use when ai is removed while the server has
         applications, or storage while the server is the source of a queued or
-        running storage job; 400 server.roles_empty or server.role_unknown.
+        running storage job; 400 server.roles_empty or server.role_unknown;
+        409 workload.module_disabled when workload is added while the workload
+        module is off. Removing workload is never refused and deletes the
+        server's workload kinds.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -4227,8 +4230,9 @@ paths:
       Per-server management surface. Sub-paths (see api-surface.md):
       energy, admin-groups, applications, agent-token, resource-groups,
       models, certificate, https-switch-override, ping, gpu-budgets,
-      gpu-vendor-note/dismiss, roles. The server DTO carries roles (ai,
-      storage; an older row reads ai), gpu_legacy_vendor (the
+      gpu-vendor-note/dismiss, roles, workload-kinds. The server DTO carries roles (ai,
+      storage, workload; an older row reads ai), workload (kinds with their
+      effective state; only for a server with the workload role), gpu_legacy_vendor (the
       vendor an empty GPU vendor stands for on this server, omitted when none
       is stored) and gpu_vendor_note (true while the legacy-vendor review note
       is raised, omitted otherwise). Infrastructure sub-paths (energy,
@@ -5559,6 +5563,62 @@ paths:
                 properties:
                   storage_enabled: { type: boolean }
                   mirror_enabled: { type: boolean }
+  /api/portal/servers/{id}/workload-kinds:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Replace the workload kinds of a workload server
+      description: >
+        Body {"kinds": [{"kind": "docker"}, {"kind": "vm", "hypervisor":
+        "qemu"}]}. The set is replaced as a whole; duplicates collapse and an
+        empty list is allowed; a missing or null kinds is the empty set and
+        clears all kinds. kind is native, docker or vm; hypervisor is qemu
+        and required for vm, empty for the others. Answers the server DTO,
+        whose workload.kinds lists each kind with its effective state (usable,
+        not_enabled, agent_offline, agent_unsupported, not_allowed,
+        unavailable). 404 for an unknown server, a server without the workload
+        role or a caller without the workload right; 409
+        workload.module_disabled while the module is off; 400
+        workload.kind_unknown, workload.hypervisor_unknown,
+        workload.hypervisor_required or workload.hypervisor_unexpected.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-servers:
+    get:
+      tags: [portal]
+      summary: Workload-role servers the caller manages on the workload side
+      description: >
+        The server list DTO of the servers carrying the workload role. 409
+        workload.module_disabled while the workload module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload/enabled:
+    get:
+      tags: [portal]
+      summary: Whether the workload module is on
+      description: >
+        One boolean, enabled (the workload_enabled switch); a failed read
+        answers false. Answers for any gateway:use caller even while the module
+        is off, so the portal can show or hide the workload area.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: The switch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled: { type: boolean }
   /api/portal/vendor-accounts/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }

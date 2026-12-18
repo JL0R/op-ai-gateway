@@ -62,6 +62,7 @@ function makeSettings(overrides: Partial<SystemSettingsDTO> = {}): SystemSetting
     anthropic_prompt_caching_enabled: false,
     vendor_account_routing_mode: 'vendor_first',
     storage_enabled: true,
+    workload_enabled: false,
     mirror_enabled: true,
     vendor_openai_codex_client_version: '26.930.61225',
     vendor_copilot_editor_version: '',

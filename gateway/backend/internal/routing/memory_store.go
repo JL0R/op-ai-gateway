@@ -109,6 +109,8 @@ type MemoryStore struct {
 	// installedPackages mirrors server_installed_packages (migrations 129, 132):
 	// serverID -> install job id -> row.
 	installedPackages map[string]map[string]InstalledPackage
+	// workloadKinds mirrors workload_server_kinds (migration 145), canonical order.
+	workloadKinds map[string][]WorkloadKind
 	// mirrorSources, mirrorProfiles (+ their sources and prefill entries),
 	// storageMirror (+ served sources), mirrorIdentities, mirrorPrefillRuns
 	// (+ results and fills) and mirrorCacheDeletes mirror the storage-mirror
@@ -279,6 +281,7 @@ func NewMemoryStore() *MemoryStore {
 		storageJobs:                    map[string]StorageJob{},
 		transferCaps:                   map[string]TransferCapabilities{},
 		installedPackages:              map[string]map[string]InstalledPackage{},
+		workloadKinds:                  map[string][]WorkloadKind{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},
 		storageMirror:                  map[string]StorageMirrorSettings{},
@@ -499,6 +502,37 @@ func (m *MemoryStore) UpdateServerRoles(_ context.Context, id string, roles []st
 	}
 	server.Roles = normalized
 	m.servers[id] = server
+	if !slices.Contains(normalized, ServerRoleWorkload) {
+		delete(m.workloadKinds, id) // workload_server_kinds
+	}
+	return nil
+}
+
+// WorkloadKinds returns the server's kinds in canonical order; none is empty.
+func (m *MemoryStore) WorkloadKinds(_ context.Context, serverID string) ([]WorkloadKind, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]WorkloadKind{}, m.workloadKinds[serverID]...), nil
+}
+
+// ReplaceWorkloadKinds mirrors the SQL replace transaction. An unknown server,
+// or one without the workload role, is ErrNotFound.
+func (m *MemoryStore) ReplaceWorkloadKinds(_ context.Context, serverID string, kinds []WorkloadKind) error {
+	normalized, err := NormalizeWorkloadKinds(kinds)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[serverID]
+	if !ok || !server.HasRole(ServerRoleWorkload) {
+		return storeerr.ErrNotFound
+	}
+	if len(normalized) == 0 {
+		delete(m.workloadKinds, serverID)
+		return nil
+	}
+	m.workloadKinds[serverID] = normalized
 	return nil
 }
 
@@ -616,6 +650,7 @@ func (m *MemoryStore) DeleteAIServer(_ context.Context, id string) error {
 	delete(m.serverBinaries, id)          // server_binaries
 	m.deleteStorageForServerLocked(id)    // storage_packages, server_transfer_capabilities
 	delete(m.installedPackages, id)       // server_installed_packages
+	delete(m.workloadKinds, id)           // workload_server_kinds
 	m.deleteMirrorForServerLocked(id)     // storage_mirror_settings/_sources, mirror_identities, mirror_cache_deletes
 	m.deleteRPCServerStateLocked(id)      // rpc_member_specs, rpc_cluster_members
 	delete(m.runtimeReports, id)          // server_runtime_reports

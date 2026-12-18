@@ -78,6 +78,56 @@ func (s *Server) handlePortalStorageServers(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// handlePortalWorkloadServers backs GET /api/portal/workload-servers: the
+// workload-role servers the caller manages on the workload side.
+func (s *Server) handlePortalWorkloadServers(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
+		return
+	}
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	resp, err := s.Portal.ListWorkloadServers(r.Context(), token)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("server.list_failed", "workload server list failed", ""))
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handlePortalServerWorkloadKinds backs PUT /api/portal/servers/{id}/workload-kinds
+// with {"kinds":[{"kind":"...","hypervisor":"..."}]}: it replaces the server's
+// workload kinds (Portal.SetWorkloadKinds).
+func (s *Server) handlePortalServerWorkloadKinds(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !s.requireWorkloadModule(w, r) {
+		return
+	}
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Kinds []routing.WorkloadKind `json:"kinds"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, err.Error(), ""))
+		return
+	}
+	dto, err := s.Portal.SetWorkloadKinds(r.Context(), token, serverID, req.Kinds)
+	if err != nil {
+		writePortalServerError(w, err, codeServerUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 // handlePortalServerRoles backs PUT /api/portal/servers/{id}/roles with
 // {"roles":[...]}: it replaces the server's roles (Portal.SetServerRoles).
 func (s *Server) handlePortalServerRoles(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
@@ -116,6 +166,10 @@ func (s *Server) handlePortalServerItem(w http.ResponseWriter, r *http.Request) 
 	}
 	if len(parts) == 2 && parts[1] == "roles" && parts[0] != "" {
 		s.handlePortalServerRoles(w, r, token, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "workload-kinds" && parts[0] != "" {
+		s.handlePortalServerWorkloadKinds(w, r, token, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "mirror" && parts[0] != "" {
@@ -545,6 +599,10 @@ var portalServerErrRows = []errRow{
 	{err: portal.ErrServerRoleInUse, status: http.StatusConflict, code: "server.role_in_use", msg: "the role is in use: the ai role while the server has applications, the storage role while it has active storage jobs"},
 	{err: routing.ErrServerRolesEmpty, status: http.StatusBadRequest, code: "server.roles_empty", msg: "a server needs at least one role"},
 	{err: routing.ErrServerRoleUnknown, status: http.StatusBadRequest, code: "server.role_unknown", msg: "unknown server role"},
+	{err: routing.ErrWorkloadKindUnknown, status: http.StatusBadRequest, code: "workload.kind_unknown", msg: "unknown workload kind"},
+	{err: routing.ErrWorkloadHypervisorUnknown, status: http.StatusBadRequest, code: "workload.hypervisor_unknown", msg: "unknown hypervisor"},
+	{err: routing.ErrWorkloadHypervisorRequired, status: http.StatusBadRequest, code: "workload.hypervisor_required", msg: "a virtual machine needs a hypervisor"},
+	{err: routing.ErrWorkloadHypervisorUnexpected, status: http.StatusBadRequest, code: "workload.hypervisor_unexpected", msg: "only virtual machines have a hypervisor"},
 	{err: portal.ErrNetbirdModuleDisabled, status: http.StatusConflict, code: "netbird.module_disabled", msg: "netbird module is not enabled"},
 	{err: portal.ErrNetbirdPeerInUse, status: http.StatusConflict, code: "netbird.peer_in_use", msg: "netbird peer is already linked to another server"},
 	{err: portal.ErrNetbirdPeerNotManaged, status: http.StatusConflict, code: "netbird.peer_not_managed", msg: "netbird peer is not managed by the gateway"},

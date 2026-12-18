@@ -72,6 +72,9 @@ export type UserGroup = {
   // implied by can_manage_servers). Mirrors
   // portal.UserGroupDTO.CanManageStorageServers exactly.
   can_manage_storage_servers: boolean;
+  // can_manage_workload_servers: the same for workload-role servers (own stored
+  // flag, default off). Mirrors portal.UserGroupDTO.CanManageWorkloadServers.
+  can_manage_workload_servers: boolean;
   member_count: number;
   manager_count: number;
   // Projects coupled to this group (spec 2026-08-09, coupled projects) — only
@@ -145,6 +148,8 @@ export type GroupMember = {
   // This row's stored co-manager storage-server flag (false for a non-manager
   // row). Mirrors portal.UserGroupMemberDTO.CanManageStorageServers exactly.
   can_manage_storage_servers: boolean;
+  // Same for the workload-server flag (portal.UserGroupMemberDTO).
+  can_manage_workload_servers: boolean;
 };
 
 // POST /api/portal/groups body.
@@ -185,6 +190,7 @@ type ManagerPerms = {
   canManageResources: boolean;
   canManageVendorAccounts: boolean;
   canManageStorageServers: boolean;
+  canManageWorkloadServers: boolean;
 };
 
 // Default for promoteManager's `perms` param -- see its comment below.
@@ -197,6 +203,7 @@ const DEFAULT_MANAGER_PERMS: ManagerPerms = {
   canManageVendorAccounts: true,
   // A new write right is granted explicitly, never by default.
   canManageStorageServers: false,
+  canManageWorkloadServers: false,
 };
 
 export function groupsApi(fetcher: Fetcher) {
@@ -277,6 +284,7 @@ export function groupsApi(fetcher: Fetcher) {
           can_manage_resources: perms.canManageResources,
           can_manage_vendor_accounts: perms.canManageVendorAccounts,
           can_manage_storage_servers: perms.canManageStorageServers,
+          can_manage_workload_servers: perms.canManageWorkloadServers,
         },
       }),
     demoteManager: (id: string, userId: string) =>
@@ -303,6 +311,7 @@ export function groupsApi(fetcher: Fetcher) {
         canManageResources: boolean;
         canManageVendorAccounts: boolean;
         canManageStorageServers: boolean;
+        canManageWorkloadServers: boolean;
       },
     ) =>
       request<{ ok: boolean }>(
@@ -318,6 +327,7 @@ export function groupsApi(fetcher: Fetcher) {
             can_manage_resources: perms.canManageResources,
             can_manage_vendor_accounts: perms.canManageVendorAccounts,
             can_manage_storage_servers: perms.canManageStorageServers,
+            can_manage_workload_servers: perms.canManageWorkloadServers,
           },
         },
       ),

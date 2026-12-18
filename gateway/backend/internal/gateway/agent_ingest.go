@@ -140,6 +140,11 @@ type agentTelemetryRequest struct {
 	// StorageInventory is a pointer: absent means "unchanged", [] means "none".
 	Storage          *json.RawMessage                `json:"storage"`
 	StorageInventory *[]agentStoragePackageInventory `json:"storage_inventory"`
+	// Workload carries the workload-server role's capabilities (feature
+	// workload_role): which kinds the operator allowed and their availability.
+	// Unlike the blocks above, an absent or invalid block is NOT "unchanged":
+	// the gateway replaces its in-memory value on every sample (nil clears).
+	Workload *json.RawMessage `json:"workload"`
 	// Install carries the copy-target role's capabilities (feature
 	// storage_target). Additive and optional; an absent block keeps the stored
 	// capabilities. See validInstallCaps.
@@ -2482,6 +2487,9 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	} else {
 		s.AgentFeatures.Forget(serverID)
 	}
+	if s.Portal != nil {
+		s.Portal.NoteWorkloadCaps(serverID, workloadCapsOf(serverID, req.Workload))
+	}
 	// The runtime-config document carries a replicable spec's instance
 	// settings only for an agent that declares runtime_instances
 	// (portal.Service.specAsPushed), and is held while the declaration is not
@@ -3270,4 +3278,19 @@ func compactRawJSON(raw json.RawMessage, fallback string) (string, error) {
 		return "", err
 	}
 	return compacted.String(), nil
+}
+
+// workloadCapsOf parses the sample's workload block; nil when it is absent or
+// invalid, which clears what the gateway holds for the server. A rejected block
+// is logged with the server id only, never the agent's text.
+func workloadCapsOf(serverID string, raw *json.RawMessage) *portal.WorkloadCaps {
+	if raw == nil {
+		return nil
+	}
+	caps, ok := portal.ParseWorkloadCaps(*raw)
+	if !ok {
+		slog.Warn("workload block rejected", "server_id", serverID)
+		return nil
+	}
+	return caps
 }
