@@ -880,6 +880,29 @@ type runtimeLogPort interface {
 	DrainLogFrames() []json.RawMessage
 }
 
+// workloadLogWaker, workloadLogPoster and workloadLogPort are the workload
+// counterparts of the runtime log trio: the gateway's workload_log_config
+// command, the workload_log frame writer and the runtime's watch/drain side
+// (*wlrt.Runtime). All three must be present, else the flush ticker is never
+// created and the workload log stays unstreamed.
+type workloadLogWaker interface {
+	WorkloadLogWatchUpdates() <-chan json.RawMessage
+}
+
+type workloadLogPoster interface {
+	PostWorkloadLog(ctx context.Context, raw json.RawMessage) error
+}
+
+type workloadLogPort interface {
+	SetLogWatch(raw json.RawMessage) error
+	DrainLogFrames() []json.RawMessage
+}
+
+// workloadHostCPU is the runtime's host busy-CPU reading for the sample.
+type workloadHostCPU interface {
+	HostCPUBusyNanos() uint64
+}
+
 // transferDriver is the optional storage-transfer hook: *transfer.Driver
 // satisfies it. Sync reconciles the transfer document (a pushed payload, or nil
 // to fetch over HTTP); Report returns the merged upward report, false when it
@@ -1292,7 +1315,11 @@ type Agent struct {
 	workloadRuntime wlrt.Applier
 	// workloadStatus is the runtime's status side (nil = none) and
 	// workloadTransitions its doorbell (nil channel = never fires).
-	workloadStatus      workloadStatusSource
+	workloadStatus workloadStatusSource
+	// The workload log trio (all three set, or none).
+	workloadLogWake     <-chan json.RawMessage
+	workloadLogPort     workloadLogPort
+	workloadLogPoster   workloadLogPoster
 	workloadTransitions <-chan struct{}
 	workloadWake        <-chan json.RawMessage
 	workloadSync        runtimeSyncState
@@ -1596,6 +1623,12 @@ func NewFromDeps(cfg config.Config, d Deps) *Agent {
 			a.workloadTransitions = st.Transitions()
 		}
 		a.workloadRetry = make(chan struct{}, 1)
+		lw, hasWake := d.Poster.(workloadLogWaker)
+		lp, hasPoster := d.Poster.(workloadLogPoster)
+		lt, hasPort := d.WorkloadRuntime.(workloadLogPort)
+		if hasWake && hasPoster && hasPort {
+			a.workloadLogWake, a.workloadLogPoster, a.workloadLogPort = lw.WorkloadLogWatchUpdates(), lp, lt
+		}
 		if w, ok := d.Poster.(workloadWaker); ok {
 			a.workloadWake = w.WorkloadUpdates()
 		}
@@ -1762,6 +1795,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	if logTicker != nil {
 		defer logTicker.Stop()
 	}
+	var workloadLogC <-chan time.Time
+	if a.workloadLogPort != nil {
+		t := time.NewTicker(runtimeLogFlushInterval)
+		defer t.Stop()
+		workloadLogC = t.C
+	}
 	memRetry, memRetryC := a.newMemoryRetryTicker()
 	if memRetry != nil {
 		defer memRetry.Stop()
@@ -1821,6 +1860,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.runtimeLogPort.SetLogWatch(data)
 		case <-logTickerC:
 			a.flushRuntimeLogs(ctx)
+		case data := <-a.workloadLogWake:
+			if err := a.workloadLogPort.SetLogWatch(data); err != nil {
+				slog.Debug("workload log watch command ignored", "err", err)
+			}
+		case <-workloadLogC:
+			a.flushWorkloadLogs(ctx)
 		case <-memRetryC:
 			if a.retryMemoryModules(ctx) {
 				memRetry.Stop()
@@ -2192,6 +2237,22 @@ func (a *Agent) flushRuntimeLogs(ctx context.Context) {
 			slog.Debug("runtime log frame not delivered", "err", err)
 			// One failure means the connection is gone; the rest of this
 			// batch would fail identically.
+			return
+		}
+	}
+}
+
+// flushWorkloadLogs writes one workload_log frame per watched container with
+// output since the last flush, inline on Run's goroutine (the one-writer
+// discipline flushRuntimeLogs documents). A failed write drops the rest of the
+// batch: a reconnect gets a fresh scrollback through the bumped epoch.
+func (a *Agent) flushWorkloadLogs(ctx context.Context) {
+	if a.workloadLogPort == nil || a.workloadLogPoster == nil {
+		return
+	}
+	for _, frame := range a.workloadLogPort.DrainLogFrames() {
+		if err := a.workloadLogPoster.PostWorkloadLog(ctx, frame); err != nil {
+			slog.Debug("workload log frame not delivered", "err", err)
 			return
 		}
 	}
@@ -3723,6 +3784,9 @@ func (a *Agent) collectOnce(ctx context.Context) {
 			caps = *s.Workload
 		}
 		caps.Containers = a.workloadStatus.Status()
+		if h, ok := a.workloadRuntime.(workloadHostCPU); ok {
+			caps.HostCPUBusyNanos = h.HostCPUBusyNanos()
+		}
 		s.Workload = &caps
 	}
 	// The block comes from the running installer, so a target whose install

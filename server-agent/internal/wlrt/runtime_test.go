@@ -114,6 +114,8 @@ type fakeDocker struct {
 	seq         int
 	healthy     bool
 	healthCalls int
+	logStream   io.ReadCloser // handed out by the next Logs call
+	stats       docker.Stats
 	createErr   error
 	listErr     error
 	exitOnStart bool          // Start runs the container, which exits at once with code 1
@@ -326,11 +328,26 @@ func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.C
 }
 
 func (f *fakeDocker) Logs(context.Context, string, time.Time) (io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.logStream != nil {
+		rc := f.logStream
+		f.logStream = nil
+		return rc, nil
+	}
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
 func (f *fakeDocker) Stats(context.Context, string) (docker.Stats, error) {
-	return docker.Stats{}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stats, nil
+}
+
+func (f *fakeDocker) setStats(s docker.Stats) {
+	f.mu.Lock()
+	f.stats = s
+	f.mu.Unlock()
 }
 
 func (f *fakeDocker) RemoveImage(_ context.Context, ref string) error {
@@ -1092,7 +1109,7 @@ func TestRemovedWhileStartingIsCleanedUp(t *testing.T) {
 	h.waitFor("removed", func() bool { return len(h.r.Status()) == 0 && len(fd.running()) == 0 && !fd.hasNet("op-wl-a") })
 	var n int
 	h.r.call(func() { n = len(h.r.ctrs) + len(h.r.timers) })
-	if n != 2 { // only the idle scan and the monitor remain
+	if n != 3 { // only the idle scan, the monitor and the stats poll remain
 		t.Fatalf("owner still holds %d containers+timers", n)
 	}
 }

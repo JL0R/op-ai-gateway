@@ -25,11 +25,16 @@ func (r *Runtime) publish() {
 			v := *c.exitCode
 			st.ExitCode = &v
 		}
+		if c.dockerID != "" && c.statsID == c.dockerID {
+			st.CPUNanos, st.MemoryBytes = c.cpuNanos, c.memBytes
+		}
 		out = append(out, st)
 	}
 	r.statusMu.Lock()
-	changed := !sameStatus(r.status, out)
-	if changed {
+	changed := !sameStatus(r.status, out, false)
+	// A new CPU or memory reading alone updates the snapshot but does not
+	// ring the doorbell: the next sample carries it anyway.
+	if changed || !sameStatus(r.status, out, true) {
 		r.status = out
 	}
 	r.statusMu.Unlock()
@@ -41,7 +46,9 @@ func (r *Runtime) publish() {
 	}
 }
 
-func sameStatus(a, b []sample.WorkloadContainerStatus) bool {
+// sameStatus compares two snapshots; withMetrics includes the CPU and memory
+// readings.
+func sameStatus(a, b []sample.WorkloadContainerStatus, withMetrics bool) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -51,6 +58,9 @@ func sameStatus(a, b []sample.WorkloadContainerStatus) bool {
 			return false
 		}
 		x.ExitCode, y.ExitCode = nil, nil
+		if !withMetrics {
+			x.CPUNanos, y.CPUNanos, x.MemoryBytes, y.MemoryBytes = 0, 0, 0, 0
+		}
 		if x != y {
 			return false
 		}

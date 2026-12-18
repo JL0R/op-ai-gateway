@@ -87,6 +87,9 @@ var (
 	// adoptRetryInterval retries the startup adoption sweep after a Docker
 	// failure.
 	adoptRetryInterval = 5 * time.Second
+	// statsInterval is how often running containers' CPU and memory and the
+	// host's busy CPU time are read (cpu.go).
+	statsInterval = 10 * time.Second
 )
 
 // ErrNotFound: the id is not a container of the applied document.
@@ -150,6 +153,10 @@ type Options struct {
 	GOOS              string
 	Now               func() time.Time
 
+	// HostCPUBusy reads the host's cumulative busy CPU time in nanoseconds
+	// (0 = no reading). nil = the gopsutil reading (cpu.go).
+	HostCPUBusy func(ctx context.Context) uint64
+
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: defaultHealthCheck
 }
@@ -173,6 +180,11 @@ type Runtime struct {
 	statusMu sync.Mutex
 	status   []sample.WorkloadContainerStatus
 
+	// logs holds every container's retained and live output (logs.go);
+	// hostBusy is the last host busy-CPU reading (cpu.go).
+	logs     *logHub
+	hostBusy atomic.Uint64
+
 	// The router (listener.go): token is the applied document's bearer secret.
 	token        atomic.Pointer[string]
 	routerMu     sync.Mutex
@@ -192,6 +204,7 @@ type Runtime struct {
 	adoptT    *tref
 	idleT     *tref
 	monitorT  *tref
+	statsT    *tref
 	admitT    *tref
 	stopped   bool
 }
@@ -231,6 +244,7 @@ func New(o Options) *Runtime {
 		ctrs:   map[string]*ctr{},
 		timers: map[*tref]struct{}{},
 		pulled: map[string]bool{},
+		logs:   newLogHub(o.Now),
 	}
 	go r.run()
 	return r
@@ -439,7 +453,7 @@ func (r *Runtime) handleClose() {
 		t := tr
 		r.cancel(&t)
 	}
-	r.adoptT, r.idleT, r.monitorT, r.admitT = nil, nil, nil, nil
+	r.adoptT, r.idleT, r.monitorT, r.statsT, r.admitT = nil, nil, nil, nil, nil
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
 		c.startupT, c.healthT, c.stableT, c.backoffT, c.sweepT = nil, nil, nil, nil, nil
@@ -485,6 +499,7 @@ func (r *Runtime) apply(doc Document) {
 		}
 		c.removed = false
 		c.spec = s
+		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
 	}
 	for id, c := range r.ctrs {
 		if !seen[id] {
@@ -516,7 +531,7 @@ func (r *Runtime) reconcileAll() {
 // armPeriodic starts the idle scan and the exit monitor (after the first
 // Apply: before it the runtime does nothing).
 func (r *Runtime) armPeriodic() {
-	var idle, mon func()
+	var idle, mon, stats func()
 	idle = func() {
 		r.idleT = r.after(idleScanInterval, idle)
 		r.scanIdle()
@@ -525,6 +540,11 @@ func (r *Runtime) armPeriodic() {
 		r.monitorT = r.after(monitorInterval, mon)
 		r.monitor()
 	}
+	stats = func() {
+		r.statsT = r.after(statsInterval, stats)
+		r.pollStats()
+	}
+	r.statsT = r.after(statsInterval, stats)
 	r.idleT = r.after(idleScanInterval, idle)
 	r.monitorT = r.after(monitorInterval, mon)
 }

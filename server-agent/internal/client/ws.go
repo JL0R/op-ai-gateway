@@ -566,6 +566,28 @@ func (s *WSSender) PostRuntimeLog(ctx context.Context, raw json.RawMessage) erro
 	return nil
 }
 
+// PostWorkloadLog writes ONE workload_log frame: the output of one workload
+// container, already marshaled by wlrt.Runtime.DrainLogFrames. Like
+// PostRuntimeLog it is not cached for resend (a reconnect re-asks through a
+// bumped epoch and gets a fresh scrollback) and never dials. The error names
+// the frame type only: raw is container output.
+func (s *WSSender) PostWorkloadLog(ctx context.Context, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	conn := s.currentConn()
+	if conn == nil {
+		return errBackingOff
+	}
+	wctx, cancel := context.WithTimeout(ctx, s.writeTimeout)
+	defer cancel()
+	if err := wsjson.Write(wctx, conn, streamFrame{Type: "workload_log", Data: raw}); err != nil {
+		s.dropConn(conn, isCleanClose(err))
+		return fmt.Errorf("write workload log frame: %w", err)
+	}
+	return nil
+}
+
 // PostTransferReport writes ONE transfer_report frame: the merged upward state
 // of the transfer consumers (progress, outcomes, Hugging Face listings),
 // already marshalled by transfer.Driver.Report. Like PostRuntimeLog it never

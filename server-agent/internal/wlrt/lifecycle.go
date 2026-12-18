@@ -62,6 +62,14 @@ type ctr struct {
 
 	stopWhy stopWhy
 
+	// logCancel ends the log follower of the current Docker container.
+	logCancel context.CancelFunc
+	// cpuNanos and memBytes are the last stats reading of the Docker
+	// container statsID; statsBusy: a read is in flight.
+	cpuNanos, memBytes uint64
+	statsID            string
+	statsBusy          bool
+
 	pins     int
 	lastUsed time.Time
 	waiters  []*waiter
@@ -340,6 +348,8 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	}
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
 	c.attemptStarted = true
+	r.logs.event(c.id, eventStarted, nil)
+	r.followLogs(c)
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)
 		return
@@ -461,6 +471,10 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	c.leftover = err != nil
 	why := c.stopWhy
 	c.stopWhy = stopWhy{}
+	r.stopFollow(c)
+	if !why.failure {
+		r.logs.event(c.id, eventStopped, nil)
+	}
 	switch {
 	case why.failure && !c.removed:
 		r.enterBackoff(c, why.kind, why.reason)
@@ -566,8 +580,17 @@ func (r *Runtime) exited(c *ctr, info docker.ContainerInfo, kind string) {
 	if info.OOMKilled {
 		reason = ReasonOOMKilled
 	}
+	r.logs.event(c.id, eventExited, c.exitCodeIf(info.ExitCode))
 	r.failWaiters(c, ErrStartTimeout)
 	r.beginStop(c, stopWhy{reason: reason, failure: true, kind: kind})
+}
+
+// exitCodeIf is code as a pointer, nil when unknown (negative).
+func (c *ctr) exitCodeIf(code int) *int {
+	if code < 0 {
+		return nil
+	}
+	return &code
 }
 
 // scanIdle stops on_demand containers idle for their idle timeout with no
@@ -614,6 +637,8 @@ func (r *Runtime) forget(c *ctr) {
 	r.cancel(&c.backoffT)
 	r.cancel(&c.sweepT)
 	r.failWaiters(c, ErrNotFound)
+	r.stopFollow(c)
+	r.logs.forget(c.id)
 	delete(r.ctrs, c.id)
 	r.maybeRemoveImage(c.spec.Image)
 }

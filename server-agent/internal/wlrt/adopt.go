@@ -113,6 +113,8 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		if c.runningHash == c.spec.SpecHash && !c.removed {
 			c.runningImage = c.spec.Image
 		}
+		r.logs.event(c.id, eventStarted, nil)
+		r.followLogs(c)
 		r.markRunning(c)
 	}
 	r.adopt = adoptDone
