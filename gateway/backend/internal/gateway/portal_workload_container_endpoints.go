@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"encoding/json"
+	"net/http"
+	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/portal"
+	"strings"
+)
+
+const (
+	pathPortalWorkloadContainers = "/api/portal/workload-containers"
+	codeWorkloadContainerFailed  = "container.request_failed"
+)
+
+// workloadContainerErrRows are the container validation and lookup rows; the
+// module guard and portal.ErrServerNotFound live in sharedErrorMap.
+var workloadContainerErrRows = []errRow{
+	{err: portal.ErrContainerImageDigestRequired, status: http.StatusBadRequest, code: "container.image_digest_required", msg: "the image must be pinned by a sha256 digest (name@sha256:<64 hex digits>)"},
+	{err: portal.ErrContainerSlugInvalid, status: http.StatusBadRequest, code: "container.slug_invalid", msg: "the slug must be 2 to 63 lowercase letters, digits or hyphens and start with a letter or digit"},
+	{err: portal.ErrContainerSlugTaken, status: http.StatusBadRequest, code: "container.slug_taken", msg: "a container with this slug already exists"},
+	{err: portal.ErrContainerPortRequiredForOnDemand, status: http.StatusBadRequest, code: "container.port_required_for_on_demand", msg: "an on-demand container needs a port"},
+	{err: portal.ErrContainerMemoryRequired, status: http.StatusBadRequest, code: "container.memory_required", msg: "memory_mb must be at least 16"},
+	{err: portal.ErrContainerModeInvalid, status: http.StatusBadRequest, code: "container.mode_invalid", msg: "mode must be on_demand, pinned or manual"},
+	{err: portal.ErrContainerEnvInvalid, status: http.StatusBadRequest, code: "container.env_invalid", msg: "environment and secret names must match [A-Za-z_][A-Za-z0-9_]* and a secret name may not also be a plain environment key"},
+	{err: portal.ErrContainerPortInvalid, status: http.StatusBadRequest, code: "container.port_invalid", msg: "the port must be between 1 and 65535"},
+	{err: portal.ErrContainerCPUInvalid, status: http.StatusBadRequest, code: "container.cpu_invalid", msg: "cpu_millis must be at least 1"},
+	{err: portal.ErrContainerTimeoutInvalid, status: http.StatusBadRequest, code: "container.timeout_invalid", msg: "timeouts must not be negative and the startup timeout is at most 3600 seconds"},
+	{err: portal.ErrContainerHealthPathInvalid, status: http.StatusBadRequest, code: "container.health_path_invalid", msg: "the health path must start with a slash"},
+	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
+	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
+}
+
+// writeWorkloadContainerError never includes request values in the message.
+func writeWorkloadContainerError(w http.ResponseWriter, err error) {
+	writeMappedError(w, err, workloadContainerErrRows, http.StatusInternalServerError, codeWorkloadContainerFailed, "container request failed")
+}
+
+// decodeWorkloadContainerBody reads a JSON body into out; the decode error text
+// is not echoed (it can quote a fragment of the body, which may hold a secret).
+func decodeWorkloadContainerBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return false
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
+		return false
+	}
+	return true
+}
+
+// handlePortalWorkloadContainers backs GET and POST /api/portal/workload-containers.
+func (s *Server) handlePortalWorkloadContainers(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireWorkloadModule(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.Portal.ListWorkloadContainers(r.Context(), token)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var req portal.WorkloadContainerRequest
+		if !decodeWorkloadContainerBody(w, r, &req) {
+			return
+		}
+		dto, err := s.Portal.CreateWorkloadContainer(r.Context(), token, req)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, dto)
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+	}
+}
+
+// handlePortalWorkloadContainerItem backs /api/portal/workload-containers/{id}
+// (GET, PUT, DELETE), .../secrets (PUT) and .../start|stop|reset (POST). The
+// module guard answers before any lookup.
+func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireWorkloadModule(w, r) {
+		return
+	}
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, pathPortalWorkloadContainers+"/"), "/"), "/")
+	if len(parts) == 0 || len(parts) > 2 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	id := parts[0]
+	if len(parts) == 1 {
+		s.handlePortalWorkloadContainer(w, r, token, id)
+		return
+	}
+	switch parts[1] {
+	case "secrets":
+		if !requireMethod(w, r, http.MethodPut) {
+			return
+		}
+		var body struct {
+			Set   map[string]string `json:"set"`
+			Clear []string          `json:"clear"`
+		}
+		if !decodeWorkloadContainerBody(w, r, &body) {
+			return
+		}
+		dto, err := s.Portal.SetWorkloadContainerSecrets(r.Context(), token, id, body.Set, body.Clear)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case "start", "stop", "reset":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		dto, err := s.Portal.SetWorkloadContainerAdminState(r.Context(), token, id, parts[1])
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handlePortalWorkloadContainer(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.Portal.ListWorkloadContainers(r.Context(), token)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		for _, dto := range list {
+			if dto.ID == id {
+				writeJSON(w, http.StatusOK, dto)
+				return
+			}
+		}
+		writeWorkloadContainerError(w, portal.ErrContainerNotFound)
+	case http.MethodPut:
+		var req portal.WorkloadContainerRequest
+		if !decodeWorkloadContainerBody(w, r, &req) {
+			return
+		}
+		dto, err := s.Portal.UpdateWorkloadContainer(r.Context(), token, id, req)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case http.MethodDelete:
+		if err := s.Portal.DeleteWorkloadContainer(r.Context(), token, id); err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Allow", "GET, PUT, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+	}
+}

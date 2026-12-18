@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testContainerImage = "registry.example.test/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func validContainerRequest(serverID string) WorkloadContainerRequest {
+	port := 8080
+	return WorkloadContainerRequest{
+		Slug: "app-one", Name: "App one", ServerID: serverID, Image: testContainerImage,
+		Port: &port, MemoryMB: 256, Mode: routing.WorkloadModeOnDemand,
+	}
+}
+
+func TestCreateWorkloadContainerValidation(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+
+	tests := []struct {
+		name string
+		edit func(*WorkloadContainerRequest)
+		want error
+	}{
+		{"tag only image", func(r *WorkloadContainerRequest) { r.Image = "nginx:1.27" }, ErrContainerImageDigestRequired},
+		{"short digest", func(r *WorkloadContainerRequest) { r.Image = "nginx@sha256:abc" }, ErrContainerImageDigestRequired},
+		{"upper case digest", func(r *WorkloadContainerRequest) {
+			r.Image = "nginx@sha256:" + strings.Repeat("A", 64)
+		}, ErrContainerImageDigestRequired},
+		{"bad slug", func(r *WorkloadContainerRequest) { r.Slug = "Bad_Slug" }, ErrContainerSlugInvalid},
+		{"one char slug", func(r *WorkloadContainerRequest) { r.Slug = "a" }, ErrContainerSlugInvalid},
+		{"on demand without port", func(r *WorkloadContainerRequest) { r.Port = nil }, ErrContainerPortRequiredForOnDemand},
+		{"port range", func(r *WorkloadContainerRequest) { r.Port = intPtr(70000) }, ErrContainerPortInvalid},
+		{"memory", func(r *WorkloadContainerRequest) { r.MemoryMB = 8 }, ErrContainerMemoryRequired},
+		{"mode", func(r *WorkloadContainerRequest) { r.Mode = "sometimes" }, ErrContainerModeInvalid},
+		{"env key", func(r *WorkloadContainerRequest) { r.Env = map[string]string{"1BAD": "x"} }, ErrContainerEnvInvalid},
+		{"startup timeout", func(r *WorkloadContainerRequest) { r.StartupTimeoutSeconds = 3601 }, ErrContainerTimeoutInvalid},
+		{"negative idle", func(r *WorkloadContainerRequest) { r.IdleTimeoutSeconds = -1 }, ErrContainerTimeoutInvalid},
+		{"cpu", func(r *WorkloadContainerRequest) { r.CPUMillis = intPtr(0) }, ErrContainerCPUInvalid},
+		{"health path", func(r *WorkloadContainerRequest) { r.HealthPath = "healthz" }, ErrContainerHealthPathInvalid},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := validContainerRequest(wl.ID)
+			tt.edit(&req)
+			if _, err := s.CreateWorkloadContainer(ctx, f.system, req); !errors.Is(err, tt.want) {
+				t.Fatalf("err = %v, want %v", err, tt.want)
+			}
+		})
+	}
+
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, validContainerRequest(wl.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.IdleTimeoutSeconds != 600 || dto.StartupTimeoutSeconds != 120 || dto.URLPath != "/containers/app-one/" || dto.ServerName != wl.Name {
+		t.Fatalf("defaults/dto = %+v", dto)
+	}
+	if _, err := s.CreateWorkloadContainer(ctx, f.system, validContainerRequest(wl.ID)); !errors.Is(err, ErrContainerSlugTaken) {
+		t.Fatalf("duplicate slug = %v", err)
+	}
+	noPort := validContainerRequest(wl.ID)
+	noPort.Slug, noPort.Port, noPort.Mode = "no-port", nil, routing.WorkloadModePinned
+	if d, err := s.CreateWorkloadContainer(ctx, f.system, noPort); err != nil || d.URLPath != "" {
+		t.Fatalf("no port: %+v %v", d, err)
+	}
+}
+
+func TestWorkloadContainerRights(t *testing.T) {
+	f := newAccessFixture(t)
+	wlCM, _, _, a, b0 := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	// B: a workload server the workload co-manager does not manage.
+	srvB := mustCreateAIServer(t, f.e, routing.AIServer{ID: "srv_wl_b", Name: "B", Roles: []string{routing.ServerRoleWorkload}})
+
+	dto, err := s.CreateWorkloadContainer(ctx, wlCM, validContainerRequest(a.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := validContainerRequest(srvB.ID)
+	other.Slug = "app-two"
+	if _, err := s.CreateWorkloadContainer(ctx, wlCM, other); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("create on B = %v, want ErrServerNotFound", err)
+	}
+	// Moving A -> B needs the right on both.
+	move := validContainerRequest(srvB.ID)
+	if _, err := s.UpdateWorkloadContainer(ctx, wlCM, dto.ID, move); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("move to B = %v, want ErrServerNotFound", err)
+	}
+	move = validContainerRequest(b0.ID)
+	moved, err := s.UpdateWorkloadContainer(ctx, wlCM, dto.ID, move)
+	if err != nil || moved.ServerID != b0.ID {
+		t.Fatalf("move to managed server: %+v %v", moved, err)
+	}
+	if moved.Slug != "app-one" {
+		t.Fatalf("slug changed on update: %q", moved.Slug)
+	}
+	// Visibility.
+	if got, err := s.ListWorkloadContainers(ctx, wlCM); err != nil || len(got) != 1 {
+		t.Fatalf("manager list = %+v %v", got, err)
+	}
+	for name, p := range map[string]auth.Token{"stranger": f.stranger, "aiCM": f.aiCM} {
+		got, err := s.ListWorkloadContainers(ctx, p)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%s list = %+v %v, want empty", name, got, err)
+		}
+		if err := s.DeleteWorkloadContainer(ctx, p, dto.ID); !errors.Is(err, ErrContainerNotFound) {
+			t.Fatalf("%s delete = %v, want ErrContainerNotFound", name, err)
+		}
+	}
+	if got, _ := s.ListWorkloadContainers(ctx, f.system); len(got) != 1 {
+		t.Fatalf("system list = %+v", got)
+	}
+	if err := s.DeleteWorkloadContainer(ctx, wlCM, "missing"); !errors.Is(err, ErrContainerNotFound) {
+		t.Fatalf("unknown id = %v", err)
+	}
+	// Module off.
+	setWorkloadModule(t, s, false)
+	if _, err := s.ListWorkloadContainers(ctx, wlCM); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Fatalf("list module off = %v", err)
+	}
+	if _, err := s.CreateWorkloadContainer(ctx, wlCM, validContainerRequest(a.ID)); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Fatalf("create module off = %v", err)
+	}
+	setWorkloadModule(t, s, true)
+	if err := s.DeleteWorkloadContainer(ctx, wlCM, dto.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkloadContainerSecretsWriteOnly(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	req := validContainerRequest(wl.ID)
+	req.Env = map[string]string{"PLAIN": "visible"}
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "s3cr3t-value-xyz"
+	dto, err = s.SetWorkloadContainerSecrets(ctx, f.system, dto.ID, map[string]string{"API_KEY": secret, "OTHER": "o"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dto.SecretNames) != 2 || dto.SecretNames[0] != "API_KEY" {
+		t.Fatalf("secret names = %v", dto.SecretNames)
+	}
+	raw, _ := json.Marshal(dto)
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("dto leaks the secret: %s", raw)
+	}
+	stored, err := f.e.routes.WorkloadContainerSecrets(ctx, dto.ID)
+	if err != nil || len(stored) != 2 || !strings.HasPrefix(stored[0].Value, "enc:") || strings.Contains(stored[0].Value, secret) {
+		t.Fatalf("stored = %+v %v", stored, err)
+	}
+	// A secret may not shadow a plain env key, nor the reverse.
+	if _, err := s.SetWorkloadContainerSecrets(ctx, f.system, dto.ID, map[string]string{"PLAIN": "x"}, nil); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("secret over env key = %v", err)
+	}
+	if _, err := s.SetWorkloadContainerSecrets(ctx, f.system, dto.ID, map[string]string{"bad name": "x"}, nil); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("bad secret name = %v", err)
+	}
+	clash := validContainerRequest(wl.ID)
+	clash.Env = map[string]string{"API_KEY": "v"}
+	if _, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, clash); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("env key over secret = %v", err)
+	}
+	dto, err = s.SetWorkloadContainerSecrets(ctx, f.system, dto.ID, nil, []string{"OTHER"})
+	if err != nil || len(dto.SecretNames) != 1 {
+		t.Fatalf("clear: %+v %v", dto.SecretNames, err)
+	}
+	// An update keeps the secrets.
+	dto, err = s.UpdateWorkloadContainer(ctx, f.system, dto.ID, validContainerRequest(wl.ID))
+	if err != nil || len(dto.SecretNames) != 1 {
+		t.Fatalf("update dropped secrets: %+v %v", dto.SecretNames, err)
+	}
+}
+
+func TestWorkloadContainerRegistryAuthKeepClearSet(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, validContainerRequest(wl.ID))
+	if err != nil || dto.RegistryAuthSet {
+		t.Fatalf("create: %+v %v", dto, err)
+	}
+	update := func(v *string) WorkloadContainerDTO {
+		t.Helper()
+		req := validContainerRequest(wl.ID)
+		req.RegistryAuth = v
+		d, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	const cred = "user:pass-123"
+	if !update(&[]string{cred}[0]).RegistryAuthSet {
+		t.Fatal("set did not stick")
+	}
+	stored, _ := f.e.routes.WorkloadContainer(ctx, dto.ID)
+	if !strings.HasPrefix(stored.RegistryAuth, "enc:") || strings.Contains(stored.RegistryAuth, cred) {
+		t.Fatalf("stored = %q", stored.RegistryAuth)
+	}
+	if !update(nil).RegistryAuthSet {
+		t.Fatal("nil must keep")
+	}
+	if update(&[]string{""}[0]).RegistryAuthSet {
+		t.Fatal("empty must clear")
+	}
+}
+
+func TestWorkloadContainerAdminState(t *testing.T) {
+	f := newAccessFixture(t)
+	_, _, _, wl, _ := addWorkloadFixture(t, f)
+	s, ctx := f.e.svc, f.e.ctx
+	s.cipher = newTestCipher(t)
+	dto, err := s.CreateWorkloadContainer(ctx, f.system, validContainerRequest(wl.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for action, want := range map[string]string{
+		"start": routing.WorkloadAdminForceRunning, "stop": routing.WorkloadAdminForceStopped, "reset": "",
+	} {
+		got, err := s.SetWorkloadContainerAdminState(ctx, f.system, dto.ID, action)
+		if err != nil || got.AdminState != want {
+			t.Fatalf("%s: %q %v, want %q", action, got.AdminState, err, want)
+		}
+	}
+	if _, err := s.SetWorkloadContainerAdminState(ctx, f.system, dto.ID, "pause"); !errors.Is(err, ErrContainerActionInvalid) {
+		t.Fatalf("bad action = %v", err)
+	}
+	// An update keeps the admin state.
+	if _, err := s.SetWorkloadContainerAdminState(ctx, f.system, dto.ID, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UpdateWorkloadContainer(ctx, f.system, dto.ID, validContainerRequest(wl.ID))
+	if err != nil || got.AdminState != routing.WorkloadAdminForceStopped {
+		t.Fatalf("update changed admin state: %q %v", got.AdminState, err)
+	}
+}
+
+func TestWorkloadContainerGatewayState(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"on": true}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	mk := func(id string, roles []string) routing.AIServer {
+		srv := routing.AIServer{ID: id, Name: id, Domain: id + ".example.test", Status: routing.ServerStatusActive, Roles: roles, CreatedAt: now, UpdatedAt: now}
+		if err := routes.CreateAIServer(ctx, srv); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	wlRole := []string{routing.ServerRoleWorkload}
+	docker := []routing.WorkloadKind{{Kind: "docker"}}
+	usable := &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}}
+	tests := []struct {
+		name       string
+		roles      []string
+		kinds      []routing.WorkloadKind
+		features   []string
+		caps       *WorkloadCaps
+		wantState  string
+		wantReason string
+	}{
+		{"no role", []string{routing.ServerRoleAI}, nil, nil, nil, "server_missing_role", ""},
+		{"docker not enabled", wlRole, nil, nil, nil, "docker_not_enabled", ""},
+		{"offline", wlRole, docker, nil, nil, "agent_offline", ""},
+		{"unsupported", wlRole, docker, []string{AgentFeatureWorkloadRole}, usable, "agent_unsupported", ""},
+		{"not usable", wlRole, docker, []string{AgentFeatureWorkloadDocker}, &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Reason: "docker_no_access"}}, "docker_not_usable", "docker_no_access"},
+		{"no caps", wlRole, docker, []string{AgentFeatureWorkloadDocker}, nil, "docker_not_usable", "not_allowed"},
+		{"unknown", wlRole, docker, []string{AgentFeatureWorkloadDocker}, usable, "unknown", ""},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := "srv" + string(rune('a'+i))
+			srv := mk(id, tt.roles)
+			if tt.kinds != nil {
+				if err := routes.ReplaceWorkloadKinds(ctx, id, tt.kinds); err != nil {
+					t.Fatal(err)
+				}
+			}
+			online := tt.name != "offline"
+			reader.reporting[id] = online
+			if online {
+				svc.agentFeatures = fakeAgentFeatures{id: tt.features}
+			} else {
+				svc.agentFeatures = fakeAgentFeatures{}
+			}
+			svc.NoteWorkloadCaps(id, tt.caps)
+			state, reason, err := svc.workloadContainerGatewayState(ctx, srv, nil, false)
+			if err != nil || state != tt.wantState || reason != tt.wantReason {
+				t.Fatalf("state = %q/%q err=%v, want %q/%q", state, reason, err, tt.wantState, tt.wantReason)
+			}
+		})
+	}
+}

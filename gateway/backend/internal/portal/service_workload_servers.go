@@ -19,6 +19,10 @@ import (
 // whether each is available). It is declared unconditionally.
 const AgentFeatureWorkloadRole = "workload_role"
 
+// AgentFeatureWorkloadDocker is the feature an agent declares when it can run
+// workload containers (the Docker runtime). It is declared unconditionally.
+const AgentFeatureWorkloadDocker = "workload_docker"
+
 // Effective states of one workload kind on one server.
 const (
 	WorkloadStateUsable           = "usable"

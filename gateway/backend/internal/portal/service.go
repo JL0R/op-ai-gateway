@@ -226,6 +226,23 @@ var (
 	// service_workload_module.go.
 	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
 
+	// Workload container definitions (service_workload_containers.go). The first
+	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
+	// id and for a definition the caller does not manage (no existence leak).
+	ErrContainerImageDigestRequired     = errors.New("container.image_digest_required")
+	ErrContainerSlugInvalid             = errors.New("container.slug_invalid")
+	ErrContainerSlugTaken               = errors.New("container.slug_taken")
+	ErrContainerPortRequiredForOnDemand = errors.New("container.port_required_for_on_demand")
+	ErrContainerMemoryRequired          = errors.New("container.memory_required")
+	ErrContainerModeInvalid             = errors.New("container.mode_invalid")
+	ErrContainerEnvInvalid              = errors.New("container.env_invalid")
+	ErrContainerPortInvalid             = errors.New("container.port_invalid")
+	ErrContainerCPUInvalid              = errors.New("container.cpu_invalid")
+	ErrContainerTimeoutInvalid          = errors.New("container.timeout_invalid")
+	ErrContainerHealthPathInvalid       = errors.New("container.health_path_invalid")
+	ErrContainerActionInvalid           = errors.New("container.action_invalid")
+	ErrContainerNotFound                = errors.New("container.not_found")
+
 	// ErrVendorSubscriptionsDisabled refuses creating or connecting a
 	// SUBSCRIPTION vendor account while the vendor_subscriptions_enabled setting
 	// (on by default) is off. api_key accounts are never affected. Mapped to a 409.

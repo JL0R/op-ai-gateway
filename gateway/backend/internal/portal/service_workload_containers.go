@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	minContainerMemoryMB          = 16
+	defaultContainerIdleSeconds   = 600
+	defaultContainerStartupSecond = 120
+	maxContainerStartupSeconds    = 3600
+)
+
+var (
+	containerSlugPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
+	containerImagePattern   = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	containerEnvNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+)
+
+// Gateway-side effective states of a container definition. The agent's runtime
+// states are layered on top by the document-sync work; here the portal knows
+// only what the gateway itself can tell.
+const (
+	containerStateServerMissingRole = "server_missing_role"
+	containerStateDockerNotEnabled  = "docker_not_enabled"
+	containerStateAgentOffline      = "agent_offline"
+	containerStateAgentUnsupported  = "agent_unsupported"
+	containerStateDockerNotUsable   = "docker_not_usable"
+	containerStateUnknown           = "unknown"
+)
+
+// WorkloadContainerRequest is the create/update body of a container
+// definition. Slug is read on create only. RegistryAuth is nil to keep the
+// stored credential, "" to clear it, else the new value.
+type WorkloadContainerRequest struct {
+	Slug                  string            `json:"slug"`
+	Name                  string            `json:"name"`
+	ServerID              string            `json:"server_id"`
+	Image                 string            `json:"image"`
+	Port                  *int              `json:"port"`
+	HealthPath            string            `json:"health_path"`
+	Args                  []string          `json:"args"`
+	Env                   map[string]string `json:"env"`
+	MemoryMB              int               `json:"memory_mb"`
+	CPUMillis             *int              `json:"cpu_millis"`
+	Mode                  string            `json:"mode"`
+	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
+	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
+	RegistryAuth          *string           `json:"registry_auth"`
+}
+
+// WorkloadContainerDTO is one container definition. Secret values and the
+// registry credential are write-only: the DTO shows names and a boolean.
+type WorkloadContainerDTO struct {
+	ID                    string            `json:"id"`
+	Slug                  string            `json:"slug"`
+	Name                  string            `json:"name"`
+	ServerID              string            `json:"server_id"`
+	ServerName            string            `json:"server_name"`
+	Image                 string            `json:"image"`
+	Port                  *int              `json:"port"`
+	HealthPath            string            `json:"health_path"`
+	Args                  []string          `json:"args"`
+	Env                   map[string]string `json:"env"`
+	SecretNames           []string          `json:"secret_names"`
+	RegistryAuthSet       bool              `json:"registry_auth_set"`
+	MemoryMB              int               `json:"memory_mb"`
+	CPUMillis             *int              `json:"cpu_millis"`
+	Mode                  string            `json:"mode"`
+	AdminState            string            `json:"admin_state"`
+	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
+	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
+	// URLPath is "/containers/<slug>/", empty for a container without a port.
+	URLPath string `json:"url_path"`
+	// State is the gateway-side part of the effective state; Reason refines it.
+	State            string    `json:"state"`
+	Reason           string    `json:"reason,omitempty"`
+	ResourceGroupIDs []string  `json:"resource_group_ids"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// validateContainerRequest normalizes req in place and checks it. The slug is
+// validated only when checkSlug is set (create).
+func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) error {
+	req.Slug = strings.TrimSpace(req.Slug)
+	req.Name = strings.TrimSpace(req.Name)
+	req.Image = strings.TrimSpace(req.Image)
+	req.HealthPath = strings.TrimSpace(req.HealthPath)
+	if checkSlug && !containerSlugPattern.MatchString(req.Slug) {
+		return ErrContainerSlugInvalid
+	}
+	if !containerImagePattern.MatchString(req.Image) || strings.ContainsAny(req.Image, " \t\r\n") {
+		return ErrContainerImageDigestRequired
+	}
+	switch req.Mode {
+	case routing.WorkloadModeOnDemand, routing.WorkloadModePinned, routing.WorkloadModeManual:
+	default:
+		return ErrContainerModeInvalid
+	}
+	if req.Port != nil && (*req.Port < 1 || *req.Port > 65535) {
+		return ErrContainerPortInvalid
+	}
+	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil {
+		return ErrContainerPortRequiredForOnDemand
+	}
+	if req.MemoryMB < minContainerMemoryMB {
+		return ErrContainerMemoryRequired
+	}
+	if req.CPUMillis != nil && *req.CPUMillis < 1 {
+		return ErrContainerCPUInvalid
+	}
+	if req.HealthPath != "" && !strings.HasPrefix(req.HealthPath, "/") {
+		return ErrContainerHealthPathInvalid
+	}
+	if req.IdleTimeoutSeconds < 0 || req.StartupTimeoutSeconds < 0 || req.StartupTimeoutSeconds > maxContainerStartupSeconds {
+		return ErrContainerTimeoutInvalid
+	}
+	if req.IdleTimeoutSeconds == 0 {
+		req.IdleTimeoutSeconds = defaultContainerIdleSeconds
+	}
+	if req.StartupTimeoutSeconds == 0 {
+		req.StartupTimeoutSeconds = defaultContainerStartupSecond
+	}
+	for name := range req.Env {
+		if !containerEnvNamePattern.MatchString(name) {
+			return ErrContainerEnvInvalid
+		}
+	}
+	if req.Name == "" {
+		req.Name = req.Slug
+	}
+	return nil
+}
+
+// authorizeContainer loads a definition the caller may manage. An unknown id,
+// and a definition on a server the caller does not manage on the workload
+// side, are both ErrContainerNotFound. System scope manages every definition,
+// including one whose server lost the workload role.
+func (s *Service) authorizeContainer(ctx context.Context, principal auth.Token, id string) (routing.WorkloadContainer, error) {
+	c, err := s.routes.WorkloadContainer(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.WorkloadContainer{}, ErrContainerNotFound
+	}
+	if err != nil {
+		return routing.WorkloadContainer{}, err
+	}
+	if isSystem(principal) {
+		return c, nil
+	}
+	if _, err := s.authorizeWorkloadServer(ctx, principal, c.ServerID); err != nil {
+		if errors.Is(err, ErrServerNotFound) {
+			return routing.WorkloadContainer{}, ErrContainerNotFound
+		}
+		return routing.WorkloadContainer{}, err
+	}
+	return c, nil
+}
+
+// containerSecretNames lists the names of the stored secrets, sorted.
+func (s *Service) containerSecretNames(ctx context.Context, id string) ([]string, error) {
+	secrets, err := s.routes.WorkloadContainerSecrets(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(secrets))
+	for _, sec := range secrets {
+		names = append(names, sec.Name)
+	}
+	return names, nil
+}
+
+// workloadContainerGatewayState is the gateway-side part of the effective
+// state precedence (spec 9): server_missing_role / docker_not_enabled,
+// agent_offline, agent_unsupported, docker_not_usable, else unknown (the
+// agent's own report refines it later). The reason is set for
+// docker_not_usable.
+func (s *Service) workloadContainerGatewayState(ctx context.Context, server routing.AIServer, values map[string]string, settingsOK bool) (state, reason string, err error) {
+	if !server.HasRole(routing.ServerRoleWorkload) {
+		return containerStateServerMissingRole, "", nil
+	}
+	kinds, err := s.routes.WorkloadKinds(ctx, server.ID)
+	if err != nil {
+		return "", "", err
+	}
+	if !slices.Contains(kinds, routing.WorkloadKind{Kind: routing.WorkloadKindDocker}) {
+		return containerStateDockerNotEnabled, "", nil
+	}
+	online := s.agentStatus(ctx, server, values, settingsOK) == "active"
+	known, has := true, false
+	if s.agentFeatures != nil {
+		known, has = s.agentFeatures.Known(server.ID), s.agentFeatures.Has(server.ID, AgentFeatureWorkloadDocker)
+	}
+	switch {
+	case !online || !known:
+		return containerStateAgentOffline, "", nil
+	case !has:
+		return containerStateAgentUnsupported, "", nil
+	}
+	caps := workloadKindCapsFor(s.workloadCapsOf(server.ID), routing.WorkloadKind{Kind: routing.WorkloadKindDocker})
+	switch {
+	case caps == nil || !caps.Allowed:
+		return containerStateDockerNotUsable, "not_allowed", nil
+	case !caps.Available:
+		reason = caps.Reason
+		if reason == "" {
+			reason = "unavailable"
+		}
+		return containerStateDockerNotUsable, reason, nil
+	}
+	return containerStateUnknown, "", nil
+}
+
+func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (WorkloadContainerDTO, error) {
+	names, err := s.containerSecretNames(ctx, c.ID)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	groups, err := s.routes.ResourceGroupsByContainer(ctx, c.ID)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	groupIDs := make([]string, 0, len(groups))
+	for _, g := range groups {
+		groupIDs = append(groupIDs, g.ID)
+	}
+	dto := WorkloadContainerDTO{
+		ID: c.ID, Slug: c.Slug, Name: c.Name, ServerID: c.ServerID, Image: c.Image,
+		Port: c.Port, HealthPath: c.HealthPath, Args: append([]string{}, c.Args...), Env: c.Env,
+		SecretNames: names, RegistryAuthSet: c.RegistryAuth != "", MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis,
+		Mode: c.Mode, AdminState: c.AdminState, IdleTimeoutSeconds: c.IdleTimeoutSeconds,
+		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
+		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
+	}
+	if dto.Env == nil {
+		dto.Env = map[string]string{}
+	}
+	if c.Port != nil {
+		dto.URLPath = "/containers/" + c.Slug + "/"
+	}
+	server, err := s.routes.AIServerByID(ctx, c.ServerID)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	dto.ServerName = server.Name
+	dto.State, dto.Reason, err = s.workloadContainerGatewayState(ctx, server, values, settingsOK)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	return dto, nil
+}
+
+// ListWorkloadContainers returns the definitions on servers the caller manages
+// on the workload side (system: every definition).
+func (s *Service) ListWorkloadContainers(ctx context.Context, principal auth.Token) ([]WorkloadContainerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return nil, err
+	}
+	var containers []routing.WorkloadContainer
+	if isSystem(principal) {
+		all, err := s.routes.WorkloadContainers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		containers = all
+	} else {
+		servers, err := s.workloadManagedServers(ctx, principal)
+		if err != nil {
+			return nil, err
+		}
+		for _, srv := range servers {
+			if !srv.HasRole(routing.ServerRoleWorkload) {
+				continue
+			}
+			list, err := s.routes.WorkloadContainersByServer(ctx, srv.ID)
+			if err != nil {
+				return nil, err
+			}
+			containers = append(containers, list...)
+		}
+	}
+	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	out := make([]WorkloadContainerDTO, 0, len(containers))
+	for _, c := range containers {
+		dto, err := s.workloadContainerDTO(ctx, c, values, settingsOK)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+// CreateWorkloadContainer stores a new definition on a server the caller
+// manages on the workload side.
+func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.Token, req WorkloadContainerRequest) (WorkloadContainerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, req.ServerID)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := validateContainerRequest(&req, true); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	sealed := ""
+	if req.RegistryAuth != nil {
+		if sealed, err = capture.SealSecret(s.cipher, s.settingsVolatile, *req.RegistryAuth); err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+	}
+	now := s.clock().UTC()
+	c := routing.WorkloadContainer{
+		ID: "ctr_" + compactRandomHex(16), Slug: req.Slug, Name: req.Name, ServerID: server.ID, Image: req.Image,
+		Port: req.Port, HealthPath: req.HealthPath, Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB,
+		CPUMillis: req.CPUMillis, Mode: req.Mode, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
+		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed,
+		CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.routes.CreateWorkloadContainer(ctx, c); err != nil {
+		if errors.Is(err, storeerr.ErrConflict) {
+			return WorkloadContainerDTO{}, ErrContainerSlugTaken
+		}
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return WorkloadContainerDTO{}, ErrServerNotFound
+		}
+		return WorkloadContainerDTO{}, err
+	}
+	return s.reloadContainerDTO(ctx, c.ID)
+}
+
+func (s *Service) reloadContainerDTO(ctx context.Context, id string) (WorkloadContainerDTO, error) {
+	c, err := s.routes.WorkloadContainer(ctx, id)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	return s.workloadContainerDTO(ctx, c, values, settingsOK)
+}
+
+// UpdateWorkloadContainer replaces a definition's editable fields. The slug,
+// the admin state, the secrets and (when RegistryAuth is nil) the registry
+// credential are kept. Moving to another server needs the right on both.
+func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.Token, id string, req WorkloadContainerRequest) (WorkloadContainerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	cur, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	server, err := s.authorizeWorkloadServer(ctx, principal, req.ServerID)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := validateContainerRequest(&req, false); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	secretNames, err := s.containerSecretNames(ctx, id)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	for _, name := range secretNames {
+		if _, clash := req.Env[name]; clash {
+			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
+		}
+	}
+	registry := cur.RegistryAuth
+	if req.RegistryAuth != nil {
+		if registry, err = capture.SealSecret(s.cipher, s.settingsVolatile, *req.RegistryAuth); err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+	}
+	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
+	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
+	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
+	cur.UpdatedAt = s.clock().UTC()
+	if err := s.routes.UpdateWorkloadContainer(ctx, cur); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return WorkloadContainerDTO{}, ErrContainerNotFound
+		}
+		return WorkloadContainerDTO{}, err
+	}
+	return s.reloadContainerDTO(ctx, id)
+}
+
+// DeleteWorkloadContainer removes a definition with its secrets and links.
+func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.Token, id string) error {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return err
+	}
+	if _, err := s.authorizeContainer(ctx, principal, id); err != nil {
+		return err
+	}
+	if err := s.routes.DeleteWorkloadContainer(ctx, id); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ErrContainerNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+// SetWorkloadContainerSecrets sets (insert or overwrite) and clears secret env
+// values by name. Values are sealed and never read back. A secret name may not
+// also be a plain env key of the container.
+func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal auth.Token, id string, set map[string]string, clearNames []string) (WorkloadContainerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	c, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	sealed := make(map[string]string, len(set))
+	for name, value := range set {
+		if !containerEnvNamePattern.MatchString(name) || value == "" {
+			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
+		}
+		if _, clash := c.Env[name]; clash {
+			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
+		}
+		enc, err := capture.SealSecret(s.cipher, s.settingsVolatile, value)
+		if err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+		sealed[name] = enc
+	}
+	if err := s.routes.ReplaceWorkloadContainerSecrets(ctx, id, sealed, clearNames); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return WorkloadContainerDTO{}, ErrContainerNotFound
+		}
+		return WorkloadContainerDTO{}, err
+	}
+	return s.reloadContainerDTO(ctx, id)
+}
+
+// SetWorkloadContainerAdminState applies start (force_running), stop
+// (force_stopped) or reset (back to the mode's default).
+func (s *Service) SetWorkloadContainerAdminState(ctx context.Context, principal auth.Token, id, action string) (WorkloadContainerDTO, error) {
+	if err := s.RequireWorkloadModule(ctx); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	var state string
+	switch action {
+	case "start":
+		state = routing.WorkloadAdminForceRunning
+	case "stop":
+		state = routing.WorkloadAdminForceStopped
+	case "reset":
+		state = ""
+	default:
+		return WorkloadContainerDTO{}, ErrContainerActionInvalid
+	}
+	c, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	c.AdminState = state
+	c.UpdatedAt = s.clock().UTC()
+	if err := s.routes.UpdateWorkloadContainer(ctx, c); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return WorkloadContainerDTO{}, ErrContainerNotFound
+		}
+		return WorkloadContainerDTO{}, err
+	}
+	return s.reloadContainerDTO(ctx, id)
+}
