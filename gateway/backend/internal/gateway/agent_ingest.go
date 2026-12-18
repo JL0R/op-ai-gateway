@@ -2488,9 +2488,13 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	} else {
 		s.AgentFeatures.Forget(serverID)
 	}
+	workloadCaps := workloadCapsOf(serverID, req.Workload)
 	if s.Portal != nil {
-		s.Portal.NoteWorkloadCaps(serverID, workloadCapsOf(serverID, req.Workload))
+		s.Portal.NoteWorkloadCaps(serverID, workloadCaps)
 	}
+	// The containers' CPU counters, read on the sample's own clock like the
+	// power telemetry their buckets are priced from (workload_energy.go).
+	s.noteWorkloadCPU(ctx, server, workloadCaps, sample.ReportedAt)
 	// The runtime-config document carries a replicable spec's instance
 	// settings only for an agent that declares runtime_instances
 	// (portal.Service.specAsPushed), and is held while the declaration is not

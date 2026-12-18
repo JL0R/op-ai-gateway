@@ -199,9 +199,10 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 // resource_group_containers round-trip every column field by field through
 // TestConformanceWorkloadContainerCRUD, ...SecretsReplace and
 // TestConformanceResourceGroupContainers on all three drivers; the container
-// fixture carries a distinct non-zero value in each optional column. The
-// energy table has no store methods yet (the energy task adds them), so no
-// reader exists to drop a column.
+// fixture carries a distinct non-zero value in each optional column.
+// workload_container_energy round-trips every column through
+// TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice and ...Daily,
+// whose buckets carry distinct non-zero names, seconds and energy.
 func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"workload_containers": {
@@ -218,17 +219,9 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"container_id", "created_at", "resource_group_id"},
 		},
 		"workload_container_energy": {
-			ignored: map[string]string{
-				"bucket_start":       "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"container_id":       "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"container_name":     "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"cpu_seconds":        "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"energy_marginal_wh": "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"energy_source":      "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"energy_wh":          "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"host_busy_seconds":  "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"server_id":          "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
-				"server_name":        "no reader yet; the energy store methods arrive with the energy task, which seeds every column",
+			seeded: []string{
+				"bucket_start", "container_id", "container_name", "cpu_seconds", "energy_marginal_wh", "energy_source",
+				"energy_wh", "host_busy_seconds", "server_id", "server_name",
 			},
 		},
 	}

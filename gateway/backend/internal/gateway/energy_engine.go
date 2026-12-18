@@ -375,8 +375,18 @@ func tier1CoverageOK(start, end time.Time, sorted []routing.TelemetrySample) boo
 // extended back to start, the last sample's power is extended forward to
 // end — the caller has already verified via tier1CoverageOK that those
 // extensions are within maxSampleGap). A degenerate (zero-width, after
-// clipping) step is dropped.
+// clipping) step is dropped. A step's watts are the sample's whole-server
+// power (serverPowerW) after PUE.
 func buildPowerSteps(start, end time.Time, sorted []routing.TelemetrySample, pue float64) []powerStep {
+	return buildPowerStepsWith(start, end, sorted, func(sample routing.TelemetrySample) float64 {
+		return serverPowerW(sample, pue)
+	})
+}
+
+// buildPowerStepsWith is buildPowerSteps with the per-sample power reading
+// supplied by the caller (a container bucket reads the CPU package watts
+// first, workloadPowerW).
+func buildPowerStepsWith(start, end time.Time, sorted []routing.TelemetrySample, power func(routing.TelemetrySample) float64) []powerStep {
 	n := len(sorted)
 	steps := make([]powerStep, 0, n)
 	for i := 0; i < n; i++ {
@@ -399,7 +409,7 @@ func buildPowerSteps(start, end time.Time, sorted []routing.TelemetrySample, pue
 		if !to.After(from) {
 			continue
 		}
-		steps = append(steps, powerStep{from: from, to: to, watts: serverPowerW(sorted[i], pue)})
+		steps = append(steps, powerStep{from: from, to: to, watts: power(sorted[i])})
 	}
 	return steps
 }

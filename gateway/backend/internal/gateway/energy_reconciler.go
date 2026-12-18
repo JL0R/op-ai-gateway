@@ -78,8 +78,11 @@ func (s *Server) StartEnergyReconciler(ctx context.Context, interval time.Durati
 // event: a lookup/store error on ONE event is Debug-logged and that event is
 // skipped (left unpriced, retried on the reconciler's next pass) -- it never
 // aborts the rest of the batch.
+//
+// Before the events, the same pass prices the per-minute container CPU
+// buckets (reconcileWorkloadEnergy), which need only the routing store.
 func (s *Server) reconcileEnergyOnce(ctx context.Context, now time.Time) {
-	if s.Usage == nil || s.Routes == nil {
+	if s.Routes == nil {
 		return
 	}
 	settle := s.energySettleDelay
@@ -89,6 +92,13 @@ func (s *Server) reconcileEnergyOnce(ctx context.Context, now time.Time) {
 	backfill := s.energyBackfillWindow
 	if backfill <= 0 {
 		backfill = defaultEnergyBackfillWindow
+	}
+	// The container buckets are priced first, with the same settle delay and
+	// backfill window (workload_energy.go), so their energy is known before
+	// the AI events on the same hosts are priced.
+	s.reconcileWorkloadEnergy(ctx, now, settle, backfill)
+	if s.Usage == nil {
+		return
 	}
 	notAfter := now.Add(-settle)
 	notBefore := now.Add(-backfill)
@@ -279,16 +289,8 @@ type hostEnergyInput struct {
 //     IdleWatts override wins, else the emergent per-server rolling-minimum
 //     from s.EnergyIdle.
 func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server routing.AIServer, sysDefaultPue float64) (hostEnergyInput, error) {
-	in := hostEnergyInput{
-		cfg: ServerEnergyConfig{
-			EstimatedWatts: server.EstimatedWatts,
-			Pue:            effectivePue(ServerEnergyConfig{Pue: server.Pue}, sysDefaultPue),
-		},
-		idleW: server.IdleWatts,
-	}
-	if in.idleW <= 0 {
-		in.idleW = s.EnergyIdle.Idle(server.ID)
-	}
+	var in hostEnergyInput
+	in.cfg, in.idleW = s.serverEnergyBasis(server, sysDefaultPue)
 
 	start := ev.CreatedAt.Add(-time.Duration(ev.LatencyMS) * time.Millisecond)
 	end := ev.CreatedAt
@@ -317,6 +319,22 @@ func (s *Server) hostEnergyInput(ctx context.Context, ev usage.Event, server rou
 		in.siblings = append(in.siblings, sib)
 	}
 	return in, nil
+}
+
+// serverEnergyBasis is server's energy configuration with the system PUE
+// default folded into Pue (engine contract 2 on hostEnergyInput), and its
+// effective idle draw: the operator's IdleWatts, else the emergent rolling
+// minimum from s.EnergyIdle (contract 3).
+func (s *Server) serverEnergyBasis(server routing.AIServer, sysDefaultPue float64) (ServerEnergyConfig, float64) {
+	cfg := ServerEnergyConfig{
+		EstimatedWatts: server.EstimatedWatts,
+		Pue:            effectivePue(ServerEnergyConfig{Pue: server.Pue}, sysDefaultPue),
+	}
+	idleW := server.IdleWatts
+	if idleW <= 0 {
+		idleW = s.EnergyIdle.Idle(server.ID)
+	}
+	return cfg, idleW
 }
 
 // clusterEnergyParts splits a cluster request's energy into per-host parts.

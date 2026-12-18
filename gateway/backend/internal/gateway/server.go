@@ -798,6 +798,13 @@ type Server struct {
 	// per-telemetry-ingest idle-tracker Observe hook does not read system_settings
 	// on every agent report.
 	energyPueDefault settingCache[float64]
+	// workloadCPU turns the agents' cumulative container CPU counters into
+	// per-minute bucket deltas (workload_energy.go); in memory only, and the
+	// zero value is ready, so a Server built directly needs nothing here.
+	workloadCPU workloadCPUAccumulator
+	// workloadEnergyCursor is where the next reconciler pass resumes walking
+	// the unpriced container buckets of the backfill window.
+	workloadEnergyCursor workloadEnergyCursor
 	// Limiter is the principal rate/quota/budget admission gate; see
 	// ServerDeps.Limiter. Nil-safe (Admit/Record on a nil *PrincipalLimiter
 	// always allow/no-op), so a bare &Server{} built without New still works.

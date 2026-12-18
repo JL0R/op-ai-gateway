@@ -119,6 +119,10 @@ type MemoryStore struct {
 	workloadContainers       map[string]WorkloadContainer
 	workloadContainerSecrets map[string]map[string]string
 	resourceGroupContainers  map[string]map[string]time.Time
+	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
+	// by container id and the bucket's UTC minute. No cascade: the history
+	// outlives the container and the server, like the table without an FK.
+	workloadEnergy map[workloadEnergyKey]WorkloadEnergyBucket
 	// mirrorSources, mirrorProfiles (+ their sources and prefill entries),
 	// storageMirror (+ served sources), mirrorIdentities, mirrorPrefillRuns
 	// (+ results and fills) and mirrorCacheDeletes mirror the storage-mirror
@@ -293,6 +297,7 @@ func NewMemoryStore() *MemoryStore {
 		workloadContainers:             map[string]WorkloadContainer{},
 		workloadContainerSecrets:       map[string]map[string]string{},
 		resourceGroupContainers:        map[string]map[string]time.Time{},
+		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},
 		storageMirror:                  map[string]StorageMirrorSettings{},
