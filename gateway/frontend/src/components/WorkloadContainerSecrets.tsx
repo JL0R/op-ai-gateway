@@ -10,14 +10,30 @@ import { Field } from './shared/Field';
 // returns a value): typing a value replaces it, `cleared` removes it on save.
 // A new row carries a name and a value the user typed.
 export type SecretRow = {
+  key: number;
   name: string;
   value: string;
   stored: boolean;
   cleared: boolean;
 };
 
+let rowKeySeq = 0;
+
+// A client-side identity for an editable row, its React key: a row has no
+// other stable identity while its name is typed, added or removed.
+export function nextRowKey(): number {
+  rowKeySeq += 1;
+  return rowKeySeq;
+}
+
 export function initialSecretRows(names: readonly string[]): SecretRow[] {
-  return names.map((name) => ({ name, value: '', stored: true, cleared: false }));
+  return names.map((name) => ({
+    key: nextRowKey(),
+    name,
+    value: '',
+    stored: true,
+    cleared: false,
+  }));
 }
 
 // The PUT /secrets body the rows imply: set maps every typed value to its
@@ -91,7 +107,7 @@ export function WorkloadContainerSecrets({
         if (row.stored) {
           return (
             <Box
-              key={`stored-${row.name}`}
+              key={row.key}
               data-testid={`workload-secret-${row.name}`}
               sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}
             >
@@ -131,7 +147,7 @@ export function WorkloadContainerSecrets({
         const n = newIndex++;
         return (
           <Box
-            key={`new-${index}`}
+            key={row.key}
             data-testid={`workload-secret-new-${n}`}
             sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}
           >
@@ -174,7 +190,10 @@ export function WorkloadContainerSecrets({
           size="small"
           startIcon={<AddIcon />}
           onClick={() =>
-            onChange([...rows, { name: '', value: '', stored: false, cleared: false }])
+            onChange([
+              ...rows,
+              { key: nextRowKey(), name: '', value: '', stored: false, cleared: false },
+            ])
           }
         >
           {t.workloadContainerSecretAdd}

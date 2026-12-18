@@ -34,6 +34,13 @@ const ReasonUpstreamUnreachable = "upstream_unreachable"
 // container response is dropped, so a container cannot forge the marker.
 const RouterErrorHeader = "X-OP-Router-Error"
 
+// The error codes the router answers for a container the gateway may relay
+// (the gateway keeps only its known codes).
+const (
+	codeContainerUnavailable = "container.unavailable"
+	codeContainerNotFound    = "container.not_found"
+)
+
 // forwardedHeaders are set by the gateway; ReverseProxy strips them from the
 // outbound request before Rewrite, so the router copies them back untouched.
 var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix"}
@@ -125,7 +132,7 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	id, rest, ok := splitPath(req.URL.EscapedPath())
 	if !ok {
-		writeCode(w, http.StatusNotFound, "container.not_found", "")
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 		return
 	}
 	path, ok := unescapePath(rest)
@@ -170,7 +177,7 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if errors.Is(r.Context().Err(), context.Canceled) {
 				return // the caller went away
 			}
-			writeCode(w, http.StatusServiceUnavailable, "container.unavailable", ReasonUpstreamUnreachable)
+			writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonUpstreamUnreachable)
 		},
 	}
 	if isUpgrade(req) && rt.track != nil {
@@ -196,15 +203,15 @@ func (rt *router) ensureError(w http.ResponseWriter, req *http.Request, err erro
 	var un ErrUnavailable
 	switch {
 	case errors.Is(err, ErrNotFound):
-		writeCode(w, http.StatusNotFound, "container.not_found", "")
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 	case errors.Is(err, ErrStartTimeout):
-		writeCode(w, http.StatusServiceUnavailable, "container.unavailable", ReasonStartTimeout)
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonStartTimeout)
 	case errors.As(err, &un):
-		writeCode(w, http.StatusServiceUnavailable, "container.unavailable", un.Reason)
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, un.Reason)
 	case req.Context().Err() != nil:
 		// The caller is gone; nothing to answer.
 	default:
-		writeCode(w, http.StatusServiceUnavailable, "container.unavailable", ReasonUpstreamUnreachable)
+		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonUpstreamUnreachable)
 	}
 }
 

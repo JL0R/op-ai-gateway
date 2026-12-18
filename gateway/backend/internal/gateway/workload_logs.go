@@ -115,35 +115,49 @@ func (s *Server) ingestWorkloadLog(serverID string, raw json.RawMessage) {
 	}
 	batch := RuntimeLogBatchDTO{SpecID: id, Scrollback: in.Scrollback, More: in.More, Entries: make([]RuntimeLogEntryDTO, 0, len(in.Entries))}
 	for _, e := range in.Entries {
-		entry := RuntimeLogEntryDTO{At: clampString(e.At, runtimeLogMaxAtLen), Stream: e.Stream}
-		switch e.Stream {
-		case workloadLogStreamStdout, workloadLogStreamStderr:
-			entry.Text = clampText(e.Text, workloadLogMaxTextBytes)
-		case workloadLogStreamEvent:
-			if !workloadLogEvents[e.Event] {
-				continue
-			}
-			entry.Event = e.Event
-			switch e.Event {
-			case "exited":
-				if e.ExitCode != nil {
-					entry.ExitCode, entry.exitCodeKnown = *e.ExitCode, true
-				}
-			case "dropped":
-				// The agent words the count ("N bytes dropped"); only the
-				// number is relayed, as a typed field.
-				if f := strings.Fields(e.Text); len(f) > 0 {
-					if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > 0 {
-						entry.DroppedBytes = n
-					}
-				}
-			}
-		default:
-			continue
+		if entry, ok := sanitizeWorkloadLogEntry(e); ok {
+			batch.Entries = append(batch.Entries, entry)
 		}
-		batch.Entries = append(batch.Entries, entry)
 	}
 	s.WorkloadLogs.publish(serverID, batch)
+}
+
+// sanitizeWorkloadLogEntry clamps one entry of a workload_log frame; ok is
+// false for an unknown stream or event, which is dropped.
+func sanitizeWorkloadLogEntry(e workloadLogEntryIn) (RuntimeLogEntryDTO, bool) {
+	entry := RuntimeLogEntryDTO{At: clampString(e.At, runtimeLogMaxAtLen), Stream: e.Stream}
+	switch e.Stream {
+	case workloadLogStreamStdout, workloadLogStreamStderr:
+		entry.Text = clampText(e.Text, workloadLogMaxTextBytes)
+	case workloadLogStreamEvent:
+		if !workloadLogEvents[e.Event] {
+			return entry, false
+		}
+		entry.Event = e.Event
+		switch e.Event {
+		case "exited":
+			if e.ExitCode != nil {
+				entry.ExitCode, entry.exitCodeKnown = *e.ExitCode, true
+			}
+		case "dropped":
+			entry.DroppedBytes = workloadLogDroppedBytes(e.Text)
+		}
+	default:
+		return entry, false
+	}
+	return entry, true
+}
+
+// workloadLogDroppedBytes reads the count of a "dropped" event: the agent
+// words it ("N bytes dropped"); only a positive number is relayed, as a typed
+// field (0 otherwise).
+func workloadLogDroppedBytes(text string) int64 {
+	if f := strings.Fields(text); len(f) > 0 {
+		if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // workloadBatchOf converts a fan-out batch to the portal shape.

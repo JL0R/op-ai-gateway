@@ -181,7 +181,7 @@ func (s *Server) reconcileEnergyEvent(ctx context.Context, ev usage.Event, now t
 		slog.Debug("energy reconcile: host input lookup failed", "event_id", ev.ID, "server_id", ev.Host, "err", err)
 		return
 	}
-	res := computeEnergy(ev, head.samples, head.siblings, head.cfg, head.idleW, head.containers, mappingCoeff, sysDefaultWhPerToken)
+	res := computeEnergy(ev, head, mappingCoeff, sysDefaultWhPerToken)
 
 	// A llama.cpp RPC cluster request lists the members its head held when
 	// it completed; each of their hosts adds its own part.

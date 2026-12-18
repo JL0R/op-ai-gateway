@@ -36,31 +36,40 @@ func sealCacheSecrets(doc Document, key []byte) (Document, error) {
 	out.Containers = make([]ContainerSpec, len(doc.Containers))
 	copy(out.Containers, doc.Containers)
 	for i := range out.Containers {
-		c := &out.Containers[i]
-		if len(c.Secrets) > 0 {
-			m := make(map[string]string, len(c.Secrets))
-			for k, v := range c.Secrets {
-				if v == "" {
-					m[k] = v
-					continue
-				}
-				s, err := cacheseal.Seal(key, secretAAD(c.ID, k), v)
-				if err != nil {
-					return Document{}, err
-				}
-				m[k] = s
-			}
-			c.Secrets = m
-		}
-		if c.RegistryAuth != "" {
-			s, err := cacheseal.Seal(key, registryAAD(c.ID), c.RegistryAuth)
-			if err != nil {
-				return Document{}, err
-			}
-			c.RegistryAuth = s
+		if err := sealContainerSecrets(&out.Containers[i], key); err != nil {
+			return Document{}, err
 		}
 	}
 	return out, nil
+}
+
+// sealContainerSecrets seals one container's secrets (an empty value stays
+// empty) and registry auth in place; c's Secrets map is replaced, never
+// mutated, so the input document's map stays as it was.
+func sealContainerSecrets(c *ContainerSpec, key []byte) error {
+	if len(c.Secrets) > 0 {
+		m := make(map[string]string, len(c.Secrets))
+		for k, v := range c.Secrets {
+			if v == "" {
+				m[k] = v
+				continue
+			}
+			s, err := cacheseal.Seal(key, secretAAD(c.ID, k), v)
+			if err != nil {
+				return err
+			}
+			m[k] = s
+		}
+		c.Secrets = m
+	}
+	if c.RegistryAuth != "" {
+		s, err := cacheseal.Seal(key, registryAAD(c.ID), c.RegistryAuth)
+		if err != nil {
+			return err
+		}
+		c.RegistryAuth = s
+	}
+	return nil
 }
 
 // openCacheSecrets reverses sealCacheSecrets on a document read from the

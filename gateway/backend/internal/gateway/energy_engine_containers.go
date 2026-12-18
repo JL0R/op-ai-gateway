@@ -59,7 +59,7 @@ func containerBucketPriced(b routing.WorkloadEnergyBucket) bool {
 // buckets: EnergyWh × 60 / pue, summed over the minute's containers. nil when
 // no bucket is priced.
 func containerWattsByMinute(buckets []routing.WorkloadEnergyBucket, pue float64) map[int64]float64 {
-	if !(pue > 0) || math.IsInf(pue, 0) {
+	if !positiveFinite(pue) {
 		pue = 1
 	}
 	var out map[int64]float64
@@ -104,36 +104,58 @@ func subtractContainerPower(samples []routing.TelemetrySample, buckets []routing
 	out := make([]routing.TelemetrySample, len(samples))
 	for i, smp := range samples {
 		out[i] = smp
-		w := watts[smp.ReportedAt.Truncate(time.Minute).Unix()]
-		if w == 0 {
-			continue
-		}
-		if smp.CPUPowerW != nil {
-			lowered := math.Max(0, sanitizeWatts(*smp.CPUPowerW)-w)
-			out[i].CPUPowerW = &lowered
-		}
-		if smp.SystemPowerW == nil {
-			continue
-		}
-		v := *smp.SystemPowerW
-		if !(v > 0) || math.IsInf(v, 0) {
-			continue // not a whole-server reading: the GPU+CPU sum is the basis
-		}
-		lowered := math.Max(0, v-w)
-		out[i].SystemPowerW = &lowered
-		if lowered == 0 {
-			zero := 0.0
-			out[i].CPUPowerW = &zero
-			if len(smp.GPUs) > 0 {
-				out[i].GPUs = make([]routing.GPUSample, len(smp.GPUs))
-				for j, g := range smp.GPUs {
-					g.PowerW = 0
-					out[i].GPUs[j] = g
-				}
-			}
+		if w := watts[smp.ReportedAt.Truncate(time.Minute).Unix()]; w != 0 {
+			out[i] = lowerSampleByContainers(smp, w)
 		}
 	}
 	return out
+}
+
+// lowerSampleByContainers is subtractContainerPower for one sample: a copy
+// with the containers' raw power w taken off its CPU and its whole-server
+// reading, zeroing the copy's CPU and GPU readings when the whole-server
+// reading is used up entirely.
+func lowerSampleByContainers(smp routing.TelemetrySample, w float64) routing.TelemetrySample {
+	out := smp
+	if smp.CPUPowerW != nil {
+		lowered := math.Max(0, sanitizeWatts(*smp.CPUPowerW)-w)
+		out.CPUPowerW = &lowered
+	}
+	if smp.SystemPowerW == nil {
+		return out
+	}
+	v := *smp.SystemPowerW
+	if !positiveFinite(v) {
+		return out // not a whole-server reading: the GPU+CPU sum is the basis
+	}
+	lowered := math.Max(0, v-w)
+	out.SystemPowerW = &lowered
+	if lowered == 0 {
+		zero := 0.0
+		out.CPUPowerW = &zero
+		out.GPUs = zeroedGPUs(smp.GPUs)
+	}
+	return out
+}
+
+// zeroedGPUs is a copy of gpus with every reading's power at 0 (nil stays
+// nil, empty stays empty).
+func zeroedGPUs(gpus []routing.GPUSample) []routing.GPUSample {
+	if len(gpus) == 0 {
+		return gpus
+	}
+	out := make([]routing.GPUSample, len(gpus))
+	for j, g := range gpus {
+		g.PowerW = 0
+		out[j] = g
+	}
+	return out
+}
+
+// positiveFinite reports whether v is a real reading above 0: false for NaN,
+// ±Inf, 0 and negatives.
+func positiveFinite(v float64) bool {
+	return v > 0 && !math.IsInf(v, 0)
 }
 
 // minuteOverlaps calls fn for every priced bucket overlapping the window
@@ -160,7 +182,7 @@ func minuteOverlaps(buckets []routing.WorkloadEnergyBucket, start, end time.Time
 // Without a priced bucket overlapping the window, or with no real window,
 // estimatedW is returned as it is (identity).
 func subtractContainerEstimate(estimatedW float64, buckets []routing.WorkloadEnergyBucket, start, end time.Time) float64 {
-	if !(estimatedW > 0) || math.IsInf(estimatedW, 0) || !end.After(start) {
+	if !positiveFinite(estimatedW) || !end.After(start) {
 		return estimatedW
 	}
 	shares := map[int64]float64{}
@@ -193,7 +215,7 @@ func subtractContainerEstimate(estimatedW float64, buckets []routing.WorkloadEne
 // clamped to its total). Floored at 0; without a priced bucket overlapping the
 // window, or with no real window, idleW is returned as it is (identity).
 func subtractContainerIdle(idleW float64, buckets []routing.WorkloadEnergyBucket, start, end time.Time) float64 {
-	if !(idleW > 0) || !end.After(start) {
+	if math.IsNaN(idleW) || idleW <= 0 || !end.After(start) {
 		return idleW
 	}
 	var wattSeconds float64

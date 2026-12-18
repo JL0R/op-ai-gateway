@@ -236,17 +236,27 @@ func (c *Client) call(ctx context.Context, timeout time.Duration, method, path s
 	return nil
 }
 
+// jsonRequest is one JSON API request of getJSON: limits marks a request
+// whose refusal may mean the daemon cannot enforce the limits (statusErr).
+type jsonRequest struct {
+	method string
+	path   string
+	query  url.Values
+	body   any
+	limits bool
+}
+
 // getJSON performs a request and decodes a capped JSON response into out.
-func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values, body any, out any, limits bool, success ...int) error {
+func (c *Client) getJSON(ctx context.Context, req jsonRequest, out any, success ...int) error {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
-	resp, err := c.do(ctx, method, path, q, nil, body)
+	resp, err := c.do(ctx, req.method, req.path, req.query, nil, req.body)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if !ok(resp, success...) {
-		return statusErr(resp, limits)
+		return statusErr(resp, req.limits)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody)).Decode(out); err != nil {
 		return fail(ReasonDaemonError)
@@ -259,17 +269,9 @@ func (c *Client) getJSON(ctx context.Context, method, path string, q url.Values,
 // X-Registry-Auth for this pull only. The progress stream is read to its end
 // and an error line fails the pull.
 func (c *Client) Pull(ctx context.Context, image, registryAuth string) error {
-	hdr := http.Header{}
-	if registryAuth != "" {
-		var a struct {
-			Username      string `json:"username"`
-			Password      string `json:"password"`
-			ServerAddress string `json:"serveraddress"`
-		}
-		if json.Unmarshal([]byte(registryAuth), &a) != nil || a.Username == "" {
-			return fail(ReasonImagePullFailed)
-		}
-		hdr.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString([]byte(registryAuth)))
+	hdr, err := registryAuthHeader(registryAuth)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
 	defer cancel()
@@ -284,7 +286,34 @@ func (c *Client) Pull(ctx context.Context, image, registryAuth string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fail(ReasonImagePullFailed)
 	}
-	sc := bufio.NewScanner(resp.Body)
+	return readPullProgress(ctx, resp.Body)
+}
+
+// registryAuthHeader is the X-Registry-Auth header of a pull: registryAuth
+// base64url-encoded, none for an empty one, image_pull_failed for one that is
+// not a JSON object with a username.
+func registryAuthHeader(registryAuth string) (http.Header, error) {
+	hdr := http.Header{}
+	if registryAuth == "" {
+		return hdr, nil
+	}
+	var a struct {
+		Username      string `json:"username"`
+		Password      string `json:"password"`
+		ServerAddress string `json:"serveraddress"`
+	}
+	if json.Unmarshal([]byte(registryAuth), &a) != nil || a.Username == "" {
+		return nil, fail(ReasonImagePullFailed)
+	}
+	hdr.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString([]byte(registryAuth)))
+	return hdr, nil
+}
+
+// readPullProgress reads a pull's progress stream to its end; an error line,
+// a line that is not JSON or a line over maxJSONBody fails the pull, and an
+// ended ctx is returned as it is.
+func readPullProgress(ctx context.Context, body io.Reader) error {
+	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64<<10), maxJSONBody)
 	for sc.Scan() {
 		var line struct {
@@ -316,7 +345,7 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 		ID string `json:"Id"`
 	}
 	body := map[string]any{"Name": name, "Driver": "bridge", "Labels": labels}
-	if err := c.getJSON(ctx, http.MethodPost, "/networks/create", nil, body, &out, false, http.StatusCreated); err != nil {
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodPost, path: "/networks/create", body: body}, &out, http.StatusCreated); err != nil {
 		return "", err
 	}
 	return out.ID, nil
@@ -326,6 +355,13 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 func (c *Client) RemoveNetwork(ctx context.Context, id string) error {
 	return c.call(ctx, apiTimeout, http.MethodDelete, "/networks/"+id, nil, false, http.StatusNoContent, http.StatusOK)
 }
+
+// containersPath is the Engine API's container collection.
+const containersPath = "/containers/"
+
+// containerPath is the Engine API path of container id, with suffix (empty
+// or "/<action>").
+func containerPath(id, suffix string) string { return containersPath + id + suffix }
 
 // Create creates a container. It refuses a config without memory and PIDs
 // limits (limits_unsupported) or whose NetworkMode is not an op-wl-<id>
@@ -344,7 +380,7 @@ func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (str
 		ID       string   `json:"Id"`
 		Warnings []string `json:"Warnings"`
 	}
-	if err := c.getJSON(ctx, http.MethodPost, "/containers/create", url.Values{"name": {name}}, cfg, &out, true, http.StatusCreated); err != nil {
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodPost, path: containersPath + "create", query: url.Values{"name": {name}}, body: cfg, limits: true}, &out, http.StatusCreated); err != nil {
 		return "", err
 	}
 	for _, w := range out.Warnings {
@@ -360,19 +396,19 @@ func (c *Client) Create(ctx context.Context, name string, cfg CreateConfig) (str
 
 // Start starts a container (already started is success).
 func (c *Client) Start(ctx context.Context, id string) error {
-	return c.call(ctx, apiTimeout, http.MethodPost, "/containers/"+id+"/start", nil, true, http.StatusNoContent, http.StatusNotModified)
+	return c.call(ctx, apiTimeout, http.MethodPost, containerPath(id, "/start"), nil, true, http.StatusNoContent, http.StatusNotModified)
 }
 
 // Stop stops a container, waiting up to grace before the daemon kills it.
 func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error {
 	q := url.Values{"t": {strconv.Itoa(int(grace.Seconds()))}}
-	return c.call(ctx, grace+stopSlack, http.MethodPost, "/containers/"+id+"/stop", q, false, http.StatusNoContent, http.StatusNotModified)
+	return c.call(ctx, grace+stopSlack, http.MethodPost, containerPath(id, "/stop"), q, false, http.StatusNoContent, http.StatusNotModified)
 }
 
 // Remove force-removes a container with its anonymous volumes.
 func (c *Client) Remove(ctx context.Context, id string) error {
 	q := url.Values{"force": {"true"}, "v": {"true"}}
-	return c.call(ctx, apiTimeout, http.MethodDelete, "/containers/"+id, q, false, http.StatusNoContent, http.StatusOK)
+	return c.call(ctx, apiTimeout, http.MethodDelete, containerPath(id, ""), q, false, http.StatusNoContent, http.StatusOK)
 }
 
 // Inspect returns the container's state, exit code, published host port and
@@ -397,7 +433,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (ContainerInfo, error) 
 			Ports map[string][]PortBinding `json:"Ports"`
 		} `json:"NetworkSettings"`
 	}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/json", nil, nil, &raw, false, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: containerPath(id, "/json")}, &raw, http.StatusOK); err != nil {
 		return ContainerInfo{}, err
 	}
 	info := ContainerInfo{
@@ -442,7 +478,7 @@ func (c *Client) ListLabelled(ctx context.Context, label string) ([]ContainerSum
 		State  string            `json:"State"`
 		Labels map[string]string `json:"Labels"`
 	}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/json", q, nil, &raw, false, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: containersPath + "json", query: q}, &raw, http.StatusOK); err != nil {
 		return nil, err
 	}
 	out := make([]ContainerSummary, 0, len(raw))
@@ -460,7 +496,7 @@ func (c *Client) Logs(ctx context.Context, id string, since time.Time) (io.ReadC
 	if !since.IsZero() {
 		q.Set("since", fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond()))
 	}
-	resp, err := c.do(ctx, http.MethodGet, "/containers/"+id+"/logs", q, nil, nil)
+	resp, err := c.do(ctx, http.MethodGet, containerPath(id, "/logs"), q, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +549,7 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 		} `json:"memory_stats"`
 	}
 	q := url.Values{"stream": {"false"}, "one-shot": {"true"}}
-	if err := c.getJSON(ctx, http.MethodGet, "/containers/"+id+"/stats", q, nil, &raw, false, http.StatusOK); err != nil {
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: containerPath(id, "/stats"), query: q}, &raw, http.StatusOK); err != nil {
 		return Stats{}, err
 	}
 	mem := raw.Mem.Usage

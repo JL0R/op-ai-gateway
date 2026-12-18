@@ -519,7 +519,7 @@ var portalResourceGroupErrRows = []errRow{
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 	// The workload-container link (PUT .../containers): an unknown container and one on
 	// a server the caller does not manage are the same 404; the module guard is a 409.
-	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
+	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 }
 
 func writePortalResourceGroupError(w http.ResponseWriter, err error, defaultCode string) {

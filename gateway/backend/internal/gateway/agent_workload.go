@@ -21,6 +21,13 @@ import (
 // envelope.
 const maxWorkloadDocumentBytes = int(maxAgentFrameBytes) - 64<<10
 
+// The static answer for every workload document read failure: the cause
+// (a store error, an oversized document) is logged, never sent.
+const (
+	codeWorkloadConfigReadFailed = "workload_config.read_failed"
+	msgWorkloadConfigReadFailed  = "could not derive workload document"
+)
+
 // handleAgentWorkloadConfig serves ONE agent its workload document -- the
 // desired state of the Docker containers of its own server, with the router
 // port and token. Like handleAgentTransfers the server comes only from the
@@ -40,14 +47,14 @@ func (s *Server) handleAgentWorkloadConfig(w http.ResponseWriter, r *http.Reques
 	}
 	serverID := principal.ServerID
 	if s.Portal == nil {
-		writeJSON(w, http.StatusInternalServerError, apierror.Response("workload_config.read_failed", "could not derive workload document", ""))
+		writeJSON(w, http.StatusInternalServerError, apierror.Response(codeWorkloadConfigReadFailed, msgWorkloadConfigReadFailed, ""))
 		return
 	}
 	dto, err := s.Portal.AgentWorkloadDocument(r.Context(), serverID)
 	if err != nil {
 		// Deliberately static: err.Error() could carry store internals.
 		slog.Error("agent workload document derivation failed", "server_id", serverID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, apierror.Response("workload_config.read_failed", "could not derive workload document", ""))
+		writeJSON(w, http.StatusInternalServerError, apierror.Response(codeWorkloadConfigReadFailed, msgWorkloadConfigReadFailed, ""))
 		return
 	}
 	// A document derived while the agent's declaration is unknown is held: 503,
@@ -61,7 +68,7 @@ func (s *Server) handleAgentWorkloadConfig(w http.ResponseWriter, r *http.Reques
 	if err == nil && len(raw) > maxWorkloadDocumentBytes {
 		slog.Warn("agent workload document too large to serve; the agent keeps its last one",
 			"server_id", serverID, "bytes", len(raw), "max_bytes", maxWorkloadDocumentBytes)
-		writeJSON(w, http.StatusInternalServerError, apierror.Response("workload_config.read_failed", "could not derive workload document", ""))
+		writeJSON(w, http.StatusInternalServerError, apierror.Response(codeWorkloadConfigReadFailed, msgWorkloadConfigReadFailed, ""))
 		return
 	}
 	w.Header().Set("ETag", `"`+dto.ETag+`"`)

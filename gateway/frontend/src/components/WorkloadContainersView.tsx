@@ -59,6 +59,13 @@ export function shortImageDigest(image: string): string {
   return m ? m[1] : image;
 }
 
+// url without its trailing slashes ('https://gw.example/' -> 'https://gw.example').
+export function trimTrailingSlashes(url: string): string {
+  let end = url.length;
+  while (end > 0 && url[end - 1] === '/') end--;
+  return url.slice(0, end);
+}
+
 function stateBadge(state: WorkloadContainerState): BadgeStatus {
   switch (state) {
     case 'running':
@@ -142,7 +149,7 @@ export function WorkloadContainersView({
     let live = true;
     api.connectBinaries().then(
       (m) => {
-        if (live && m.gateway_url) setGatewayBase(m.gateway_url.replace(/\/+$/, ''));
+        if (live && m.gateway_url) setGatewayBase(trimTrailingSlashes(m.gateway_url));
       },
       () => {
         // Keep the page origin.

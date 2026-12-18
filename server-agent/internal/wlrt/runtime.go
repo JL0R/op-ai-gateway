@@ -497,17 +497,7 @@ func (r *Runtime) apply(doc Document) {
 			c = &ctr{id: s.ID, state: StateStopped, since: now}
 			r.ctrs[s.ID] = c
 		} else if c.spec.SpecHash != s.SpecHash {
-			// A new spec: a fresh failure streak (an old backoff no longer
-			// applies), and a container that is up or coming up under the
-			// old one restarts.
-			c.failures = 0
-			r.cancel(&c.backoffT)
-			switch c.state {
-			case StateBackoff, StateStartFailed, StateCrashed:
-				r.setState(c, StateStopped, "")
-			case StatePulling, StateStarting, StateRunning:
-				c.restart = !c.admitWait
-			}
+			r.respec(c)
 		}
 		c.removed = false
 		c.spec = s
@@ -528,6 +518,20 @@ func (r *Runtime) apply(doc Document) {
 		r.beginAdoption()
 	}
 	r.reconcileAll()
+}
+
+// respec prepares c for a new spec: a fresh failure streak (an old backoff
+// no longer applies), and a container that is up or coming up under the old
+// one restarts.
+func (r *Runtime) respec(c *ctr) {
+	c.failures = 0
+	r.cancel(&c.backoffT)
+	switch c.state {
+	case StateBackoff, StateStartFailed, StateCrashed:
+		r.setState(c, StateStopped, "")
+	case StatePulling, StateStarting, StateRunning:
+		c.restart = !c.admitWait
+	}
 }
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }

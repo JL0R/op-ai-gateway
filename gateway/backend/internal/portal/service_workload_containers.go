@@ -134,6 +134,30 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	req.Name = strings.TrimSpace(req.Name)
 	req.Image = strings.TrimSpace(req.Image)
 	req.HealthPath = strings.TrimSpace(req.HealthPath)
+	if err := validateContainerRun(req, checkSlug); err != nil {
+		return err
+	}
+	if err := validateContainerLimits(req); err != nil {
+		return err
+	}
+	if req.IdleTimeoutSeconds == 0 {
+		req.IdleTimeoutSeconds = defaultContainerIdleSeconds
+	}
+	if req.StartupTimeoutSeconds == 0 {
+		req.StartupTimeoutSeconds = defaultContainerStartupSecond
+	}
+	if err := validateContainerEnvArgs(req); err != nil {
+		return err
+	}
+	if req.Name == "" {
+		req.Name = req.Slug
+	}
+	return nil
+}
+
+// validateContainerRun checks what the container runs and how it is reached:
+// the slug (when checkSlug is set), the pinned image, the mode and the port.
+func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 	if checkSlug && !containerSlugPattern.MatchString(req.Slug) {
 		return ErrContainerSlugInvalid
 	}
@@ -151,6 +175,12 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	if req.Mode == routing.WorkloadModeOnDemand && req.Port == nil {
 		return ErrContainerPortRequiredForOnDemand
 	}
+	return nil
+}
+
+// validateContainerLimits checks the resource limits, the health path, the
+// registry credential and the timeouts.
+func validateContainerLimits(req *WorkloadContainerRequest) error {
 	if req.MemoryMB < minContainerMemoryMB {
 		return ErrContainerMemoryRequired
 	}
@@ -169,12 +199,12 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	if req.IdleTimeoutSeconds < 0 || req.StartupTimeoutSeconds < 0 || req.StartupTimeoutSeconds > maxContainerStartupSeconds {
 		return ErrContainerTimeoutInvalid
 	}
-	if req.IdleTimeoutSeconds == 0 {
-		req.IdleTimeoutSeconds = defaultContainerIdleSeconds
-	}
-	if req.StartupTimeoutSeconds == 0 {
-		req.StartupTimeoutSeconds = defaultContainerStartupSecond
-	}
+	return nil
+}
+
+// validateContainerEnvArgs checks the plain env names and value sizes and the
+// total size of the arguments.
+func validateContainerEnvArgs(req *WorkloadContainerRequest) error {
 	for name, value := range req.Env {
 		if !containerEnvNamePattern.MatchString(name) {
 			return ErrContainerEnvInvalid
@@ -189,9 +219,6 @@ func validateContainerRequest(req *WorkloadContainerRequest, checkSlug bool) err
 	}
 	if argBytes > maxContainerArgsBytes {
 		return ErrContainerDocumentTooLarge
-	}
-	if req.Name == "" {
-		req.Name = req.Slug
 	}
 	return nil
 }
@@ -309,13 +336,9 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	groups, err := s.routes.ResourceGroupsByContainer(ctx, c.ID)
+	groupIDs, err := s.containerResourceGroupIDs(ctx, c.ID)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
-	}
-	groupIDs := make([]string, 0, len(groups))
-	for _, g := range groups {
-		groupIDs = append(groupIDs, g.ID)
 	}
 	dto := WorkloadContainerDTO{
 		ID: c.ID, Slug: c.Slug, Name: c.Name, ServerID: c.ServerID, Image: c.Image,
@@ -341,18 +364,37 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		return WorkloadContainerDTO{}, err
 	}
 	if dto.State == containerStateUnknown {
-		var status *WorkloadContainerStatus
-		if caps := s.workloadCapsOf(server.ID); caps != nil {
-			for i := range caps.Containers {
-				if caps.Containers[i].ID == c.ID {
-					status = &caps.Containers[i]
-					break
-				}
-			}
-		}
-		applyContainerStatus(&dto, status)
+		applyContainerStatus(&dto, reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID))
 	}
 	return dto, nil
+}
+
+// containerResourceGroupIDs lists the ids of the resource groups linked to a
+// container.
+func (s *Service) containerResourceGroupIDs(ctx context.Context, id string) ([]string, error) {
+	groups, err := s.routes.ResourceGroupsByContainer(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	groupIDs := make([]string, 0, len(groups))
+	for _, g := range groups {
+		groupIDs = append(groupIDs, g.ID)
+	}
+	return groupIDs, nil
+}
+
+// reportedContainerStatus is the agent's last report on a container, nil
+// when the agent has not reported it (or no sample is known).
+func reportedContainerStatus(caps *WorkloadCaps, id string) *WorkloadContainerStatus {
+	if caps == nil {
+		return nil
+	}
+	for i := range caps.Containers {
+		if caps.Containers[i].ID == id {
+			return &caps.Containers[i]
+		}
+	}
+	return nil
 }
 
 // ListWorkloadContainers returns the definitions on servers the caller manages
@@ -361,28 +403,9 @@ func (s *Service) ListWorkloadContainers(ctx context.Context, principal auth.Tok
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return nil, err
 	}
-	var containers []routing.WorkloadContainer
-	if isSystem(principal) {
-		all, err := s.routes.WorkloadContainers(ctx)
-		if err != nil {
-			return nil, err
-		}
-		containers = all
-	} else {
-		servers, err := s.workloadManagedServers(ctx, principal)
-		if err != nil {
-			return nil, err
-		}
-		for _, srv := range servers {
-			if !srv.HasRole(routing.ServerRoleWorkload) {
-				continue
-			}
-			list, err := s.routes.WorkloadContainersByServer(ctx, srv.ID)
-			if err != nil {
-				return nil, err
-			}
-			containers = append(containers, list...)
-		}
+	containers, err := s.managedWorkloadContainers(ctx, principal)
+	if err != nil {
+		return nil, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]WorkloadContainerDTO, 0, len(containers))
@@ -394,6 +417,30 @@ func (s *Service) ListWorkloadContainers(ctx context.Context, principal auth.Tok
 		out = append(out, dto)
 	}
 	return out, nil
+}
+
+// managedWorkloadContainers is every definition for system scope, else the
+// definitions on the workload servers the caller manages.
+func (s *Service) managedWorkloadContainers(ctx context.Context, principal auth.Token) ([]routing.WorkloadContainer, error) {
+	if isSystem(principal) {
+		return s.routes.WorkloadContainers(ctx)
+	}
+	servers, err := s.workloadManagedServers(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	var containers []routing.WorkloadContainer
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleWorkload) {
+			continue
+		}
+		list, err := s.routes.WorkloadContainersByServer(ctx, srv.ID)
+		if err != nil {
+			return nil, err
+		}
+		containers = append(containers, list...)
+	}
+	return containers, nil
 }
 
 // CreateWorkloadContainer stores a new definition on a server the caller
@@ -409,11 +456,9 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := validateContainerRequest(&req, true); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	sealed := ""
-	if req.RegistryAuth != nil {
-		if sealed, err = capture.SealSecret(s.cipher, s.settingsVolatile, *req.RegistryAuth); err != nil {
-			return WorkloadContainerDTO{}, err
-		}
+	sealed, err := s.sealRegistryAuth("", req.RegistryAuth)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
 	}
 	now := s.clock().UTC()
 	c := routing.WorkloadContainer{
@@ -467,20 +512,12 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := validateContainerRequest(&req, false); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	secretNames, err := s.containerSecretNames(ctx, id)
-	if err != nil {
+	if err := s.checkEnvSecretClash(ctx, id, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	for _, name := range secretNames {
-		if _, clash := req.Env[name]; clash {
-			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
-		}
-	}
-	registry := cur.RegistryAuth
-	if req.RegistryAuth != nil {
-		if registry, err = capture.SealSecret(s.cipher, s.settingsVolatile, *req.RegistryAuth); err != nil {
-			return WorkloadContainerDTO{}, err
-		}
+	registry, err := s.sealRegistryAuth(cur.RegistryAuth, req.RegistryAuth)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
 	}
 	previousServer := cur.ServerID
 	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
@@ -501,6 +538,30 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 		s.workloadDocumentChanged(previousServer)
 	}
 	return s.reloadContainerDTO(ctx, id)
+}
+
+// sealRegistryAuth is the stored registry credential after a request: cur
+// when the request leaves it (nil), else the request's value sealed.
+func (s *Service) sealRegistryAuth(cur string, req *string) (string, error) {
+	if req == nil {
+		return cur, nil
+	}
+	return capture.SealSecret(s.cipher, s.settingsVolatile, *req)
+}
+
+// checkEnvSecretClash refuses plain env keys that are also a stored secret
+// name of the container (ErrContainerEnvInvalid).
+func (s *Service) checkEnvSecretClash(ctx context.Context, id string, env map[string]string) error {
+	secretNames, err := s.containerSecretNames(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, name := range secretNames {
+		if _, clash := env[name]; clash {
+			return ErrContainerEnvInvalid
+		}
+	}
+	return nil
 }
 
 // DeleteWorkloadContainer removes a definition with its secrets and links.
@@ -536,37 +597,17 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	sealed := make(map[string]string, len(set))
-	for name, value := range set {
-		if !containerEnvNamePattern.MatchString(name) || value == "" {
-			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
-		}
-		if _, clash := c.Env[name]; clash {
-			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
-		}
-		if len(value) > maxContainerSecretValueBytes {
-			return WorkloadContainerDTO{}, ErrContainerDocumentTooLarge
-		}
+	if err := validateContainerSecrets(set, c.Env); err != nil {
+		return WorkloadContainerDTO{}, err
 	}
 	if len(set) > 0 {
-		next, err := s.budgetSecrets(ctx, id)
-		if err != nil {
-			return WorkloadContainerDTO{}, err
-		}
-		for _, name := range clearNames {
-			delete(next, name)
-		}
-		maps.Copy(next, set)
-		if err := s.checkWorkloadDocumentBudget(ctx, c.ServerID, c, next); err != nil {
+		if err := s.checkSecretsBudget(ctx, c, set, clearNames); err != nil {
 			return WorkloadContainerDTO{}, err
 		}
 	}
-	for name, value := range set {
-		enc, err := capture.SealSecret(s.cipher, s.settingsVolatile, value)
-		if err != nil {
-			return WorkloadContainerDTO{}, err
-		}
-		sealed[name] = enc
+	sealed, err := s.sealContainerSecrets(set)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
 	}
 	if err := s.routes.ReplaceWorkloadContainerSecrets(ctx, id, sealed, clearNames); err != nil {
 		if errors.Is(err, storeerr.ErrNotFound) {
@@ -576,6 +617,52 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 	}
 	s.workloadDocumentChanged(c.ServerID)
 	return s.reloadContainerDTO(ctx, id)
+}
+
+// validateContainerSecrets checks the secrets to set: a valid env name, a
+// non-empty value not over maxContainerSecretValueBytes, and no clash with a
+// plain env key of the container.
+func validateContainerSecrets(set, env map[string]string) error {
+	for name, value := range set {
+		if !containerEnvNamePattern.MatchString(name) || value == "" {
+			return ErrContainerEnvInvalid
+		}
+		if _, clash := env[name]; clash {
+			return ErrContainerEnvInvalid
+		}
+		if len(value) > maxContainerSecretValueBytes {
+			return ErrContainerDocumentTooLarge
+		}
+	}
+	return nil
+}
+
+// checkSecretsBudget checks the server's document budget with the
+// container's secrets as they would be after clearing clearNames and setting
+// set.
+func (s *Service) checkSecretsBudget(ctx context.Context, c routing.WorkloadContainer, set map[string]string, clearNames []string) error {
+	next, err := s.budgetSecrets(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	for _, name := range clearNames {
+		delete(next, name)
+	}
+	maps.Copy(next, set)
+	return s.checkWorkloadDocumentBudget(ctx, c.ServerID, c, next)
+}
+
+// sealContainerSecrets seals every value of set.
+func (s *Service) sealContainerSecrets(set map[string]string) (map[string]string, error) {
+	sealed := make(map[string]string, len(set))
+	for name, value := range set {
+		enc, err := capture.SealSecret(s.cipher, s.settingsVolatile, value)
+		if err != nil {
+			return nil, err
+		}
+		sealed[name] = enc
+	}
+	return sealed, nil
 }
 
 // SetWorkloadContainerAdminState applies start (force_running), stop

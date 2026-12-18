@@ -49,15 +49,9 @@ func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string) ado
 	res := adoptResult{adopted: map[string]adopted{}}
 	var stale []docker.ContainerSummary
 	for _, s := range list {
-		id, hash := s.Labels["op.workload.container"], s.Labels["op.workload.spec"]
-		if _, dup := res.adopted[id]; id != "" && hash != "" && want[id] == hash && !dup {
-			info, err := d.Inspect(ctx, s.ID)
-			if err == nil && info.Running {
-				res.adopted[id] = adopted{hash: hash, image: s.Image, info: info}
-				continue
-			}
+		if !res.tryAdopt(ctx, d, want, s) {
+			stale = append(stale, s)
 		}
-		stale = append(stale, s)
 	}
 	for _, s := range stale {
 		// A force remove, no graceful stop: a stale container belongs to no
@@ -72,6 +66,21 @@ func adoptPipeline(ctx context.Context, d dockerAPI, want map[string]string) ado
 		}
 	}
 	return res
+}
+
+// tryAdopt adopts s when it is the first running container for a wanted id
+// with the wanted spec hash; false leaves it stale.
+func (res *adoptResult) tryAdopt(ctx context.Context, d dockerAPI, want map[string]string, s docker.ContainerSummary) bool {
+	id, hash := s.Labels["op.workload.container"], s.Labels["op.workload.spec"]
+	if _, dup := res.adopted[id]; id == "" || hash == "" || want[id] != hash || dup {
+		return false
+	}
+	info, err := d.Inspect(ctx, s.ID)
+	if err != nil || !info.Running {
+		return false
+	}
+	res.adopted[id] = adopted{hash: hash, image: s.Image, info: info}
+	return true
 }
 
 func (r *Runtime) adoptDone(res adoptResult) {

@@ -257,13 +257,14 @@ func siblingWindow(ev usage.Event) (time.Time, time.Time) {
 // mapping's own Wh/output-token coefficient (<=0 = unset, falls back to
 // sysDefaultWhPerToken).
 func ComputeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
-	return computeEnergy(ev, samples, siblings, cfg, idleW, nil, mappingCoeff, sysDefaultWhPerToken)
+	return computeEnergy(ev, hostEnergyInput{cfg: cfg, idleW: idleW, samples: samples, siblings: siblings}, mappingCoeff, sysDefaultWhPerToken)
 }
 
-// computeEnergy is ComputeEnergy with the host's containers left out (adj,
-// nil for a host without priced container buckets: ComputeEnergy itself).
-func computeEnergy(ev usage.Event, samples []routing.TelemetrySample, siblings []usage.Event, cfg ServerEnergyConfig, idleW float64, adj *containerAdjustment, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
-	if res, ok := energyTiers12(ev, samples, siblings, cfg, idleW, adj); ok {
+// computeEnergy is ComputeEnergy on one host's inputs, with the host's
+// containers left out (in.containers, nil for a host without priced
+// container buckets: ComputeEnergy itself).
+func computeEnergy(ev usage.Event, in hostEnergyInput, mappingCoeff, sysDefaultWhPerToken float64) EnergyResult {
+	if res, ok := energyTiers12(ev, in.samples, in.siblings, in.cfg, in.idleW, in.containers); ok {
 		return res
 	}
 	return modeledEnergy(ev, mappingCoeff, sysDefaultWhPerToken)

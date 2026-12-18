@@ -19,6 +19,7 @@ import {
   duplicateNames,
   duplicateSecretNames,
   initialSecretRows,
+  nextRowKey,
   rowActionLabel,
   secretChanges,
   type SecretRow,
@@ -32,7 +33,7 @@ export type WorkloadContainerEditorApi = Pick<
   | 'setWorkloadContainerSecrets'
 >;
 
-type EnvRow = { name: string; value: string };
+type EnvRow = { key: number; name: string; value: string };
 
 // The create defaults; the backend fills 0 timeouts with the same values.
 const DEFAULT_MEMORY_MB = 512;
@@ -91,7 +92,11 @@ export function WorkloadContainerEditor({
   const [healthPath, setHealthPath] = useState(container?.health_path ?? '');
   const [args, setArgs] = useState((container?.args ?? []).join('\n'));
   const [env, setEnv] = useState<EnvRow[]>(() =>
-    Object.entries(container?.env ?? {}).map(([k, v]) => ({ name: k, value: v })),
+    Object.entries(container?.env ?? {}).map(([k, v]) => ({
+      key: nextRowKey(),
+      name: k,
+      value: v,
+    })),
   );
   const [secrets, setSecrets] = useState<SecretRow[]>(() =>
     initialSecretRows(container?.secret_names ?? []),
@@ -291,8 +296,7 @@ export function WorkloadContainerEditor({
         <Typography variant="subtitle2">{t.workloadContainerEnvLabel}</Typography>
         {env.map((row, index) => (
           <Box
-            // Rows have no identity besides their position.
-            key={index}
+            key={row.key}
             data-testid={`workload-env-${index}`}
             sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}
           >
@@ -333,7 +337,7 @@ export function WorkloadContainerEditor({
             type="button"
             size="small"
             startIcon={<AddIcon />}
-            onClick={() => setEnv((rows) => [...rows, { name: '', value: '' }])}
+            onClick={() => setEnv((rows) => [...rows, { key: nextRowKey(), name: '', value: '' }])}
           >
             {t.workloadContainerEnvAdd}
           </Button>

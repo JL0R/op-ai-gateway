@@ -38,7 +38,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
 	{err: portal.ErrContainerDocumentTooLarge, status: http.StatusBadRequest, code: "container.document_too_large", msg: "a value is too large (a secret at most 64 KiB, an environment value 32 KiB, all arguments together 32 KiB, the registry credential 16 KiB) or the server's workload document would exceed 768 KiB"},
 	{err: portal.ErrContainerDaysInvalid, status: http.StatusBadRequest, code: "container.days_invalid", msg: "days must be a whole number between 1 and 90"},
-	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
+	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 }
 
@@ -113,55 +113,73 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 	}
 	switch parts[1] {
 	case "secrets":
-		if !requireMethod(w, r, http.MethodPut) {
-			return
-		}
-		var body struct {
-			Set   map[string]string `json:"set"`
-			Clear []string          `json:"clear"`
-		}
-		if !decodeWorkloadContainerBody(w, r, &body) {
-			return
-		}
-		dto, err := s.Portal.SetWorkloadContainerSecrets(r.Context(), token, id, body.Set, body.Clear)
-		if err != nil {
-			writeWorkloadContainerError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleWorkloadContainerSecrets(w, r, token, id)
 	case "resource-groups":
-		if !requireMethod(w, r, http.MethodPut) {
-			return
-		}
-		var body struct {
-			ResourceGroupIDs []string `json:"resource_group_ids"`
-		}
-		if !decodeWorkloadContainerBody(w, r, &body) {
-			return
-		}
-		dto, err := s.Portal.SetWorkloadContainerResourceGroups(r.Context(), token, id, body.ResourceGroupIDs)
-		if err != nil {
-			writeWorkloadContainerError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleWorkloadContainerResourceGroups(w, r, token, id)
 	case "logs":
 		s.handleWorkloadContainerLogs(w, r, token, id)
 	case "energy":
 		s.handleWorkloadContainerEnergy(w, r, token, id)
 	case "start", "stop", "reset":
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		dto, err := s.Portal.SetWorkloadContainerAdminState(r.Context(), token, id, parts[1])
-		if err != nil {
-			writeWorkloadContainerError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, dto)
+		s.handleWorkloadContainerAdminState(w, r, token, id, parts[1])
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleWorkloadContainerSecrets backs PUT
+// /api/portal/workload-containers/{id}/secrets: {set, clear}.
+func (s *Server) handleWorkloadContainerSecrets(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		Set   map[string]string `json:"set"`
+		Clear []string          `json:"clear"`
+	}
+	if !decodeWorkloadContainerBody(w, r, &body) {
+		return
+	}
+	dto, err := s.Portal.SetWorkloadContainerSecrets(r.Context(), token, id, body.Set, body.Clear)
+	if err != nil {
+		writeWorkloadContainerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleWorkloadContainerResourceGroups backs PUT
+// /api/portal/workload-containers/{id}/resource-groups: {resource_group_ids}.
+func (s *Server) handleWorkloadContainerResourceGroups(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var body struct {
+		ResourceGroupIDs []string `json:"resource_group_ids"`
+	}
+	if !decodeWorkloadContainerBody(w, r, &body) {
+		return
+	}
+	dto, err := s.Portal.SetWorkloadContainerResourceGroups(r.Context(), token, id, body.ResourceGroupIDs)
+	if err != nil {
+		writeWorkloadContainerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleWorkloadContainerAdminState backs POST
+// /api/portal/workload-containers/{id}/start|stop|reset.
+func (s *Server) handleWorkloadContainerAdminState(w http.ResponseWriter, r *http.Request, token auth.Token, id, action string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	dto, err := s.Portal.SetWorkloadContainerAdminState(r.Context(), token, id, action)
+	if err != nil {
+		writeWorkloadContainerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
 }
 
 // handleWorkloadContainerEnergy backs GET

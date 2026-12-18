@@ -177,26 +177,11 @@ func (r *Runtime) reconcile(c *ctr) {
 	}
 	b := r.block(c)
 	if c.dockerID != "" {
-		switch {
-		case c.removed:
-			r.beginStop(c, stopWhy{})
-		case b != nil:
-			r.beginStop(c, stopWhy{reason: b.reason})
-		case c.runningHash != c.spec.SpecHash:
-			r.beginStop(c, stopWhy{})
-		}
+		r.reconcileRunning(c, b)
 		return
 	}
 	if c.leftover && (c.removed || b != nil) {
-		// A failed cleanup left something behind and nothing will start
-		// (whose pipeline would sweep it): retry the sweep on its timer.
-		if c.sweepT == nil {
-			reason := ""
-			if b != nil {
-				reason = b.reason
-			}
-			r.beginStop(c, stopWhy{reason: reason})
-		}
+		r.retryLeftoverSweep(c, b)
 		return
 	}
 	if c.removed {
@@ -204,11 +189,7 @@ func (r *Runtime) reconcile(c *ctr) {
 		return
 	}
 	if b != nil {
-		r.cancel(&c.backoffT)
-		r.cancel(&c.startupT)
-		c.admitWait, c.restart = false, false
-		r.setState(c, b.state, b.reason)
-		r.failWaiters(c, ErrUnavailable{Reason: b.unavailable})
+		r.holdBlocked(c, b)
 		return
 	}
 	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
@@ -223,6 +204,50 @@ func (r *Runtime) reconcile(c *ctr) {
 	if c.backoffT != nil {
 		return // the backoff (or start_failed retry) timer decides
 	}
+	r.admitIfWanted(c)
+}
+
+// reconcileRunning is reconcile for a c with a Docker container: it stops
+// one that was removed, is blocked (b) or runs an outdated spec.
+func (r *Runtime) reconcileRunning(c *ctr, b *blocked) {
+	switch {
+	case c.removed:
+		r.beginStop(c, stopWhy{})
+	case b != nil:
+		r.beginStop(c, stopWhy{reason: b.reason})
+	case c.runningHash != c.spec.SpecHash:
+		r.beginStop(c, stopWhy{})
+	}
+}
+
+// retryLeftoverSweep is reconcile for a c whose failed cleanup left
+// something behind while nothing will start (whose pipeline would sweep it):
+// it retries the sweep on its timer.
+func (r *Runtime) retryLeftoverSweep(c *ctr, b *blocked) {
+	if c.sweepT != nil {
+		return
+	}
+	reason := ""
+	if b != nil {
+		reason = b.reason
+	}
+	r.beginStop(c, stopWhy{reason: reason})
+}
+
+// holdBlocked is reconcile for a blocked c without a Docker container: no
+// timer, no pending admission, its blocked state, and every waiter failed.
+func (r *Runtime) holdBlocked(c *ctr, b *blocked) {
+	r.cancel(&c.backoffT)
+	r.cancel(&c.startupT)
+	c.admitWait, c.restart = false, false
+	r.setState(c, b.state, b.reason)
+	r.failWaiters(c, ErrUnavailable{Reason: b.unavailable})
+}
+
+// admitIfWanted is the last step of reconcile: a c that is protected, has
+// waiters or a pending restart is admitted once the adoption is done; any
+// other c drops a pending admission.
+func (r *Runtime) admitIfWanted(c *ctr) {
 	if !(c.protected() || len(c.waiters) > 0 || c.restart) {
 		if c.admitWait {
 			c.admitWait = false
@@ -273,7 +298,7 @@ func (r *Runtime) beginStart(c *ctr) {
 		})
 	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := startPipeline(ctx, d, id, network, spec.Image, spec.RegistryAuth, cfg, progress)
+		res := startPipeline(ctx, d, startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, cfg: cfg, progress: progress})
 		return func() { r.startDone(c, gen, res) }
 	})
 }
@@ -284,9 +309,20 @@ type startResult struct {
 	err      error
 }
 
+// startJob is what startPipeline needs, captured on the owner: the
+// container id, its network, the image with its registry auth, the create
+// config, and progress (posts the pulling state back to the owner).
+type startJob struct {
+	id, network string
+	image, auth string
+	cfg         docker.CreateConfig
+	progress    func(pulling bool)
+}
+
 // startPipeline (off the owner): sweep leftovers of this id, recreate its
 // network, create (pulling on a missing image), start and inspect.
-func startPipeline(ctx context.Context, d dockerAPI, id, network, image, auth string, cfg docker.CreateConfig, progress func(pulling bool)) startResult {
+func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
+	id, network, cfg := job.id, job.network, job.cfg
 	if err := sweep(ctx, d, id, network); err != nil {
 		return startResult{err: err}
 	}
@@ -296,11 +332,11 @@ func startPipeline(ctx context.Context, d dockerAPI, id, network, image, auth st
 	}
 	dockerID, err := d.Create(ctx, network, cfg)
 	if docker.ReasonOf(err) == docker.ReasonNotFound {
-		progress(true)
-		if err := d.Pull(ctx, image, auth); err != nil {
+		job.progress(true)
+		if err := d.Pull(ctx, job.image, job.auth); err != nil {
 			return startResult{err: err}
 		}
-		progress(false)
+		job.progress(false)
 		dockerID, err = d.Create(ctx, network, cfg)
 	}
 	if err != nil {

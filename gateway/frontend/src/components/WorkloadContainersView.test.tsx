@@ -16,7 +16,11 @@ import { formatPortalError } from './shared/format';
 import { ToastProvider } from './shared/ToastProvider';
 import { workloadContainerStateKeys } from './shared/workloadContainerLabels';
 import { rowActionLabel } from './WorkloadContainerSecrets';
-import { WorkloadContainersView, shortImageDigest } from './WorkloadContainersView';
+import {
+  WorkloadContainersView,
+  shortImageDigest,
+  trimTrailingSlashes,
+} from './WorkloadContainersView';
 
 afterEach(cleanup);
 
@@ -64,6 +68,18 @@ function makeServer(id: string, name: string, docker: boolean): PortalServer {
     },
   } as PortalServer;
 }
+
+describe('trimTrailingSlashes', () => {
+  it('drops every trailing slash and nothing else', () => {
+    expect(trimTrailingSlashes('https://gw.example')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example/')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example///')).toBe('https://gw.example');
+    expect(trimTrailingSlashes('https://gw.example/base/')).toBe('https://gw.example/base');
+    expect(trimTrailingSlashes('https://gw.example/a//b')).toBe('https://gw.example/a//b');
+    expect(trimTrailingSlashes('///')).toBe('');
+    expect(trimTrailingSlashes('')).toBe('');
+  });
+});
 
 describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => {
   const t = messages[locale];

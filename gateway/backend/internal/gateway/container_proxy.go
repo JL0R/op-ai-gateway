@@ -30,6 +30,8 @@ const (
 	containerPathPrefix      = "/containers/"
 	codeContainerUnavailable = "container.unavailable"
 	codeContainerNotFound    = "container.not_found"
+	msgContainerUnavailable  = "the container is not available"
+	msgContainerNotFound     = "container not found"
 
 	// containerHeaderGrace is added to a container's startup_timeout_seconds
 	// for the response-header budget: the cold start plus a slow first answer.
@@ -141,7 +143,7 @@ type containerErrorBody struct {
 
 func writeContainerUnavailable(w http.ResponseWriter, reason string) {
 	var body containerErrorBody
-	body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, "the container is not available", reason
+	body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, msgContainerUnavailable, reason
 	writeJSON(w, http.StatusServiceUnavailable, body)
 }
 
@@ -167,13 +169,13 @@ func rewrapRouterError(ctx context.Context, res *http.Response, c routing.Worklo
 		slog.WarnContext(ctx, "workload router refused the gateway's router token; the agent has not applied the current workload document",
 			"server_id", c.ServerID, "container_id", c.ID)
 		status = http.StatusServiceUnavailable
-		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, "the container is not available", portal.ContainerUnavailableAgentOffline
+		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, msgContainerUnavailable, portal.ContainerUnavailableAgentOffline
 	case agent.Code == codeContainerNotFound || status == http.StatusNotFound:
 		status = http.StatusNotFound
-		body.Error.Code, body.Error.Message = codeContainerNotFound, "container not found"
+		body.Error.Code, body.Error.Message = codeContainerNotFound, msgContainerNotFound
 	case agent.Code == codeContainerUnavailable:
 		status = http.StatusServiceUnavailable
-		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, "the container is not available", plainReason(agent.Reason)
+		body.Error.Code, body.Error.Message, body.Error.Reason = codeContainerUnavailable, msgContainerUnavailable, plainReason(agent.Reason)
 	case agent.Code == "router.bad_path":
 		status = http.StatusBadRequest
 		body.Error.Code, body.Error.Message = "container.bad_path", "the container path is not a valid escaped path"
@@ -215,7 +217,7 @@ func plainReason(r string) string {
 func (s *Server) handleContainerProxy(w http.ResponseWriter, r *http.Request) {
 	slug, rest, ok := splitContainerPath(r.URL.EscapedPath())
 	if !ok {
-		writeJSON(w, http.StatusNotFound, apierror.Response(codeContainerNotFound, "container not found", ""))
+		writeJSON(w, http.StatusNotFound, apierror.Response(codeContainerNotFound, msgContainerNotFound, ""))
 		return
 	}
 	token, ok := s.requireAnyScope(w, r, containerProxyScopes...)
@@ -245,7 +247,7 @@ func (s *Server) handleContainerProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	path, err := url.PathUnescape(rest)
 	if err != nil {
-		writeJSON(rec, http.StatusNotFound, apierror.Response(codeContainerNotFound, "container not found", ""))
+		writeJSON(rec, http.StatusNotFound, apierror.Response(codeContainerNotFound, msgContainerNotFound, ""))
 		return
 	}
 	s.proxyContainer(rec, r, containerProxyTarget{
@@ -294,58 +296,37 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	var revoked, bodyDone, upgraded atomic.Bool
-	hasBody := r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody
-	rc := http.NewResponseController(w)
-	// unblockBody ends a request-body read that waits on a stalled client.
-	// It never touches an upgraded connection: after a 101 the connection
-	// belongs to the WebSocket relay, which ends on cancel alone.
-	unblockBody := func() {
-		if hasBody && !bodyDone.Load() && !upgraded.Load() {
-			_ = rc.SetReadDeadline(time.Now())
-		}
+	x := &containerExchange{
+		s: s, r: r, t: t, entry: entry, ctx: ctx, cancel: cancel,
+		hasBody: r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody,
+		rc:      http.NewResponseController(w),
 	}
-	// abort ends the exchange. The outbound transport returns only once its
-	// body writer stopped, so a body read that blocks on a stalled client is
-	// unblocked by an immediate read deadline.
-	abort := func() {
-		cancel()
-		unblockBody()
-	}
-	idle := newIdleWatch(t.route.IdleTimeout, abort)
-	defer idle.stop()
-	headers := newHeaderDeadline(s.containerHeaderBudget(t.container), abort)
-	defer headers.stop()
+	x.idle = newIdleWatch(t.route.IdleTimeout, x.abort)
+	defer x.idle.stop()
+	x.headers = newHeaderDeadline(s.containerHeaderBudget(t.container), x.abort)
+	defer x.headers.stop()
 
-	if hasBody {
+	if x.hasBody {
 		// Full duplex: a container may answer while the body still uploads,
 		// and net/http must not try to drain the body before the headers
 		// (it would block on a client that stopped sending).
-		_ = rc.EnableFullDuplex()
+		_ = x.rc.EnableFullDuplex()
 		// A body left unread (an early answer, a stalled upload) must not
 		// hold the handler: net/http reads it after the handler, and the read
 		// deadline is lifted.
-		defer unblockBody()
-		idle.start()
+		defer x.unblockBody()
+		x.idle.start()
 	} else {
-		headers.arm()
-	}
-	// closeIfBodyUnread ends the keep-alive connection when an answer goes
-	// out before the request body was read to its end: the rest of that body
-	// would otherwise be parsed as the connection's next request.
-	closeIfBodyUnread := func(h http.Header) {
-		if hasBody && !bodyDone.Load() {
-			h.Set("Connection", "close")
-		}
+		x.headers.arm()
 	}
 	// The counting wrapper goes on the outbound copy only: net/http's own
 	// end-of-request bookkeeping keeps seeing the original body.
 	out := r.WithContext(ctx)
-	if hasBody {
-		out.Body = &countingBody{ReadCloser: r.Body, n: &entry.bytesIn, idle: idle, onEOF: func() {
-			bodyDone.Store(true)
-			idle.pause()
-			headers.arm()
+	if x.hasBody {
+		out.Body = &countingBody{ReadCloser: r.Body, n: &entry.bytesIn, idle: x.idle, onEOF: func() {
+			x.bodyDone.Store(true)
+			x.idle.pause()
+			x.headers.arm()
 		}}
 	}
 	proxy := &httputil.ReverseProxy{
@@ -354,52 +335,107 @@ func (s *Server) proxyContainer(w *containerAccessWriter, r *http.Request, t con
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			rewriteContainerRequest(pr, base, t)
 		},
-		ModifyResponse: func(res *http.Response) error {
-			if !headers.arrived() {
-				return errContainerHeaderTimeout
-			}
-			if res.Header.Get(routerErrorHeader) != "" && res.StatusCode != http.StatusSwitchingProtocols {
-				rewrapRouterError(r.Context(), res, t.container)
-			}
-			hardenContainerResponse(res.Header)
-			if res.StatusCode == http.StatusSwitchingProtocols {
-				upgraded.Store(true)
-				entry.status.Store(int64(res.StatusCode))
-				if conn, ok := res.Body.(io.ReadWriteCloser); ok {
-					res.Body = &countingConn{ReadWriteCloser: conn, in: &entry.bytesIn, out: &entry.bytesOut, idle: idle}
-				}
-			} else {
-				res.Body = &countingBody{ReadCloser: res.Body, idle: idle}
-				closeIfBodyUnread(res.Header)
-			}
-			idle.resumeFinal()
-			go s.recheckContainerSession(ctx, t, entry, func() {
-				revoked.Store(true)
-				abort()
-			})
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			closeIfBodyUnread(w.Header())
-			switch {
-			case headers.timedOut():
-				writeContainerUnavailable(w, "start_timeout")
-			case idle.fired() && !headers.done():
-				// Before the caller-gone check: the read deadline that unblocks
-				// the stalled body also ends the request context.
-				writeJSON(w, http.StatusRequestTimeout, apierror.Response(codeContainerBodyStalled, "the request body stopped arriving", ""))
-			case r.Context().Err() != nil:
-				// The caller went away.
-			case idle.fired() || revoked.Load():
-				// The idle timeout or the session re-check ended it.
-			default:
-				slog.DebugContext(r.Context(), "container router unreachable", "container_id", t.container.ID, "error", err.Error())
-				writeContainerUnavailable(w, portal.ContainerUnavailableAgentOffline)
-			}
-		},
-		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
+		ModifyResponse: x.modifyResponse,
+		ErrorHandler:   x.handleError,
+		ErrorLog:       slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
 	proxy.ServeHTTP(w, out)
+}
+
+// containerExchange is the state of one proxied container exchange
+// (proxyContainer): its timers, its cancel and what is known about the
+// request body and an upgrade.
+type containerExchange struct {
+	s       *Server
+	r       *http.Request
+	t       containerProxyTarget
+	entry   *containerAccessEntry
+	ctx     context.Context
+	cancel  context.CancelFunc
+	rc      *http.ResponseController
+	idle    *idleWatch
+	headers *headerDeadline
+	hasBody bool
+
+	revoked, bodyDone, upgraded atomic.Bool
+}
+
+// unblockBody ends a request-body read that waits on a stalled client.
+// It never touches an upgraded connection: after a 101 the connection
+// belongs to the WebSocket relay, which ends on cancel alone.
+func (x *containerExchange) unblockBody() {
+	if x.hasBody && !x.bodyDone.Load() && !x.upgraded.Load() {
+		_ = x.rc.SetReadDeadline(time.Now())
+	}
+}
+
+// abort ends the exchange. The outbound transport returns only once its
+// body writer stopped, so a body read that blocks on a stalled client is
+// unblocked by an immediate read deadline.
+func (x *containerExchange) abort() {
+	x.cancel()
+	x.unblockBody()
+}
+
+// closeIfBodyUnread ends the keep-alive connection when an answer goes
+// out before the request body was read to its end: the rest of that body
+// would otherwise be parsed as the connection's next request.
+func (x *containerExchange) closeIfBodyUnread(h http.Header) {
+	if x.hasBody && !x.bodyDone.Load() {
+		h.Set("Connection", "close")
+	}
+}
+
+// modifyResponse is the proxy's ModifyResponse: it enforces the header
+// budget, rewraps a router error, hardens the headers, wraps the body (or
+// the upgraded connection) for counting and the idle timeout, and starts the
+// session re-check.
+func (x *containerExchange) modifyResponse(res *http.Response) error {
+	if !x.headers.arrived() {
+		return errContainerHeaderTimeout
+	}
+	if res.Header.Get(routerErrorHeader) != "" && res.StatusCode != http.StatusSwitchingProtocols {
+		rewrapRouterError(x.r.Context(), res, x.t.container)
+	}
+	hardenContainerResponse(res.Header)
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		x.upgraded.Store(true)
+		x.entry.status.Store(int64(res.StatusCode))
+		if conn, ok := res.Body.(io.ReadWriteCloser); ok {
+			res.Body = &countingConn{ReadWriteCloser: conn, in: &x.entry.bytesIn, out: &x.entry.bytesOut, idle: x.idle}
+		}
+	} else {
+		res.Body = &countingBody{ReadCloser: res.Body, idle: x.idle}
+		x.closeIfBodyUnread(res.Header)
+	}
+	x.idle.resumeFinal()
+	go x.s.recheckContainerSession(x.ctx, x.t, x.entry, func() {
+		x.revoked.Store(true)
+		x.abort()
+	})
+	return nil
+}
+
+// handleError is the proxy's ErrorHandler: it answers by what ended the
+// exchange, or not at all when the caller went away or a timer or the
+// session re-check ended it.
+func (x *containerExchange) handleError(w http.ResponseWriter, _ *http.Request, err error) {
+	x.closeIfBodyUnread(w.Header())
+	switch {
+	case x.headers.timedOut():
+		writeContainerUnavailable(w, "start_timeout")
+	case x.idle.fired() && !x.headers.done():
+		// Before the caller-gone check: the read deadline that unblocks
+		// the stalled body also ends the request context.
+		writeJSON(w, http.StatusRequestTimeout, apierror.Response(codeContainerBodyStalled, "the request body stopped arriving", ""))
+	case x.r.Context().Err() != nil:
+		// The caller went away.
+	case x.idle.fired() || x.revoked.Load():
+		// The idle timeout or the session re-check ended it.
+	default:
+		slog.DebugContext(x.r.Context(), "container router unreachable", "container_id", x.t.container.ID, "error", err.Error())
+		writeContainerUnavailable(w, portal.ContainerUnavailableAgentOffline)
+	}
 }
 
 // recheckContainerSession re-checks a running response or WebSocket session

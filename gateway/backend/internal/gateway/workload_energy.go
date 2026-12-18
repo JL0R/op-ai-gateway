@@ -143,32 +143,9 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 		delete(a.servers, serverID)
 		return nil
 	}
-	if a.servers == nil {
-		a.servers = map[string]*workloadCPUServer{}
-	}
-	st := a.servers[serverID]
-	if st == nil {
-		st = &workloadCPUServer{containers: map[string]*workloadCPUReading{}}
-		a.servers[serverID] = st
-	}
+	st := a.serverLocked(serverID)
 	at = at.UTC()
-
-	// The host's busy time is a rate over its own interval, read back over
-	// each container's interval below. 0 is "no reading": the last one stays;
-	// so does it for a reading not after the stored one.
-	var hostRate float64
-	var hostFrom time.Time
-	hostOK := false
-	if caps.HostCPUBusyNanos > 0 && (st.hostAt.IsZero() || at.After(st.hostAt)) {
-		if !st.hostAt.IsZero() {
-			var busy float64
-			if busy, hostOK = counterDelta(st.hostBusy, caps.HostCPUBusyNanos, st.hostAt, at); hostOK {
-				hostFrom = st.hostAt
-				hostRate = busy / at.Sub(hostFrom).Seconds()
-			}
-		}
-		st.hostBusy, st.hostAt = caps.HostCPUBusyNanos, at
-	}
+	host := st.advanceHost(caps.HostCPUBusyNanos, at)
 
 	seen := make(map[string]bool, len(caps.Containers))
 	var out []workloadCPUDelta
@@ -177,36 +154,93 @@ func (a *workloadCPUAccumulator) observe(serverID string, caps *portal.WorkloadC
 			continue // no series without a Docker id and a reading
 		}
 		seen[c.ID] = true
-		prev := st.containers[c.ID]
-		if prev != nil && prev.dockerID == c.DockerID && !at.After(prev.at) {
-			continue // out of order: keep the newer reading
-		}
-		cur := &workloadCPUReading{dockerID: c.DockerID, cpuNanos: c.CPUNanos, at: at}
-		st.containers[c.ID] = cur
-		if prev == nil || prev.dockerID != c.DockerID {
-			continue
-		}
-		cur.name, cur.named = prev.name, prev.named
-		cpu, ok := counterDelta(prev.cpuNanos, c.CPUNanos, prev.at, at)
-		if !ok || !hostOK {
-			continue
-		}
-		cpuRate := cpu / at.Sub(prev.at).Seconds()
-		from := maxTime(prev.at, hostFrom) // the span both counters cover
-		for m := from.Truncate(time.Minute); m.Before(at); m = m.Add(time.Minute) {
-			pieceS := overlapSeconds(from, at, m, m.Add(time.Minute))
-			if pieceS <= 0 {
-				continue
-			}
-			d := workloadCPUDelta{ContainerID: c.ID, BucketStart: m, CPUSeconds: cpuRate * pieceS, HostBusySeconds: hostRate * pieceS}
-			if d.CPUSeconds > 0 || (d.HostBusySeconds > 0 && c.State == workloadContainerRunning) {
-				out = append(out, d)
-			}
-		}
+		out = append(out, st.advanceContainer(c, at, host)...)
 	}
 	for id := range st.containers {
 		if !seen[id] {
 			delete(st.containers, id)
+		}
+	}
+	return out
+}
+
+// serverLocked is the state of serverID, created on first use. a.mu is held.
+func (a *workloadCPUAccumulator) serverLocked(serverID string) *workloadCPUServer {
+	if a.servers == nil {
+		a.servers = map[string]*workloadCPUServer{}
+	}
+	st := a.servers[serverID]
+	if st == nil {
+		st = &workloadCPUServer{containers: map[string]*workloadCPUReading{}}
+		a.servers[serverID] = st
+	}
+	return st
+}
+
+// workloadHostRate is the host's busy rate (busy seconds per second) over its
+// own interval [from, now); ok is false without a usable delta.
+type workloadHostRate struct {
+	rate float64
+	from time.Time
+	ok   bool
+}
+
+// advanceHost stores the host's busy reading taken at at and returns its rate
+// since the stored one. The host's busy time is a rate over its own interval,
+// read back over each container's interval. 0 is "no reading": the last one
+// stays; so does it for a reading not after the stored one.
+func (st *workloadCPUServer) advanceHost(busyNanos uint64, at time.Time) workloadHostRate {
+	var host workloadHostRate
+	if busyNanos == 0 || (!st.hostAt.IsZero() && !at.After(st.hostAt)) {
+		return host
+	}
+	if !st.hostAt.IsZero() {
+		var busy float64
+		if busy, host.ok = counterDelta(st.hostBusy, busyNanos, st.hostAt, at); host.ok {
+			host.from = st.hostAt
+			host.rate = busy / at.Sub(host.from).Seconds()
+		}
+	}
+	st.hostBusy, st.hostAt = busyNanos, at
+	return host
+}
+
+// advanceContainer stores one container's CPU reading taken at at and
+// returns its per-minute deltas since the stored one in the same series
+// (none for a new series, an out-of-order reading or without a host rate).
+func (st *workloadCPUServer) advanceContainer(c portal.WorkloadContainerStatus, at time.Time, host workloadHostRate) []workloadCPUDelta {
+	prev := st.containers[c.ID]
+	if prev != nil && prev.dockerID == c.DockerID && !at.After(prev.at) {
+		return nil // out of order: keep the newer reading
+	}
+	cur := &workloadCPUReading{dockerID: c.DockerID, cpuNanos: c.CPUNanos, at: at}
+	st.containers[c.ID] = cur
+	if prev == nil || prev.dockerID != c.DockerID {
+		return nil
+	}
+	cur.name, cur.named = prev.name, prev.named
+	cpu, ok := counterDelta(prev.cpuNanos, c.CPUNanos, prev.at, at)
+	if !ok || !host.ok {
+		return nil
+	}
+	cpuRate := cpu / at.Sub(prev.at).Seconds()
+	from := maxTime(prev.at, host.from) // the span both counters cover
+	return splitWorkloadCPU(c, from, at, cpuRate, host.rate)
+}
+
+// splitWorkloadCPU splits a container's CPU and the host's busy rate over
+// [from, at) into per-minute pieces by time proportion. A piece without CPU
+// time is kept only for a running container while the host was busy.
+func splitWorkloadCPU(c portal.WorkloadContainerStatus, from, at time.Time, cpuRate, hostRate float64) []workloadCPUDelta {
+	var out []workloadCPUDelta
+	for m := from.Truncate(time.Minute); m.Before(at); m = m.Add(time.Minute) {
+		pieceS := overlapSeconds(from, at, m, m.Add(time.Minute))
+		if pieceS <= 0 {
+			continue
+		}
+		d := workloadCPUDelta{ContainerID: c.ID, BucketStart: m, CPUSeconds: cpuRate * pieceS, HostBusySeconds: hostRate * pieceS}
+		if d.CPUSeconds > 0 || (d.HostBusySeconds > 0 && c.State == workloadContainerRunning) {
+			out = append(out, d)
 		}
 	}
 	return out
@@ -428,7 +462,7 @@ func (s *Server) workloadContainerName(ctx context.Context, serverID, containerI
 // bucket: its CPU seconds over the host's busy seconds, clamped to [0, 1], and
 // 0 when the host was not busy (or a value is not a number).
 func workloadEnergyShare(b routing.WorkloadEnergyBucket) float64 {
-	if !(b.HostBusySeconds > 0) || !(b.CPUSeconds > 0) || math.IsInf(b.HostBusySeconds, 0) {
+	if !positiveFinite(b.HostBusySeconds) || math.IsNaN(b.CPUSeconds) || b.CPUSeconds <= 0 {
 		return 0
 	}
 	return math.Min(1, b.CPUSeconds/b.HostBusySeconds)
@@ -481,36 +515,11 @@ func coveringSamples(start, end time.Time, sorted []routing.TelemetrySample) []r
 // (already PUE-scaled where it is observed, as integrateSteps takes it). ok is
 // false when no basis covers the minute with a positive reading.
 func measuredWorkloadWh(start, end time.Time, samples []routing.TelemetrySample, pue, idleW float64) (hostWh, hostMarginalWh float64, ok bool) {
-	readable := make([]routing.TelemetrySample, 0, len(samples))
-	for _, smp := range samples {
-		_, hasCPU := cpuPackageWatts(smp)
-		_, hasSystem := systemWatts(smp)
-		if hasCPU || hasSystem {
-			readable = append(readable, smp)
-		}
-	}
-	if len(readable) == 0 {
+	readable := readableWorkloadSamples(samples)
+	if len(readable) == 0 || !tier1CoverageOK(start, end, readable) {
 		return 0, 0, false
 	}
-	sort.Slice(readable, func(i, j int) bool { return readable[i].ReportedAt.Before(readable[j].ReportedAt) })
-	if !tier1CoverageOK(start, end, readable) {
-		return 0, 0, false
-	}
-	covering := coveringSamples(start, end, readable)
-	var basis workloadPowerBasis
-	for _, candidate := range []workloadPowerBasis{cpuPackageWatts, systemWatts} {
-		all := true
-		for _, smp := range covering {
-			if _, has := candidate(smp); !has {
-				all = false
-				break
-			}
-		}
-		if all {
-			basis = candidate
-			break
-		}
-	}
+	basis := workloadBasisFor(coveringSamples(start, end, readable))
 	if basis == nil {
 		return 0, 0, false
 	}
@@ -530,6 +539,42 @@ func measuredWorkloadWh(start, end time.Time, samples []routing.TelemetrySample,
 		hostMarginalWh += math.Max(0, st.watts-idleW) * st.to.Sub(st.from).Seconds() / 3600
 	}
 	return hostWh, hostMarginalWh, true
+}
+
+// readableWorkloadSamples is samples with a CPU package or a system watts
+// reading, sorted by ReportedAt: a sample with neither is a hole.
+func readableWorkloadSamples(samples []routing.TelemetrySample) []routing.TelemetrySample {
+	readable := make([]routing.TelemetrySample, 0, len(samples))
+	for _, smp := range samples {
+		_, hasCPU := cpuPackageWatts(smp)
+		_, hasSystem := systemWatts(smp)
+		if hasCPU || hasSystem {
+			readable = append(readable, smp)
+		}
+	}
+	sort.Slice(readable, func(i, j int) bool { return readable[i].ReportedAt.Before(readable[j].ReportedAt) })
+	return readable
+}
+
+// workloadBasisFor is the first basis (CPU package watts, then system watts)
+// every covering sample has; nil when neither covers them all.
+func workloadBasisFor(covering []routing.TelemetrySample) workloadPowerBasis {
+	for _, candidate := range []workloadPowerBasis{cpuPackageWatts, systemWatts} {
+		if samplesHaveBasis(covering, candidate) {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// samplesHaveBasis reports whether every sample has a basis reading.
+func samplesHaveBasis(samples []routing.TelemetrySample, basis workloadPowerBasis) bool {
+	for _, smp := range samples {
+		if _, has := basis(smp); !has {
+			return false
+		}
+	}
+	return true
 }
 
 // priceWorkloadEnergyBucket prices one minute bucket. share is the
