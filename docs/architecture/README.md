@@ -57,6 +57,7 @@ flowchart TD
 - [Configuration](cross-cutting/configuration.md)
 - [Storage Servers (roles, rights, catalog, transfer document, uploads, Hugging Face import, copy jobs, install ledger, installed binaries and packages, drift)](cross-cutting/storage-servers.md)
 - [Storage Mirror (pull-through cache for pypi, Hugging Face, plain files, apt archives, OCI registries, npm registries, Maven repositories and conda channels on storage servers, keys, forwarder, client configuration, prefill, `mirror-setup`, cache browser, sync between storage servers)](cross-cutting/storage-mirror.md)
+- [Workload Servers (the `workload` role and its right, module switch, kinds, the agent's local opt-ins and host detection, effective state per kind)](cross-cutting/workload-servers.md)
 - [Architecture Tests](cross-cutting/architecture-tests.md)
 - [Development Tooling & Quality Gates](cross-cutting/development-and-quality.md)
 

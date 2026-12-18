@@ -130,6 +130,15 @@ gateway-issued leaf (`cert_dir`) once one is loaded and otherwise plaintext only
 loopback peers; the gateway's access policy opens the port while the role is effective
 ([Storage Servers §4 and §9](cross-cutting/storage-servers.md#9-the-storage-listener)).
 
+**Workload role.** With a `workload_allow_*` opt-in set the agent probes the kinds the operator allowed and
+reports them with every sample ([Workload Servers §5](cross-cutting/workload-servers.md#5-the-agent-opt-ins-and-host-detection));
+it starts nothing yet. The **agent process itself** probes Docker and QEMU, so on Linux the operator
+adds the agent user (`op-agent`) to the `docker` group (Docker) and the `kvm` group (QEMU, plus a
+`qemu-system-<arch>` binary). **Membership of the `docker` group is root-equivalent on that host.**
+**Rootless Docker or Podman** is the safer option: run the daemon as the agent user and set
+`workload_docker_socket` to its socket; the sample then carries the `rootless` marker. The privileged helper
+described next is **not involved**: it starts no process and has no network.
+
 **Optional host service for Proxmox VE.** On a hypervisor host the same binary
 can run as a systemd service in `server-agent hostpower` mode. It reads the
 host's RAPL package energy, `/proc/stat` and the QEMU VM cgroups, and writes a
