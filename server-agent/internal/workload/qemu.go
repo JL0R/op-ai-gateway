@@ -42,7 +42,7 @@ func (p *Prober) probeQEMU(ctx context.Context) *sample.WorkloadKindCaps {
 	k.Available = true
 	if out, err := p.o.Version(ctx, bin); err == nil {
 		first, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
-		k.Version = truncate(strings.TrimSpace(first))
+		k.Version = sanitizeVersion(strings.TrimSpace(first))
 	}
 	return k
 }

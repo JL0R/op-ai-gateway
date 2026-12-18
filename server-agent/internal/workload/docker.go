@@ -11,6 +11,7 @@ import (
 	"op-ai-server-agent/internal/sample"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -48,7 +49,7 @@ func (p *Prober) probeDocker(ctx context.Context) *sample.WorkloadKindCaps {
 		return k
 	}
 	k.Available = true
-	k.Version = truncate(ver.Version)
+	k.Version = sanitizeVersion(ver.Version)
 	var info struct {
 		SecurityOptions []string `json:"SecurityOptions"`
 	}
@@ -105,9 +106,20 @@ func getJSON(ctx context.Context, c *http.Client, url string, out any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, maxDockerBody)).Decode(out)
 }
 
-func truncate(s string) string {
-	if len(s) > maxVersionLen {
-		return s[:maxVersionLen]
+// sanitizeVersion makes a probe's version text safe for the gateway, which
+// rejects the whole workload block for a non-printable rune or more than
+// maxVersionLen runes: it drops non-printable runes and cuts on a rune
+// boundary.
+func sanitizeVersion(s string) string {
+	out := make([]rune, 0, min(len(s), maxVersionLen))
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			continue
+		}
+		if len(out) == maxVersionLen {
+			break
+		}
+		out = append(out, r)
 	}
-	return s
+	return string(out)
 }

@@ -2488,7 +2488,7 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		s.AgentFeatures.Forget(serverID)
 	}
 	if s.Portal != nil {
-		s.Portal.NoteWorkloadCaps(serverID, workloadCapsOf(req.Workload))
+		s.Portal.NoteWorkloadCaps(serverID, workloadCapsOf(serverID, req.Workload))
 	}
 	// The runtime-config document carries a replicable spec's instance
 	// settings only for an agent that declares runtime_instances
@@ -3281,13 +3281,15 @@ func compactRawJSON(raw json.RawMessage, fallback string) (string, error) {
 }
 
 // workloadCapsOf parses the sample's workload block; nil when it is absent or
-// invalid, which clears what the gateway holds for the server.
-func workloadCapsOf(raw *json.RawMessage) *portal.WorkloadCaps {
+// invalid, which clears what the gateway holds for the server. A rejected block
+// is logged with the server id only, never the agent's text.
+func workloadCapsOf(serverID string, raw *json.RawMessage) *portal.WorkloadCaps {
 	if raw == nil {
 		return nil
 	}
 	caps, ok := portal.ParseWorkloadCaps(*raw)
 	if !ok {
+		slog.Warn("workload block rejected", "server_id", serverID)
 		return nil
 	}
 	return caps

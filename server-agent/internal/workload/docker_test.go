@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 )
 
 // serve starts a Docker-API stand-in on a short unix socket path.
@@ -117,5 +118,20 @@ func TestDockerWindowsUnsupported(t *testing.T) {
 	d := New(o).Caps(context.Background()).Docker
 	if d.Available || d.Reason != "unsupported_os" || !d.Allowed {
 		t.Fatalf("docker = %+v", d)
+	}
+}
+
+func TestSanitizeVersion(t *testing.T) {
+	// 70 two-byte runes: cut on a rune boundary at 64 runes, still valid UTF-8.
+	long := strings.Repeat("é", 70)
+	if got := sanitizeVersion(long); got != strings.Repeat("é", 64) || !utf8.ValidString(got) {
+		t.Fatalf("long = %q (%d runes), want 64 whole runes", got, utf8.RuneCountInString(got))
+	}
+	// Control characters are dropped, printable text is kept.
+	if got := sanitizeVersion("27.3\x00.1\n\x1b[0m"); got != "27.3.1[0m" {
+		t.Fatalf("control = %q, want %q", got, "27.3.1[0m")
+	}
+	if got := sanitizeVersion("27.3.1"); got != "27.3.1" {
+		t.Fatalf("plain = %q", got)
 	}
 }
