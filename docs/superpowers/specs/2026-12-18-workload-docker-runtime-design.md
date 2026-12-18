@@ -214,8 +214,8 @@ definition whose server has not reported it reads `unknown`; an offline agent re
 watts, PUE, `price_per_kwh`), plus the agent's per-container CPU counters (§8.6).
 
 **Attribution.** For every interval between two counter readings on a server:
-- each container's share is its CPU-time delta divided by the host's total CPU-time
-  delta (all cores, busy plus idle time excluded: busy time only);
+- each container's share is its CPU-time delta divided by the host's **busy** CPU-time
+  delta over all cores (so the shares of every process on the host sum to one);
 - **measured** (Tier 1): the share applies to the PUE-scaled **CPU package** watts
   when the server reports them, else to the PUE-scaled system watts, integrated over
   the interval with the existing coverage rule (gaps over 2× cadence break coverage);
@@ -450,13 +450,6 @@ Validation errors are 400 with stable codes: `container.image_digest_required`,
 - Exact error-code list beyond the ones named.
 - Whether the portal polls or uses SSE for container state.
 
-## 15. Follow-up issue: total-cost statistic
-
-To be filed with the operator's approval of its text: a statistic of **total cost**,
-workload energy plus AI cost (energy and vendor cost), per user, group, token and
-server, with a portal view. It splits a shared container's energy over its callers
-from the access log, and includes agent runs once #508 exists.
-
 ## 14. Programme note for #508 (agent workloads)
 
 The operator wants to **watch an agent work and talk to it from the portal chat**, the
@@ -465,3 +458,10 @@ way the Codex desktop app attaches to a remote Codex through its app-server prot
 portal can later speak that protocol (or a vendor-neutral one such as the Agent Client
 Protocol) to an agent running in a container. #508 owns the feature, including how a
 browser session authenticates to a container URL without exposing the portal origin.
+
+## 15. Follow-up issue: total-cost statistic
+
+To be filed with the operator's approval of its text: a statistic of **total cost**,
+workload energy plus AI cost (energy and vendor cost), per user, group, token and
+server, with a portal view. It splits a shared container's energy over its callers
+from the access log, and includes agent runs once #508 exists.
