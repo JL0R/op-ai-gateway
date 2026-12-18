@@ -94,7 +94,6 @@ type logWatchCommand struct {
 // clog is one container's log state.
 type clog struct {
 	masker *secretMasker
-	carry  [2]maskCarry // stdout, stderr
 
 	ring        entryQ
 	ringDropped int64 // text bytes evicted from the ring so far
@@ -189,8 +188,9 @@ func streamIdx(stream string) int {
 }
 
 // configure sets container id's masked secret values: its spec secrets and
-// the registry auth credential. A changed set flushes what the old masker
-// held back first.
+// the registry auth credential. Followers already running keep the masker
+// they started with (see streamMask), so a rotated secret still masks its old
+// value in the old container's late output.
 func (h *logHub) configure(id string, secrets map[string]string, registryAuth string) {
 	m := newSecretMasker(maskPairsFor(secrets, registryAuth))
 	h.mu.Lock()
@@ -203,8 +203,6 @@ func (h *logHub) configure(id string, secrets map[string]string, registryAuth st
 	if l.masker.same(m) {
 		return
 	}
-	h.flushLocked(id, l, streamStdout)
-	h.flushLocked(id, l, streamStderr)
 	l.masker = m
 }
 
@@ -247,7 +245,7 @@ func registryPassword(auth string) string {
 
 // write masks b and records it as output of container id on stream. Output
 // of a container the hub does not know (removed meanwhile) is dropped.
-func (h *logHub) write(id, stream string, b []byte) {
+func (h *logHub) write(id, stream string, b []byte, sm *streamMask) {
 	if len(b) == 0 {
 		return
 	}
@@ -257,25 +255,44 @@ func (h *logHub) write(id, stream string, b []byte) {
 	if l == nil {
 		return
 	}
-	h.recordLocked(id, l, stream, l.masker.mask(&l.carry[streamIdx(stream)], b, false))
+	h.recordLocked(id, l, stream, sm.mask(stream, b, false))
 }
 
-// flush resolves what the masker still holds back on stream (the stream
-// ended: nothing can complete a split value any more).
-func (h *logHub) flush(id, stream string) {
+// flush resolves what sm still holds back on stream (the stream ended:
+// nothing can complete a split value any more).
+func (h *logHub) flush(id, stream string, sm *streamMask) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	l := h.logs[id]
+	if l == nil || sm == nil || sm.carry[streamIdx(stream)].empty() {
+		return
+	}
+	h.recordLocked(id, l, stream, sm.mask(stream, nil, true))
+}
+
+// streamMask is one follower's masking state: the masker that was current
+// when the follower started and the bytes it holds back per stream. A nil
+// streamMask masks nothing.
+type streamMask struct {
+	m     *secretMasker
+	carry [2]maskCarry // stdout, stderr
+}
+
+func (sm *streamMask) mask(stream string, b []byte, final bool) string {
+	if sm == nil {
+		return string(b)
+	}
+	return sm.m.mask(&sm.carry[streamIdx(stream)], b, final)
+}
+
+// newStreamMask binds a follower to container id's current masker.
+func (h *logHub) newStreamMask(id string) *streamMask {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if l := h.logs[id]; l != nil {
-		h.flushLocked(id, l, stream)
+		return &streamMask{m: l.masker}
 	}
-}
-
-func (h *logHub) flushLocked(id string, l *clog, stream string) {
-	st := &l.carry[streamIdx(stream)]
-	if st.empty() {
-		return
-	}
-	h.recordLocked(id, l, stream, l.masker.mask(st, nil, true))
+	return nil
 }
 
 // event records a lifecycle entry.
@@ -555,7 +572,7 @@ const maxLastLine = 4 << 10
 // but delivered after it is missed, and a line straddling it may repeat. The
 // last complete line of each stream is remembered and dropped from the start
 // of the replay when it repeats exactly, which covers the common case.
-func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time) {
+func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time, sm *streamMask) {
 	var since time.Time
 	backoff := logBackoffFloor
 	var last [2][]byte // last complete line per stream
@@ -585,12 +602,12 @@ func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, n
 						last[i] = append(last[i][:0], b[start:]...)
 					}
 				}
-				h.write(id, stream, b)
+				h.write(id, stream, b, sm)
 			})
 			unhook()
 			_ = rc.Close()
-			h.flush(id, streamStdout)
-			h.flush(id, streamStderr)
+			h.flush(id, streamStdout, sm)
+			h.flush(id, streamStderr, sm)
 			dedupe = [2]bool{true, true}
 			if got {
 				backoff = logBackoffFloor
@@ -618,9 +635,12 @@ type logFollower struct {
 // follower of the same container is superseded.
 func (r *Runtime) followLogs(c *ctr) {
 	r.stopFollow(c, nil)
+	prev := c.prevTail
+	c.prevTail = nil
 	if c.dockerID == "" || r.o.Docker == nil {
 		return
 	}
+	sm := r.logs.newStreamMask(c.id)
 	ctx, cancel := context.WithCancel(r.ctx)
 	f := &logFollower{cancel: cancel, done: make(chan struct{})}
 	c.follower = f
@@ -630,7 +650,16 @@ func (r *Runtime) followLogs(c *ctr) {
 		defer r.wg.Done()
 		defer close(f.done)
 		defer cancel()
-		r.logs.follow(ctx, d, id, dockerID, now)
+		if prev != nil {
+			// The previous container's stop events come first.
+			select {
+			case <-prev:
+			case <-ctx.Done():
+				return
+			}
+		}
+		r.logs.event(id, eventStarted, nil)
+		r.logs.follow(ctx, d, id, dockerID, now, sm)
 	}()
 }
 
@@ -647,9 +676,12 @@ func (r *Runtime) stopFollow(c *ctr, after func()) {
 		}
 		return
 	}
+	tail := make(chan struct{})
+	c.prevTail = tail
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer close(tail)
 		t := time.NewTimer(logTailGrace)
 		defer t.Stop()
 		select {

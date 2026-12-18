@@ -64,6 +64,9 @@ type ctr struct {
 
 	// logCancel ends the log follower of the current Docker container.
 	follower *logFollower
+	// prevTail closes once the previous follower ended and its stop events
+	// were recorded; the next follower records its started event after it.
+	prevTail chan struct{}
 	// exitEvent: the container exited on its own with exitCode (nil =
 	// unknown); its exited event is recorded when the stop settles.
 	exitEvent     bool
@@ -352,7 +355,6 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	}
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
 	c.attemptStarted = true
-	r.logs.event(c.id, eventStarted, nil)
 	r.followLogs(c)
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)

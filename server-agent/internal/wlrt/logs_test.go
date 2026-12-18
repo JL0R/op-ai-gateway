@@ -373,14 +373,14 @@ func TestLogCapsEmitDroppedEvent(t *testing.T) {
 	hub.drain() // empty scrollback
 	line := []byte(strings.Repeat("x", 4<<10) + "\n")
 	for range 20 { // 80 KiB: over the 64 KiB live queue
-		hub.write("a", streamStdout, line)
+		hub.write("a", streamStdout, line, nil)
 	}
 	live := hub.drain()
 	if len(live) != 1 || live[0].Scrollback || live[0].Entries[0].Event != eventDropped {
 		t.Fatalf("live drain = %+v, want a dropped event first", live)
 	}
 	for range 100 { // 400 KiB: over the 256 KiB ring
-		hub.write("a", streamStdout, line)
+		hub.write("a", streamStdout, line, nil)
 	}
 	hub.drain()
 	hub.setWatch([]string{"a"}, map[string]uint64{"a": 2})
@@ -419,4 +419,72 @@ func TestLogRingAppendIsAmortised(t *testing.T) {
 	if l.ring.bytes > logRingBytes {
 		t.Fatalf("ring holds %d bytes, over its cap", l.ring.bytes)
 	}
+}
+
+// A restart with a rotated secret: the old container's late output is still
+// masked with the old value, not just the new one.
+func TestLogsOldFollowerMasksItsOwnSecretsAfterRotation(t *testing.T) {
+	old := logTailGrace
+	logTailGrace = 400 * time.Millisecond
+	t.Cleanup(func() { logTailGrace = old })
+	fd := newFakeDocker()
+	pr1, pw1 := io.Pipe()
+	pr2, pw2 := io.Pipe()
+	fd.logQueue = []io.ReadCloser{pr1, pr2}
+	h := newHarness(t, fd, nil)
+	t.Cleanup(func() { _ = pw1.Close(); _ = pw2.Close() })
+	s := wspec("a", modePinned)
+	h.r.Apply(docOf(s))
+	first := h.waitState("a", StateRunning)
+	s.Secrets, s.SpecHash = map[string]string{"TOKEN": "rotated-secret-1"}, "h2"
+	h.r.Apply(docOf(s))
+	h.waitFor("old container stopped", func() bool { return len(fd.callsWith("stop "+first.DockerID)) > 0 })
+	go func() { _, _ = pw1.Write(muxFrame(1, "late s3cr3t-value\n")) }()
+	h.waitFor("restarted", func() bool {
+		st, _ := h.status("a")
+		return st.State == StateRunning && st.DockerID != first.DockerID
+	})
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	var all strings.Builder
+	h.waitFor("late line", func() bool {
+		all.WriteString(h.drainAll().text())
+		return strings.Contains(all.String(), "late")
+	})
+	if strings.Contains(all.String(), "s3cr3t") || !strings.Contains(all.String(), "late ${secret:TOKEN}") {
+		t.Fatalf("old value not masked after rotation: %q", all.String())
+	}
+}
+
+// A spec-change restart records the old container's stop before the new
+// container's start.
+func TestLogsRestartEventOrder(t *testing.T) {
+	fd := newFakeDocker()
+	pr1, pw1 := io.Pipe()
+	pr2, pw2 := io.Pipe()
+	fd.logQueue = []io.ReadCloser{pr1, pr2}
+	h := newHarness(t, fd, nil)
+	t.Cleanup(func() { _ = pw1.Close(); _ = pw2.Close() })
+	s := wspec("a", modePinned)
+	h.r.Apply(docOf(s))
+	first := h.waitState("a", StateRunning)
+	_, _ = pw1.Write(muxFrame(1, "old\n"))
+	s.SpecHash = "h2"
+	h.r.Apply(docOf(s))
+	h.waitFor("restarted", func() bool {
+		st, _ := h.status("a")
+		return st.State == StateRunning && st.DockerID != first.DockerID
+	})
+	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
+	var order []string
+	h.waitFor("both starts", func() bool {
+		for _, e := range h.drainAll().entries {
+			if e.Text != "" {
+				order = append(order, "text")
+			}
+			if e.Event != "" {
+				order = append(order, e.Event)
+			}
+		}
+		return strings.Join(order, ",") == "started,text,stopped,started"
+	})
 }
