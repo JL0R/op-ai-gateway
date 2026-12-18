@@ -162,4 +162,38 @@ describe('subscribeWorkloadContainerLogs', () => {
     stop();
     expect(src.closed).toBe(true);
   });
+
+  it('reports the connection status through onStatus and passes event entries through', () => {
+    vi.stubGlobal('EventSource', FakeSource);
+    const onBatch = vi.fn();
+    const onStatus = vi.fn();
+    const stop = createPortalApi(vi.fn()).subscribeWorkloadContainerLogs(
+      'c1',
+      onBatch,
+      vi.fn(),
+      onStatus,
+    );
+    const src = sources[0];
+    src.onopen?.();
+    expect(onStatus).toHaveBeenLastCalledWith('open');
+    src.listeners.get('log')?.({
+      data: JSON.stringify({
+        entries: [
+          { at: '2026-12-18T10:00:00Z', stream: 'event', event: 'started' },
+          { at: '2026-12-18T10:01:00Z', stream: 'event', event: 'exited', exit_code: 137 },
+          { stream: 'event', event: 'dropped', dropped_bytes: 42 },
+        ],
+      }),
+    } as MessageEvent);
+    expect(onBatch).toHaveBeenCalledWith({
+      entries: [
+        { at: '2026-12-18T10:00:00Z', stream: 'event', event: 'started' },
+        { at: '2026-12-18T10:01:00Z', stream: 'event', event: 'exited', exit_code: 137 },
+        { stream: 'event', event: 'dropped', dropped_bytes: 42 },
+      ],
+    });
+    src.onerror?.();
+    expect(onStatus).toHaveBeenLastCalledWith('error');
+    stop();
+  });
 });

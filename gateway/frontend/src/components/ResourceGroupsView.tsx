@@ -31,6 +31,7 @@ import { formatPortalError } from './shared/format';
 import { useResource } from './shared/useResource';
 import { PageTitle } from './shared/PageTitle';
 import { Panel } from './shared/Panel';
+import { ResourceGroupContainersPanel } from './ResourceGroupContainersPanel';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { MultiSelectField } from './shared/MultiSelectField';
@@ -312,7 +313,10 @@ export function ResourceGroupsView({
     | 'setResourceGroupServers'
     | 'setResourceGroupVendorAccounts'
     | 'updateResourceGroup'
-  >;
+  > &
+    // Resolves the linked containers' names; without it (or without access to
+    // the workload module) the panel lists their ids.
+    Partial<Pick<PortalApi, 'listWorkloadContainers'>>;
   role: string;
   // The vendor_account_sharing_enabled master flag (off by default). While it is
   // off the backend answers every resource-group vendor-account endpoint 409, so
@@ -725,6 +729,12 @@ export function ResourceGroupsView({
       value: (g) => String(g.servers.length),
       numeric: true,
     },
+    {
+      id: 'containers',
+      label: t.resourceGroupColContainers,
+      value: (g) => String(g.container_ids.length),
+      numeric: true,
+    },
   ];
 
   const rowActions = (group: ResourceGroup): RowAction[] => [
@@ -942,6 +952,12 @@ export function ResourceGroupsView({
               </Box>
             </Box>
           </Panel>
+        </Box>
+
+        {/* The containers linked into this group (read-only: the link is edited
+            on the container). */}
+        <Box sx={{ mt: 3 }}>
+          <ResourceGroupContainersPanel t={t} api={api} group={group} />
         </Box>
 
         {/* Provider-account ("Anbieter") editor (#183, spec 2026-10-15 sections 9

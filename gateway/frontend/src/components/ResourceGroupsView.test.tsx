@@ -142,6 +142,43 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(within(row).getByText('2')).toBeInTheDocument();
     });
 
+    it('shows the linked-container count in its own column', async () => {
+      renderResourceGroupsView({
+        groups: [makeResourceGroup({ name: 'Apps', container_ids: ['c1', 'c2', 'c3'] })],
+      });
+      await screen.findByText('Apps');
+      const row = screen.getByText('Apps').closest('tr')!;
+      expect(
+        screen.getByRole('columnheader', { name: t.resourceGroupColContainers }),
+      ).toBeInTheDocument();
+      expect(within(row).getByText('3')).toBeInTheDocument();
+    });
+
+    it('resource group editor lists linked containers', async () => {
+      const { fakeApi } = renderResourceGroupsView({
+        groups: [makeResourceGroup({ name: 'Apps', container_ids: ['c1', 'c2'] })],
+        overrides: {
+          listWorkloadContainers: vi.fn(async () => [
+            { id: 'c1', name: 'Web', slug: 'web' },
+          ]) as unknown as PortalApi['listWorkloadContainers'],
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const panel = await screen.findByTestId('resource-group-containers');
+      expect(within(panel).getByText(t.resourceGroupContainersSectionTitle)).toBeInTheDocument();
+      expect(await within(panel).findByText('Web (web)')).toBeInTheDocument();
+      // A container the viewer cannot resolve is listed by id, never dropped.
+      expect(within(panel).getByText('c2')).toBeInTheDocument();
+      expect(fakeApi.resourceGroups).toHaveBeenCalled();
+    });
+
+    it('lists no container panel content for a group without containers', async () => {
+      renderResourceGroupsView({ groups: [makeResourceGroup({ container_ids: [] })] });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const panel = await screen.findByTestId('resource-group-containers');
+      expect(within(panel).getByText(t.resourceGroupContainersEmpty)).toBeInTheDocument();
+    });
+
     it('shows the create action for an admin', async () => {
       renderResourceGroupsView({ role: 'admin' });
       expect(

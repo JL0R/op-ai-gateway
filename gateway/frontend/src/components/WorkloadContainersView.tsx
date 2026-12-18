@@ -31,6 +31,8 @@ import {
   WorkloadContainerEditor,
   type WorkloadContainerEditorApi,
 } from './WorkloadContainerEditor';
+import { WorkloadContainerEnergy } from './WorkloadContainerEnergy';
+import { WorkloadContainerResourceGroupsSection } from './WorkloadContainerResourceGroupsSection';
 
 export type WorkloadContainersApi = WorkloadContainerEditorApi &
   Pick<
@@ -41,6 +43,9 @@ export type WorkloadContainersApi = WorkloadContainerEditorApi &
     | 'stopWorkloadContainer'
     | 'resetWorkloadContainer'
     | 'connectBinaries'
+    | 'resourceGroups'
+    | 'setWorkloadContainerResourceGroups'
+    | 'workloadContainerEnergy'
   >;
 
 type Mode = 'list' | 'create' | { edit: WorkloadContainer };
@@ -340,6 +345,22 @@ export function WorkloadContainersView({
             }}
           />
         </Panel>
+        {/* Only a saved container has resource-group links and energy. */}
+        {editing && (
+          <>
+            <Box sx={{ mt: 3 }}>
+              <WorkloadContainerResourceGroupsSection
+                key={editing.id}
+                t={t}
+                api={api}
+                container={editing}
+              />
+            </Box>
+            <Box sx={{ mt: 3 }}>
+              <WorkloadContainerEnergy key={editing.id} t={t} api={api} containerId={editing.id} />
+            </Box>
+          </>
+        )}
       </>
     );
   }

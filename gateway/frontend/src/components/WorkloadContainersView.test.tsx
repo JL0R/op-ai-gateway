@@ -106,6 +106,17 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       startWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
       stopWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
       resetWorkloadContainer: vi.fn(async (id: string) => makeContainer({ id })),
+      resourceGroups: vi.fn(async () => ({ data: [] })),
+      setWorkloadContainerResourceGroups: vi.fn(async (id: string, ids: string[]) =>
+        makeContainer({ id, resource_group_ids: ids }),
+      ),
+      workloadContainerEnergy: vi.fn(async (_id: string, _days: number) => ({
+        days: [],
+        last_24h_wh: 0,
+        last_30d_wh: 0,
+        last_24h_cost_eur: 0,
+        last_30d_cost_eur: 0,
+      })),
       connectBinaries: vi.fn(async () => {
         if (opts.gatewayUrl === undefined) throw new Error('unavailable');
         return {
@@ -435,6 +446,19 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     await clickRowAction(t.workloadContainerEdit);
     fireEvent.click(screen.getByRole('button', { name: t.cancel }));
     await waitFor(() => expect(api.listWorkloadContainers).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows resource groups and energy in the edit view of a saved container only', async () => {
+    const api = renderView([makeContainer()]);
+    await clickRowAction(t.workloadContainerEdit);
+    expect(await screen.findByText(t.workloadContainerEnergyTitle)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerResourceGroupsHelp)).toBeInTheDocument();
+    await waitFor(() => expect(api.workloadContainerEnergy).toHaveBeenCalledWith('c1', 30));
+    cleanup();
+    renderView([]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
+    await screen.findByLabelText(t.workloadContainerSlugLabel);
+    expect(screen.queryByText(t.workloadContainerEnergyTitle)).not.toBeInTheDocument();
   });
 
   it('shows the short image digest', async () => {

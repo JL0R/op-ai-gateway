@@ -48,6 +48,7 @@ import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
+import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
 import { VendorAccountsView } from './VendorAccountsView';
@@ -323,7 +324,15 @@ export const viewRegistry: Record<View, ViewEntry> = {
     href: '/workload-containers',
     icon: Package,
     gate: (ctx) => ctx.workloadEnabled,
-    render: (ctx) => <WorkloadContainersView t={ctx.t} api={ctx.api} />,
+    render: (ctx) => (
+      <WorkloadContainersView
+        t={ctx.t}
+        api={ctx.api}
+        renderLogs={(container, onClose) => (
+          <WorkloadContainerLogs t={ctx.t} api={ctx.api} container={container} onClose={onClose} />
+        )}
+      />
+    ),
   },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage
