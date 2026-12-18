@@ -87,6 +87,23 @@ func (h *harness) waitText(want string) string {
 	return all.String()
 }
 
+// retained reports whether container id's log ring holds text.
+func (h *harness) retained(id, text string) bool {
+	hub := h.r.logs
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	l := hub.logs[id]
+	if l == nil {
+		return false
+	}
+	for _, e := range l.ring.items() {
+		if strings.Contains(e.Text, text) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *harness) watch(raw string) {
 	h.t.Helper()
 	if err := h.r.SetLogWatch(json.RawMessage(raw)); err != nil {
@@ -132,7 +149,9 @@ func TestLogsMaskRegistryPassword(t *testing.T) {
 func TestLogWatchScrollbackAndEpoch(t *testing.T) {
 	h, pw := logRun(t, nil)
 	_, _ = pw.Write(muxFrame(1, "one\n"))
-	// Retention is unconditional: wait until "one" is in the ring.
+	// Retention is unconditional: wait until "one" is in the ring before the
+	// first watch, so it arrives as scrollback and not as live output.
+	h.waitFor("one retained", func() bool { return h.retained("a", "one") })
 	h.watch(`{"container_ids":["a"],"epochs":{"a":1}}`)
 	var d drained
 	h.waitFor("scrollback with one", func() bool {
