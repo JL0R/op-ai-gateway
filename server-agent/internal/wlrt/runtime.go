@@ -579,6 +579,13 @@ func (r *Runtime) checkWaiter(c *ctr, w *waiter) {
 			break
 		}
 	}
+	if c.admitWait && !now.Before(c.admitDue) {
+		// The admission wait is up at the same moment: it ends as
+		// start_failed/admission_wait, not as a plain stop for want of a
+		// waiter.
+		r.cancel(&c.startupT)
+		r.admissionTimedOut(c)
+	}
 	r.reconcile(c)
 }
 

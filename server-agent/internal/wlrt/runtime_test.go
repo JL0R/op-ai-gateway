@@ -119,6 +119,7 @@ type fakeDocker struct {
 	exitOnStart bool          // Start runs the container, which exits at once with code 1
 	listGate    chan struct{} // when set, ListLabelled waits for it
 	pullGate    chan struct{} // when set, Pull waits for it (or ctx)
+	startGate   chan struct{} // when set, Start waits for it (or ctx)
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -217,7 +218,17 @@ func (f *fakeDocker) Create(_ context.Context, name string, cfg docker.CreateCon
 	return id, nil
 }
 
-func (f *fakeDocker) Start(_ context.Context, id string) error {
+func (f *fakeDocker) Start(ctx context.Context, id string) error {
+	f.mu.Lock()
+	gate := f.startGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("start " + id)
@@ -756,6 +767,23 @@ func TestAdmissionWaitThenStartFailed(t *testing.T) {
 		}
 		h.waitState("o", StateStartFailed)
 	})
+	t.Run("memory on_demand", func(t *testing.T) {
+		fd := newFakeDocker()
+		h := newHarness(t, fd, func(o *Options) { o.AvailableMemoryMB = func() int { return 1024 + 255 } })
+		h.r.Apply(docOf(wspec("o", "on_demand")))
+		ch := h.ensureAsync("o")
+		waitWaiters(h, "o", 1)
+		if st := h.waitState("o", StateStarting); st.Reason != ReasonAdmissionWait {
+			t.Fatalf("reason = %q", st.Reason)
+		}
+		h.adv(30 * time.Second)
+		if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
+			t.Fatalf("Ensure = %v", res.err)
+		}
+		if st := h.waitState("o", StateStartFailed); st.Reason != ReasonAdmissionWait {
+			t.Fatalf("start_failed reason = %q", st.Reason)
+		}
+	})
 	t.Run("zero max means default", func(t *testing.T) {
 		fd := newFakeDocker()
 		h := newHarness(t, fd, func(o *Options) { o.MaxContainers = 0 })
@@ -1166,29 +1194,62 @@ func TestLongPullExtendsDeadlineWithinCap(t *testing.T) {
 	close(fd.pullGate)
 }
 
+// TestPullEndRetimesDeadline: a waiter whose plain startup deadline passes
+// during the pull is answered exactly startup + pull duration after Ensure:
+// not at startup (no pull credit), not at the cap (no re-time when the pull
+// ends). Start is held so the container's own readiness timer never runs and
+// only the waiter's deadline can answer.
 func TestPullEndRetimesDeadline(t *testing.T) {
 	fd := newFakeDocker()
 	fd.pullGate = make(chan struct{})
-	fd.setHealthy(false)
-	h := newHarness(t, fd, func(o *Options) {})
-	s := wspec("o", "on_demand")
-	s.StartupTimeoutSeconds = 300 // the container's own readiness timeout is longer
-	h.r.Apply(docOf(s))
+	fd.startGate = make(chan struct{})
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(wspec("o", "on_demand"))) // startup 30 s
 	ch := h.ensureAsync("o")
 	h.waitState("o", StatePulling)
-	h.adv(100 * time.Second)
+	h.adv(100 * time.Second) // past the plain 30 s deadline
 	close(fd.pullGate)
 	h.waitState("o", StateStarting)
-	h.waitFor("probe", func() bool { return fd.probes() >= 1 })
-	h.adv(299 * time.Second) // 399 s after Ensure: 300 + 100 s pull credit not yet up
+	h.waitFor("start called", func() bool { return len(fd.callsWith("create ")) == 2 })
+	h.adv(29 * time.Second) // 129 s after Ensure
 	select {
 	case r := <-ch:
-		t.Fatalf("returned early: %+v", r)
+		t.Fatalf("returned before startup + pull: %+v", r)
 	default:
 	}
-	h.adv(time.Second)
+	h.adv(time.Second) // 130 s = 30 s startup + 100 s pull
 	if res := recvEnsure(t, ch); !errors.Is(res.err, ErrStartTimeout) {
 		t.Fatalf("Ensure = %v, want ErrStartTimeout", res.err)
+	}
+	close(fd.startGate)
+}
+
+func TestRestartAfterCrashCountedThroughAdmissionTimeout(t *testing.T) {
+	fd := newFakeDocker()
+	var mu sync.Mutex
+	avail := 16384
+	h := newHarness(t, fd, func(o *Options) {
+		o.AvailableMemoryMB = func() int { mu.Lock(); defer mu.Unlock(); return avail }
+	})
+	h.r.Apply(docOf(wspec("p", "pinned")))
+	st := h.waitState("p", StateRunning)
+	mu.Lock()
+	avail = 1100 // the retry after the crash cannot be admitted
+	mu.Unlock()
+	fd.crash(st.DockerID, 1)
+	h.adv(monitorInterval)
+	h.waitState("p", StateBackoff)
+	h.adv(backoffBase) // retry → admission wait
+	h.waitState("p", StateStarting)
+	h.adv(30 * time.Second)
+	h.waitState("p", StateStartFailed)
+	mu.Lock()
+	avail = 16384
+	mu.Unlock()
+	h.adv(backoffDelayFor(2))
+	st = h.waitState("p", StateRunning)
+	if st.Restarts != 1 {
+		t.Fatalf("restarts = %d, want 1 (the crash's restart)", st.Restarts)
 	}
 }
 

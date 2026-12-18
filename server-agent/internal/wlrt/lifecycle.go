@@ -43,9 +43,10 @@ type ctr struct {
 	healthBusy  bool
 	inspectBusy bool
 
-	admitWait bool // waiting in starting/admission_wait
-	restart   bool // start again after the current stop (spec hash change)
-	removed   bool // no longer in the document: stop, clean up, forget
+	admitWait bool      // waiting in starting/admission_wait
+	admitDue  time.Time // when that wait times out
+	restart   bool      // start again after the current stop (spec hash change)
+	removed   bool      // no longer in the document: stop, clean up, forget
 
 	// attemptStarted: the latest attempt got as far as a started Docker
 	// container (a retry after it counts as a restart; a container that

@@ -51,6 +51,7 @@ func (r *Runtime) tryAdmit(c *ctr) {
 	if !c.admitWait {
 		c.admitWait = true
 		r.cancel(&c.startupT)
+		c.admitDue = r.clk.Now().Add(c.startupTimeout())
 		c.startupT = r.after(c.startupTimeout(), func() { c.startupT = nil; r.admissionTimedOut(c) })
 	}
 	r.setState(c, StateStarting, ReasonAdmissionWait)
@@ -77,7 +78,6 @@ func (r *Runtime) admissionTimedOut(c *ctr) {
 	c.admitWait = false
 	c.failures++
 	c.failKind = StateStartFailed
-	c.attemptStarted = false // never ran: its retry is not a restart
 	r.setState(c, StateStartFailed, ReasonAdmissionWait)
 	r.failWaiters(c, ErrStartTimeout)
 	if c.protected() {
