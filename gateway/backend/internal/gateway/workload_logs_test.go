@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -240,5 +241,37 @@ func TestWorkloadLogsStatusOfflineAndUnsupported(t *testing.T) {
 			t.Fatal("watch not released after the view closed")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestIngestWorkloadLogDroppedTextIsNeverTrusted(t *testing.T) {
+	srv := &Server{WorkloadLogs: newRuntimeLogRegistry()}
+	sub, unsub, _ := srv.WorkloadLogs.subscribe("srv-1", "ctr_1")
+	defer unsub()
+	for text, want := range map[string]int64{
+		"":                                      0,
+		"   \t ":                                0,
+		"abc bytes dropped":                     0,
+		"-5 bytes dropped":                      0,
+		"0 bytes dropped":                       0,
+		"99999999999999999999999 bytes dropped": 0,
+		"42 bytes dropped":                      42,
+	} {
+		srv.ingestWorkloadLog("srv-1", json.RawMessage(`{"container_id":"ctr_1","entries":[{"stream":"event","event":"dropped","text":`+strconv.Quote(text)+`}]}`))
+		got := (<-sub.ch).Entries
+		if len(got) != 1 || got[0].Event != "dropped" || got[0].DroppedBytes != want || got[0].Text != "" {
+			t.Fatalf("text %q -> %+v, want dropped_bytes %d", text, got, want)
+		}
+	}
+}
+
+func TestClampTextCutsOnRuneBoundary(t *testing.T) {
+	s := "ab" + "\u00e9\u20ac\U0001F600" // 2 + 2 + 3 + 4 bytes
+	for n, want := range map[int]string{
+		0: "", 2: "ab", 3: "ab", 4: "ab\u00e9", 5: "ab\u00e9", 6: "ab\u00e9", 7: "ab\u00e9\u20ac", 10: "ab\u00e9\u20ac", 11: s, 50: s,
+	} {
+		if got := clampText(s, n); got != want {
+			t.Fatalf("clampText(%d) = %q, want %q", n, got, want)
+		}
 	}
 }

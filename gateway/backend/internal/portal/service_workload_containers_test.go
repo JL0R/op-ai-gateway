@@ -315,39 +315,70 @@ func TestWorkloadContainerGatewayState(t *testing.T) {
 }
 
 func TestWorkloadContainerEffectiveStatePrecedence(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	code := 137
-	since := time.Date(2026, 12, 18, 11, 0, 0, 0, time.UTC)
-	reported := &WorkloadContainerStatus{ID: "ctr_1", State: "crashed", Reason: "oom_killed", Since: since, Restarts: 3, ExitCode: &code, MemoryBytes: 4096}
+	since := now.Add(-time.Hour)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	wlRole := []string{routing.ServerRoleWorkload}
+	docker := []routing.WorkloadKind{{Kind: "docker"}}
+	usable := &WorkloadKindCaps{Allowed: true, Available: true}
+	report := func(k *WorkloadKindCaps, st *WorkloadContainerStatus) *WorkloadCaps {
+		caps := &WorkloadCaps{Docker: k}
+		if st != nil {
+			caps.Containers = []WorkloadContainerStatus{*st}
+		}
+		return caps
+	}
+	crashed := &WorkloadContainerStatus{ID: "ctr_1", State: "crashed", Reason: "oom_killed", Since: since, Restarts: 3, ExitCode: &code, MemoryBytes: 4096}
 	notPermitted := &WorkloadContainerStatus{ID: "ctr_1", State: "not_permitted", Reason: "image_not_allowed"}
-	for _, tt := range []struct {
+	tests := []struct {
 		name       string
-		gwState    string
-		gwReason   string
-		status     *WorkloadContainerStatus
+		roles      []string
+		kinds      []routing.WorkloadKind
+		online     bool
+		features   []string
+		caps       *WorkloadCaps
 		wantState  string
 		wantReason string
 	}{
-		{"missing role wins over a report", "server_missing_role", "", reported, "server_missing_role", ""},
-		{"docker not enabled wins over a report", "docker_not_enabled", "", reported, "docker_not_enabled", ""},
-		{"agent offline wins over a report", "agent_offline", "", reported, "agent_offline", ""},
-		{"agent unsupported wins over a report", "agent_unsupported", "", reported, "agent_unsupported", ""},
-		{"docker not usable wins over a report", "docker_not_usable", "docker_no_access", reported, "docker_not_usable", "docker_no_access"},
-		{"not permitted agent state", "unknown", "", notPermitted, "not_permitted", "image_not_allowed"},
-		{"agent state", "unknown", "", reported, "crashed", "oom_killed"},
-		{"agent omitted the container", "unknown", "", nil, "unknown", ""},
-	} {
+		{"missing role wins over a report", []string{routing.ServerRoleAI}, nil, true, []string{AgentFeatureWorkloadDocker}, report(usable, crashed), "server_missing_role", ""},
+		{"docker not enabled wins over a report", wlRole, nil, true, []string{AgentFeatureWorkloadDocker}, report(usable, crashed), "docker_not_enabled", ""},
+		{"agent offline wins over a report", wlRole, docker, false, nil, report(usable, crashed), "agent_offline", ""},
+		{"agent unsupported wins over a report", wlRole, docker, true, []string{AgentFeatureWorkloadRole}, report(usable, crashed), "agent_unsupported", ""},
+		{"docker not usable wins over a report", wlRole, docker, true, []string{AgentFeatureWorkloadDocker}, report(&WorkloadKindCaps{Allowed: true, Reason: "docker_no_access"}, crashed), "docker_not_usable", "docker_no_access"},
+		{"not permitted agent state", wlRole, docker, true, []string{AgentFeatureWorkloadDocker}, report(usable, notPermitted), "not_permitted", "image_not_allowed"},
+		{"agent state", wlRole, docker, true, []string{AgentFeatureWorkloadDocker}, report(usable, crashed), "crashed", "oom_killed"},
+		{"agent omitted the container", wlRole, docker, true, []string{AgentFeatureWorkloadDocker}, report(usable, nil), "unknown", ""},
+	}
+	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dto := WorkloadContainerDTO{State: tt.gwState, Reason: tt.gwReason}
-			if dto.State == containerStateUnknown {
-				applyContainerStatus(&dto, tt.status)
+			id := "srv" + string(rune('a'+i))
+			srv := routing.AIServer{ID: id, Name: id, Domain: id + ".example.test", Status: routing.ServerStatusActive, Roles: tt.roles, CreatedAt: now, UpdatedAt: now}
+			if err := routes.CreateAIServer(ctx, srv); err != nil {
+				t.Fatal(err)
 			}
-			if dto.State != tt.wantState || dto.Reason != tt.wantReason {
-				t.Fatalf("state = %q/%q, want %q/%q", dto.State, dto.Reason, tt.wantState, tt.wantReason)
+			if tt.kinds != nil {
+				if err := routes.ReplaceWorkloadKinds(ctx, id, tt.kinds); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader.reporting[id] = tt.online
+			svc.agentFeatures = fakeAgentFeatures{id: tt.features}
+			svc.NoteWorkloadCaps(id, tt.caps)
+			c := routing.WorkloadContainer{
+				ID: "ctr_1", Slug: "app", Name: "app", ServerID: id, Image: testContainerImage, MemoryMB: 64, Mode: routing.WorkloadModePinned,
+				IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
+			}
+			dto, err := svc.workloadContainerDTO(ctx, c, nil, false)
+			if err != nil || dto.State != tt.wantState || dto.Reason != tt.wantReason {
+				t.Fatalf("state = %q/%q err=%v, want %q/%q", dto.State, dto.Reason, err, tt.wantState, tt.wantReason)
 			}
 			if tt.wantState == "crashed" && (dto.Since == nil || !dto.Since.Equal(since) || dto.Restarts != 3 || dto.ExitCode == nil || *dto.ExitCode != 137 || dto.MemoryBytes != 4096) {
 				t.Fatalf("agent fields not merged: %+v", dto)
 			}
-			if tt.wantState != "crashed" && tt.wantState != "not_permitted" && (dto.Since != nil || dto.Restarts != 0 || dto.ExitCode != nil) {
+			if tt.wantState != "crashed" && tt.wantState != "not_permitted" && (dto.Since != nil || dto.Restarts != 0 || dto.ExitCode != nil || dto.MemoryBytes != 0) {
 				t.Fatalf("agent fields leaked into a gateway state: %+v", dto)
 			}
 		})

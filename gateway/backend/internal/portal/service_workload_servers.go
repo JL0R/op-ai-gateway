@@ -142,17 +142,22 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 		return nil, false
 	}
 	var extra struct {
-		Containers       []json.RawMessage `json:"containers"`
-		HostCPUBusyNanos uint64            `json:"host_cpu_busy_nanos"`
+		Containers       json.RawMessage `json:"containers"`
+		HostCPUBusyNanos json.RawMessage `json:"host_cpu_busy_nanos"`
 	}
-	if err := json.Unmarshal(raw, &extra); err != nil {
-		// A malformed count or list loses the container part only.
-		extra.Containers, extra.HostCPUBusyNanos = nil, 0
-		c.DroppedContainers++
+	_ = json.Unmarshal(raw, &extra) // the object itself parsed above
+	if len(extra.HostCPUBusyNanos) > 0 {
+		// A wrong-typed counter loses that field only.
+		_ = json.Unmarshal(extra.HostCPUBusyNanos, &c.HostCPUBusyNanos)
 	}
-	c.HostCPUBusyNanos = extra.HostCPUBusyNanos
+	var entries []json.RawMessage
+	if len(extra.Containers) > 0 && string(extra.Containers) != "null" {
+		if err := json.Unmarshal(extra.Containers, &entries); err != nil {
+			c.DroppedContainers++
+		}
+	}
 	seen := map[string]bool{}
-	for i, entry := range extra.Containers {
+	for i, entry := range entries {
 		st, ok := parseWorkloadContainer(entry)
 		if i >= maxWorkloadContainerEntries || !ok || seen[st.ID] {
 			c.DroppedContainers++

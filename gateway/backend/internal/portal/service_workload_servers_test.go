@@ -322,3 +322,16 @@ func TestParseWorkloadCapsContainersDropsInvalidEntryOnly(t *testing.T) {
 		t.Fatalf("cap: ok=%v n=%d dropped=%d", ok, len(capped.Containers), capped.DroppedContainers)
 	}
 }
+
+func TestParseWorkloadCapsWrongTypedBusyKeepsContainers(t *testing.T) {
+	for _, busy := range []string{`"lots"`, `-1`, `1.5`, `[1]`} {
+		caps, ok := ParseWorkloadCaps(json.RawMessage(`{"host_cpu_busy_nanos":` + busy + `,"containers":[{"id":"c1","state":"running"}]}`))
+		if !ok || caps.HostCPUBusyNanos != 0 || len(caps.Containers) != 1 || caps.DroppedContainers != 0 {
+			t.Fatalf("busy %s: ok=%v caps=%+v", busy, ok, caps)
+		}
+	}
+	caps, ok := ParseWorkloadCaps(json.RawMessage(`{"host_cpu_busy_nanos":7,"containers":"nope"}`))
+	if !ok || caps.HostCPUBusyNanos != 7 || len(caps.Containers) != 0 || caps.DroppedContainers != 1 {
+		t.Fatalf("bad list: ok=%v caps=%+v", ok, caps)
+	}
+}

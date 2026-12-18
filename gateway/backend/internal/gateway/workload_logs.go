@@ -131,8 +131,10 @@ func (s *Server) ingestWorkloadLog(serverID string, raw json.RawMessage) {
 			case "dropped":
 				// The agent words the count ("N bytes dropped"); only the
 				// number is relayed, as a typed field.
-				if n, err := strconv.ParseInt(strings.Fields(e.Text + " ")[0], 10, 64); err == nil && n > 0 {
-					entry.DroppedBytes = n
+				if f := strings.Fields(e.Text); len(f) > 0 {
+					if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > 0 {
+						entry.DroppedBytes = n
+					}
 				}
 			}
 		default:
@@ -162,9 +164,8 @@ func clampText(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	s = s[:n]
-	for len(s) > 0 && !utf8.ValidString(s[max(0, len(s)-utf8.UTFMax):]) {
-		s = s[:len(s)-1]
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
-	return s
+	return s[:n]
 }
