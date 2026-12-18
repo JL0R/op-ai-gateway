@@ -615,7 +615,7 @@ func main() {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
 		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS)
 		defer workloadRuntime.Close()
-		deps.WorkloadRuntime = workloadRuntime
+		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
 	}
 
 	a := agent.NewFromDeps(cfg, deps)

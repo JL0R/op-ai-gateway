@@ -5,14 +5,19 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"log/slog"
 	"net"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
+	"op-ai-server-agent/internal/proxy"
 	"op-ai-server-agent/internal/wlrt"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"op-ai-server-agent/internal/workload"
 	"os"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	runtimectl "op-ai-server-agent/internal/runtime"
 )
@@ -61,4 +66,53 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string) *wlrt.
 		})
 	}
 	return wlrt.New(o)
+}
+
+// workloadRouterLeafRecheck is how often the router's certificate lookup
+// re-reads the leaf directory, so a first install or a renewal is picked up
+// without a restart.
+const workloadRouterLeafRecheck = time.Minute
+
+// workloadRouterApplier applies each workload document to the runtime and then
+// (re)binds the router to the document's effective port (0 = do not listen).
+// The bind host is operator-controlled (workload_router_bind, else the leaf's
+// mesh identity), never gateway-supplied.
+//
+// It embeds the runtime so the status feed (Status, Transitions) and Close
+// pass through.
+type workloadRouterApplier struct {
+	*wlrt.Runtime
+	host    string
+	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+}
+
+func (a *workloadRouterApplier) Apply(doc wlrt.Document) {
+	a.Runtime.Apply(doc)
+	if err := a.StartRouter(a.host, doc.RouterPort, a.getCert); err != nil {
+		slog.Warn("workload router failed to start; the next document retries", "error", err.Error())
+	}
+}
+
+// newWorkloadRouterApplier wraps rt with the router wiring of cfg.
+func newWorkloadRouterApplier(cfg config.Config, rt *wlrt.Runtime) *workloadRouterApplier {
+	host := cfg.WorkloadRouterBind
+	if host == "" {
+		host = proxy.DeriveBindHost(cfg.CertDir)
+	}
+	a := &workloadRouterApplier{Runtime: rt, host: host}
+	if cfg.CertDir != "" {
+		leaf := proxy.NewLeafHolder(cfg.CertDir)
+		var mu sync.Mutex
+		var last time.Time
+		a.getCert = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			mu.Lock()
+			if !leaf.Loaded() || time.Since(last) >= workloadRouterLeafRecheck {
+				last = time.Now()
+				_ = leaf.Reload() // keeps the previous leaf on error
+			}
+			mu.Unlock()
+			return leaf.GetCertificate(h)
+		}
+	}
+	return a
 }

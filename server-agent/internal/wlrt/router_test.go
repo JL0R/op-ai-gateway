@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type fakeEnsurer struct {
+	addr     string
+	err      error
+	released atomic.Int32
+	opened   atomic.Int32
+	openRel  atomic.Int32
+	gotID    atomic.Value
+}
+
+func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), error) {
+	f.gotID.Store(id)
+	if f.err != nil {
+		return "", noop, f.err
+	}
+	return f.addr, func() { f.released.Add(1) }, nil
+}
+
+func (f *fakeEnsurer) Open(string) func() {
+	f.opened.Add(1)
+	return func() { f.openRel.Add(1) }
+}
+
+const testToken = "s3cret-token"
+
+func routerServer(t *testing.T, fe *fakeEnsurer) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(newRouter(fe, func() string { return testToken }))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func hostOf(s *httptest.Server) string { return strings.TrimPrefix(s.URL, "http://") }
+
+func authedGet(t *testing.T, url string, hdr map[string]string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
+func TestRouterRejectsWrongToken(t *testing.T) {
+	fe := &fakeEnsurer{addr: "127.0.0.1:1"}
+	srv := routerServer(t, fe)
+	for _, auth := range []string{"", "Bearer wrong", "Bearer " + testToken + "x", testToken, "Basic " + testToken} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/c/abc/x", nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 401 || body["code"] != "router.unauthorized" {
+			t.Errorf("auth %q: status %d body %v", auth, resp.StatusCode, body)
+		}
+	}
+	if fe.gotID.Load() != nil {
+		t.Error("Ensure ran for an unauthorized request")
+	}
+}
+
+func TestRouterProxiesAndStripsAuthorization(t *testing.T) {
+	var got *http.Request
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(context.Background())
+		_, _ = io.WriteString(w, "hello")
+	}))
+	defer up.Close()
+	fe := &fakeEnsurer{addr: hostOf(up)}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/abc/a%2Fb/sub?x=1&y=two", map[string]string{
+		"X-Forwarded-For": "203.0.113.9", "X-Forwarded-Prefix": "/containers/app", "X-Forwarded-Proto": "https",
+		"X-Forwarded-Host": "gw.example",
+	})
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(b) != "hello" {
+		t.Fatalf("status %d body %q", resp.StatusCode, b)
+	}
+	if got.Header.Get("Authorization") != "" {
+		t.Error("Authorization reached the container")
+	}
+	if got.URL.EscapedPath() != "/a%2Fb/sub" || got.URL.RawQuery != "x=1&y=two" {
+		t.Errorf("target %s ? %s", got.URL.EscapedPath(), got.URL.RawQuery)
+	}
+	if got.Header.Get("X-Forwarded-For") != "203.0.113.9" || got.Header.Get("X-Forwarded-Prefix") != "/containers/app" ||
+		got.Header.Get("X-Forwarded-Proto") != "https" || got.Header.Get("X-Forwarded-Host") != "gw.example" {
+		t.Errorf("forwarded headers changed: %v", got.Header)
+	}
+	if fe.gotID.Load() != "abc" {
+		t.Errorf("id %v", fe.gotID.Load())
+	}
+	time.Sleep(50 * time.Millisecond)
+	if fe.released.Load() != 1 {
+		t.Errorf("released %d", fe.released.Load())
+	}
+}
+
+func TestRouterNeverHealthyGives503StartTimeout(t *testing.T) {
+	fe := &fakeEnsurer{err: ErrStartTimeout}
+	srv := routerServer(t, fe)
+	resp := authedGet(t, srv.URL+"/c/abc/", nil)
+	b, _ := io.ReadAll(resp.Body)
+	var body map[string]string
+	if err := json.Unmarshal(b, &body); err != nil {
+		t.Fatalf("body %q: %v", b, err)
+	}
+	if resp.StatusCode != 503 || body["code"] != "container.unavailable" || body["reason"] != "start_timeout" {
+		t.Fatalf("status %d body %s", resp.StatusCode, b)
+	}
+	for _, c := range []struct {
+		err    error
+		status int
+		reason string
+	}{
+		{ErrNotFound, 404, ""},
+		{ErrUnavailable{Reason: "force_stopped"}, 503, "force_stopped"},
+		{ErrUnavailable{Reason: "docker_not_usable"}, 503, "docker_not_usable"},
+	} {
+		fe.err = c.err
+		r := authedGet(t, srv.URL+"/c/abc/", nil)
+		var m map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if r.StatusCode != c.status || m["reason"] != c.reason {
+			t.Errorf("%v: status %d body %v", c.err, r.StatusCode, m)
+		}
+	}
+}
+
+func TestRouterUpstreamUnreachable(t *testing.T) {
+	up := httptest.NewServer(http.NotFoundHandler())
+	addr := hostOf(up)
+	up.Close()
+	srv := routerServer(t, &fakeEnsurer{addr: addr})
+	resp := authedGet(t, srv.URL+"/c/abc/", nil)
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 503 || !strings.Contains(string(b), `"reason":"upstream_unreachable"`) || strings.Contains(string(b), addr) {
+		t.Fatalf("status %d body %s", resp.StatusCode, b)
+	}
+}
+
+func TestRouterPassesContainerStatusAndHeaders(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Mcp-Session-Id", "sess-1")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer up.Close()
+	srv := routerServer(t, &fakeEnsurer{addr: hostOf(up)})
+	resp := authedGet(t, srv.URL+"/c/abc/mcp", nil)
+	if resp.StatusCode != 202 || resp.Header.Get("Mcp-Session-Id") != "sess-1" {
+		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
+	}
+}
+
+func TestRouterSSEQuietStreamStaysOpen(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "data: two\n\n")
+	}))
+	defer up.Close()
+	srv := routerServer(t, &fakeEnsurer{addr: hostOf(up)})
+	resp := authedGet(t, srv.URL+"/c/abc/events", nil)
+	buf := make([]byte, 64)
+	n, err := resp.Body.Read(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "one") {
+		t.Fatalf("first event: %q %v", buf[:n], err)
+	}
+	// Silent for longer than a (shortened) gateway-side idle threshold.
+	time.Sleep(400 * time.Millisecond)
+	close(release)
+	rest, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(rest), "two") {
+		t.Fatalf("stream cut: %q", rest)
+	}
+}
+
+func TestRouterWebSocketEcho(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, b, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if c.Write(r.Context(), typ, b) != nil {
+				return
+			}
+		}
+	}))
+	defer up.Close()
+	fe := &fakeEnsurer{addr: hostOf(up)}
+	srv := routerServer(t, fe)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/c/abc/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Write(ctx, websocket.MessageText, []byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	_, b, err := c.Read(ctx)
+	if err != nil || string(b) != "ping" {
+		t.Fatalf("echo %q %v", b, err)
+	}
+	if fe.opened.Load() != 1 || fe.openRel.Load() != 0 || fe.released.Load() != 0 {
+		t.Errorf("while open: opened %d openRel %d released %d", fe.opened.Load(), fe.openRel.Load(), fe.released.Load())
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
+	deadline := time.Now().Add(5 * time.Second)
+	for (fe.openRel.Load() != 1 || fe.released.Load() != 1) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fe.openRel.Load() != 1 || fe.released.Load() != 1 {
+		t.Errorf("after close: openRel %d released %d", fe.openRel.Load(), fe.released.Load())
+	}
+}

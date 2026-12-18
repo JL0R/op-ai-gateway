@@ -11,6 +11,7 @@ import (
 	"op-ai-server-agent/internal/wlrt/docker"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -171,6 +172,12 @@ type Runtime struct {
 	statusMu sync.Mutex
 	status   []sample.WorkloadContainerStatus
 
+	// The router (listener.go): token is the applied document's bearer secret.
+	token        atomic.Pointer[string]
+	routerMu     sync.Mutex
+	router       *routerListener
+	routerClosed bool
+
 	// Owner-only state below.
 	ctrs      map[string]*ctr
 	timers    map[*tref]struct{}
@@ -306,6 +313,8 @@ func (r *Runtime) goDocker(work func(ctx context.Context) func()) {
 // Apply reconciles the containers to doc. The first Apply also adopts or
 // removes the labelled containers a previous agent left behind.
 func (r *Runtime) Apply(doc Document) {
+	tok := doc.RouterToken
+	r.token.Store(&tok)
 	r.call(func() { r.apply(doc) })
 }
 
@@ -410,6 +419,7 @@ func (r *Runtime) Transitions() <-chan struct{} { return r.transitions }
 // Close stops the owner, cancels in-flight Docker calls and waits for every
 // side goroutine. Containers keep running: the next agent adopts them.
 func (r *Runtime) Close() {
+	r.stopRouter()
 	r.closeOnce.Do(func() {
 		r.post(r.handleClose)
 	})
