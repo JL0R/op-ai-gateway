@@ -33,6 +33,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerHealthPathInvalid, status: http.StatusBadRequest, code: "container.health_path_invalid", msg: "the health path must start with a slash"},
 	{err: portal.ErrContainerActionInvalid, status: http.StatusBadRequest, code: "container.action_invalid", msg: "action must be start, stop or reset"},
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
+	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
 }
 
 // writeWorkloadContainerError never includes request values in the message.
@@ -86,7 +87,7 @@ func (s *Server) handlePortalWorkloadContainers(w http.ResponseWriter, r *http.R
 }
 
 // handlePortalWorkloadContainerItem backs /api/portal/workload-containers/{id}
-// (GET, PUT, DELETE), .../secrets (PUT) and .../start|stop|reset (POST). The
+// (GET, PUT, DELETE), .../secrets (PUT), .../resource-groups (PUT) and .../start|stop|reset (POST). The
 // module guard answers before any lookup.
 func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
@@ -116,6 +117,22 @@ func (s *Server) handlePortalWorkloadContainerItem(w http.ResponseWriter, r *htt
 			return
 		}
 		dto, err := s.Portal.SetWorkloadContainerSecrets(r.Context(), token, id, body.Set, body.Clear)
+		if err != nil {
+			writeWorkloadContainerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+	case "resource-groups":
+		if !requireMethod(w, r, http.MethodPut) {
+			return
+		}
+		var body struct {
+			ResourceGroupIDs []string `json:"resource_group_ids"`
+		}
+		if !decodeWorkloadContainerBody(w, r, &body) {
+			return
+		}
+		dto, err := s.Portal.SetWorkloadContainerResourceGroups(r.Context(), token, id, body.ResourceGroupIDs)
 		if err != nil {
 			writeWorkloadContainerError(w, err)
 			return

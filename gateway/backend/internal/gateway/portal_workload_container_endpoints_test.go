@@ -173,3 +173,76 @@ func TestPortalWorkloadContainerSecretsNeverEchoed(t *testing.T) {
 		t.Fatalf("get = %s", rec.Body.String())
 	}
 }
+
+func TestPortalWorkloadContainerResourceGroupRoutes(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	do := func(cookie *http.Cookie, method, path, body string) (int, string, []byte) {
+		rec := doJSON(t, env.srv, cookie, method, path, body)
+		code := ""
+		if rec.Code >= 400 {
+			code = errorCode(t, rec)
+		}
+		return rec.Code, code, rec.Body.Bytes()
+	}
+	code, _, raw := do(env.owner, http.MethodPost, "/api/portal/workload-containers", containerBody(nil))
+	if code != http.StatusCreated {
+		t.Fatalf("create container = %d %s", code, raw)
+	}
+	var ctr portal.WorkloadContainerDTO
+	_ = json.Unmarshal(raw, &ctr)
+	code, _, raw = do(env.owner, http.MethodPost, "/api/portal/resource-groups", `{"name":"RG","admin_group_ids":["`+env.adminGroupID+`"]}`)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("create rg = %d %s", code, raw)
+	}
+	var rg portal.ResourceGroupDTO
+	_ = json.Unmarshal(raw, &rg)
+
+	// Container side.
+	cpath := "/api/portal/workload-containers/" + ctr.ID + "/resource-groups"
+	code, _, raw = do(env.owner, http.MethodPut, cpath, `{"resource_group_ids":["`+rg.ID+`"]}`)
+	var got portal.WorkloadContainerDTO
+	_ = json.Unmarshal(raw, &got)
+	if code != http.StatusOK || len(got.ResourceGroupIDs) != 1 || got.ResourceGroupIDs[0] != rg.ID {
+		t.Fatalf("link = %d %s", code, raw)
+	}
+	if code, ec, _ := do(env.owner, http.MethodPut, cpath, `{"resource_group_ids":["rgrp_ghost"]}`); code != http.StatusNotFound || ec != "resource_group.not_found" {
+		t.Fatalf("unknown group = %d %q", code, ec)
+	}
+	if code, ec, _ := do(env.stranger, http.MethodPut, cpath, `{"resource_group_ids":[]}`); code != http.StatusNotFound || ec != "container.not_found" {
+		t.Fatalf("stranger = %d %q", code, ec)
+	}
+	if code, _, _ := do(env.owner, http.MethodGet, cpath, ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET = %d", code)
+	}
+	if code, _, _ := do(env.owner, http.MethodPut, cpath, `{`); code != http.StatusBadRequest {
+		t.Fatalf("bad json = %d", code)
+	}
+
+	// Resource-group side.
+	rpath := "/api/portal/resource-groups/" + rg.ID
+	code, _, raw = do(env.owner, http.MethodPut, rpath+"/containers", `{"container_ids":[]}`)
+	var rgGot portal.ResourceGroupDTO
+	_ = json.Unmarshal(raw, &rgGot)
+	if code != http.StatusOK || len(rgGot.ContainerIDs) != 0 {
+		t.Fatalf("unlink = %d %s", code, raw)
+	}
+	code, _, raw = do(env.owner, http.MethodPut, rpath+"/containers", `{"container_ids":["`+ctr.ID+`"]}`)
+	_ = json.Unmarshal(raw, &rgGot)
+	if code != http.StatusOK || len(rgGot.ContainerIDs) != 1 {
+		t.Fatalf("relink = %d %s", code, raw)
+	}
+	if code, ec, _ := do(env.owner, http.MethodPut, rpath+"/containers", `{"container_ids":["ctr_ghost"]}`); code != http.StatusNotFound || ec != "container.not_found" {
+		t.Fatalf("unknown container = %d %q", code, ec)
+	}
+	if code, ec, _ := do(env.stranger, http.MethodPut, rpath+"/containers", `{"container_ids":[]}`); code != http.StatusNotFound || ec != "resource_group.not_found" {
+		t.Fatalf("stranger = %d %q", code, ec)
+	}
+	code, _, raw = do(env.owner, http.MethodGet, rpath+"/container-candidates", "")
+	if code != http.StatusOK || !strings.Contains(string(raw), ctr.ID) {
+		t.Fatalf("candidates = %d %s", code, raw)
+	}
+	setWorkloadSwitch(t, env.settings, false)
+	if code, ec, _ := do(env.owner, http.MethodPut, rpath+"/containers", `{"container_ids":[]}`); code != http.StatusConflict || ec != "workload.module_disabled" {
+		t.Fatalf("module off = %d %q", code, ec)
+	}
+}

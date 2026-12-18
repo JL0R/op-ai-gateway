@@ -310,6 +310,8 @@ type API interface {
 	SetResourceGroupProvisions(context.Context, auth.Token, string, []routing.ResourceGroupProvision) error
 	SetResourceGroupServers(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
 	SetResourceGroupVendorAccounts(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
+	SetResourceGroupContainers(context.Context, auth.Token, string, []string) (ResourceGroupDTO, error)
+	ResourceGroupContainerCandidates(context.Context, auth.Token, string) ([]WorkloadContainerDTO, error)
 	SetServerAdminGroups(context.Context, auth.Token, string, []string) (ServerDTO, error)
 	SetServerCertificateOverride(context.Context, auth.Token, string, string) (ServerDTO, error)
 	SetServerEnergyConfig(context.Context, auth.Token, string, float64, float64, float64, float64, string) (ServerDTO, error)
@@ -328,6 +330,8 @@ type API interface {
 	DeleteWorkloadContainer(context.Context, auth.Token, string) error
 	SetWorkloadContainerSecrets(context.Context, auth.Token, string, map[string]string, []string) (WorkloadContainerDTO, error)
 	SetWorkloadContainerAdminState(context.Context, auth.Token, string, string) (WorkloadContainerDTO, error)
+	SetWorkloadContainerResourceGroups(context.Context, auth.Token, string, []string) (WorkloadContainerDTO, error)
+	ContainerAccess(context.Context, auth.Token, string) (routing.WorkloadContainer, error)
 	SetVendorAccountShareLevel(context.Context, auth.Token, string, SetVendorAccountShareLevelRequest) (VendorAccountDTO, error)
 	SetVendorAccountShareUsage(context.Context, auth.Token, string, SetVendorAccountShareUsageRequest) (VendorAccountDTO, error)
 	SetVendorAccountPrice(context.Context, auth.Token, string, VendorAccountPriceInput) (VendorAccountPriceDTO, error)

@@ -122,6 +122,10 @@ func (s *Server) handlePortalResourceGroupItem(w http.ResponseWriter, r *http.Re
 		s.handlePortalResourceGroupProvisionCandidates(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "vendor-accounts":
 		s.handlePortalResourceGroupVendorAccounts(w, r, token, id)
+	case len(parts) == 2 && parts[1] == "containers":
+		s.handlePortalResourceGroupContainers(w, r, token, id)
+	case len(parts) == 2 && parts[1] == "container-candidates":
+		s.handlePortalResourceGroupContainerCandidates(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "vendor-account-candidates":
 		s.handlePortalResourceGroupVendorAccountCandidates(w, r, token, id)
 	default:
@@ -301,6 +305,51 @@ func (s *Server) handlePortalResourceGroupVendorAccountCandidates(w http.Respons
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
 
+// handlePortalResourceGroupContainers backs PUT
+// /api/portal/resource-groups/{id}/containers: replaces the set of workload
+// containers linked into the group (the manager-side twin of PUT
+// /api/portal/workload-containers/{id}/resource-groups, keyed on
+// "container_ids"). portal.Service.SetResourceGroupContainers decides: the group
+// (404 resource_group.not_found) and, for each container added, the workload
+// right on its server (404 container.not_found).
+func (s *Server) handlePortalResourceGroupContainers(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		ContainerIDs []string `json:"container_ids"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
+		return
+	}
+	dto, err := s.Portal.SetResourceGroupContainers(r.Context(), token, id, body.ContainerIDs)
+	if err != nil {
+		writePortalResourceGroupError(w, err, codeResourceGroupUpdateFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handlePortalResourceGroupContainerCandidates backs GET
+// /api/portal/resource-groups/{id}/container-candidates: the container
+// definitions the caller may add to the group.
+func (s *Server) handlePortalResourceGroupContainerCandidates(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	data, err := s.Portal.ResourceGroupContainerCandidates(r.Context(), token, id)
+	if err != nil {
+		writePortalResourceGroupError(w, err, "resource_group.container_candidates_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}
+
 // handlePortalResourceGroupProvisions backs GET/PUT
 // /api/portal/resource-groups/{id}/provisions (Resource Groups Phase 2,
 // Task 5, spec 2026-08-12-resource-groups-phase-2-provisioning): GET lists
@@ -468,6 +517,9 @@ var portalResourceGroupErrRows = []errRow{
 	{err: portal.ErrVendorAccountNotShared, status: http.StatusBadRequest, code: codeVendorAccountNotShared, msg: "only a full vendor account can be added to a resource group; raise its share level first"},
 	{err: portal.ErrResourceGroupVendorAccountSystemGroupMismatch, status: http.StatusBadRequest, code: codeResourceGroupVendorAccountSystemGroupMismatch, msg: msgResourceGroupVendorAccountSystemGroupMismatch},
 	{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
+	// The workload-container link (PUT .../containers): an unknown container and one on
+	// a server the caller does not manage are the same 404; the module guard is a 409.
+	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: "container.not_found", msg: "container not found"},
 }
 
 func writePortalResourceGroupError(w http.ResponseWriter, err error, defaultCode string) {
