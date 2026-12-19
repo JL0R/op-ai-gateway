@@ -1,0 +1,12 @@
+{
+  "type": "search",
+  "query": {"original": "go"},
+  "web": {
+    "type": "search",
+    "results": [
+      {"title": "The <strong>Go</strong> Programming Language", "url": "https://go.dev/", "description": "Go is an <strong>open source</strong> programming language &amp; toolchain.", "age": "2 days ago", "page_age": "2026-12-17T10:00:00"},
+      {"title": "Blocked", "url": "https://blocked.example/x", "description": "Dropped by the filter."},
+      {"title": "golang/go", "url": "https://github.com/golang/go", "description": "The Go programming language.", "page_age": "2026-11-01T00:00:00"}
+    ]
+  }
+}

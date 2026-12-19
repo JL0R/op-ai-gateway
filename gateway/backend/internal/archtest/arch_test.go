@@ -105,6 +105,7 @@ var allowedDeps = map[string][]string{
 		"internal/mail",
 		"internal/mcpconf",
 		"internal/mcpgw",
+		"internal/mcpgw/websearch",
 		"internal/netbird",
 		"internal/ping",
 		"internal/portal",
@@ -129,6 +130,13 @@ var allowedDeps = map[string][]string{
 	// and portal).
 	"internal/mcpgw": {
 		"internal/auth",
+		"internal/routing",
+	},
+	// websearch is the built-in web search server; it implements mcpgw.Builtin
+	// and, like every package but mcpgw, never imports the MCP SDK.
+	"internal/mcpgw/websearch": {
+		"internal/mcpconf",
+		"internal/mcpgw",
 		"internal/routing",
 	},
 	"internal/netbird": {},
@@ -421,7 +429,7 @@ func TestForbiddenEdges(t *testing.T) {
 		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
 		// Directory without mcpgw naming it. An edge back would make the SDK
 		// package depend on the whole serving path.
-		forbid(t, []string{"internal/mcpgw"},
+		forbid(t, []string{"internal/mcpgw", "internal/mcpgw/websearch"},
 			[]string{"internal/gateway", "internal/portal"},
 			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
 	})

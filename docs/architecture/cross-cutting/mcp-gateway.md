@@ -195,3 +195,79 @@ the next request, and to open listen streams through a list change.
 | a server is disabled, deleted or unlinked between list and call | the next call is unknown-tool (`refused`); open listen streams get a list change |
 | the module is switched off, a token is disabled or loses MCP access, the grant is unlinked, or a read fails while a stream is open | the 60 s re-check ends the stream; the client reconnects and meets the normal refusal |
 | gateway restart | no MCP session state exists, so clients of every revision continue; only open `subscriptions/listen` streams drop, and clients reopen them |
+
+## 8. The built-in web search server
+
+Kind `builtin_web_search`, in `internal/mcpgw/websearch` (it implements `mcpgw.Builtin` and never
+imports the MCP SDK). The tool `web_search` is described here; `web_fetch` follows with the fetch
+work. The package imports only `mcpgw`, `mcpconf` and `routing`.
+
+### 8.1 Providers
+
+| Provider | Request | Credential |
+|---|---|---|
+| `searxng` | `GET <searxng_url>/search?q=…&format=json` (JSON output must be enabled on the instance) | optional `searxng_auth_header`, sent as `Authorization` |
+| `brave` | `GET https://api.search.brave.com/res/v1/web/search?q=…&count=…` | `brave_api_key`, sent as `X-Subscription-Token` |
+| `duckduckgo` | `GET https://html.duckduckgo.com/html/?q=…`, result page parsed ([§8.4](#84-the-duckduckgo-provider)) | none |
+
+- **Plain client, 15 s timeout.** Provider requests go through a plain `http.Client`, not the
+  public-address client of ADR-164: the provider URL is operator-set, so a SearXNG on the mesh is
+  reachable. The client keeps no cookies and follows a redirect only within the host it was sent to,
+  so the key or auth header never reaches another host.
+- **Freshness** (`day`, `week`, `month`, `year`) maps to SearXNG `time_range` (`day`, `week`,
+  `month`, `year`), Brave `freshness` (`pd`, `pw`, `pm`, `py`) and DuckDuckGo `df` (`d`, `w`, `m`,
+  `y`). Titles and snippets are stripped of markup.
+- **Errors.** `401` and `403` are `provider_auth_failed`, `429` is `provider_rate_limited`, any other
+  failure (other status, network error, timeout, unreadable answer) is `provider_unavailable`; DuckDuckGo
+  adds `provider_blocked`. They become a tool error carrying the code and nothing else: the provider
+  body is neither returned nor logged, and no secret is ever logged.
+- **Secrets** are opened per call (`mcpconf.OpenSecrets` with the capture cipher) and live only in
+  that call.
+
+### 8.2 `web_search` and the domain filter
+
+- **Arguments:** `query` (1 to 400 characters), `count` (at least 1, capped at the instance's
+  `max_results`, which is also the default), `freshness`. Anything else is the tool error
+  `invalid_arguments`.
+- **The provider is asked for up to twice the count** (at most 20), because filtering drops hits.
+- **Narrowing.** In allowlist mode with 1 to 10 domains the query gets ` (site:a.com OR site:b.com)`
+  appended; with more than 10 it is left unchanged, and a blocklist never changes it. An empty
+  allowlist reaches nothing, so no provider call is made.
+- **Post-filtering is the guarantee.** Every hit is checked against the instance's filter and against
+  `mcpconf.ExtraFilters(ctx)` (the client's extra narrowing, which can only add restrictions) through
+  `mcpconf.AllowsAll`, in both modes, whatever the provider did with `site:`.
+- **Host matching is robust, path prefixes are best effort.** A URL with userinfo is dropped; the host
+  is case-folded, stripped of a trailing dot and compared in IDNA form, the port is ignored and the
+  decoded path is cleaned (`%2e%2e` is resolved) before a prefix is compared. Blocklist path prefixes
+  are best effort (case-sensitive, matched per path segment): a blocklisted path is not a security
+  boundary against a server that serves the same content under another spelling of the path.
+- **Result.** One text block with a numbered list (`1. Title`, the URL, the snippet cut to 300
+  characters) and no `structuredContent` on the wire. For in-process callers `Result.Structured` holds
+  the surviving `[]Hit`; hosted web search reads it through `CallServerTool`.
+
+### 8.3 The test button
+
+`POST /api/portal/mcp-servers/{id}/test` (admin) runs one search against the instance's provider with
+the stored settings or, when the body `{"settings": {…}}` carries the unsaved form values, with those (a
+secret key absent from the body keeps the stored value, `""` clears it). It answers `200 {"ok":true}`
+or `200 {"ok":false,"error_code":"provider_…"}`; a failed test does not block saving. The merged settings
+exist in memory for the call only and nothing of them is stored or logged. A test of a DuckDuckGo
+instance counts against the self-throttle below.
+
+### 8.4 The DuckDuckGo provider
+
+A keyless provider that reads the HTML result page, **unreliable by nature** and an opt-in the portal
+marks as "no guarantee, may stop working at any time". Whether DuckDuckGo's terms allow this use is
+for the operator to judge.
+
+- **Honest requests:** the fixed User-Agent `op-ai-gateway-web-fetch/<version>`, no cookies kept
+  between searches, no browser impersonation, no proxy rotation, no CAPTCHA solving.
+- **Self-throttling**, shared by all instances in the process: at most one search per 2 s and 20 per
+  minute. A search waits for its slot for up to 10 s, then fails with `provider_rate_limited`.
+- **Blocks.** A challenge page (the `anomaly-modal` markup) or an HTTP `202`, `403` or `429` is
+  `provider_blocked`, never an empty result. After one, the provider backs off for 10 minutes and every
+  call fails fast with `provider_blocked` and without a request. The time of the last block is shown
+  on the instance (`provider_blocked_at`, read through `websearch.DuckDuckGoLastBlock`).
+- **The parser** is covered by recorded fixture pages (results, challenge, no container). A page with
+  no result container at all is `provider_unavailable`, not "no results", so a layout change stays
+  visible; a container with no result is an honest empty list.

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -473,3 +474,14 @@ func TestMCPAcceptsImageEditSizedBody(t *testing.T) {
 }
 
 func portalMcpChangeAll() portal.McpChange { return portal.McpChange{All: true} }
+
+func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
+	b := newMCPBuiltins(nil, newMCPProviderClient())
+	if _, ok := b[mcpconf.KindWebSearch]; !ok {
+		t.Fatalf("builtins = %v, want the web search kind registered", b)
+	}
+	tools, err := b[mcpconf.KindWebSearch].Tools(context.Background(), mcpgw.Principal{}, routing.McpServer{Kind: mcpconf.KindWebSearch})
+	if err != nil || len(tools) != 1 || tools[0].Name != "web_search" {
+		t.Fatalf("tools = %+v, %v", tools, err)
+	}
+}

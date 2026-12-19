@@ -4,10 +4,14 @@
 package gateway
 
 import (
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/portal"
 	"strconv"
 	"strings"
@@ -110,7 +114,7 @@ func (s *Server) handlePortalMcpServers(w http.ResponseWriter, r *http.Request) 
 }
 
 // handlePortalMcpServerItem backs /api/portal/mcp-servers/{id} (GET, PATCH,
-// DELETE), .../resource-groups (PUT) and .../calls (GET). The module guard
+// DELETE), .../resource-groups (PUT), .../calls (GET) and .../test (POST). The module guard
 // answers before any lookup.
 func (s *Server) handlePortalMcpServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
@@ -132,6 +136,8 @@ func (s *Server) handlePortalMcpServerItem(w http.ResponseWriter, r *http.Reques
 		s.handleMcpServerResourceGroups(w, r, token, id)
 	case "calls":
 		s.handleMcpServerCalls(w, r, token, id)
+	case "test":
+		s.handleMcpServerTest(w, r, token, id)
 	default:
 		http.NotFound(w, r)
 	}
@@ -256,3 +262,39 @@ func (s *Server) handlePortalResourceGroupMcpServerCandidates(w http.ResponseWri
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }
+
+// handleMcpServerTest backs POST /api/portal/mcp-servers/{id}/test: one test
+// search against the provider of a web search instance, with the stored settings
+// or, when the body {"settings": {...}} carries the unsaved form values, those
+// (secret keys as for PATCH). It answers 200 {"ok":true} or 200
+// {"ok":false,"error_code":"provider_..."}: a failed test is information and
+// does not block saving. The settings live in memory for the call; the answer
+// never carries a provider body.
+func (s *Server) handleMcpServerTest(w http.ResponseWriter, r *http.Request, token auth.Token, id string) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var body struct {
+		Settings json.RawMessage `json:"settings"`
+	}
+	if r.ContentLength != 0 && !decodeSecretBearingBody(w, r, &body) {
+		return
+	}
+	set, err := s.Portal.McpWebSearchSettingsForTest(r.Context(), token, id, body.Settings)
+	if err != nil {
+		writeMcpError(w, err)
+		return
+	}
+	if s.mcpSearchTest == nil {
+		writeMcpError(w, errMcpTestUnavailable)
+		return
+	}
+	if err := s.mcpSearchTest(r.Context(), set); err != nil {
+		slog.WarnContext(r.Context(), "mcp web search test failed", "server_id", id, "code", websearch.ErrorCode(err))
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error_code": websearch.ErrorCode(err)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+var errMcpTestUnavailable = errors.New("mcp web search test is not wired")

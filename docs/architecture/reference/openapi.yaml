@@ -5938,6 +5938,31 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-servers/{id}/test:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Test the provider of a web search MCP server
+      description: >
+        Runs one search against the provider of a builtin_web_search instance.
+        The optional body {"settings": {...}} carries the unsaved form values
+        (a secret key absent from it keeps the stored value, "" clears it);
+        without it the stored settings run. Answers 200 {"ok": true} or 200
+        {"ok": false, "error_code": "provider_unavailable" |
+        "provider_auth_failed" | "provider_rate_limited" | "provider_blocked"};
+        a failed test does not block saving and carries no provider body. Needs
+        the admin scope; another kind is 400 mcp.kind_invalid, a bad override
+        400 mcp.settings_invalid or mcp.domain_invalid, an unknown id 404
+        mcp.server_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/mcp-servers/{id}/calls:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }

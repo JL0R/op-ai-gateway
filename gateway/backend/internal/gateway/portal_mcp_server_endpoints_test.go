@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -307,5 +309,78 @@ func TestTokenCreateMcpValidationCodes(t *testing.T) {
 	rec = doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens/tok_x/mcp-calls", "{}")
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST mcp-calls with module off = %d, want 405 before 409", rec.Code)
+	}
+}
+
+func TestPortalMcpServerTestRoute(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	var status atomic.Int32
+	var gotAuth atomic.Value
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		if s := int(status.Load()); s != 0 {
+			w.WriteHeader(s)
+			_, _ = w.Write([]byte("provider-body-secret"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer ts.Close()
+	do := func(cookie *http.Cookie, path, body string) (int, string, string) {
+		rec := doJSON(t, env.srv, cookie, http.MethodPost, path, body)
+		code := ""
+		if rec.Code >= 400 {
+			code = errorCode(t, rec)
+		}
+		return rec.Code, code, rec.Body.String()
+	}
+	code, _, raw := do(env.owner, "/api/portal/mcp-servers", `{"slug":"search","kind":"builtin_web_search","settings":{"provider":"searxng","searxng_url":"`+ts.URL+`","searxng_auth_header":"Bearer stored"}}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	var dto portal.McpServerDTO
+	_ = json.Unmarshal([]byte(raw), &dto)
+	path := "/api/portal/mcp-servers/" + dto.ID + "/test"
+
+	if code, _, raw := do(env.owner, path, ``); code != http.StatusOK || strings.TrimSpace(raw) != `{"ok":true}` || gotAuth.Load() != "Bearer stored" {
+		t.Fatalf("stored settings = %d %s (auth %v)", code, raw, gotAuth.Load())
+	}
+	// Unsaved form values win; an absent secret keeps the stored one.
+	if code, _, raw := do(env.owner, path, `{"settings":{"provider":"searxng","searxng_url":"`+ts.URL+`","searxng_auth_header":"Bearer typed"}}`); code != http.StatusOK || !strings.Contains(raw, `"ok":true`) || gotAuth.Load() != "Bearer typed" {
+		t.Fatalf("override = %d %s (auth %v)", code, raw, gotAuth.Load())
+	}
+	if code, _, raw := do(env.owner, path, `{"settings":{"provider":"searxng","searxng_url":"`+ts.URL+`"}}`); code != http.StatusOK || gotAuth.Load() != "Bearer stored" {
+		t.Fatalf("absent secret = %d %s (auth %v)", code, raw, gotAuth.Load())
+	}
+	// A failed test answers 200 with the code and no provider body.
+	for st, want := range map[int32]string{401: "provider_auth_failed", 429: "provider_rate_limited", 500: "provider_unavailable"} {
+		status.Store(st)
+		code, _, raw := do(env.owner, path, ``)
+		if code != http.StatusOK || !strings.Contains(raw, `"ok":false`) || !strings.Contains(raw, want) || strings.Contains(raw, "provider-body-secret") {
+			t.Fatalf("status %d = %d %s, want %s", st, code, raw, want)
+		}
+	}
+	status.Store(0)
+	if code, ec, _ := do(env.owner, path, `{"settings":{"provider":"nope"}}`); code != http.StatusBadRequest || ec != "mcp.settings_invalid" {
+		t.Fatalf("invalid override = %d %q", code, ec)
+	}
+	if code, ec, _ := do(env.owner, "/api/portal/mcp-servers/mcp_missing/test", ``); code != http.StatusNotFound || ec != "mcp.server_not_found" {
+		t.Fatalf("unknown id = %d %q", code, ec)
+	}
+	if code, _, _ := do(env.stranger, path, ``); code != http.StatusForbidden {
+		t.Fatalf("non-admin = %d, want 403", code)
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, path, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET = %d", rec.Code)
+	}
+	_, _, img := do(env.owner, "/api/portal/mcp-servers", `{"slug":"pics","kind":"builtin_images"}`)
+	var imgDTO portal.McpServerDTO
+	_ = json.Unmarshal([]byte(img), &imgDTO)
+	if code, ec, _ := do(env.owner, "/api/portal/mcp-servers/"+imgDTO.ID+"/test", ``); code != http.StatusBadRequest || ec != "mcp.kind_invalid" {
+		t.Fatalf("images kind = %d %q", code, ec)
+	}
+	setMcpSwitch(t, env.settings, false)
+	if code, ec, _ := do(env.owner, path, ``); code != http.StatusConflict || ec != "mcp.module_disabled" {
+		t.Fatalf("module off = %d %q", code, ec)
 	}
 }

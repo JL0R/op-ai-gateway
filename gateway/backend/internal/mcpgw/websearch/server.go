@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package websearch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/routing"
+	"time"
+)
+
+// Options configure a Server. ProviderClient is the plain client the provider
+// requests go through (15 s timeout; the provider URL is operator-set and so
+// exempt from the public-address rule). Open opens a stored secret (nil keeps
+// values as they are). Version goes into the User-Agent of the DuckDuckGo
+// provider.
+type Options struct {
+	ProviderClient *http.Client
+	Open           func(string) (string, error)
+	Version        string
+	Now            func() time.Time
+}
+
+// Server is the built-in web search server; it implements mcpgw.Builtin.
+type Server struct {
+	opts Options
+	ep   endpoints
+	gate *ddgGate
+}
+
+var _ mcpgw.Builtin = (*Server)(nil)
+
+// New builds the server. A nil ProviderClient gets a client with a 15 s timeout.
+func New(o Options) *Server {
+	if o.ProviderClient == nil {
+		o.ProviderClient = &http.Client{Timeout: providerTimeout}
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Version == "" {
+		o.Version = defaultVersion
+	}
+	return &Server{opts: o, ep: productionEndpoints, gate: defaultGate}
+}
+
+const toolWebSearch = "web_search"
+
+const webSearchSchema = `{
+  "type": "object",
+  "properties": {
+    "query": {"type": "string", "minLength": 1, "maxLength": 400, "description": "The search query."},
+    "count": {"type": "integer", "minimum": 1, "description": "How many results to return; capped at the server's maximum."},
+    "freshness": {"type": "string", "enum": ["day", "week", "month", "year"], "description": "Only results from this period."}
+  },
+  "required": ["query"],
+  "additionalProperties": false
+}`
+
+// Tools lists web_search.
+func (s *Server) Tools(_ context.Context, _ mcpgw.Principal, _ routing.McpServer) ([]mcpgw.Tool, error) {
+	return []mcpgw.Tool{{
+		Name:        toolWebSearch,
+		Title:       "Web search",
+		Description: "Search the web and return a numbered list of results with title, URL and a short snippet.",
+		InputSchema: json.RawMessage(webSearchSchema),
+		ReadOnly:    true,
+	}}, nil
+}
+
+// Call runs a tool. A provider failure is a tool error carrying only its code;
+// any other failure (a secret that cannot be opened, a cancelled call) is
+// returned as an upstream failure.
+func (s *Server) Call(ctx context.Context, _ mcpgw.Principal, srv routing.McpServer, tool string, args json.RawMessage) (mcpgw.Result, error) {
+	if tool != toolWebSearch {
+		return mcpgw.ToolError("unknown_tool", ""), nil
+	}
+	return s.callSearch(ctx, srv, args)
+}
+
+// settingsOf opens the secrets of srv and parses its settings.
+func (s *Server) settingsOf(srv routing.McpServer) (mcpconf.WebSearchSettings, error) {
+	raw := srv.Settings
+	if s.opts.Open != nil {
+		var err error
+		if raw, err = mcpconf.OpenSecrets(srv.Kind, raw, s.opts.Open); err != nil {
+			return mcpconf.WebSearchSettings{}, err
+		}
+	}
+	v, err := mcpconf.ParseSettings(mcpconf.KindWebSearch, raw)
+	if err != nil {
+		return mcpconf.WebSearchSettings{}, err
+	}
+	set, ok := v.(mcpconf.WebSearchSettings)
+	if !ok {
+		return mcpconf.WebSearchSettings{}, mcpconf.ErrSettingsInvalid
+	}
+	return set, nil
+}
+
+// providerCode is the tool error code of a provider failure.
+func providerCode(err error) (string, bool) {
+	for _, e := range []error{ErrProviderUnavailable, ErrProviderAuthFailed, ErrProviderRateLimited, ErrProviderBlocked} {
+		if errors.Is(err, e) {
+			return e.Error(), true
+		}
+	}
+	return "", false
+}
+
+// ErrorCode is the provider error code of err, "provider_unavailable" for any
+// error that is not one of the provider errors.
+func ErrorCode(err error) string {
+	if code, ok := providerCode(err); ok {
+		return code
+	}
+	return ErrProviderUnavailable.Error()
+}

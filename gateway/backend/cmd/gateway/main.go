@@ -1176,6 +1176,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetMcpChangedHook:               portalService.SetMcpChangedHook,
+		SetMcpProviderBlockedAt:         portalService.SetMcpProviderBlockedAt,
 		SetBenchmarkReservationHook:     portalService.SetBenchmarkReservationHook,
 		SetVendorTokenRefresher:         portalService.SetVendorTokenRefresher,
 		SetVendorLimitCooldowns:         portalService.SetVendorLimitCooldowns,

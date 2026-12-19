@@ -747,3 +747,43 @@ func TestMcpSecretNeedsEncryptionKey(t *testing.T) {
 		t.Fatalf("no secret needs no key: %v", err)
 	}
 }
+
+func TestMcpWebSearchSettingsForTest(t *testing.T) {
+	m := newMcpFixture(t)
+	srv := m.create(t, "search", mcpconf.KindWebSearch, webSettings(`"searxng_auth_header":"Bearer hdr","max_results":5`))
+	imgs := m.create(t, "pics", mcpconf.KindImages, nil)
+
+	set, err := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, nil)
+	if err != nil || set.BraveAPIKey != "sk-secret-1" || set.SearxngAuthHeader != "Bearer hdr" || set.MaxResults != 5 {
+		t.Fatalf("stored settings: %+v, %v", set, err)
+	}
+	// Unsaved form values: a new key replaces, an absent one keeps, "" clears.
+	set, err = m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, json.RawMessage(`{"provider":"brave","brave_api_key":"typed","searxng_auth_header":""}`))
+	if err != nil || set.BraveAPIKey != "typed" || set.SearxngAuthHeader != "" {
+		t.Fatalf("override: %+v, %v", set, err)
+	}
+	set, err = m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, json.RawMessage(`{"provider":"brave"}`))
+	if err != nil || set.BraveAPIKey != "sk-secret-1" {
+		t.Fatalf("absent key keeps the stored one: %+v, %v", set, err)
+	}
+	// Nothing was stored.
+	if again, _ := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, nil); again.BraveAPIKey != "sk-secret-1" {
+		t.Errorf("the override was stored: %+v", again)
+	}
+	if _, err := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, json.RawMessage(`{"provider":"nope"}`)); !errors.Is(err, mcpconf.ErrSettingsInvalid) {
+		t.Errorf("invalid override: %v", err)
+	}
+	if _, err := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, imgs.ID, nil); !errors.Is(err, ErrMcpKindInvalid) {
+		t.Errorf("images kind: %v", err)
+	}
+	if _, err := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, "mcp_missing", nil); !errors.Is(err, ErrMcpServerNotFound) {
+		t.Errorf("unknown id: %v", err)
+	}
+	if _, err := m.s.McpWebSearchSettingsForTest(m.ctx, token("usr_pdirect"), srv.ID, nil); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Errorf("non-admin: %v", err)
+	}
+	setMcpModule(t, m.s, false)
+	if _, err := m.s.McpWebSearchSettingsForTest(m.ctx, m.f.owner, srv.ID, nil); !errors.Is(err, ErrMcpModuleDisabled) {
+		t.Errorf("module off: %v", err)
+	}
+}

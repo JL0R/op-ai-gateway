@@ -19,7 +19,9 @@ import (
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/mail"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
@@ -314,6 +316,10 @@ type ServerDeps struct {
 	// portal.Service.SetMcpChangedHook, called once by cmd/gateway with the
 	// Server's NotifyMcpChanged.
 	SetMcpChangedHook func(func(portal.McpChange))
+	// SetMcpProviderBlockedAt is the same conduit for the DuckDuckGo block time
+	// the web search provider owns: portal.Service.SetMcpProviderBlockedAt,
+	// called by New with websearch.DuckDuckGoLastBlock.
+	SetMcpProviderBlockedAt func(func() time.Time)
 	// SetBenchmarkReservationHook is the same wiring conduit for the other
 	// direction of the same construction-order gap: it is
 	// portal.Service.SetBenchmarkReservationHook itself, called ONCE by
@@ -501,8 +507,10 @@ type Server struct {
 	// effective-set source handleMCP and its re-check read (the portal; a test
 	// swaps a fake together with mcp). mcpRecheckInterval replaces
 	// mcpRecheckEvery when > 0 (tests).
-	mcp                *mcpgw.Gateway
-	mcpDirectory       mcpgw.Directory
+	mcp          *mcpgw.Gateway
+	mcpDirectory mcpgw.Directory
+	// mcpSearchTest runs the test search of POST /api/portal/mcp-servers/{id}/test.
+	mcpSearchTest      func(context.Context, mcpconf.WebSearchSettings) error
 	mcpRecheckInterval time.Duration
 	CaptureEnabled     func() bool
 	CaptureOverride    func() bool
@@ -1484,8 +1492,13 @@ func New(deps ServerDeps) *Server {
 	s.routes()
 	if deps.Portal != nil {
 		s.mcpDirectory = deps.Portal
+		client := newMCPProviderClient()
+		s.mcpSearchTest = mcpSearchTester(client)
+		if deps.SetMcpProviderBlockedAt != nil {
+			deps.SetMcpProviderBlockedAt(websearch.DuckDuckGoLastBlock)
+		}
 		if deps.Routes != nil {
-			s.mcp = newMCPGateway(deps.Portal, deps.Routes, s.imageEditBodyLimit(), time.Now)
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client), s.imageEditBodyLimit(), time.Now)
 		}
 	}
 	return s

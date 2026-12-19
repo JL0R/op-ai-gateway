@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"io"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
@@ -1936,6 +1937,18 @@ func (_d *APIWithTracing) McpServerCalls(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.McpServerCalls(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) McpWebSearchSettingsForTest(ctx context.Context, t1 auth.Token, s1 string, r1 json.RawMessage) (w1 mcpconf.WebSearchSettings, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpWebSearchSettingsForTest")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpWebSearchSettingsForTest(ctx, t1, s1, r1)
 }
 
 func (_d *APIWithTracing) MeshTLSPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {

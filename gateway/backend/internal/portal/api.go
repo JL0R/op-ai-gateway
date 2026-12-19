@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
@@ -407,6 +408,7 @@ type API interface {
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
+	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
 	RequireMcpModule(context.Context) error
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)

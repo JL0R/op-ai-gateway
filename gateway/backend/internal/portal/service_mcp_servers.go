@@ -365,3 +365,43 @@ func (s *Service) McpServerCalls(ctx context.Context, principal auth.Token, id s
 	}
 	return out, nil
 }
+
+// McpWebSearchSettingsForTest is the settings of a web search server as its
+// test button runs them (admin): the stored settings with their secrets opened
+// or, when override is non-empty, the unsaved form values (a secret key absent
+// from override keeps the stored value, "" clears it, anything else is used as
+// typed). The result lives in memory for one test search; nothing is stored,
+// and it must never reach a response or a log.
+func (s *Service) McpWebSearchSettingsForTest(ctx context.Context, principal auth.Token, id string, override json.RawMessage) (mcpconf.WebSearchSettings, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return mcpconf.WebSearchSettings{}, err
+	}
+	srv, err := s.mcpServerByID(ctx, id)
+	if err != nil {
+		return mcpconf.WebSearchSettings{}, err
+	}
+	if srv.Kind != mcpconf.KindWebSearch {
+		return mcpconf.WebSearchSettings{}, ErrMcpKindInvalid
+	}
+	opened, err := mcpconf.OpenSecrets(srv.Kind, srv.Settings, func(v string) (string, error) {
+		return capture.OpenSecret(s.cipher, v)
+	})
+	if err != nil {
+		return mcpconf.WebSearchSettings{}, err
+	}
+	doc := opened
+	if raw := strings.TrimSpace(string(override)); raw != "" && raw != "null" {
+		if doc, err = mcpconf.MergeSecrets(srv.Kind, opened, override, func(plain string) (string, error) { return plain, nil }); err != nil {
+			return mcpconf.WebSearchSettings{}, err
+		}
+	}
+	parsed, err := mcpconf.ParseSettings(srv.Kind, doc)
+	if err != nil {
+		return mcpconf.WebSearchSettings{}, err
+	}
+	set, ok := parsed.(mcpconf.WebSearchSettings)
+	if !ok {
+		return mcpconf.WebSearchSettings{}, mcpconf.ErrSettingsInvalid
+	}
+	return set, nil
+}

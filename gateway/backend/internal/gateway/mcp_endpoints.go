@@ -36,13 +36,14 @@ const (
 
 // newMCPGateway builds the MCP core over the portal and the routing store. It
 // is nil without a portal, which leaves /mcp answering 404.
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, bodyLimit int64, now func() time.Time) *mcpgw.Gateway {
+func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time) *mcpgw.Gateway {
 	if dir == nil || calls == nil {
 		return nil
 	}
 	g, err := mcpgw.New(mcpgw.Options{
 		Directory:           dir,
 		Calls:               calls,
+		Builtins:            builtins,
 		MaxRequestBodyBytes: bodyLimit,
 		Now:                 now,
 		Settings:            mcpServerSettings,
