@@ -58,7 +58,10 @@ const preSx = {
 } as const;
 
 // One tool call as a collapsible block: server, tool and arguments in the summary's body, and the
-// result in a block of its own that is collapsed by default. A result's images are shown inline.
+// result in a block of its own that is collapsed by default. A result's images (from
+// `generate_image`, say) are shown inline right below the block, outside it, so they are seen
+// without expanding anything: the model cannot repeat an image in its text, so the result is the
+// only place it lives.
 function ToolCallBlock({
   t,
   call,
@@ -79,43 +82,48 @@ function ToolCallBlock({
   else if (waiting) status = t.chatToolCallWaiting;
   else if (running) status = t.chatToolCallRunning;
   return (
-    <Box component="details" data-testid="tool-call" sx={blockSx}>
-      <summary>
-        {call.serverSlug} · {call.tool}
-        {status !== null && (
-          <Typography component="span" sx={{ ml: 1, color: 'var(--muted)', fontSize: 12 }}>
-            {status}
-          </Typography>
-        )}
-      </summary>
-      <Typography sx={{ px: '12px', pt: 0.5, color: 'var(--muted)', fontSize: 12 }}>
-        {t.chatToolCallArguments}
-      </Typography>
-      <Box component="pre" sx={preSx}>
-        {argumentsText(call.arguments)}
-      </Box>
-      {result && (
-        <Box
-          component="details"
-          data-testid="tool-result"
-          sx={{ m: '0 8px 8px', '& > summary': { cursor: 'pointer', p: '4px 4px' } }}
-        >
-          <summary>{t.chatToolCallResult}</summary>
-          {resultText !== '' ? (
-            <Box component="pre" sx={preSx}>
-              {resultText}
-            </Box>
-          ) : (
-            images.length === 0 && (
-              <Typography sx={{ p: '4px 12px', color: 'var(--muted)', fontSize: 12 }}>
-                {t.chatToolCallNoResult}
-              </Typography>
-            )
+    <>
+      <Box component="details" data-testid="tool-call" sx={blockSx}>
+        <summary>
+          {call.serverSlug} · {call.tool}
+          {status !== null && (
+            <Typography component="span" sx={{ ml: 1, color: 'var(--muted)', fontSize: 12 }}>
+              {status}
+            </Typography>
           )}
+        </summary>
+        <Typography sx={{ px: '12px', pt: 0.5, color: 'var(--muted)', fontSize: 12 }}>
+          {t.chatToolCallArguments}
+        </Typography>
+        <Box component="pre" sx={preSx}>
+          {argumentsText(call.arguments)}
         </Box>
-      )}
+        {result && (
+          <Box
+            component="details"
+            data-testid="tool-result"
+            sx={{ m: '0 8px 8px', '& > summary': { cursor: 'pointer', p: '4px 4px' } }}
+          >
+            <summary>{t.chatToolCallResult}</summary>
+            {resultText !== '' ? (
+              <Box component="pre" sx={preSx}>
+                {resultText}
+              </Box>
+            ) : (
+              images.length === 0 && (
+                <Typography sx={{ p: '4px 12px', color: 'var(--muted)', fontSize: 12 }}>
+                  {t.chatToolCallNoResult}
+                </Typography>
+              )
+            )}
+          </Box>
+        )}
+      </Box>
       {images.length > 0 && (
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, p: '0 12px 12px' }}>
+        <Box
+          data-testid="tool-result-images"
+          sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}
+        >
           {images.map((url) => (
             <Box
               component="img"
@@ -127,7 +135,7 @@ function ToolCallBlock({
           ))}
         </Box>
       )}
-    </Box>
+    </>
   );
 }
 

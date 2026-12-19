@@ -8,11 +8,14 @@ import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
 import { UsersView } from './UsersView';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 describe.each(['de', 'en'] as const)('UsersView OAuth grant count [%s]', (locale) => {
   const t = messages[locale];
-  it('shows the count of MCP connections per user and nothing more', async () => {
+  function renderUsers() {
     const users: AdminUser[] = [
       {
         id: 'u1',
@@ -41,6 +44,19 @@ describe.each(['de', 'en'] as const)('UsersView OAuth grant count [%s]', (locale
         <UsersView t={t} api={api as never} canAssignSystemAdmin={false} />
       </ToastProvider>,
     );
+  }
+
+  it('hides the MCP connections column by default (it reads 0 on a gateway without MCP)', async () => {
+    renderUsers();
+    await screen.findByText('a@x.io');
+    expect(
+      screen.queryByRole('columnheader', { name: new RegExp(t.tableOAuthGrants) }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows the count of MCP connections per user once the column is shown', async () => {
+    localStorage.setItem('op.pref.table.op.users.hidden', JSON.stringify([]));
+    renderUsers();
     const row = (await screen.findByText('a@x.io')).closest('tr') as HTMLElement;
     expect(
       screen.getByRole('columnheader', { name: new RegExp(t.tableOAuthGrants) }),

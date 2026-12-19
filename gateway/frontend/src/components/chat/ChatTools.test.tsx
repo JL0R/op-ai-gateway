@@ -104,6 +104,11 @@ function setup(
     chatMcpServers: vi.fn(async (_id: string) => servers),
     myMcpServers: vi.fn(async () => servers),
     postApprovals: vi.fn(async (_id: string, _b: unknown) => ({ run_id: 'run_2' })),
+    startChatRun: vi.fn(async (chatId: string, _b: unknown) => ({
+      run_id: 'run_9',
+      chat_id: chatId,
+      status: 'running' as const,
+    })),
   };
   const apiProxy = new Proxy(api, {
     get: (target, prop: string) =>
@@ -140,15 +145,78 @@ describe('chat tools', () => {
     vi.unstubAllGlobals();
   });
 
-  it('lists the chat servers in the picker and silently drops ungranted ids', async () => {
+  it('lists the chat servers in the picker and marks a selected id that is no longer offered', async () => {
     const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    // The count is what the chat can use now: the lapsed id does not count.
     const button = await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
     expect(api.chatMcpServers).toHaveBeenCalledWith('c');
     fireEvent.click(button);
-    const boxes = await screen.findAllByRole('checkbox', { name: /Search|Images/ });
-    expect(boxes).toHaveLength(2);
-    expect(screen.getByRole('checkbox', { name: /Search/ })).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: /Images/ })).not.toBeChecked();
+    const group = await screen.findByRole('group', { name: t.chatToolsPickerLabel });
+    const boxes = within(group).getAllByRole('checkbox');
+    expect(boxes).toHaveLength(3);
+    expect(within(group).getByRole('checkbox', { name: /Search/ })).toBeChecked();
+    expect(within(group).getByRole('checkbox', { name: /Images/ })).not.toBeChecked();
+    const lapsed = within(group).getByRole('checkbox', {
+      name: `gone · ${t.chatToolsNoLongerAvailable}`,
+    });
+    expect(lapsed).toBeChecked();
+    // Unticking the lapsed entry is how the user drops it from the chat for good.
+    fireEvent.click(lapsed);
+    expect(within(group).queryByRole('checkbox', { name: /gone/ })).toBeNull();
+  });
+
+  it('exposes the picker trigger state for assistive technology', async () => {
+    setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    const button = await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    const group = await screen.findByRole('group', { name: t.chatToolsPickerLabel });
+    expect(button.getAttribute('aria-controls')).toBe(group.closest('[id]')?.id);
+  });
+
+  it('keeps the stored selection when a save happens while no server is offered', async () => {
+    const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    api.chatMcpServers.mockResolvedValue([]);
+    // The picker still shows (the chat has a selection); ticking always allow schedules a save.
+    const always = await screen.findByRole('checkbox', { name: t.chatToolsAlwaysAllow });
+    await waitFor(() => expect(api.chatMcpServers).toHaveBeenCalled());
+    fireEvent.click(always);
+    await waitFor(() => expect(api.saveChat).toHaveBeenCalled(), { timeout: 3000 });
+    for (const call of api.saveChat.mock.calls) {
+      const body = call[1] as unknown as { content: { settings: Record<string, unknown> } };
+      expect(body.content.settings.mcp_server_ids).toEqual(['a', 'gone']);
+    }
+  });
+
+  it('sends the stored selection in the run body, lapsed ids included', async () => {
+    const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'again' } });
+    fireEvent.click(screen.getByRole('button', { name: t.send }));
+    await waitFor(() => expect(api.startChatRun).toHaveBeenCalled());
+    const body = api.startChatRun.mock.calls[0][1] as { settings: Record<string, unknown> };
+    // The gateway narrows the selection on every round; the client sends what the user chose.
+    expect(body.settings.mcp_server_ids).toEqual(['a', 'gone']);
+  });
+
+  it('does not judge a newly opened chat by the previous chat list', async () => {
+    const api = setup([
+      { id: 'c', title: 'T', content: toolDoc({}, null) },
+      { id: 'd', title: 'U', content: toolDoc({ mcp_server_ids: ['a', 'b'] }, null) },
+    ]);
+    // c's list offers only Search; d's list (still in flight below) offers both.
+    api.chatMcpServers.mockResolvedValueOnce([servers[0]]);
+    await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    let release: (list: McpServerRef[]) => void = () => {};
+    api.chatMcpServers.mockImplementationOnce(
+      () => new Promise<McpServerRef[]>((resolve) => (release = resolve)),
+    );
+    fireEvent.click(screen.getByText('U'));
+    // While d's list loads, its selection is taken as it is, not narrowed by c's list.
+    expect(await screen.findByRole('button', { name: t.chatToolsPickerCount(2) })).toBeVisible();
+    await act(async () => release(servers));
+    expect(screen.getByRole('button', { name: t.chatToolsPickerCount(2) })).toBeVisible();
   });
 
   it('disables the picker with a hint for a model that reports no tool support', async () => {
@@ -173,6 +241,27 @@ describe('chat tools', () => {
     expect(result).toHaveTextContent('made one');
     // no empty bubble for the round: a single assistant article
     expect(document.querySelectorAll('article[data-role="assistant"]')).toHaveLength(1);
+  });
+
+  it('shows the images of a tool result inline, outside the collapsed blocks', async () => {
+    const doc = toolDoc({}, null);
+    doc.messages[2] = {
+      id: 'tm2',
+      role: 'tool',
+      tool_call_id: 'c2',
+      content: [
+        { type: 'text', text: 'made one' },
+        { type: 'image_url', image_url: { url: '/api/portal/chats/c/blobs/cat.png' } },
+      ],
+      outcome: 'ok',
+    } as never;
+    setup([{ id: 'c', title: 'T', content: doc }]);
+    const img = await screen.findByRole('img', { name: t.chatToolCallImageAlt });
+    expect(img).toHaveAttribute('src', '/api/portal/chats/c/blobs/cat.png');
+    // Not inside a closed <details>: the image is seen without expanding anything.
+    for (let el = img.parentElement; el; el = el.parentElement) {
+      if (el instanceof HTMLDetailsElement) expect(el.open).toBe(true);
+    }
   });
 
   it('renders approval controls from a reloaded document and posts the decisions', async () => {
@@ -312,11 +401,18 @@ describe('chat tools', () => {
       }),
     );
     cleanup();
-    setup([{ id: 'c', title: 'T', content: toolDoc() }]);
+    const api2 = setup([{ id: 'c', title: 'T', content: toolDoc() }]);
     group = await screen.findByTestId('tool-approval');
     fireEvent.click(within(group).getByRole('checkbox', { name: t.chatToolsAlwaysAllow }));
     expect(group).toHaveTextContent(t.chatApprovalHintAlways);
     fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    // The undecided call is allowed, and the answer turns the chat's always allow on.
+    await waitFor(() =>
+      expect(api2.postApprovals).toHaveBeenCalledWith('c', {
+        decisions: [{ call_id: 'c1', allow: true }],
+        always_allow_chat: true,
+      }),
+    );
     await waitFor(() => expect(screen.queryByTestId('tool-approval')).toBeNull());
   });
 
@@ -342,5 +438,58 @@ describe('chat tools', () => {
     FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
     const notice = await screen.findByText(t.chatApprovalNotification('Cats'));
     expect(notice.closest('[role="alert"]')).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+  });
+
+  it('dismisses the approval notice when the approval is answered', async () => {
+    const api = setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    const group = await screen.findByTestId('tool-approval');
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalAllow }));
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    await waitFor(() => expect(api.postApprovals).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByText(t.chatApprovalNotification('Cats'))).not.toBeInTheDocument(),
+    );
+  });
+
+  it('keeps one approval notice per chat across approval rounds', async () => {
+    setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    // The next round: the user answers, the continuation runs and stops at a new approval.
+    const group = await screen.findByTestId('tool-approval');
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalAllow }));
+    fireEvent.click(within(group).getByRole('button', { name: t.chatApprovalSubmit }));
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(1));
+    FakeEventSource.instances.at(-1)!.emit('done', { status: 'awaiting_approval' });
+    await waitFor(() =>
+      expect(screen.getAllByText(t.chatApprovalNotification('Cats'))).toHaveLength(1),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.getAllByText(t.chatApprovalNotification('Cats'))).toHaveLength(1);
+  });
+
+  it('dismisses the approval notice when a new message is sent', async () => {
+    const api = setup([{ id: 'c', title: 'Cats', content: toolDoc() }], {
+      active: [{ chat_id: 'c', run_id: 'run_1' }],
+    });
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    FakeEventSource.instances[0].emit('done', { status: 'awaiting_approval' });
+    expect(await screen.findByText(t.chatApprovalNotification('Cats'))).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'no, other' } });
+    fireEvent.click(screen.getByRole('button', { name: t.send }));
+    await waitFor(() => expect(api.startChatRun).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByText(t.chatApprovalNotification('Cats'))).not.toBeInTheDocument(),
+    );
   });
 });

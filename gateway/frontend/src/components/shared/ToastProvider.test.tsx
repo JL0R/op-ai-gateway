@@ -3,6 +3,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
 import { ToastProvider, useToast } from './ToastProvider';
 
 function Harness() {
@@ -66,5 +67,37 @@ describe('ToastProvider', () => {
     // suites' tests with "ReferenceError: window is not defined".
     unmount();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('ToastProvider targeted dismiss', () => {
+  afterEach(cleanup);
+
+  function InfoHarness() {
+    const { showInfo, dismiss } = useToast();
+    const [ids, setIds] = useState<number[]>([]);
+    return (
+      <>
+        <button onClick={() => setIds((prev) => [...prev, showInfo(`info ${prev.length}`)])}>
+          info
+        </button>
+        <button onClick={() => dismiss(ids[0])}>dismiss first</button>
+      </>
+    );
+  }
+
+  it('keeps an info alert until dismissed by the id showInfo returned, and only that one', () => {
+    render(
+      <ToastProvider>
+        <InfoHarness />
+      </ToastProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'info' }));
+    fireEvent.click(screen.getByRole('button', { name: 'info' }));
+    expect(screen.getAllByRole('alert')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'dismiss first' }));
+    const left = screen.getAllByRole('alert');
+    expect(left).toHaveLength(1);
+    expect(left[0]).toHaveTextContent('info 1');
   });
 });

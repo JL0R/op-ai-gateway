@@ -211,7 +211,13 @@ export function McpServersView({
         {editing && (
           <>
             <Box sx={{ mt: 3 }}>
-              <McpServerResourceGroupsSection key={editing.id} t={t} api={api} server={editing} />
+              <McpServerResourceGroupsSection
+                key={editing.id}
+                t={t}
+                api={api}
+                server={editing}
+                readOnly={!isAdmin}
+              />
             </Box>
             <Box sx={{ mt: 3 }}>
               <Panel titleId="mcp-server-calls-heading" title={t.mcpCallsTitle}>

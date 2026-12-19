@@ -102,6 +102,15 @@ describe.each(['de', 'en'] as const)('TokenList hosted web search [%s]', (locale
     expect(api.updateToken.mock.calls[0][1]).toMatchObject({ hosted_web_search_server_id: 'gone' });
   });
 
+  it('fetches the granted servers once per dialog open for both MCP fields', async () => {
+    const api = setup(makeToken({ mcp_access: 'selected', mcp_server_ids: ['m2'] }));
+    fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+    await screen.findByLabelText(t.tokenHostedWebSearchLabel);
+    await waitFor(() => expect(api.myMcpServers).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.myMcpServers).toHaveBeenCalledTimes(1);
+  });
+
   it('clears the setting with the Off option', async () => {
     const api = setup(
       makeToken({ hosted_web_search_server_id: 'm1', hosted_web_search_active: true }),

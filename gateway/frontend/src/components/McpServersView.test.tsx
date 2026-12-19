@@ -468,6 +468,35 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     expect(screen.queryByRole('option', { name: t.mcpKindWebSearch })).not.toBeInTheDocument();
   });
 
+  it('shows a non-admin the linked resource groups read-only, with no save', async () => {
+    const api = renderView(
+      [
+        makeServer({
+          id: 'm9',
+          slug: 'files',
+          kind: 'container',
+          container_id: 'c-mcp',
+          resource_group_ids: ['g1', 'g2'],
+          settings: { transport: 'http', mcp_path: '/mcp', identity: 'none', approval: 'required' },
+        }),
+      ],
+      { containers, isAdmin: false },
+    );
+    api.resourceGroups.mockResolvedValue({ data: [{ id: 'g1', name: 'Team A' }] } as never);
+    await clickRowAction(t.mcpServerEdit);
+    const panel = (
+      await screen.findByRole('heading', { name: t.mcpServerResourceGroupsLabel })
+    ).closest('section')!;
+    expect(await within(panel).findByText('Team A')).toBeInTheDocument();
+    // A group the viewer cannot list is shown by id.
+    expect(within(panel).getByText('g2')).toBeInTheDocument();
+    expect(within(panel).getByText(t.mcpServerResourceGroupsAdminOnly)).toBeInTheDocument();
+    expect(
+      within(panel).queryByRole('button', { name: t.mcpServerResourceGroupsSave }),
+    ).not.toBeInTheDocument();
+    expect(api.setMcpServerResourceGroups).not.toHaveBeenCalled();
+  });
+
   it('keeps the stored instance limit when the identity is not per_user', async () => {
     const api = renderView(
       [

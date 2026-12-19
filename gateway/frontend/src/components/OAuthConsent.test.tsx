@@ -143,6 +143,70 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(navigate).not.toHaveBeenCalled();
     });
 
+    it('says the tab can be closed while it hands over to the application', async () => {
+      setup(request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }));
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      expect(await screen.findByText(t.oauthConsentRedirecting)).toBeInTheDocument();
+      expect(screen.getByText(t.oauthConsentCloseTab)).toBeInTheDocument();
+    });
+
+    it('drops the decision buttons when the request is gone at decision time', async () => {
+      const decide = vi.fn(async () => {
+        throw new PortalApiError(404, 'oauth.request_not_found', 'gone');
+      });
+      const { navigate } = setup(
+        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+        decide,
+      );
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      expect(await screen.findByText(t.oauthConsentRequestGone)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: t.oauthConsentAllow })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: t.oauthConsentDeny })).not.toBeInTheDocument();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('never keeps a chosen token the reloaded request no longer offers', async () => {
+      const decide = vi.fn(async () => ({ redirect_url: 'https://client.example/cb?code=abc' }));
+      const api = {
+        oauthConsentRequest: vi.fn(async () => request()),
+        decideOAuthConsent: decide,
+      };
+      const view = (a: typeof api) => (
+        <ThemeControlsContext.Provider value={themeControls}>
+          <OAuthConsent
+            t={t}
+            api={a}
+            requestId="req1"
+            locale={locale}
+            onSelectLocale={vi.fn()}
+            navigate={vi.fn()}
+          />
+        </ThemeControlsContext.Provider>
+      );
+      const { rerender } = render(view(api));
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.mouseDown(screen.getByLabelText(t.oauthConsentParentLabel));
+      fireEvent.click(await screen.findByRole('option', { name: 'CI (Build)' }));
+      // The request is fetched again and CI is no longer a candidate: the single one left is used.
+      const api2 = {
+        oauthConsentRequest: vi.fn(async () =>
+          request({ parent_tokens: [{ id: 'tok1', name: 'Laptop', mcp_access: 'all' }] }),
+        ),
+        decideOAuthConsent: decide,
+      };
+      rerender(view(api2));
+      await waitFor(() => expect(api2.oauthConsentRequest).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: t.oauthConsentAllow })).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      await waitFor(() =>
+        expect(decide).toHaveBeenLastCalledWith('req1', { allow: true, parent_token_id: 'tok1' }),
+      );
+    });
+
     it('explains an expired or unknown request', async () => {
       setup(new PortalApiError(404, 'oauth.request_not_found', 'gone'));
       expect(await screen.findByText(t.oauthConsentRequestGone)).toBeInTheDocument();

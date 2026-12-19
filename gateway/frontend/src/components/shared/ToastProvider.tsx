@@ -18,8 +18,11 @@ type ToastItem = { id: number; severity: ToastSeverity; message: string };
 type ToastApi = {
   showSuccess: (message: string) => void;
   showError: (message: string) => void;
-  // A notice that needs the user's action (like a chat waiting for approval): stays until closed.
-  showInfo: (message: string) => void;
+  // A notice that needs the user's action (like a chat waiting for approval): stays until closed
+  // or until its caller dismisses it with the returned id (once the action is no longer needed).
+  showInfo: (message: string) => number;
+  // Removes the toast with that id (from showInfo); an id that is already gone is a no-op.
+  dismiss: (id: number) => void;
 };
 
 const ToastContext = createContext<ToastApi | null>(null);
@@ -47,7 +50,7 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
   }, []);
 
   const push = useCallback(
-    (severity: ToastSeverity, message: string) => {
+    (severity: ToastSeverity, message: string): number => {
       const id = nextId.current++;
       setItems((current) => [...current, { id, severity, message }]);
       if (severity === 'success') {
@@ -57,6 +60,7 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
         }, 4000);
         timers.current.add(handle);
       }
+      return id;
     },
     [dismiss],
   );
@@ -71,11 +75,12 @@ export function ToastProvider({ children }: Readonly<{ children: ReactNode }>) {
 
   const api = useMemo<ToastApi>(
     () => ({
-      showSuccess: (message) => push('success', message),
-      showError: (message) => push('error', message),
+      showSuccess: (message) => void push('success', message),
+      showError: (message) => void push('error', message),
       showInfo: (message) => push('info', message),
+      dismiss,
     }),
-    [push],
+    [push, dismiss],
   );
 
   return (

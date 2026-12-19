@@ -11,18 +11,33 @@ import { Panel } from './shared/Panel';
 import { useLatestFetch } from './shared/useLatestFetch';
 import { useToast } from './shared/ToastProvider';
 
-// The resource groups a container is linked into: whoever is provisioned in a
-// linked group may call the container. A full replace of the linked set (the
-// same shape as the resource-group member editors), edited locally until Save.
-export function WorkloadContainerResourceGroupsSection({
-  t,
-  api,
-  container,
-}: Readonly<{
+type SectionProps = Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'resourceGroups' | 'setWorkloadContainerResourceGroups'>;
   container: WorkloadContainer;
-}>) {
+}>;
+
+// The resource groups a container is linked into: whoever is provisioned in a
+// linked group may call the container. A full replace of the linked set (the
+// same shape as the resource-group member editors), edited locally until Save.
+// An MCP-type container cannot be linked (the backend refuses it with
+// container.mcp_not_linkable: its MCP server is its only way in), so it gets a
+// note instead of the editor.
+export function WorkloadContainerResourceGroupsSection(props: SectionProps) {
+  const { t, container } = props;
+  if (container.workload_type === 'mcp') {
+    return (
+      <Panel titleId="workload-container-rg-heading" title={t.workloadContainerResourceGroupsLabel}>
+        <Typography variant="body2" color="text.secondary">
+          {t.workloadContainerResourceGroupsMcpNote}
+        </Typography>
+      </Panel>
+    );
+  }
+  return <ResourceGroupsEditor {...props} />;
+}
+
+function ResourceGroupsEditor({ t, api, container }: SectionProps) {
   const { showError, showSuccess } = useToast();
   const load = useLatestFetch(() => api.resourceGroups().then((r) => r.data), [api]);
   const groups = load.status === 'error' ? [] : (load.data ?? []);

@@ -142,6 +142,7 @@ function makeStore(overrides: Partial<ChatStore> = {}): ChatStore {
     setMaxTokens: vi.fn(),
     setSelectedTokenId: vi.fn(),
     mcpServers: [],
+    mcpServersLoaded: false,
     mcpServerIds: [],
     setMcpServerIds: vi.fn(),
     toolsCapable: true,

@@ -45,11 +45,16 @@ export function OAuthConsent({
   const [busy, setBusy] = useState(false);
   const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState('');
+  // The request was decided, expired or never existed when the decision was sent: nothing is
+  // left to decide, so the page says so instead of offering the buttons again.
+  const [decidedGone, setDecidedGone] = useState(false);
 
   const data = request.data;
   const candidates = data?.parent_tokens ?? [];
-  // A single candidate is preselected; with several the user chooses.
-  const parentId = chosen || (candidates.length === 1 ? candidates[0].id : '');
+  // A single candidate is preselected; with several the user chooses. A choice the (re)fetched
+  // request no longer offers does not count.
+  const chosenOffered = candidates.some((c) => c.id === chosen) ? chosen : '';
+  const parentId = chosenOffered || (candidates.length === 1 ? candidates[0].id : '');
 
   async function decide(allow: boolean) {
     setBusy(true);
@@ -62,7 +67,11 @@ export function OAuthConsent({
       setRedirecting(true);
       navigate(res.redirect_url);
     } catch (err) {
-      setError(formatPortalError(err, t));
+      if (err instanceof PortalApiError && err.code === 'oauth.request_not_found') {
+        setDecidedGone(true);
+      } else {
+        setError(formatPortalError(err, t));
+      }
       setBusy(false);
     }
   }
@@ -70,10 +79,22 @@ export function OAuthConsent({
   const gone = request.error instanceof PortalApiError && request.error.status === 404;
   let body;
   if (redirecting) {
+    // A private-use redirect (vscode://…) leaves this page open: say that it can be closed.
     body = (
-      <Typography role="status" variant="body2">
-        {t.oauthConsentRedirecting}
-      </Typography>
+      <Box sx={{ display: 'grid', gap: 1 }}>
+        <Typography role="status" variant="body2">
+          {t.oauthConsentRedirecting}
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          {t.oauthConsentCloseTab}
+        </Typography>
+      </Box>
+    );
+  } else if (decidedGone) {
+    body = (
+      <Alert severity="error" role="alert">
+        {t.oauthConsentRequestGone}
+      </Alert>
     );
   } else if (request.status === 'error') {
     body = (

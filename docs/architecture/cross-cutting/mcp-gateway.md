@@ -760,9 +760,11 @@ write that changes them pushes the document.
   (`400 mcp.agent_unsupported`), as creating the server does. An unrelated edit is not blocked
   while the declaration is unknown.
 - **Calling** is unchanged: resource-group links of the server (admin scope on the server side,
-  [§5](#5-rights-the-effective-set)). The definition's own container-URL grant is not used: a
-  definition of type `mcp` is refused by the link routes (`400 container.mcp_not_linkable`), left
-  out of the candidates and `404` on the container URL.
+  [§5](#5-rights-the-effective-set)); the server's edit form shows a non-admin holder the linked
+  groups read-only, noting that an administrator links them. The definition's own container-URL
+  grant is not used: a definition of type `mcp` is refused by the link routes
+  (`400 container.mcp_not_linkable`), left out of the candidates and `404` on the container URL. The
+  portal's container ↔ resource-group editors do not offer it either.
 
 ### 14.3 Users' credentials
 
@@ -1081,8 +1083,8 @@ model.
   run-as token is unusable.
 - **Models without tool support.** When the run model's listing reports `tools: false`
   (`portal.ChatModelSupport`, run-as aware; a model the listing does not carry counts as capable), a
-  selection is kept but ignored: the run is the plain text run and offers nothing. The picker is meant
-  to be disabled for such a model.
+  selection is kept but ignored: the run is the plain text run and offers nothing. The picker is
+  disabled for such a model, with a hint.
 
 ### 16.2 The loop
 
@@ -1157,6 +1159,20 @@ after a `tool_call` belong to the next round, and a snapshot carries the current
 Tool events are not replayed by a snapshot; the document, checkpointed after every round, holds the
 calls and results. Calls answered in a continuation get a `tool_result` but no new `tool_call`. A run
 ending `awaiting_approval` sends `done` with that status and no content.
+
+### 16.5 The chat UI
+
+The chat toolbar's server picker (`McpServerPicker`) lists `GET /chats/{id}/mcp-servers` and edits the
+chat's selection, with the chat's "always allow" beside it and "save as default" (the preference
+`mcp_default_server_ids`, which seeds new chats with the servers usable at the time). The selection is
+stored and sent as the user made it: an id the list no longer offers (module off, server disabled or
+no longer granted, run-as token unusable) stays in `mcp_server_ids`, shows ticked and marked "no longer
+available", and counts only once it is offered again; unticking it drops it. Each call renders as a
+collapsed block (server, tool, arguments, and the result collapsed inside it); a result's images show
+inline below the block. A turn that waits shows Allow and Deny per call, "always allow in this chat",
+and a submit that answers `POST /approvals`. The chat list shows a badge for `pending_approval`, and a
+run that ends `awaiting_approval` raises one notice per chat while the page is open; the notice goes
+when the chat no longer waits (answered, a new message, a new run, or the list's flag cleared).
 
 ## 17. OAuth browser login for MCP clients
 
@@ -1357,4 +1373,11 @@ open stream ends at its next re-check.
 - `GET /api/admin/users` carries `oauth_grant_count` per user. No admin reads another user's grants
   or tokens.
 
-The consent page and these views in the frontend are the next task.
+In the frontend, the consent route is `<base>oauth/consent?request=<id>` (`OAuthConsent`, shown after
+the portal login on the same path). It names the client, redirect host and resource, preselects a
+single candidate parent token (a choice the request no longer offers does not count), and after the
+decision follows the returned redirect, saying the tab can be closed for a private-use scheme; a request
+that is gone shows as such, without the buttons. The API Tokens page lists the caller's connected
+applications with Disconnect (`ConnectedAppsSection`), and a token's edit dialog lists the connections
+that inherit from it (`TokenOAuthConnections`). The Users table's connections column is hidden until
+the admin shows it.

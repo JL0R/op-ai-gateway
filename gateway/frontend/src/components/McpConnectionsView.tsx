@@ -110,6 +110,11 @@ export function McpConnectionsView({
   return (
     <>
       <PageTitle title={t.mcpConnections} subtitle={t.mcpConnectionsIntro} />
+      {data === null && !error && (
+        <Box role="status" sx={{ color: 'text.secondary' }}>
+          {t.loading}
+        </Box>
+      )}
       {data !== null && connections.length === 0 && (
         <Box sx={{ color: 'text.secondary' }}>{t.mcpConnectionsEmpty}</Box>
       )}

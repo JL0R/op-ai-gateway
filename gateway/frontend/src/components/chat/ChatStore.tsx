@@ -611,8 +611,12 @@ export type ChatStore = {
   // run-as token's effective set when one is set, else the caller's full grant), empty until the
   // list has loaded or when the module is off.
   mcpServers: McpServerRef[];
-  // The servers the chat uses: the chat's own selection narrowed to the listed ones (an id that is
-  // no longer granted drops out silently), or the raw selection while the list has not loaded.
+  // Whether `mcpServers` is the loaded list of the open chat (false while it is in flight or its
+  // fetch failed): only then can the picker tell a selected id that is no longer offered.
+  mcpServersLoaded: boolean;
+  // The chat's own selection, as stored and as sent: an id that is no longer offered is kept (the
+  // gateway narrows the selection on every round), so a server that comes back is used again.
+  // The picker shows such an id marked; unticking it drops it for good.
   mcpServerIds: string[];
   setMcpServerIds: (ids: string[]) => void;
   // Whether the effective model can use tools (`ModelOption.tools !== false`: unknown counts as
@@ -829,8 +833,12 @@ export function ChatStoreProvider({
   const [mcpServerIds, setMcpServerIdsState] = useState<string[]>([]);
   const [toolsAlwaysAllow, setToolsAlwaysAllowState] = useState(false);
   const toolsAlwaysAllowTouchedRef = useRef(false);
-  const [mcpServers, setMcpServers] = useState<McpServerRef[]>([]);
-  const [mcpServersLoaded, setMcpServersLoaded] = useState(false);
+  // The picker's list, tagged with the chat it was fetched for (null: before a chat is open), so a
+  // newly opened chat is never judged by the previous chat's list while its own is in flight.
+  const [mcpServerList, setMcpServerList] = useState<{
+    chatId: string | null;
+    servers: McpServerRef[];
+  } | null>(null);
   const [mcpDefaultPref, setMcpDefaultPref] = usePreference<string[]>('mcp_default_server_ids', []);
   const mcpDefaultServerIds = useMemo(() => mcpServerIdsFrom(mcpDefaultPref), [mcpDefaultPref]);
   const mcpDefaultRef = useRef(mcpDefaultServerIds);
@@ -907,7 +915,7 @@ export function ChatStoreProvider({
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
 
-  const { showError, showInfo } = useToast();
+  const { showError, showInfo, dismiss: dismissToast } = useToast();
 
   // A model is offered when the chat can send it something the gateway will
   // serve: a text request (chat completions, the openai flavor) or an image
@@ -1079,16 +1087,25 @@ export function ChatStoreProvider({
   const modelSpeechCapable = speechOffered(effectiveOption);
   // Fail-open: a model that reports nothing counts as tool-capable (see ModelOption.tools).
   const toolsCapable = effectiveOption?.tools !== false;
-  // The chat's selection narrowed to the servers it may use: an id that is no longer granted (or
-  // not in the run-as token's set) drops out silently. Until the list has loaded the selection
-  // is taken as it is.
-  const effectiveMcpServerIds = useMemo(
+  // The open chat's picker list (empty while it is in flight, or for another chat's list).
+  const mcpServersLoaded = mcpServerList !== null && mcpServerList.chatId === activeChatId;
+  const mcpServers = useMemo(
+    () => (mcpServersLoaded && mcpServerList ? mcpServerList.servers : []),
+    [mcpServersLoaded, mcpServerList],
+  );
+  // The chat's selection narrowed to the servers it may use now: an id that is no longer granted
+  // (or not in the run-as token's set) drops out. Until the list has loaded the selection is taken
+  // as it is. Only the "save as default" action uses it; what is stored and sent is the raw
+  // selection, which the gateway narrows itself on every round.
+  const usableMcpServerIds = useMemo(
     () =>
       mcpServersLoaded
         ? mcpServerIds.filter((id) => mcpServers.some((server) => server.id === id))
         : mcpServerIds,
     [mcpServerIds, mcpServers, mcpServersLoaded],
   );
+  const usableMcpServerIdsRef = useRef(usableMcpServerIds);
+  usableMcpServerIdsRef.current = usableMcpServerIds;
   // The reasoning levels of the model the next run actually uses (a run-as token's
   // override wins over the picked model), from the same listing the picker shows.
   const effectiveReasoning = effectiveOption?.reasoning;
@@ -1274,6 +1291,17 @@ export function ChatStoreProvider({
   showErrorRef.current = showError;
   const showInfoRef = useRef(showInfo);
   showInfoRef.current = showInfo;
+  const dismissToastRef = useRef(dismissToast);
+  dismissToastRef.current = dismissToast;
+  // The open "waiting for your approval" notice of each chat (chat id → toast id): one per chat,
+  // replaced by the next round's, and dismissed once the chat no longer waits.
+  const approvalToastsRef = useRef(new Map<string, number>());
+  const dismissApprovalToast = useCallback((chatId: string) => {
+    const toastId = approvalToastsRef.current.get(chatId);
+    if (toastId === undefined) return;
+    approvalToastsRef.current.delete(chatId);
+    dismissToastRef.current(toastId);
+  }, []);
   // Mirror the derived availability so the stable send/edit/regenerate callbacks
   // (which read via refs, not props) can gate on the latest value.
   const modelAvailableRef = useRef(modelAvailable);
@@ -1503,7 +1531,7 @@ export function ChatStoreProvider({
       serverOverride,
       serverOverrideForceUnreachable,
       reasoningEffort,
-      mcpServerIds: effectiveMcpServerIds,
+      mcpServerIds,
       toolsAlwaysAllow,
       kind: chatKind,
     },
@@ -1539,13 +1567,17 @@ export function ChatStoreProvider({
   // A run that ends on tool calls waiting for the user: the chat list's badge and, with the page
   // open, a notification naming the chat. The badge is cleared again when the calls are answered
   // or a new message denies them (the list's own flag then follows the server's on its next load).
-  const setChatApprovalPending = useCallback((chatId: string, pending: boolean) => {
-    setChats((prev) =>
-      prev.some((chat) => chat.id === chatId && (chat.pending_approval ?? false) !== pending)
-        ? prev.map((chat) => (chat.id === chatId ? { ...chat, pending_approval: pending } : chat))
-        : prev,
-    );
-  }, []);
+  const setChatApprovalPending = useCallback(
+    (chatId: string, pending: boolean) => {
+      if (!pending) dismissApprovalToast(chatId);
+      setChats((prev) =>
+        prev.some((chat) => chat.id === chatId && (chat.pending_approval ?? false) !== pending)
+          ? prev.map((chat) => (chat.id === chatId ? { ...chat, pending_approval: pending } : chat))
+          : prev,
+      );
+    },
+    [dismissApprovalToast],
+  );
   // The always-allow is the gateway's (an approval answer may have set it from another tab):
   // the active chat follows the stored value unless this tab's user has just set it, so a later
   // autosave does not write a stale one back.
@@ -1558,8 +1590,25 @@ export function ChatStoreProvider({
   onAwaitingApproval((chatId) => {
     setChatApprovalPending(chatId, true);
     const title = chatsRef.current.find((chat) => chat.id === chatId)?.title.trim();
-    showInfoRef.current(tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled));
+    dismissApprovalToast(chatId);
+    approvalToastsRef.current.set(
+      chatId,
+      showInfoRef.current(
+        tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled),
+      ),
+    );
   });
+  // The notice also goes once the chat leaves the waiting state some other way: a run of the chat
+  // is live again (an answer or a message from another tab), the chat list says it no longer
+  // waits, or the chat is gone.
+  useEffect(() => {
+    for (const chatId of [...approvalToastsRef.current.keys()]) {
+      const chat = chats.find((c) => c.id === chatId);
+      if (!chat || chat.pending_approval === false || runningChatIds.has(chatId)) {
+        dismissApprovalToast(chatId);
+      }
+    }
+  }, [chats, runningChatIds, dismissApprovalToast]);
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -1576,7 +1625,7 @@ export function ChatStoreProvider({
     serverOverrideRef.current = serverOverride;
     serverOverrideForceUnreachableRef.current = serverOverrideForceUnreachable;
     reasoningEffortRef.current = reasoningEffort;
-    mcpServerIdsRef.current = effectiveMcpServerIds;
+    mcpServerIdsRef.current = mcpServerIds;
     toolsAlwaysAllowRef.current = toolsAlwaysAllow;
     chatsRef.current = chats;
     activeChatIdRef.current = activeChatId;
@@ -1757,13 +1806,9 @@ export function ChatStoreProvider({
           ? await apiRef.current.chatMcpServers?.(activeChatId)
           : await apiRef.current.myMcpServers?.();
         if (cancelled) return;
-        setMcpServers(list ?? []);
-        setMcpServersLoaded(list !== undefined);
+        setMcpServerList(list === undefined ? null : { chatId: activeChatId, servers: list });
       } catch {
-        if (!cancelled) {
-          setMcpServers([]);
-          setMcpServersLoaded(false);
-        }
+        if (!cancelled) setMcpServerList(null);
       }
     })();
     return () => {
@@ -1778,8 +1823,10 @@ export function ChatStoreProvider({
     toolsAlwaysAllowTouchedRef.current = true;
     setToolsAlwaysAllowState(on);
   }, []);
+  // The default for new chats is what this chat can use now: an id that is no longer offered is
+  // not carried into every new chat.
   const saveMcpServersAsDefault = useCallback(() => {
-    setMcpDefaultPref([...mcpServerIdsRef.current]);
+    setMcpDefaultPref([...usableMcpServerIdsRef.current]);
   }, [setMcpDefaultPref]);
 
   // Answers the tool calls the chat waits for. The gateway starts a continuation run with the
@@ -3498,7 +3545,8 @@ export function ChatStoreProvider({
     setSelectedTokenId,
     handlersFor,
     mcpServers,
-    mcpServerIds: effectiveMcpServerIds,
+    mcpServersLoaded,
+    mcpServerIds,
     setMcpServerIds,
     toolsCapable,
     mcpDefaultServerIds,

@@ -323,6 +323,7 @@ const de = {
   chatToolsPickerCount: (count: number) => `Werkzeuge (${count})`,
   chatToolsPickerLabel: 'MCP-Server für diesen Chat',
   chatToolsNoServers: 'Keine MCP-Server verfügbar.',
+  chatToolsNoLongerAvailable: 'nicht mehr verfügbar',
   chatToolsUnsupported: 'Dieses Modell unterstützt keine Werkzeuge.',
   chatToolsSetDefault: 'Als Standard für neue Chats speichern',
   chatToolsAlwaysAllow: 'In diesem Chat immer erlauben',
@@ -999,6 +1000,8 @@ const de = {
   workloadContainerResourceGroupsHelp:
     'Wer in einer verknüpften Ressourcengruppe berechtigt ist, darf den Container aufrufen.',
   workloadContainerResourceGroupsSave: 'Ressourcengruppen speichern',
+  workloadContainerResourceGroupsMcpNote:
+    'Eine Container-Definition vom Typ „MCP“ ist nur über ihren MCP-Server erreichbar; wer sie aufrufen darf, regeln die Ressourcengruppen des MCP-Servers.',
   workloadContainerLogsTitle: 'Container-Logs',
   workloadContainerLogsEmpty: 'Noch keine Logzeilen.',
   workloadContainerLogsStreaming: 'Live',
@@ -6278,7 +6281,7 @@ const de = {
     'Nur Container-Definitionen vom Typ „MCP“ stehen zur Auswahl. Der Container lässt sich nach dem Anlegen nicht mehr ändern.',
   mcpContainerPlaceholder: 'Container wählen',
   mcpContainerNoneAvailable:
-    'Keine Container-Definition vom Typ „MCP“ verfügbar. Lege zuerst eine an (Container, Typ „MCP“).',
+    'Keine Container-Definition vom Typ „MCP“ verfügbar. Legen Sie zuerst eine an (Container, Typ „MCP“).',
   mcpContainerFixedHelp: 'Der Container ist nach dem Anlegen festgelegt.',
   mcpTransportLabel: 'Transport',
   mcpTransportHttp: 'HTTP (Streamable HTTP am Port der Definition)',
@@ -6310,7 +6313,7 @@ const de = {
     'Container, Pfad, Instanzlimit und Zugangsdatenfelder prüfen (Schlüssel a-z, Umgebungsvariable A-Z, keine OP_-Namen).',
   mcpSigningKeysTitle: 'Signaturschlüssel',
   mcpSigningKeysIntro:
-    'Das Gateway signiert die JWTs der Container-Server mit ES256. Der aktive Schlüssel wird alle 90 Tage ersetzt; ein neuer wird einen Tag vorher veröffentlicht, der alte bleibt 7 Tage im JWKS.',
+    'Das Gateway signiert die JWTs der Container-Server mit ES256. Der aktive Schlüssel wird alle 90 Tage ersetzt; ein neuer wird einen Tag vorher veröffentlicht, der alte bleibt 7 Tage im JWKS (eine manuelle Rotation entfernt ihn sofort).',
   mcpSigningKeysEmpty: 'Noch kein Schlüssel erzeugt (er entsteht beim ersten JWT-Server).',
   mcpSigningKeyKid: 'Schlüssel-ID',
   mcpSigningKeyCreated: 'Erzeugt',
@@ -6322,12 +6325,12 @@ const de = {
   mcpSigningKeyRotateNow: 'Jetzt rotieren',
   mcpSigningKeyRotateConfirmTitle: 'Signaturschlüssel jetzt rotieren?',
   mcpSigningKeyRotateConfirmBody:
-    'Das ist der Notfallweg: Ein neuer Schlüssel signiert sofort, ohne Vorveröffentlichung. Container, die das JWKS nur beim Start lesen, werden neu erzeugt; bis dahin können ihre Prüfungen scheitern.',
+    'Das ist der Notfallweg für einen möglicherweise kompromittierten Schlüssel: Ein neuer Schlüssel signiert sofort, und jeder ersetzte Schlüssel verschwindet sofort aus dem JWKS, damit von ihm signierte Tokens nicht mehr gelten; laufende Aufrufe können dabei einmal scheitern. Container, die das JWKS nur beim Start aus ihrer Umgebung lesen, übernehmen die Änderung, wenn sie neu erzeugt werden; bis dahin können ihre Prüfungen scheitern.',
   mcpSigningKeyRotated: 'Signaturschlüssel rotiert.',
   mcpConnections: 'Meine MCP-Verbindungen',
   mcpConnectionsIntro:
     'Zugangsdaten für MCP-Server, die je Benutzer eine eigene Instanz starten. Gespeicherte Werte werden nie angezeigt.',
-  mcpConnectionsEmpty: 'Keine MCP-Server mit Zugangsdaten für dich freigegeben.',
+  mcpConnectionsEmpty: 'Keine MCP-Server mit Zugangsdaten für Sie freigegeben.',
   mcpConnectionSave: 'Speichern',
   mcpConnectionSaved: 'Verbindung gespeichert.',
   mcpConnectionComplete: 'Vollständig',
@@ -6342,7 +6345,7 @@ const de = {
   errorMcpCredentialsInvalid:
     'Die Zugangsdatenfelder sind ungültig: höchstens 10, Schlüssel a-z, Umgebungsvariable A-Z, eindeutig, keine OP_-Namen, keine Kollision mit der Umgebung der Definition, und nur mit Identität „Pro Benutzer“.',
   errorMcpPublicUrlRequired:
-    'Setze OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor du JWT-Identität oder OAuth nutzt.',
+    'Setzen Sie OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor Sie JWT-Identität oder OAuth nutzen.',
   oauthConsentTitle: 'Anwendung verbinden',
   oauthConsentIntro: (client: string) =>
     `${client} möchte über OAuth auf deine MCP-Werkzeuge zugreifen.`,
@@ -6362,12 +6365,13 @@ const de = {
   oauthConsentAllow: 'Zulassen',
   oauthConsentDeny: 'Ablehnen',
   oauthConsentRedirecting: 'Du wirst zur Anwendung zurückgeleitet…',
+  oauthConsentCloseTab: 'Sobald die Anwendung übernommen hat, kannst du diesen Tab schließen.',
   oauthConsentLoading: 'Anfrage wird geladen…',
   oauthConsentRequestGone:
     'Diese Anfrage ist unbekannt, abgelaufen oder bereits entschieden. Starte die Verbindung in deiner Anwendung neu.',
   oauthAppsHeading: 'Verbundene Anwendungen',
   oauthAppsIntro:
-    'Anwendungen, die du per OAuth mit dem MCP-Endpunkt verbunden hast. Sie erben die Rechte des jeweiligen Tokens.',
+    'Anwendungen, die Sie per OAuth mit dem MCP-Endpunkt verbunden haben. Jede erbt die Rechte ihres Tokens.',
   oauthAppsEmpty: 'Noch keine Anwendung verbunden.',
   oauthAppsColApp: 'Anwendung',
   oauthAppsColResource: 'Ressource',
@@ -6379,7 +6383,7 @@ const de = {
   oauthAppsDisconnectBody: 'Die Anwendung verliert den Zugriff sofort und muss sich neu anmelden.',
   oauthTokenConnectionsHeading: 'Verbundene Anwendungen',
   oauthTokenConnectionsNote:
-    'Diese OAuth-Verbindungen erben live von diesem Token. Löschst oder deaktivierst du das Token, enden sie.',
+    'Diese OAuth-Verbindungen erben live von diesem Token. Wenn Sie das Token löschen oder deaktivieren, enden sie.',
   oauthTokenConnectionsEmpty: 'Keine Anwendung erbt von diesem Token.',
   tableOAuthGrants: 'MCP-Verbindungen',
   errorOauthRequestNotFound: 'Die Anfrage ist unbekannt, abgelaufen oder bereits entschieden.',
@@ -6460,6 +6464,9 @@ const de = {
     'Wer in einer verknüpften Ressourcengruppe berechtigt ist, darf den Server aufrufen.',
   mcpServerResourceGroupsSave: 'Ressourcengruppen speichern',
   mcpServerResourceGroupsSaved: 'Ressourcengruppen gespeichert.',
+  mcpServerResourceGroupsAdminOnly:
+    'Nur ein Administrator kann den Server mit Ressourcengruppen verknüpfen.',
+  mcpServerResourceGroupsNone: 'Mit keiner Ressourcengruppe verknüpft.',
   mcpCallsTitle: 'Letzte Aufrufe',
   mcpCallsEmpty: 'Noch keine Aufrufe aufgezeichnet.',
   mcpCallsNote: 'Aufgezeichnet werden nur Metadaten, keine Argumente oder Ergebnisse.',
@@ -6730,6 +6737,7 @@ const en: PortalMessages = {
   chatToolsPickerCount: (count: number) => `Tools (${count})`,
   chatToolsPickerLabel: 'MCP servers for this chat',
   chatToolsNoServers: 'No MCP servers available.',
+  chatToolsNoLongerAvailable: 'no longer available',
   chatToolsUnsupported: 'This model does not support tools.',
   chatToolsSetDefault: 'Save as default for new chats',
   chatToolsAlwaysAllow: 'Always allow in this chat',
@@ -7187,6 +7195,8 @@ const en: PortalMessages = {
   workloadContainerResourceGroupsHelp:
     'Whoever is provisioned in a linked resource group may call the container.',
   workloadContainerResourceGroupsSave: 'Save resource groups',
+  workloadContainerResourceGroupsMcpNote:
+    'A container definition of type "MCP" is reached only through its MCP server; the resource groups of the MCP server decide who may call it.',
   workloadContainerLogsTitle: 'Container logs',
   workloadContainerLogsEmpty: 'No log lines yet.',
   workloadContainerLogsStreaming: 'Live',
@@ -12275,7 +12285,7 @@ const en: PortalMessages = {
     'Check the container, path, instance limit and credential fields (key a-z, environment variable A-Z, no OP_ names).',
   mcpSigningKeysTitle: 'Signing keys',
   mcpSigningKeysIntro:
-    'The gateway signs the JWTs of container servers with ES256. The active key is replaced every 90 days; the next one is published a day ahead and the old one stays in the JWKS for 7 days.',
+    'The gateway signs the JWTs of container servers with ES256. The active key is replaced every 90 days; the next one is published a day ahead and the old one stays in the JWKS for 7 days (a manual rotation removes it at once).',
   mcpSigningKeysEmpty: 'No key yet (one is created with the first JWT server).',
   mcpSigningKeyKid: 'Key ID',
   mcpSigningKeyCreated: 'Created',
@@ -12287,7 +12297,7 @@ const en: PortalMessages = {
   mcpSigningKeyRotateNow: 'Rotate now',
   mcpSigningKeyRotateConfirmTitle: 'Rotate the signing key now?',
   mcpSigningKeyRotateConfirmBody:
-    'This is the emergency path: a new key signs at once, without being published ahead. Containers that read the JWKS only at start are recreated; until then their checks may fail.',
+    'This is the emergency path for a key that may be compromised: a new key signs at once, and every replaced key is removed from the JWKS immediately, so tokens it signed stop verifying; calls in flight may fail once. Containers that read the JWKS only at start, from their environment, pick up the change when they are recreated; until then their checks may fail.',
   mcpSigningKeyRotated: 'Signing key rotated.',
   mcpConnections: 'My MCP connections',
   mcpConnectionsIntro:
@@ -12326,6 +12336,7 @@ const en: PortalMessages = {
   oauthConsentAllow: 'Allow',
   oauthConsentDeny: 'Deny',
   oauthConsentRedirecting: 'Taking you back to the application…',
+  oauthConsentCloseTab: 'Once the application has taken over, you can close this tab.',
   oauthConsentLoading: 'Loading the request…',
   oauthConsentRequestGone:
     'This request is unknown, expired or already decided. Start the connection again in your application.',
@@ -12418,6 +12429,9 @@ const en: PortalMessages = {
     'Whoever is provisioned in a linked resource group may call the server.',
   mcpServerResourceGroupsSave: 'Save resource groups',
   mcpServerResourceGroupsSaved: 'Resource groups saved.',
+  mcpServerResourceGroupsAdminOnly:
+    'Only an administrator can link the server into resource groups.',
+  mcpServerResourceGroupsNone: 'Not linked into any resource group.',
   mcpCallsTitle: 'Recent calls',
   mcpCallsEmpty: 'No calls recorded yet.',
   mcpCallsNote: 'Only metadata is recorded, never arguments or results.',

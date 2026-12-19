@@ -3,6 +3,7 @@
 
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -50,6 +51,7 @@ import { CheckboxGroup } from './shared/CheckboxGroup';
 import { SearchableSelect } from './shared/SearchableSelect';
 import { Breadcrumbs } from './shared/Breadcrumbs';
 import { TokenOAuthConnections } from './TokenOAuthConnections';
+import { shareInFlight } from './shared/shareInFlight';
 import {
   TokenMcpAccessField,
   emptyMcpAccessDraft,
@@ -149,6 +151,12 @@ export function TokenList({
   loading?: boolean;
 }>) {
   const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
+  // The token dialog's MCP access and hosted web search fields both list the granted servers on
+  // open: they share one request.
+  const loadMyMcpServers = useMemo(() => {
+    const load = api.myMcpServers?.bind(api);
+    return load ? shareInFlight(load) : () => Promise.resolve([]);
+  }, [api]);
   const selectableScopes: string[] =
     role === 'admin' || role === 'system_admin' ? [...allTokenScopes] : ['gateway:use'];
   const { showError } = useToast();
@@ -954,7 +962,7 @@ export function TokenList({
                 idPrefix="token"
                 value={mcpDraft}
                 onChange={setMcpDraft}
-                loadGranted={api.myMcpServers}
+                loadGranted={loadMyMcpServers}
                 grantedKey="me"
                 token={editing ? mode.edit : undefined}
                 loadCalls={tokenMcpCalls}
@@ -976,7 +984,7 @@ export function TokenList({
                 idPrefix="token"
                 value={hostedWebSearch}
                 onChange={setHostedWebSearch}
-                loadGranted={api.myMcpServers}
+                loadGranted={loadMyMcpServers}
                 grantedKey="me"
                 token={editing ? mode.edit : undefined}
               />

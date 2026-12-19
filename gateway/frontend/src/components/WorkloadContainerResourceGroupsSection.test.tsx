@@ -27,8 +27,8 @@ function group(id: string, name: string): ResourceGroup {
 describe.each(['de', 'en'] as const)('WorkloadContainerResourceGroupsSection [%s]', (locale) => {
   const t = messages[locale];
 
-  function setup(linked: string[]) {
-    const container = { id: 'c1', resource_group_ids: linked } as WorkloadContainer;
+  function setup(linked: string[], over: Partial<WorkloadContainer> = {}) {
+    const container = { id: 'c1', resource_group_ids: linked, ...over } as WorkloadContainer;
     const api = {
       resourceGroups: vi.fn(async () => ({ data: [group('g1', 'Team A'), group('g2', 'Team B')] })),
       setWorkloadContainerResourceGroups: vi.fn(async (_id: string, ids: string[]) => ({
@@ -68,5 +68,14 @@ describe.each(['de', 'en'] as const)('WorkloadContainerResourceGroupsSection [%s
     await waitFor(() =>
       expect(api.setWorkloadContainerResourceGroups).toHaveBeenLastCalledWith('c1', ['g2']),
     );
+  });
+
+  it('shows an MCP container a note instead of the editor', async () => {
+    const api = setup([], { workload_type: 'mcp' });
+    expect(await screen.findByText(t.workloadContainerResourceGroupsMcpNote)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('combobox', { name: t.workloadContainerResourceGroupsLabel }),
+    ).not.toBeInTheDocument();
+    expect(api.resourceGroups).not.toHaveBeenCalled();
   });
 });
