@@ -322,7 +322,7 @@ Fetches one page and returns its main content as text.
   `text/markdown` and JSON (`application/json`, `+json`) pass through; a response without a
   Content-Type is sniffed. Anything else (PDF, images, binaries) is `unsupported_content_type`. The
   charset comes from the `Content-Type` header, else a `<meta>` tag, else sniffing
-  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and C0 control characters other than tab and line feed are removed
+  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and control characters (C0 other than tab and line feed, DEL, and C1 such as the 8-bit CSI) are removed
   from every returned text.
 - **HTML to Markdown** (`HTMLToMarkdown`, in-house on `golang.org/x/net/html`). The main content is
   the first `<main>`, else the first `<article>`, else the `<body>` without `header`, `footer` and
