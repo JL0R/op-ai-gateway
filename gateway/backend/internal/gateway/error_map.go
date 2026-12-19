@@ -74,6 +74,8 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpSlugTaken, status: http.StatusConflict, code: "mcp.slug_taken", msg: "an MCP server with this slug already exists"},
 	{err: portal.ErrMcpSlugImmutable, status: http.StatusBadRequest, code: "mcp.slug_immutable", msg: "the slug of an MCP server cannot be changed"},
 	{err: portal.ErrMcpKindInvalid, status: http.StatusBadRequest, code: "mcp.kind_invalid", msg: "kind must be builtin_web_search or builtin_images and cannot be changed"},
+	{err: portal.ErrMcpNameInvalid, status: http.StatusBadRequest, code: "mcp.name_invalid", msg: "the name must be at most 120 bytes"},
+	{err: portal.ErrMcpDescriptionInvalid, status: http.StatusBadRequest, code: "mcp.description_invalid", msg: "the description must be at most 2000 bytes"},
 	{err: mcpconf.ErrDomainInvalid, status: http.StatusBadRequest, code: "mcp.domain_invalid", msg: "a domain must be a bare host with an optional path prefix (no scheme, port, wildcard or credentials)"},
 	{err: mcpconf.ErrSettingsInvalid, status: http.StatusBadRequest, code: "mcp.settings_invalid", msg: "the settings are malformed or a value is out of range"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},

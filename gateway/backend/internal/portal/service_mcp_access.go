@@ -45,7 +45,10 @@ func (s *Service) SetMcpServerResourceGroups(ctx context.Context, principal auth
 	add, remove := idSetDelta(current, trimmedUniqueIDs(rgIDs))
 	for _, rgID := range add {
 		if _, err := s.routes.ResourceGroupByID(ctx, rgID); err != nil {
-			return ErrResourceGroupNotFound
+			if errors.Is(err, storeerr.ErrNotFound) {
+				return ErrResourceGroupNotFound
+			}
+			return err
 		}
 	}
 	if err := s.writeMcpResourceGroupLinks(ctx, add, remove, func(rgID string) (string, string) { return rgID, id }); err != nil {
@@ -58,12 +61,13 @@ func (s *Service) SetMcpServerResourceGroups(ctx context.Context, principal auth
 }
 
 // SetResourceGroupMcpServers replaces the set of MCP servers linked into a
-// resource group (the group side). It needs the admin scope and the group right
-// (404 without a leak); every server added must exist. Dropping a link needs
-// only the group. All checks run before the first write, and the change hook
-// fires with the ids of the servers whose link changed.
+// resource group (the group side). The group right gates the whole call (404
+// without a leak); ADDING a server also needs the admin scope and the server
+// must exist, while dropping a link needs only the group. All checks run before
+// the first write, and the change hook fires with the ids of the servers whose
+// link changed.
 func (s *Service) SetResourceGroupMcpServers(ctx context.Context, principal auth.Token, rgID string, serverIDs []string) error {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+	if err := s.RequireMcpModule(ctx); err != nil {
 		return err
 	}
 	if _, err := s.authorizeResourceGroup(ctx, principal, rgID); err != nil {
@@ -74,6 +78,9 @@ func (s *Service) SetResourceGroupMcpServers(ctx context.Context, principal auth
 		return err
 	}
 	add, remove := idSetDelta(current, trimmedUniqueIDs(serverIDs))
+	if len(add) > 0 && !isAdmin(principal) {
+		return ErrPrincipalForbidden
+	}
 	for _, sid := range add {
 		if _, err := s.mcpServerByID(ctx, sid); err != nil {
 			return err
@@ -115,7 +122,10 @@ func (s *Service) writeMcpResourceGroupLinks(ctx context.Context, add, remove []
 // mcpLinkTargetMissing names which side of a link vanished.
 func (s *Service) mcpLinkTargetMissing(ctx context.Context, rgID, sid string) error {
 	if _, err := s.routes.McpServer(ctx, sid); err != nil {
-		return ErrMcpServerNotFound
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ErrMcpServerNotFound
+		}
+		return err
 	}
 	return ErrResourceGroupNotFound
 }

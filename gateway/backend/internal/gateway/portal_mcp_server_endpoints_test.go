@@ -76,6 +76,8 @@ func TestPortalMcpServerRoutes(t *testing.T) {
 		`{"slug":"good","kind":"container"}`:                                                                      {400, "mcp.kind_invalid"},
 		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","max_results":99}}`:            {400, "mcp.settings_invalid"},
 		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","domains":["https://x.com"]}}`: {400, "mcp.domain_invalid"},
+		`{"slug":"good","kind":"builtin_images","name":"` + strings.Repeat("n", 121) + `"}`:                       {400, "mcp.name_invalid"},
+		`{"slug":"good","kind":"builtin_images","description":"` + strings.Repeat("d", 2001) + `"}`:               {400, "mcp.description_invalid"},
 	} {
 		if code, ec, _ := do(env.owner, http.MethodPost, list, body); code != want.status || ec != want.code {
 			t.Fatalf("%s = %d %q, want %d %s", body, code, ec, want.status, want.code)
@@ -219,5 +221,16 @@ func TestPortalMcpServerRoutes(t *testing.T) {
 		if code, ec, _ := do(env.owner, c.method, c.path, `{}`); code != http.StatusConflict || ec != "mcp.module_disabled" {
 			t.Fatalf("module off %s %s = %d %q, want 409 mcp.module_disabled", c.method, c.path, code, ec)
 		}
+	}
+}
+
+func TestPortalMcpSecretNeedsEncryptionKey(t *testing.T) {
+	settings := portal.NewMemorySystemSettings()
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) { d.SystemSettings = settings }) // no cipher, not volatile
+	env := moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}
+	setMcpSwitch(t, settings, true)
+	rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/mcp-servers", `{"slug":"nokey","kind":"builtin_web_search","settings":{"provider":"brave","brave_api_key":"sk-x"}}`)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "mcp.secret_key_required" || strings.Contains(rec.Body.String(), "sk-x") {
+		t.Fatalf("secret without a key = %d %s", rec.Code, rec.Body.String())
 	}
 }

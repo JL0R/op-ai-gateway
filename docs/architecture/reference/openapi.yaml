@@ -5428,9 +5428,10 @@ paths:
       tags: [portal]
       summary: Replace the MCP servers linked into a resource group
       description: >
-        Body {"mcp_server_ids": [...]}. Needs the admin scope and the group
-        right (404 resource_group.not_found); an unknown server is 404
-        mcp.server_not_found. Every check runs before the first write. Answers
+        Body {"mcp_server_ids": [...]}. The group right gates the call (404
+        resource_group.not_found); adding a server also needs the admin scope
+        (403 portal.principal_forbidden), dropping a link needs only the group.
+        An unknown server is 404 mcp.server_not_found. Every check runs before the first write. Answers
         the group DTO, whose mcp_server_ids lists the links (empty while the
         module is off). 409 mcp.module_disabled while the module is off.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
@@ -5821,8 +5822,10 @@ paths:
         builtin_web_search or builtin_images; slug 2 to 32 of [a-z0-9-],
         unique, immutable. Secret settings (searxng_auth_header,
         brave_api_key) are sealed on write. 400 mcp.slug_invalid,
-        mcp.kind_invalid, mcp.domain_invalid, mcp.settings_invalid; 409
-        mcp.slug_taken. Answers 201 with the DTO.
+        mcp.kind_invalid, mcp.name_invalid (name over 120 bytes),
+        mcp.description_invalid (over 2000 bytes), mcp.domain_invalid,
+        mcp.settings_invalid, mcp.secret_key_required (a secret on a
+        disk-backed store without an encryption key); 409 mcp.slug_taken. Answers 201 with the DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -5847,7 +5850,7 @@ paths:
       tags: [portal]
       summary: Update an MCP server instance
       description: >
-        A nil field keeps its value. settings replaces the whole document,
+        A nil field (and settings null) keeps its value. settings replaces the whole document,
         except that an absent secret key keeps its stored value and an empty
         string clears it. The slug and the kind cannot change (400
         mcp.slug_immutable, mcp.kind_invalid). Enabling or disabling takes

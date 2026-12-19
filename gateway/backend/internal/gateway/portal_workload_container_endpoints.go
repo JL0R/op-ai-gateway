@@ -4,7 +4,6 @@
 package gateway
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
@@ -47,20 +46,6 @@ func writeWorkloadContainerError(w http.ResponseWriter, err error) {
 	writeMappedError(w, err, workloadContainerErrRows, http.StatusInternalServerError, codeWorkloadContainerFailed, "container request failed")
 }
 
-// decodeWorkloadContainerBody reads a JSON body into out; the decode error text
-// is not echoed (it can quote a fragment of the body, which may hold a secret).
-func decodeWorkloadContainerBody(w http.ResponseWriter, r *http.Request, out any) bool {
-	raw, ok := readRawJSON(w, r)
-	if !ok {
-		return false
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
-		return false
-	}
-	return true
-}
-
 // handlePortalWorkloadContainers backs GET and POST /api/portal/workload-containers.
 func (s *Server) handlePortalWorkloadContainers(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
@@ -77,7 +62,7 @@ func (s *Server) handlePortalWorkloadContainers(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var req portal.WorkloadContainerRequest
-		if !decodeWorkloadContainerBody(w, r, &req) {
+		if !decodeSecretBearingBody(w, r, &req) {
 			return
 		}
 		dto, err := s.Portal.CreateWorkloadContainer(r.Context(), token, req)
@@ -137,7 +122,7 @@ func (s *Server) handleWorkloadContainerSecrets(w http.ResponseWriter, r *http.R
 		Set   map[string]string `json:"set"`
 		Clear []string          `json:"clear"`
 	}
-	if !decodeWorkloadContainerBody(w, r, &body) {
+	if !decodeSecretBearingBody(w, r, &body) {
 		return
 	}
 	dto, err := s.Portal.SetWorkloadContainerSecrets(r.Context(), token, id, body.Set, body.Clear)
@@ -157,7 +142,7 @@ func (s *Server) handleWorkloadContainerResourceGroups(w http.ResponseWriter, r 
 	var body struct {
 		ResourceGroupIDs []string `json:"resource_group_ids"`
 	}
-	if !decodeWorkloadContainerBody(w, r, &body) {
+	if !decodeSecretBearingBody(w, r, &body) {
 		return
 	}
 	dto, err := s.Portal.SetWorkloadContainerResourceGroups(r.Context(), token, id, body.ResourceGroupIDs)
@@ -302,7 +287,7 @@ func (s *Server) handlePortalWorkloadContainer(w http.ResponseWriter, r *http.Re
 		writeWorkloadContainerError(w, portal.ErrContainerNotFound)
 	case http.MethodPut:
 		var req portal.WorkloadContainerRequest
-		if !decodeWorkloadContainerBody(w, r, &req) {
+		if !decodeSecretBearingBody(w, r, &req) {
 			return
 		}
 		dto, err := s.Portal.UpdateWorkloadContainer(r.Context(), token, id, req)

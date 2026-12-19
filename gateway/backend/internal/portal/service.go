@@ -236,6 +236,10 @@ var (
 	ErrMcpSlugTaken      = errors.New("mcp.slug_taken")
 	ErrMcpSlugImmutable  = errors.New("mcp.slug_immutable")
 	ErrMcpKindInvalid    = errors.New("mcp.kind_invalid")
+	// ErrMcpNameInvalid and ErrMcpDescriptionInvalid refuse a name over 120 or a
+	// description over 2000 bytes (400).
+	ErrMcpNameInvalid        = errors.New("mcp.name_invalid")
+	ErrMcpDescriptionInvalid = errors.New("mcp.description_invalid")
 
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown

@@ -137,9 +137,6 @@ func TestMcpServerCRUDNeedsAdminScope(t *testing.T) {
 		{"delete", func(p auth.Token) error { return m.s.DeleteMcpServer(m.ctx, p, srv.ID) }},
 		{"calls", func(p auth.Token) error { _, err := m.s.McpServerCalls(m.ctx, p, srv.ID, 0); return err }},
 		{"server-side links", func(p auth.Token) error { return m.s.SetMcpServerResourceGroups(m.ctx, p, srv.ID, nil) }},
-		{"group-side links", func(p auth.Token) error {
-			return m.s.SetResourceGroupMcpServers(m.ctx, p, m.rgLinked.ID, nil)
-		}},
 		{"candidates", func(p auth.Token) error {
 			_, err := m.s.ResourceGroupMcpServerCandidates(m.ctx, p, m.rgLinked.ID)
 			return err
@@ -336,7 +333,7 @@ func TestMcpGrantedServersNoSystemBypass(t *testing.T) {
 	m := newMcpFixture(t)
 	linked := m.create(t, "linked", mcpconf.KindImages, nil)
 	disabled := m.create(t, "disabled", mcpconf.KindImages, nil)
-	unlinked := m.create(t, "unlinked", mcpconf.KindImages, nil)
+	m.create(t, "unlinked", mcpconf.KindImages, nil)
 	for _, id := range []string{linked.ID, disabled.ID} {
 		if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, id); err != nil {
 			t.Fatal(err)
@@ -386,8 +383,19 @@ func TestMcpGrantedServersNoSystemBypass(t *testing.T) {
 	if err != nil || len(mine) != 1 || mine[0].Slug != "linked" || mine[0].Approval != mcpconf.ApprovalAuto || mine[0].Kind != mcpconf.KindImages {
 		t.Fatalf("MyMcpServers = %+v, %v", mine, err)
 	}
-	// The enforce switch is not read, and a store failure never grants.
-	_ = unlinked
+	// The enforce switch is not read: turning it on or off changes no grant.
+	for _, val := range []string{"true", "false"} {
+		if err := m.s.settings.SetSystemSetting(m.ctx, "resource_provisioning_enforce", val, m.e.now); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := m.s.McpGrantedServers(m.ctx, token("usr_pdirect")); err != nil || len(got) != 1 || got[0].Slug != "linked" {
+			t.Fatalf("enforce=%s: granted = %v, %v", val, got, err)
+		}
+		if got, err := m.s.McpGrantedServers(m.ctx, token("usr_punlink")); err != nil || len(got) != 0 {
+			t.Fatalf("enforce=%s: unprovisioned user granted %v, %v", val, got, err)
+		}
+	}
+	// A store failure never grants.
 	m.s.routes = failingMcpLinks{Store: m.s.routes}
 	if _, err := m.s.McpGrantedServers(m.ctx, token("usr_pdirect")); !errors.Is(err, errMcpStore) {
 		t.Fatalf("store failure err = %v, want the store error", err)
@@ -656,3 +664,85 @@ func TestDeleteMcpServerRemovesTokenSelections(t *testing.T) {
 type failingMcpTokens struct{ TokenRepository }
 
 func (failingMcpTokens) RemoveMcpServerFromTokens(context.Context, string) error { return errMcpStore }
+
+// TestMcpGroupSideRemovalNeedsOnlyGroupRight pins spec 3.2: on the group side
+// the group right gates the call and the admin scope is needed only to ADD a
+// server, like the container-link twin.
+func TestMcpGroupSideRemovalNeedsOnlyGroupRight(t *testing.T) {
+	m := newMcpFixture(t)
+	a := m.create(t, "aa", mcpconf.KindImages, nil)
+	b := m.create(t, "bb", mcpconf.KindImages, nil)
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, m.f.system, m.rgLinked.ID, []string{a.ID, b.ID}); err != nil {
+		t.Fatal(err)
+	}
+	m.changes.take()
+	manager := token("usr_agowner") // manages rgLinked through AG, no admin scope
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, manager, m.rgLinked.ID, []string{a.ID, b.ID, "mcp_missing"}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("add without admin = %v, want ErrPrincipalForbidden", err)
+	}
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, manager, m.rgLinked.ID, []string{a.ID}); err != nil {
+		t.Fatalf("remove without admin: %v", err)
+	}
+	if ids, _ := m.s.routes.ResourceGroupMcpServers(m.ctx, m.rgLinked.ID); !slices.Equal(ids, []string{a.ID}) {
+		t.Fatalf("links after removal = %v", ids)
+	}
+	if ch := m.changes.take(); len(ch) != 1 || !slices.Equal(ch[0].ServerIDs, []string{b.ID}) {
+		t.Fatalf("hook = %+v", ch)
+	}
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, manager, m.rgLinked.ID, []string{a.ID, b.ID}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("re-adding without admin = %v", err)
+	}
+	// Without the group right even a removal is a 404, admin scope or not.
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, m.f.stranger, m.rgLinked.ID, nil); !errors.Is(err, ErrResourceGroupNotFound) {
+		t.Fatalf("stranger removal = %v, want ErrResourceGroupNotFound", err)
+	}
+	setMcpModule(t, m.s, false)
+	if err := m.s.SetResourceGroupMcpServers(m.ctx, manager, m.rgLinked.ID, nil); !errors.Is(err, ErrMcpModuleDisabled) {
+		t.Fatalf("module off = %v", err)
+	}
+}
+
+func TestMcpUpdateNullSettingsKeeps(t *testing.T) {
+	m := newMcpFixture(t)
+	dto := m.create(t, "keepme", mcpconf.KindImages, json.RawMessage(`{"models":["m1"],"default_model":"m1","calls_per_minute":7}`))
+	got, err := m.s.UpdateMcpServer(m.ctx, m.f.owner, dto.ID, McpServerRequest{Settings: json.RawMessage("null")})
+	if err != nil || string(got.Settings) != string(dto.Settings) {
+		t.Fatalf("null settings = %s, %v; want the stored document %s", got.Settings, err, dto.Settings)
+	}
+	web := m.create(t, "keepweb", mcpconf.KindWebSearch, webSettings(""))
+	if _, err := m.s.UpdateMcpServer(m.ctx, m.f.owner, web.ID, McpServerRequest{Settings: json.RawMessage(" null ")}); err != nil {
+		t.Fatalf("null settings on a web search instance: %v", err)
+	}
+}
+
+func TestMcpNameAndDescriptionLimits(t *testing.T) {
+	m := newMcpFixture(t)
+	slug := "limits"
+	long := func(n int) *string { s := strings.Repeat("x", n); return &s }
+	if _, err := m.s.CreateMcpServer(m.ctx, m.f.owner, McpServerRequest{Slug: &slug, Kind: mcpconf.KindImages, Name: long(121)}); !errors.Is(err, ErrMcpNameInvalid) {
+		t.Fatalf("long name = %v", err)
+	}
+	if _, err := m.s.CreateMcpServer(m.ctx, m.f.owner, McpServerRequest{Slug: &slug, Kind: mcpconf.KindImages, Description: long(2001)}); !errors.Is(err, ErrMcpDescriptionInvalid) {
+		t.Fatalf("long description = %v", err)
+	}
+	dto, err := m.s.CreateMcpServer(m.ctx, m.f.owner, McpServerRequest{Slug: &slug, Kind: mcpconf.KindImages, Name: long(120), Description: long(2000)})
+	if err != nil {
+		t.Fatalf("limits are inclusive: %v", err)
+	}
+	if _, err := m.s.UpdateMcpServer(m.ctx, m.f.owner, dto.ID, McpServerRequest{Name: long(121)}); !errors.Is(err, ErrMcpNameInvalid) {
+		t.Fatalf("update long name = %v", err)
+	}
+}
+
+func TestMcpSecretNeedsEncryptionKey(t *testing.T) {
+	m := newMcpFixture(t)
+	m.s.cipher, m.s.settingsVolatile = nil, false
+	slug := "nokey"
+	_, err := m.s.CreateMcpServer(m.ctx, m.f.owner, McpServerRequest{Slug: &slug, Kind: mcpconf.KindWebSearch, Settings: webSettings("")})
+	if !errors.Is(err, capture.ErrKeyRequired) {
+		t.Fatalf("secret without a key = %v, want capture.ErrKeyRequired", err)
+	}
+	if _, err := m.s.CreateMcpServer(m.ctx, m.f.owner, McpServerRequest{Slug: &slug, Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"duckduckgo"}`)}); err != nil {
+		t.Fatalf("no secret needs no key: %v", err)
+	}
+}

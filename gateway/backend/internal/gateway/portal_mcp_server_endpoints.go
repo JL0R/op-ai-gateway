@@ -4,10 +4,10 @@
 package gateway
 
 import (
-	"encoding/json"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/portal"
 	"strconv"
 	"strings"
@@ -39,21 +39,8 @@ func (s *Server) requireMcpModule(w http.ResponseWriter, r *http.Request) bool {
 func writeMcpError(w http.ResponseWriter, err error) {
 	writeMappedError(w, err, []errRow{
 		{err: portal.ErrResourceGroupNotFound, status: http.StatusNotFound, code: portal.CodeResourceGroupNotFound, msg: msgResourceGroupNotFound},
+		{err: capture.ErrKeyRequired, status: http.StatusBadRequest, code: "mcp.secret_key_required", msg: "an encryption key is required to store a secret setting on a disk-backed store"},
 	}, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
-}
-
-// decodeMcpBody reads a JSON body into out; the decode error text is not echoed
-// (it can quote a fragment of the body, which may hold a secret).
-func decodeMcpBody(w http.ResponseWriter, r *http.Request, out any) bool {
-	raw, ok := readRawJSON(w, r)
-	if !ok {
-		return false
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
-		return false
-	}
-	return true
 }
 
 // handlePortalMcpModuleEnabled backs GET /api/portal/mcp/enabled: the module switch
@@ -107,7 +94,7 @@ func (s *Server) handlePortalMcpServers(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var req portal.McpServerRequest
-		if !decodeMcpBody(w, r, &req) {
+		if !decodeSecretBearingBody(w, r, &req) {
 			return
 		}
 		dto, err := s.Portal.CreateMcpServer(r.Context(), token, req)
@@ -162,7 +149,7 @@ func (s *Server) handlePortalMcpServer(w http.ResponseWriter, r *http.Request, t
 		writeJSON(w, http.StatusOK, dto)
 	case http.MethodPatch:
 		var req portal.McpServerRequest
-		if !decodeMcpBody(w, r, &req) {
+		if !decodeSecretBearingBody(w, r, &req) {
 			return
 		}
 		dto, err := s.Portal.UpdateMcpServer(r.Context(), token, id, req)
@@ -192,7 +179,7 @@ func (s *Server) handleMcpServerResourceGroups(w http.ResponseWriter, r *http.Re
 	var body struct {
 		ResourceGroupIDs []string `json:"resource_group_ids"`
 	}
-	if !decodeMcpBody(w, r, &body) {
+	if !decodeSecretBearingBody(w, r, &body) {
 		return
 	}
 	if err := s.Portal.SetMcpServerResourceGroups(r.Context(), token, id, body.ResourceGroupIDs); err != nil {
@@ -241,7 +228,7 @@ func (s *Server) handlePortalResourceGroupMcpServers(w http.ResponseWriter, r *h
 	var body struct {
 		McpServerIDs []string `json:"mcp_server_ids"`
 	}
-	if !decodeMcpBody(w, r, &body) {
+	if !decodeSecretBearingBody(w, r, &body) {
 		return
 	}
 	if err := s.Portal.SetResourceGroupMcpServers(r.Context(), token, id, body.McpServerIDs); err != nil {

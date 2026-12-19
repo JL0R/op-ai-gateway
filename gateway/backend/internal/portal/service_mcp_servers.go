@@ -209,8 +209,11 @@ func (s *Service) storedMcpSettings(kind string, current, req json.RawMessage) (
 }
 
 func validateMcpText(name, description string) error {
-	if len(name) > mcpNameMaxLen || len(description) > mcpDescriptionMaxLen {
-		return mcpconf.ErrSettingsInvalid
+	if len(name) > mcpNameMaxLen {
+		return ErrMcpNameInvalid
+	}
+	if len(description) > mcpDescriptionMaxLen {
+		return ErrMcpDescriptionInvalid
 	}
 	return nil
 }
@@ -291,7 +294,7 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}
-	if len(strings.TrimSpace(string(req.Settings))) > 0 {
+	if raw := strings.TrimSpace(string(req.Settings)); raw != "" && raw != "null" {
 		if cur.Settings, err = s.storedMcpSettings(cur.Kind, cur.Settings, req.Settings); err != nil {
 			return McpServerDTO{}, err
 		}

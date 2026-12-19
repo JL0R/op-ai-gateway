@@ -3289,6 +3289,21 @@ func readRawJSON(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return readRawJSONLimit(w, r, maxJSONBodyBytes)
 }
 
+// decodeSecretBearingBody reads a JSON body into out for endpoints whose body
+// may hold a secret (container env, MCP settings); the decode error text is not
+// echoed (it can quote a fragment of the body).
+func decodeSecretBearingBody(w http.ResponseWriter, r *http.Request, out any) bool {
+	raw, ok := readRawJSON(w, r)
+	if !ok {
+		return false
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "request body is not valid JSON for this endpoint", ""))
+		return false
+	}
+	return true
+}
+
 // readRawJSONUnlimited reads exactly one JSON value with no size cap. Used by the
 // inference endpoints, which carry base64 image data — matching llama-swap, which
 // proxies request bodies without a size limit. Bodies are still read fully into memory.
