@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
@@ -735,7 +736,13 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	// does not re-verify their blob references (see its doc).
 	firstUnvetted := len(doc.Messages)
 	if req.EditedHistory != nil {
-		doc.Messages = req.EditedHistory
+		// A client may ship UI messages; their tool keys are renamed to the
+		// document's so the history stays replayable.
+		edited := make([]json.RawMessage, len(req.EditedHistory))
+		for i, m := range req.EditedHistory {
+			edited[i] = canonicalToolKeys(m)
+		}
+		doc.Messages = edited
 		firstUnvetted = 0
 	} else if req.UserMessage != nil {
 		userMsg, err := json.Marshal(map[string]any{
@@ -866,7 +873,7 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		return nil, ChatRunSettings{}, err
 	}
 
-	history := buildAPIHistory(req.Settings.SystemPrompt, runMessages)
+	history := buildAPIHistory(req.Settings.SystemPrompt, runMessages, s.modelHasVision(ctx, owner, req.Settings))
 	// The stored messages reference their images by url; the run's upstream gets
 	// the images themselves (see resolveChatBlobRefs). The turn being sent is in
 	// runMessages with its bytes inline already, so only the older references are
@@ -911,14 +918,24 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 }
 
 // buildAPIHistory maps stored messages to OpenAI role+content, prepending a
-// system message when a prompt is set.
-func buildAPIHistory(systemPrompt string, messages []json.RawMessage) []ChatAPIMessage {
+// system message when a prompt is set. Tool calls and results are replayed in
+// the stored order. A tool message carries text only; for a model with image
+// input (modelHasVision) the images of a round's results follow its tool
+// messages in one synthetic user message, otherwise each image is a text note.
+func buildAPIHistory(systemPrompt string, messages []json.RawMessage, modelHasVision bool) []ChatAPIMessage {
 	out := make([]ChatAPIMessage, 0, len(messages)+1)
 	if strings.TrimSpace(systemPrompt) != "" {
 		out = append(out, ChatAPIMessage{Role: "system", Content: json.RawMessage(mustJSONString(systemPrompt))})
 	}
 	answered := answeredToolCalls(messages)
-	replayed := map[string]bool{}
+	replayed := map[string]string{} // call id -> aggregate tool name
+	var roundImages []json.RawMessage
+	flushImages := func() {
+		if len(roundImages) > 0 {
+			out = append(out, ToolImagesMessage(roundImages))
+			roundImages = nil
+		}
+	}
 	for _, m := range messages {
 		var pm struct {
 			Role       string           `json:"role"`
@@ -930,27 +947,68 @@ func buildAPIHistory(systemPrompt string, messages []json.RawMessage) []ChatAPIM
 		if err := json.Unmarshal(m, &pm); err != nil || pm.Role == "" {
 			continue
 		}
+		if pm.Role != "tool" {
+			flushImages()
+		}
 		switch pm.Role {
 		case "tool":
-			if !replayed[pm.ToolCallID] {
+			name, ok := replayed[pm.ToolCallID]
+			if !ok {
 				continue // answers a call that was not replayed
 			}
-			// The stored result is replayed for any model: the vision of the
-			// model of THIS run is not known here, and its image parts are
-			// stored blob references that resolveChatBlobRefs inlines.
-			content := ToolResultForModel(StoredToolResult{ToolCallID: pm.ToolCallID, Content: pm.Content, Outcome: pm.Outcome}, true)
-			out = append(out, ChatAPIMessage{Role: "tool", Content: content, ToolCallID: pm.ToolCallID})
+			res := StoredToolResult{ToolCallID: pm.ToolCallID, Content: pm.Content, Outcome: pm.Outcome}
+			out = append(out, ChatAPIMessage{Role: "tool", Content: ToolResultForModel(res, modelHasVision), ToolCallID: pm.ToolCallID})
+			if modelHasVision {
+				roundImages = append(roundImages, ToolImageParts(name, res)...)
+			}
 		case "assistant":
 			calls := replayToolCalls(pm.ToolCalls, answered)
 			for _, c := range calls {
-				replayed[c.ID] = true
+				replayed[c.ID] = c.Function.Name
+			}
+			if len(pm.ToolCalls) > 0 && len(calls) == 0 && emptyContent(pm.Content) {
+				continue // its calls were never answered and it said nothing else
 			}
 			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content, ToolCalls: calls})
 		default:
 			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
 		}
 	}
+	flushImages()
 	return out
+}
+
+// emptyContent reports whether a stored message content is absent, null or "".
+func emptyContent(content json.RawMessage) bool {
+	var s string
+	switch t := strings.TrimSpace(string(content)); {
+	case t == "" || t == "null":
+		return true
+	case json.Unmarshal(content, &s) == nil:
+		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+// modelHasVision reports whether the model a chat run is for accepts image
+// input, by the listing the owner (or the run-as token) sees. A model the
+// listing does not carry counts as not accepting images, so the history then
+// never carries one.
+func (s *Service) modelHasVision(ctx context.Context, owner auth.Token, settings ChatRunSettings) bool {
+	principal, model := owner, settings.Model
+	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
+		runAs, err := s.AuthorizeRunAsToken(ctx, owner, id)
+		if err != nil {
+			return false
+		}
+		principal, model = runAs, runAsEffectiveModel(runAs, settings.Model)
+	}
+	for _, m := range s.Models(ctx, principal).Data {
+		if m.ID == model {
+			return m.Vision
+		}
+	}
+	return false
 }
 
 func mustJSONString(s string) string {
@@ -1162,13 +1220,14 @@ type AssistantTurn struct {
 	// phase-2 scalar `spoken_summary`/`spoken_summary_start` keys, which are no longer written
 	// (turns already stored with them stay readable, see SpokenSection).
 	SpokenSections []SpokenSection
-	// ToolCalls, ToolResults and PendingApproval carry a tool-calling answer (spec
-	// 17.2). The writer stores the calls and the pending ids on the assistant
-	// message and one {role:"tool"} message per result right after it. A turn
-	// without them is stored byte for byte as before.
-	ToolCalls       []StoredToolCall
-	ToolResults     []StoredToolResult
-	PendingApproval []string
+	// Rounds are the tool rounds that preceded this final answer, in order. The
+	// writer stores each as an assistant message carrying its tool_calls (and
+	// pending_approval) followed by its tool messages, then the final answer from
+	// the fields above (see ToolRound). A turn without rounds is stored byte for
+	// byte as before. When the turn ends on pending approvals (status
+	// "awaiting_approval") and has no final text, the last round's assistant
+	// message is the turn's last message and carries the status.
+	Rounds []ToolRound
 }
 
 // SpokenSection locates one spoken <speak> region within a voice answer's full clean text.
@@ -1219,37 +1278,82 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 	doc := parseChatDoc(content)
 
 	id := "msg_" + compactRandomHex(8)
-	// The turn being written is the trailing assistant message with the tool
-	// messages that follow it; all of it is replaced.
-	start := len(doc.Messages)
-	for start > 0 && messageRole(doc.Messages[start-1]) == "tool" {
-		start--
-	}
-	if start > 0 && messageRole(doc.Messages[start-1]) == "assistant" {
-		var last struct {
+	// The turn being written is the trailing block: the last assistant message
+	// and, when tool rounds precede it, every round back to the user's message.
+	// All of it is replaced; the block's first id is kept so a checkpoint and the
+	// commit agree.
+	start := trailingTurnStart(doc.Messages)
+	if start < len(doc.Messages) {
+		var first struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(doc.Messages[start-1], &last) == nil && last.ID != "" {
-			id = last.ID
+		if json.Unmarshal(doc.Messages[start], &first) == nil && first.ID != "" {
+			id = first.ID
 		}
-		doc.Messages = doc.Messages[:start-1] // drop, we re-append below
-	}
-	raw, err := buildAssistantMessage(id, status, turn)
-	if err != nil {
-		return err
-	}
-	toolMsgs, err := buildToolMessages(turn.ToolResults)
-	if err != nil {
-		return err
+		doc.Messages = doc.Messages[:start] // drop, we re-append below
 	}
 	newTurnFrom := len(doc.Messages)
-	doc.Messages = append(doc.Messages, raw)
-	doc.Messages = append(doc.Messages, toolMsgs...)
+	// A turn that ends waiting for approval has no final message of its own: the
+	// last round's assistant message, which carries the pending ids, is the last.
+	skipFinal := status == "awaiting_approval" && len(turn.Rounds) > 0 &&
+		turn.Content == "" && len(turn.ContentParts) == 0 && turn.Reasoning == ""
+	for k, round := range turn.Rounds {
+		roundStatus := "complete"
+		if skipFinal && k == len(turn.Rounds)-1 {
+			roundStatus = status
+		}
+		msgs, err := s.buildRoundMessages(ctx, chatID, roundMessageID(id, k), roundStatus, round)
+		if err != nil {
+			return err
+		}
+		doc.Messages = append(doc.Messages, msgs...)
+	}
+	if !skipFinal {
+		finalID := id
+		if len(turn.Rounds) > 0 {
+			finalID = id + "_final"
+		}
+		raw, err := buildAssistantMessage(finalID, status, turn)
+		if err != nil {
+			return err
+		}
+		doc.Messages = append(doc.Messages, raw)
+	}
 
 	// Only the turn just built is unvetted; the messages before it were stored --
 	// and their references verified -- by an earlier commit, so a checkpoint, which
 	// runs every few seconds, does no ownership lookups for them.
 	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+}
+
+// roundMessageID is the id of round k's assistant message: the block's id for
+// the first round, id_r<k> after it.
+func roundMessageID(id string, k int) string {
+	if k == 0 {
+		return id
+	}
+	return fmt.Sprintf("%s_r%d", id, k)
+}
+
+// trailingTurnStart is the index of the first message of the trailing assistant
+// turn: the last assistant message, extended back over every earlier round (an
+// assistant message followed by tool messages) that leads up to it. It is
+// len(messages) when the messages do not end in an assistant or tool message.
+func trailingTurnStart(messages []json.RawMessage) int {
+	start := len(messages)
+	for {
+		j := start
+		for j > 0 && messageRole(messages[j-1]) == "tool" {
+			j--
+		}
+		if j == 0 || messageRole(messages[j-1]) != "assistant" {
+			return start
+		}
+		start = j - 1
+		if start == 0 || messageRole(messages[start-1]) != "tool" {
+			return start
+		}
+	}
 }
 
 // messageRole is the role of a stored message, "" when it has none.
@@ -1318,12 +1422,6 @@ func buildAssistantMessage(id, status string, turn AssistantTurn) (json.RawMessa
 		// one-element array. A turn with no section carries no key at all.
 		msg["spoken_sections"] = turn.SpokenSections
 	}
-	if len(turn.ToolCalls) > 0 {
-		msg["tool_calls"] = storedToolCalls(turn.ToolCalls)
-	}
-	if len(turn.PendingApproval) > 0 {
-		msg["pending_approval"] = turn.PendingApproval
-	}
 	return json.Marshal(msg)
 }
 
@@ -1378,7 +1476,7 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 		return err
 	}
 	// Tool results are the first thing to give when the document nears its cap
-	// (spec 17.2): the answer must not fail with portal.chat_too_large because of
+	// (see the chat tool calling chapter): the answer must not fail with portal.chat_too_large because of
 	// them. A document without tool messages is not touched.
 	capBytes := float64(MaxChatContentBytes)
 	budget := int(ToolResultCompactAt*capBytes) - len(doc.Settings) - 64
@@ -1477,7 +1575,7 @@ func (s *Service) VoiceRunHistory(ctx context.Context, owner auth.Token, chatID,
 		return nil, err
 	}
 	doc := parseChatDoc(content)
-	history := buildAPIHistory(voiceSystemPrompt(doc.Settings), doc.Messages)
+	history := buildAPIHistory(voiceSystemPrompt(doc.Settings), doc.Messages, false)
 	history, err = s.resolveChatBlobRefs(ctx, chatID, history)
 	if err != nil {
 		return nil, err

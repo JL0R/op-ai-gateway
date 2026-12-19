@@ -3318,6 +3318,33 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(body.edited_history[0].content).toEqual(editTurn('u1').content);
     });
 
+    it('ships the tool keys of an earlier tool round in the document spelling', async () => {
+      const toolHistory = [
+        { id: 'u0', role: 'user', content: 'search' },
+        {
+          id: 'a0',
+          role: 'assistant',
+          content: '',
+          status: 'complete',
+          tool_calls: [{ id: 'c1', server_slug: 'web', tool: 'search', arguments: { q: 'x' } }],
+        },
+        { id: 't0', role: 'tool', tool_call_id: 'c1', content: [], outcome: 'ok' },
+        { id: 'a1', role: 'assistant', content: 'found', status: 'complete' },
+        { id: 'u1', role: 'user', content: 'again' },
+        { id: 'a2', role: 'assistant', content: 'redo me', status: 'complete' },
+      ];
+      chatApi = makeChatApi(seed(textModel, toolHistory));
+      renderProvider([], { models: [textModel] });
+      await waitForReady();
+
+      fireEvent.click(screen.getByRole('button', { name: 'regenerate-a2' }));
+
+      await waitFor(() => expect(chatApi.spies.startChatRun).toHaveBeenCalled());
+      const body = chatApi.spies.startChatRun.mock.calls[0][1] as { edited_history: unknown[] };
+      expect(body.edited_history.slice(0, 3)).toEqual(toolHistory.slice(0, 3));
+      expect(JSON.stringify(body.edited_history)).not.toMatch(/toolCalls|toolCallId|serverSlug/);
+    });
+
     it('refuses to regenerate an edit turn once the model cannot edit, before touching the transcript', async () => {
       chatApi = makeChatApi(seed(noEditModel, [editTurn('u1'), resultTurn('a1')]));
       renderProvider([], { models: [noEditModel] });

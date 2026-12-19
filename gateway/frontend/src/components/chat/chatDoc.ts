@@ -1414,9 +1414,15 @@ export function pruneEmptyAssistantTail(list: ChatUiMessage[]): ChatUiMessage[] 
 // Whether a replayed message history carries an image attachment — used by
 // startRunWithHistory's vision gate (edit/regenerate on a non-vision model
 // must not resend an image the model can't process).
+//
+// Tool messages are skipped: the backend gives a model without image input a text note for a
+// tool result's image, so such an image never reaches the model.
 export function historyHasImage(messages: ChatUiMessage[]): boolean {
   return messages.some(
-    (m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url'),
+    (m) =>
+      m.role !== 'tool' &&
+      Array.isArray(m.content) &&
+      m.content.some((p) => p.type === 'image_url'),
   );
 }
 

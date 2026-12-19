@@ -2234,4 +2234,51 @@ describe('tool calling in the document', () => {
     const empty = [{ id: 'a', role: 'assistant' as const, content: '' }];
     expect(pruneEmptyAssistantTail(empty)).toHaveLength(0);
   });
+
+  it('does not count an image inside a tool result as an attachment', () => {
+    const image = {
+      type: 'image_url' as const,
+      image_url: { url: '/api/portal/chat-blobs/blob_x' },
+    };
+    expect(
+      historyHasImage([
+        { id: 't', role: 'tool', content: [image], toolCallId: 'c1' },
+        { id: 'a', role: 'assistant', content: 'done' },
+      ]),
+    ).toBe(false);
+    expect(historyHasImage([{ id: 'u', role: 'user', content: [image] }])).toBe(true);
+  });
+
+  it('keeps the rounds of an answer in order through a read and write', () => {
+    const doc = {
+      messages: [
+        { id: 'u', role: 'user', content: 'go' },
+        {
+          id: 'a',
+          role: 'assistant',
+          content: 'one',
+          tool_calls: [{ id: 'c1', server_slug: 's', tool: 't', arguments: {} }],
+        },
+        { id: 't1', role: 'tool', tool_call_id: 'c1', content: [], outcome: 'ok' },
+        {
+          id: 'a_r1',
+          role: 'assistant',
+          content: 'two',
+          tool_calls: [{ id: 'c2', server_slug: 's', tool: 't', arguments: {} }],
+        },
+        { id: 't2', role: 'tool', tool_call_id: 'c2', content: [], outcome: 'ok' },
+        { id: 'a_final', role: 'assistant', content: 'answer' },
+      ],
+    };
+    const { messages } = normalizeDoc(doc);
+    expect(messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'assistant',
+      'tool',
+      'assistant',
+    ]);
+    expect(messages.map(toStoredMessage)).toEqual(doc.messages);
+  });
 });

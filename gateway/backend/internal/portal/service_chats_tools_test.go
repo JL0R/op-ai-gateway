@@ -35,54 +35,95 @@ func textResult(id, text string) StoredToolResult {
 	return StoredToolResult{ToolCallID: id, Content: json.RawMessage(fmt.Sprintf(`[{"type":"text","text":%q}]`, text)), Outcome: "ok"}
 }
 
-func TestWriteAssistantWritesToolMessages(t *testing.T) {
+func roundOf(content string, calls []StoredToolCall, results []StoredToolResult, pending ...string) ToolRound {
+	return ToolRound{Content: content, ToolCalls: calls, ToolResults: results, PendingApproval: pending}
+}
+
+func TestWriteAssistantWritesToolRoundsInOrder(t *testing.T) {
 	ctx := context.Background()
 	e := newBlobTestEnv(t, false, 0)
 	chatID := e.emptyChat(t)
 	if _, err := e.send(chatID, json.RawMessage(`"search it"`)); err != nil {
 		t.Fatal(err)
 	}
+	call := func(id, tool string) []StoredToolCall {
+		return []StoredToolCall{{ID: id, ServerSlug: "web", Tool: tool, Arguments: json.RawMessage(`{"q":"x"}`)}}
+	}
 	turn := AssistantTurn{
-		Content:         "calling",
-		ToolCalls:       []StoredToolCall{{ID: "c1", ServerSlug: "web", Tool: "search", Arguments: json.RawMessage(`{"q":"x"}`)}, {ID: "c2", ServerSlug: "web", Tool: "fetch"}},
-		ToolResults:     []StoredToolResult{textResult("c1", "first")},
-		PendingApproval: []string{"c2"},
+		Content: "the answer",
+		Rounds: []ToolRound{
+			roundOf("looking", call("c1", "search"), []StoredToolResult{textResult("c1", "first")}),
+			roundOf("more", []StoredToolCall{{ID: "c2", ServerSlug: "web", Tool: "fetch"}, {ID: "c3", ServerSlug: "web", Tool: "fetch"}},
+				[]StoredToolResult{textResult("c2", "second"), textResult("c3", "third")}),
+		},
 	}
 	for range 2 { // a checkpoint, then the commit: the block is replaced, not duplicated
-		if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "awaiting_approval"); err != nil {
+		if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
 			t.Fatalf("CommitAssistant: %v", err)
 		}
 	}
 	d := readToolsDoc(t, e.stored(t, chatID))
-	if len(d.Messages) != 3 {
-		t.Fatalf("messages = %d, want user + assistant + 1 tool", len(d.Messages))
+	want := []string{"user", "assistant", "tool", "assistant", "tool", "tool", "assistant"}
+	if len(d.Messages) != len(want) {
+		t.Fatalf("messages = %d, want %d", len(d.Messages), len(want))
 	}
-	a, tm := d.Messages[1], d.Messages[2]
-	if strField(a, "role") != "assistant" || strField(tm, "role") != "tool" {
-		t.Fatalf("roles = %s, %s", a["role"], tm["role"])
-	}
-	if got := string(a["pending_approval"]); got != `["c2"]` {
-		t.Fatalf("pending_approval = %s", got)
+	for i, role := range want {
+		if strField(d.Messages[i], "role") != role {
+			t.Fatalf("message %d role = %s, want %s", i, d.Messages[i]["role"], role)
+		}
 	}
 	var calls []StoredToolCall
-	if err := json.Unmarshal(a["tool_calls"], &calls); err != nil || len(calls) != 2 || calls[0].Tool != "search" || string(calls[1].Arguments) != "{}" {
-		t.Fatalf("tool_calls = %s (%v)", a["tool_calls"], err)
+	if err := json.Unmarshal(d.Messages[3]["tool_calls"], &calls); err != nil || len(calls) != 2 || string(calls[1].Arguments) != "{}" {
+		t.Fatalf("round 2 tool_calls = %s (%v)", d.Messages[3]["tool_calls"], err)
 	}
-	if strField(tm, "tool_call_id") != "c1" || strField(tm, "outcome") != "ok" || !strings.Contains(string(tm["content"]), "first") {
-		t.Fatalf("tool message = %v", tm)
+	for i, id := range map[int]string{2: "c1", 4: "c2", 5: "c3"} {
+		if strField(d.Messages[i], "tool_call_id") != id || strField(d.Messages[i], "outcome") != "ok" {
+			t.Fatalf("tool message %d = %v", i, d.Messages[i])
+		}
 	}
-	// order is preserved across several results
-	turn.ToolResults = []StoredToolResult{textResult("c2", "second"), textResult("c1", "first")}
-	turn.PendingApproval = nil
+	if strField(d.Messages[6], "content") != "the answer" || strField(d.Messages[1], "content") != "looking" {
+		t.Fatalf("assistant texts: %s / %s", d.Messages[1]["content"], d.Messages[6]["content"])
+	}
+	// the ids stay stable across rewrites
+	id1 := strField(d.Messages[1], "id")
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strField(readToolsDoc(t, e.stored(t, chatID)).Messages[1], "id"); got != id1 {
+		t.Fatalf("id changed %s -> %s", id1, got)
+	}
+}
+
+func TestWriteAssistantAwaitingApprovalEndsOnTheRound(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 0)
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	turn := AssistantTurn{Rounds: []ToolRound{roundOf("",
+		[]StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}, {ID: "c2", ServerSlug: "s", Tool: "u"}},
+		[]StoredToolResult{textResult("c1", "done")}, "c2")}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "awaiting_approval"); err != nil {
+		t.Fatal(err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	if len(d.Messages) != 3 || strField(d.Messages[1], "status") != "awaiting_approval" || string(d.Messages[1]["pending_approval"]) != `["c2"]` {
+		t.Fatalf("doc = %d messages, %v", len(d.Messages), d.Messages[1])
+	}
+	// the continuation rewrites the whole block, adding the final answer
+	turn.Rounds[0].ToolResults = append(turn.Rounds[0].ToolResults, textResult("c2", "ok"))
+	turn.Rounds[0].PendingApproval = nil
+	turn.Content = "finished"
 	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
 		t.Fatal(err)
 	}
 	d = readToolsDoc(t, e.stored(t, chatID))
-	if len(d.Messages) != 4 || strField(d.Messages[2], "tool_call_id") != "c2" || strField(d.Messages[3], "tool_call_id") != "c1" {
-		t.Fatalf("order not preserved: %d messages", len(d.Messages))
+	if len(d.Messages) != 5 || strField(d.Messages[4], "content") != "finished" {
+		t.Fatalf("after continuation: %d messages", len(d.Messages))
 	}
 	if _, has := d.Messages[1]["pending_approval"]; has {
-		t.Fatal("pending_approval written for an empty list")
+		t.Fatal("pending_approval kept for an empty list")
 	}
 }
 
@@ -93,7 +134,7 @@ func TestBuildAPIHistoryReplaysToolCalls(t *testing.T) {
 		json.RawMessage(`{"id":"t","role":"tool","tool_call_id":"c1","outcome":"ok","content":[{"type":"text","text":"found"}]}`),
 		json.RawMessage(`{"id":"o","role":"tool","tool_call_id":"zz","content":"orphan"}`),
 	}
-	h := buildAPIHistory("", msgs)
+	h := buildAPIHistory("", msgs, false)
 	if len(h) != 3 {
 		t.Fatalf("history = %d messages, want 3 (orphan dropped)", len(h))
 	}
@@ -124,11 +165,8 @@ func TestStoredResultCut(t *testing.T) {
 	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
 		t.Fatal(err)
 	}
-	turn := AssistantTurn{
-		Content:     "done",
-		ToolCalls:   []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
-		ToolResults: []StoredToolResult{textResult("c1", strings.Repeat("ä", 30_000))},
-	}
+	turn := AssistantTurn{Content: "done", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{textResult("c1", strings.Repeat("ä", 30_000))})}}
 	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +217,7 @@ func TestCompactionKeepsAnswer(t *testing.T) {
 			calls = append(calls, StoredToolCall{ID: id, ServerSlug: "s", Tool: "t"})
 			results = append(results, textResult(id, strings.Repeat("y", 30_000)))
 		}
-		if err := e.svc.CommitAssistant(ctx, e.owner, chatID, AssistantTurn{Content: "round", ToolCalls: calls, ToolResults: results}, "complete"); err != nil {
+		if err := e.svc.CommitAssistant(ctx, e.owner, chatID, AssistantTurn{Content: "round", Rounds: []ToolRound{roundOf("", calls, results)}}, "complete"); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
 		// the next user turn keeps the earlier answers in the document
@@ -219,11 +257,8 @@ func TestToolImagesStoredAsBlobs(t *testing.T) {
 	raw := blobTestBytes(2<<10, 5)
 	content := fmt.Sprintf(`[{"type":"text","text":"made"},{"type":"image","data":%q,"mimeType":"image/png"}]`,
 		strings.TrimPrefix(dataURL("image/png", raw), "data:image/png;base64,"))
-	turn := AssistantTurn{
-		Content:     "here",
-		ToolCalls:   []StoredToolCall{{ID: "c1", ServerSlug: "images", Tool: "generate_image"}},
-		ToolResults: []StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}},
-	}
+	turn := AssistantTurn{Content: "here", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "images", Tool: "generate_image"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
 	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
 		t.Fatal(err)
 	}
@@ -243,16 +278,175 @@ func TestToolImagesStoredAsBlobs(t *testing.T) {
 
 func TestToolResultForModel(t *testing.T) {
 	res := StoredToolResult{Content: json.RawMessage(`[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"resource","resource":{"uri":"u","text":"doc"}}]`)}
-	got := string(ToolResultForModel(res, false))
-	if got != `"a\n[image omitted: model has no image input]\ndoc"` {
+	if got := string(ToolResultForModel(res, false)); got != `"a\n[image omitted: model has no image input]\ndoc"` {
 		t.Fatalf("no vision = %s", got)
 	}
-	var parts []map[string]any
-	if err := json.Unmarshal(ToolResultForModel(res, true), &parts); err != nil || len(parts) != 3 || parts[1]["type"] != "image_url" || parts[2]["text"] != "doc" {
-		t.Fatalf("vision = %s (%v)", ToolResultForModel(res, true), err)
+	// a tool message is text only; the images ride in a synthetic user message
+	if got := string(ToolResultForModel(res, true)); got != `"a\ndoc"` {
+		t.Fatalf("vision = %s", got)
+	}
+	onlyImage := StoredToolResult{Content: json.RawMessage(`[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]`)}
+	if got := string(ToolResultForModel(onlyImage, true)); got != `"[image returned: see the next message]"` {
+		t.Fatalf("image-only vision = %s", got)
+	}
+	parts := ToolImageParts("images_generate_image", onlyImage)
+	if len(parts) != 2 || !strings.Contains(string(parts[0]), "[images returned by images_generate_image]") || !strings.Contains(string(parts[1]), "image_url") {
+		t.Fatalf("image parts = %s", parts)
+	}
+	if ToolImageParts("x", res)[0] == nil || ToolImageParts("x", StoredToolResult{Content: json.RawMessage(`"t"`)}) != nil {
+		t.Fatal("ToolImageParts presence wrong")
 	}
 	if got := string(ToolResultForModel(StoredToolResult{Content: json.RawMessage(`"plain"`)}, false)); got != `"plain"` {
 		t.Fatalf("string content = %s", got)
+	}
+}
+
+const replayedImageDoc = `[
+ {"id":"u","role":"user","content":"draw"},
+ {"id":"a","role":"assistant","content":"","tool_calls":[{"id":"c1","server_slug":"images","tool":"generate_image","arguments":{}},{"id":"c2","server_slug":"web","tool":"search","arguments":{}}]},
+ {"id":"t1","role":"tool","tool_call_id":"c1","content":[{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_x"}}]},
+ {"id":"t2","role":"tool","tool_call_id":"c2","content":[{"type":"text","text":"hits"}]},
+ {"id":"f","role":"assistant","content":"done"}]`
+
+func replayedImageMessages(t *testing.T) []json.RawMessage {
+	t.Helper()
+	var msgs []json.RawMessage
+	if err := json.Unmarshal([]byte(replayedImageDoc), &msgs); err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+func TestBuildAPIHistoryReplaysToolImagesPerModelVision(t *testing.T) {
+	noVision, _ := json.Marshal(buildAPIHistory("", replayedImageMessages(t), false))
+	if strings.Contains(string(noVision), "chat-blobs") || strings.Contains(string(noVision), "image_url") ||
+		!strings.Contains(string(noVision), "[image omitted: model has no image input]") {
+		t.Fatalf("non-vision history carries an image: %s", noVision)
+	}
+	h := buildAPIHistory("", replayedImageMessages(t), true)
+	roles := make([]string, len(h))
+	for i, m := range h {
+		roles[i] = m.Role
+	}
+	// the tool messages stay together, the images follow in ONE user message
+	if got := strings.Join(roles, ","); got != "user,assistant,tool,tool,user,assistant" {
+		t.Fatalf("roles = %s", got)
+	}
+	if strings.Contains(string(h[2].Content), "image_url") || string(h[2].Content) != `"[image returned: see the next message]"` {
+		t.Fatalf("tool content = %s", h[2].Content)
+	}
+	synthetic := string(h[4].Content)
+	if !strings.Contains(synthetic, "[images returned by images_generate_image]") || !strings.Contains(synthetic, "/api/portal/chat-blobs/blob_x") {
+		t.Fatalf("synthetic user message = %s", synthetic)
+	}
+}
+
+func TestPrepareChatRunReplaysToolImagesAsNotesForAnUnlistedModel(t *testing.T) {
+	e := newBlobTestEnv(t, false, 0)
+	chatID := e.newChat(t, `{"settings":{},"messages":`+replayedImageDoc+`}`)
+	h, err := e.send(chatID, json.RawMessage(`"again"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(h)
+	if strings.Contains(string(raw), "image_url") || !strings.Contains(string(raw), "model has no image input") {
+		t.Fatalf("history for a model without vision: %s", raw)
+	}
+}
+
+func TestEditedHistoryWithUiToolKeysStaysReplayable(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 0)
+	chatID := e.emptyChat(t)
+	edited := []json.RawMessage{
+		json.RawMessage(`{"id":"u","role":"user","content":"hi"}`),
+		json.RawMessage(`{"id":"a","role":"assistant","content":"","toolCalls":[{"id":"c1","serverSlug":"web","tool":"search","arguments":{"q":"x"}}],"pendingApproval":["c9"]}`),
+		json.RawMessage(`{"id":"t","role":"tool","toolCallId":"c1","content":[{"type":"text","text":"found"}],"outcome":"ok"}`),
+		json.RawMessage(`{"id":"f","role":"assistant","content":"done"}`),
+		json.RawMessage(`{"id":"u2","role":"user","content":"more"}`),
+	}
+	h, _, err := e.svc.PrepareChatRun(ctx, e.owner, chatID, PrepareRunRequest{EditedHistory: edited, Settings: ChatRunSettings{Model: "m"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h) != 5 || len(h[1].ToolCalls) != 1 || h[1].ToolCalls[0].Function.Name != "web_search" || h[2].ToolCallID != "c1" {
+		t.Fatalf("history lost the tool calls: %+v", h)
+	}
+	doc := string(e.stored(t, chatID))
+	for _, bad := range []string{"toolCalls", "serverSlug", "toolCallId", "pendingApproval"} {
+		if strings.Contains(doc, bad) {
+			t.Fatalf("stored document keeps %s: %s", bad, doc)
+		}
+	}
+	if !strings.Contains(doc, `"server_slug":"web"`) || !strings.Contains(doc, `"pending_approval":["c9"]`) {
+		t.Fatalf("stored document: %s", doc)
+	}
+}
+
+func TestUnstorableToolImagesBecomeNotes(t *testing.T) {
+	ctx := context.Background()
+	e := newBlobTestEnv(t, false, 1024) // blobs over 1 KiB are refused
+	chatID := e.emptyChat(t)
+	if _, err := e.send(chatID, json.RawMessage(`"go"`)); err != nil {
+		t.Fatal(err)
+	}
+	png := strings.TrimPrefix(dataURL("image/png", blobTestBytes(100, 1)), "data:image/png;base64,")
+	big := strings.TrimPrefix(dataURL("image/png", blobTestBytes(4096, 1)), "data:image/png;base64,")
+	content := fmt.Sprintf(`[{"type":"image","data":%q,"mimeType":"image/svg+xml"},{"type":"image","data":%q,"mimeType":""},`+
+		`{"type":"image","data":"AAA","mimeType":"image/png"},{"type":"image","data":%q,"mimeType":"image/png"},`+
+		`{"type":"image_url","image_url":{"url":"https://example.com/x.png"}},{"type":"image_url","image_url":{"url":"/api/portal/chat-blobs/blob_foreign"}},`+
+		`{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,AAAA"}},{"type":"image","data":%q,"mimeType":"image/png"}]`,
+		png, png, big, png)
+	turn := AssistantTurn{Content: "answer", Rounds: []ToolRound{roundOf("", []StoredToolCall{{ID: "c1", ServerSlug: "s", Tool: "t"}},
+		[]StoredToolResult{{ToolCallID: "c1", Content: json.RawMessage(content), Outcome: "ok"}})}}
+	if err := e.svc.CommitAssistant(ctx, e.owner, chatID, turn, "complete"); err != nil {
+		t.Fatalf("a refused tool image failed the commit: %v", err)
+	}
+	d := readToolsDoc(t, e.stored(t, chatID))
+	if strField(d.Messages[len(d.Messages)-1], "content") != "answer" {
+		t.Fatal("the answer was not stored")
+	}
+	stored := string(d.Messages[2]["content"])
+	for _, want := range []string{"unsupported image type", "too large", "unsupported image location", "unavailable"} {
+		if !strings.Contains(stored, want) {
+			t.Fatalf("stored content lacks %q: %s", want, stored)
+		}
+	}
+	if strings.Contains(stored, "audio_url") || strings.Count(stored, `"type":"image_url"`) != 1 {
+		t.Fatalf("only the one valid image should remain: %s", stored)
+	}
+	if urls := storedImageURLs(t, e.stored(t, chatID)); len(urls) != 1 || !strings.HasPrefix(urls[0], gatewayBlobPrefix) {
+		t.Fatalf("urls = %v", urls)
+	}
+}
+
+func TestCompactionFallsBackToTheMarkerAlone(t *testing.T) {
+	text := strings.Repeat("z", 20_000)
+	mk := func(id string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"role": "tool", "tool_call_id": id, "content": []map[string]string{{"type": "text", "text": text}}})
+		return b
+	}
+	msgs := []json.RawMessage{mk("a"), mk("b"), mk("c")}
+	out := compactOldToolResults(msgs, 3_500)
+	var sizes []int
+	for _, m := range out {
+		sizes = append(sizes, len(m))
+	}
+	if sizes[0] > 400 || sizes[1] > 400 {
+		t.Fatalf("sizes after the fallback = %v", sizes)
+	}
+	if !strings.Contains(string(out[0]), "[truncated: 20000 characters omitted]") {
+		t.Fatalf("oldest = %s", out[0])
+	}
+	if len(msgs[0]) < 20_000 {
+		t.Fatal("input was modified")
+	}
+}
+
+func TestMultipleTextPartsAfterTheCutAreDropped(t *testing.T) {
+	parts, changed := cutTextParts([]toolContentPart{{Text: strings.Repeat("a", 30)}, {Text: "b"}, {ImageURL: "u"}, {Text: "c"}}, 10)
+	if !changed || len(parts) != 2 || parts[1].ImageURL != "u" || !strings.Contains(parts[0].Text, "[truncated: 20 characters omitted]") {
+		t.Fatalf("parts = %+v", parts)
 	}
 }
 
@@ -283,7 +477,7 @@ func TestToolFreeDocumentStaysByteIdentical(t *testing.T) {
 	if out := compactOldToolResults(msgs, 1); string(out[0]) != user || string(out[1]) != old {
 		t.Fatal("compaction touched a document without tool messages")
 	}
-	h, _ := json.Marshal(buildAPIHistory("", msgs))
+	h, _ := json.Marshal(buildAPIHistory("", msgs, false))
 	if string(h) != `[{"role":"user","content":"hi"},{"role":"assistant","content":"earlier"}]` {
 		t.Fatalf("history = %s", h)
 	}

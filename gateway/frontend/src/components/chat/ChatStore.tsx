@@ -61,6 +61,7 @@ import {
   deriveTitleFromMessages,
   deriveTitleFromTranscript,
   historyHasImage,
+  toStoredMessage,
   holdsStoredAudio,
   imageSetting,
   imageSettingsFrom,
@@ -2229,7 +2230,7 @@ export function ChatStoreProvider({
       primeSpeechPlayback();
       try {
         const res = await apiRef.current.startChatRun(chatId, {
-          edited_history: history.map((m) => ({ ...m })),
+          edited_history: history.map((m) => ({ ...toStoredMessage(m) })),
           settings: currentSettings(),
         });
         subscribeRun(chatId, res.run_id, res.kind, res.elapsed_ms);

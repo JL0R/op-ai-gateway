@@ -4,23 +4,29 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 // The chat document stores tool calling as two additions to the message list
-// (spec 17.2, docs/architecture chapter "chat tool calling"):
+// (docs/architecture/cross-cutting/mcp-gateway.md, "Tool calling in the portal
+// chat: the document format"):
 //
 //   - an assistant message may carry `tool_calls` (id, server_slug, tool,
 //     arguments) and `pending_approval` (call ids still waiting for the user);
 //   - a message with role "tool" holds one call's result: `tool_call_id`,
-//     `content` (an array of parts) and `outcome`.
+//     `content` (an array of text and image_url parts) and `outcome`.
 //
-// A document without tool calls carries none of these keys and is written byte
+// Every tool round is kept in order: assistant{content, tool_calls}, its tool
+// messages, the next assistant message, and so on, the final answer last. A
+// document without tool calls carries none of these keys and is written byte
 // for byte as before.
 
 const (
@@ -36,10 +42,13 @@ const (
 	// oldest stored results are compacted.
 	ToolResultCompactAt = 0.8
 
-	// toolImageOmittedNote replaces an image part for a model without image input.
+	// toolImageOmittedNote replaces an image for a model without image input.
 	toolImageOmittedNote = "[image omitted: model has no image input]"
 	// toolBinaryResourceNote stands in for an embedded resource that is not text.
 	toolBinaryResourceNote = "[binary resource omitted]"
+	// toolImageSeeNextNote is the tool message text of a result that only has
+	// images, which follow in a synthetic user message (see ToolImageParts).
+	toolImageSeeNextNote = "[image returned: see the next message]"
 )
 
 // ChatAPIToolCall is one OpenAI-shaped tool call of an assistant message.
@@ -102,8 +111,28 @@ func CutToolText(s string, limit int) string {
 	return string(runes[:limit]) + truncMarker(earlier+n-limit)
 }
 
-// toolPart is the decoded form of one result part, enough to normalize it.
-type toolPart struct {
+// ToolRound is one round of a tool-calling answer: the assistant message that
+// asked for calls (its own text, the calls), the results that came back, and the
+// call ids still waiting for the user's approval. AssistantTurn.Rounds lists the
+// rounds in order; the turn's own fields are the final answer after the last
+// round.
+type ToolRound struct {
+	Content         string
+	Reasoning       string
+	ToolCalls       []StoredToolCall
+	ToolResults     []StoredToolResult
+	PendingApproval []string
+}
+
+// toolContentPart is one normalized part of a result: text, or (ImageURL set)
+// an image.
+type toolContentPart struct {
+	Text     string
+	ImageURL string
+}
+
+// rawToolPart is the decoded form of one result part, enough to normalize it.
+type rawToolPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text"`
 	Data     string `json:"data"`
@@ -126,112 +155,190 @@ func imagePartJSON(url string) json.RawMessage {
 	return b
 }
 
-// normalizedToolParts reads a result's content into text and image_url parts:
-// a plain string is one text part, an MCP image part {data,mimeType} becomes an
-// image_url part with a data url, a textual embedded resource becomes a text
-// part and a binary one a note. Parts of any other shape are kept as they are.
-func normalizedToolParts(content json.RawMessage) []json.RawMessage {
+// normalizedToolParts reads a result's content into text and image parts: a
+// plain string is one text part, an MCP image part {data,mimeType} becomes an
+// image with a data url, a textual embedded resource becomes text and a binary
+// one a note. A part of any other shape is dropped, so nothing but text and
+// image_url ever reaches the document or the blob extraction.
+func normalizedToolParts(content json.RawMessage) []toolContentPart {
 	var s string
 	if json.Unmarshal(content, &s) == nil {
-		return []json.RawMessage{textPartJSON(s)}
+		return []toolContentPart{{Text: s}}
 	}
 	raw, ok := parseJSONArray(content)
 	if !ok {
 		return nil
 	}
-	out := make([]json.RawMessage, 0, len(raw))
+	out := make([]toolContentPart, 0, len(raw))
 	for _, p := range raw {
-		var part toolPart
+		var part rawToolPart
 		if json.Unmarshal(p, &part) != nil {
-			out = append(out, p)
 			continue
 		}
 		switch {
+		case part.Type == "text":
+			out = append(out, toolContentPart{Text: part.Text})
+		case part.Type == "image_url" && part.ImageURL != nil:
+			out = append(out, toolContentPart{ImageURL: part.ImageURL.URL})
 		case part.Type == "image" && part.Data != "":
-			out = append(out, imagePartJSON("data:"+part.MimeType+";base64,"+part.Data))
+			out = append(out, toolContentPart{ImageURL: "data:" + part.MimeType + ";base64," + part.Data})
 		case part.Type == "resource" && part.Resource != nil:
 			if part.Resource.Text != nil {
-				out = append(out, textPartJSON(*part.Resource.Text))
+				out = append(out, toolContentPart{Text: *part.Resource.Text})
 			} else {
-				out = append(out, textPartJSON(toolBinaryResourceNote))
+				out = append(out, toolContentPart{Text: toolBinaryResourceNote})
 			}
-		default:
-			out = append(out, p)
 		}
 	}
 	return out
 }
 
-// cutTextParts cuts the text parts of parts to limit characters in total, in
-// order. It reports whether anything changed.
-func cutTextParts(parts []json.RawMessage, limit int) bool {
-	remaining, changed := limit, false
-	for i, p := range parts {
-		var part toolPart
-		if json.Unmarshal(p, &part) != nil || part.Type != "text" {
-			continue
-		}
-		cut := CutToolText(part.Text, remaining)
-		remaining -= min(remaining, utf8.RuneCountInString(part.Text))
-		if cut != part.Text {
-			parts[i], changed = textPartJSON(cut), true
+func toolPartsJSON(parts []toolContentPart) json.RawMessage {
+	raw := make([]json.RawMessage, 0, len(parts))
+	for _, p := range parts {
+		if p.ImageURL != "" {
+			raw = append(raw, imagePartJSON(p.ImageURL))
+		} else {
+			raw = append(raw, textPartJSON(p.Text))
 		}
 	}
-	return changed
-}
-
-// storedToolContent is a result's content as it is written to the chat
-// document: normalized parts, the text cut to ToolResultStoredMaxChars. Image
-// parts still carry their data urls here; the blob extraction at commit moves
-// them into chat_blobs.
-func storedToolContent(content json.RawMessage) json.RawMessage {
-	parts := normalizedToolParts(content)
-	if parts == nil {
-		parts = []json.RawMessage{}
-	}
-	cutTextParts(parts, ToolResultStoredMaxChars)
-	b, _ := json.Marshal(parts)
+	b, _ := json.Marshal(raw)
 	return b
 }
 
-// ToolResultForModel is a stored result's content as the model receives it:
-// text as text, images as image_url parts when the model takes images (else the
-// note "[image omitted: model has no image input]"), textual embedded
-// resources as text. The text is capped at ToolResultLiveMaxChars. The result
-// is a JSON string when nothing but text remains, otherwise a parts array.
-func ToolResultForModel(res StoredToolResult, modelHasVision bool) json.RawMessage {
-	parts := normalizedToolParts(res.Content)
-	hasImage := false
-	for i, p := range parts {
-		var part toolPart
-		if json.Unmarshal(p, &part) != nil || part.Type != "image_url" {
+// cutTextParts cuts the text of parts to limit characters in total, in order.
+// The part that crosses the limit carries the cut marker and the text parts
+// after it are dropped. It reports whether anything changed.
+func cutTextParts(parts []toolContentPart, limit int) ([]toolContentPart, bool) {
+	remaining, changed, exhausted := limit, false, false
+	out := make([]toolContentPart, 0, len(parts))
+	for _, p := range parts {
+		if p.ImageURL != "" {
+			out = append(out, p)
 			continue
 		}
-		if modelHasVision {
-			hasImage = true
-		} else {
-			parts[i] = textPartJSON(toolImageOmittedNote)
+		if exhausted {
+			changed = true
+			continue
+		}
+		cut := CutToolText(p.Text, remaining)
+		remaining -= min(remaining, utf8.RuneCountInString(p.Text))
+		if cut != p.Text {
+			changed, exhausted = true, true
+		}
+		out = append(out, toolContentPart{Text: cut})
+	}
+	return out, changed
+}
+
+// vetToolImages replaces every image the chat blob store would refuse with a
+// text note, so a result can never fail a checkpoint or the final commit: a
+// data url must be an allow-listed image type in standard padded base64 within
+// the per-blob cap; a stored blob reference must belong to this chat; any other
+// url is not kept.
+func (s *Service) vetToolImages(ctx context.Context, chatID string, parts []toolContentPart) []toolContentPart {
+	for i, p := range parts {
+		if p.ImageURL == "" {
+			continue
+		}
+		if note := s.toolImageRefusal(ctx, chatID, p.ImageURL); note != "" {
+			parts[i] = toolContentPart{Text: note}
 		}
 	}
-	cutTextParts(parts, ToolResultLiveMaxChars)
-	if hasImage {
-		b, _ := json.Marshal(parts)
-		return b
+	return parts
+}
+
+// toolImageRefusal is the text note that replaces an image the store cannot
+// hold, or "" when it can.
+func (s *Service) toolImageRefusal(ctx context.Context, chatID, url string) string {
+	switch {
+	case isDataURL(url):
+		_, _, err := s.decodeInlineBlob(url, imagePartKind)
+		switch {
+		case err == nil:
+			return ""
+		case errors.Is(err, ErrChatBlobTooLarge):
+			return "[image omitted: too large]"
+		default:
+			return "[image omitted: unsupported image type]"
+		}
+	case strings.HasPrefix(url, chatBlobURLPrefix):
+		owner, err := s.chats.ChatBlobOwner(ctx, strings.TrimPrefix(url, chatBlobURLPrefix))
+		if err != nil || owner != chatID {
+			return "[image omitted: unavailable]"
+		}
+		return ""
 	}
+	return "[image omitted: unsupported image location]"
+}
+
+// storedToolContent is a result's content as it is written to the chat
+// document: normalized parts, the text cut to ToolResultStoredMaxChars and
+// every image the store cannot hold replaced by a note. Accepted images still
+// carry their data urls here; the blob extraction at commit moves them into
+// chat_blobs.
+func (s *Service) storedToolContent(ctx context.Context, chatID string, content json.RawMessage) json.RawMessage {
+	parts, _ := cutTextParts(s.vetToolImages(ctx, chatID, normalizedToolParts(content)), ToolResultStoredMaxChars)
+	return toolPartsJSON(parts)
+}
+
+// ToolResultForModel is the text of a tool message for the model. A tool
+// message carries text only (Chat Completions accepts nothing else in that
+// role): text as text, capped at ToolResultLiveMaxChars, textual embedded
+// resources as text, and for a model without image input one
+// "[image omitted: model has no image input]" per image. A model with image
+// input gets the images in a synthetic user message after the round's tool
+// messages (ToolImageParts, ToolImagesMessage); a result with nothing but
+// images then reads "[image returned: see the next message]".
+func ToolResultForModel(res StoredToolResult, modelHasVision bool) json.RawMessage {
 	var texts []string
-	for _, p := range parts {
-		var part toolPart
-		if json.Unmarshal(p, &part) == nil && part.Type == "text" {
-			texts = append(texts, part.Text)
+	images := 0
+	for _, p := range normalizedToolParts(res.Content) {
+		switch {
+		case p.ImageURL == "":
+			texts = append(texts, p.Text)
+		case !modelHasVision:
+			texts = append(texts, toolImageOmittedNote)
+		default:
+			images++
 		}
 	}
-	return json.RawMessage(mustJSONString(strings.Join(texts, "\n")))
+	if len(texts) == 0 && images > 0 {
+		texts = append(texts, toolImageSeeNextNote)
+	}
+	text, _ := cutTextParts([]toolContentPart{{Text: strings.Join(texts, "\n")}}, ToolResultLiveMaxChars)
+	return json.RawMessage(mustJSONString(text[0].Text))
+}
+
+// ToolImageParts are the parts a result's images contribute to the synthetic
+// user message that follows a round's tool messages for a model with image
+// input: the text "[images returned by <name>]" and the image_url parts. It is
+// nil when the result has no image. name is the aggregate tool name.
+func ToolImageParts(name string, res StoredToolResult) []json.RawMessage {
+	var images []json.RawMessage
+	for _, p := range normalizedToolParts(res.Content) {
+		if p.ImageURL != "" {
+			images = append(images, imagePartJSON(p.ImageURL))
+		}
+	}
+	if len(images) == 0 {
+		return nil
+	}
+	return append([]json.RawMessage{textPartJSON("[images returned by " + name + "]")}, images...)
+}
+
+// ToolImagesMessage is the synthetic user message carrying the image parts of
+// one round (the concatenated ToolImageParts of its results).
+func ToolImagesMessage(parts []json.RawMessage) ChatAPIMessage {
+	b, _ := json.Marshal(parts)
+	return ChatAPIMessage{Role: "user", Content: b}
 }
 
 // compactOldToolResults cuts the stored tool results of messages, oldest first,
-// down to ToolResultCompactedChars each, until the messages fit in budget bytes.
-// Messages are returned as they came when they already fit; otherwise a copy is
-// returned and the input is not modified.
+// down to ToolResultCompactedChars each, until the messages fit in budget bytes;
+// when that is not enough it cuts them further, oldest first, to the cut marker
+// alone. Messages are returned as they came when they already fit; otherwise a
+// copy is returned and the input is not modified.
 func compactOldToolResults(messages []json.RawMessage, budget int) []json.RawMessage {
 	size := 0
 	for _, m := range messages {
@@ -241,26 +348,28 @@ func compactOldToolResults(messages []json.RawMessage, budget int) []json.RawMes
 		return messages
 	}
 	out, copied := messages, false
-	for i, m := range messages {
-		if size <= budget {
-			break
+	for _, limit := range []int{ToolResultCompactedChars, 0} {
+		for i := range messages {
+			if size <= budget {
+				return out
+			}
+			cut, ok := compactToolMessage(out[i], limit)
+			if !ok {
+				continue
+			}
+			if !copied {
+				out, copied = append([]json.RawMessage(nil), messages...), true
+			}
+			size += len(cut) - len(out[i])
+			out[i] = cut
 		}
-		cut, ok := compactToolMessage(m)
-		if !ok {
-			continue
-		}
-		if !copied {
-			out, copied = append([]json.RawMessage(nil), messages...), true
-		}
-		size += len(cut) - len(m)
-		out[i] = cut
 	}
 	return out
 }
 
-// compactToolMessage cuts one tool message's text to ToolResultCompactedChars.
-// ok is false for any other message and for one that is already small.
-func compactToolMessage(raw json.RawMessage) (json.RawMessage, bool) {
+// compactToolMessage cuts one tool message's text to limit characters. ok is
+// false for any other message and for one that is already that small.
+func compactToolMessage(raw json.RawMessage, limit int) (json.RawMessage, bool) {
 	msg, isObj := parseJSONObject(raw)
 	if !isObj {
 		return raw, false
@@ -279,22 +388,18 @@ func compactToolMessage(raw json.RawMessage) (json.RawMessage, bool) {
 		if msg[i].key != "content" {
 			continue
 		}
-		parts, ok := parseJSONArray(msg[i].val)
-		if !ok || !cutTextParts(parts, ToolResultCompactedChars) {
+		parts, changed := cutTextParts(normalizedToolParts(msg[i].val), limit)
+		if !changed {
 			return raw, false
 		}
-		val, err := json.Marshal(parts)
-		if err != nil {
-			return raw, false
-		}
-		msg[i].val = val
+		msg[i].val = toolPartsJSON(parts)
 		out, err := msg.marshal()
 		return out, err == nil
 	}
 	return raw, false
 }
 
-// storedToolCalls renders a turn's calls for the document, with an empty
+// storedToolCalls renders a round's calls for the document, with an empty
 // arguments value written as {} (a zero-length RawMessage cannot be marshalled).
 func storedToolCalls(calls []StoredToolCall) []StoredToolCall {
 	out := make([]StoredToolCall, len(calls))
@@ -307,28 +412,50 @@ func storedToolCalls(calls []StoredToolCall) []StoredToolCall {
 	return out
 }
 
-// buildToolMessages renders one {role:"tool"} message per result, in order.
-func buildToolMessages(results []StoredToolResult) ([]json.RawMessage, error) {
-	out := make([]json.RawMessage, 0, len(results))
-	for _, r := range results {
-		raw, err := json.Marshal(map[string]any{
-			"id":           "msg_tool_" + r.ToolCallID,
+// buildRoundMessages renders one round: the assistant message that made the
+// calls, then one tool message per result, in order. id is the assistant
+// message's id and status its status.
+func (s *Service) buildRoundMessages(ctx context.Context, chatID, id, status string, r ToolRound) ([]json.RawMessage, error) {
+	msg := map[string]any{
+		"id":      id,
+		"role":    "assistant",
+		"status":  status,
+		"content": r.Content,
+	}
+	if r.Reasoning != "" {
+		msg["reasoning"] = r.Reasoning
+	}
+	if len(r.ToolCalls) > 0 {
+		msg["tool_calls"] = storedToolCalls(r.ToolCalls)
+	}
+	if len(r.PendingApproval) > 0 {
+		msg["pending_approval"] = r.PendingApproval
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	out := []json.RawMessage{raw}
+	for _, res := range r.ToolResults {
+		tm, err := json.Marshal(map[string]any{
+			"id":           "msg_tool_" + res.ToolCallID,
 			"role":         "tool",
-			"tool_call_id": r.ToolCallID,
-			"content":      storedToolContent(r.Content),
-			"outcome":      r.Outcome,
+			"tool_call_id": res.ToolCallID,
+			"content":      s.storedToolContent(ctx, chatID, res.Content),
+			"outcome":      res.Outcome,
 		})
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, raw)
+		out = append(out, tm)
 	}
 	return out, nil
 }
 
 // replayToolCalls turns the stored calls of an assistant message into the
 // OpenAI shape, keeping only calls that have a stored result: a call the run
-// never answered (interrupted) would make the upstream refuse the request.
+// never answered (interrupted, or still awaiting approval) would make the
+// upstream refuse the request.
 func replayToolCalls(calls []StoredToolCall, answered map[string]bool) []ChatAPIToolCall {
 	var out []ChatAPIToolCall
 	for _, c := range calls {
@@ -344,6 +471,78 @@ func replayToolCalls(calls []StoredToolCall, answered map[string]bool) []ChatAPI
 			Type:     "function",
 			Function: ChatAPIToolFunction{Name: toolFunctionName(c.ServerSlug, c.Tool), Arguments: args},
 		})
+	}
+	return out
+}
+
+// toolCallKeyRenames maps the UI spelling of the tool keys to the document's.
+var toolCallKeyRenames = map[string]string{
+	"toolCalls":       "tool_calls",
+	"pendingApproval": "pending_approval",
+	"toolCallId":      "tool_call_id",
+}
+
+// canonicalToolKeys returns a stored message with any camelCase tool key
+// (what the UI message type calls them) renamed to the document's snake_case,
+// so a client that ships UI messages cannot leave a document replay would read
+// as having no tool calls. A message without such keys comes back as it was.
+func canonicalToolKeys(raw json.RawMessage) json.RawMessage {
+	msg, ok := parseJSONObject(raw)
+	if !ok {
+		return raw
+	}
+	out := make(jsonObject, 0, len(msg))
+	changed := false
+	for _, f := range msg {
+		to, isCamel := toolCallKeyRenames[f.key]
+		if !isCamel {
+			out = append(out, f)
+			continue
+		}
+		changed = true
+		if slices.ContainsFunc(msg, func(o jsonField) bool { return o.key == to }) {
+			continue // a snake_case twin is present and wins
+		}
+		if to == "tool_calls" {
+			f.val = canonicalCallKeys(f.val)
+		}
+		f.key = to
+		out = append(out, f)
+	}
+	if !changed {
+		return raw
+	}
+	b, err := out.marshal()
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+// canonicalCallKeys renames serverSlug to server_slug in each call of a
+// tool_calls array.
+func canonicalCallKeys(raw json.RawMessage) json.RawMessage {
+	calls, ok := parseJSONArray(raw)
+	if !ok {
+		return raw
+	}
+	for i, c := range calls {
+		obj, isObj := parseJSONObject(c)
+		if !isObj {
+			continue
+		}
+		for j, f := range obj {
+			if f.key == "serverSlug" {
+				obj[j].key = "server_slug"
+			}
+		}
+		if out, err := obj.marshal(); err == nil {
+			calls[i] = out
+		}
+	}
+	out, err := json.Marshal(calls)
+	if err != nil {
+		return raw
 	}
 	return out
 }

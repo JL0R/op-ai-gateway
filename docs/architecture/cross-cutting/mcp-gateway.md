@@ -943,37 +943,57 @@ offer none.
 
 ## 15. Tool calling in the portal chat: the document format
 
-The portal chat runs the tool loop in the backend (spec 17); this section is the **document format**
-that loop persists and replays. Code: `gateway/backend/internal/portal/service_chats_tools.go`,
-`writeAssistant` and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
+The portal chat runs the tool loop in the backend; this section is the **document format** that loop
+persists and replays. Code: `gateway/backend/internal/portal/service_chats_tools.go`, `writeAssistant`
+and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
 
 - **Messages.** An assistant message gains `tool_calls` (`id`, `server_slug`, `tool`, `arguments`) and,
   while approvals are open, `pending_approval` (call ids). A new role `tool` holds one result:
-  `tool_call_id`, `content` (an array of parts: `text`, `image_url`), `outcome`. A document without tool
-  calls carries none of these keys and is written exactly as before.
-- **Writer.** `writeAssistant` replaces the trailing block, the last assistant message with the tool
-  messages after it, by the assistant message and one tool message per `AssistantTurn.ToolResults` entry,
-  in order. A checkpoint and the commit therefore overwrite each other and never duplicate. Only the new
-  block is vetted for blob references.
+  `tool_call_id`, `content` (an array of `text` and `image_url` parts; any other part is dropped when
+  storing), `outcome`. A document without tool calls carries none of these keys and is written exactly
+  as before.
+- **Rounds keep their order.** Each tool round is stored as it happened: `assistant{content,
+  tool_calls}`, its tool messages, the next `assistant{...}`, and so on, the final answer last.
+  `AssistantTurn.Rounds` is that ordered list (`ToolRound`: the round's text, calls, results, pending
+  ids); the turn's own fields are the final answer. A turn that ends on pending approvals
+  (`awaiting_approval`) has no final message when it has no final text: the last round's assistant
+  message, carrying `pending_approval`, is the last message and carries the status.
+- **Writer.** `writeAssistant` replaces the trailing turn block: the last assistant message and, when
+  tool rounds lead up to it, every earlier round back to the user's message. A checkpoint and the
+  commit overwrite each other and never duplicate, a continuation after an approval rewrites the whole
+  block, and the block keeps its first message id (rounds are `<id>`, `<id>_r1`, ..., the final answer
+  `<id>_final`). The whole new block is vetted for blob references.
 - **Stored cut.** A result's text is stored cut to 20 000 characters in total, marked
-  `\n[truncated: N characters omitted]`. Image parts (including MCP `image` content, which storing turns
-  into an `image_url` part) go through the chat blob mechanism at commit and are stored as references,
-  never inline. A textual embedded resource becomes a text part, a binary one a short note.
-- **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included), the
-  oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in the
-  commit that writes the answer. Cutting an already cut text adds to its count, so it is idempotent. The
-  answer is not lost to `portal.chat_too_large` because of tool results.
+  `\n[truncated: N characters omitted]`; text parts after the cut are dropped. Images go through the
+  chat blob mechanism at commit and are stored as references, never inline (MCP `image` content is
+  turned into an `image_url` part first). An image the blob store would refuse (a type outside the
+  allow-list such as SVG, an empty media type, bad base64, over the per-blob cap, a foreign blob
+  reference, any other url) is replaced by a text note before storing, so a tool result can never fail
+  a checkpoint or the final commit. A textual embedded resource becomes text, a binary one a note.
+- **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included),
+  the oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in
+  the commit that writes the answer. If that is not enough they are cut further, oldest first, to the
+  cut marker alone. Cutting an already cut text adds to its count, so it is idempotent. Only a document
+  whose non-tool content alone is over the cap still fails with `portal.chat_too_large`.
 - **Replay.** `buildAPIHistory` sends an assistant message's calls as OpenAI `tool_calls` with
   `function.name` `<server_slug>_<tool>` (the aggregate name; portal may not import `mcpgw`, so the
   helper is a local mirror of `mcpgw.PrefixName`) and `function.arguments` as a JSON string, and each
-  `tool` message as `role: "tool"` with `tool_call_id`. A call with no stored result (an interrupted
-  round) and a result without its call are left out, because an upstream refuses either.
-- **To the model.** `ToolResultForModel` gives text as text (capped at 100 000 characters in the live
-  round), images as `image_url` parts when the model takes images and otherwise the note
-  `[image omitted: model has no image input]`; the caller passes `ModelDTO.Vision` as
-  `modelHasVision`. The replayed history uses the vision form, the blob references being inlined by the
-  existing resolution step.
-- **UI.** `ChatUiMessage` reads these snake_case keys as `toolCalls` (`serverSlug`), `pendingApproval`
-  and `toolCallId`, and writes them back at the document boundary (`toUiMessage`, `toStoredMessage`); the
-  status `awaiting_approval` is a new `ChatMessageStatus`. Title, first/last-user helpers and the
-  empty-tail check ignore tool messages, and the chat view does not render them as bubbles.
+  `tool` message as `role: "tool"` with `tool_call_id`, in the stored order. A call with no stored
+  result (an interrupted round, an approval still open) and a result without its call are left out,
+  because an upstream refuses either; an assistant message left with neither text nor calls is left out.
+- **Images and the model.** A `role: "tool"` message always carries text only (Chat Completions accepts
+  nothing else there). `ToolResultForModel` gives text as text (capped at 100 000 characters in the live
+  round) and, for a model without image input, the note `[image omitted: model has no image input]`
+  for each image. For a model with image input the images of a round's results follow that round's
+  tool messages in **one synthetic `role: "user"` message** (`ToolImageParts`, `ToolImagesMessage`: the
+  text `[images returned by <server_slug>_<tool>]` and the `image_url` parts), and a result that is
+  only images reads `[image returned: see the next message]`. The same rule applies live and on replay.
+  `PrepareChatRun` takes the flag from the model listing (`ModelDTO.Vision`, through the run-as token
+  when one is set; a model not listed counts as without vision). Stored image references are inlined by
+  the existing blob resolution step.
+- **UI.** `ChatUiMessage` reads the snake_case keys as `toolCalls` (`serverSlug`), `pendingApproval`
+  and `toolCallId` and writes them back at the document boundary (`toUiMessage`, `toStoredMessage`,
+  used by the save path and by `edited_history`); the backend renames camelCase tool keys of an edited
+  history defensively. The status `awaiting_approval` is a new `ChatMessageStatus`. Title,
+  first/last-user helpers, the empty-tail check and the image-attachment gate ignore tool messages, and
+  the chat view does not render them as bubbles.
