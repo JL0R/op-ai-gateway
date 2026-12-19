@@ -139,6 +139,15 @@ type HostConfig struct {
 	SecurityOpt  []string                 `json:"SecurityOpt,omitempty"`
 	PortBindings map[string][]PortBinding `json:"PortBindings,omitempty"`
 	NetworkMode  string                   `json:"NetworkMode,omitempty"`
+	// LogConfig is set only for a stdio container (driver "none": its
+	// stdout must not be written to the host's disk); nil keeps the
+	// daemon's default driver.
+	LogConfig *LogConfig `json:"LogConfig,omitempty"`
+}
+
+// LogConfig selects a container's log driver.
+type LogConfig struct {
+	Type string `json:"Type"`
 }
 
 // PortBinding publishes one container port.
@@ -753,22 +762,9 @@ func (w stdinWriter) Close() error { return w.close() }
 // close the container's stdin (the container is created with StdinOnce
 // false), so a later Attach reaches the same process.
 func (c *Client) Attach(ctx context.Context, id string) (*AttachedStream, error) {
-	hctx, cancel := context.WithTimeout(ctx, apiTimeout)
-	defer cancel()
-	q := url.Values{"stream": {"1"}, "stdin": {"1"}, "stdout": {"1"}, "stderr": {"0"}}
-	hdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"tcp"}}
-	resp, err := c.do(hctx, http.MethodPost, containerPath(id, "/attach"), q, hdr, nil)
+	rwc, err := c.attach(ctx, id, url.Values{"stream": {"1"}, "stdin": {"1"}, "stdout": {"1"}, "stderr": {"0"}})
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		defer func() { _ = resp.Body.Close() }()
-		return nil, statusErr(resp, false)
-	}
-	rwc, isRW := resp.Body.(io.ReadWriteCloser)
-	if !isRW {
-		_ = resp.Body.Close()
-		return nil, fail(ReasonDaemonError)
 	}
 	pr, pw := io.Pipe()
 	go func() {
@@ -792,6 +788,39 @@ func (c *Client) Attach(ctx context.Context, id string) (*AttachedStream, error)
 		return err
 	}
 	return &AttachedStream{Stdin: stdinWriter{Writer: rwc, close: closeFn}, Stdout: pr, Close: closeFn}, nil
+}
+
+// AttachStderr attaches to a container's stderr only (no stdin, no
+// stdout): a hijacked POST /containers/{id}/attach?stream=1&stdin=0&stdout=0&stderr=1
+// whose multiplexed stream reads with Demux. It is the log source of a
+// container whose log driver is "none" (GET /logs has nothing to read
+// there). On a container that is not running it waits for the process to
+// start, so an attach made before a start misses nothing; the stream ends
+// when the process stops. Only the handshake is bounded.
+func (c *Client) AttachStderr(ctx context.Context, id string) (io.ReadCloser, error) {
+	return c.attach(ctx, id, url.Values{"stream": {"1"}, "stdin": {"0"}, "stdout": {"0"}, "stderr": {"1"}})
+}
+
+// attach performs the hijacked attach handshake (bounded by apiTimeout or
+// ctx) and returns the raw connection.
+func (c *Client) attach(ctx context.Context, id string, q url.Values) (io.ReadWriteCloser, error) {
+	hctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	hdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"tcp"}}
+	resp, err := c.do(hctx, http.MethodPost, containerPath(id, "/attach"), q, hdr, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		defer func() { _ = resp.Body.Close() }()
+		return nil, statusErr(resp, false)
+	}
+	rwc, isRW := resp.Body.(io.ReadWriteCloser)
+	if !isRW {
+		_ = resp.Body.Close()
+		return nil, fail(ReasonDaemonError)
+	}
+	return rwc, nil
 }
 
 // Demux splits a multiplexed Docker log stream into stdout/stderr chunks. It

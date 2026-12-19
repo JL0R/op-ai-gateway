@@ -99,8 +99,8 @@ func ImagePermitted(image string, allowed []string, allowGateway bool) (bool, st
 // namespaces or bind mounts; always no-new-privileges, a memory limit with
 // swap equal to it, a PIDs limit (pidsLimit, default 512), NanoCPUs when
 // cpu_millis is set, and the port published on 127.0.0.1 on an ephemeral
-// host port; a stdio container instead gets an open stdin to attach to and
-// no port.
+// host port; a stdio container instead gets an open stdin to attach to, no
+// port and the log driver "none".
 func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) docker.CreateConfig {
 	if pidsLimit <= 0 {
 		pidsLimit = DefaultPidsLimit
@@ -132,6 +132,10 @@ func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) dock
 		// no published port even if the spec carries one.
 		cfg.OpenStdin, cfg.AttachStdin, cfg.AttachStdout = true, true, true
 		cfg.AttachStderr, cfg.StdinOnce, cfg.Tty = false, false, false
+		// Its stdout is the JSON-RPC stream (tool results, output derived
+		// from per-user credentials): no log driver may write it to the
+		// host's disk. Stderr reaches the log hub through an attach.
+		cfg.HostConfig.LogConfig = &docker.LogConfig{Type: "none"}
 		return cfg
 	}
 	if spec.Port != nil && *spec.Port > 0 {

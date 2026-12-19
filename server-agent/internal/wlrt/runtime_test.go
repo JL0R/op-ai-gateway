@@ -107,27 +107,32 @@ type fakeCtr struct {
 }
 
 type fakeDocker struct {
-	mu          sync.Mutex
-	ctrs        map[string]*fakeCtr
-	nets        map[string]bool
-	images      map[string]bool
-	calls       []string
-	seq         int
-	healthy     bool
-	healthCalls int
-	logStream   io.ReadCloser // handed out by the next Logs call
-	stats       docker.Stats
-	logQueue    []io.ReadCloser // handed out first, one per Logs call
-	logCalls    int
-	logStdout   []bool        // the stdout flag of every Logs call
-	attached    []*fakeAttach // every Attach (stdio_relay_test.go)
-	statsCalls  []string
-	createErr   error
-	listErr     error
-	exitOnStart bool          // Start runs the container, which exits at once with code 1
-	listGate    chan struct{} // when set, ListLabelled waits for it
-	pullGate    chan struct{} // when set, Pull waits for it (or ctx)
-	startGate   chan struct{} // when set, Start waits for it (or ctx)
+	mu           sync.Mutex
+	ctrs         map[string]*fakeCtr
+	nets         map[string]bool
+	images       map[string]bool
+	calls        []string
+	seq          int
+	healthy      bool
+	healthCalls  int
+	logStream    io.ReadCloser // handed out by the next Logs call
+	stats        docker.Stats
+	logQueue     []io.ReadCloser // handed out first, one per Logs call
+	logCalls     int
+	logStdout    []bool        // the stdout flag of every Logs call
+	attached     []*fakeAttach // every Attach (stdio_relay_test.go)
+	stderrQueue  []*fakeStderr // handed out one per AttachStderr call
+	stderrOf     map[string][]*fakeStderr
+	restartGate  chan struct{} // when set, Restart holds the process stopped until it closes
+	inspectHold  chan struct{} // when set, Inspect answers only once it closes (state read before)
+	inspectsHeld int
+	statsCalls   []string
+	createErr    error
+	listErr      error
+	exitOnStart  bool          // Start runs the container, which exits at once with code 1
+	listGate     chan struct{} // when set, ListLabelled waits for it
+	pullGate     chan struct{} // when set, Pull waits for it (or ctx)
+	startGate    chan struct{} // when set, Start waits for it (or ctx)
 	// onCreateErr runs (under mu) when createErr is returned: it lets a test
 	// leave a half-created container behind, as a failed cleanup does.
 	onCreateErr func(name string, cfg docker.CreateConfig)
@@ -276,9 +281,24 @@ func (f *fakeDocker) Remove(_ context.Context, id string) error {
 	return nil
 }
 
-func (f *fakeDocker) Inspect(_ context.Context, id string) (docker.ContainerInfo, error) {
+func (f *fakeDocker) Inspect(ctx context.Context, id string) (docker.ContainerInfo, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	info, err := f.inspectLocked(id)
+	hold := f.inspectHold
+	if hold != nil {
+		f.inspectsHeld++
+	}
+	f.mu.Unlock()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-ctx.Done():
+		}
+	}
+	return info, err
+}
+
+func (f *fakeDocker) inspectLocked(id string) (docker.ContainerInfo, error) {
 	c := f.ctrs[id]
 	if c == nil {
 		return docker.ContainerInfo{}, &docker.Error{Reason: docker.ReasonNotFound}

@@ -171,3 +171,43 @@ func TestClientLogsWithoutStdout(t *testing.T) {
 	}
 	_ = rc.Close()
 }
+
+// AttachStderr asks for stderr only (no stdin, no stdout) and returns the
+// multiplexed stream for Demux; it works on a container that is not
+// running yet (the daemon holds it until the process starts).
+func TestAttachStderr(t *testing.T) {
+	gotQuery := make(chan map[string]string, 1)
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		gotQuery <- map[string]string{"stream": q.Get("stream"), "stdin": q.Get("stdin"), "stdout": q.Get("stdout"), "stderr": q.Get("stderr")}
+		hijackAttach(t, w, func(rw *bufio.ReadWriter) {
+			_, _ = rw.Write(frame(2, "warn: started\n"))
+			_ = rw.Flush()
+		})
+	})
+	rc, err := c.AttachStderr(t.Context(), "abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Close() }()
+	q := <-gotQuery
+	if q["stream"] != "1" || q["stdin"] != "0" || q["stdout"] != "0" || q["stderr"] != "1" {
+		t.Errorf("stderr attach query %v", q)
+	}
+	var got string
+	if err := Demux(rc, func(s string, b []byte) { got += s + ":" + string(b) }); err != nil || got != "stderr:warn: started\n" {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// The log driver travels only when set: a generic create body has none.
+func TestCreateConfigLogDriver(t *testing.T) {
+	b, _ := json.Marshal(CreateConfig{HostConfig: HostConfig{LogConfig: &LogConfig{Type: "none"}}})
+	if !strings.Contains(string(b), `"LogConfig":{"Type":"none"}`) {
+		t.Fatalf("body %s", b)
+	}
+	b, _ = json.Marshal(CreateConfig{})
+	if strings.Contains(string(b), "LogConfig") {
+		t.Fatalf("generic body %s", b)
+	}
+}

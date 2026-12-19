@@ -61,14 +61,108 @@ func (f *fakeDocker) Attach(_ context.Context, id string) (*docker.AttachedStrea
 	return &docker.AttachedStream{Stdin: a.stdinW, Stdout: a.stdoutR, Close: closeFn}, nil
 }
 
+// Restart stops the process (the container is not running while the
+// restart is held at restartGate, and its stderr attaches end, as dockerd's
+// do), then starts it again.
 func (f *fakeDocker) Restart(_ context.Context, id string, _ time.Duration) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.record("restart " + id)
-	if f.ctrs[id] == nil {
+	c := f.ctrs[id]
+	if c == nil {
+		f.mu.Unlock()
 		return &docker.Error{Reason: docker.ReasonNotFound}
 	}
+	c.running = false
+	f.endStderrLocked(id)
+	gate := f.restartGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	f.mu.Lock()
+	c.running = true
+	f.mu.Unlock()
 	return nil
+}
+
+// fakeStderr is one stderr attach stream a test writes frames to.
+type fakeStderr struct {
+	pr *io.PipeReader
+	pw *io.PipeWriter
+}
+
+// queueStderr queues n stderr attach streams, handed out one per
+// AttachStderr call.
+func (f *fakeDocker) queueStderr(n int) []*fakeStderr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*fakeStderr, n)
+	for i := range out {
+		pr, pw := io.Pipe()
+		out[i] = &fakeStderr{pr: pr, pw: pw}
+		f.stderrQueue = append(f.stderrQueue, out[i])
+	}
+	return out
+}
+
+// write feeds one frame to the stream's reader (the follower), failing
+// the test when nobody reads it.
+func (fs *fakeStderr) write(t *testing.T, b []byte) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { _, err := fs.pw.Write(b); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stderr write: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = fs.pw.Close()
+		t.Fatal("nobody reads the stderr attach")
+	}
+}
+
+func (f *fakeDocker) AttachStderr(_ context.Context, id string) (io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("attach-stderr " + id)
+	if f.ctrs[id] == nil {
+		return nil, &docker.Error{Reason: docker.ReasonNotFound}
+	}
+	if len(f.stderrQueue) == 0 {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	fs := f.stderrQueue[0]
+	f.stderrQueue = f.stderrQueue[1:]
+	if f.stderrOf == nil {
+		f.stderrOf = map[string][]*fakeStderr{}
+	}
+	f.stderrOf[id] = append(f.stderrOf[id], fs)
+	return fs.pr, nil
+}
+
+// endStderrLocked ends the stderr attaches of Docker container id (its
+// process stopped).
+func (f *fakeDocker) endStderrLocked(id string) {
+	for _, fs := range f.stderrOf[id] {
+		_ = fs.pw.Close()
+	}
+	delete(f.stderrOf, id)
+}
+
+func (f *fakeDocker) setGates(restart, inspect chan struct{}) {
+	f.mu.Lock()
+	f.restartGate, f.inspectHold = restart, inspect
+	f.mu.Unlock()
+}
+
+func (f *fakeDocker) heldInspects() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inspectsHeld
 }
 
 // exitProcess makes the stdio process of Docker container id exit: the
@@ -79,6 +173,7 @@ func (f *fakeDocker) exitProcess(id string, code int) {
 	if c := f.ctrs[id]; c != nil {
 		c.running, c.exit = false, code
 	}
+	f.endStderrLocked(id)
 	for _, a := range f.attached {
 		if a.dockerID == id {
 			_ = a.stdoutW.Close()
@@ -176,11 +271,17 @@ func (c *stdioConn) roundTrip(t *testing.T, line string) {
 	}
 }
 
-// ended reports that the relay connection was closed by the agent.
+// ended asserts that the agent closed the relay connection: EOF (or a
+// reset), never data and never a connection that stays open.
 func (c *stdioConn) ended(t *testing.T) {
 	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.br.ReadByte(); !errors.Is(err, io.EOF) {
+	b, err := c.br.ReadByte()
+	switch {
+	case err == nil:
+		t.Fatalf("relay connection delivered %q instead of ending", b)
+	case errors.Is(err, io.EOF):
+	default:
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			t.Fatal("relay connection stays open")
@@ -375,24 +476,35 @@ func TestStdioExitEndsInstance(t *testing.T) {
 
 func TestStdioLogFollowerSkipsStdout(t *testing.T) {
 	fd := newFakeDocker()
-	// The daemon would send no stdout for stdout=0; this one does anyway,
-	// and the follower still drops it.
-	fd.logStream = mux(muxFrame(1, "tool result with a credential\n"), muxFrame(2, "server warning\n"))
+	streams := fd.queueStderr(1)
 	h := newHarness(t, fd, nil)
 	s := stdioSpec("a")
 	s.Mode = modePinned
 	h.r.Apply(docOf(s))
-	h.waitState("a", StateRunning)
-	h.waitFor("stdio follower", func() bool { return len(fd.logFlags()) >= 1 })
-	if f := fd.logFlags(); f[0] {
-		t.Fatalf("stdio follower requested stdout: %v", f)
+	st := h.waitState("a", StateRunning)
+	// The stderr attach is made before the start, so nothing is missed.
+	var order []string
+	for _, c := range fd.allCalls() {
+		if strings.HasPrefix(c, "attach-stderr ") || strings.HasPrefix(c, "start ") {
+			order = append(order, c)
+		}
 	}
+	if len(order) < 2 || order[0] != "attach-stderr "+st.DockerID || order[1] != "start "+st.DockerID {
+		t.Fatalf("calls %v, want the stderr attach before the start", order)
+	}
+	// The daemon sends no stdout on a stderr-only attach; this one does
+	// anyway, and the follower still drops it.
+	streams[0].write(t, muxFrame(1, "tool result with a credential\n"))
+	streams[0].write(t, muxFrame(2, "server warning\n"))
 	h.waitFor("stderr line", func() bool { return h.retained("a", "server warning") })
 	if h.retained("a", "credential") {
 		t.Fatal("stdout of a stdio container reached the log hub")
 	}
+	if f := fd.logFlags(); len(f) != 0 {
+		t.Fatalf("a stdio container was followed through GET /logs: %v", f)
+	}
 
-	// A generic container still follows both streams.
+	// A generic container still follows both streams through GET /logs.
 	fd2 := newFakeDocker()
 	fd2.logStream = mux(muxFrame(1, "plain stdout\n"))
 	h2 := newHarness(t, fd2, nil)
@@ -403,10 +515,239 @@ func TestStdioLogFollowerSkipsStdout(t *testing.T) {
 		t.Fatalf("generic follower skipped stdout: %v", f)
 	}
 	h2.waitFor("stdout line", func() bool { return h2.retained("g", "plain stdout") })
+	if got := fd2.callsWith("attach-stderr "); len(got) != 0 {
+		t.Fatalf("generic container attached: %v", got)
+	}
 }
 
-// A stdio container is not proxied for a container of another type: only
-// an MCP container whose transport is stdio has the relay.
+// The log driver of a stdio container is none: dockerd writes nothing of
+// its stdout to disk. A generic container keeps the daemon's driver.
+func TestStdioCreateConfigDisablesTheLogDriver(t *testing.T) {
+	cfg := BuildCreateConfig(stdioSpec("a"), "op-wl-a", 0)
+	if cfg.HostConfig.LogConfig == nil || cfg.HostConfig.LogConfig.Type != "none" {
+		t.Fatalf("stdio LogConfig %+v", cfg.HostConfig.LogConfig)
+	}
+	if g := BuildCreateConfig(wspec("g", modeOnDemand), "op-wl-g", 0); g.HostConfig.LogConfig != nil {
+		t.Fatalf("generic LogConfig %+v", g.HostConfig.LogConfig)
+	}
+}
+
+// eventsOf lists the lifecycle events in container id's log ring.
+func (h *harness) eventsOf(id string) []string {
+	hub := h.r.logs
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	var out []string
+	if l := hub.logs[id]; l != nil {
+		for _, e := range l.ring.items() {
+			if e.Event != "" {
+				out = append(out, e.Event)
+			}
+		}
+	}
+	return out
+}
+
+// Stderr keeps flowing across a relay restart (the follower re-attaches to
+// the new process at once), and the restart is marked in the log.
+func TestStdioStderrFollowsRelayRestart(t *testing.T) {
+	fd := newFakeDocker()
+	streams := fd.queueStderr(2)
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(stdioSpec("a")))
+	host := stdioRouter(t, h)
+
+	first := mustRelay(t, host, "/c/a/stdio", nil)
+	h.waitState("a", StateRunning)
+	first.roundTrip(t, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	streams[0].write(t, muxFrame(2, "first process\n"))
+	h.waitFor("first stderr", func() bool { return h.retained("a", "first process") })
+
+	second := mustRelay(t, host, "/c/a/stdio", nil)
+	first.ended(t)
+	second.roundTrip(t, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	streams[1].write(t, muxFrame(2, "second process\n"))
+	h.waitFor("second stderr", func() bool { return h.retained("a", "second process") })
+	if ev := strings.Join(h.eventsOf("a"), ","); ev != "started,stopped,started" {
+		t.Fatalf("events %q, want the relay restart marked as stopped,started", ev)
+	}
+}
+
+// A monitor reading taken while a relay restart holds the process stopped
+// is not an exit (M2), and neither is one dockerd answered during the stop
+// but that reaches the owner after the restart is over (M1).
+func TestRelayRestartIgnoresTheBriefStop(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		name := "reading during the restart"
+		if held {
+			name = "stale reading after the restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			fd := newFakeDocker()
+			h := newHarness(t, fd, nil)
+			h.r.Apply(docOf(stdioSpec("a")))
+			host := stdioRouter(t, h)
+			first := mustRelay(t, host, "/c/a/stdio", nil)
+			st := h.waitState("a", StateRunning)
+			first.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+
+			gate, hold := make(chan struct{}), make(chan struct{})
+			if held {
+				fd.setGates(gate, hold)
+			} else {
+				fd.setGates(gate, nil)
+			}
+			got := make(chan *stdioConn, 1)
+			go func() { got <- mustRelay(t, host, "/c/a/stdio", nil) }()
+			h.waitFor("restart under way", func() bool { return len(fd.callsWith("restart ")) == 1 })
+			h.adv(monitorInterval)
+			if held {
+				h.waitFor("inspect answered during the stop", func() bool { return fd.heldInspects() == 1 })
+			} else {
+				h.settled()
+			}
+			close(gate)
+			var second *stdioConn
+			select {
+			case second = <-got:
+			case <-time.After(5 * time.Second):
+				t.Fatal("relay did not open")
+			}
+			if held {
+				fd.setGates(nil, nil)
+				close(hold) // the "not running" reading arrives now
+			}
+			h.settled()
+			h.settled()
+			if s, _ := h.status("a"); s.State != StateRunning || s.DockerID != st.DockerID {
+				t.Fatalf("the relay restart was taken for an exit: %+v", s)
+			}
+			second.roundTrip(t, `{"jsonrpc":"2.0","id":2}`)
+		})
+	}
+}
+
+// A second relay to a running per-user instance restarts that instance's
+// process (the instance fast path), and only that one.
+func TestSecondRelayToRunningInstanceRestarts(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	def := stdioSpec("m")
+	def.PerUser, def.MaxInstances = true, 5
+	h.r.Apply(docOf(def))
+	host := stdioRouter(t, h)
+	key := ikey(1)
+	env := map[string]string{HeaderInstanceEnv: encodeEnv(t, map[string]string{"OP_USER_ID": "u1"})}
+	first := mustRelay(t, host, "/c/m/u/"+key+"/stdio", env)
+	id := h.runningDockerID(InstanceID("m", key))
+	first.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+
+	// The second request brings no environment: the instance exists.
+	second := mustRelay(t, host, "/c/m/u/"+key+"/stdio", nil)
+	first.ended(t)
+	second.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+	if got := fd.callsWith("restart "); len(got) != 1 || got[0] != "restart "+id {
+		t.Fatalf("restarts %v, want one of %s", got, id)
+	}
+	if got := fd.callsWith("start "); len(got) != 1 {
+		t.Fatalf("starts %v, want the one instance", got)
+	}
+}
+
+// An adopted stdio container may have met an initialize under the previous
+// agent: its first relay restarts it.
+func TestFirstRelayToAdoptedContainerRestarts(t *testing.T) {
+	fd := newFakeDocker()
+	s := stdioSpec("a")
+	fd.seed(&fakeCtr{
+		id: "kept", name: "op-wl-a", image: testImage, network: "op-wl-a", running: true,
+		labels: map[string]string{"op.workload": "1", "op.workload.container": "a", "op.workload.spec": s.SpecHash},
+	})
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(s))
+	h.waitState("a", StateRunning)
+	h.waitFor("stderr follower of the adopted container", func() bool { return len(fd.callsWith("attach-stderr kept")) >= 1 })
+	host := stdioRouter(t, h)
+	c := mustRelay(t, host, "/c/a/stdio", nil)
+	c.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+	if got := fd.callsWith("restart "); len(got) != 1 || got[0] != "restart kept" {
+		t.Fatalf("restarts %v, want one of the adopted container", got)
+	}
+	if got := fd.callsWith("create "); len(got) != 0 {
+		t.Fatalf("the adopted container was replaced: %v", got)
+	}
+}
+
+// A force stop closes a live relay.
+func TestForceStopClosesTheRelay(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	s := stdioSpec("a")
+	h.r.Apply(docOf(s))
+	host := stdioRouter(t, h)
+	c := mustRelay(t, host, "/c/a/stdio", nil)
+	h.waitState("a", StateRunning)
+	c.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+	s.AdminState = adminForceStop
+	h.r.Apply(docOf(s))
+	c.ended(t)
+	h.waitState("a", StateStopped)
+}
+
+// A shared stdio container whose process exits takes the crash path: it
+// backs off, and the next relay starts a new process after the backoff.
+func TestSharedStdioExitBacksOff(t *testing.T) {
+	fd := newFakeDocker()
+	h := newHarness(t, fd, nil)
+	h.r.Apply(docOf(stdioSpec("a")))
+	host := stdioRouter(t, h)
+	c := mustRelay(t, host, "/c/a/stdio", nil)
+	st := h.waitState("a", StateRunning)
+	c.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+
+	fd.exitProcess(st.DockerID, 0)
+	c.ended(t)
+	h.waitState("a", StateBackoff)
+
+	got := make(chan *stdioConn, 1)
+	go func() { got <- mustRelay(t, host, "/c/a/stdio", nil) }()
+	waitWaiters(h, "a", 1)
+	h.adv(backoffBase)
+	var next *stdioConn
+	select {
+	case next = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay after the backoff did not open")
+	}
+	next.roundTrip(t, `{"jsonrpc":"2.0","id":1}`)
+	if s, _ := h.status("a"); s.DockerID == st.DockerID {
+		t.Fatal("the exited process was reused")
+	}
+}
+
+// A connection that cannot be hijacked is refused before anything starts,
+// with a code that names the cause.
+func TestStdioRelayNeedsAHijackableConnection(t *testing.T) {
+	fe := &fakeEnsurer{addr: "127.0.0.1:1", wtype: "mcp", shared: true, transport: TransportStdio}
+	rt := newRouter(fe, func() string { return testToken }, nil)
+	req := httptest.NewRequest(http.MethodGet, "/c/abc/stdio", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "op-mcp-stdio")
+	rec := httptest.NewRecorder() // not a Hijacker
+	rt.ServeHTTP(rec, req)
+	var body map[string]string
+	_ = json.NewDecoder(rec.Body).Decode(&body)
+	if rec.Code != http.StatusHTTPVersionNotSupported || body["code"] != "router.http1_required" {
+		t.Fatalf("status %d body %v", rec.Code, body)
+	}
+	if fe.gotID.Load() != nil {
+		t.Fatal("the container was ensured for a relay that cannot open")
+	}
+}
+
+// /stdio is an ordinary, proxied path for an MCP container whose transport
+// is http: only a stdio MCP container has the relay.
 func TestRouterStdioPathOfHTTPContainerIsAnOrdinaryPath(t *testing.T) {
 	up := newRecordingUpstream(t)
 	fe := &fakeEnsurer{addr: hostOf(up.Server), wtype: "mcp", shared: true, transport: "http"}

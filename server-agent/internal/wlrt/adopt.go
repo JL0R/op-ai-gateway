@@ -128,7 +128,7 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		// already, so the first relay restarts it.
 		c.runningStdio = c.runningHash != c.spec.SpecHash || c.removed || isStdio(c.spec)
 		c.stdioUsed = true
-		r.followLogs(c)
+		r.followLogs(c, nil)
 		r.markRunning(c)
 	}
 	r.adopt = adoptDone

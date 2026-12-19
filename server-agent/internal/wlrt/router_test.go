@@ -43,8 +43,6 @@ type fakeEnsurer struct {
 	transport string // Transport answer
 }
 
-func (f *fakeEnsurer) Transport(string) string { return f.transport }
-
 func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
 	return nil, ErrUnavailable{Reason: ReasonUpstreamUnreachable}
 }
@@ -60,9 +58,9 @@ func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), erro
 	return f.addr, func() { f.released.Add(1) }, nil
 }
 
-func (f *fakeEnsurer) WorkloadType(string) string { return f.wtype }
-
-func (f *fakeEnsurer) PerUser(string) bool { return f.wtype == "mcp" && !f.shared }
+func (f *fakeEnsurer) Route(string) RouteInfo {
+	return RouteInfo{WorkloadType: f.wtype, Transport: f.transport, PerUser: f.wtype == "mcp" && !f.shared}
+}
 
 func (f *fakeEnsurer) EnsureInstance(_ context.Context, id, key string, env map[string]string) (string, func(), error) {
 	f.gotID.Store(id)

@@ -44,6 +44,11 @@ const (
 const (
 	codeUpgradeRequired = "router.upgrade_required"
 	codeStdioOnly       = "router.stdio_only"
+	// codeHTTP1Required: the connection cannot be taken over for the relay
+	// (it is not HTTP/1.1, so there is nothing to upgrade).
+	codeHTTP1Required = "router.http1_required"
+	// codeHijackFailed: taking the connection over failed anyway.
+	codeHijackFailed = "router.hijack_failed"
 )
 
 // stdioRestartGrace is how long a relay restart waits for the old process
@@ -52,17 +57,6 @@ const (
 var stdioRestartGrace = 2 * time.Second
 
 func isStdio(s ContainerSpec) bool { return s.Transport == TransportStdio }
-
-// Transport is the transport of container id ("" for an unknown id).
-func (r *Runtime) Transport(id string) string {
-	t := ""
-	r.call(func() {
-		if c := r.ctrs[id]; c != nil && !c.removed && c.parent == "" {
-			t = c.spec.Transport
-		}
-	})
-	return t
-}
 
 // stdioRefusal is the router's code for a request to a stdio container that
 // is not a relay request: "" for GET /stdio with the op-mcp-stdio upgrade.
@@ -75,6 +69,21 @@ func stdioRefusal(req *http.Request, path string) string {
 		return codeUpgradeRequired
 	}
 	return ""
+}
+
+// canHijack reports whether the connection behind w can be taken over (an
+// HTTP/1.x connection; an HTTP/2 stream cannot), looking through wrappers.
+func canHijack(w http.ResponseWriter) bool {
+	for {
+		if _, ok := w.(http.Hijacker); ok {
+			return true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
 }
 
 // stdioRelay is one relay between a gateway connection and an attached
@@ -179,6 +188,7 @@ func (r *Runtime) OpenStdio(ctx context.Context, target string) (*stdioRelay, er
 		x.relay, x.stdioUsed = rel, true
 		if restart {
 			x.stdioRestarting++
+			x.relayEpoch++
 		}
 	})
 	if c == nil {
@@ -193,11 +203,17 @@ func (r *Runtime) OpenStdio(ctx context.Context, target string) (*stdioRelay, er
 		// Not cut short by the caller leaving: a half-done restart would
 		// read as an exit.
 		err := d.Restart(context.WithoutCancel(ctx), dockerID, stdioRestartGrace)
-		r.call(func() { c.stdioRestarting-- })
+		r.call(func() {
+			c.stdioRestarting--
+			c.relayEpoch++
+		})
 		if err != nil {
 			rel.end(true) // the container may be gone: look at it
 			return nil, relayErr(ctx, err)
 		}
+		// Mark where one process ends and the next begins in the log.
+		r.logs.event(target, eventStopped, nil)
+		r.logs.event(target, eventStarted, nil)
 	}
 	st, err := d.Attach(ctx, dockerID)
 	if err != nil {
@@ -254,7 +270,7 @@ func (rt *router) serveStdio(w http.ResponseWriter, req *http.Request, target st
 	conn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		rel.end(false)
-		writeCode(w, http.StatusBadRequest, codeUpgradeRequired, "")
+		writeCode(w, http.StatusInternalServerError, codeHijackFailed, "")
 		return
 	}
 	if rt.track != nil {

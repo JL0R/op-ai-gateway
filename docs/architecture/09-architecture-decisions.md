@@ -18005,26 +18005,35 @@ per-user instance, data derived from the user's credentials.
   the process's stdin and stdout, newline-delimited JSON-RPC by the endpoints' convention. The agent parses
   nothing and uses no MCP library; the gateway runs one SDK client session per instance over a custom transport
   on the relay. Without the upgrade the router answers `400 router.upgrade_required`, any other path of a stdio
-  container `400 router.stdio_only`, both before starting anything.
+  container `400 router.stdio_only`, a connection it cannot take over `505 router.http1_required`, all before
+  starting or restarting anything.
 - **Docker attach.** The container is created with `OpenStdin`, `AttachStdin`, `AttachStdout`, `StdinOnce` false,
-  no TTY and no published port. The agent attaches with a hijacked `POST /containers/{id}/attach` for stdin and
+  no TTY, no published port and the log driver `none`. The agent attaches with a hijacked `POST /containers/{id}/attach` for stdin and
   stdout only (`stderr=0`) and demultiplexes with the log follower's frame parser.
 - **One relay per instance.** A new relay closes the old one and, when the process was attached before (an
   earlier relay, or an adopted container), restarts the container (2 s grace) before attaching, so a fresh
   `initialize` always meets a fresh process. The relay pins the container for its lifetime. A process whose
-  stdout ends is inspected at once, so an exit ends its instance and the next request starts a new one.
-- **Stdout never reaches the log hub.** The log follower of a stdio container requests `stdout=0` and drops any
-  stdout frame that still arrives; stderr is logged and masked as before.
+  stdout ends is inspected at once, so an exit ends its instance and the next request starts a new one. A relay
+  restart is not an exit: the monitor ignores readings taken while it holds the process stopped (a restart epoch
+  drops late ones), and the log marks it with `stopped` and `started`.
+- **Stdout reaches neither the log hub nor the disk.** Any log driver would have dockerd copy the process's
+  stdout (tool results, output derived from per-user credentials) to the host's disk for the container's life,
+  whatever the agent's follower asks for, so the driver is `none`. Stderr comes from a separate stderr-only
+  attach (made before the start, renewed at once whenever the process stops, so a restarted process is
+  followed from its start) and is logged and masked as before; a stdout frame that still arrives is dropped.
 
 **Consequence:** Any stdio MCP image works behind the gateway without a wrapper, and the agent stays
 protocol-agnostic: a new MCP revision needs no agent change. The price is a process restart on every relay
-reopen (after a relay break or a gateway restart), output the process writes before an attach is lost (stdio
-servers speak only when spoken to), and the operator sees no stdout in a stdio container's log.
+reopen (after a relay break or a gateway restart, usually the full 2 s grace, since stdio images rarely handle
+`SIGTERM`), stdout the process writes before a relay attaches is lost (stdio servers speak only when spoken to),
+stderr written while no agent was attached (an agent restart) is lost, and neither the operator nor `docker logs`
+sees a stdio container's stdout.
 
 **Rejected:** an MCP server in the agent fronting the process (the SDK's server transport cannot serve both
 protocol eras on one connection, and the process accepts one `initialize`), several concurrent relays per
 process (two `initialize`s would meet one process, and replies could not be routed without parsing ids),
 re-attaching a new relay to the running process without a restart (it would meet a process already
-initialized by a session that is gone), and following stdout in the log with masking (masking covers only
-known secret values, not tool results).
+initialized by a session that is gone), following stdout in the log with masking (masking covers only
+known secret values, not tool results), and keeping the default log driver with `GET /logs?stdout=0` (the
+daemon's driver still writes stdout to disk, unrotated with `json-file`).
 → [Workload Containers §4.6](cross-cutting/workload-containers.md#46-stdio-mcp-containers-the-relay).

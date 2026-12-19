@@ -87,9 +87,13 @@ type ctr struct {
 	// The stdio relay (stdio_relay.go): the open relay, whether the current
 	// process has been attached before (the next relay restarts it), and
 	// relay restarts in flight (an exit seen meanwhile is the restart's).
+	// relayEpoch moves when a relay restart begins and when it ends: an
+	// inspect issued in another epoch may have seen the restart's stop, so
+	// its reading is dropped.
 	relay           *stdioRelay
 	stdioUsed       bool
 	stdioRestarting int
+	relayEpoch      uint64
 
 	pins     int
 	lastUsed time.Time
@@ -335,7 +339,7 @@ func (r *Runtime) beginStart(c *ctr) {
 		})
 	}
 	r.goDocker(func(ctx context.Context) func() {
-		res := startPipeline(ctx, d, startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, cfg: cfg, progress: progress})
+		res := startPipeline(ctx, d, startJob{id: id, network: network, image: spec.Image, auth: spec.RegistryAuth, cfg: cfg, stdio: isStdio(spec), progress: progress})
 		return func() { r.startDone(c, gen, res) }
 	})
 }
@@ -344,6 +348,17 @@ type startResult struct {
 	dockerID string
 	info     docker.ContainerInfo
 	err      error
+	// stderr is a stdio container's stderr attach, made before the start
+	// so the log misses nothing of the process (nil when none).
+	stderr io.ReadCloser
+}
+
+// closeStderr releases an attach the result will not hand on.
+func (res *startResult) closeStderr() {
+	if res.stderr != nil {
+		_ = res.stderr.Close()
+		res.stderr = nil
+	}
 }
 
 // startJob is what startPipeline needs, captured on the owner: the
@@ -353,6 +368,7 @@ type startJob struct {
 	id, network string
 	image, auth string
 	cfg         docker.CreateConfig
+	stdio       bool
 	progress    func(pulling bool)
 }
 
@@ -379,14 +395,26 @@ func startPipeline(ctx context.Context, d dockerAPI, job startJob) startResult {
 	if err != nil {
 		return startResult{err: err}
 	}
+	res := startResult{dockerID: dockerID}
+	if job.stdio {
+		// Best effort: without it the follower attaches after the start.
+		if rc, aerr := d.AttachStderr(ctx, dockerID); aerr == nil {
+			res.stderr = rc
+		}
+	}
 	if err := d.Start(ctx, dockerID); err != nil {
-		return startResult{dockerID: dockerID, err: err}
+		res.closeStderr()
+		res.err = err
+		return res
 	}
 	info, err := d.Inspect(ctx, dockerID)
 	if err != nil {
-		return startResult{dockerID: dockerID, err: err}
+		res.closeStderr()
+		res.err = err
+		return res
 	}
-	return startResult{dockerID: dockerID, info: info}
+	res.info = info
+	return res
 }
 
 // sweep removes every container labelled with this id and the id's network;
@@ -416,10 +444,12 @@ func reasonOf(err error) string {
 
 func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	if c.gen != gen {
+		res.closeStderr()
 		return
 	}
 	c.busy = false
 	if res.err != nil {
+		res.closeStderr()
 		reason := reasonOf(res.err)
 		c.dockerID, c.leftover = res.dockerID, true
 		r.failWaiters(c, startErr(reason))
@@ -428,7 +458,7 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 	}
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
 	c.attemptStarted, c.stdioUsed = true, false
-	r.followLogs(c)
+	r.followLogs(c, res.stderr)
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)
 		return
@@ -635,19 +665,19 @@ func (r *Runtime) inspect(c *ctr) {
 		return
 	}
 	c.inspectBusy = true
-	gen, d, dockerID := c.gen, r.o.Docker, c.dockerID
+	gen, epoch, d, dockerID := c.gen, c.relayEpoch, r.o.Docker, c.dockerID
 	r.goDocker(func(ctx context.Context) func() {
 		info, err := d.Inspect(ctx, dockerID)
-		return func() { r.inspected(c, gen, info, err) }
+		return func() { r.inspected(c, gen, epoch, info, err) }
 	})
 }
 
-func (r *Runtime) inspected(c *ctr, gen uint64, info docker.ContainerInfo, err error) {
+func (r *Runtime) inspected(c *ctr, gen, epoch uint64, info docker.ContainerInfo, err error) {
 	if c.gen != gen {
 		return
 	}
 	c.inspectBusy = false
-	if c.busy || c.stdioRestarting > 0 || (c.state != StateRunning && c.state != StateStarting) {
+	if c.busy || c.stdioRestarting > 0 || epoch != c.relayEpoch || (c.state != StateRunning && c.state != StateStarting) {
 		return // (a relay restart briefly stops the process: not an exit)
 	}
 	if err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {

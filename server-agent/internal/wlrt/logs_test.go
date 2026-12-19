@@ -522,7 +522,7 @@ func TestLogFollowerWithoutMaskFailsClosed(t *testing.T) {
 	hub.configure("x", map[string]string{"TOKEN": "s3cr3t-value"}, "") // re-added within the grace
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	hub.follow(ctx, fd, "x", "d1", time.Now, sm, true)
+	hub.follow(ctx, logSource{d: fd, id: "x", dockerID: "d1", now: time.Now, stdout: true}, sm)
 	hub.setWatch([]string{"x"}, map[string]uint64{"x": 1})
 	for _, b := range hub.drain() {
 		if len(b.Entries) != 0 {

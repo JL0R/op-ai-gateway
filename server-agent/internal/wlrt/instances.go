@@ -72,26 +72,24 @@ func ValidInstanceEnvValue(value string) bool {
 // InstanceID is the id of the instance key of container id.
 func InstanceID(id, key string) string { return id + "-u-" + key }
 
-// PerUser reports whether container id is a per_user definition.
-func (r *Runtime) PerUser(id string) bool {
-	v := false
-	r.call(func() {
-		if c := r.ctrs[id]; c != nil && !c.removed && c.parent == "" {
-			v = c.spec.PerUser
-		}
-	})
-	return v
+// RouteInfo is what the router needs to know about a document container
+// to route a request to it: its workload_type, its transport and whether it
+// is a per_user definition. The zero value is an unknown id.
+type RouteInfo struct {
+	WorkloadType string
+	Transport    string
+	PerUser      bool
 }
 
-// WorkloadType is the workload_type of container id ("" for an unknown id).
-func (r *Runtime) WorkloadType(id string) string {
-	t := ""
+// Route is container id's RouteInfo, read in one owner round trip.
+func (r *Runtime) Route(id string) RouteInfo {
+	var info RouteInfo
 	r.call(func() {
 		if c := r.ctrs[id]; c != nil && !c.removed && c.parent == "" {
-			t = c.spec.WorkloadType
+			info = RouteInfo{WorkloadType: c.spec.WorkloadType, Transport: c.spec.Transport, PerUser: c.spec.PerUser}
 		}
 	})
-	return t
+	return info
 }
 
 // EnsureInstance is Ensure for the per-user instance key of container id. env

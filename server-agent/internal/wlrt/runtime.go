@@ -118,6 +118,7 @@ type dockerAPI interface {
 	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
 	Logs(ctx context.Context, id string, since time.Time, stdout bool) (io.ReadCloser, error)
 	Attach(ctx context.Context, id string) (*docker.AttachedStream, error)
+	AttachStderr(ctx context.Context, id string) (io.ReadCloser, error)
 	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (docker.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error

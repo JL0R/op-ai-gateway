@@ -99,7 +99,7 @@ func TestEnsureInstanceNeedsEnvThenCreates(t *testing.T) {
 	if _, _, err := h.r.Ensure(context.Background(), "m"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Ensure on a per_user definition = %v, want ErrNotFound", err)
 	}
-	if h.r.WorkloadType("m") != "mcp" || h.r.WorkloadType("nope") != "" {
+	if h.r.Route("m").WorkloadType != "mcp" || h.r.Route("nope") != (RouteInfo{}) {
 		t.Error("WorkloadType")
 	}
 }

@@ -23,9 +23,7 @@ type ensurer interface {
 	Ensure(ctx context.Context, id string) (string, func(), error)
 	Open(id string) func()
 	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
-	WorkloadType(id string) string
-	PerUser(id string) bool
-	Transport(id string) string
+	Route(id string) RouteInfo
 	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 }
 
@@ -161,6 +159,10 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			writeCode(w, http.StatusBadRequest, code, "")
 			return
 		}
+		if !canHijack(w) {
+			writeCode(w, http.StatusHTTPVersionNotSupported, codeHTTP1Required, "")
+			return
+		}
 	}
 	var addr string
 	var release func()
@@ -220,9 +222,10 @@ func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, boo
 	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
 	// with escapes simply is not found.
 	rq := routed{id: id, target: id, rest: rest, path: path}
-	rq.mcp = rt.rt.WorkloadType(id) == WorkloadTypeMCP
-	rq.stdio = rq.mcp && rt.rt.Transport(id) == TransportStdio
-	if key, instRest, isInst := splitInstance(rest); isInst && rq.mcp && rt.rt.PerUser(id) {
+	info := rt.rt.Route(id)
+	rq.mcp = info.WorkloadType == WorkloadTypeMCP
+	rq.stdio = rq.mcp && info.Transport == TransportStdio
+	if key, instRest, isInst := splitInstance(rest); isInst && rq.mcp && info.PerUser {
 		if !ValidInstanceKey(key) {
 			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 			return routed{}, false
