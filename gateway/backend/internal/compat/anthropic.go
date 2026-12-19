@@ -174,11 +174,16 @@ func parseAnthropicMessagesReplay(raw []byte, readEffort bool, replay map[string
 	if effort != "" {
 		req.ReasoningEffortSource = inference.ReasoningEffortSourceAnthropic
 	}
+	var droppedHosted []string
 	for _, tool := range input.Tools {
 		// Anthropic's hosted web search is a server tool the client's provider
 		// runs, not a function: it is never forwarded as one (the gateway runs it
 		// itself when the token asks, see AnthropicHostedWebSearch).
-		if strings.TrimSpace(tool.Name) == "" || tool.Type == anthropicHostedSearchType {
+		if tool.Type == anthropicHostedSearchType {
+			droppedHosted = append(droppedHosted, tool.Name)
+			continue
+		}
+		if strings.TrimSpace(tool.Name) == "" {
 			continue
 		}
 		req.Tools = append(req.Tools, inference.Tool{
@@ -188,6 +193,12 @@ func parseAnthropicMessagesReplay(raw []byte, readEffort bool, replay map[string
 		})
 	}
 	req.ToolChoice = anthropicToolChoiceToChat(input.ToolChoice)
+	// A forced choice of the dropped hosted tool names no function the model
+	// has: it is left out, so the model chooses freely.
+	if tc := input.ToolChoice; tc != nil && strings.EqualFold(strings.TrimSpace(tc.Type), "tool") && slices.Contains(droppedHosted, tc.Name) &&
+		!slices.ContainsFunc(req.Tools, func(t inference.Tool) bool { return t.Name == tc.Name }) {
+		req.ToolChoice = nil
+	}
 	if vErr := req.Validate(); vErr != nil {
 		return inference.Request{}, vErr
 	}

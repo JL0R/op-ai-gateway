@@ -96,15 +96,15 @@ func (k *responsesStreamSink) searchDone(out hostedOutcome) {
 // in order, ahead of the final round's output. The body's top-level
 // output_text stays the final round's text.
 type responsesBufferedSink struct {
-	reqID string
-	hs    *hostedSearch
-	n     int
-	items []any
+	reqID    string
+	hs       *hostedSearch
+	n        int
+	itemList []any
 }
 
 func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 	if resp.Reasoning != "" {
-		k.items = append(k.items, compat.OpenAIResponsesReasoning{
+		k.itemList = append(k.itemList, compat.OpenAIResponsesReasoning{
 			Type:    "reasoning",
 			ID:      "rs_" + k.reqID + "_" + strconv.Itoa(k.hs.rounds),
 			Summary: []any{},
@@ -114,7 +114,7 @@ func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 	if resp.Text == "" {
 		return
 	}
-	k.items = append(k.items, compat.OpenAIResponsesMessage{
+	k.itemList = append(k.itemList, compat.OpenAIResponsesMessage{
 		Type:    "message",
 		ID:      "msg_" + k.reqID + "_" + strconv.Itoa(k.hs.rounds),
 		Status:  "completed",
@@ -125,12 +125,14 @@ func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 
 func (k *responsesBufferedSink) searchStarted(hostedOutcome) {}
 
+func (k *responsesBufferedSink) items() []any { return k.itemList }
+
 // answerText is a no-op: the buffered answer renders the loop's final text.
 func (k *responsesBufferedSink) answerText(string) {}
 
 func (k *responsesBufferedSink) searchDone(out hostedOutcome) {
 	k.n++
-	k.items = append(k.items, webSearchCallItem(hostedItemID(k.reqID, k.n), "completed", out))
+	k.itemList = append(k.itemList, webSearchCallItem(hostedItemID(k.reqID, k.n), "completed", out))
 }
 
 // responsesBody puts the hosted search's items ahead of a non-streaming

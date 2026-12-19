@@ -95,6 +95,26 @@ func TestSealedResultsBoundToPrincipal(t *testing.T) {
 		}
 	}
 
+	// A forged plain envelope (version 0, readable payload of the caller's own
+	// principal) is refused while a cipher is configured, and honoured only when
+	// the sealer itself seals plain.
+	forged, _ := json.Marshal(sealedResult{Principal: a.Key(), Hit: hit})
+	plainEnv := reenc(map[string]any{"v": 0, "s": base64.StdEncoding.EncodeToString(forged)})
+	if got, ok := srv.openSearchResult(a, plainEnv); ok || got != (websearch.Hit{}) {
+		t.Fatalf("forged plain envelope opened with a cipher: %+v, %v", got, ok)
+	}
+	plain := &Server{mcpSealer: plainSealer{}}
+	penc, err := plain.sealSearchResult(a, hit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := plain.openSearchResult(a, penc); !ok || got != hit {
+		t.Fatalf("plain mode round trip = %+v, %v", got, ok)
+	}
+	if _, ok := plain.openSearchResult(b, penc); ok {
+		t.Fatal("plain mode opened for another principal")
+	}
+
 	// Without a sealer nothing seals and nothing opens.
 	bare := &Server{}
 	if _, err := bare.sealSearchResult(a, hit); err == nil {
@@ -104,3 +124,9 @@ func TestSealedResultsBoundToPrincipal(t *testing.T) {
 		t.Fatal("opened without a sealer")
 	}
 }
+
+// plainSealer is the portal without a cipher: key version 0, bytes as they are.
+type plainSealer struct{}
+
+func (plainSealer) SealMcpBlob(raw []byte) (int, []byte)             { return 0, raw }
+func (plainSealer) OpenMcpBlob(_ int, sealed []byte) ([]byte, error) { return sealed, nil }

@@ -14,7 +14,6 @@ import (
 	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/provider"
 	"strconv"
-	"strings"
 )
 
 // What Claude Code sees of a hosted web search (spec §15.4): every executed
@@ -44,6 +43,15 @@ func (s *Server) messagesHostedRequest(token auth.Token, raw []byte) *hostedRequ
 	if len(replays) == 0 {
 		return hr
 	}
+	// Unsealing waits until the search is known to run on the resolved target.
+	hr.lazyNotes = func() []inference.Message { return s.replayedMessages(token, raw, replays) }
+	return hr
+}
+
+// replayedMessages is the request's messages with its earlier searches as a
+// web_search call and its result, the results unsealed for the token's
+// principal (nil when the history does not parse).
+func (s *Server) replayedMessages(token auth.Token, raw []byte, replays []compat.ReplayedSearch) []inference.Message {
 	p := mcpgw.Principal{Token: token}
 	texts := make(map[string]string, len(replays))
 	for _, rs := range replays {
@@ -58,10 +66,11 @@ func (s *Server) messagesHostedRequest(token auth.Token, raw []byte) *hostedRequ
 			texts[rs.ToolUseID] = websearch.FormatHits(hits)
 		}
 	}
-	if req, err := compat.ParseAnthropicMessagesReplaying(raw, texts); err == nil {
-		hr.notes = req.Messages
+	req, err := compat.ParseAnthropicMessagesReplaying(raw, texts)
+	if err != nil {
+		return nil
 	}
-	return hr
+	return req.Messages
 }
 
 // searchResultBlocks is the server_tool_use block and the web_search_tool_result
@@ -100,23 +109,25 @@ func hostedSearchBlockID(reqID string, n int) string {
 // the thinking and text of a round that went on to search and the search
 // blocks, in order, ahead of the final round's own content.
 type messagesBufferedSink struct {
-	s     *Server
-	reqID string
-	hs    *hostedSearch
-	n     int
-	items []any
+	s        *Server
+	reqID    string
+	hs       *hostedSearch
+	n        int
+	itemList []any
 	// started is the id of the block searchStarted opened.
 	started string
 }
 
 func (k *messagesBufferedSink) roundEnd(resp provider.Response) {
 	if resp.Reasoning != "" {
-		k.items = append(k.items, compat.AnthropicThinkingBlock{Type: "thinking", Thinking: resp.Reasoning})
+		k.itemList = append(k.itemList, compat.AnthropicThinkingBlock{Type: "thinking", Thinking: resp.Reasoning})
 	}
 	if resp.Text != "" {
-		k.items = append(k.items, compat.AnthropicTextBlock{Type: "text", Text: resp.Text})
+		k.itemList = append(k.itemList, compat.AnthropicTextBlock{Type: "text", Text: resp.Text})
 	}
 }
+
+func (k *messagesBufferedSink) items() []any { return k.itemList }
 
 func (k *messagesBufferedSink) searchStarted(hostedOutcome) {
 	k.n++
@@ -125,7 +136,7 @@ func (k *messagesBufferedSink) searchStarted(hostedOutcome) {
 
 func (k *messagesBufferedSink) searchDone(out hostedOutcome) {
 	use, result := k.s.searchResultBlocks(k.hs.principal, k.started, out)
-	k.items = append(k.items, use, result)
+	k.itemList = append(k.itemList, use, result)
 }
 
 // answerText is a no-op: the buffered answer renders the loop's final text.
@@ -145,108 +156,6 @@ func (hr *hostedRequest) messagesBody(body compat.AnthropicMessageResponseBody) 
 	return body
 }
 
-// anthropicStreamBlocks assigns the content block indexes of an Anthropic
-// Messages stream, contiguous in emission order, and opens the thinking and
-// text blocks lazily so a turn omits the blocks it does not produce. Anthropic
-// streams one block at a time, so a thinking block is fully stopped before the
-// text block starts. A hosted search streams several rounds into one message:
-// endRound closes the open blocks and the next round opens fresh ones.
-type anthropicStreamBlocks struct {
-	emit func(eventType string, payload map[string]any) error
-	next int
-
-	thinkingOpened, thinkingClosed bool
-	thinkingIdx                    int
-	textOpened                     bool
-	textIdx                        int
-
-	// roundText and roundReasoning are what the current round streamed, for the
-	// hosted loop.
-	roundText, roundReasoning strings.Builder
-}
-
-func (b *anthropicStreamBlocks) openThinking() {
-	if b.thinkingOpened {
-		return
-	}
-	b.thinkingOpened = true
-	b.thinkingIdx = b.next
-	b.next++
-	_ = b.emit("content_block_start", map[string]any{"index": b.thinkingIdx, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
-}
-
-func (b *anthropicStreamBlocks) closeThinking() {
-	if !b.thinkingOpened || b.thinkingClosed {
-		return
-	}
-	b.thinkingClosed = true
-	// Anthropic thinking blocks carry a signature; on the translate path we mint
-	// none, so emit an empty signature_delta before the stop (mirroring llama.cpp).
-	_ = b.emit("content_block_delta", map[string]any{"index": b.thinkingIdx, "delta": map[string]any{"type": "signature_delta", "signature": ""}})
-	_ = b.emit("content_block_stop", map[string]any{"index": b.thinkingIdx})
-}
-
-func (b *anthropicStreamBlocks) openText() {
-	if b.textOpened {
-		return
-	}
-	b.closeThinking() // a thinking block must be fully closed before the text block starts
-	b.textOpened = true
-	b.textIdx = b.next
-	b.next++
-	_ = b.emit("content_block_start", map[string]any{"index": b.textIdx, "content_block": map[string]any{"type": "text", "text": ""}})
-}
-
-func (b *anthropicStreamBlocks) closeText() {
-	_ = b.emit("content_block_stop", map[string]any{"index": b.textIdx})
-}
-
-// endRound closes the round's open blocks and readies the next round's.
-func (b *anthropicStreamBlocks) endRound() {
-	b.closeThinking()
-	if b.textOpened {
-		b.closeText()
-	}
-	b.thinkingOpened, b.thinkingClosed, b.textOpened = false, false, false
-}
-
-// handler is the stream handler of one round: reasoning and text stream live
-// (reasoning first, as a thinking block, so Claude Code records the
-// chain-of-thought and replays it next turn), tool calls are buffered into
-// calls, and the completed event fills usage and finish.
-func (b *anthropicStreamBlocks) handler(calls *[]inference.ToolCall, usage *inference.Usage, finish *string) func(inference.StreamEvent) error {
-	return func(ev inference.StreamEvent) error {
-		switch ev.Type {
-		case inference.StreamEventTextDelta:
-			if ev.Reasoning != "" {
-				b.roundReasoning.WriteString(ev.Reasoning)
-				b.openThinking() // ensure the thinking block exists before its first delta
-				if err := b.emit("content_block_delta", map[string]any{"index": b.thinkingIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": ev.Reasoning}}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				b.roundText.WriteString(ev.Text)
-				b.openText() // ensure the text block exists (closing any thinking block first)
-				if err := b.emit("content_block_delta", map[string]any{"index": b.textIdx, "delta": map[string]any{"type": "text_delta", "text": ev.Text}}); err != nil {
-					return err
-				}
-			}
-		case inference.StreamEventToolCall:
-			// Buffered; emitted as tool_use blocks after the text block closes.
-			if ev.ToolCall != nil {
-				*calls = append(*calls, *ev.ToolCall)
-			}
-		case inference.StreamEventCompleted:
-			if ev.Usage != nil {
-				*usage = *ev.Usage
-			}
-			*finish = ev.FinishReason
-		}
-		return nil
-	}
-}
-
 // streamHostedMessages runs the hosted search loop of a streaming Messages
 // request: each round streams through blocks (text live, tool calls
 // buffered), each executed search becomes a server_tool_use block and a
@@ -258,6 +167,7 @@ func (s *Server) streamHostedMessages(ss *streamSession, blocks *anthropicStream
 		var calls []inference.ToolCall
 		var u inference.Usage
 		var finish string
+		blocks.collect = true
 		blocks.roundText.Reset()
 		blocks.roundReasoning.Reset()
 		_, err := ss.streamRound(*rq, blocks.handler(&calls, &u, &finish))

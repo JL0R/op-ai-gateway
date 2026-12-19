@@ -389,8 +389,11 @@ single check (`ErrMcpServerNotFound` for unknown, disabled and ungranted alike).
 For Claude Code the hosted search results reach the client only as per-result `encrypted_content`, sealed with the chat
 blob key and bound to the principal (user or service key): the gateway returns a result from a replayed history only to
 the principal it was sealed for; another principal's, a tampered or a malformed value is an empty result, never an error
-([MCP Gateway §12](mcp-gateway.md#12-hosted-web-search-claude-code-messages)). Without a configured cipher the portal
-seals with key version 0 (plain), so the binding is then not tamper-proof; that is the same fallback as chat blobs.
+([MCP Gateway §12](mcp-gateway.md#12-hosted-web-search-claude-code-messages)). The envelope's key version is the client's, so it is not trusted:
+with a cipher configured every value must open with the cipher, and a plain (version 0) envelope is refused, so a client
+cannot forge a result. Only when the portal has no cipher (it then seals with key version 0, the same fallback as chat
+blobs) are plain envelopes accepted; the principal binding then holds against reuse by another principal but a client can
+forge results for itself, which grants it nothing it could not write into its own prompt.
 
 ## 5. Run-as token (`X-OP-Run-As-Token`)
 

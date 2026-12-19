@@ -323,12 +323,17 @@ func TestMessagesReplayUnsealsEarlierSearches(t *testing.T) {
 	// Foreign, tampered and malformed results are an empty result, never an error.
 	e.stub.reset()
 	e.postMessages(t, hostedSecret, body(use("srvtoolu_2", "x"), result("srvtoolu_2", seal(other, h1), "bogus", "")), nil)
+	foundCall := false
 	for i, m := range e.stub.requests()[0].Messages {
 		if len(m.ToolCalls) == 1 {
+			foundCall = true
 			if r := e.stub.requests()[0].Messages[i+1]; r.Role != inference.RoleTool || r.ToolCallID != "srvtoolu_2" || strings.TrimSpace(r.Content[0].Text) != "" {
 				t.Fatalf("result %+v; want empty", r)
 			}
 		}
+	}
+	if !foundCall {
+		t.Fatal("the replayed call is missing from the model's messages")
 	}
 	// A search whose result block is missing still gets an answer.
 	e.stub.reset()
@@ -371,5 +376,66 @@ func TestMessagesHostedNativeVendorUntouched(t *testing.T) {
 	spec := compat.AnthropicHostedWebSearch([]byte(messagesBody(false, "3")))
 	if _, ok := e.srv.hostedSearchFor(context.Background(), hostedToken(), routing.Target{Provider: routing.ProviderVendorAnthropic}, inference.APIFlavorAnthropicMessages, spec); ok {
 		t.Fatal("active on the Anthropic vendor")
+	}
+}
+
+// countingSealer counts the opens, to see when replayed results are unsealed.
+type countingSealer struct {
+	cipherSealer
+	opens *int
+}
+
+func (c countingSealer) OpenMcpBlob(v int, b []byte) ([]byte, error) {
+	*c.opens++
+	return c.cipherSealer.OpenMcpBlob(v, b)
+}
+
+func TestMessagesReplayUnsealsOnlyWhenActive(t *testing.T) {
+	e := newHostedEnv(t, &hostedStub{script: scripted()}, nil)
+	n := 0
+	cs := countingSealer{newCipherSealer(t), &n}
+	owner := mcpgw.Principal{Token: auth.Token{ID: "tok_hosted", UserID: "usr_dev"}}
+	e.srv.mcpSealer = cs
+	enc, _ := e.srv.sealSearchResult(owner, websearch.Hit{URL: "https://a.com", Title: "t"})
+	body := `{"model":"qwen-coder","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"a"},{"role":"assistant","content":[{"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"q"}},{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"encrypted_content":"` + enc + `"}]}]},{"role":"user","content":"b"}]}`
+	post := func(secret string) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		rec := httptest.NewRecorder()
+		e.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	// Setting off, then a request on the Anthropic vendor path is not tested here:
+	// the off case never opens anything.
+	post(plainSecret)
+	if n != 0 {
+		t.Fatalf("%d opens with the setting off; want 0", n)
+	}
+	post(hostedSecret)
+	if n == 0 {
+		t.Fatal("an active search did not unseal the history")
+	}
+}
+
+func TestAnthropicForcedHostedToolChoiceDropped(t *testing.T) {
+	forced := `{"model":"qwen-coder","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"shell","description":"run","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"web_search"},"messages":[{"role":"user","content":"x"}]}`
+	req, err := compat.ParseAnthropicMessages([]byte(forced))
+	if err != nil || req.ToolChoice != nil {
+		t.Fatalf("tool_choice %v, %v; want it dropped with the hosted tool", req.ToolChoice, err)
+	}
+	// A forced client tool stays.
+	keep := strings.Replace(forced, `"name":"web_search"},"messages"`, `"name":"shell"},"messages"`, 1)
+	if req, _ = compat.ParseAnthropicMessages([]byte(keep)); req.ToolChoice == nil {
+		t.Fatal("a forced client tool was dropped")
+	}
+	// End to end, setting off and on: no upstream forced choice of web_search.
+	for _, secret := range []string{plainSecret, hostedSecret} {
+		e := newHostedEnv(t, &hostedStub{script: scripted()}, nil)
+		e.postMessages(t, secret, forced, nil)
+		if tc := e.stub.requests()[0].ToolChoice; tc != nil {
+			t.Fatalf("upstream tool_choice %v; want none", tc)
+		}
 	}
 }

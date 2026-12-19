@@ -571,9 +571,16 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
 - **Sealed results.** `encrypted_content` is per result: base64url of `{"v": key version, "s": base64(sealed)}`, where
   the sealed bytes are the JSON of the principal key and the hit, sealed like chat blobs (`SealMcpBlob`). The result
   snippets reach the client only inside it. `openSearchResult` returns the hit only for the same principal; another
-  principal's value, a tampered or key-stripped seal and a malformed envelope yield nothing, never an error.
+  principal's value, a tampered seal, a malformed envelope and, while a cipher is configured, a forged plain (version 0)
+  envelope yield nothing, never an error.
 - **Earlier searches.** Claude Code sends earlier `server_tool_use` and `web_search_tool_result` blocks back. While the
-  loop is active they are unsealed for the token's principal (`compat.AnthropicReplayedSearches`,
+  loop is active (decided on the resolved target, which is also when unsealing happens) they are unsealed for the token's principal (`compat.AnthropicReplayedSearches`,
   `ParseAnthropicMessagesReplaying`) and the local model sees an assistant `web_search` call and its result (the
   formatted hits; empty when nothing opens). A call without a result block still gets an empty result. With the loop
   inactive the blocks are dropped as before.
+- **Forced tool choice.** A `tool_choice` that forces the dropped hosted tool is left out, so the model chooses freely
+  (also after the injected tool is withdrawn at the cap).
+- **Known gap.** On an Anthropic vendor target served in translate mode nobody runs the search: the neutral tool model
+  has no server-tool form, so `web_search_20250305` cannot be carried to the vendor, and the gateway does not run it
+  because the vendor is the native class. This was already broken before (a schema-less function); native passthrough
+  is the working path for that target and is Task 15.

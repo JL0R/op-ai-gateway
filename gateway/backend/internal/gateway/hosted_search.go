@@ -123,9 +123,13 @@ type hostedRequest struct {
 	flavor string
 	// notes is the request's messages with replayed web_search_call items as
 	// notes, from the handler's one parse (nil when there are none).
-	notes  []inference.Message
-	search *hostedSearch
-	items  []any
+	notes []inference.Message
+	// lazyNotes, when set, builds notes once the search is known to run (the
+	// Messages replay unseals results only then); lazyDone marks it built.
+	lazyNotes func() []inference.Message
+	lazyDone  bool
+	search    *hostedSearch
+	items     []any
 }
 
 type hostedRequestKey struct{}
@@ -274,6 +278,9 @@ func (s *Server) activateHostedSearch(r *http.Request, token auth.Token, target 
 	if !ok {
 		return nil
 	}
+	if hr.lazyNotes != nil && !hr.lazyDone {
+		hr.notes, hr.lazyDone = hr.lazyNotes(), true
+	}
 	if hr.notes != nil {
 		req.Messages = hr.notes
 	}
@@ -319,6 +326,14 @@ func (h *hostedSearch) injectTools(ctx context.Context, req *inference.Request) 
 // notes the round it happened in, from which the post-withdrawal rounds count.
 func (h *hostedSearch) withdrawTools(req *inference.Request) {
 	req.Tools = slices.DeleteFunc(slices.Clone(req.Tools), func(t inference.Tool) bool { return h.injected[t.Name] })
+	// A forced choice of a withdrawn tool names nothing the model has.
+	if m, ok := req.ToolChoice.(map[string]any); ok {
+		if f, _ := m["function"].(map[string]any); f != nil {
+			if name, _ := f["name"].(string); h.injected[name] {
+				req.ToolChoice = nil
+			}
+		}
+	}
 	if h.withdrawnAt == 0 {
 		h.withdrawnAt = h.rounds
 	}
@@ -420,6 +435,12 @@ type hostedSink interface {
 	answerText(text string)
 }
 
+// hostedBufferedSink is a sink that collects a non-streaming answer's items.
+type hostedBufferedSink interface {
+	hostedSink
+	items() []any
+}
+
 // run is the loop of one client request (spec §15.3). Each round is an
 // ordinary upstream call (round); the injected calls it makes are executed
 // (at most maxSearches; calls past the cap get search_limit_reached and do not
@@ -512,18 +533,13 @@ func (s *Server) completeHostedRounds(r *http.Request, target routing.Target, re
 		ctx = s.upstreamAuthCtx(copilotInitiatorCtx(ctx, target, providerReq), target)
 		return s.completeProvider(r.Context(), ctx, target, providerReq)
 	}
-	var bs hostedSink
-	var items func() []any
+	var bs hostedBufferedSink = &responsesBufferedSink{reqID: reqID, hs: hs}
 	if hs.flavor == inference.APIFlavorAnthropicMessages {
-		k := &messagesBufferedSink{s: s, reqID: reqID, hs: hs}
-		bs, items = k, func() []any { return k.items }
-	} else {
-		k := &responsesBufferedSink{reqID: reqID, hs: hs}
-		bs, items = k, func() []any { return k.items }
+		bs = &messagesBufferedSink{s: s, reqID: reqID, hs: hs}
 	}
 	resp, err := hs.run(r.Context(), s, req, round, bs)
 	if hr := hostedRequestFrom(r.Context()); hr != nil {
-		hr.items = items()
+		hr.items = bs.items()
 	}
 	return resp, err
 }

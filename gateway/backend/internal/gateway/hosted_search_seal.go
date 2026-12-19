@@ -72,6 +72,12 @@ func (s *Server) openSearchResult(p mcpgw.Principal, encrypted string) (websearc
 	if err != nil || len(sealed) == 0 {
 		return websearch.Hit{}, false
 	}
+	// The version is the client's: key version 0 means "not sealed" and is
+	// honoured only while the sealer itself seals in plain mode (no cipher).
+	// Otherwise a client could forge a result with a plain envelope.
+	if env.V == 0 && !s.sealsPlain() {
+		return websearch.Hit{}, false
+	}
 	raw, err := s.mcpSealer.OpenMcpBlob(env.V, sealed)
 	if err != nil {
 		return websearch.Hit{}, false
@@ -81,4 +87,11 @@ func (s *Server) openSearchResult(p mcpgw.Principal, encrypted string) (websearc
 		return websearch.Hit{}, false
 	}
 	return res.Hit, true
+}
+
+// sealsPlain reports whether the sealer currently seals in plain mode (key
+// version 0, no cipher configured).
+func (s *Server) sealsPlain() bool {
+	v, _ := s.mcpSealer.SealMcpBlob([]byte("probe"))
+	return v == 0
 }
