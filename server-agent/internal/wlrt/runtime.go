@@ -282,10 +282,13 @@ func (r *Runtime) post(f func()) {
 	}
 }
 
-// call runs f on the owner and waits for it (false once closed).
+// call runs f on the owner and waits for it (false once closed). The status
+// snapshot is published before the ack, so a caller that reads Status right
+// after (Apply, then Status) sees what f did; run's own publish after it then
+// finds nothing changed.
 func (r *Runtime) call(f func()) bool {
 	ack := make(chan struct{})
-	r.post(func() { f(); close(ack) })
+	r.post(func() { f(); r.publish(); close(ack) })
 	select {
 	case <-ack:
 		return true
