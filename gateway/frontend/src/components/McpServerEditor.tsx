@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, Box, Button, Checkbox, FormControlLabel, Typography } from '@mui/material';
-import type { McpServer, McpServerKind, McpServerRequest, McpTestResult } from '../api';
+import type {
+  McpServer,
+  McpServerKind,
+  McpServerRequest,
+  McpTestResult,
+  WorkloadContainer,
+} from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatDate, formatPortalError } from './shared/format';
+import { McpSecretField, secretValue, untouched, type SecretState } from './McpSecretField';
 import { mcpKindLabel, mcpTestErrorLabel } from './shared/mcpLabels';
+import {
+  McpContainerFields,
+  containerDraftSettings,
+  containerDraftValid,
+  initialContainerDraft,
+} from './McpContainerFields';
 
 export type McpServerEditorApi = Pick<
   PortalApi,
-  'createMcpServer' | 'updateMcpServer' | 'testMcpServer'
+  'createMcpServer' | 'updateMcpServer' | 'testMcpServer' | 'listWorkloadContainers'
 >;
 
 type Settings = Record<string, unknown>;
@@ -23,8 +36,9 @@ const MIN_FETCH_KIB = 64;
 const MAX_FETCH_KIB = 20 * 1024;
 const DEFAULT_CALLS_PER_MINUTE = 30;
 const MAX_DOMAINS = 200;
-// The kinds the create form offers: a container server cannot be created yet.
-const CREATABLE_KINDS: readonly McpServerKind[] = ['builtin_web_search', 'builtin_images'];
+const ALL_KINDS: readonly McpServerKind[] = ['builtin_web_search', 'builtin_images', 'container'];
+// A holder of the workload right (not an admin) creates container servers only.
+const CONTAINER_ONLY: readonly McpServerKind[] = ['container'];
 
 const str = (s: Settings, key: string, def = ''): string =>
   typeof s[key] === 'string' ? (s[key] as string) : def;
@@ -49,61 +63,6 @@ function wholeInRange(text: string, lo: number, hi: number): boolean {
   return n >= lo && n <= hi;
 }
 
-// A write-only secret setting: the stored state is only "set" or "not set". The
-// typed value replaces it, a cleared one is sent as "", an untouched field is
-// left out of the request so the stored value is kept.
-type SecretState = { value: string; cleared: boolean };
-const untouched: SecretState = { value: '', cleared: false };
-
-function McpSecretField({
-  t,
-  id,
-  label,
-  stored,
-  state,
-  onChange,
-}: Readonly<{
-  t: Translation;
-  id: string;
-  label: string;
-  stored: boolean;
-  state: SecretState;
-  onChange: (next: SecretState) => void;
-}>) {
-  return (
-    <Box sx={{ display: 'grid', gap: 0.5 }} data-testid={`${id}-secret`}>
-      <Field
-        id={id}
-        type="password"
-        autoComplete="new-password"
-        label={`${label} (${stored && !state.cleared ? t.mcpSecretSet : t.mcpSecretNotSet})`}
-        value={state.value}
-        onChange={(e) => onChange({ value: e.target.value, cleared: false })}
-        disabled={state.cleared}
-        helperText={state.cleared ? t.mcpSecretWillClear : stored ? t.mcpSecretKeepHint : undefined}
-      />
-      {stored && (
-        <Box>
-          <Button
-            type="button"
-            size="small"
-            variant="text"
-            color="secondary"
-            onClick={() => onChange({ value: '', cleared: !state.cleared })}
-          >
-            {state.cleared ? t.mcpSecretUndoClear : t.mcpSecretClear}
-          </Button>
-        </Box>
-      )}
-    </Box>
-  );
-}
-
-function secretValue(state: SecretState): string | undefined {
-  if (state.cleared) return '';
-  return state.value === '' ? undefined : state.value;
-}
-
 // Create/edit form of one MCP server instance: the common fields and the
 // settings form of its kind. The slug is chosen on create and immutable after.
 // A created server is reported via onCreated (the page then shows its edit form,
@@ -115,9 +74,12 @@ export function McpServerEditor({
   onCreated,
   onDone,
   onCancel,
+  isAdmin = true,
 }: Readonly<{
   t: Translation;
   api: McpServerEditorApi;
+  // Built-in kinds are admin-only; others create container servers only.
+  isAdmin?: boolean;
   // null on the create form.
   server: McpServer | null;
   onCreated: (created: McpServer) => void;
@@ -125,12 +87,20 @@ export function McpServerEditor({
   onCancel: () => void;
 }>) {
   const stored: Settings = server?.settings ?? {};
-  const [kind, setKind] = useState<McpServerKind>(server?.kind ?? 'builtin_web_search');
+  const [kind, setKind] = useState<McpServerKind>(
+    server?.kind ?? (isAdmin ? 'builtin_web_search' : 'container'),
+  );
   const [slug, setSlug] = useState(server?.slug ?? '');
   const [name, setName] = useState(server?.name ?? '');
   const [description, setDescription] = useState(server?.description ?? '');
   const [enabled, setEnabled] = useState(server?.enabled ?? true);
-  const [approval, setApproval] = useState(str(stored, 'approval', 'auto'));
+  // Container servers default to approval (the built-ins to auto).
+  const [approval, setApproval] = useState(
+    str(stored, 'approval', server?.kind === 'container' ? 'required' : 'auto'),
+  );
+  // Container kind.
+  const [container, setContainer] = useState(() => initialContainerDraft(server));
+  const [containers, setContainers] = useState<WorkloadContainer[]>([]);
   const [callsPerMinute, setCallsPerMinute] = useState(
     numText(stored, 'calls_per_minute', DEFAULT_CALLS_PER_MINUTE),
   );
@@ -155,6 +125,26 @@ export function McpServerEditor({
   const [testResult, setTestResult] = useState<McpTestResult | null>(null);
 
   const isWebSearch = kind === 'builtin_web_search';
+  const isContainer = kind === 'container';
+  const creating = server === null;
+
+  // The picker needs the container definitions; an existing server shows its own.
+  useEffect(() => {
+    if (!isContainer) return;
+    let cancelled = false;
+    api
+      .listWorkloadContainers()
+      .then((list) => {
+        if (!cancelled) setContainers(list);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(formatPortalError(err, t));
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isContainer, api]);
   const domainList = lines(domains);
 
   const numbersValid =
@@ -164,7 +154,9 @@ export function McpServerEditor({
         wholeInRange(fetchKib, MIN_FETCH_KIB, MAX_FETCH_KIB) &&
         domainList.length <= MAX_DOMAINS));
   const settingsReady =
-    numbersValid && (!isWebSearch || provider !== 'searxng' || searxngUrl.trim() !== '');
+    numbersValid &&
+    (!isWebSearch || provider !== 'searxng' || searxngUrl.trim() !== '') &&
+    (!isContainer || containerDraftValid(container, creating));
   const nameOk = server !== null || slug.trim() !== '';
 
   function buildSettings(): Settings {
@@ -192,6 +184,8 @@ export function McpServerEditor({
       if (auth !== undefined) out.searxng_auth_header = auth;
       const key = provider === 'brave' ? secretValue(braveKey) : undefined;
       if (key !== undefined) out.brave_api_key = key;
+    } else if (isContainer) {
+      Object.assign(out, containerDraftSettings(container));
     } else {
       out.models = lines(models);
       out.default_model = defaultModel.trim();
@@ -214,7 +208,12 @@ export function McpServerEditor({
         await api.updateMcpServer(server.id, body);
         onDone();
       } else {
-        const created = await api.createMcpServer({ ...common, slug: slug.trim(), kind });
+        const created = await api.createMcpServer({
+          ...common,
+          slug: slug.trim(),
+          kind,
+          ...(isContainer ? { container_id: container.containerId } : {}),
+        });
         onCreated(created);
       }
     } catch (err) {
@@ -252,10 +251,15 @@ export function McpServerEditor({
             id="mcp-server-kind"
             label={t.mcpServerKindLabel}
             value={kind}
-            onChange={(e) => setKind(e.target.value as McpServerKind)}
+            onChange={(e) => {
+              const next = e.target.value as McpServerKind;
+              setKind(next);
+              // The approval default follows the kind (container: required).
+              setApproval(next === 'container' ? 'required' : 'auto');
+            }}
             fullWidth
           >
-            {CREATABLE_KINDS.map((k) => (
+            {(isAdmin ? ALL_KINDS : CONTAINER_ONLY).map((k) => (
               <option key={k} value={k}>
                 {mcpKindLabel(t, k)}
               </option>
@@ -387,6 +391,14 @@ export function McpServerEditor({
             />
           </Box>
         </>
+      ) : isContainer ? (
+        <McpContainerFields
+          t={t}
+          draft={container}
+          onChange={setContainer}
+          containers={containers}
+          creating={creating}
+        />
       ) : (
         <>
           <Field
@@ -427,6 +439,13 @@ export function McpServerEditor({
           <option value="required">{t.mcpApprovalRequired}</option>
         </SelectField>
       </Box>
+      {isContainer &&
+        (container.containerId !== '' || !creating) &&
+        !containerDraftValid(container, creating) && (
+          <Typography variant="caption" color="error" data-testid="mcp-container-invalid">
+            {t.mcpContainerInvalid}
+          </Typography>
+        )}
       {!numbersValid && (
         <Typography variant="caption" color="error">
           {t.mcpSettingsInvalidNumber}

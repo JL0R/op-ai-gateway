@@ -3,7 +3,13 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PortalApiError, type McpServer, type McpServerRequest } from '../api';
+import {
+  PortalApiError,
+  type McpServer,
+  type McpServerRequest,
+  type McpSigningKey,
+  type WorkloadContainer,
+} from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
 import { McpServersView } from './McpServersView';
@@ -45,6 +51,9 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     opts: {
       test?: () => Promise<{ ok: boolean; error_code?: string }>;
       create?: (body: McpServerRequest) => Promise<McpServer>;
+      containers?: Partial<WorkloadContainer>[];
+      keys?: McpSigningKey[];
+      isAdmin?: boolean;
     } = {},
   ) {
     let current = servers;
@@ -68,13 +77,16 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
       testMcpServer: vi.fn(opts.test ?? (async () => ({ ok: true }))),
       mcpServerCalls: vi.fn(async (_id: string) => []),
       resourceGroups: vi.fn(async () => ({ data: [] })),
+      listWorkloadContainers: vi.fn(async () => (opts.containers ?? []) as WorkloadContainer[]),
+      mcpSigningKeys: vi.fn(async () => opts.keys ?? []),
+      rotateMcpSigningKey: vi.fn(async () => {}),
       setMcpServerResourceGroups: vi.fn(async (id: string, ids: string[]) =>
         makeServer({ id, resource_group_ids: ids }),
       ),
     };
     render(
       <ToastProvider>
-        <McpServersView t={t} api={api as never} />
+        <McpServersView t={t} api={api as never} isAdmin={opts.isAdmin ?? true} />
       </ToastProvider>,
     );
     return api;
@@ -309,5 +321,150 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     expect(note).toHaveTextContent(t.mcpDuckDuckGoListNote);
     expect(note.textContent).toContain(t.mcpProviderBlockedAt('').slice(0, 8));
     expect(screen.queryByTestId('mcp-ddg-note-m2')).not.toBeInTheDocument();
+  });
+
+  const containers: Partial<WorkloadContainer>[] = [
+    { id: 'c-mcp', slug: 'files', name: 'Files', workload_type: 'mcp' as const },
+    { id: 'c-gen', slug: 'web', name: 'Web', workload_type: 'generic' as const },
+  ];
+
+  async function openContainerForm(opts: Parameters<typeof renderView>[1] = {}) {
+    const api = renderView([], { containers, ...opts });
+    fireEvent.click(await screen.findByRole('button', { name: t.mcpServerCreate }));
+    await choose(t.mcpServerKindLabel, t.mcpKindContainer);
+    return api;
+  }
+
+  it('offers only MCP-type containers and sends container_id on create', async () => {
+    const api = await openContainerForm();
+    fireEvent.mouseDown(await screen.findByLabelText(new RegExp(t.mcpContainerLabel)));
+    expect(await screen.findByRole('option', { name: 'Files (files)' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Web (web)' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: 'Files (files)' }));
+    fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'files' } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createMcpServer).toHaveBeenCalledTimes(1));
+    expect(api.createMcpServer.mock.calls[0][0]).toMatchObject({
+      slug: 'files',
+      kind: 'container',
+      container_id: 'c-mcp',
+      settings: {
+        transport: 'http',
+        mcp_path: '/mcp',
+        identity: 'none',
+        max_instances: 20,
+        approval: 'required',
+        user_credentials: [],
+      },
+    });
+  });
+
+  it('shows the container read-only after create and never resends container_id', async () => {
+    const api = renderView(
+      [
+        makeServer({
+          id: 'm9',
+          slug: 'files',
+          kind: 'container',
+          container_id: 'c-mcp',
+          settings: { transport: 'http', mcp_path: '/mcp', identity: 'none', approval: 'required' },
+        }),
+      ],
+      { containers },
+    );
+    await clickRowAction(t.mcpServerEdit);
+    await waitFor(() => expect(field(t.mcpContainerLabel).value).toBe('Files (files)'));
+    expect(field(t.mcpContainerLabel)).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+    expect(api.updateMcpServer.mock.calls[0][1]).not.toHaveProperty('container_id');
+  });
+
+  it('hides the jwt identity for the stdio transport', async () => {
+    await openContainerForm();
+    await choose(t.mcpIdentityLabel, t.mcpIdentityJwt);
+    // Switching to stdio drops the jwt selection and removes the option.
+    await choose(t.mcpTransportLabel, t.mcpTransportStdio);
+    expect(screen.queryByLabelText(t.mcpPathLabel)).not.toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByLabelText(t.mcpIdentityLabel));
+    expect(await screen.findByRole('option', { name: t.mcpIdentityNone })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: t.mcpIdentityJwt })).not.toBeInTheDocument();
+  });
+
+  it('shows the mapped error for per_user on a pinned container', async () => {
+    await openContainerForm({
+      create: async () => {
+        throw new PortalApiError(400, 'mcp.per_user_not_pinnable', 'pinned');
+      },
+    });
+    fireEvent.mouseDown(await screen.findByLabelText(new RegExp(t.mcpContainerLabel)));
+    fireEvent.click(await screen.findByRole('option', { name: 'Files (files)' }));
+    fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'files' } });
+    await choose(t.mcpIdentityLabel, t.mcpIdentityPerUser);
+    fireEvent.click(screen.getByRole('button', { name: t.mcpCredentialAdd }));
+    fireEvent.change(field(t.mcpCredentialName), { target: { value: 'api_key' } });
+    fireEvent.change(field(t.mcpCredentialEnv), { target: { value: 'API_KEY' } });
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    expect(
+      await screen.findByText(new RegExp(t.errorMcpPerUserNotPinnable.slice(0, 30))),
+    ).toBeInTheDocument();
+  });
+
+  it('refuses an OP_ credential env and caps the credential fields at ten', async () => {
+    await openContainerForm();
+    fireEvent.mouseDown(await screen.findByLabelText(new RegExp(t.mcpContainerLabel)));
+    fireEvent.click(await screen.findByRole('option', { name: 'Files (files)' }));
+    fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'files' } });
+    await choose(t.mcpIdentityLabel, t.mcpIdentityPerUser);
+    const add = screen.getByRole('button', { name: t.mcpCredentialAdd });
+    fireEvent.click(add);
+    fireEvent.change(field(t.mcpCredentialName), { target: { value: 'k' } });
+    fireEvent.change(field(t.mcpCredentialEnv), { target: { value: 'OP_KEY' } });
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    fireEvent.change(field(t.mcpCredentialEnv), { target: { value: 'KEY' } });
+    expect(screen.getByRole('button', { name: t.save })).toBeEnabled();
+    for (let i = 0; i < 9; i++) fireEvent.click(add);
+    expect(add).toBeDisabled();
+    expect(screen.getAllByTestId(/^mcp-credential-\d+$/)).toHaveLength(10);
+  });
+
+  it('lists the signing keys and rotates only after confirmation', async () => {
+    const api = renderView([], {
+      keys: [
+        {
+          kid: 'kid-1',
+          created_at: '2026-12-01T00:00:00Z',
+          activate_at: '2026-12-01T00:00:00Z',
+          active: true,
+          published: true,
+        },
+        {
+          kid: 'kid-2',
+          created_at: '2026-12-18T00:00:00Z',
+          activate_at: '2026-12-31T00:00:00Z',
+          active: false,
+          published: true,
+        },
+      ],
+    });
+    expect(await screen.findByText('kid-1')).toBeInTheDocument();
+    expect(screen.getByText('kid-2')).toBeInTheDocument();
+    expect(screen.getByText(t.mcpSigningKeyPending)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.mcpSigningKeyRotateNow }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(t.mcpSigningKeyRotateConfirmBody)).toBeInTheDocument();
+    expect(api.rotateMcpSigningKey).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mcpSigningKeyRotateNow }));
+    await waitFor(() => expect(api.rotateMcpSigningKey).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows no signing keys and no built-in kinds to a non-admin', async () => {
+    const api = renderView([], { containers, isAdmin: false });
+    fireEvent.click(await screen.findByRole('button', { name: t.mcpServerCreate }));
+    expect(screen.queryByText(t.mcpSigningKeysTitle)).not.toBeInTheDocument();
+    expect(api.mcpSigningKeys).not.toHaveBeenCalled();
+    fireEvent.mouseDown(screen.getByLabelText(t.mcpServerKindLabel));
+    expect(await screen.findByRole('option', { name: t.mcpKindContainer })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: t.mcpKindWebSearch })).not.toBeInTheDocument();
   });
 });

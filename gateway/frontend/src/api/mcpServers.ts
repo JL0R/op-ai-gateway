@@ -17,6 +17,8 @@ export type McpServer = {
   enabled: boolean;
   settings: Record<string, unknown>;
   resource_group_ids: string[];
+  // The container definition of a container server.
+  container_id?: string;
   // Set only for a DuckDuckGo web search instance while the provider is blocked.
   provider_blocked_at?: string;
   created_at: string;
@@ -43,6 +45,8 @@ export type McpServerRequest = {
   kind?: McpServerKind;
   enabled?: boolean;
   settings?: Record<string, unknown>;
+  // Container servers: sent on create only, read-only afterwards.
+  container_id?: string;
 };
 
 // One call record (portal.McpCallDTO); no arguments or results are stored.
@@ -68,7 +72,38 @@ export type McpCall = {
 // POST /mcp-servers/{id}/test: a failed test is a 200 with ok false.
 export type McpTestResult = { ok: boolean; error_code?: string };
 
+// One credential a per_user container server asks each user for
+// (mcpconf.CredentialField): `name` is the API key of the value, `env` the
+// environment variable the instance gets.
+export type McpCredentialField = {
+  name: string;
+  label: string;
+  env: string;
+  required: boolean;
+};
+
+// One of the caller's per_user connections (portal.McpConnectionDTO). A value is
+// write-only: the DTO says only whether one is set.
+export type McpConnection = {
+  server_id: string;
+  slug: string;
+  name: string;
+  fields: { name: string; label: string; required: boolean; set: boolean }[];
+};
+
+// One signing key of the JWKS (portal.McpSigningKeyDTO); no key material.
+// A key published ahead of activate_at is pending (published, not active).
+export type McpSigningKey = {
+  kid: string;
+  created_at: string;
+  rotated_at?: string;
+  activate_at: string;
+  active: boolean;
+  published: boolean;
+};
+
 const base = '/api/portal/mcp-servers';
+const connectionsBase = '/api/portal/me/mcp-connections';
 const item = (id: string) => `${base}/${encodeURIComponent(id)}`;
 const limitQuery = (limit?: number) =>
   limit === undefined ? '' : buildQueryString({ limit: String(limit) });
@@ -118,5 +153,22 @@ export function mcpServersApi(fetcher: Fetcher) {
         fetcher,
         `/api/portal/resource-groups/${encodeURIComponent(groupId)}/mcp-server-candidates`,
       ).then((r) => r.data),
+    // The caller's per_user connections with the set flags of their credentials.
+    myMcpConnections: () =>
+      request<{ data: McpConnection[] }>(fetcher, connectionsBase).then((r) => r.data),
+    // null keeps a stored value, "" clears it, any other string replaces it.
+    setMyMcpCredentials: (serverId: string, values: Record<string, string | null>) =>
+      request<McpConnection>(fetcher, `${connectionsBase}/${encodeURIComponent(serverId)}`, {
+        method: 'PUT',
+        body: { values },
+      }),
+    // Admin: the signing keys with their state.
+    mcpSigningKeys: () =>
+      request<{ data: McpSigningKey[] }>(fetcher, '/api/portal/mcp-signing-keys').then(
+        (r) => r.data,
+      ),
+    // Admin: switches to a new signing key at once (the emergency path).
+    rotateMcpSigningKey: () =>
+      requestNoContent(fetcher, '/api/portal/mcp-signing-keys/rotate', { method: 'POST' }),
   };
 }

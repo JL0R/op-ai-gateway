@@ -22,8 +22,10 @@ import { useResource } from './shared/useResource';
 import { McpCallsTable } from './McpCallsTable';
 import { McpServerEditor, type McpServerEditorApi } from './McpServerEditor';
 import { McpServerResourceGroupsSection } from './McpServerResourceGroupsSection';
+import { McpSigningKeysPanel, type McpSigningKeysApi } from './McpSigningKeysPanel';
 
 export type McpServersApi = McpServerEditorApi &
+  McpSigningKeysApi &
   Pick<
     PortalApi,
     | 'listMcpServers'
@@ -40,9 +42,13 @@ type Mode = 'list' | 'create' | { edit: McpServer };
 export function McpServersView({
   t,
   api,
+  isAdmin = true,
 }: Readonly<{
   t: Translation;
   api: McpServersApi;
+  // Admins also manage the built-in servers and the signing keys; a holder of
+  // the workload right sees and creates container servers only.
+  isAdmin?: boolean;
 }>) {
   const { showSuccess, showError } = useToast();
   const { data, error, reload, loading } = useResource(() => api.listMcpServers(), [api, t], t);
@@ -184,6 +190,7 @@ export function McpServersView({
             t={t}
             api={api}
             server={editing}
+            isAdmin={isAdmin}
             onCreated={(created) => {
               showSuccess(t.mcpServerSaved);
               setFormKey((k) => k + 1);
@@ -266,6 +273,11 @@ export function McpServersView({
           onCancel={() => setConfirmingDelete(null)}
         />
       </Panel>
+      {isAdmin && (
+        <Box sx={{ mt: 3 }}>
+          <McpSigningKeysPanel t={t} api={api} />
+        </Box>
+      )}
     </>
   );
 }

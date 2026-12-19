@@ -24,6 +24,7 @@ export type View =
   | 'workloadServers'
   | 'workloadContainers'
   | 'mcpServers'
+  | 'mcpConnections'
   | 'mirror'
   | 'providers'
   | 'resourceGroups'

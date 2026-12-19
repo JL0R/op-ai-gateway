@@ -86,4 +86,26 @@ describe('mcpModuleEnabled', () => {
     const down = vi.fn().mockImplementation(async () => jsonResponse({ code: 'x' }, 500));
     expect(await mcpModuleEnabled(down)).toBe(false);
   });
+
+  it('reads and writes connections and signing keys on their routes', async () => {
+    const fetcher = vi.fn().mockImplementation(async () => jsonResponse({ data: [{ kid: 'k' }] }));
+    const api = createPortalApi(fetcher);
+    expect(await api.mcpSigningKeys()).toEqual([{ kid: 'k' }]);
+    expect(await api.myMcpConnections()).toEqual([{ kid: 'k' }]);
+    expect(fetcher.mock.calls[0][0]).toBe('/api/portal/mcp-signing-keys');
+    expect(fetcher.mock.calls[1][0]).toBe('/api/portal/me/mcp-connections');
+
+    fetcher.mockImplementation(async () => jsonResponse({ server_id: 's/1', fields: [] }));
+    await api.setMyMcpCredentials('s/1', { a: null, b: '', c: 'v' });
+    expect(fetcher.mock.calls[2][0]).toBe('/api/portal/me/mcp-connections/s%2F1');
+    expect(fetcher.mock.calls[2][1].method).toBe('PUT');
+    expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({
+      values: { a: null, b: '', c: 'v' },
+    });
+
+    fetcher.mockImplementation(async () => new Response(null, { status: 204 }));
+    await api.rotateMcpSigningKey();
+    expect(fetcher.mock.calls[3][0]).toBe('/api/portal/mcp-signing-keys/rotate');
+    expect(fetcher.mock.calls[3][1].method).toBe('POST');
+  });
 });

@@ -11,6 +11,8 @@ import {
 import type { PortalServer } from './servers';
 
 export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
+// generic (the default) or mcp: a container an MCP server runs in.
+export type WorkloadContainerType = 'generic' | 'mcp';
 export type WorkloadContainerAdminState = '' | 'force_running' | 'force_stopped';
 
 // The agent's runtime states.
@@ -74,6 +76,7 @@ export type WorkloadContainer = {
   cpu_millis: number | null;
   mode: WorkloadContainerMode;
   admin_state: WorkloadContainerAdminState;
+  workload_type: WorkloadContainerType;
   idle_timeout_seconds: number;
   startup_timeout_seconds: number;
   // "/containers/<slug>/", empty for a container without a port.
@@ -106,6 +109,8 @@ export type WorkloadContainerRequest = {
   idle_timeout_seconds: number;
   startup_timeout_seconds: number;
   registry_auth?: string | null;
+  // Omitted keeps the stored type on update (generic on create).
+  workload_type?: WorkloadContainerType;
 };
 
 export type WorkloadContainerEnergyDay = {

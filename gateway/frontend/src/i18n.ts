@@ -1123,7 +1123,7 @@ const de = {
   errorContainerMemoryRequired: 'Der Arbeitsspeicher muss mindestens 16 MB betragen.',
   errorContainerModeInvalid: 'Der Modus muss „Bei Bedarf“, „Dauerhaft“ oder „Manuell“ sein.',
   errorContainerEnvInvalid:
-    'Namen von Variablen und Geheimnissen müssen [A-Za-z_][A-Za-z0-9_]* entsprechen, und ein Geheimnis darf nicht zugleich eine normale Variable sein.',
+    'Namen von Variablen und Geheimnissen müssen [A-Za-z_][A-Za-z0-9_]* entsprechen, und ein Geheimnis darf nicht zugleich eine normale Variable sein. Bei MCP-Container-Definitionen sind Namen mit dem Präfix OP_ reserviert.',
   errorContainerPortInvalid: 'Der Port muss zwischen 1 und 65535 liegen.',
   errorContainerCpuInvalid: 'Die CPU muss mindestens 1 Millicore betragen.',
   errorContainerTimeoutInvalid:
@@ -6248,6 +6248,84 @@ const de = {
   mcpKindWebSearch: 'Websuche',
   mcpKindImages: 'Bilder',
   mcpKindContainer: 'Container',
+  mcpContainerLabel: 'Container-Definition',
+  mcpContainerHelp:
+    'Nur Container-Definitionen vom Typ „MCP“ stehen zur Auswahl. Der Container lässt sich nach dem Anlegen nicht mehr ändern.',
+  mcpContainerPlaceholder: 'Container wählen',
+  mcpContainerNoneAvailable:
+    'Keine Container-Definition vom Typ „MCP“ verfügbar. Lege zuerst eine an (Container, Typ „MCP“).',
+  mcpContainerFixedHelp: 'Der Container ist nach dem Anlegen festgelegt.',
+  mcpTransportLabel: 'Transport',
+  mcpTransportHttp: 'HTTP (Streamable HTTP am Port der Definition)',
+  mcpTransportStdio: 'stdio (MCP über stdin/stdout, kein Port)',
+  mcpTransportHelp: 'HTTP braucht einen Port in der Container-Definition, stdio keinen.',
+  mcpPathLabel: 'MCP-Pfad',
+  mcpPathHelp: 'Pfad des MCP-Endpunkts im Container (nur HTTP), Standard /mcp.',
+  mcpIdentityLabel: 'Identität',
+  mcpIdentityNone: 'Keine (eine gemeinsame Instanz ohne Benutzeridentität)',
+  mcpIdentityJwt: 'JWT (eine gemeinsame Instanz, jede Anfrage trägt ein Gateway-JWT)',
+  mcpIdentityPerUser: 'Pro Benutzer (eine Instanz je Benutzer mit eigenen Zugangsdaten)',
+  mcpIdentityHelp: 'JWT gibt es nur mit HTTP. Pro Benutzer kann nicht „Dauerhaft“ laufen.',
+  mcpMaxInstancesLabel: 'Maximale Instanzen',
+  mcpMaxInstancesHelp:
+    'Nur pro Benutzer: 1 bis 200. Am Limit wird die am längsten unbenutzte Instanz gestoppt.',
+  mcpCredentialsHeading: 'Zugangsdaten der Benutzer',
+  mcpCredentialsHelp:
+    'Jeder Benutzer trägt diese Werte unter „Meine MCP-Verbindungen“ ein; die Instanz erhält sie als Umgebungsvariable. Höchstens 10 Felder.',
+  mcpCredentialName: 'Schlüssel',
+  mcpCredentialLabel: 'Bezeichnung',
+  mcpCredentialEnv: 'Umgebungsvariable',
+  mcpCredentialRequired: 'Pflichtfeld',
+  mcpCredentialAdd: 'Feld hinzufügen',
+  mcpCredentialRemove: 'Feld entfernen',
+  mcpContainerInvalid:
+    'Container, Pfad, Instanzlimit und Zugangsdatenfelder prüfen (Schlüssel a-z, Umgebungsvariable A-Z, keine OP_-Namen).',
+  mcpSigningKeysTitle: 'Signaturschlüssel',
+  mcpSigningKeysIntro:
+    'Das Gateway signiert die JWTs der Container-Server mit ES256. Der aktive Schlüssel wird alle 90 Tage ersetzt; ein neuer wird einen Tag vorher veröffentlicht, der alte bleibt 7 Tage im JWKS.',
+  mcpSigningKeysEmpty: 'Noch kein Schlüssel erzeugt (er entsteht beim ersten JWT-Server).',
+  mcpSigningKeyKid: 'Schlüssel-ID',
+  mcpSigningKeyCreated: 'Erzeugt',
+  mcpSigningKeyActivates: 'Aktiv ab',
+  mcpSigningKeyState: 'Zustand',
+  mcpSigningKeyActive: 'Aktiv',
+  mcpSigningKeyPending: 'Veröffentlicht, noch nicht aktiv',
+  mcpSigningKeyRetired: 'Ersetzt, noch im JWKS',
+  mcpSigningKeyRotateNow: 'Jetzt rotieren',
+  mcpSigningKeyRotateConfirmTitle: 'Signaturschlüssel jetzt rotieren?',
+  mcpSigningKeyRotateConfirmBody:
+    'Das ist der Notfallweg: Ein neuer Schlüssel signiert sofort, ohne Vorveröffentlichung. Container, die das JWKS nur beim Start lesen, werden neu erzeugt; bis dahin können ihre Prüfungen scheitern.',
+  mcpSigningKeyRotated: 'Signaturschlüssel rotiert.',
+  mcpConnections: 'Meine MCP-Verbindungen',
+  mcpConnectionsIntro:
+    'Zugangsdaten für MCP-Server, die je Benutzer eine eigene Instanz starten. Gespeicherte Werte werden nie angezeigt.',
+  mcpConnectionsEmpty: 'Keine MCP-Server mit Zugangsdaten für dich freigegeben.',
+  mcpConnectionSave: 'Speichern',
+  mcpConnectionSaved: 'Verbindung gespeichert.',
+  mcpConnectionComplete: 'Vollständig',
+  mcpConnectionMissing: 'Pflichtangaben fehlen',
+  mcpConnectionRequiredMark: 'Pflicht',
+  errorMcpAgentUnsupported:
+    'Der Agent des Servers unterstützt keine MCP-Container; bitte den Agent aktualisieren.',
+  errorMcpContainerNotMcp: 'Die Container-Definition hat nicht den Typ „MCP“.',
+  errorMcpIdentityTransportInvalid: 'Die Identität JWT gibt es nur mit dem Transport HTTP.',
+  errorMcpPerUserNotPinnable:
+    'Ein Server mit Identität „Pro Benutzer“ kann nicht „Dauerhaft“ laufen; setze den Container auf „Bei Bedarf“ oder „Manuell“.',
+  errorMcpCredentialsInvalid:
+    'Die Zugangsdatenfelder sind ungültig: höchstens 10, Schlüssel a-z, Umgebungsvariable A-Z, eindeutig, keine OP_-Namen, keine Kollision mit der Umgebung der Definition, und nur mit Identität „Pro Benutzer“.',
+  errorMcpPublicUrlRequired:
+    'Setze OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor du JWT-Identität oder OAuth nutzt.',
+  errorMcpContainerInUse: 'Ein MCP-Server nutzt diese Container-Definition noch.',
+  errorMcpContainerImmutable:
+    'Die Container-Definition eines MCP-Servers kann nicht geändert werden.',
+  errorContainerMcpNotLinkable:
+    'Eine Container-Definition vom Typ „MCP“ ist nur über den MCP-Endpunkt erreichbar und kann nicht mit Ressourcengruppen verknüpft werden.',
+  errorContainerWorkloadTypeInvalid: 'Der Typ muss „Allgemein“ oder „MCP“ sein.',
+  workloadContainerTypeLabel: 'Typ',
+  workloadContainerTypeGeneric: 'Allgemein',
+  workloadContainerTypeMcp: 'MCP-Server',
+  workloadContainerTypeHelp:
+    'MCP-Container werden nur über den MCP-Endpunkt erreicht; der Port ist optional (stdio).',
   mcpSettingsHeading: 'Einstellungen',
   mcpCallsPerMinuteLabel: 'Aufrufe pro Minute',
   mcpApprovalLabel: 'Freigabe',
@@ -7153,7 +7231,7 @@ const en: PortalMessages = {
   errorContainerMemoryRequired: 'Memory must be at least 16 MB.',
   errorContainerModeInvalid: 'The mode must be on demand, pinned or manual.',
   errorContainerEnvInvalid:
-    'Variable and secret names must match [A-Za-z_][A-Za-z0-9_]*, and a secret may not also be a plain variable.',
+    'Variable and secret names must match [A-Za-z_][A-Za-z0-9_]*, and a secret may not also be a plain variable. On MCP container definitions, names starting with OP_ are reserved.',
   errorContainerPortInvalid: 'The port must be between 1 and 65535.',
   errorContainerCpuInvalid: 'CPU must be at least 1 millicore.',
   errorContainerTimeoutInvalid:
@@ -12059,6 +12137,83 @@ const en: PortalMessages = {
   mcpKindWebSearch: 'Web search',
   mcpKindImages: 'Images',
   mcpKindContainer: 'Container',
+  mcpContainerLabel: 'Container definition',
+  mcpContainerHelp:
+    'Only container definitions of type "MCP" can be chosen. The container cannot be changed after the server is created.',
+  mcpContainerPlaceholder: 'Choose a container',
+  mcpContainerNoneAvailable:
+    'No container definition of type "MCP" is available. Create one first (Containers, type "MCP").',
+  mcpContainerFixedHelp: 'The container is fixed once the server is created.',
+  mcpTransportLabel: 'Transport',
+  mcpTransportHttp: 'HTTP (Streamable HTTP on the definition port)',
+  mcpTransportStdio: 'stdio (MCP over stdin/stdout, no port)',
+  mcpTransportHelp: 'HTTP needs a port on the container definition, stdio none.',
+  mcpPathLabel: 'MCP path',
+  mcpPathHelp: 'Path of the MCP endpoint inside the container (HTTP only), default /mcp.',
+  mcpIdentityLabel: 'Identity',
+  mcpIdentityNone: 'None (one shared instance without user identity)',
+  mcpIdentityJwt: 'JWT (one shared instance, each request carries a gateway JWT)',
+  mcpIdentityPerUser: 'Per user (one instance per user with their own credentials)',
+  mcpIdentityHelp: 'JWT is available with HTTP only. Per user cannot run pinned.',
+  mcpMaxInstancesLabel: 'Maximum instances',
+  mcpMaxInstancesHelp:
+    'Per user only: 1 to 200. At the limit the least recently used idle instance is stopped.',
+  mcpCredentialsHeading: 'User credentials',
+  mcpCredentialsHelp:
+    'Each user enters these values under "My MCP connections"; the instance receives them as environment variables. At most 10 fields.',
+  mcpCredentialName: 'Key',
+  mcpCredentialLabel: 'Label',
+  mcpCredentialEnv: 'Environment variable',
+  mcpCredentialRequired: 'Required',
+  mcpCredentialAdd: 'Add field',
+  mcpCredentialRemove: 'Remove field',
+  mcpContainerInvalid:
+    'Check the container, path, instance limit and credential fields (key a-z, environment variable A-Z, no OP_ names).',
+  mcpSigningKeysTitle: 'Signing keys',
+  mcpSigningKeysIntro:
+    'The gateway signs the JWTs of container servers with ES256. The active key is replaced every 90 days; the next one is published a day ahead and the old one stays in the JWKS for 7 days.',
+  mcpSigningKeysEmpty: 'No key yet (one is created with the first JWT server).',
+  mcpSigningKeyKid: 'Key ID',
+  mcpSigningKeyCreated: 'Created',
+  mcpSigningKeyActivates: 'Active from',
+  mcpSigningKeyState: 'State',
+  mcpSigningKeyActive: 'Active',
+  mcpSigningKeyPending: 'Published, not yet active',
+  mcpSigningKeyRetired: 'Replaced, still in the JWKS',
+  mcpSigningKeyRotateNow: 'Rotate now',
+  mcpSigningKeyRotateConfirmTitle: 'Rotate the signing key now?',
+  mcpSigningKeyRotateConfirmBody:
+    'This is the emergency path: a new key signs at once, without being published ahead. Containers that read the JWKS only at start are recreated; until then their checks may fail.',
+  mcpSigningKeyRotated: 'Signing key rotated.',
+  mcpConnections: 'My MCP connections',
+  mcpConnectionsIntro:
+    'Credentials for MCP servers that start an instance of their own per user. Stored values are never shown.',
+  mcpConnectionsEmpty: 'No MCP servers with credentials are granted to you.',
+  mcpConnectionSave: 'Save',
+  mcpConnectionSaved: 'Connection saved.',
+  mcpConnectionComplete: 'Complete',
+  mcpConnectionMissing: 'Required values missing',
+  mcpConnectionRequiredMark: 'Required',
+  errorMcpAgentUnsupported:
+    'The server agent does not support MCP containers; please update the agent.',
+  errorMcpContainerNotMcp: 'The container definition is not of type "MCP".',
+  errorMcpIdentityTransportInvalid: 'The JWT identity is available with the HTTP transport only.',
+  errorMcpPerUserNotPinnable:
+    'A server with the "Per user" identity cannot run pinned; set the container to on demand or manual.',
+  errorMcpCredentialsInvalid:
+    'The credential fields are invalid: at most 10, key a-z, environment variable A-Z, unique, no OP_ names, no clash with the definition environment, and only with the "Per user" identity.',
+  errorMcpPublicUrlRequired:
+    'Set OP_AI_GATEWAY_PUBLIC_URL to the gateway public address before using JWT identity or OAuth.',
+  errorMcpContainerInUse: 'An MCP server still uses this container definition.',
+  errorMcpContainerImmutable: 'The container definition of an MCP server cannot be changed.',
+  errorContainerMcpNotLinkable:
+    'A container definition of type "MCP" is reached only through the MCP endpoint and cannot be linked to resource groups.',
+  errorContainerWorkloadTypeInvalid: 'The type must be generic or MCP.',
+  workloadContainerTypeLabel: 'Type',
+  workloadContainerTypeGeneric: 'Generic',
+  workloadContainerTypeMcp: 'MCP server',
+  workloadContainerTypeHelp:
+    'MCP containers are reached only through the MCP endpoint; the port is optional (stdio).',
   mcpSettingsHeading: 'Settings',
   mcpCallsPerMinuteLabel: 'Calls per minute',
   mcpApprovalLabel: 'Approval',

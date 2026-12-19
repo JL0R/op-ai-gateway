@@ -26,6 +26,7 @@ import {
   Network,
   Package,
   Plug,
+  PlugZap,
   ScrollText,
   Server,
   ShieldCheck,
@@ -50,6 +51,7 @@ import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
+import { McpConnectionsView } from './McpConnectionsView';
 import { McpServersView } from './McpServersView';
 import { ResourceGroupsView } from './ResourceGroupsView';
 import { ServicesView } from './ServicesView';
@@ -88,6 +90,9 @@ export type ViewGateCtx = {
   // The MCP module switch (system setting mcp_enabled); gates the MCP servers
   // view and the MCP surfaces inside other views.
   mcpEnabled: boolean;
+  // The caller holds the workload right on at least one workload server (the MCP
+  // server list answers them); admins pass this through isAdmin.
+  hasWorkloadRight: boolean;
 };
 
 // Everything a `render` needs to produce a view's content. Extends
@@ -348,8 +353,17 @@ export const viewRegistry: Record<View, ViewEntry> = {
     labelKey: 'mcpServers',
     href: '/mcp-servers',
     icon: Plug,
-    gate: (ctx) => ctx.mcpEnabled && ctx.isAdmin,
-    render: (ctx) => <McpServersView t={ctx.t} api={ctx.api} />,
+    gate: (ctx) => ctx.mcpEnabled && (ctx.isAdmin || ctx.hasWorkloadRight),
+    render: (ctx) => <McpServersView t={ctx.t} api={ctx.api} isAdmin={ctx.isAdmin} />,
+  },
+  // The caller's own credentials for per_user container MCP servers.
+  mcpConnections: {
+    id: 'mcpConnections',
+    labelKey: 'mcpConnections',
+    href: '/mcp-connections',
+    icon: PlugZap,
+    gate: (ctx) => ctx.mcpEnabled,
+    render: (ctx) => <McpConnectionsView t={ctx.t} api={ctx.api} />,
   },
   // The storage mirror's sources and profiles. Every mirror write needs the
   // system scope (and the reads too, for anyone who manages no storage

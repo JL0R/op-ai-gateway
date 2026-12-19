@@ -100,6 +100,9 @@ export default function App() {
   // MCP module switch (mcp_enabled): off until the probe answers, a failing probe
   // leaves it off.
   const [mcpEnabled, setMcpEnabled] = useState(false);
+  // A non-admin holder of the workload right on a workload server reaches the MCP
+  // servers page for their container servers; the list answers 403 for everyone else.
+  const [hasWorkloadRight, setHasWorkloadRight] = useState(false);
   // The narrower vendor_subscriptions_enabled switch (on by default), read from
   // the same portal-scoped probe. It does not gate any nav item: the providers
   // page uses it to flag its subscription accounts as unusable while it is off.
@@ -379,6 +382,23 @@ export default function App() {
     if (authState === 'authenticated') refreshMcpModule();
   }, [authState, refreshMcpModule]);
 
+  const mayProbeWorkloadRight =
+    authState === 'authenticated' && mcpEnabled && workloadEnabled && !isAdmin;
+  useEffect(() => {
+    if (!mayProbeWorkloadRight) {
+      setHasWorkloadRight(false);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listMcpServers()
+      .then(() => !cancelled && setHasWorkloadRight(true))
+      .catch(() => !cancelled && setHasWorkloadRight(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [api, mayProbeWorkloadRight]);
+
   // System-admin mode auto-drop: while elevated with a known expiry, schedule a
   // session refetch right at that deadline so the UI de-elevates itself (every
   // systemAdminMode-gated nav item/view re-gates) without waiting for the next
@@ -499,6 +519,7 @@ export default function App() {
     mirrorEnabled,
     workloadEnabled,
     mcpEnabled,
+    hasWorkloadRight,
   };
   const renderCtx: ViewRenderCtx = {
     ...gateCtx,
@@ -642,6 +663,7 @@ export default function App() {
                 storageEnabled={storageEnabled}
                 workloadEnabled={workloadEnabled}
                 mcpEnabled={mcpEnabled}
+                hasWorkloadRight={hasWorkloadRight}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
                 t={t}
