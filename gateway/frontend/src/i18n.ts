@@ -6365,6 +6365,7 @@ const de = {
   oauthConsentAllow: 'Zulassen',
   oauthConsentDeny: 'Ablehnen',
   oauthConsentRedirecting: 'Du wirst zur Anwendung zurückgeleitet…',
+  oauthConsentCloseTab: 'Sobald die Anwendung übernommen hat, kannst du diesen Tab schließen.',
   oauthConsentLoading: 'Anfrage wird geladen…',
   oauthConsentRequestGone:
     'Diese Anfrage ist unbekannt, abgelaufen oder bereits entschieden. Starte die Verbindung in deiner Anwendung neu.',
@@ -12335,6 +12336,7 @@ const en: PortalMessages = {
   oauthConsentAllow: 'Allow',
   oauthConsentDeny: 'Deny',
   oauthConsentRedirecting: 'Taking you back to the application…',
+  oauthConsentCloseTab: 'Once the application has taken over, you can close this tab.',
   oauthConsentLoading: 'Loading the request…',
   oauthConsentRequestGone:
     'This request is unknown, expired or already decided. Start the connection again in your application.',
