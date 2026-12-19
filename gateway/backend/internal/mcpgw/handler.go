@@ -223,6 +223,10 @@ func toSDKResult(r Result) *mcp.CallToolResult {
 		switch c.Type {
 		case "image":
 			out.Content = append(out.Content, &mcp.ImageContent{Data: c.Data, MIMEType: c.MimeType})
+		case "audio":
+			out.Content = append(out.Content, &mcp.AudioContent{Data: c.Data, MIMEType: c.MimeType})
+		case "resource_link":
+			out.Content = append(out.Content, &mcp.ResourceLink{URI: c.URI, Name: c.Text, MIMEType: c.MimeType})
 		case "resource":
 			// A resource carries Text or Data. The SDK marshals only the blob
 			// when both are set, so a built-in that sets both gets its Data as

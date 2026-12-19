@@ -5,7 +5,9 @@
 // MCP Go SDK (archtest enforces the confinement). It terminates the MCP
 // protocol for /mcp (every effective server, tool names "<slug>_<tool>") and
 // /mcp/<slug> (one server, names unprefixed) on one stateless SDK handler that
-// serves both protocol eras, dispatches calls to the built-in servers, applies
+// serves both protocol eras, dispatches calls to the built-in servers and, as
+// their MCP client, to the container servers behind the agents' workload
+// routers, applies
 // the per-instance-and-principal rate limit, writes the call record, signals
 // tools/list_changed on 2026-07-28 listen streams, and offers the same tools
 // in-process to the portal chat and hosted web search.
@@ -19,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"sort"
 	"time"
@@ -29,6 +32,8 @@ type Gateway struct {
 	o       Options
 	limiter *rateLimiter
 	listens *listenRegistry
+	// remote implements the container servers, nil without Options.Remote.
+	remote *remote
 	// log overrides slog.Default when set (tests).
 	log *slog.Logger
 }
@@ -46,6 +51,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	g := &Gateway{o: o, listens: newListenRegistry()}
 	g.limiter = newRateLimiter(g.now)
+	if o.Remote != nil {
+		r, err := newRemote(g, *o.Remote)
+		if err != nil {
+			return nil, err
+		}
+		g.remote = r
+	}
 	return g, nil
 }
 
@@ -86,8 +98,20 @@ func (g *Gateway) effectiveServers(ctx context.Context, p Principal) ([]routing.
 	return out, nil
 }
 
+// implementation is what runs servers of kind: the built-in of that kind, or
+// the container client for kind container; nil when there is none.
+func (g *Gateway) implementation(kind string) Builtin {
+	if b := g.o.Builtins[kind]; b != nil {
+		return b
+	}
+	if kind == mcpconf.KindContainer && g.remote != nil {
+		return g.remote
+	}
+	return nil
+}
+
 // entry is one dispatchable tool: its exposed name, its server, and the
-// built-in that runs it.
+// built-in (or the container client) that runs it.
 type entry struct {
 	name    string
 	srv     routing.McpServer
@@ -97,14 +121,15 @@ type entry struct {
 }
 
 // catalog lists the tools of servers, named "<slug>_<tool>" when prefixed and
-// unprefixed otherwise, sorted by slug and then tool name. A server without a
-// built-in, or whose built-in fails to list, offers nothing; a tool whose name
+// unprefixed otherwise, sorted by slug and then tool name. A container server's
+// tools come from the list cache (remote_cache.go). A server without an
+// implementation, or whose implementation fails to list, offers nothing; a tool whose name
 // breaks the spec's rule or whose input schema is not an object schema is left
 // out. Each omission is logged.
 func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool) []entry {
 	var out []entry
 	for _, srv := range servers {
-		b := g.o.Builtins[srv.Kind]
+		b := g.implementation(srv.Kind)
 		if b == nil {
 			g.logger().WarnContext(ctx, "mcp: no implementation for the server kind", "code", "mcp.server_kind_unavailable", "server_id", srv.ID, "kind", srv.Kind)
 			continue
@@ -167,8 +192,8 @@ func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 }
 
 // run calls the built-in and classifies the answer: ok, a tool error with its
-// code, or an upstream failure (the error is logged, never returned to the
-// caller).
+// code, a refusal the gateway answered for a container server, or an upstream
+// failure (the error is logged, never returned to the caller).
 func (g *Gateway) run(ctx context.Context, p Principal, e entry, args json.RawMessage, c *toolCall) Result {
 	res, err := e.builtin.Call(WithPrincipal(ctx, p), p, e.srv, e.tool.Name, args)
 	switch {
@@ -176,6 +201,8 @@ func (g *Gateway) run(ctx context.Context, p Principal, e entry, args json.RawMe
 		g.logger().WarnContext(ctx, "mcp: tool call failed upstream", "server_id", e.srv.ID, "tool", e.tool.Name, "error", err)
 		c.outcome, c.errorCode = OutcomeUpstreamError, codeUpstreamError
 		return ToolError(codeUpstreamError, "")
+	case res.IsError && res.refused:
+		c.outcome, c.errorCode = OutcomeRefused, res.ErrorCode
 	case res.IsError:
 		c.outcome, c.errorCode = OutcomeToolError, res.ErrorCode
 	default:

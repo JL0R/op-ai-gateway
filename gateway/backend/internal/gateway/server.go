@@ -512,6 +512,13 @@ type Server struct {
 	// mcpRecheckEvery when > 0 (tests).
 	mcp          *mcpgw.Gateway
 	mcpDirectory mcpgw.Directory
+	// mcpMinter mints the per-server JWTs of identity jwt container servers
+	// (built with ServerDeps.PublicURL, the value main also hands the portal's
+	// SetMcpPublicURL). mcpRouterClients holds one client per container router
+	// transport for the MCP core's pooled sessions (mcpRouterClient).
+	mcpMinter          *mcpMinter
+	mcpRouterClientsMu sync.Mutex
+	mcpRouterClients   map[*http.Transport]*http.Client
 	// mcpSealer seals and opens the encrypted_content of hosted web search
 	// results (the portal, like the MCP image ids; a test swaps a fake).
 	mcpSealer mcpBlobSealer
@@ -1505,7 +1512,9 @@ func New(deps ServerDeps) *Server {
 			deps.SetMcpProviderBlockedAt(websearch.DuckDuckGoLastBlock)
 		}
 		if deps.Routes != nil {
-			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)), s.imageEditBodyLimit(), time.Now)
+			s.mcpMinter = newMcpMinter(deps.Portal, deps.PublicURL, nil)
+			s.mcp = newMCPGateway(deps.Portal, deps.Routes, newMCPBuiltins(deps.Cipher, client, deps.ListenAddrs, s.mcpImageOptions(deps.Routes, deps.Portal)),
+				s.imageEditBodyLimit(), time.Now, s.mcpRemoteOptions(deps.Routes, s.mcpMinter))
 		}
 	}
 	return s

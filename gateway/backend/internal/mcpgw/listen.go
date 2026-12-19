@@ -89,8 +89,12 @@ func (g *Gateway) listenMiddleware(scope *requestScope) mcp.Middleware {
 // change affects, asynchronously (it never blocks the caller on a slow
 // stream). A stream is affected when the change is for all, names its token,
 // or names a server in its effective set before or after the change (the set
-// is re-read, so a newly linked server counts).
+// is re-read, so a newly linked server counts). A change of container servers
+// also makes one refresh of their tool lists due (remote_cache.go).
 func (g *Gateway) NotifyChanged(c Change) {
+	if g.remote != nil && len(c.ServerIDs) > 0 {
+		g.remote.changed(c.ServerIDs)
+	}
 	go g.fanOut(c)
 }
 

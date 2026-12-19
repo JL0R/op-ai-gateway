@@ -139,6 +139,7 @@ var allowedDeps = map[string][]string{
 	// and portal).
 	"internal/mcpgw": {
 		"internal/auth",
+		"internal/mcpconf",
 		"internal/routing",
 	},
 	// images is the built-in image server; it implements mcpgw.Builtin, runs its

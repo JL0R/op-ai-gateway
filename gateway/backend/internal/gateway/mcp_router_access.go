@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/mcpgw"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"strings"
+)
+
+// mcpRouterClientsMax bounds the cache of router clients; the transports
+// behind them are bounded by the container router client already, so the
+// cache is only reset when rotated transports pile up.
+const mcpRouterClientsMax = 64
+
+// mcpRouterAccess is the MCP core's mcpgw.RouterAccess: it resolves a
+// container MCP server's definition to its agent's workload router exactly as
+// the container URL does (portal.ContainerRoute: the runnable checks, the
+// router address and the opened router token) and over the same transport
+// (containerRouterClient: the agent's leaf verified, plaintext only where the
+// portal allows it, HTTP/1.1 only, which the stdio relay's upgrade needs).
+// The workload module must be on, and the definition must be of type mcp.
+type mcpRouterAccess struct{ s *Server }
+
+func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.RouterTarget, error) {
+	s := a.s
+	if s.Portal == nil || s.Routes == nil {
+		return mcpgw.RouterTarget{}, errors.New("mcp: container servers need the portal and the routing store")
+	}
+	if err := s.Portal.RequireWorkloadModule(ctx); err != nil {
+		if errors.Is(err, portal.ErrWorkloadModuleDisabled) {
+			return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: "module_disabled"}
+		}
+		return mcpgw.RouterTarget{}, err
+	}
+	c, err := s.Routes.WorkloadContainer(ctx, containerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: "not_found"}
+	}
+	if err != nil {
+		return mcpgw.RouterTarget{}, err
+	}
+	if routing.NormalizeWorkloadType(c.WorkloadType) != routing.WorkloadTypeMcp {
+		return mcpgw.RouterTarget{}, errors.New("mcp: the server's container definition is not of type mcp")
+	}
+	route, err := s.Portal.ContainerRoute(ctx, c)
+	var unavailable *portal.ContainerUnavailableError
+	switch {
+	case errors.As(err, &unavailable):
+		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: unavailable.Reason}
+	case err != nil:
+		return mcpgw.RouterTarget{}, err
+	}
+	base, err := url.Parse(route.BaseURL)
+	if err != nil || base.Host == "" {
+		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
+	}
+	tr, err := s.containerRouterClient().transport(ctx, portal.StorageListenerTarget{TLS: route.TLS, ServerName: route.ServerName})
+	if err != nil {
+		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
+	}
+	return mcpgw.RouterTarget{
+		BaseURL: strings.TrimSuffix(route.BaseURL, "/") + "/c/" + c.ID,
+		Token:   route.Token,
+		Client:  s.mcpRouterClient(tr),
+	}, nil
+}
+
+// mcpRouterClient is the one client over tr, so the MCP core's pooled
+// sessions see an unchanged target while the transport stays the same.
+func (s *Server) mcpRouterClient(tr *http.Transport) *http.Client {
+	s.mcpRouterClientsMu.Lock()
+	defer s.mcpRouterClientsMu.Unlock()
+	if c, ok := s.mcpRouterClients[tr]; ok {
+		return c
+	}
+	if s.mcpRouterClients == nil || len(s.mcpRouterClients) >= mcpRouterClientsMax {
+		s.mcpRouterClients = map[*http.Transport]*http.Client{}
+	}
+	c := &http.Client{Transport: tr}
+	s.mcpRouterClients[tr] = c
+	return c
+}
+
+// mcpInstanceEnv is the MCP core's mcpgw.InstanceEnv over the portal: the
+// portal's missing-credential error becomes mcpgw.ErrCredentialsMissing.
+type mcpInstanceEnv struct{ p portal.API }
+
+func (e mcpInstanceEnv) McpInstanceEnv(ctx context.Context, user auth.Token, srv routing.McpServer) (map[string]string, int, string, error) {
+	env, version, identityHash, err := e.p.McpInstanceEnv(ctx, user, srv)
+	if errors.Is(err, portal.ErrMcpCredentialsMissing) {
+		return nil, 0, "", mcpgw.ErrCredentialsMissing
+	}
+	return env, version, identityHash, err
+}
+
+// mcpRemoteOptions turns on container MCP servers in the MCP core: the router
+// access above, the per-server JWT minter, the users' instance environments
+// and the server lookup for the list made when a server changes.
+func (s *Server) mcpRemoteOptions(routes routing.Store, minter *mcpMinter) *mcpgw.RemoteOptions {
+	return &mcpgw.RemoteOptions{
+		Router: mcpRouterAccess{s: s},
+		Minter: minter,
+		Env:    mcpInstanceEnv{p: s.Portal},
+		Lookup: routes.McpServer,
+	}
+}

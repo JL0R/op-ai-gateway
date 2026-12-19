@@ -269,7 +269,9 @@ type ContainerRouterTarget struct {
 // granted (ContainerAccess) and resolves its agent router. A check that fails
 // is a *ContainerUnavailableError:
 //
-//   - no_port: the definition publishes no port;
+//   - no_port: the definition publishes no port (an mcp definition need not:
+//     a stdio MCP server is reached over the router's relay, and the container
+//     URL refuses mcp definitions before this check);
 //   - docker_not_usable: the server lost the workload role, docker is not
 //     enabled on it, its agent does not declare workload_docker, or the
 //     agent reports docker as not usable;
@@ -290,7 +292,7 @@ type ContainerRouterTarget struct {
 // the router token never crosses a LAN in the clear. Store errors are returned
 // as they are.
 func (s *Service) ContainerRoute(ctx context.Context, c routing.WorkloadContainer) (ContainerRouterTarget, error) {
-	if c.Port == nil {
+	if c.Port == nil && c.WorkloadType != routing.WorkloadTypeMcp {
 		return ContainerRouterTarget{}, containerUnavailable(ContainerUnavailableNoPort)
 	}
 	srv, err := s.routes.AIServerByID(ctx, c.ServerID)

@@ -53,8 +53,9 @@ type Tool struct {
 	ReadOnly    bool
 }
 
-// Content is one block of a tool result. Type is "text", "image" or
-// "resource"; Data is raw bytes (the SDK base64-encodes it on the wire). A
+// Content is one block of a tool result. Type is "text", "image", "audio",
+// "resource" or "resource_link" (a container server's link: URI, Text as its
+// name, MimeType); Data is raw bytes (the SDK base64-encodes it on the wire). A
 // "resource" carries Text or Data, not both: the wire form of a resource holds
 // one of them, so with both set Data becomes the resource and Text a separate
 // text block after it.
@@ -75,6 +76,10 @@ type Result struct {
 	IsError    bool
 	ErrorCode  string
 	Structured any
+	// refused marks a tool error the gateway answered instead of the server
+	// (a service on a per-user container server): the call is recorded as
+	// refused, not as a tool error.
+	refused bool
 }
 
 // ToolError is a tool error result with one text block, "<code>" or
@@ -112,7 +117,8 @@ type CallStore interface {
 
 // Options configure a Gateway. Directory and Calls are required. Settings maps
 // a server to its calls-per-minute limit and approval setting; nil, or a
-// non-positive limit, means the default of 30 calls per minute.
+// non-positive limit, means the default of 30 calls per minute. Remote turns on
+// container servers (kind container); without it they offer nothing.
 type Options struct {
 	Directory           Directory
 	Calls               CallStore
@@ -121,6 +127,7 @@ type Options struct {
 	MaxRequestBodyBytes int64
 	Now                 func() time.Time
 	Settings            func(routing.McpServer) (callsPerMinute int, approval string)
+	Remote              *RemoteOptions
 }
 
 // NamedTool is a tool as an in-process caller sees it: under its prefixed

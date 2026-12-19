@@ -34,10 +34,11 @@ Decision records:
 
 The core lives in one package, `internal/mcpgw`, the only importer of the MCP Go SDK
 (`github.com/modelcontextprotocol/go-sdk`, pinned in `go.mod`;
-[Architecture Tests](architecture-tests.md)). It imports only `auth` and `routing` among the
+[Architecture Tests](architecture-tests.md)). It imports only `auth`, `mcpconf` and `routing` among the
 gateway's packages and never `gateway` or `portal`: the gateway mounts the routes and hands it
 narrow interfaces (`Directory` for the effective set, the granted set and the module switch, `CallStore` for the
-record, one `Builtin` per server kind).
+record, one `Builtin` per built-in server kind, and `RemoteOptions` for the container servers,
+[§14.5](#145-reaching-the-container)).
 
 ## 2. The endpoint
 
@@ -206,6 +207,7 @@ the next request, and to open listen streams through a list change.
 | a server is disabled, deleted or unlinked between list and call | the next call is unknown-tool (`refused`); open listen streams get a list change |
 | the module is switched off, a token is disabled or loses MCP access, the grant is unlinked, or a read fails while a stream is open | the 60 s re-check ends the stream; the client reconnects and meets the normal refusal |
 | gateway restart | no MCP session state exists, so clients of every revision continue; only open `subscriptions/listen` streams drop, and clients reopen them |
+| a container server cannot be reached (agent offline, start timeout, instance limit, force stop, …) | the tool error `container_unavailable: <reason>`; the list keeps the last known tools ([§14.5](#145-reaching-the-container)) |
 
 ## 8. The built-in web search server
 
@@ -662,7 +664,8 @@ and the answer are byte-identical; a test pins both flavors).
 
 An MCP server can run in a container on a workload server ([Workload
 Containers](workload-containers.md)). This chapter is the gateway's side of it: the definition, who
-manages and sees it, and the users' credentials. How the agent's router forwards to the container
+manages and sees it, the users' credentials, the per-server JWT and how the gateway reaches the
+container as its MCP client. How the agent's router forwards to the container
 (the moved JWT header, per-user instances, the stdio relay) is
 [Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)
 and [§4.6](workload-containers.md#46-stdio-mcp-containers-the-relay).
@@ -799,3 +802,73 @@ The client's own credential (API token or OAuth token) never reaches the contain
   hosts a `jwt` container. The `OP_` namespace is reserved: an `mcp` definition may declare no env or
   secret name starting with `OP_` (`400 container.env_invalid`), because the agent lets a secret win
   over env.
+
+### 14.5 Reaching the container
+
+The gateway is the container server's MCP **client** (the SDK's client side, in `internal/mcpgw`) and
+reaches it only through the agent's workload router. `mcpgw.RemoteOptions` carries what it needs from
+the gateway: `RouterAccess` (`gateway.mcpRouterAccess`), `TokenMinter` (the minter of
+[§14.4](#144-the-per-server-jwt), built with the same `OP_AI_GATEWAY_PUBLIC_URL` value the portal
+gets, so `iss`/`aud` and the containers' `OP_GATEWAY_ISSUER`/`OP_GATEWAY_AUDIENCE` agree),
+`InstanceEnv` (`McpInstanceEnv`, [§14.3](#143-users-credentials)) and a server lookup for the list made
+on a change. Built-in servers and container servers share everything above the call: the effective
+set, naming, rate limit, approval and the call record.
+
+- **The route.** `mcpRouterAccess` requires the workload module (`module_disabled`), reads the
+  definition (`not_found`; a definition not of type `mcp` is an internal error) and runs
+  `portal.ContainerRoute`, the container URL's runnable checks and router resolution
+  ([Workload Containers §5](workload-containers.md#5-the-container-url)); an `mcp` definition without a
+  port passes the port check, since a stdio server has none. The target is
+  `<router>/c/<container id>` with the router token, over the container router transport (the agent's
+  leaf verified, plaintext only to a mesh or loopback address, HTTP/1.1 only).
+- **Every request** carries `Authorization: Bearer <router token>`; for `identity = jwt` also
+  `X-OP-MCP-Authorization: Bearer <per-server JWT>`, minted per call. Whatever else a request held
+  (`X-OP-*`, cookies, credentials) is dropped, a redirect is never followed, and the caller's own
+  credential never reaches the router or the container.
+- **Transports.** `http`: the SDK's Streamable HTTP client at `<target>[/u/<key>]<mcp_path>`, without
+  the standalone SSE stream; the SDK negotiates the protocol revision. `stdio`: a custom SDK
+  transport that opens the relay (`GET <target>[/u/<key>]/stdio`, `Connection: Upgrade`,
+  `Upgrade: op-mcp-stdio`, always over HTTP/1.1), expects `101` and frames newline-delimited JSON-RPC
+  on the upgraded connection; it initializes with the latest initialize-era revision. The client
+  advertises no capability (no roots, sampling or elicitation), so a server sends no such request.
+- **Sessions.** One client session per pool key, reused by every call: per stdio instance one
+  long-lived session over its relay (calls multiplexed by JSON-RPC id), per HTTP instance one
+  session, and for `jwt` one per principal (a server that binds its sessions to the authenticated
+  user never sees one change hands). Opening is serialised per key, so one stdio instance never gets
+  two relays at once (each would restart the process). A session whose relay or connection broke is
+  replaced by the next call, which reopens the relay and initializes again (the agent restarts the
+  process); an initialize-era HTTP session the server no longer knows (`404`) is replaced and the call
+  retried once. Sessions unused for 5 minutes are closed.
+- **Per-user instances.** The instance key is
+  `hex(sha256(container id "|" user id "|" credentials version "|" identity hash))[:24]` (`mcpgw.InstanceKey`).
+  A service principal is refused (`refused`, recorded as outcome `refused`, the router is not asked);
+  a missing required credential is the tool error `credentials_missing`, which names "My MCP
+  connections". The environment is computed per call but sent only when the router answers `409
+  instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 JSON) and a
+  second `409` ends the call as `container_unavailable: instance_env_required`. Instances do not survive
+  an agent restart, so the `409` can meet a user whose instance existed before.
+- **Router answers** (marked `X-OP-Router-Error`; the container's own answers pass to the SDK
+  untouched):
+
+| Answer | Tool result |
+|---|---|
+| `503 container.unavailable` / `instance_stopping` | retried once after 1 s, then `container_unavailable: instance_stopping` |
+| `503 container.unavailable` / any other reason | `container_unavailable: <reason>` (a reason that is not a plain identifier is dropped) |
+| `404 container.not_found` | `container_unavailable: not_found` |
+| `401 router.unauthorized` | `container_unavailable: agent_offline`, and a Warn (the agent has not applied the current router token) |
+| a route refusal of the gateway (agent offline, no router token, force stopped, …) or a router that accepts no connection | `container_unavailable: <reason>` / `agent_offline` |
+| `400 router.bad_instance_env`, `router.stdio_only`, `router.upgrade_required`, `505 router.http1_required`, anything else | `upstream_error` (logged with the code) |
+
+- **The list cache** ([§7](#7-failure-behaviour)). A container server's tools come from a per-server
+  cache, never from a `tools/list` on every request. A successful list is shown for 10 minutes and not
+  refreshed meanwhile, so a router that fails in that time does not empty it. A stale or missing list is
+  refreshed by the next request at most once per 10 minutes per server (a list can cold-start an
+  `on_demand` container); the request waits up to 10 s for it, the last known list stays visible while
+  it runs, and a failed refresh leaves the server without tools until a later one succeeds. A server
+  never reached contributes nothing. A change of the server (`NotifyChanged`, e.g. enabling it) makes
+  one refresh due regardless of the throttle; for a server with `identity = none` the gateway lists it
+  at once, one that needs a principal is listed by the next request. A `per_user` server lists from the
+  instance of the first user whose request finds the list due (the template instance) and every user
+  sees that list; a service never starts it. A changed list is announced on the open listen streams.
+  Remote tools pass the naming rule and the object-schema check of [§4](#4-aggregation-and-naming) like
+  built-in ones (an omission is logged), and at most 1000 are taken from one server.

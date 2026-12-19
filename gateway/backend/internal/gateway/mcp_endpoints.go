@@ -36,9 +36,10 @@ const (
 	mcpPath = "/mcp"
 )
 
-// newMCPGateway builds the MCP core over the portal and the routing store. It
-// is nil without a portal, which leaves /mcp answering 404.
-func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time) *mcpgw.Gateway {
+// newMCPGateway builds the MCP core over the portal and the routing store,
+// with container servers when remote is set. It is nil without a portal, which
+// leaves /mcp answering 404.
+func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[string]mcpgw.Builtin, bodyLimit int64, now func() time.Time, remote *mcpgw.RemoteOptions) *mcpgw.Gateway {
 	if dir == nil || calls == nil {
 		return nil
 	}
@@ -49,6 +50,7 @@ func newMCPGateway(dir mcpgw.Directory, calls mcpgw.CallStore, builtins map[stri
 		MaxRequestBodyBytes: bodyLimit,
 		Now:                 now,
 		Settings:            mcpServerSettings,
+		Remote:              remote,
 	})
 	if err != nil {
 		slog.Error("mcp: building the gateway failed", "error", err)
