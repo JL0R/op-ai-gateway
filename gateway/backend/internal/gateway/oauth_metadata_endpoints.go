@@ -40,8 +40,10 @@ const defaultTrustedProxyHops = 1
 // appended the address it saw, so the entries to the right of that one are the
 // trusted hops and the ones to its left are client-controlled. With fewer
 // entries than hops it is the leftmost entry; an unparsable entry or no header
-// falls back to the peer. hops is 1 for the bundled nginx alone and 2 when the
-// Certificates-page edge proxy sits in front of it.
+// falls back to the peer. hops counts every reverse proxy that appends to the
+// header, the bundled nginx included: 1 for it alone (docker-compose), one more
+// per proxy in front of it (the Certificates-page edge proxy, an operator's own
+// proxy), 2 in the shipped Kubernetes manifests (Ingress, then op-gateway-web).
 func clientIP(r *http.Request, hops int) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

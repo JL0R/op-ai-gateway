@@ -1177,9 +1177,12 @@ registration remains for clients that still use it.
   (IPv6 per /64). Clients unused for 30 days are swept daily unless they still have a grant.
 - **Client IP.** A public peer is the client. When the peer is loopback or private (the bundled
   nginx), the client is the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions
-  from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). The
-  Certificates-page **edge proxy** in front of the bundled nginx adds a hop, so that topology needs
-  `2`; with the default every client behind it would share one rate bucket.
+  from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). Count
+  one per reverse proxy that appends to the header, the bundled nginx included: docker-compose as
+  shipped is `1`; every proxy in front of the bundled nginx (the Certificates-page **edge proxy**, an
+  operator's Traefik, Caddy or load balancer) adds one; the shipped Kubernetes manifests set `2`
+  (Ingress controller, then the `op-gateway-web` nginx). Too low, every client behind the extra
+  proxy shares one rate bucket.
 - **Redirect URIs.** Allowed: `https`; loopback `http://127.0.0.1:<port>`, `http://[::1]:<port>`
   and, since some clients send it, `http://localhost:<port>`; private-use schemes `vscode`, `cursor`
   and reverse-domain schemes (`com.example.app`). No fragment, no credentials. Matching is exact,

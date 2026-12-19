@@ -193,6 +193,10 @@ func TestClientIP(t *testing.T) {
 		{"hops 1 ignores forged leading entries", "172.18.0.2:1", "6.6.6.6, 7.7.7.7, 198.51.100.4", 1, "198.51.100.4"},
 		{"hops 2: edge proxy in front", "172.18.0.2:1", "198.51.100.4, 192.0.2.50", 2, "198.51.100.4"},
 		{"hops 2 ignores a forged first entry", "172.18.0.2:1", "6.6.6.6, 198.51.100.4, 192.0.2.50", 2, "198.51.100.4"},
+		// The shipped k8s chain: Ingress controller, then op-gateway-web's nginx
+		// (which appends the Ingress pod), then the backend; it needs hops 2.
+		{"hops 2: k8s Ingress in front", "10.244.1.7:1", "198.51.100.4, 10.244.0.12", 2, "198.51.100.4"},
+		{"hops 1 behind the k8s Ingress collapses to the Ingress pod", "10.244.1.7:1", "198.51.100.4, 10.244.0.12", 1, "10.244.0.12"},
 		{"fewer entries than hops: the leftmost", "172.18.0.2:1", "198.51.100.4", 2, "198.51.100.4"},
 		{"hops 0 reads as 1", "172.18.0.2:1", "6.6.6.6, 198.51.100.4", 0, "198.51.100.4"},
 		{"several header lines", "10.0.0.2:1", "1.1.1.1, 2.2.2.2", 1, "2.2.2.2"},

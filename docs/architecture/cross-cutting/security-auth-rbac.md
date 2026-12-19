@@ -1844,7 +1844,9 @@ It is not an identity provider and not a general login method.
   document costs no row until a consent persists the client) or a dynamic registration (20 per hour
   per client IP; IPv6 is limited per /64). The client IP is the peer address, or, behind the bundled
   nginx, the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions from the right
-  (default 1; 2 when the Certificates-page edge proxy is in front of the bundled nginx).
+  (default 1, one per reverse proxy that appends to the header: 2 behind the Certificates-page edge
+  proxy or any other proxy in front of the bundled nginx, and 2 in the shipped Kubernetes manifests,
+  Ingress then `op-gateway-web`).
 - **Redirect URIs** are https, loopback `http` (127.0.0.1, `[::1]`, `localhost`; the port is ignored
   when matching, the host literal, path and query are not), or a private-use scheme (`vscode`,
   `cursor`, or reverse-domain). Everything else matches exactly.
