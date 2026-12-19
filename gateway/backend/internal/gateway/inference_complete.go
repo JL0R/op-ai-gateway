@@ -76,13 +76,18 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 	// it, and hosted web search activates again on the new target.
 	orig := req
 	hs := s.activateHostedSearch(r, token, target, &req)
-	providerReq := s.upstreamRequest(r.Context(), target, req)
-	provCtx, sink := s.completeCaptureContext(r.Context(), capturing, target, providerReq)
 	var resp provider.Response
 	var err error
+	var sink *provider.CaptureSink
 	if hs != nil {
+		// every round builds its own provider request and context from the
+		// request as it then is; the rounds share the one capture sink
+		sink = s.completeCaptureSink(capturing, target)
 		resp, err = s.completeHostedRounds(r, target, req, sink, hs, id)
 	} else {
+		providerReq := s.upstreamRequest(r.Context(), target, req)
+		var provCtx context.Context
+		provCtx, sink = s.completeCaptureContext(r.Context(), capturing, target, providerReq)
 		resp, err = s.completeProvider(r.Context(), provCtx, target, providerReq)
 	}
 	// Only a first round that failed starts over (nothing ran yet).
@@ -141,17 +146,23 @@ func (s *Server) completeOn(w http.ResponseWriter, r *http.Request, token auth.T
 // attached) for a non-vendor, non-capturing request. req is the provider request
 // the call sends: a GitHub Copilot target reads its X-Initiator from it.
 func (s *Server) completeCaptureContext(ctx context.Context, capturing bool, target routing.Target, req inference.Request) (context.Context, *provider.CaptureSink) {
-	var sink *provider.CaptureSink
-	switch {
-	case capturing:
-		sink = provider.NewCaptureSink(s.captureMaxBytes)
-	case target.VendorAccountID != "":
-		sink = provider.NewCaptureSink(0)
-	}
+	sink := s.completeCaptureSink(capturing, target)
 	if sink != nil {
 		ctx = provider.WithCaptureSink(ctx, sink)
 	}
 	return s.upstreamAuthCtx(copilotInitiatorCtx(ctx, target, req), target), sink
+}
+
+// completeCaptureSink is the capture sink of completeCaptureContext: a full one
+// when capturing, a header-only one for a vendor-account target, else nil.
+func (s *Server) completeCaptureSink(capturing bool, target routing.Target) *provider.CaptureSink {
+	switch {
+	case capturing:
+		return provider.NewCaptureSink(s.captureMaxBytes)
+	case target.VendorAccountID != "":
+		return provider.NewCaptureSink(0)
+	}
+	return nil
 }
 
 // completeProvider calls the provider for providerReq on target with provCtx. A head
