@@ -529,6 +529,46 @@ func capabilityFlagsByName(capability, requestFlavor string, views []mappingView
 	}
 }
 
+// toolsFlagsByName is the per-name tool-support fold behind ModelDTO.Tools. It
+// is fail-OPEN, the inverse of the serve folds: a name is false only when EVERY
+// known mapping of it has a routing.CapabilityTools row with verdict no. An
+// unknown or missing row, a yes row, or a mix of no and anything else counts as
+// capable, because only the llama.cpp and Ollama probes report tool support and
+// vendor models report nothing.
+func toolsFlagsByName(views []mappingView, capsByMapping map[string][]routing.CapabilityRow) map[string]bool {
+	rows := capabilityRowsFor(capsByMapping, routing.CapabilityTools)
+	out := make(map[string]bool)
+	for _, view := range views {
+		name := view.mapping.GatewayModelName
+		no := rows[view.mapping.ID].Verdict == routing.CapabilityNo
+		if prev, seen := out[name]; seen {
+			out[name] = prev || !no
+		} else {
+			out[name] = !no
+		}
+	}
+	return out
+}
+
+// groupToolsFlags is the group half of toolsFlagsByName: a group follows its
+// offerable members by the same rule, so it is false only when it has members
+// and every one of them is false. A group without an offerable member is
+// unknown, hence true.
+func groupToolsFlags(entries []groupOverlayEntry, flags map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		capable := len(e.OrderedOfferableMembers) == 0
+		for _, member := range e.OrderedOfferableMembers {
+			if flags[member] {
+				capable = true
+				break
+			}
+		}
+		out[e.Name] = capable
+	}
+	return out
+}
+
 // emptyModelOffering is the ALL-OR-NOTHING store-error result: every set empty,
 // never a half-built answer. See ModelOfferingFor for why the failure direction
 // is the opposite of the listing's fail-open.

@@ -1906,6 +1906,12 @@ type ModelDTO struct {
 	// ever requires it. Independent of Transcription (one audio.cpp task decides
 	// both speech and transcription, so a clone model is transcription:false).
 	SpeechClone bool `json:"speech_clone"`
+	// Tools is false only when every known mapping of the model (or, for a
+	// group, every offerable member) reports no tool-calling support; unknown,
+	// missing or mixed counts as capable (#507, spec 17.1). The chat's MCP
+	// server picker is disabled for a false model. It is toolsFlagsByName's
+	// result and gates NO route.
+	Tools bool `json:"tools"`
 	// SpeechCloneVoices marks a clone speech model that is CONFIGURED for the chat
 	// picker: every one of the name's clone mappings has preset voices cached, so
 	// a text-only composer can drive it without supplying a reference voice. The
@@ -3558,6 +3564,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 			// and runtime-spec index as the folds above. It gates NO route -- Speech
 			// stays the authority for /v1/audio/speech and the redirect -- so it has
 			// no ModelOffering.Capable twin.
+			// tools is toolsFlagsByName: false only when every known mapping of the
+			// name reports no tool support (#507), so unknown counts as capable.
+			toolsOn := toolsFlagsByName(views, capsByMapping)
 			speechCloneRows := capabilityRowsFor(capsByMapping, routing.CapabilitySpeechClone)
 			speechCloneOn := speechCloneFlagsByName(views, speechCloneRows, idx)
 			// speech_clone_voices is speechCloneVoicesByName, speech_clone's
@@ -3750,6 +3759,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				groupDecision := groupCapabilityFlags(entries, decisionOn)
 				groupTranscription := groupCapabilityFlags(entries, transcriptionOn)
 				groupSpeechClone := groupCapabilityFlagsOr(entries, speechCloneOn)
+				groupTools := groupToolsFlags(entries, toolsOn)
 				// speech_clone_voices is the AND again (it OFFERS, so one member
 				// without presets keeps the whole group hidden).
 				groupSpeechCloneVoices := groupCapabilityFlags(entries, speechCloneVoicesOn)
@@ -3815,6 +3825,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					decisionOn[e.Name] = groupDecision[e.Name]
 					transcriptionOn[e.Name] = groupTranscription[e.Name]
 					speechCloneOn[e.Name] = groupSpeechClone[e.Name]
+					toolsOn[e.Name] = groupTools[e.Name]
 					speechCloneVoicesOn[e.Name] = groupSpeechCloneVoices[e.Name]
 					embeddingOn[e.Name] = groupEmbedding[e.Name]
 					rerankOn[e.Name] = groupRerank[e.Name]
@@ -3917,6 +3928,9 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 					}
 					if v, ok := speechCloneOn[target]; ok {
 						speechCloneOn[name] = v
+					}
+					if v, ok := toolsOn[target]; ok {
+						toolsOn[name] = v
 					}
 					if v, ok := speechCloneVoicesOn[target]; ok {
 						speechCloneVoicesOn[name] = v
@@ -4028,6 +4042,7 @@ func (s *Service) modelsResponse(ctx context.Context, token auth.Token, suppress
 				dto.DecisionOpenAI = decisionOpenAIOn[id]
 				dto.Transcription = transcriptionOn[id]
 				dto.SpeechClone = speechCloneOn[id]
+				dto.Tools = toolsOn[id]
 				dto.SpeechCloneVoices = speechCloneVoicesOn[id]
 				dto.Embedding = embeddingOn[id]
 				dto.Rerank = rerankOn[id]

@@ -796,3 +796,65 @@ func TestCapabilityFlagsByNameFailsClosedForAnUnnamedCapability(t *testing.T) {
 		}
 	}
 }
+
+func TestModelToolsFlag(t *testing.T) {
+	view := func(mapping, name string) mappingView {
+		return mappingView{mapping: routing.ModelMapping{ID: mapping, GatewayModelName: name}}
+	}
+	row := func(verdict string) []routing.CapabilityRow {
+		return []routing.CapabilityRow{{Capability: routing.CapabilityTools, Verdict: verdict}}
+	}
+	views := []mappingView{
+		view("a1", "allno"), view("a2", "allno"),
+		view("m1", "mixed"), view("m2", "mixed"),
+		view("u1", "nounknown"), view("u2", "nounknown"),
+		view("v1", "vendor"),
+		view("g1", "gno"),
+	}
+	caps := map[string][]routing.CapabilityRow{
+		"a1": row(routing.CapabilityNo), "a2": row(routing.CapabilityNo),
+		"m1": row(routing.CapabilityYes), "m2": row(routing.CapabilityNo),
+		"u1": row(routing.CapabilityNo), "u2": row(""),
+		"g1": row(routing.CapabilityNo),
+	}
+	flags := toolsFlagsByName(views, caps)
+	want := map[string]bool{"allno": false, "mixed": true, "nounknown": true, "vendor": true, "gno": false}
+	for name, w := range want {
+		if got := flags[name]; got != w {
+			t.Errorf("toolsFlagsByName[%q] = %v, want %v", name, got, w)
+		}
+	}
+
+	entries := []groupOverlayEntry{
+		{Name: "grp-no", OrderedOfferableMembers: []string{"allno", "gno"}},
+		{Name: "grp-mixed", OrderedOfferableMembers: []string{"allno", "vendor"}},
+		{Name: "grp-empty"},
+	}
+	groups := groupToolsFlags(entries, flags)
+	for name, w := range map[string]bool{"grp-no": false, "grp-mixed": true, "grp-empty": true} {
+		if got := groups[name]; got != w {
+			t.Errorf("groupToolsFlags[%q] = %v, want %v", name, got, w)
+		}
+	}
+}
+
+// ModelDTO.Tools through the listing: a model whose only mapping reports no
+// tool support is false; one with a yes row or no row at all stays true.
+func TestModelsResponseToolsFlag(t *testing.T) {
+	rs := routing.NewMemoryStore()
+	flavors := []string{routing.APIFlavorOpenAI}
+	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "no-tools", routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityNo, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime})
+	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "yes-tools", routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityYes, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime})
+	offerSpeechModel(t, rs, routing.ProviderAudioCpp, flavors, nil, "vendor")
+
+	byID := modelsByID(offerSvc(rs, nil).Models(context.Background(), auth.Token{UserID: "usr_1"}))
+	for name, want := range map[string]bool{"no-tools": false, "yes-tools": true, "vendor": true} {
+		m, ok := byID[name]
+		if !ok {
+			t.Fatalf("model %q missing from the listing", name)
+		}
+		if m.Tools != want {
+			t.Errorf("Models()[%q].Tools = %v, want %v", name, m.Tools, want)
+		}
+	}
+}

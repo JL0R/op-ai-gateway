@@ -676,6 +676,14 @@ export type ModelOption = {
   // OPTIONAL and fail-closed: a model that omits it derives `speech_voice_design ===
   // false`, so the composer shows no description field and the run sends none.
   speech_voice_design?: boolean;
+  // False only when every known mapping of this model (for a group, every
+  // offerable member) reports no tool-calling support (ModelDTO.Tools); the chat's
+  // MCP server picker is then disabled with a hint. The backend's own fold; the
+  // client never recomputes it.
+  //
+  // OPTIONAL and fail-open: a model that omits it counts as tool-capable, as does
+  // one whose support is unknown (vendor models report nothing).
+  tools?: boolean;
 };
 
 // The per-model sd-server image options GET /api/portal/model-image-options
