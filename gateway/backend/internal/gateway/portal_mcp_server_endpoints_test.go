@@ -287,3 +287,25 @@ func TestTokenMcpCallsRoute(t *testing.T) {
 		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestTokenCreateMcpValidationCodes(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	for body, want := range map[string]string{
+		`{"name":"t1","scopes":["gateway:use"],"mcp_access":"some"}`:                                   "token.mcp_access_invalid",
+		`{"name":"t2","scopes":["gateway:use"],"mcp_access":"selected","mcp_server_ids":["mcp_nope"]}`: "token.mcp_server_not_granted",
+	} {
+		rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens", body)
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != want {
+			t.Fatalf("POST %s = %d %s, want 400 %s", body, rec.Code, rec.Body.String(), want)
+		}
+	}
+	rec := doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens/tok_x/mcp-calls", "{}")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST mcp-calls = %d", rec.Code)
+	}
+	setMcpSwitch(t, env.settings, false)
+	rec = doJSON(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens/tok_x/mcp-calls", "{}")
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST mcp-calls with module off = %d, want 405 before 409", rec.Code)
+	}
+}

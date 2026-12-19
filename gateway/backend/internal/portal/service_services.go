@@ -891,6 +891,7 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 		return CreateServiceTokenResponse{}, err
 	}
 	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
 		return CreateServiceTokenResponse{}, err
 	}
 	record.SecretPrefix = secretPrefix(secret)
@@ -898,7 +899,12 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	// onto the freshly-minted token's memory-driver bearer cache (a no-op for
 	// SQLite/Postgres — see mirrorServiceTokenState).
 	s.mirrorServiceTokenState(ctx, svc.ID, svc.Status)
-	return CreateServiceTokenResponse{Token: s.serviceTokenDTO(ctx, record), Secret: secret}, nil
+	dto, err := s.serviceTokenDTO(ctx, record)
+	if err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateServiceTokenResponse{}, err
+	}
+	return CreateServiceTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 // ListServiceTokens is the *Tokens* object-gate's read side.
@@ -912,7 +918,11 @@ func (s *Service) ListServiceTokens(ctx context.Context, principal auth.Token, s
 	}
 	out := make([]ServiceTokenDTO, 0, len(records))
 	for _, record := range records {
-		out = append(out, s.serviceTokenDTO(ctx, record))
+		dto, err := s.serviceTokenDTO(ctx, record)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -934,6 +944,11 @@ func (s *Service) RotateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	// Built before the rotation so a failed MCP read cannot swallow the new secret.
+	dto, err := s.serviceTokenDTO(ctx, record)
+	if err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	secret, err := s.secretGenerator()
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -942,9 +957,8 @@ func (s *Service) RotateServiceToken(ctx context.Context, principal auth.Token, 
 	if err := s.tokens.RotateTokenSecret(ctx, record.ID, auth.HashSecret(secret), secretPrefix(secret), now); err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
-	record.SecretPrefix = secretPrefix(secret)
-	record.UpdatedAt = now
-	return CreateServiceTokenResponse{Token: s.serviceTokenDTO(ctx, record), Secret: secret}, nil
+	dto.SecretPrefix = secretPrefix(secret)
+	return CreateServiceTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 // UpdateServiceToken edits tokenID's per-token options in place (#421) — same
@@ -1006,7 +1020,7 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 	// a service state that changed since. A no-op for SQL drivers, which join
 	// the service state per request.
 	s.mirrorServiceTokenState(ctx, svc.ID, svc.Status)
-	return s.serviceTokenDTO(ctx, record), nil
+	return s.serviceTokenDTO(ctx, record)
 }
 
 // applyServiceTokenModelSettings validates and applies UpdateServiceToken's
@@ -1352,8 +1366,11 @@ func (s *Service) serviceDTO(ctx context.Context, svc routing.Service) (ServiceD
 
 // serviceTokenDTO maps a store.TokenRecord (kind="service") onto its DTO —
 // NEVER carries the secret value, only SecretPrefix.
-func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord) ServiceTokenDTO {
-	mcpAccess, mcpIDs, mcpEffective := s.tokenMcpView(ctx, record)
+func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord) (ServiceTokenDTO, error) {
+	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
+	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
 	return ServiceTokenDTO{
 		McpAccess:                    mcpAccess,
 		McpServerIDs:                 mcpIDs,
@@ -1382,7 +1399,7 @@ func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord)
 		DecisionsEmulation:           record.DecisionsEmulation,
 		SendUsageLimits:              record.SendUsageLimits,
 		CodexModelSwitchPrompt:       record.CodexModelSwitchPrompt,
-	}
+	}, nil
 }
 
 // serviceTokenMirror is implemented ONLY by *MemoryDirectory. SQLite/Postgres

@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
 	"slices"
 	"sort"
 	"strings"
@@ -72,23 +73,30 @@ func tokenMcpPrincipal(record store.TokenRecord) auth.Token {
 }
 
 // tokenMcpView renders the three DTO fields of a stored token. A store error
-// shows an empty effective set (fail closed) rather than failing the whole read.
-func (s *Service) tokenMcpView(ctx context.Context, record store.TokenRecord) (access string, ids []string, effective []McpServerRefDTO) {
+// fails the read: showing an empty selection would let a client that writes the
+// DTO back erase the stored one.
+func (s *Service) tokenMcpView(ctx context.Context, record store.TokenRecord) (access string, ids []string, effective []McpServerRefDTO, err error) {
 	p := tokenMcpPrincipal(record)
-	access = p.EffectiveMcpAccess()
-	ids = []string{}
-	effective = []McpServerRefDTO{}
-	if selected, err := s.tokens.TokenMcpServers(ctx, record.ID); err == nil {
-		ids = selected
+	ids, err = s.tokens.TokenMcpServers(ctx, record.ID)
+	if err != nil {
+		return "", nil, nil, err
 	}
 	servers, err := s.McpEffectiveServers(ctx, p, false)
 	if err != nil {
-		return access, ids, effective
+		return "", nil, nil, err
 	}
+	effective = make([]McpServerRefDTO, 0, len(servers))
 	for _, srv := range servers {
 		effective = append(effective, mcpServerRef(srv))
 	}
-	return access, ids, effective
+	return p.EffectiveMcpAccess(), ids, effective, nil
+}
+
+// discardUnfinishedToken removes a token whose creation failed after the record
+// was stored, so the owner can retry under the same name. Best effort: the
+// caller returns the original error either way.
+func (s *Service) discardUnfinishedToken(ctx context.Context, id string) {
+	_ = s.tokens.DeleteToken(ctx, id)
 }
 
 // tokenMcpUpdate is a validated MCP access change; zero means nothing to write.
@@ -121,12 +129,22 @@ func (s *Service) prepareTokenMcp(ctx context.Context, record store.TokenRecord,
 				ids = append(ids, id)
 			}
 		}
-		if len(ids) > 0 {
+		// A server the token already selected is kept even when it stopped being
+		// granted (it just does not count), so only NEW ids need the grant.
+		var stored []string
+		if record.ID != "" {
+			var err error
+			if stored, err = s.tokens.TokenMcpServers(ctx, record.ID); err != nil {
+				return tokenMcpUpdate{}, err
+			}
+		}
+		fresh := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(stored, id) })
+		if len(fresh) > 0 {
 			granted, err := s.McpGrantedServers(ctx, tokenMcpPrincipal(record))
 			if err != nil {
 				return tokenMcpUpdate{}, err
 			}
-			for _, id := range ids {
+			for _, id := range fresh {
 				if !slices.ContainsFunc(granted, func(g routing.McpServer) bool { return g.ID == id }) {
 					return tokenMcpUpdate{}, ErrTokenMcpServerNotGranted
 				}
@@ -174,8 +192,11 @@ func (s *Service) TokenMcpCalls(ctx context.Context, p auth.Token, tokenID strin
 		return nil, ErrTokenNotFound
 	}
 	record, err := s.tokens.TokenByID(ctx, tokenID)
-	if err != nil {
+	if errors.Is(err, storeerr.ErrNotFound) {
 		return nil, ErrTokenNotFound
+	}
+	if err != nil {
+		return nil, err
 	}
 	if record.Kind == store.TokenKindService {
 		if _, err := s.authorizeServiceTokens(ctx, p, record.ServiceID); err != nil {

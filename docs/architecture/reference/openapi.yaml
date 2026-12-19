@@ -1832,7 +1832,15 @@ paths:
       flags (default false, always present on a read, not gated, no
       rotation): without send_usage_limits no usage-limit header reaches the
       client; codex_model_switch_prompt lets Codex offer the gpt-5.4-mini
-      switch and counts only together with send_usage_limits.
+      switch and counts only together with send_usage_limits. A token also
+      carries its MCP access: mcp_access (none by default, all or selected)
+      and mcp_server_ids, writable on create and update (absent keeps), and
+      read back with mcp_effective_servers ([{id, slug, name, kind,
+      approval}], the servers the token may call right now, evaluated live as
+      the granted set narrowed by mcp_access and the selection). Ids not yet
+      selected must be granted to the owner (400 token.mcp_server_not_granted);
+      a stored id that lapsed stays listed and may be written back; an unknown
+      mcp_access is 400 token.mcp_access_invalid.
     get:
       tags: [portal]
       summary: List own API tokens (each row carries vendor_access when the token has any)
@@ -9037,6 +9045,12 @@ components:
         fields the update touches are modeled here; see api-surface.md.
       additionalProperties: true
       properties:
+        mcp_access: { type: string, enum: [none, all, selected], description: Default none. }
+        mcp_server_ids: { type: array, items: { type: string }, description: The stored selection, kept while a server lapses. }
+        mcp_effective_servers:
+          type: array
+          description: The servers the token may call now (live; granted set narrowed by mcp_access and the selection).
+          items: { type: object, additionalProperties: true }
         id: { type: string }
         service_id: { type: string }
         name: { type: string }
@@ -9134,8 +9148,14 @@ components:
         A model-valued setting sent back unchanged (model_override,
         model_override_map, the unknown_model_* trio as one unit) is not
         validated again; a changed one is validated as on create.
+        mcp_access (none, all, selected) and mcp_server_ids follow the user
+        token's rules, validated against the service's granted servers (see
+        GET /api/portal/services/{id}/mcp-servers); both are also create
+        fields.
       additionalProperties: true
       properties:
+        mcp_access: { type: string, enum: [none, all, selected] }
+        mcp_server_ids: { type: array, items: { type: string } }
         name: { type: string, description: Trimmed; blank is a 400 service.validation_failed. }
         model_override: { type: string }
         model_override_map: { type: object, additionalProperties: true }

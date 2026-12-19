@@ -76,6 +76,14 @@ func (s *Server) handlePortalTokens(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("portal.token_vendor_access_invalid", "token vendor access is invalid", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrTokenMcpServerNotGranted) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_server_not_granted", "a selected MCP server is not granted to the token owner", ""))
+				return
+			}
+			if errors.Is(err, portal.ErrTokenMcpAccessInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("token.mcp_access_invalid", "mcp_access must be none, all or selected", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrTokenVendorAccessConflict) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("portal.token_vendor_access_conflict", "token vendor access names collide", ""))
 				return
@@ -261,10 +269,7 @@ func writePortalTokenError(w http.ResponseWriter, err error) {
 // of another user, and an unknown id, are the same 404.
 func (s *Server) handlePortalTokenMcpCalls(w http.ResponseWriter, r *http.Request, id string) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
-	if !ok || !s.requireMcpModule(w, r) {
-		return
-	}
-	if !requireMethod(w, r, http.MethodGet) {
+	if !ok || !requireMethod(w, r, http.MethodGet) || !s.requireMcpModule(w, r) {
 		return
 	}
 	limit := 0
@@ -278,7 +283,7 @@ func (s *Server) handlePortalTokenMcpCalls(w http.ResponseWriter, r *http.Reques
 	}
 	calls, err := s.Portal.TokenMcpCalls(r.Context(), token, id, limit)
 	if err != nil {
-		writePortalTokenError(w, err)
+		writeMappedError(w, err, portalTokenErrRows, http.StatusInternalServerError, "mcp.token_calls_failed", "token calls could not be read")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": calls})

@@ -2331,7 +2331,11 @@ func (s *Service) tokensForUser(ctx context.Context, userID string) (TokenListRe
 	out := make([]TokenDTO, 0, len(records)+1)
 	out = append(out, chat)
 	for _, record := range records {
-		out = append(out, s.tokenDTO(ctx, record))
+		dto, err := s.tokenDTO(ctx, record)
+		if err != nil {
+			return TokenListResponse{}, err
+		}
+		out = append(out, dto)
 	}
 	return TokenListResponse{Data: out}, nil
 }
@@ -2434,10 +2438,16 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		return CreateTokenResponse{}, err
 	}
 	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
 		return CreateTokenResponse{}, err
 	}
 	record.SecretPrefix = secretPrefix(secret)
-	return CreateTokenResponse{Token: s.tokenDTO(ctx, record), Secret: secret}, nil
+	dto, err := s.tokenDTO(ctx, record)
+	if err != nil {
+		s.discardUnfinishedToken(ctx, record.ID)
+		return CreateTokenResponse{}, err
+	}
+	return CreateTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID string, req UpdateTokenRequest) (TokenDTO, error) {
@@ -2626,7 +2636,7 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
 		return TokenDTO{}, err
 	}
-	return s.tokenDTO(ctx, record), nil
+	return s.tokenDTO(ctx, record)
 }
 
 func (s *Service) DeleteToken(ctx context.Context, owner auth.Token, tokenID string) error {
@@ -2665,9 +2675,16 @@ func (s *Service) RotateToken(ctx context.Context, owner auth.Token, id string, 
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	// The DTO (which reads the MCP view and may fail) is built before the
+	// secret is rotated, so a failed read cannot swallow a new secret.
+	dto, err := s.tokenDTO(ctx, record)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	if req.ClaudeCodeUsageDisplay != nil {
 		record.ClaudeCodeUsageDisplay = *req.ClaudeCodeUsageDisplay
+		dto.ClaudeCodeUsageDisplay = *req.ClaudeCodeUsageDisplay
 	}
 	if record.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
@@ -2675,9 +2692,8 @@ func (s *Service) RotateToken(ctx context.Context, owner auth.Token, id string, 
 	if err := s.tokens.RotateUserTokenSecret(ctx, record.ID, auth.HashSecret(secret), secretPrefix(secret), record.ClaudeCodeUsageDisplay, now); err != nil {
 		return CreateTokenResponse{}, err
 	}
-	record.SecretPrefix = secretPrefix(secret)
-	record.UpdatedAt = now
-	return CreateTokenResponse{Token: s.tokenDTO(ctx, record), Secret: secret}, nil
+	dto.SecretPrefix = secretPrefix(secret)
+	return CreateTokenResponse{Token: dto, Secret: secret}, nil
 }
 
 func (s *Service) tokenNameTaken(ctx context.Context, userID, name, excludeID string) (bool, error) {
@@ -6667,8 +6683,11 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 // tokenDTO renders record, resolving its ProjectName (best-effort) via
 // resolveProjectName — mirrors how ServiceName is resolved for a service
 // token at bearer-lookup time.
-func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenDTO {
-	mcpAccess, mcpIDs, mcpEffective := s.tokenMcpView(ctx, record)
+func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (TokenDTO, error) {
+	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
+	if err != nil {
+		return TokenDTO{}, err
+	}
 	return TokenDTO{
 		McpAccess:                      mcpAccess,
 		McpServerIDs:                   mcpIDs,
@@ -6703,7 +6722,7 @@ func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenD
 		ClaudeCodeUsageDisplay:         record.ClaudeCodeUsageDisplay,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
-	}
+	}, nil
 }
 
 // encodeVendorAccessDTO serializes the wire policy into the stored

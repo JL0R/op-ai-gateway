@@ -185,7 +185,7 @@ func (m *mcpFixture) ensureService(t *testing.T) {
 
 func TestServiceTokenMcpAccess(t *testing.T) {
 	m := newMcpFixture(t)
-	a, b := m.grantTwo(t)
+	a, _ := m.grantTwo(t)
 	m.ensureService(t) // svc_linked is granted only through its direct service provision
 	sys := m.f.system
 	resp, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "st"})
@@ -225,7 +225,6 @@ func TestServiceTokenMcpAccess(t *testing.T) {
 	if err != nil || !slices.Equal(refSlugs(picker), []string{"srv-a", "srv-b"}) {
 		t.Fatalf("picker = %+v, %v", picker, err)
 	}
-	_ = b
 	if _, err := m.s.ServiceMcpServers(m.ctx, m.f.stranger, "svc_linked"); !errors.Is(err, ErrServiceNotFound) {
 		t.Fatalf("stranger picker = %v", err)
 	}
@@ -314,3 +313,110 @@ func TestTokenMcpCallsService(t *testing.T) {
 }
 
 func durMin(i int) time.Duration { return time.Duration(i) * time.Minute }
+
+func TestTokenMcpLapsedSelectionSurvivesWriteBack(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	c := m.create(t, "srv-c", mcpconf.KindImages, nil) // never granted
+	owner := token("usr_pdirect")
+	tok := m.newUserToken(t, CreateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(b.ID)})
+	if err := m.s.routes.RemoveResourceGroupMcpServer(m.ctx, m.rgLinked.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	name := "renamed"
+	upd, err := m.s.UpdateToken(m.ctx, owner, tok.ID, UpdateTokenRequest{Name: &name, McpServerIDs: ssp(b.ID)})
+	if err != nil || upd.Name != "renamed" || !slices.Equal(upd.McpServerIDs, []string{b.ID}) || len(upd.McpEffectiveServers) != 0 {
+		t.Fatalf("write-back of a lapsed selection = %+v, %v", upd, err)
+	}
+	// Adding a new id still needs the grant; adding a granted one works.
+	if _, err := m.s.UpdateToken(m.ctx, owner, tok.ID, UpdateTokenRequest{McpServerIDs: ssp(b.ID, c.ID)}); !errors.Is(err, ErrTokenMcpServerNotGranted) {
+		t.Fatalf("new ungranted id = %v", err)
+	}
+	if upd, err = m.s.UpdateToken(m.ctx, owner, tok.ID, UpdateTokenRequest{McpServerIDs: ssp(a.ID, b.ID)}); err != nil || !slices.Equal(refSlugs(upd.McpEffectiveServers), []string{"srv-a"}) {
+		t.Fatalf("add granted = %+v, %v", upd, err)
+	}
+
+	// Same for a service token.
+	m.ensureService(t)
+	sys := m.f.system
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "st", McpAccess: sp("selected"), McpServerIDs: ssp(b.ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.s.routes.RemoveResourceGroupMcpServer(m.ctx, m.rgLinked.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	sname := "st-renamed"
+	if _, err := m.s.UpdateServiceToken(m.ctx, sys, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{Name: &sname, McpServerIDs: ssp(b.ID)}); err != nil {
+		t.Fatalf("service write-back = %v", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, sys, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpServerIDs: ssp(b.ID, c.ID)}); !errors.Is(err, ErrTokenMcpServerNotGranted) {
+		t.Fatalf("service new ungranted = %v", err)
+	}
+}
+
+type failingReplace struct{ TokenRepository }
+
+func (failingReplace) ReplaceTokenMcpServers(context.Context, string, []string) error {
+	return errMcpStore
+}
+
+func TestTokenCreateCompensatesFailedSelection(t *testing.T) {
+	m := newMcpFixture(t)
+	a, _ := m.grantTwo(t)
+	m.ensureService(t)
+	real := m.s.tokens
+	m.s.tokens = failingReplace{TokenRepository: real}
+	owner := token("usr_pdirect")
+	req := CreateTokenRequest{Name: "orphan", Scopes: []string{"gateway:use"}, McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}
+	if _, err := m.s.CreateToken(m.ctx, owner, req); !errors.Is(err, errMcpStore) {
+		t.Fatalf("create = %v", err)
+	}
+	if _, err := m.s.CreateServiceToken(m.ctx, m.f.system, "svc_linked", CreateServiceTokenRequest{Name: "orphan", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}); !errors.Is(err, errMcpStore) {
+		t.Fatalf("service create = %v", err)
+	}
+	m.s.tokens = real
+	if list, _ := m.s.ListTokens(m.ctx, owner); len(list.Data) != 1 { // the chat row only
+		t.Fatalf("orphan user token left: %d rows", len(list.Data))
+	}
+	if list, _ := m.s.ListServiceTokens(m.ctx, m.f.system, "svc_linked"); len(list) != 0 {
+		t.Fatalf("orphan service token left: %d", len(list))
+	}
+	// The same name can be used again.
+	if _, err := m.s.CreateToken(m.ctx, owner, req); err != nil {
+		t.Fatalf("retry = %v", err)
+	}
+}
+
+func TestTokenReadFailsOnSelectionStoreError(t *testing.T) {
+	m := newMcpFixture(t)
+	m.grantTwo(t)
+	owner := token("usr_pdirect")
+	tok := m.newUserToken(t, CreateTokenRequest{})
+	m.s.tokens = failingTokenSelection{TokenRepository: m.s.tokens}
+	if _, err := m.s.ListTokens(m.ctx, owner); !errors.Is(err, errMcpStore) {
+		t.Fatalf("list = %v", err)
+	}
+	if _, err := m.s.RotateToken(m.ctx, owner, tok.ID, RotateTokenRequest{}); !errors.Is(err, errMcpStore) {
+		t.Fatalf("rotate = %v", err)
+	}
+}
+
+type failingCalls struct{ routing.Store }
+
+func (failingCalls) McpToolCallsByToken(context.Context, string, int) ([]routing.McpToolCall, error) {
+	return nil, errMcpStore
+}
+
+func TestTokenMcpCallsStoreErrorIsNotNotFound(t *testing.T) {
+	m := newMcpFixture(t)
+	owner := token("usr_pdirect")
+	tok := m.newUserToken(t, CreateTokenRequest{})
+	m.s.routes = failingCalls{Store: m.s.routes}
+	if _, err := m.s.TokenMcpCalls(m.ctx, owner, tok.ID, 0); !errors.Is(err, errMcpStore) || errors.Is(err, ErrTokenNotFound) {
+		t.Fatalf("calls read failure = %v", err)
+	}
+}
