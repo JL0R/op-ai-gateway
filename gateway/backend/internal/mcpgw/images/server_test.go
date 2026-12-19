@@ -97,13 +97,12 @@ func okBody(format string, images ...[]byte) string {
 type fakeModels struct {
 	image, edit []string
 	err         error
+	calls       int
 }
 
-func (m fakeModels) ImageModels(_ context.Context, _ auth.Token, edit bool) ([]string, error) {
-	if edit {
-		return m.edit, m.err
-	}
-	return m.image, m.err
+func (m *fakeModels) ImageModels(_ context.Context, _ auth.Token) ([]string, []string, error) {
+	m.calls++
+	return m.image, m.edit, m.err
 }
 
 // xorSealer seals with a one-byte key and reports key version 1, like the
@@ -150,7 +149,7 @@ func userPrincipal(id string) mcpgw.Principal {
 	return mcpgw.Principal{Token: auth.Token{ID: "tok_" + id, UserID: id}}
 }
 
-func newEnv(t *testing.T, settings string, models fakeModels) *env {
+func newEnv(t *testing.T, settings string, models *fakeModels) *env {
 	t.Helper()
 	e := &env{relay: &fakeRelay{}, store: routing.NewMemoryStore(), clock: &clock{t: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}}
 	e.s = New(Options{Relay: e.relay, Models: models, Store: e.store, Sealer: xorSealer{}, MaxSourceBytes: 1 << 20, Now: e.clock.now})
@@ -184,7 +183,7 @@ func wantToolError(t *testing.T, res mcpgw.Result, code string) {
 	}
 }
 
-var models = fakeModels{image: []string{"flux", "sdxl"}, edit: []string{"flux"}}
+var models = &fakeModels{image: []string{"flux", "sdxl"}, edit: []string{"flux"}}
 
 var idsLine = regexp.MustCompile(`image ids: (img_[0-9a-f]{24}(?:, img_[0-9a-f]{24})*)$`)
 
@@ -214,7 +213,7 @@ func TestToolsBuildTheModelEnumPerCaller(t *testing.T) {
 		t.Fatalf("edit enum = %v", got)
 	}
 	// A caller with no usable model still sees the tools, without an enum.
-	none := newEnv(t, `{}`, fakeModels{})
+	none := newEnv(t, `{}`, &fakeModels{})
 	tools, err = none.s.Tools(context.Background(), userPrincipal("a"), none.srv)
 	if err != nil || len(tools) != 2 || enum(tools[0]) != nil {
 		t.Fatalf("tools without usable models = %+v, %v", tools, err)
@@ -306,7 +305,7 @@ func TestGenerateImage(t *testing.T) {
 	})
 
 	t.Run("no usable model", func(t *testing.T) {
-		none := newEnv(t, `{}`, fakeModels{})
+		none := newEnv(t, `{}`, &fakeModels{})
 		wantToolError(t, none.call(t, p, "generate_image", `{"prompt":"a cat"}`), "model_not_allowed")
 		if none.relay.generations != 0 {
 			t.Fatal("the relay was called")
@@ -319,7 +318,7 @@ func TestGenerateImage(t *testing.T) {
 	})
 
 	t.Run("a model listing failure is an upstream failure", func(t *testing.T) {
-		bad := newEnv(t, `{}`, fakeModels{err: errors.New("portal down")})
+		bad := newEnv(t, `{}`, &fakeModels{err: errors.New("portal down")})
 		if _, err := bad.s.Call(context.Background(), p, bad.srv, "generate_image", json.RawMessage(`{"prompt":"x"}`)); err == nil {
 			t.Fatal("want an error")
 		}
@@ -418,7 +417,7 @@ func TestEditImage(t *testing.T) {
 	}
 
 	t.Run("a model without edit support when none is named", func(t *testing.T) {
-		only := newEnv(t, `{}`, fakeModels{image: []string{"sdxl"}})
+		only := newEnv(t, `{}`, &fakeModels{image: []string{"sdxl"}})
 		wantToolError(t, only.call(t, p, "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, dataURL("image/png", pngBytes))), "edit_not_supported")
 	})
 
@@ -549,18 +548,24 @@ func TestImageIDsPerPrincipalAreCapped(t *testing.T) {
 	e := newEnv(t, `{}`, models)
 	e.relay.body = okBody("png", pngBytes)
 	p := userPrincipal("a")
-	var first string
+	var first, second string
 	for i := 0; i < maxImageIDsPerPrincipal+1; i++ {
 		e.clock.advance(time.Second) // a distinct creation time per id
 		m := idsLine.FindStringSubmatch(text(e.call(t, p, "generate_image", `{"prompt":"x"}`)))
 		if m == nil {
 			t.Fatal("no id")
 		}
-		if i == 0 {
+		switch i {
+		case 0:
 			first = m[1]
+		case 1:
+			second = m[1]
 		}
 	}
 	wantToolError(t, e.call(t, p, "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, first)), "image_not_found")
+	if res := e.call(t, p, "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, second)); res.IsError {
+		t.Fatalf("the second id must survive the eviction: %+v", res)
+	}
 }
 
 func TestImageBackendFailureWording(t *testing.T) {
@@ -606,5 +611,75 @@ func TestImagesAreReturnedEvenWhenTheIdsCannotBeKept(t *testing.T) {
 	res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x"}`)
 	if res.IsError || len(res.Content) != 3 || !strings.Contains(text(res), "image ids: none") {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestModelListingIsReadOncePerToolsListAndPerCall(t *testing.T) {
+	m := &fakeModels{image: []string{"flux"}, edit: []string{"flux"}}
+	e := newEnv(t, `{}`, m)
+	if _, err := e.s.Tools(context.Background(), userPrincipal("a"), e.srv); err != nil || m.calls != 1 {
+		t.Fatalf("tools/list read the listing %d times (%v)", m.calls, err)
+	}
+	m.calls = 0
+	e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, dataURL("image/png", pngBytes)))
+	if m.calls != 1 {
+		t.Fatalf("an edit call read the listing %d times", m.calls)
+	}
+}
+
+type flakyStore struct {
+	Store
+	okInserts int
+}
+
+func (f *flakyStore) InsertMcpImage(ctx context.Context, img routing.McpImage, limit int) error {
+	if f.okInserts == 0 {
+		return errors.New("disk full")
+	}
+	f.okInserts--
+	return f.Store.InsertMcpImage(ctx, img, limit)
+}
+
+func TestPartialKeepListsEveryStoredId(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	e.s.o.Store = &flakyStore{Store: e.store, okInserts: 1}
+	e.relay.body = okBody("png", pngBytes, jpegBytes)
+	res := e.call(t, userPrincipal("a"), "generate_image", `{"prompt":"x","n":2}`)
+	m := regexp.MustCompile(`image ids: (img_[0-9a-f]{24}) \(1 of 2 images could not be kept\)`).FindStringSubmatch(text(res))
+	if m == nil || len(res.Content) != 3 {
+		t.Fatalf("result = %+v", res)
+	}
+	if _, err := e.store.McpImage(context.Background(), m[1]); err != nil {
+		t.Fatalf("the listed id is not stored: %v", err)
+	}
+}
+
+func TestEditSourcesShareOneByteBudget(t *testing.T) {
+	e := newEnv(t, `{}`, models)
+	half := append(slices.Clone(pngBytes), make([]byte, 600<<10)...) // two of these exceed 1 MiB
+	img := dataURL("image/png", half)
+	wantToolError(t, e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q,"mask":%q}`, img, img)), "invalid_arguments")
+	if e.relay.edit != nil {
+		t.Fatal("the relay was called")
+	}
+	if res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, img)); res.IsError {
+		t.Fatalf("one source within the budget: %+v", res)
+	}
+}
+
+func TestHTTPSSourceRedirectToHTTPIsRefused(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(pngBytes) }))
+	defer plain.Close()
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/b.png", http.StatusFound)
+	}))
+	defer ts.Close()
+	pool := ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	e := newEnv(t, `{}`, models)
+	e.s.transform = func(o safefetch.Options) safefetch.Options { return safefetchtest.LoopbackOptions(o, pool) }
+	res := e.call(t, userPrincipal("a"), "edit_image", fmt.Sprintf(`{"prompt":"x","image":%q}`, ts.URL))
+	wantToolError(t, res, "invalid_url")
+	if e.relay.edit != nil {
+		t.Fatal("the relay was called")
 	}
 }

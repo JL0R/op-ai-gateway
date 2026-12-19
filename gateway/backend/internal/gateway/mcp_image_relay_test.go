@@ -95,6 +95,10 @@ func TestRelayRefusesWithoutACredential(t *testing.T) {
 	if _, _, err := (mcpImageRelay{s: srv}).Generate(context.Background(), svc, "images", nil); err == nil {
 		t.Fatal("want an error for a service principal without a bearer")
 	}
+	noToken := mcpgw.Principal{Token: auth.Token{UserID: "usr_1"}} // neither a token nor the full grant
+	if _, _, err := (mcpImageRelay{s: srv}).Generate(context.Background(), noToken, "images", nil); err == nil {
+		t.Fatal("want an error for a user principal with no token and no full grant")
+	}
 	bare := &Server{selfBaseURL: srv.selfBaseURL}
 	if _, _, err := (mcpImageRelay{s: bare}).Generate(context.Background(), mcpgw.Principal{Token: auth.Token{UserID: "u"}}, "images", nil); err == nil {
 		t.Fatal("want an error without the internal secret")
@@ -165,6 +169,22 @@ func TestMCPImageUsageIsAttributed(t *testing.T) {
 	assertMCPUsage(lastUsageEvent(t, srv), 2)
 }
 
+// A service principal's forwarded bearer authenticates at the real images
+// endpoint (no user header), and the usage row lands on the service.
+func TestMCPImageServicePrincipalThroughTheRelay(t *testing.T) {
+	srv, img, imgSrv := mcpImageEnv(t)
+	srv.Tokens.(*auth.TokenStore).AddPlainToken(auth.Token{ID: "tok_svc", ServiceID: "svc_1", ServiceName: "Svc", Kind: "service", Active: true, Scopes: []string{scopeLLMInvoke}}, "svc-secret")
+	p := mcpgw.Principal{Token: auth.Token{ID: "tok_svc", ServiceID: "svc_1", Kind: "service", Scopes: []string{scopeLLMInvoke}}, Bearer: "Bearer svc-secret"}
+	res, err := img.Call(context.Background(), p, imgSrv, "generate_image", json.RawMessage(`{"prompt":"a cat","model":"sd-turbo"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("generate_image = %+v, %v", res, err)
+	}
+	ev := lastUsageEvent(t, srv)
+	if ev.ServiceID != "svc_1" || ev.TokenID != "tok_svc" || ev.SessionSource != "mcp" || ev.SessionID != "mcp:images" || ev.BillingUnit != usage.BillingUnitImage {
+		t.Fatalf("event = %+v", ev)
+	}
+}
+
 func TestMCPImageRefusesTheCallersForbiddenModel(t *testing.T) {
 	_, img, imgSrv := mcpImageEnv(t)
 	p := mcpgw.Principal{Token: auth.Token{ID: "tok_mcp", UserID: "usr_dev", Scopes: []string{"gateway:use"}}}
@@ -177,13 +197,11 @@ func TestMCPImageRefusesTheCallersForbiddenModel(t *testing.T) {
 func TestMCPImageModelsFollowTheCallersRights(t *testing.T) {
 	srv, _, _ := mcpImageEnv(t)
 	token := auth.Token{ID: "tok_mcp", UserID: "usr_dev", Scopes: []string{"gateway:use"}}
-	for _, edit := range []bool{false, true} {
-		got, err := srv.ImageModels(context.Background(), token, edit)
-		if err != nil || !slices.Contains(got, "sd-turbo") {
-			t.Fatalf("image models (edit %v) = %v, %v", edit, got, err)
-		}
+	image, edit, err := srv.ImageModels(context.Background(), token)
+	if err != nil || !slices.Contains(image, "sd-turbo") || !slices.Contains(edit, "sd-turbo") {
+		t.Fatalf("image models = %v, edit %v, %v", image, edit, err)
 	}
-	if _, err := (&Server{}).ImageModels(context.Background(), auth.Token{}, false); err == nil {
+	if _, _, err := (&Server{}).ImageModels(context.Background(), auth.Token{}); err == nil {
 		t.Fatal("want an error without a portal")
 	}
 }

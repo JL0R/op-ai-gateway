@@ -365,8 +365,9 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   usage row therefore carries `session_source = "mcp"` and session id `mcp:<slug>`, and the activity
   view names the source "MCP".
 - **No widening of the loopback.** The pair still names only users; a service principal
-  authenticates by its own bearer. The relay refuses a request it cannot sign (no self address, no
-  secret, a service principal without a bearer).
+  authenticates by its own bearer. The relay refuses a request it cannot sign and fails closed: no self address, no
+  secret, a service principal without a bearer, or a user principal that is neither the full grant nor
+  carries a token to run as.
 - **Models.** `Models.ImageModels` is the caller's own model listing (`Portal.Models`) filtered by the
   `Image` or `ImageEdit` flag, so the `model` enum of a tool lists only what this caller may use,
   intersected with the instance's `models`. A caller with no usable model still sees the tools and
@@ -398,12 +399,12 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   file parts), the only form `/v1/images/edits` accepts.
 - **`image` and `mask`** are an **image id** of this principal, a `data:` URL (base64 png, jpeg or
   webp) or an `https` URL. The bytes of every source are sniffed: the type must be png, jpeg or webp
-  and a `data:` URL must hold the type it names. A source above the gateway's image upload limit
-  (`imageEditBodyLimit`) is `invalid_arguments`. File paths, `file:` and plain `http` URLs are
+  and a `data:` URL must hold the type it names. The sources of one call (image and mask) share one
+  byte budget, the gateway's image upload limit (`imageEditBodyLimit`); beyond it is `invalid_arguments`. File paths, `file:` and plain `http` URLs are
   `invalid_arguments`.
 - **The `https` fetch** uses `internal/safefetch` under the public-address rule of
   [ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding):
-  checked on every hop and pinned against rebinding, never a private, loopback or mesh address or one
+  checked on every hop and pinned against rebinding, `https` on every hop (a redirect to plain `http` is `invalid_url`), never a private, loopback or mesh address or one
   of the gateway's own listeners (`safefetch.OwnAddrs`), 20 s, at most 5 redirects, the download capped
   at the upload limit. A refused hop is the tool error `address_not_public` (or `too_many_redirects`,
   `invalid_url`) without the address; any other failure is `fetch_failed` with a short cause.
@@ -422,8 +423,10 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   error `image_not_found`.
 - At most **200** live ids per principal; storing one more evicts the oldest (done by the store). A
   sweeper deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
-- If keeping an id fails after the image was made (and billed), the images are still returned and the
-  text says `image ids: none (the images could not be kept)`; the cause is logged.
+- If keeping an id fails after the image was made (and billed), the images are still returned. The
+  ids stored before the failure are all listed, so no stored row goes unreported; the text then says
+  `(N of M images could not be kept)`, or `image ids: none (the images could not be kept)`; the cause
+  is logged.
 - Linking out to a gateway-hosted image URL (`resource_link`) is not offered: it would need an
   authenticated blob URL for external clients. Inline images and ids serve both the harnesses and the
   portal chat.

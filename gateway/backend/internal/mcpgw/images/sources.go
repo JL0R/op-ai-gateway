@@ -44,20 +44,27 @@ func sniffSource(data []byte) (string, bool) {
 // resolveSource turns an image or mask argument into bytes: an image id of this
 // principal, a data: URL, or an https URL fetched under the public-address rule.
 // Anything else (a file path included) is invalid_arguments.
-func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref string) (source, error) {
+func (s *Server) resolveSource(ctx context.Context, p mcpgw.Principal, ref string, limit int64) (source, error) {
 	ref = strings.TrimSpace(ref)
+	if limit <= 0 {
+		return source{}, invalid("the images are larger than the upload limit")
+	}
 	switch {
 	case isID(ref):
-		return s.load(ctx, p, ref)
+		src, err := s.load(ctx, p, ref)
+		if err == nil && int64(len(src.data)) > limit {
+			return source{}, invalid("the images are larger than the upload limit")
+		}
+		return src, err
 	case strings.HasPrefix(strings.ToLower(ref), "data:"):
-		return s.dataSource(ref)
+		return s.dataSource(ref, limit)
 	case strings.HasPrefix(strings.ToLower(ref), "https://"):
-		return s.fetchSource(ctx, ref)
+		return s.fetchSource(ctx, ref, limit)
 	}
 	return source{}, invalid("an image is an image id, a data: URL or an https URL; file paths are not accepted")
 }
 
-func (s *Server) dataSource(ref string) (source, error) {
+func (s *Server) dataSource(ref string, limit int64) (source, error) {
 	head, payload, ok := strings.Cut(ref[len("data:"):], ",")
 	if !ok {
 		return source{}, invalid("the data: URL is malformed")
@@ -66,7 +73,7 @@ func (s *Server) dataSource(ref string) (source, error) {
 	if !ok || !sourceTypes[label] {
 		return source{}, invalid("a data: URL must be base64 png, jpeg or webp")
 	}
-	if int64(base64.StdEncoding.DecodedLen(len(payload))) > s.o.MaxSourceBytes+2 {
+	if int64(base64.StdEncoding.DecodedLen(len(payload))) > limit+2 {
 		return source{}, invalid("the image is larger than the upload limit")
 	}
 	data, err := base64.StdEncoding.DecodeString(payload)
@@ -75,7 +82,7 @@ func (s *Server) dataSource(ref string) (source, error) {
 			return source{}, invalid("the data: URL is not valid base64")
 		}
 	}
-	if int64(len(data)) > s.o.MaxSourceBytes {
+	if int64(len(data)) > limit {
 		return source{}, invalid("the image is larger than the upload limit")
 	}
 	sniffed, ok := sniffSource(data)
@@ -88,7 +95,7 @@ func (s *Server) dataSource(ref string) (source, error) {
 // fetchSource downloads an https image. The client dials only public addresses
 // (re-checked on every redirect and against DNS rebinding) and never the
 // gateway's own listeners; the body is capped at the upload limit.
-func (s *Server) fetchSource(ctx context.Context, ref string) (source, error) {
+func (s *Server) fetchSource(ctx context.Context, ref string, limit int64) (source, error) {
 	u, err := url.Parse(ref)
 	if err != nil || len(ref) > maxSourceURLChars || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return source{}, invalid("the image URL must be an https URL")
@@ -98,8 +105,15 @@ func (s *Server) fetchSource(ctx context.Context, ref string) (source, error) {
 		DenyAddrs:    s.o.Fetch.DenyAddrs,
 		Timeout:      sourceFetchTimeout,
 		MaxRedirects: maxSourceRedirects,
-		MaxBytes:     s.o.MaxSourceBytes,
-		UserAgent:    "op-ai-gateway-mcp-images",
+		MaxBytes:     limit,
+		// Every hop stays https: a redirect cannot downgrade the fetch.
+		CheckURL: func(u *url.URL) error {
+			if u.Scheme != "https" {
+				return safefetch.ErrSchemeNotAllowed
+			}
+			return nil
+		},
+		UserAgent: "op-ai-gateway-mcp-images",
 	}
 	if s.transform != nil {
 		o = s.transform(o)

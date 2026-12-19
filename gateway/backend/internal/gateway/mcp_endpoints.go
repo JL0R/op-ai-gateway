@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	// mcpSourceHeaderName marks a request an in-process caller (the portal chat,
-	// hosted web search) makes on the loopback; it is honoured only with the
-	// internal secret and removed from every other request.
+	// mcpSourceHeaderName marks a request the built-in MCP image tools make on
+	// the loopback. With the internal secret it sets the usage row's session
+	// source to "mcp" (session_extract.go), which takes the row out of the
+	// compare chain, so only requests that are MCP tool calls may carry it. It
+	// is removed from every request without the secret.
 	mcpSourceHeaderName = "X-OP-MCP-Source"
 	// mcpRecheckEvery is how often an open /mcp request re-resolves its token,
 	// the module switch and its effective server set.

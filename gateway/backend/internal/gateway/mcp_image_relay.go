@@ -84,27 +84,34 @@ func (s *Server) setMCPImageHeaders(req *http.Request, p mcpgw.Principal, slug, 
 		req.Header.Set("Authorization", p.Bearer)
 		return nil
 	}
+	// Fail closed: a user principal is either the portal chat's full grant or has
+	// a token to run as. Anything else would run with the bare user's rights.
+	if !p.FullGrant && p.Token.ID == "" {
+		return errMCPRelayUnavailable
+	}
 	req.Header.Set(internalUserHeaderName, p.Token.UserID)
-	if !p.FullGrant && p.Token.ID != "" {
+	if !p.FullGrant {
 		req.Header.Set(runAsHeaderName, p.Token.ID)
 	}
 	return nil
 }
 
-// ImageModels lists the gateway models token may use for images, or for image
-// edits: its own model listing, filtered by the image flags. It implements
-// images.Models.
-func (s *Server) ImageModels(ctx context.Context, token auth.Token, edit bool) ([]string, error) {
+// ImageModels lists the gateway models token may use for images and, of those,
+// the ones that take a source image: its own model listing filtered by the
+// Image and ImageEdit flags. It implements images.Models.
+func (s *Server) ImageModels(ctx context.Context, token auth.Token) (image, edit []string, err error) {
 	if s.Portal == nil {
-		return nil, errors.New("the portal is not configured")
+		return nil, nil, errors.New("the portal is not configured")
 	}
-	var out []string
 	for _, m := range s.Portal.Models(ctx, token).Data {
-		if edit && m.ImageEdit || !edit && m.Image {
-			out = append(out, m.ID)
+		if m.Image {
+			image = append(image, m.ID)
+		}
+		if m.ImageEdit {
+			edit = append(edit, m.ID)
 		}
 	}
-	return out, nil
+	return image, edit, nil
 }
 
 // mcpImageOptions wires the image server to this gateway: the loopback relay as

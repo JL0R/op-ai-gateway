@@ -40,10 +40,11 @@ type Relay interface {
 	Edit(ctx context.Context, p mcpgw.Principal, slug, contentType string, body []byte) (status int, respBody []byte, err error)
 }
 
-// Models lists the gateway model names the token may use for images (edit:
-// those that also take a source image), as its own model listing shows them.
+// Models lists the gateway model names the token may use for images, and the
+// subset that also takes a source image (edit), as its own model listing shows
+// them. One call answers both, so a tool listing or a call reads the listing once.
 type Models interface {
-	ImageModels(ctx context.Context, token auth.Token, edit bool) ([]string, error)
+	ImageModels(ctx context.Context, token auth.Token) (image, edit []string, err error)
 }
 
 // Store keeps the image ids. *routing.Store satisfies it.
@@ -159,10 +160,9 @@ func (s *Server) Tools(ctx context.Context, p mcpgw.Principal, srv routing.McpSe
 	if err != nil {
 		return nil, err
 	}
-	gen, genErr := s.allowed(ctx, p, set, false)
-	edit, editErr := s.allowed(ctx, p, set, true)
-	if genErr != nil || editErr != nil {
-		slog.WarnContext(ctx, "mcp images: listing the usable models failed", "server", srv.Slug, "error", errors.Join(genErr, editErr))
+	gen, edit, err := s.allowed(ctx, p, set)
+	if err != nil {
+		slog.WarnContext(ctx, "mcp images: listing the usable models failed", "server", srv.Slug, "error", err)
 	}
 	return []mcpgw.Tool{{
 		Name: toolGenerate, Title: "Generate image", Description: generateDescription,
@@ -214,45 +214,47 @@ func settingsOf(srv routing.McpServer) (mcpconf.ImagesSettings, error) {
 	return set, nil
 }
 
-// allowed is the models the caller may use on this instance: its own usable
-// models, narrowed to the instance's list when that is set, in the listing's order.
-func (s *Server) allowed(ctx context.Context, p mcpgw.Principal, set mcpconf.ImagesSettings, edit bool) ([]string, error) {
+// allowed is the models the caller may use on this instance, for images and for
+// edits: its own usable models, narrowed to the instance's list when that is
+// set, in the listing's order. The listing is read once.
+func (s *Server) allowed(ctx context.Context, p mcpgw.Principal, set mcpconf.ImagesSettings) (image, edit []string, err error) {
 	if s.o.Models == nil {
-		return nil, errors.New("images: no model listing configured")
+		return nil, nil, errors.New("images: no model listing configured")
 	}
-	usable, err := s.o.Models.ImageModels(ctx, p.Token, edit)
+	image, edit, err = s.o.Models.ImageModels(ctx, p.Token)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(set.Models) == 0 {
-		return usable, nil
+		return image, edit, nil
 	}
 	listed := make(map[string]bool, len(set.Models))
 	for _, m := range set.Models {
 		listed[m] = true
 	}
-	out := make([]string, 0, len(usable))
-	for _, m := range usable {
-		if listed[m] {
-			out = append(out, m)
+	narrow := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		for _, m := range in {
+			if listed[m] {
+				out = append(out, m)
+			}
 		}
+		return out
 	}
-	return out, nil
+	return narrow(image), narrow(edit), nil
 }
 
 // pick resolves the model of a call. requested is the argument; with none the
 // instance default is used when the caller may use it, else the first usable
 // model. For an edit a usable model without edit support is edit_not_supported.
 func (s *Server) pick(ctx context.Context, p mcpgw.Principal, set mcpconf.ImagesSettings, requested string, edit bool) (string, error) {
-	imgModels, err := s.allowed(ctx, p, set, false)
+	imgModels, editModels, err := s.allowed(ctx, p, set)
 	if err != nil {
 		return "", err
 	}
 	usable := imgModels
 	if edit {
-		if usable, err = s.allowed(ctx, p, set, true); err != nil {
-			return "", err
-		}
+		usable = editModels
 	}
 	if requested != "" {
 		switch {
@@ -374,13 +376,15 @@ func (s *Server) edit(ctx context.Context, p mcpgw.Principal, srv routing.McpSer
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	img, err := s.resolveSource(ctx, p, a.Image)
+	// The sources of one call share one byte budget: together they cannot exceed
+	// what the edit endpoint reads.
+	img, err := s.resolveSource(ctx, p, a.Image, s.o.MaxSourceBytes)
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
 	var mask *source
 	if strings.TrimSpace(a.Mask) != "" {
-		m, err := s.resolveSource(ctx, p, a.Mask)
+		m, err := s.resolveSource(ctx, p, a.Mask, s.o.MaxSourceBytes-int64(len(img.data)))
 		if err != nil {
 			return mcpgw.Result{}, err
 		}
@@ -412,9 +416,15 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return mcpgw.Result{}, errors.New("the image response is not readable")
 	}
-	if _, err := imagewire.PartsFrom(decoded); err != nil {
-		// No usable image, or a format that cannot be named: the chat's codes.
-		return mcpgw.ToolError(err.Error(), ""), nil
+	produced := 0
+	for _, item := range decoded.Data {
+		if item.B64JSON != "" {
+			produced++
+		}
+	}
+	if produced == 0 {
+		// The chat's codes, in the order PartsFrom checks them.
+		return mcpgw.ToolError(imagewire.NoImageMessage, ""), nil
 	}
 	mimeType, err := imagewire.MediaType(decoded.OutputFormat)
 	if err != nil {
@@ -422,7 +432,7 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 	}
 	var blocks []mcpgw.Content
 	var ids []string
-	stored := true
+	keeping := true
 	for _, item := range decoded.Data {
 		if item.B64JSON == "" {
 			continue
@@ -432,21 +442,26 @@ func (s *Server) result(ctx context.Context, p mcpgw.Principal, srv routing.McpS
 			return mcpgw.Result{}, errors.New("the image response is not readable")
 		}
 		blocks = append(blocks, mcpgw.Content{Type: "image", Data: raw, MimeType: mimeType})
-		if !stored {
+		if !keeping {
 			continue
 		}
 		id, err := s.keep(ctx, p, srv, mimeType, raw)
 		if err != nil {
-			// The image exists and was billed: hand it over without an id.
+			// The image exists and was billed: hand it over without an id. The
+			// ids kept before the failure are all listed, so no stored row is
+			// left that the caller was not told about.
 			slog.ErrorContext(ctx, "mcp images: keeping an image id failed", "server", srv.Slug, "error", err)
-			stored, ids = false, nil
+			keeping = false
 			continue
 		}
 		ids = append(ids, id)
 	}
-	idText := "none (the images could not be kept)"
-	if stored {
-		idText = strings.Join(ids, ", ")
+	idText := strings.Join(ids, ", ")
+	switch {
+	case len(ids) == 0:
+		idText = "none (the images could not be kept)"
+	case len(ids) < len(blocks):
+		idText += fmt.Sprintf(" (%d of %d images could not be kept)", len(blocks)-len(ids), len(blocks))
 	}
 	text := fmt.Sprintf("model: %s\ncount: %d\nimage ids: %s", model, len(blocks), idText)
 	return mcpgw.Result{Content: append([]mcpgw.Content{{Type: "text", Text: text}}, blocks...)}, nil
