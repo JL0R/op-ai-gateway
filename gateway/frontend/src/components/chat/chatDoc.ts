@@ -33,12 +33,33 @@ import type { SpokenSection } from '../shared/spokenSections';
 // vocabulary). `pending` is written by a server checkpoint while a run is live;
 // `interrupted` is derived on reopen (Task 3.4) when a pending turn has no
 // active run. Kept on every ChatUiMessage so it round-trips through save/load.
-export type ChatMessageStatus = 'pending' | 'complete' | 'error' | 'canceled' | 'interrupted';
+// 'awaiting_approval' is the status of an assistant turn whose run ended on tool calls that
+// need the user's approval (see ChatUiMessage.pendingApproval).
+export type ChatMessageStatus =
+  'pending' | 'complete' | 'error' | 'canceled' | 'interrupted' | 'awaiting_approval';
+
+// One tool call of an assistant turn. The stored document spells it tool_calls[{id, server_slug,
+// tool, arguments}]; toUiMessage / toStoredMessage convert at the document boundary.
+export type ChatToolCall = {
+  id: string;
+  serverSlug: string;
+  tool: string;
+  arguments: unknown;
+};
 
 export type ChatUiMessage = {
   id: string;
-  role: 'user' | 'assistant';
+  // 'tool' is the stored result of one tool call (toolCallId, content, outcome); it is part of
+  // the document and the model's history but is rendered inside the assistant turn that made the
+  // call, never as a bubble of its own.
+  role: 'user' | 'assistant' | 'tool';
   content: ChatContent;
+  // An assistant turn's tool calls, and the ids among them still waiting for the user's approval.
+  toolCalls?: ChatToolCall[];
+  pendingApproval?: string[];
+  // A tool message: the call it answers and how the call ended (the call record's outcome word).
+  toolCallId?: string;
+  outcome?: string;
   reasoning?: string;
   reasoningMs?: number;
   ttftMs?: number;
@@ -1162,12 +1183,62 @@ export function audioTurnContent(url: string): ChatContent {
   return [{ type: 'audio_url', audio_url: { url } }];
 }
 
+// The tool keys of a stored message are snake_case like the document's other additive keys; the
+// UI message spells them camelCase. A message with none of them is returned as it is (the same
+// object), so a document without tool calls reads and writes exactly as before.
+type StoredMessage = ChatUiMessage & {
+  tool_calls?: { id: string; server_slug: string; tool: string; arguments: unknown }[];
+  pending_approval?: string[];
+  tool_call_id?: string;
+};
+
+export function toUiMessage(stored: StoredMessage): ChatUiMessage {
+  if (!stored.tool_calls && !stored.pending_approval && !stored.tool_call_id) return stored;
+  const {
+    tool_calls: toolCalls,
+    pending_approval: pendingApproval,
+    tool_call_id: toolCallId,
+    ...rest
+  } = stored;
+  const message: ChatUiMessage = { ...rest };
+  if (toolCalls) {
+    message.toolCalls = toolCalls.map((c) => ({
+      id: c.id,
+      serverSlug: c.server_slug,
+      tool: c.tool,
+      arguments: c.arguments,
+    }));
+  }
+  if (pendingApproval) message.pendingApproval = pendingApproval;
+  if (toolCallId) message.toolCallId = toolCallId;
+  return message;
+}
+
+export function toStoredMessage(message: ChatUiMessage): StoredMessage {
+  if (!message.toolCalls && !message.pendingApproval && !message.toolCallId) return message;
+  const { toolCalls, pendingApproval, toolCallId, ...rest } = message;
+  const stored: StoredMessage = { ...rest };
+  if (toolCalls) {
+    stored.tool_calls = toolCalls.map((c) => ({
+      id: c.id,
+      server_slug: c.serverSlug,
+      tool: c.tool,
+      arguments: c.arguments,
+    }));
+  }
+  if (pendingApproval) stored.pending_approval = pendingApproval;
+  if (toolCallId) stored.tool_call_id = toolCallId;
+  return stored;
+}
+
 // Coerce an opaque `content` blob into a well-formed active-chat document,
 // applying sane defaults for anything missing/mistyped.
 export function normalizeDoc(content: unknown): ActiveChatDoc {
   const doc = (content ?? {}) as { settings?: Partial<ChatSettings>; messages?: unknown };
   const s = doc.settings ?? {};
-  const messages = Array.isArray(doc.messages) ? (doc.messages as ChatUiMessage[]) : [];
+  const messages = Array.isArray(doc.messages)
+    ? (doc.messages as StoredMessage[]).map(toUiMessage)
+    : [];
   // The thread's kind, which every kind-keyed fragment below keys off.
   const kind = typeof s.kind === 'string' ? s.kind : DEFAULTS.kind;
   return {
@@ -1332,7 +1403,11 @@ export function byNewest(list: ChatSummary[]): ChatSummary[] {
 // `.length` covers both the string and (defensively) the array shape.
 export function pruneEmptyAssistantTail(list: ChatUiMessage[]): ChatUiMessage[] {
   const last = list.at(-1);
-  const empty = last?.role === 'assistant' && last.content.length === 0 && !last.reasoning;
+  const empty =
+    last?.role === 'assistant' &&
+    last.content.length === 0 &&
+    !last.reasoning &&
+    !last.toolCalls?.length;
   return empty ? list.slice(0, -1) : list;
 }
 

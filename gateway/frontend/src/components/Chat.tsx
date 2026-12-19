@@ -1116,6 +1116,9 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               </Typography>
             )}
             {c.messages.map((message, index) => {
+              // A tool message is the stored result of a call; it is shown inside the
+              // assistant turn that made the call (tool-call blocks), not as a bubble.
+              if (message.role === 'tool') return null;
               const handlers = c.handlersFor(message.id);
               const isLast = index === c.messages.length - 1;
               const previous = index > 0 ? c.messages[index - 1] : undefined;

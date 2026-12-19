@@ -381,6 +381,11 @@ func normalizeChatContent(content json.RawMessage) json.RawMessage {
 type ChatAPIMessage struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
+	// ToolCalls are an assistant message's calls and ToolCallID names the call a
+	// "tool" message answers (see service_chats_tools.go). Both are absent from
+	// every other message.
+	ToolCalls  []ChatAPIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string            `json:"tool_call_id,omitempty"`
 }
 
 // ChatRunSettings are the per-chat generation settings a run uses.
@@ -912,15 +917,38 @@ func buildAPIHistory(systemPrompt string, messages []json.RawMessage) []ChatAPIM
 	if strings.TrimSpace(systemPrompt) != "" {
 		out = append(out, ChatAPIMessage{Role: "system", Content: json.RawMessage(mustJSONString(systemPrompt))})
 	}
+	answered := answeredToolCalls(messages)
+	replayed := map[string]bool{}
 	for _, m := range messages {
 		var pm struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
+			Role       string           `json:"role"`
+			Content    json.RawMessage  `json:"content"`
+			ToolCalls  []StoredToolCall `json:"tool_calls"`
+			ToolCallID string           `json:"tool_call_id"`
+			Outcome    string           `json:"outcome"`
 		}
 		if err := json.Unmarshal(m, &pm); err != nil || pm.Role == "" {
 			continue
 		}
-		out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
+		switch pm.Role {
+		case "tool":
+			if !replayed[pm.ToolCallID] {
+				continue // answers a call that was not replayed
+			}
+			// The stored result is replayed for any model: the vision of the
+			// model of THIS run is not known here, and its image parts are
+			// stored blob references that resolveChatBlobRefs inlines.
+			content := ToolResultForModel(StoredToolResult{ToolCallID: pm.ToolCallID, Content: pm.Content, Outcome: pm.Outcome}, true)
+			out = append(out, ChatAPIMessage{Role: "tool", Content: content, ToolCallID: pm.ToolCallID})
+		case "assistant":
+			calls := replayToolCalls(pm.ToolCalls, answered)
+			for _, c := range calls {
+				replayed[c.ID] = true
+			}
+			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content, ToolCalls: calls})
+		default:
+			out = append(out, ChatAPIMessage{Role: pm.Role, Content: pm.Content})
+		}
 	}
 	return out
 }
@@ -1134,6 +1162,13 @@ type AssistantTurn struct {
 	// phase-2 scalar `spoken_summary`/`spoken_summary_start` keys, which are no longer written
 	// (turns already stored with them stay readable, see SpokenSection).
 	SpokenSections []SpokenSection
+	// ToolCalls, ToolResults and PendingApproval carry a tool-calling answer (spec
+	// 17.2). The writer stores the calls and the pending ids on the assistant
+	// message and one {role:"tool"} message per result right after it. A turn
+	// without them is stored byte for byte as before.
+	ToolCalls       []StoredToolCall
+	ToolResults     []StoredToolResult
+	PendingApproval []string
 }
 
 // SpokenSection locates one spoken <speak> region within a voice answer's full clean text.
@@ -1184,28 +1219,61 @@ func (s *Service) writeAssistant(ctx context.Context, owner auth.Token, chatID s
 	doc := parseChatDoc(content)
 
 	id := "msg_" + compactRandomHex(8)
-	if n := len(doc.Messages); n > 0 {
+	// The turn being written is the trailing assistant message with the tool
+	// messages that follow it; all of it is replaced.
+	start := len(doc.Messages)
+	for start > 0 && messageRole(doc.Messages[start-1]) == "tool" {
+		start--
+	}
+	if start > 0 && messageRole(doc.Messages[start-1]) == "assistant" {
 		var last struct {
-			ID   string `json:"id"`
-			Role string `json:"role"`
+			ID string `json:"id"`
 		}
-		if json.Unmarshal(doc.Messages[n-1], &last) == nil && last.Role == "assistant" {
-			if last.ID != "" {
-				id = last.ID
-			}
-			doc.Messages = doc.Messages[:n-1] // drop, we re-append below
+		if json.Unmarshal(doc.Messages[start-1], &last) == nil && last.ID != "" {
+			id = last.ID
 		}
+		doc.Messages = doc.Messages[:start-1] // drop, we re-append below
 	}
 	raw, err := buildAssistantMessage(id, status, turn)
 	if err != nil {
 		return err
 	}
+	toolMsgs, err := buildToolMessages(turn.ToolResults)
+	if err != nil {
+		return err
+	}
+	newTurnFrom := len(doc.Messages)
 	doc.Messages = append(doc.Messages, raw)
+	doc.Messages = append(doc.Messages, toolMsgs...)
 
 	// Only the turn just built is unvetted; the messages before it were stored --
 	// and their references verified -- by an earlier commit, so a checkpoint, which
 	// runs every few seconds, does no ownership lookups for them.
-	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, len(doc.Messages)-1)
+	return s.commitTurnWithRetention(ctx, chatID, row, doc, turn, status, newTurnFrom)
+}
+
+// messageRole is the role of a stored message, "" when it has none.
+func messageRole(raw json.RawMessage) string {
+	var m struct {
+		Role string `json:"role"`
+	}
+	_ = json.Unmarshal(raw, &m)
+	return m.Role
+}
+
+// answeredToolCalls is the set of tool call ids that have a stored result.
+func answeredToolCalls(messages []json.RawMessage) map[string]bool {
+	answered := map[string]bool{}
+	for _, m := range messages {
+		var tm struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+		}
+		if json.Unmarshal(m, &tm) == nil && tm.Role == "tool" && tm.ToolCallID != "" {
+			answered[tm.ToolCallID] = true
+		}
+	}
+	return answered
 }
 
 // buildAssistantMessage renders the stored assistant message JSON for turn under
@@ -1249,6 +1317,12 @@ func buildAssistantMessage(id, status string, turn AssistantTurn) (json.RawMessa
 		// spoken_summary/spoken_summary_start are gone, so even a single section is a
 		// one-element array. A turn with no section carries no key at all.
 		msg["spoken_sections"] = turn.SpokenSections
+	}
+	if len(turn.ToolCalls) > 0 {
+		msg["tool_calls"] = storedToolCalls(turn.ToolCalls)
+	}
+	if len(turn.PendingApproval) > 0 {
+		msg["pending_approval"] = turn.PendingApproval
 	}
 	return json.Marshal(msg)
 }
@@ -1303,6 +1377,12 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 	if err != nil {
 		return err
 	}
+	// Tool results are the first thing to give when the document nears its cap
+	// (spec 17.2): the answer must not fail with portal.chat_too_large because of
+	// them. A document without tool messages is not touched.
+	capBytes := float64(MaxChatContentBytes)
+	budget := int(ToolResultCompactAt*capBytes) - len(doc.Settings) - 64
+	doc.Messages = compactOldToolResults(doc.Messages, budget)
 	return s.commitChatRun(ctx, row, row.Title, doc, blobs, deleteBlobIDs)
 }
 

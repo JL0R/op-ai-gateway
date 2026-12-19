@@ -28,6 +28,7 @@ import {
   pruneEmptyAssistantTail,
   reasoningSetting,
   SAVE_DEBOUNCE_MS,
+  toStoredMessage,
   transcriptionSetting,
   voiceChatSetting,
   type ActiveChatDoc,
@@ -219,7 +220,7 @@ export function useChatPersistence(
         // (keyed off the kind by voiceChatSetting): a pick this omits is erased by the next PUT.
         ...voiceChatSetting(chatKindRef.current, voiceSettingsRef.current),
       },
-      messages: pruneEmptyAssistantTail(messagesRef.current),
+      messages: pruneEmptyAssistantTail(messagesRef.current).map(toStoredMessage),
     }),
     [
       modelRef,

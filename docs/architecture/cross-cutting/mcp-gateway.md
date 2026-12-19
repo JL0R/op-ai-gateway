@@ -940,3 +940,40 @@ offer none.
   out and logged (`mcp.prompt_name_invalid`, `mcp.resource_uri_invalid`, `mcp.resource_template_invalid`).
 - **Not offered.** Resource subscriptions. The gateway's client side advertises no sampling or
   elicitation, so a container never asks for them.
+
+## 15. Tool calling in the portal chat: the document format
+
+The portal chat runs the tool loop in the backend (spec 17); this section is the **document format**
+that loop persists and replays. Code: `gateway/backend/internal/portal/service_chats_tools.go`,
+`writeAssistant` and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
+
+- **Messages.** An assistant message gains `tool_calls` (`id`, `server_slug`, `tool`, `arguments`) and,
+  while approvals are open, `pending_approval` (call ids). A new role `tool` holds one result:
+  `tool_call_id`, `content` (an array of parts: `text`, `image_url`), `outcome`. A document without tool
+  calls carries none of these keys and is written exactly as before.
+- **Writer.** `writeAssistant` replaces the trailing block, the last assistant message with the tool
+  messages after it, by the assistant message and one tool message per `AssistantTurn.ToolResults` entry,
+  in order. A checkpoint and the commit therefore overwrite each other and never duplicate. Only the new
+  block is vetted for blob references.
+- **Stored cut.** A result's text is stored cut to 20 000 characters in total, marked
+  `\n[truncated: N characters omitted]`. Image parts (including MCP `image` content, which storing turns
+  into an `image_url` part) go through the chat blob mechanism at commit and are stored as references,
+  never inline. A textual embedded resource becomes a text part, a binary one a short note.
+- **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included), the
+  oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in the
+  commit that writes the answer. Cutting an already cut text adds to its count, so it is idempotent. The
+  answer is not lost to `portal.chat_too_large` because of tool results.
+- **Replay.** `buildAPIHistory` sends an assistant message's calls as OpenAI `tool_calls` with
+  `function.name` `<server_slug>_<tool>` (the aggregate name; portal may not import `mcpgw`, so the
+  helper is a local mirror of `mcpgw.PrefixName`) and `function.arguments` as a JSON string, and each
+  `tool` message as `role: "tool"` with `tool_call_id`. A call with no stored result (an interrupted
+  round) and a result without its call are left out, because an upstream refuses either.
+- **To the model.** `ToolResultForModel` gives text as text (capped at 100 000 characters in the live
+  round), images as `image_url` parts when the model takes images and otherwise the note
+  `[image omitted: model has no image input]`; the caller passes `ModelDTO.Vision` as
+  `modelHasVision`. The replayed history uses the vision form, the blob references being inlined by the
+  existing resolution step.
+- **UI.** `ChatUiMessage` reads these snake_case keys as `toolCalls` (`serverSlug`), `pendingApproval`
+  and `toolCallId`, and writes them back at the document boundary (`toUiMessage`, `toStoredMessage`); the
+  status `awaiting_approval` is a new `ChatMessageStatus`. Title, first/last-user helpers and the
+  empty-tail check ignore tool messages, and the chat view does not render them as bubbles.
