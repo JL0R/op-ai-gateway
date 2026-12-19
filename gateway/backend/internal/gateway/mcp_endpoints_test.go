@@ -33,6 +33,7 @@ const (
 type fakeMCPDirectory struct {
 	mu      sync.Mutex
 	servers map[string][]routing.McpServer
+	granted map[string][]routing.McpServer
 	off     bool
 	err     error // the module switch read error
 	effErr  error // the effective-set read error
@@ -45,6 +46,24 @@ func (d *fakeMCPDirectory) McpEffectiveServers(_ context.Context, t auth.Token, 
 		return nil, d.effErr
 	}
 	return slices.Clone(d.servers[t.ID]), nil
+}
+
+func (d *fakeMCPDirectory) McpGrantedServers(_ context.Context, t auth.Token) ([]routing.McpServer, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.effErr != nil {
+		return nil, d.effErr
+	}
+	return slices.Clone(d.granted[t.ID]), nil
+}
+
+func (d *fakeMCPDirectory) setGranted(tokenID string, servers ...routing.McpServer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.granted == nil {
+		d.granted = map[string][]routing.McpServer{}
+	}
+	d.granted[tokenID] = servers
 }
 
 func (d *fakeMCPDirectory) McpModuleEnabled(context.Context) (bool, error) {

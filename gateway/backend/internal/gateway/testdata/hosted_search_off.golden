@@ -1,0 +1,82 @@
+== stream=true client
+event: response.created
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[],"status":"in_progress"},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[],"status":"in_progress"},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"encrypted_content":"","id":"rs_req_ID","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_text.delta
+data: {"content_index":0,"delta":"think","item_id":"rs_req_ID","output_index":0,"sequence_number":3,"type":"response.reasoning_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_req_ID","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":4,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_req_ID","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":5,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"z ","item_id":"msg_req_ID","output_index":1,"sequence_number":6,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"is ","item_id":"msg_req_ID","output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"w","item_id":"msg_req_ID","output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_text.done
+data: {"content_index":0,"item_id":"rs_req_ID","output_index":0,"sequence_number":9,"text":"think","type":"response.reasoning_text.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"text":"think","type":"reasoning_text"}],"encrypted_content":"","id":"rs_req_ID","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":10,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_req_ID","output_index":1,"sequence_number":11,"text":"z is w","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_req_ID","output_index":1,"part":{"annotations":[],"text":"z is w","type":"output_text"},"sequence_number":12,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"z is w","type":"output_text"}],"id":"msg_req_ID","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":13,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[{"content":[{"text":"think","type":"reasoning_text"}],"encrypted_content":"","id":"rs_req_ID","summary":[],"type":"reasoning"},{"content":[{"annotations":[],"text":"z is w","type":"output_text"}],"id":"msg_req_ID","role":"assistant","status":"completed","type":"message"}],"status":"completed","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}},"sequence_number":14,"type":"response.completed"}
+
+
+== upstream
+{"api_flavor":"openai_responses","model":"qwen-coder","messages":[{"role":"system","content":[{"type":"text","text":"be brief"}]},{"role":"user","content":[{"type":"text","text":"find x"}]},{"role":"assistant","content":[{"type":"text","text":"x is y"}]},{"role":"user","content":[{"type":"text","text":"and z?"}]}],"tools":[{"name":"shell","parameters":{"type":"object"}}],"stream":true}
+== stream=true client
+event: response.created
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[],"status":"in_progress"},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[],"status":"in_progress"},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"arguments":"","call_id":"call_1","id":"fc_call_1","name":"shell","status":"in_progress","type":"function_call"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"{\"cmd\":\"ls\"}","item_id":"fc_call_1","output_index":0,"sequence_number":3,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.done
+data: {"arguments":"{\"cmd\":\"ls\"}","item_id":"fc_call_1","name":"shell","output_index":0,"sequence_number":4,"type":"response.function_call_arguments.done"}
+
+event: response.output_item.done
+data: {"item":{"arguments":"{\"cmd\":\"ls\"}","call_id":"call_1","id":"fc_call_1","name":"shell","status":"completed","type":"function_call"},"output_index":0,"sequence_number":5,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"created_at":0,"id":"resp_req_ID","model":"qwen-coder","object":"response","output":[{"arguments":"{\"cmd\":\"ls\"}","call_id":"call_1","id":"fc_call_1","name":"shell","status":"completed","type":"function_call"}],"status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}},"sequence_number":6,"type":"response.completed"}
+
+
+== upstream
+{"api_flavor":"openai_responses","model":"qwen-coder","messages":[{"role":"system","content":[{"type":"text","text":"be brief"}]},{"role":"user","content":[{"type":"text","text":"find x"}]},{"role":"assistant","content":[{"type":"text","text":"x is y"}]},{"role":"user","content":[{"type":"text","text":"and z?"}]}],"tools":[{"name":"shell","parameters":{"type":"object"}}],"stream":true}
+== stream=false client
+{"id":"resp_mock","object":"response","created_at":0,"status":"completed","model":"qwen-coder","output_text":"z is w","output":[{"type":"reasoning","id":"rs_resp_mock","summary":[],"content":[{"type":"reasoning_text","text":"think"}],"encrypted_content":""},{"type":"message","id":"resp_mock_msg","status":"completed","role":"assistant","content":[{"type":"output_text","text":"z is w","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}
+== upstream
+{"api_flavor":"openai_responses","model":"qwen-coder","messages":[{"role":"system","content":[{"type":"text","text":"be brief"}]},{"role":"user","content":[{"type":"text","text":"find x"}]},{"role":"assistant","content":[{"type":"text","text":"x is y"}]},{"role":"user","content":[{"type":"text","text":"and z?"}]}],"tools":[{"name":"shell","parameters":{"type":"object"}}],"stream":false}
+== stream=false client
+{"id":"resp_mock","object":"response","created_at":0,"status":"completed","model":"qwen-coder","output_text":"","output":[{"type":"function_call","id":"fc_call_1","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"ls\"}","status":"completed"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}
+== upstream
+{"api_flavor":"openai_responses","model":"qwen-coder","messages":[{"role":"system","content":[{"type":"text","text":"be brief"}]},{"role":"user","content":[{"type":"text","text":"find x"}]},{"role":"assistant","content":[{"type":"text","text":"x is y"}]},{"role":"user","content":[{"type":"text","text":"and z?"}]}],"tools":[{"name":"shell","parameters":{"type":"object"}}],"stream":false}

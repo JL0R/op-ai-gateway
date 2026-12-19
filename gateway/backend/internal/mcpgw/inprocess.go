@@ -76,6 +76,44 @@ func (g *Gateway) CallTool(ctx context.Context, p Principal, endpoint, name stri
 	return g.run(ctx, p, e, args, c), nil
 }
 
+// CallServerTool calls tool (its own, unprefixed name) on the server serverID
+// for hosted web search, with the rate limit and the call record of the MCP
+// endpoint, recorded under endpoint. The caller checks the grant; the server is
+// looked up in the principal's granted set (not the mcp_access selection) and
+// must be enabled there, so a grant that lapsed in flight refuses. Every call
+// while the MCP module is off (or its switch unreadable), an ungranted or
+// disabled server and an unknown tool are refused with the unknown-tool result
+// and a refused record. A directory error is returned and never allows.
+func (g *Gateway) CallServerTool(ctx context.Context, p Principal, endpoint, serverID, tool string, args json.RawMessage) (Result, error) {
+	c := &toolCall{principal: p, endpoint: endpoint, tool: tool, clientName: p.ClientName, clientVersion: p.ClientVersion}
+	if !g.moduleOn(ctx) {
+		return g.refuse(ctx, c, tool), nil
+	}
+	granted, err := g.o.Directory.McpGrantedServers(ctx, p.Token)
+	if err != nil {
+		return Result{}, err
+	}
+	i := slices.IndexFunc(granted, func(s routing.McpServer) bool { return s.ID == serverID && s.Enabled })
+	if i < 0 {
+		return g.refuse(ctx, c, tool), nil
+	}
+	c.slug = granted[i].Slug
+	entries := g.catalog(ctx, p, granted[i:i+1], false)
+	j := slices.IndexFunc(entries, func(e entry) bool { return e.tool.Name == tool })
+	if j < 0 {
+		return g.refuse(ctx, c, tool), nil
+	}
+	e := entries[j]
+	c.serverID = e.srv.ID
+	ctx = g.beginCall(ctx, nil, c)
+	defer g.finishCall(ctx, c)
+	if limited, ok := g.admit(e, p); !ok {
+		c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
+		return limited, nil
+	}
+	return g.run(ctx, p, e, args, c), nil
+}
+
 // refuse records c as refused/unknown_tool (no server id) and returns the
 // unknown-tool result.
 func (g *Gateway) refuse(ctx context.Context, c *toolCall, name string) Result {

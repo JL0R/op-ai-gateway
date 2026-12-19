@@ -15,7 +15,9 @@ Decision records:
 [ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-is-protocol-terminating-on-the-official-sdk-aggregating-with-slug-prefixed-tool-names)
 (the protocol-terminating endpoint on the official SDK) and
 [ADR-167](../09-architecture-decisions.md#adr-167--built-in-image-tools-run-as-the-callers-image-request)
-(the built-in image tools run as the caller's image request).
+(the built-in image tools run as the caller's image request) and
+[ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)
+(hosted web search for non-vendor targets).
 
 ## 1. Intent
 
@@ -34,7 +36,7 @@ The core lives in one package, `internal/mcpgw`, the only importer of the MCP Go
 (`github.com/modelcontextprotocol/go-sdk`, pinned in `go.mod`;
 [Architecture Tests](architecture-tests.md)). It imports only `auth` and `routing` among the
 gateway's packages and never `gateway` or `portal`: the gateway mounts the routes and hands it
-narrow interfaces (`Directory` for the effective set and the module switch, `CallStore` for the
+narrow interfaces (`Directory` for the effective set, the granted set and the module switch, `CallStore` for the
 record, one `Builtin` per server kind).
 
 ## 2. The endpoint
@@ -175,7 +177,7 @@ the next request, and to open listen streams through a list change.
   |---|---|---|
   | `ok` | the tool answered | empty |
   | `tool_error` | the tool answered with a tool error | the tool's code |
-  | `refused` | unknown name, slug outside the set, module off | `unknown_tool` (with an empty `server_id`) |
+  | `refused` | unknown name, slug outside the set, module off; for hosted web search an instance outside the granted set | `unknown_tool` (with an empty `server_id`) |
   | `rate_limited` | over `calls_per_minute` | `rate_limited` |
   | `upstream_error` | the server implementation failed (and, defensively, a call that ended without an outcome, which no path produces today) | `upstream_error` |
 
@@ -447,5 +449,94 @@ token's `mcp_access`. Saving a changed value requires an enabled, granted server
 service tokens); the stored value written back unchanged is accepted. The token DTO carries
 `hosted_web_search_server_id` and `hosted_web_search_active` (false while the server is disabled, gone, ungranted or
 not a web search server); the token dialog offers it as "Web search for local models" with a picker of the principal's
-granted web search servers and marks a lapsed one. The loop that uses the setting is described with the hosted
-responses path. The rule is in [Security, Authentication & Authorization](security-auth-rbac.md#mcp-access-per-token).
+granted web search servers and marks a lapsed one. The loop that uses the setting is described in
+[§11](#11-hosted-web-search-the-loop-codex). The rule is in [Security, Authentication & Authorization](security-auth-rbac.md#mcp-access-per-token).
+
+## 11. Hosted web search: the loop (Codex)
+
+Codex asks its provider to search with the hosted tool `{"type":"web_search"}` in `/v1/responses`. A local model
+has no such tool, and the translate path drops every non-function tool, so a local model cannot search. With the
+token setting of §10 in force, the gateway runs the search itself
+([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
+This step covers Codex on the **translate path**; Claude Code's `web_search_20250305` and the native passthrough
+follow.
+
+### 11.1 When it runs
+
+The handler reads the hosted tool (`compat.ResponsesHostedWebSearch`: `tools[].type` `web_search` or
+`web_search_preview`, with `filters.allowed_domains`) only for a token whose setting is set. After the translate path
+resolved its target, `hostedSearchFor` decides; it runs only when **all** hold:
+
+- the MCP module is on (`mcp_enabled`; a read error counts as off);
+- the token names an instance, and that instance is in the principal's granted set, enabled and of kind
+  `builtin_web_search`;
+- the request carries the hosted tool;
+- the target is not the vendor that serves the tool natively (`switchTargetClassOf(target)` is not the OpenAI vendor
+  class): with an OpenAI target the vendor searches, unchanged.
+
+A setting that is set but not in force (module off or unreadable, grant lapsed, instance disabled or gone, wrong
+kind, grant unreadable) logs `hosted_web_search.inactive` with the reason. In every case where it does not run the
+request is exactly today's: the client body, the upstream request and the answer are byte-identical (a golden test
+pins this). On a target served by native passthrough the request is passed through as before.
+
+### 11.2 The loop
+
+1. **Tools.** The hosted tool is replaced by two function tools: `web_search(query)` and `open_page(url)`. A name a
+   client function tool already uses keeps the client's tool (log `hosted_web_search.name_collision`).
+2. **Rounds.** Every round is an ordinary upstream call on the resolved target. The model's calls are split into
+   injected and client calls:
+   - injected calls run in order through `mcpgw.Gateway.CallServerTool` on the instance: `web_search` runs the
+     instance's `web_search`, `open_page` its `web_fetch`, with the same provider, filter, public-address rule, rate
+     limit and call record as on `/mcp` (endpoint `hosted_responses`). The model's arguments are passed on as they
+     are, so malformed ones come back as the instance's tool error. The call and its result are appended to the
+     conversation and the model is asked again;
+   - a round with client calls too runs its injected calls first, then goes to the client with only the client calls;
+   - a round without injected calls ends the loop.
+3. **Cap.** At most **5** executed calls per client request; `web_search` and `open_page` both count, so the cap also
+   bounds outbound fetches, and so do calls with malformed arguments. A call past the cap is not executed: it gets
+   the tool result `search_limit_reached`, so every call in the transcript keeps a result. Once the cap is reached
+   the injected tools are withdrawn for the next round, so the model must answer. A model that keeps calling them
+   gets one more round of `search_limit_reached`; after that the loop answers without the calls.
+4. **Client domain lists narrow.** `filters.allowed_domains` becomes an extra allowlist put on the call context
+   (`mcpconf.WithExtraFilters`), applied **in addition to** the instance's filter: it can drop results and refuse
+   pages, never re-allow what the instance blocks. An entry may carry an `http(s)://` prefix or a trailing slash; an
+   unparseable entry is left out, and a list whose entries all fail narrows to nothing.
+5. **Usage and energy.** The rounds are recorded as **one** usage row for the client request with every round's
+   tokens summed (vendor cost likewise); its time span covers all rounds, so the energy reconciler prices the whole
+   request.
+6. **Revocation in flight.** `CallServerTool` re-reads the module switch and the grant on every call: a module
+   switched off or a grant lapsed while the request runs refuses the next call (`refused`, fed back to the model as
+   the unknown-tool result).
+
+**Streaming.** Each round streams through the session's resolved target (`streamSession.streamRound`); a
+re-selection or vendor failover inside a round keeps the loop's request. The idle watchdog is held while the gateway
+executes calls (they have their own timeouts: 15 s provider, 20 s fetch) and armed afresh at the start of every round,
+so each round gets the whole first-byte budget and a slow search does not end the stream; the progress events below
+re-arm the write deadline. A client that goes away cancels the loop; the row is recorded once as
+`provider.client_disconnected` with the tokens of the rounds so far. **Buffered** requests run their rounds within the
+path's existing bounds (each round has the application's timeout, the loop is capped, a client disconnect cancels);
+a lost instance or a vendor group limit re-selects only while the first round failed, before anything ran.
+
+### 11.3 What Codex sees
+
+- Each executed call becomes a `web_search_call` output item: `response.output_item.added` (`status: in_progress`,
+  `action: {type: "search", query}` or `{type: "open_page", url}`), `response.web_search_call.in_progress`,
+  `…searching` (both before the call runs, which keeps the stream alive), `…completed`, then
+  `response.output_item.done` (`status: completed`). Calls past the cap produce no item.
+- Results never reach the client, as with OpenAI.
+- A round that searches closes its own reasoning and message items before the search items; the next round opens
+  fresh ones (ids with the round number as suffix). `output_index` rises strictly across rounds, and the response has
+  one `response.created` and one `response.completed`, whose `output` lists every item.
+- The answer text streams as usual. Every result URL the text cites (the URL, or the URL without a trailing slash,
+  found verbatim) gets a `url_citation` annotation (`url`, `title`, `start_index`, `end_index` in characters),
+  announced with `response.output_text.annotation.added` and carried on the closed text part.
+- A non-streaming response has the same items in `output`: a searching round's text as its own message, the
+  `web_search_call` items, then the final round's reasoning, message and function calls.
+
+### 11.4 Earlier searches in the history
+
+Codex replays earlier `web_search_call` items without their results. While the loop is active on a local target they
+become short assistant notes for the model (`searched for: <query>`, `opened page: <url>`;
+`compat.ParseOpenAIResponsesWith` with `WebSearchNotes`); the old searches are not re-run. With the setting off, or
+when the loop does not run, they are dropped as before ([Compatibility §6](compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)).
+

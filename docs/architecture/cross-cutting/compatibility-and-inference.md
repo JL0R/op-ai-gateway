@@ -277,6 +277,18 @@ order: a `reasoning` output item (if the model reasoned), then a `message`
 item (if there is text, or always when there are no tool calls), then one
 `function_call` item per tool call.
 
+**`web_search` for non-OpenAI targets.** The translate path drops the hosted
+`web_search` tool. For a token with hosted web search switched on (and the MCP
+module on, the instance granted), a target that is not an OpenAI vendor gets the
+search emulated instead: the gateway injects the function tools `web_search` and
+`open_page`, executes the model's calls of them through the token's web search
+instance between upstream rounds, and streams `web_search_call` items, the answer
+with `url_citation` annotations and one summed usage row; replayed
+`web_search_call` items become short notes for the model. With the setting off
+the request is unchanged. Details in
+[MCP Gateway §11](mcp-gateway.md#11-hosted-web-search-the-loop-codex)
+([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
+
 ### 3.3 Anthropic Messages — Claude Code thinking, stop_reason, cache
 
 `compat.ParseAnthropicMessages` (`internal/compat/anthropic.go`) handles

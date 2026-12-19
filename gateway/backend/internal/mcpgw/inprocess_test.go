@@ -224,3 +224,80 @@ func TestToolErrorText(t *testing.T) {
 		t.Fatalf("ToolError with detail = %+v", r)
 	}
 }
+
+func TestCallServerToolUsesGrantRateLimitAndRecord(t *testing.T) {
+	e := newTestEnv(t, func(o *Options) {
+		o.Settings = func(routing.McpServer) (int, string) { return 2, "" }
+	})
+	e.builtin.tools = map[string][]Tool{"": {tool("web_search")}}
+	// Granted but not in the effective (mcp_access) set: hosted search reaches
+	// its instance through the grant alone.
+	e.dir.setGranted("tokA", server("srv_ws", "ws"), routing.McpServer{ID: "srv_off", Slug: "off", Kind: fakeKind})
+	p := e.principals["tokA"]
+	ctx := context.Background()
+
+	res, err := e.g.CallServerTool(ctx, p, EndpointHostedResponses, "srv_ws", "web_search", json.RawMessage(`{"query":"q"}`))
+	if err != nil || res.IsError || res.Content[0].Text != "ws/web_search" {
+		t.Fatalf("CallServerTool = %+v, %v; want the tool's answer", res, err)
+	}
+	for _, tc := range []struct{ name, server, tool string }{
+		{"ungranted server", "srv_other", "web_search"},
+		{"disabled server", "srv_off", "web_search"},
+		{"unknown tool", "srv_ws", "nope"},
+	} {
+		res, err := e.g.CallServerTool(ctx, p, EndpointHostedResponses, tc.server, tc.tool, nil)
+		if err != nil || !res.IsError || res.ErrorCode != "unknown_tool" {
+			t.Fatalf("%s: CallServerTool = %+v, %v; want the unknown-tool result", tc.name, res, err)
+		}
+	}
+	_, _ = e.g.CallServerTool(ctx, p, EndpointHostedResponses, "srv_ws", "web_search", nil)
+	res, _ = e.g.CallServerTool(ctx, p, EndpointHostedResponses, "srv_ws", "web_search", nil)
+	if !res.IsError || res.ErrorCode != "rate_limited" {
+		t.Fatalf("third call in the minute = %+v; want rate_limited", res)
+	}
+	rows := e.calls.all()
+	want := []string{OutcomeOK, OutcomeRefused, OutcomeRefused, OutcomeRefused, OutcomeOK, OutcomeRateLimited}
+	if len(rows) != len(want) {
+		t.Fatalf("%d records; want %d", len(rows), len(want))
+	}
+	for i, r := range rows {
+		if r.Outcome != want[i] || r.Endpoint != EndpointHostedResponses {
+			t.Fatalf("record %d = %+v; want %s on hosted_responses", i, r, want[i])
+		}
+	}
+	if rows[0].ServerID != "srv_ws" || rows[0].ServerSlug != "ws" || rows[0].Tool != "web_search" {
+		t.Fatalf("first record %+v; want srv_ws/ws/web_search", rows[0])
+	}
+
+	e.dir.setErr(errors.New("store down"))
+	if _, err := e.g.CallServerTool(ctx, p, EndpointHostedResponses, "srv_ws", "web_search", nil); err == nil {
+		t.Fatal("CallServerTool with a directory error succeeded; want the error")
+	}
+}
+
+func TestCallServerToolRefusedWhileModuleOff(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.builtin.tools = map[string][]Tool{"": {tool("web_search")}}
+	e.dir.setGranted("tokA", server("srv_ws", "ws"))
+	p := e.principals["tokA"]
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		off  bool
+		err  error
+	}{
+		{"switched off", true, nil},
+		{"unreadable", false, errors.New("settings unreadable")},
+	} {
+		e.dir.setModule(tc.off, tc.err)
+		before := len(e.calls.all())
+		res, err := e.g.CallServerTool(ctx, p, EndpointHostedResponses, "srv_ws", "web_search", nil)
+		if err != nil || !res.IsError || res.ErrorCode != "unknown_tool" {
+			t.Fatalf("%s: CallServerTool = %+v, %v; want the unknown-tool result", tc.name, res, err)
+		}
+		rows := e.calls.all()
+		if len(rows) != before+1 || rows[before].Outcome != OutcomeRefused || rows[before].Endpoint != EndpointHostedResponses {
+			t.Fatalf("%s: records %+v; want one refused record on hosted_responses", tc.name, rows[before:])
+		}
+	}
+}

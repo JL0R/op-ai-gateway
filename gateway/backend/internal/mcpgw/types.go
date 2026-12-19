@@ -95,10 +95,13 @@ type Builtin interface {
 	Call(ctx context.Context, p Principal, srv routing.McpServer, tool string, args json.RawMessage) (Result, error)
 }
 
-// Directory answers which servers a principal may use right now, and whether
-// the MCP module is switched on. *portal.Service satisfies it.
+// Directory answers which servers a principal may use right now, which it is
+// granted (hosted web search reaches its instance through the grant, not
+// through mcp_access), and whether the MCP module is switched on.
+// *portal.Service satisfies it.
 type Directory interface {
 	McpEffectiveServers(ctx context.Context, principal auth.Token, fullGrant bool) ([]routing.McpServer, error)
+	McpGrantedServers(ctx context.Context, principal auth.Token) ([]routing.McpServer, error)
 	McpModuleEnabled(ctx context.Context) (bool, error)
 }
 

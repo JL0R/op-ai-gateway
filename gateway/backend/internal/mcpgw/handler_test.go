@@ -36,6 +36,7 @@ const (
 type fakeDirectory struct {
 	mu        sync.Mutex
 	servers   map[string][]routing.McpServer
+	granted   map[string][]routing.McpServer
 	moduleOff bool
 	moduleErr error
 	err       error
@@ -50,6 +51,24 @@ func (d *fakeDirectory) McpEffectiveServers(_ context.Context, principal auth.To
 		return nil, d.err
 	}
 	return slices.Clone(d.servers[principal.ID]), nil
+}
+
+func (d *fakeDirectory) McpGrantedServers(_ context.Context, principal auth.Token) ([]routing.McpServer, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.err != nil {
+		return nil, d.err
+	}
+	return slices.Clone(d.granted[principal.ID]), nil
+}
+
+func (d *fakeDirectory) setGranted(tokenID string, servers ...routing.McpServer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.granted == nil {
+		d.granted = map[string][]routing.McpServer{}
+	}
+	d.granted[tokenID] = servers
 }
 
 func (d *fakeDirectory) McpModuleEnabled(context.Context) (bool, error) {

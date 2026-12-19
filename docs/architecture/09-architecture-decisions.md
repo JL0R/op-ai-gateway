@@ -17903,3 +17903,40 @@ only users), and serving the images from a gateway-hosted URL (it needs an authe
 clients).
 → [MCP Gateway §9](cross-cutting/mcp-gateway.md#9-the-built-in-image-server).
 
+## ADR-168 — The gateway executes clients' hosted web search for non-vendor targets, switched per token
+
+**Context:** Codex asks its provider to search with the hosted Responses tool `{"type":"web_search"}`. For a local
+model the translate path drops every non-function tool, so the model has no search at all, while the gateway already
+runs a built-in web search server (§8 of the MCP chapter) with a provider, a domain filter, the public-address rule,
+a rate limit and a call record. The compat contract so far was "hosted tools are dropped for non-vendor targets";
+emulating them changes what the client gets back.
+
+**Decision:** The gateway runs the client's hosted search itself when the token names a web search instance
+(`hosted_web_search_server_id`) that is enabled, granted to the token's principal and of kind `builtin_web_search`,
+the MCP module is on, the request carries the hosted tool, and the target is not the vendor that serves the tool
+natively. Otherwise the request is exactly today's (byte-identical, pinned by a golden test).
+
+- **Function tools, a gateway loop.** The hosted tool is replaced by `web_search(query)` and `open_page(url)`; the
+  model's calls of them run between upstream rounds through `mcpgw.Gateway.CallServerTool`, so the instance's
+  provider, filter, public-address rule, rate limit and call record (endpoint `hosted_responses`) apply unchanged.
+  `CallServerTool` looks the instance up in the principal's granted set (not the `mcp_access` selection: the
+  setting is independent of it) and refuses while the module is off or unreadable.
+- **Bounded.** At most 5 executed calls per client request, both tools counting; calls past the cap get
+  `search_limit_reached` and do not run, and the injected tools are withdrawn so the model must answer. Client
+  domain lists narrow the instance's filter, never widen it.
+- **The client sees its own protocol.** Each executed call is a `web_search_call` item with the action taken;
+  results stay in the gateway; cited result URLs get `url_citation` annotations. Replayed `web_search_call` items
+  become short notes for the model instead of being dropped.
+- **One request, one row.** Every round is an ordinary upstream call; their tokens are summed into the one usage row
+  of the client request, so budgets, limits and energy see the real cost.
+
+**Consequence:** A Codex user on a local model gets working search, governed by the same instance, rights and
+accounting as an MCP client's, without the client changing anything. The price is a loop in the translate path
+(rounds, a held idle watchdog between them, one summed usage row) and a compat contract that now depends on a token
+setting. The native passthrough and Claude Code's server tool are separate steps.
+**Rejected:** exposing the search only as an MCP server the harness would have to be configured for (Codex's
+built-in search stays dead for local models), executing with `websearch.Server.Search` directly (it would bypass the
+rate limit and the call record), switching it per model or system-wide (the instance and the grant are per
+principal, and the cost lands on the token), and letting the client's domain list replace the instance's filter.
+→ [MCP Gateway §11](cross-cutting/mcp-gateway.md#11-hosted-web-search-the-loop-codex).
+

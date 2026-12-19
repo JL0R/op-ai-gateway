@@ -149,12 +149,21 @@ func (s *Server) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	req = pf.mergeInto(req)
 	s.logInferenceRequest(r, token, req)
+	// Hosted web search (spec §15): a candidate only when the token names an
+	// instance and the body carries the hosted tool; the translate path decides
+	// on the resolved target whether it runs. Without a candidate the request
+	// takes exactly the path it took before.
+	var hr *hostedRequest
+	if token.HostedWebSearchServerID != "" {
+		hr = hostedRequestFor(token, inference.APIFlavorOpenAIResponses, compat.ResponsesHostedWebSearch(raw))
+		r = withHostedRequest(r, hr)
+	}
 	if req.Stream {
 		s.completeStreamResponses(w, r, token, req, raw)
 		return
 	}
 	s.complete(w, r, token, req, raw, func(resp provider.Response) any {
-		return compat.OpenAIResponsesResponse("resp_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage)
+		return hr.responsesBody(compat.OpenAIResponsesResponse("resp_mock", req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.Usage))
 	})
 }
 
