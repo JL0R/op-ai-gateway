@@ -4,7 +4,8 @@
 import { type Fetcher, request } from './transport';
 import type { AdminGroupCandidate } from './groups';
 import type { LimitConfig, LimitUsage } from './users';
-import type { ModelOverrideEntry, VendorAccessDTO } from './tokens';
+import type { McpServerRef } from './mcpServers';
+import type { McpAccess, ModelOverrideEntry, VendorAccessDTO } from './tokens';
 
 // Service Accounts (Phase 1): a Service is managed like an AI-Server (admins
 // create; admins + delegates manage) and owns any number of service-tokens
@@ -126,6 +127,10 @@ export type ServiceTokenDTO = {
   // (the service provisioned into a resource group that contains them). Set at
   // create, replaced wholesale by an update (#421), preserved by a rotation.
   vendor_access?: VendorAccessDTO;
+  // MCP access, identical in meaning to PortalToken's.
+  mcp_access?: McpAccess;
+  mcp_server_ids?: string[];
+  mcp_effective_servers?: McpServerRef[];
 };
 
 export type CreateServiceTokenRequest = {
@@ -159,6 +164,10 @@ export type CreateServiceTokenRequest = {
   // portal.token_vendor_access_invalid. An update can replace it (#421), a
   // rotation keeps it.
   vendor_access?: VendorAccessDTO;
+  // MCP access (see ServiceTokenDTO); omitted = none. Each selected server must
+  // be granted to the service itself (400 token.mcp_server_not_granted).
+  mcp_access?: McpAccess;
+  mcp_server_ids?: string[];
 };
 
 // The field-level update of a service token (#421, PATCH): every field is

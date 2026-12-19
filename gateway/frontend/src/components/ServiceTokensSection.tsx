@@ -59,6 +59,13 @@ import {
 } from './shared/vendorAccessAccounts';
 import { VendorAccessEntryGroups } from './shared/VendorAccessEntryGroups';
 import { useToast } from './shared/ToastProvider';
+import {
+  TokenMcpAccessField,
+  emptyMcpAccessDraft,
+  mcpAccessDraftFromToken,
+  mcpAccessRequest,
+  type McpAccessDraft,
+} from './TokenMcpAccessField';
 
 const serviceTokenStatusLabelByKey: Record<string, MessageKey> = {
   active: 'statusActive',
@@ -114,6 +121,7 @@ export function ServiceTokensSection({
   service,
   models,
   vendorAccountsEnabled = false,
+  mcpEnabled = false,
   onTokenCountChanged,
 }: Readonly<{
   t: Translation;
@@ -125,7 +133,8 @@ export function ServiceTokensSection({
     | 'serviceTokens'
     | 'updateServiceToken'
     | 'usableVendorAccounts'
-  >;
+  > &
+    Partial<Pick<PortalApi, 'serviceMcpServers' | 'tokenMcpCalls'>>;
   service: PortalService;
   models: ModelOption[];
   // The vendor-accounts MASTER flag (see TokenList): off hides the vendor-access
@@ -133,9 +142,14 @@ export function ServiceTokensSection({
   // keeps vendor_access out of the create body. Optional so pre-existing renders
   // keep working; defaults to false.
   vendorAccountsEnabled?: boolean;
+  // The MCP module switch (see TokenList): off hides the MCP access field and
+  // keeps mcp_access out of the request bodies.
+  mcpEnabled?: boolean;
   onTokenCountChanged?: (delta: number) => void;
 }>) {
   const { showError } = useToast();
+  const serviceMcpServers = api.serviceMcpServers?.bind(api);
+  const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
 
   const [tokens, setTokens] = useState<ServiceTokenDTO[]>([]);
   const [tokensLoading, setTokensLoading] = useState(false);
@@ -181,6 +195,7 @@ export function ServiceTokensSection({
   const [tokenCodexSwitchPrompt, setTokenCodexSwitchPrompt] = useState(false);
   const [tokenLogCommunication, setTokenLogCommunication] = useState(false);
   const [tokenSecretFlag, setTokenSecretFlag] = useState(false);
+  const [tokenMcpDraft, setTokenMcpDraft] = useState<McpAccessDraft>(emptyMcpAccessDraft);
   const [tokenBusy, setTokenBusy] = useState(false);
   const tokenOverrideRowsInvalid = overrideRowsInvalid(tokenOverrideRows);
   // Vendor access (flag-gated, see vendorAccountsEnabled): the explicit per-account
@@ -236,6 +251,7 @@ export function ServiceTokensSection({
     setTokenCodexSwitchPrompt(false);
     setTokenLogCommunication(false);
     setTokenSecretFlag(false);
+    setTokenMcpDraft(emptyMcpAccessDraft);
     setTokenVaEntries([]);
     setVendorAccounts(null);
     setEditingToken(null);
@@ -267,6 +283,7 @@ export function ServiceTokensSection({
     );
     setTokenLogCommunication(row.log_communication);
     setTokenSecretFlag(row.secret);
+    setTokenMcpDraft(mcpAccessDraftFromToken(row));
     // A token without vendor_access (the strict default) reads as no access.
     setTokenVaEntries((row.vendor_access?.accounts ?? []).map(vendorAccessEntryState));
     setVendorAccounts(null);
@@ -316,6 +333,7 @@ export function ServiceTokensSection({
       codex_model_switch_prompt: tokenSendUsageLimits && tokenCodexSwitchPrompt,
       log_communication: tokenLogCommunication,
       secret: tokenSecretFlag,
+      ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
     };
     const vendorAccess = buildVendorAccessUpdate(row);
     if (vendorAccess) body.vendor_access = vendorAccess;
@@ -361,6 +379,7 @@ export function ServiceTokensSection({
         log_communication: tokenLogCommunication,
         secret: tokenSecretFlag,
         vendor_access: buildVendorAccess(),
+        ...(mcpEnabled ? mcpAccessRequest(tokenMcpDraft) : {}),
       });
       setTokens((current) => [resp.token, ...current]);
       onTokenCountChanged?.(1);
@@ -768,6 +787,18 @@ export function ServiceTokensSection({
               }
               label={t.tokenSecretLabel}
             />
+            {mcpEnabled && serviceMcpServers && (
+              <TokenMcpAccessField
+                t={t}
+                idPrefix="service-token"
+                value={tokenMcpDraft}
+                onChange={setTokenMcpDraft}
+                loadGranted={() => serviceMcpServers(service.id)}
+                grantedKey={service.id}
+                token={editingToken ?? undefined}
+                loadCalls={tokenMcpCalls}
+              />
+            )}
           </DialogContent>
           <DialogActions>
             <Button type="button" onClick={() => setTokenFormOpen(false)}>

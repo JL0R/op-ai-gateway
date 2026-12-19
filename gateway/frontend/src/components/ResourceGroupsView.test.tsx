@@ -28,6 +28,7 @@ function makeResourceGroup(overrides: Partial<ResourceGroup> = {}): ResourceGrou
     admin_groups: [{ id: 'ag_default', name: 'Default Admin Group' }],
     servers: [],
     container_ids: [],
+    mcp_server_ids: [],
     vendor_accounts: [],
     ...overrides,
   };
@@ -62,6 +63,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The storage module switch as the shell reads it; on unless a test turns it off.
       storageEnabled?: boolean;
       workloadEnabled?: boolean;
+      mcpEnabled?: boolean;
       overrides?: Partial<PortalApi>;
     } = {},
   ) {
@@ -107,6 +109,13 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       setResourceGroupContainers: vi.fn(async (id: string, ids: string[]) =>
         makeResourceGroup({ id, container_ids: ids }),
       ),
+      resourceGroupMcpServerCandidates: vi.fn(async () => [
+        { id: 'm1', slug: 'web', name: 'Web', kind: 'builtin_web_search', approval: 'auto' },
+        { id: 'm2', slug: 'img', name: 'Images', kind: 'builtin_images', approval: 'auto' },
+      ]),
+      setResourceGroupMcpServers: vi.fn(async (id: string, ids: string[]) =>
+        makeResourceGroup({ id, mcp_server_ids: ids }),
+      ),
     };
     Object.assign(fakeApi, opts.overrides ?? {});
 
@@ -119,6 +128,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           vendorAccountSharingEnabled={opts.sharingEnabled ?? true}
           storageEnabled={opts.storageEnabled ?? true}
           workloadEnabled={opts.workloadEnabled ?? true}
+          mcpEnabled={opts.mcpEnabled}
         />
       </ToastProvider>,
     );
@@ -168,6 +178,30 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
       await screen.findByText(t.resourceGroupServersSectionTitle);
       expect(screen.queryByTestId('resource-group-containers')).not.toBeInTheDocument();
+    });
+
+    it('shows the MCP servers section only while the MCP module is on and links from the group side', async () => {
+      renderResourceGroupsView({ mcpEnabled: false });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      await screen.findByText(t.resourceGroupServersSectionTitle);
+      expect(screen.queryByTestId('resource-group-mcp-servers')).not.toBeInTheDocument();
+      cleanup();
+
+      const { fakeApi } = renderResourceGroupsView({
+        mcpEnabled: true,
+        groups: [makeResourceGroup({ mcp_server_ids: ['m1'] })],
+      });
+      fireEvent.click(await screen.findByRole('button', { name: t.modelDetailsAction }));
+      const panel = await screen.findByTestId('resource-group-mcp-servers');
+      expect(await within(panel).findByText('Web (web)')).toBeInTheDocument();
+      fireEvent.mouseDown(
+        within(panel).getByRole('combobox', { name: t.resourceGroupMcpServersLabel }),
+      );
+      fireEvent.click(await screen.findByRole('option', { name: 'Images (img)' }));
+      fireEvent.click(within(panel).getByRole('button', { name: t.resourceGroupMcpServersSave }));
+      await waitFor(() =>
+        expect(fakeApi.setResourceGroupMcpServers).toHaveBeenLastCalledWith('rgrp_1', ['m1', 'm2']),
+      );
     });
 
     it('resource group editor lists linked containers, links and unlinks from the group side', async () => {

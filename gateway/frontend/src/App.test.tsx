@@ -275,6 +275,8 @@ let vendorAccountsEnabledMock = false;
 // Drives GET /api/portal/storage/enabled (the storage module probe; mirror_enabled
 // is the EFFECTIVE value). null = the probe fails. A saved storage_enabled /
 // mirror_enabled in the System-settings PUT below flips it.
+// Drives GET /api/portal/mcp/enabled (the MCP module switch). null = the probe fails.
+let mcpEnabledMock: boolean | null = false;
 let storageProbeMock: { storage_enabled: boolean; mirror_enabled: boolean } | null = {
   storage_enabled: false,
   mirror_enabled: false,
@@ -335,6 +337,7 @@ beforeEach(() => {
   netbirdRawCheckboxMock = null;
   vendorAccountsEnabledMock = false;
   storageProbeMock = { storage_enabled: false, mirror_enabled: false };
+  mcpEnabledMock = false;
   vendorSubscriptionsEnabledMock = undefined;
   vendorSharingEnabledMock = undefined;
   vendorSubscriptionSharingEnabledMock = undefined;
@@ -604,6 +607,11 @@ beforeEach(() => {
       }
       // Vendor accounts ("Anbieter"): the master flag the shell gates the nav item
       // on, and the (empty) account list the providers view loads once it is open.
+      if (path === '/api/portal/mcp/enabled') {
+        return mcpEnabledMock === null
+          ? jsonResponse({ code: 'internal', message: 'down' }, 500)
+          : jsonResponse({ enabled: mcpEnabledMock });
+      }
       if (path === '/api/portal/storage/enabled') {
         return storageProbeMock
           ? jsonResponse(storageProbeMock)
@@ -2862,6 +2870,44 @@ describe('App', () => {
     expect(screen.queryByLabelText(messages.de.settingsNetbirdOnly)).not.toBeInTheDocument();
   });
 
+  describe('MCP module gate', () => {
+    async function mcpProbeSettled() {
+      await screen.findByText('Dev User');
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith('/api/portal/mcp/enabled', expect.anything()),
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('hides the MCP servers entry while the module is off', async () => {
+      renderApp();
+      await mcpProbeSettled();
+      expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+    });
+
+    it('hides the entry when the probe fails', async () => {
+      mcpEnabledMock = null;
+      renderApp();
+      await mcpProbeSettled();
+      expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+    });
+
+    it('shows the entry to an admin while the module is on, but not to a plain user', async () => {
+      mcpEnabledMock = true;
+      renderApp();
+      await mcpProbeSettled();
+      expect(await screen.findByRole('link', { name: messages.de.mcpServers })).toBeInTheDocument();
+      cleanup();
+
+      currentRole = 'user';
+      renderApp();
+      await mcpProbeSettled();
+      expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+    });
+  });
+
   describe('storage and mirror module gates', () => {
     // Waits until the probe was fetched AND its answer applied: the trailing macrotask
     // lets the response chain and the state update run, so an absence check after it
@@ -3392,6 +3438,7 @@ describe('App', () => {
       storage_enabled: false,
       mirror_enabled: false,
       workload_enabled: false,
+      mcp_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3490,6 +3537,7 @@ describe('App', () => {
       storage_enabled: false,
       mirror_enabled: false,
       workload_enabled: false,
+      mcp_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3550,6 +3598,7 @@ describe('App', () => {
       storage_enabled: false,
       mirror_enabled: false,
       workload_enabled: false,
+      mcp_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,
@@ -3631,6 +3680,7 @@ describe('App', () => {
       storage_enabled: false,
       mirror_enabled: false,
       workload_enabled: false,
+      mcp_enabled: false,
       energy_default_price_per_kwh: 0,
       energy_default_price_unit: 'eur_cent',
       currency_usd_per_eur: 0,

@@ -31,6 +31,7 @@ import { formatPortalError } from './shared/format';
 import { useResource } from './shared/useResource';
 import { PageTitle } from './shared/PageTitle';
 import { Panel } from './shared/Panel';
+import { ResourceGroupMcpServersPanel } from './ResourceGroupMcpServersPanel';
 import { ResourceGroupContainersPanel } from './ResourceGroupContainersPanel';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
@@ -295,6 +296,7 @@ export function ResourceGroupsView({
   vendorAccountSharingEnabled,
   storageEnabled,
   workloadEnabled,
+  mcpEnabled = false,
 }: Readonly<{
   t: Translation;
   api: Pick<
@@ -318,7 +320,9 @@ export function ResourceGroupsView({
   > &
     // Resolves the linked containers' names; without it (or without access to
     // the workload module) the panel lists their ids.
-    Partial<Pick<PortalApi, 'listWorkloadContainers'>>;
+    Partial<Pick<PortalApi, 'listWorkloadContainers'>> &
+    // The MCP-servers panel (shown while mcpEnabled).
+    Partial<Pick<PortalApi, 'setResourceGroupMcpServers' | 'resourceGroupMcpServerCandidates'>>;
   role: string;
   // The vendor_account_sharing_enabled master flag (off by default). While it is
   // off the backend answers every resource-group vendor-account endpoint 409, so
@@ -332,6 +336,9 @@ export function ResourceGroupsView({
   // The workload module switch. While it is off the containers column and
   // section are not shown.
   workloadEnabled: boolean;
+  // The MCP module switch (system setting mcp_enabled). While it is off the MCP
+  // servers section is not shown.
+  mcpEnabled?: boolean;
 }>) {
   const isAdmin = role === 'admin' || role === 'system_admin';
   const { showError, showSuccess } = useToast();
@@ -970,6 +977,24 @@ export function ResourceGroupsView({
             <ResourceGroupContainersPanel
               t={t}
               api={api}
+              group={group}
+              onSaved={(updated) => {
+                setGroupsData((current) =>
+                  (current ?? []).map((g) => (g.id === updated.id ? updated : g)),
+                );
+                setMode({ kind: 'detail', group: updated });
+              }}
+            />
+          </Box>
+        )}
+
+        {/* The MCP servers linked into this group; the links are edited here as
+            well as on the server. */}
+        {mcpEnabled && api.setResourceGroupMcpServers && (
+          <Box sx={{ mt: 3 }}>
+            <ResourceGroupMcpServersPanel
+              t={t}
+              api={{ ...api, setResourceGroupMcpServers: api.setResourceGroupMcpServers }}
               group={group}
               onSaved={(updated) => {
                 setGroupsData((current) =>

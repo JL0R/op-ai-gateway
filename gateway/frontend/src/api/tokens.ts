@@ -2,6 +2,11 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { type Fetcher, request } from './transport';
+import type { McpServerRef } from './mcpServers';
+
+// A token's MCP access (spec 3.3): none (default), every granted server, or the
+// intersection of the grant and the token's own list.
+export type McpAccess = 'none' | 'all' | 'selected';
 
 // One model_override_map entry on the wire: `to` is the gateway model the
 // requested-model key resolves to; `offer` lists the key itself as an
@@ -126,6 +131,13 @@ export type PortalToken = {
   // Vendor-account access (see VendorAccessDTO); the backend always returns it
   // on a read.
   vendor_access?: VendorAccessDTO;
+  // MCP access. mcp_server_ids is the stored selection (a server that was
+  // un-granted since stays listed); mcp_effective_servers is the live result.
+  // The server always emits all three; they are optional here so a read of an
+  // older response (and a test fixture) reads as none / empty.
+  mcp_access?: McpAccess;
+  mcp_server_ids?: string[];
+  mcp_effective_servers?: McpServerRef[];
 };
 
 export type CreateTokenRequest = {
@@ -166,6 +178,9 @@ export type CreateTokenRequest = {
   project_id?: string;
   // Vendor-account access; omitted = strict default (no vendor access).
   vendor_access?: VendorAccessDTO;
+  // MCP access; omitted = none / no selection.
+  mcp_access?: McpAccess;
+  mcp_server_ids?: string[];
 };
 
 export type CreateTokenResponse = {
@@ -209,6 +224,9 @@ export type UpdateTokenRequest = {
   project_id?: string;
   // Omitted = keep the stored vendor access; present = replace it wholesale.
   vendor_access?: VendorAccessDTO;
+  // Omitted = keep the stored value.
+  mcp_access?: McpAccess;
+  mcp_server_ids?: string[];
 };
 
 export function tokensApi(fetcher: Fetcher) {

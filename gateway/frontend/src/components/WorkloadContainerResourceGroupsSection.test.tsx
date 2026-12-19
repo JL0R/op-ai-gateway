@@ -19,6 +19,7 @@ function group(id: string, name: string): ResourceGroup {
     admin_groups: [],
     servers: [],
     container_ids: [],
+    mcp_server_ids: [],
     vendor_accounts: [],
   };
 }
