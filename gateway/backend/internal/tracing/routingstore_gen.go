@@ -1528,6 +1528,18 @@ func (_d *RoutingStoreWithTracing) OAuthClient(ctx context.Context, clientID str
 	return _d.Store.OAuthClient(ctx, clientID)
 }
 
+func (_d *RoutingStoreWithTracing) OAuthCode(ctx context.Context, hash string) (o1 _sourceRouting.OAuthCode, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthCode")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthCode(ctx, hash)
+}
+
 func (_d *RoutingStoreWithTracing) OAuthGrant(ctx context.Context, id string) (o1 _sourceRouting.OAuthGrant, err error) {
 	ctx, span := Start(ctx, "routing.Store.OAuthGrant")
 	defer span.End()

@@ -1201,7 +1201,10 @@ token once (a second rotation reports reuse). Expired codes and tokens are swept
 1. the client (`ResolveOAuthClient`, with the request's client IP for the document fetch limit) and the
    `redirect_uri` against its registered URIs ([§17.2](#172-clients)). Either failing is answered
    with a small static `400` page and **never redirected** (RFC 6749 4.1.2.1);
-2. then, redirected to the client with `error`, `error_description`, `state` and `iss`:
+2. then, as a `400` page with a **"Return to the application" link** to the redirect URI carrying
+   `error`, `error_description`, `state` and `iss`, which the user clicks (anyone can register a
+   client, so the gateway never navigates to a redirect URI on its own before the user has seen the
+   consent page, RFC 9700 4.11.2; [ADR-173](../09-architecture-decisions.md#adr-173--oauth-grants-inherit-live-from-a-parent-api-token-and-are-valid-only-on-mcp)):
    `response_type=code` (`unsupported_response_type`), a non-empty `state` of at most 1024 bytes,
    `code_challenge_method=S256` with a 43-character base64url `code_challenge` (plain or missing PKCE:
    `invalid_request`), `scope` only `mcp` (absent means `mcp`; anything else `invalid_scope`), and
@@ -1230,7 +1233,8 @@ for an unknown, expired or decided one, it is `404 oauth.request_not_found`.
   redirect carries `code`, `state` and `iss` (RFC 9207).
 - **Deny** redirects with `error=access_denied`, `state` and `iss`.
 
-Either way the request is gone afterwards.
+Either way the request is gone afterwards. These are the only redirects to the client: the user has
+seen the consent page and chosen.
 
 ### 17.5 Tokens
 
@@ -1247,21 +1251,28 @@ field once) and answers the RFC 6749 token response or `{"error","error_descript
   **refresh token** (`opmcp_rt_` plus 43, 30 days), both stored as SHA-256 hashes, bound to the
   client, the grant and the resource, with the code's hash as their family. A code presented a
   **second time** revokes that family and deletes the grant its first use created (RFC 6749 4.1.2).
+  The second presentation also marks the code reused, and the first exchange checks that mark after
+  storing its tokens: if the second ran before the grant existed, the first exchange revokes what it
+  just stored and answers `invalid_grant`.
 - **`refresh_token`** needs `refresh_token` and `client_id`. An unknown, revoked or expired token,
-  another client's, one for another `resource`, a grant that is gone or a parent that is disabled or
-  expired is `invalid_grant` (a deleted parent also deletes the grant). The token is **rotated**: it is
-  spent and a new access token and refresh token (30 days from now, so the lifetime slides) are issued.
-  Presenting a **spent refresh token** again (or losing the rotation to a concurrent use) revokes every
-  token of the grant and deletes it (reuse detection).
+  another client's, one for another `resource`, a grant that is gone or a parent that is no longer a
+  candidate (the exchange's rule, read live: disabled, expired, without `gateway:use` or with
+  `mcp_access: none`) is `invalid_grant` (a deleted parent also deletes the grant). The token is
+  **rotated**: a new access token and refresh token (30 days from now, so the lifetime slides) are
+  stored first, then the presented one is spent, so a failure in between leaves the client its
+  refresh token. Presenting a **spent refresh token** again, or losing the rotation to a concurrent
+  refresh of the same token, revokes every token of the grant and deletes it (reuse detection); the
+  loser answers `invalid_grant`.
 - Any other `grant_type` is `unsupported_grant_type`; without a public base URL the endpoint answers
   `409 mcp.public_url_required`.
 - **Lifetimes** are `OP_AI_GATEWAY_OAUTH_ACCESS_TTL` (default `1h`, 30 s to 24 h) and
   `OP_AI_GATEWAY_OAUTH_REFRESH_TTL` (default `720h`, 1 h to 2160 h); a value outside its bounds stops
   the gateway at startup ([config](../reference/config-env.md)).
-- **Revocation** (`POST /oauth/revoke`, RFC 7009, form `token` and optional `token_type_hint`) answers
-  `200` for any token, known or not (`400 invalid_request` only without `token`). Revoking an access
-  or a refresh token disconnects its grant: every token of the grant stops working and the grant is
-  deleted.
+- **Revocation** (`POST /oauth/revoke`, RFC 7009, form `token` and optional `client_id` and
+  `token_type_hint`) answers `200` for any token, known or not (`400 invalid_request` only without
+  `token`). Revoking an access or a refresh token disconnects its grant: every token of the grant
+  stops working and the grant is deleted. A token issued to another client than the `client_id`
+  given is left alone (still `200`, RFC 7009 2.1).
 - **Last used.** The exchange, a refresh and a `/mcp` request write the grant's and the client's
   `last_used_at`, at most once per grant per 10 minutes (an in-memory throttle), which keeps a used
   client out of the 30-day sweep.

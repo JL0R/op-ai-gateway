@@ -18150,8 +18150,16 @@ login meant for MCP into a general credential.
   `/mcp` handler resolves them; everywhere else they are an unknown bearer. A token for `<base>/mcp/<slug>` is
   valid only there, one for `<base>/mcp` on every server.
 - **Short access, rotating refresh.** Access tokens live 1 h, refresh tokens 30 days, sliding, rotated on every
-  use (both configurable within bounds). Reusing a spent refresh token, or presenting an authorization code a
-  second time, revokes every token of the grant and deletes it.
+  use (both configurable within bounds). Reusing a spent refresh token, losing a concurrent refresh of the same
+  token, or presenting an authorization code a second time, revokes every token of the grant and deletes it. A
+  refresh stores the new tokens before it spends the presented one, so a failure in between never leaves the
+  client with only a spent token. A second presentation of a code marks the code reused, and the first exchange
+  checks the mark after storing its tokens, so the revocation also covers tokens issued after it ran.
+- **No automatic redirect before consent.** Anyone can register a client (dynamic registration or a client
+  metadata document), so the redirect URI of a request the user has not yet seen is untrusted. An error found
+  at `/oauth/authorize` is a static page; once the client and redirect URI match, the page carries a "Return to
+  the application" link with `error`, `state` and `iss` that the user clicks (RFC 9700 §4.11.2). After the
+  user's decision on the consent page the gateway redirects as usual, `access_denied` included.
 - **Login is the portal's.** `/oauth/authorize` holds the validated request for 10 minutes and sends the browser
   to the portal's consent route, where the normal portal login (password plus TOTP) appears first when there is
   no session. The decision is a session request with the CSRF header.
@@ -18165,4 +18173,6 @@ the consent page links to creating one. Admins see a count of grants per user, n
 inheriting from the user rather than a token (the full grant of the user, bypassing the token as the unit an
 admin limits), OAuth tokens accepted on `/v1/*` (an MCP login becoming an inference credential), JWT access
 tokens (revocation and live locking need a lookup anyway), long-lived access tokens without rotation, and a
-separate OAuth login page (a second login surface beside the portal's, without its TOTP and session handling).
+separate OAuth login page (a second login surface beside the portal's, without its TOTP and session handling),
+and redirecting authorization errors to the client automatically (it would make `/oauth/authorize` an open
+redirector for any self-registered client).

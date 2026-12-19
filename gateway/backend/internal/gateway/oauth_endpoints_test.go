@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,8 +20,10 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/usage"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -318,11 +321,15 @@ func TestAuthorizeEndpoint(t *testing.T) {
 		"scope openid":       {func(q url.Values) { q.Set("scope", "openid") }, "invalid_scope"},
 		"resource elsewhere": {func(q url.Values) { q.Set("resource", "https://other.example/mcp") }, "invalid_target"},
 	} {
+		// Refused before consent: a page with a link back, never a redirect
+		// (RFC 9700 4.11.2).
 		rec := e.serve(t, http.MethodGet, e.authorizeURL(t, oauthGWBase+"/mcp", c.mutate), "", nil, nil)
-		loc, _ := url.Parse(rec.Header().Get("Location"))
-		if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), oauthGWRedirect+"?") ||
-			loc.Query().Get("error") != c.code || loc.Query().Get("state") != "st-1" || loc.Query().Get("iss") != oauthGWBase {
-			t.Errorf("%s = %d %q", name, rec.Code, rec.Header().Get("Location"))
+		href := oauthReturnLink(rec.Body.String())
+		loc, _ := url.Parse(href)
+		if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" || !strings.HasPrefix(href, oauthGWRedirect+"?") ||
+			loc.Query().Get("error") != c.code || loc.Query().Get("state") != "st-1" || loc.Query().Get("iss") != oauthGWBase ||
+			!strings.Contains(rec.Body.String(), "Return to the application") {
+			t.Errorf("%s = %d %q %s", name, rec.Code, rec.Header().Get("Location"), rec.Body.String())
 		}
 	}
 	if rec := e.serve(t, http.MethodPost, "/oauth/authorize", "", nil, nil); rec.Code != http.StatusMethodNotAllowed {
@@ -334,6 +341,29 @@ func TestAuthorizeEndpoint(t *testing.T) {
 	rec = bare.serve(t, http.MethodGet, bare.authorizeURL(t, "http://localhost:8080/mcp", nil), "", nil, nil)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "mcp.public_url_required") {
 		t.Fatalf("no public URL = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// oauthReturnLink is the unescaped href of the "Return to the application"
+// link on an authorization error page, or "".
+func oauthReturnLink(body string) string {
+	m := regexp.MustCompile(`<a href="([^"]*)"`).FindStringSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	return html.UnescapeString(m[1])
+}
+
+func TestAuthorizeEndpointRateLimit(t *testing.T) {
+	e := newOAuthGWEnv(t, oauthGWBase)
+	for i := range 120 {
+		if rec := e.serve(t, http.MethodGet, e.authorizeURL(t, oauthGWBase+"/mcp", nil), "", nil, nil); rec.Code != http.StatusFound {
+			t.Fatalf("request %d = %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	rec := e.serve(t, http.MethodGet, e.authorizeURL(t, oauthGWBase+"/mcp", nil), "", nil, nil)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Location") != "" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("121st request = %d %v %s", rec.Code, rec.Header(), rec.Body.String())
 	}
 }
 
@@ -391,6 +421,13 @@ func TestRevokeEndpoint(t *testing.T) {
 	}
 	if got := e.mcpStatus(t, "/mcp", tr.AccessToken); got != http.StatusOK {
 		t.Fatalf("before revoke = %d", got)
+	}
+	// Another client's revocation is answered 200 and changes nothing (RFC 7009 2.1).
+	if rec := revoke(url.Values{"token": {tr.AccessToken}, "client_id": {"oc_someone_else"}}); rec.Code != http.StatusOK {
+		t.Fatalf("foreign revoke = %d", rec.Code)
+	}
+	if got := e.mcpStatus(t, "/mcp", tr.AccessToken); got != http.StatusOK {
+		t.Fatalf("after foreign revoke = %d", got)
 	}
 	if rec := revoke(url.Values{"token": {tr.AccessToken}, "token_type_hint": {"access_token"}, "client_id": {e.clientID}}); rec.Code != http.StatusOK {
 		t.Fatalf("revoke = %d", rec.Code)
@@ -545,14 +582,36 @@ func TestMcp401KeepsRealmWithoutPublicURL(t *testing.T) {
 	}
 }
 
+// resolveCountingPortal counts the OAuth access token resolutions (the
+// admission and every re-check of a stream).
+type resolveCountingPortal struct {
+	portal.API
+	calls atomic.Int64
+}
+
+func (p *resolveCountingPortal) ResolveOAuthAccessToken(ctx context.Context, raw, resource string) (auth.Token, portal.OAuthContext, error) {
+	p.calls.Add(1)
+	return p.API.ResolveOAuthAccessToken(ctx, raw, resource)
+}
+
 func TestMCPOAuthStreamEndsOnParentDisable(t *testing.T) {
 	e := newOAuthGWEnv(t, oauthGWBase)
 	e.srv.mcpRecheckInterval = 20 * time.Millisecond
+	counting := &resolveCountingPortal{API: e.srv.Portal}
+	e.srv.Portal = counting
 	tr := e.connect(t, oauthGWBase+"/mcp")
 	me := &mcpEnv{srv: e.srv, ts: e.ts}
 	st := me.listen(t, tr.AccessToken, "/mcp")
-	time.Sleep(60 * time.Millisecond)
-	st.assertOpen(t, "before the parent was disabled")
+	// Wait for a re-check past the admission: the stream must survive it.
+	admitted := counting.calls.Load()
+	deadline := time.Now().Add(2 * time.Second)
+	for counting.calls.Load() <= admitted {
+		if time.Now().After(deadline) {
+			t.Fatal("no re-check of the OAuth token ran")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	st.assertOpen(t, "after a re-check, before the parent was disabled")
 	e.setParentStatus(t, store.TokenStatusDisabled)
 	st.awaitEnd(t, 2*time.Second, "after the parent was disabled")
 }

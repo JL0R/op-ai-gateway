@@ -124,6 +124,12 @@ func TestOAuthStoreConformance(t *testing.T) {
 		if err := s.InsertOAuthCode(ctx, code); !errors.Is(err, ErrConflict) {
 			t.Fatalf("duplicate code = %v", err)
 		}
+		if _, err := s.OAuthCode(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("read unknown code = %v", err)
+		}
+		if got, err := s.OAuthCode(ctx, "ch1"); err != nil || !reflect.DeepEqual(got, code) {
+			t.Fatalf("fresh code = %+v, %v", got, err)
+		}
 		var wg sync.WaitGroup
 		results := make([]error, 4)
 		for i := range results {
@@ -145,6 +151,21 @@ func TestOAuthStoreConformance(t *testing.T) {
 		}
 		if won != 1 {
 			t.Fatalf("%d consumers won, want exactly 1", won)
+		}
+		// The losers marked the code reused, so its first user can tell.
+		if got, err := s.OAuthCode(ctx, "ch1"); err != nil || !got.Used || !got.Reused {
+			t.Fatalf("code after reuse = %+v, %v; want used and reused", got, err)
+		}
+		once := code
+		once.CodeHash = "ch2"
+		if err := s.InsertOAuthCode(ctx, once); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ConsumeOAuthCode(ctx, "ch2"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.OAuthCode(ctx, "ch2"); err != nil || !got.Used || got.Reused {
+			t.Fatalf("code used once = %+v, %v; want used, not reused", got, err)
 		}
 
 		// Tokens.
@@ -189,8 +210,8 @@ func TestOAuthStoreConformance(t *testing.T) {
 		if n, err := s.PruneOAuth(ctx, now); err != nil || n != 0 {
 			t.Fatalf("early prune = %d, %v", n, err)
 		}
-		if n, err := s.PruneOAuth(ctx, now.Add(2*time.Hour)); err != nil || n != 2 {
-			t.Fatalf("prune = %d, %v; want code + access token", n, err)
+		if n, err := s.PruneOAuth(ctx, now.Add(2*time.Hour)); err != nil || n != 3 {
+			t.Fatalf("prune = %d, %v; want both codes + access token", n, err)
 		}
 		if _, err := s.OAuthTokenByHash(ctx, "tr"); err != nil {
 			t.Fatalf("refresh token pruned early: %v", err)

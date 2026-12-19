@@ -82,9 +82,11 @@ var (
 	ErrOAuthGrantNotFound = errors.New("oauth.grant_not_found")
 )
 
-// OAuthError is an OAuth protocol error. An authorization-endpoint error that
-// may go back to the client carries the redirect; RedirectURL is empty when it
-// must not be redirected (an unknown client or redirect_uri, RFC 6749 4.1.2.1).
+// OAuthError is an OAuth protocol error. An authorization-endpoint error found
+// after the client and redirect_uri matched carries the redirect, which the
+// gateway offers as a link the user clicks (never an automatic redirect before
+// consent, RFC 9700 4.11.2); RedirectURL is empty when it must not go back at
+// all (an unknown client or redirect_uri, RFC 6749 4.1.2.1).
 type OAuthError struct {
 	Code        string
 	Description string
@@ -96,7 +98,7 @@ type OAuthError struct {
 func (e *OAuthError) Error() string { return e.Code + ": " + e.Description }
 
 // RedirectURL is the client's redirect URI carrying error, state and iss, or ""
-// when the error is answered to the browser instead.
+// when the error must not go back to the client.
 func (e *OAuthError) RedirectURL() string {
 	if e.redirectURI == "" {
 		return ""
@@ -334,9 +336,9 @@ func (s *Service) oauthResource(ctx context.Context, base, resource string) (slu
 
 // BeginOAuthAuthorization validates an authorization request and holds it for
 // the consent (10 min); it returns the request id the consent page reads. An
-// unknown client or redirect_uri is an *OAuthError that is not redirected; any
-// other invalid parameter is an *OAuthError redirected to the client with
-// state and iss. Without a public base URL it is ErrMcpPublicURLRequired; an IP
+// unknown client or redirect_uri is an *OAuthError without a redirect; any
+// other invalid parameter is an *OAuthError whose RedirectURL carries error,
+// state and iss (shown as a link, see OAuthError). Without a public base URL it is ErrMcpPublicURLRequired; an IP
 // over its limit (120 requests or 30 client document fetches an hour) is
 // ErrOAuthRateLimited.
 func (s *Service) BeginOAuthAuthorization(ctx context.Context, q OAuthAuthorizeQuery) (string, error) {
@@ -361,7 +363,7 @@ func (s *Service) BeginOAuthAuthorization(ctx context.Context, q OAuthAuthorizeQ
 	if q.RedirectURI == "" || !RedirectURIAllowed(client.RedirectURIs, q.RedirectURI) {
 		return "", oauthErr(OAuthErrInvalidRequest, "redirect_uri is not registered for this client")
 	}
-	// From here on errors go back to the client.
+	// From here on errors may go back to the client (as a link the user follows).
 	state := q.State
 	if len(state) > oauthStateMax {
 		state = ""
@@ -722,6 +724,22 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) 
 	resp, err := s.issueOAuthTokens(ctx, grant, codeHash, now)
 	if err != nil {
 		s.revokeOAuthGrant(ctx, codeHash, grant.ID)
+		if errors.Is(err, storeerr.ErrNotFound) {
+			// The grant went away meanwhile (a second presentation of the code).
+			return OAuthTokenResponse{}, invalid
+		}
+		return OAuthTokenResponse{}, err
+	}
+	// A second presentation of the code may have run its revocation before
+	// this grant existed. It marks the code reused before it revokes, so
+	// either the mark is visible here or its revocation comes after the
+	// tokens above were stored and catches them.
+	switch again, err := s.routes.OAuthCode(ctx, codeHash); {
+	case err == nil && again.Reused:
+		s.revokeOAuthGrant(ctx, codeHash, grant.ID)
+		return OAuthTokenResponse{}, invalid
+	case err != nil && !errors.Is(err, storeerr.ErrNotFound):
+		s.revokeOAuthGrant(ctx, codeHash, grant.ID)
 		return OAuthTokenResponse{}, err
 	}
 	s.touchOAuthUse(ctx, grant.ID, grant.ClientID, now)
@@ -736,11 +754,14 @@ func oauthChallengeOf(verifier string) string {
 
 // RefreshOAuthToken is the refresh_token grant: the refresh token must be
 // unexpired, unrevoked and the client's, for the same resource (when given),
-// with a parent token that is still active. It is rotated: the answer carries a
-// new access and refresh token (30 days from now), and the presented one is
-// spent. Presenting a spent refresh token again revokes every token of the
-// grant and deletes it (reuse detection). Failures are *OAuthError
-// invalid_request or invalid_grant, or a server error.
+// with a parent token that is still a valid candidate (the exchange's rule). It
+// is rotated: the answer carries a new access and refresh token (30 days from
+// now), and the presented one is spent. The new tokens are stored before the
+// presented one is spent, so a failure to issue leaves the client its refresh
+// token. Presenting a spent refresh token again, or losing a concurrent
+// refresh of the same token, revokes every token of the grant and deletes it
+// (reuse detection). Failures are *OAuthError invalid_request or
+// invalid_grant, or a server error.
 func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
 		return OAuthTokenResponse{}, err
@@ -783,27 +804,37 @@ func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) 
 	if err != nil {
 		return OAuthTokenResponse{}, err
 	}
-	switch _, err := s.oauthParent(ctx, grant.UserID, grant.ParentTokenID); {
-	case errors.Is(err, errOAuthParentGone):
+	record, err := s.tokens.TokenByID(ctx, grant.ParentTokenID)
+	if errors.Is(err, storeerr.ErrNotFound) {
 		s.revokeOAuthGrant(ctx, tok.FamilyID, grant.ID)
 		return OAuthTokenResponse{}, invalid
-	case errors.Is(err, auth.ErrBearerRefused):
+	}
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	if !oauthCandidate(record, grant.UserID, now) {
 		return OAuthTokenResponse{}, invalid
-	case err != nil:
+	}
+	resp, err := s.issueOAuthTokens(ctx, grant, tok.FamilyID, now)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		// The grant was deleted meanwhile (revoked, reused, parent gone).
+		return OAuthTokenResponse{}, invalid
+	}
+	if err != nil {
 		return OAuthTokenResponse{}, err
 	}
 	switch err := s.routes.RotateOAuthToken(ctx, hash, now); {
 	case errors.Is(err, storeerr.ErrConflict):
-		// A concurrent use won the rotation: that is reuse too.
+		// A concurrent refresh spent the token first: that is reuse too. The
+		// grant goes, and the tokens just stored with it.
 		s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
 		return OAuthTokenResponse{}, invalid
 	case errors.Is(err, storeerr.ErrNotFound):
+		// The token went with its grant meanwhile; so did the new tokens.
 		return OAuthTokenResponse{}, invalid
 	case err != nil:
-		return OAuthTokenResponse{}, err
-	}
-	resp, err := s.issueOAuthTokens(ctx, grant, tok.FamilyID, now)
-	if err != nil {
+		// The presented token is not spent and stays usable; the tokens just
+		// stored were never handed out and expire unused.
 		return OAuthTokenResponse{}, err
 	}
 	s.touchOAuthUse(ctx, grant.ID, grant.ClientID, now)
@@ -812,9 +843,11 @@ func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) 
 
 // RevokeOAuthToken is RFC 7009 revocation: revoking an access or a refresh
 // token disconnects its grant (every token of the grant stops working, the
-// grant is deleted). An unknown token is not an error (the endpoint always
-// answers 200). hint is accepted and not needed: the prefix says the kind.
-func (s *Service) RevokeOAuthToken(ctx context.Context, token, _ string) error {
+// grant is deleted). An unknown token, or one issued to another client than a
+// given clientID, is left alone and is not an error (the endpoint always
+// answers 200, RFC 7009 2.1 and 2.2). The token kind needs no hint: the prefix
+// says it.
+func (s *Service) RevokeOAuthToken(ctx context.Context, token, clientID string) error {
 	if !strings.HasPrefix(token, OAuthAccessTokenPrefix) && !strings.HasPrefix(token, OAuthRefreshTokenPrefix) {
 		return nil
 	}
@@ -824,6 +857,9 @@ func (s *Service) RevokeOAuthToken(ctx context.Context, token, _ string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if clientID != "" && clientID != tok.ClientID {
+		return nil
 	}
 	s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
 	return nil

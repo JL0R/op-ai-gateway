@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,12 +27,39 @@ const (
 	oauthTestVerifier = "verifier-0123456789-0123456789-0123456789-abc"
 )
 
-// countingOAuthRoutes counts the last-used writes of the OAuth rows.
+// countingOAuthRoutes counts the last-used writes of the OAuth rows. The
+// hooks, set before a test step runs, interpose on the grant creation, the
+// token insert and the rotation.
 type countingOAuthRoutes struct {
 	*routing.MemoryStore
 	mu            sync.Mutex
 	grantTouches  int
 	clientTouches int
+
+	beforeCreateGrant func()
+	beforeRotate      func()
+	insertTokenErr    error
+}
+
+func (c *countingOAuthRoutes) CreateOAuthGrant(ctx context.Context, g routing.OAuthGrant) (routing.OAuthGrant, error) {
+	if c.beforeCreateGrant != nil {
+		c.beforeCreateGrant()
+	}
+	return c.MemoryStore.CreateOAuthGrant(ctx, g)
+}
+
+func (c *countingOAuthRoutes) InsertOAuthToken(ctx context.Context, t routing.OAuthToken) error {
+	if c.insertTokenErr != nil {
+		return c.insertTokenErr
+	}
+	return c.MemoryStore.InsertOAuthToken(ctx, t)
+}
+
+func (c *countingOAuthRoutes) RotateOAuthToken(ctx context.Context, hash string, at time.Time) error {
+	if c.beforeRotate != nil {
+		c.beforeRotate()
+	}
+	return c.MemoryStore.RotateOAuthToken(ctx, hash, at)
 }
 
 func (c *countingOAuthRoutes) TouchOAuthGrant(ctx context.Context, id string, at time.Time) error {
@@ -184,6 +213,8 @@ func TestAuthorizeValidation(t *testing.T) {
 		t.Fatalf("loopback other port, no scope = %v", err)
 	}
 
+	// Errors after the client and redirect_uri matched carry the redirect
+	// (the gateway shows it as a link, never redirects automatically).
 	redirected := map[string]struct {
 		mutate func(*OAuthAuthorizeQuery)
 		code   string
@@ -400,6 +431,18 @@ func setTokenStatus(t *testing.T, dir *MemoryDirectory, id, status string) {
 	}
 }
 
+func setTokenMcpAccess(t *testing.T, dir *MemoryDirectory, id, access string) {
+	t.Helper()
+	rec, err := dir.TokenByID(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.McpAccess = access
+	if err := dir.UpdateTokenMetadata(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRefreshRotationAndReuseDetection(t *testing.T) {
 	e := newOAuthFlowEnv(t)
 	resource := oauthTestBase + "/mcp"
@@ -521,6 +564,18 @@ func TestParentTokenLocking(t *testing.T) {
 	if !e.resolves(tr.AccessToken, resource) {
 		t.Fatal("re-enabled parent does not resolve")
 	}
+	// Refresh applies the exchange's rule: a parent without MCP access refuses
+	// it, without revoking the grant.
+	setTokenMcpAccess(t, e.dir, "tok_p", auth.McpAccessNone)
+	if _, err := e.refresh(tr.RefreshToken); oauthCode(err) != "invalid_grant" {
+		t.Fatalf("refresh with a parent without MCP access = %v", err)
+	}
+	setTokenMcpAccess(t, e.dir, "tok_p", auth.McpAccessAll)
+	if tr2, err := e.refresh(tr.RefreshToken); err != nil {
+		t.Fatalf("refresh after MCP access came back = %v", err)
+	} else {
+		tr = tr2
+	}
 	if err := e.s.DeleteToken(context.Background(), oauthUser1, "tok_p"); err != nil {
 		t.Fatal(err)
 	}
@@ -566,8 +621,13 @@ func TestOAuthLastUsedTouched(t *testing.T) {
 		t.Fatalf("refresh after 10 min touches = grant %d client %d; want one each", g2-g1, c2-c1)
 	}
 	e.now = e.now.Add(11 * time.Minute)
-	tr2, _ := e.refresh(tr.RefreshToken) // tr was rotated above: reuse
-	_ = tr2
+	// tr was rotated above: presenting it again is reuse and clears the grant.
+	if _, err := e.refresh(tr.RefreshToken); oauthCode(err) != "invalid_grant" {
+		t.Fatalf("reuse = %v; want invalid_grant", err)
+	}
+	if grants, _ := e.s.MyOAuthGrants(context.Background(), oauthUser1); len(grants) != 0 {
+		t.Fatalf("grants after reuse = %+v; want none", grants)
+	}
 	tr3 := e.connect(t, resource)
 	e.now = e.now.Add(11 * time.Minute)
 	g3, _ := e.routes.touches()
@@ -592,7 +652,14 @@ func TestRevoke(t *testing.T) {
 	ctx := context.Background()
 	resource := oauthTestBase + "/mcp"
 	tr := e.connect(t, resource)
-	if err := e.s.RevokeOAuthToken(ctx, tr.AccessToken, "access_token"); err != nil {
+	// A token presented by another client is not revoked (RFC 7009 2.1).
+	if err := e.s.RevokeOAuthToken(ctx, tr.AccessToken, "oc_other"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.resolves(tr.AccessToken, resource) {
+		t.Fatal("another client revoked the access token")
+	}
+	if err := e.s.RevokeOAuthToken(ctx, tr.AccessToken, e.clientID); err != nil {
 		t.Fatal(err)
 	}
 	if e.resolves(tr.AccessToken, resource) {
@@ -607,7 +674,7 @@ func TestRevoke(t *testing.T) {
 		}
 	}
 	tr = e.connect(t, resource)
-	if err := e.s.RevokeOAuthToken(ctx, tr.RefreshToken, "refresh_token"); err != nil {
+	if err := e.s.RevokeOAuthToken(ctx, tr.RefreshToken, ""); err != nil {
 		t.Fatal(err)
 	}
 	if e.resolves(tr.AccessToken, resource) {
@@ -679,5 +746,172 @@ func TestOAuthCodePersistsCIMDClient(t *testing.T) {
 	}
 	if c, err := e.routes.OAuthClient(ctx, ce.clients); err != nil || c.Kind != routing.OAuthClientCIMD {
 		t.Fatalf("persisted client = %+v, %v", c, err)
+	}
+}
+
+// TestConcurrentRefresh runs two refreshes of one token into the rotation at
+// the same time: one wins, the loser answers invalid_grant (never a server
+// error) and, as reuse, revokes the grant.
+func TestConcurrentRefresh(t *testing.T) {
+	e := newOAuthFlowEnv(t)
+	resource := oauthTestBase + "/mcp"
+	tr := e.connect(t, resource)
+	var arrived atomic.Int32
+	both := make(chan struct{})
+	e.routes.beforeRotate = func() {
+		if arrived.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = e.refresh(tr.RefreshToken)
+		}()
+	}
+	wg.Wait()
+	if arrived.Load() != 2 {
+		t.Fatalf("%d refreshes reached the rotation; want both", arrived.Load())
+	}
+	won := 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			won++
+		case oauthCode(err) != "invalid_grant":
+			t.Fatalf("losing refresh = %v; want invalid_grant", err)
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d refreshes won; want exactly 1 (%v)", won, errs)
+	}
+	if grants, _ := e.s.MyOAuthGrants(context.Background(), oauthUser1); len(grants) != 0 {
+		t.Fatalf("grants after a concurrent refresh = %+v; want the grant revoked", grants)
+	}
+}
+
+// TestRefreshIssueFailureKeepsToken: the new tokens are stored before the
+// presented refresh token is spent, so a failed issue leaves it usable.
+func TestRefreshIssueFailureKeepsToken(t *testing.T) {
+	e := newOAuthFlowEnv(t)
+	resource := oauthTestBase + "/mcp"
+	tr := e.connect(t, resource)
+	e.routes.insertTokenErr = errors.New("disk full")
+	if _, err := e.refresh(tr.RefreshToken); err == nil || oauthCode(err) != "" {
+		t.Fatalf("refresh with a failing store = %v; want a server error", err)
+	}
+	// A grant deleted meanwhile surfaces from the insert as ErrNotFound: that is
+	// invalid_grant, not a server error.
+	e.routes.insertTokenErr = store.ErrNotFound
+	if _, err := e.refresh(tr.RefreshToken); oauthCode(err) != "invalid_grant" {
+		t.Fatalf("refresh whose grant went away = %v; want invalid_grant", err)
+	}
+	e.routes.insertTokenErr = nil
+	next, err := e.refresh(tr.RefreshToken)
+	if err != nil {
+		t.Fatalf("refresh after the failures = %v; the token must not be spent", err)
+	}
+	if !e.resolves(next.AccessToken, resource) {
+		t.Fatal("refreshed access token does not resolve")
+	}
+}
+
+// TestCodeReuseBeforeGrantExists: a second presentation of a code whose
+// revocation runs before the first exchange created its grant still stops the
+// first exchange from handing out tokens.
+func TestCodeReuseBeforeGrantExists(t *testing.T) {
+	e := newOAuthFlowEnv(t)
+	resource := oauthTestBase + "/mcp"
+	code := e.code(t, resource, "tok_p")
+	var second error
+	ran := false
+	e.routes.beforeCreateGrant = func() {
+		if ran {
+			return
+		}
+		ran = true
+		_, second = e.exchange(code, nil)
+	}
+	_, first := e.exchange(code, nil)
+	if !ran || oauthCode(second) != "invalid_grant" {
+		t.Fatalf("second presentation ran=%v = %v; want invalid_grant", ran, second)
+	}
+	if oauthCode(first) != "invalid_grant" {
+		t.Fatalf("first exchange after a reuse = %v; want invalid_grant", first)
+	}
+	if grants, _ := e.s.MyOAuthGrants(context.Background(), oauthUser1); len(grants) != 0 {
+		t.Fatalf("grants after the reuse race = %+v; want none", grants)
+	}
+}
+
+func TestAuthorizeRateLimit(t *testing.T) {
+	e := newOAuthFlowEnv(t)
+	ctx := context.Background()
+	for i := range oauthAuthorizePerHour {
+		if _, err := e.s.BeginOAuthAuthorization(ctx, e.query(oauthTestBase+"/mcp")); err != nil {
+			t.Fatalf("request %d = %v", i+1, err)
+		}
+	}
+	if _, err := e.s.BeginOAuthAuthorization(ctx, e.query(oauthTestBase+"/mcp")); !errors.Is(err, ErrOAuthRateLimited) {
+		t.Fatalf("request %d = %v; want ErrOAuthRateLimited", oauthAuthorizePerHour+1, err)
+	}
+	other := e.query(oauthTestBase + "/mcp")
+	other.IP = "198.51.100.7"
+	if _, err := e.s.BeginOAuthAuthorization(ctx, other); err != nil {
+		t.Fatalf("another address = %v", err)
+	}
+	e.now = e.now.Add(time.Hour + time.Second)
+	if _, err := e.s.BeginOAuthAuthorization(ctx, e.query(oauthTestBase+"/mcp")); err != nil {
+		t.Fatalf("an hour later = %v", err)
+	}
+}
+
+func TestPendingRequestEviction(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	fill := func(expired int) map[string]*oauthPending {
+		m := make(map[string]*oauthPending, oauthPendingMax)
+		for i := range oauthPendingMax {
+			exp := now.Add(time.Duration(i+1) * time.Second)
+			if i < expired {
+				exp = now.Add(-time.Duration(i+1) * time.Second)
+			}
+			m[fmt.Sprintf("r%05d", i)] = &oauthPending{expires: exp}
+		}
+		return m
+	}
+	// The expired requests go first, and only they.
+	m := fill(3)
+	evictOAuthPending(m, now)
+	if len(m) != oauthPendingMax-3 {
+		t.Fatalf("after evicting expired = %d entries; want %d", len(m), oauthPendingMax-3)
+	}
+	for i := range 3 {
+		if _, ok := m[fmt.Sprintf("r%05d", i)]; ok {
+			t.Fatalf("expired request r%05d kept", i)
+		}
+	}
+	// With none expired, the one expiring soonest makes room.
+	m = fill(0)
+	evictOAuthPending(m, now)
+	if _, ok := m["r00000"]; ok || len(m) != oauthPendingMax-1 {
+		t.Fatalf("after evicting the soonest = %d entries, r00000 kept=%v", len(m), ok)
+	}
+
+	// Through the authorization request: a full table still takes a new one.
+	e := newOAuthFlowEnv(t)
+	e.s.oauthFlow.pending = fill(0)
+	id, err := e.s.BeginOAuthAuthorization(context.Background(), e.query(oauthTestBase+"/mcp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.s.oauthFlow.pending[id]; !ok || len(e.s.oauthFlow.pending) != oauthPendingMax {
+		t.Fatalf("full table: new request held=%v, %d entries", ok, len(e.s.oauthFlow.pending))
 	}
 }

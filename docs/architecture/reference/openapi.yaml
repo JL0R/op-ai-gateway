@@ -8186,12 +8186,13 @@ paths:
       description: >
         PKCE S256, scope mcp, resource <base>/mcp or <base>/mcp/<slug>. 302 to
         /portal/oauth/consent?request=<id> (the portal shows its login first
-        without a session); a refusal 302 back to the client with error, state
-        and iss; an unknown client or redirect_uri a static 400 page.
+        without a session). A refusal is a static 400 page, never a redirect;
+        once the client and redirect_uri match it links back to the client
+        with error, state and iss for the user to click (RFC 9700 4.11.2).
       security: []
       responses:
-        '302': { description: To the consent page or back to the client }
-        '400': { description: Static error page (not redirected) }
+        '302': { description: To the consent page }
+        '400': { description: Static error page (with a link back to the client once the redirect_uri matched) }
         '409': { description: mcp.public_url_required }
         '429': { description: Too many authorization requests from this address }
   /oauth/token:
@@ -8218,8 +8219,9 @@ paths:
       tags: [health]
       summary: OAuth token revocation (RFC 7009)
       description: >
-        Form field token (and token_type_hint). Always 200; a known token's
-        grant is disconnected. 400 invalid_request without token.
+        Form field token (and client_id, token_type_hint). Always 200; a known
+        token's grant is disconnected unless client_id names another client.
+        400 invalid_request without token.
       security: []
       requestBody:
         required: true

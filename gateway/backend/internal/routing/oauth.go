@@ -61,6 +61,9 @@ type OAuthCode struct {
 	CodeChallenge string
 	ExpiresAt     time.Time
 	Used          bool
+	// Reused is set when the code was presented again after its first use
+	// (ConsumeOAuthCode answered ErrConflict); it implies Used.
+	Reused bool
 }
 
 // OAuthToken is one access or refresh token of a grant, stored by hash.
@@ -114,9 +117,13 @@ type OAuthStore interface {
 	// user or parent token ErrNotFound.
 	InsertOAuthCode(ctx context.Context, c OAuthCode) error
 	// ConsumeOAuthCode marks the code used, atomically, and returns it as stored
-	// before the mark (Used is false). An unknown hash is
-	// ErrNotFound; a code already used is ErrConflict. Expiry is the caller's check.
+	// before the mark (Used is false). An unknown hash is ErrNotFound; a code
+	// already used is ErrConflict and is marked Reused, so the exchange that
+	// used it first can see the second presentation (RFC 6749 4.1.2). Expiry
+	// is the caller's check.
 	ConsumeOAuthCode(ctx context.Context, hash string) (OAuthCode, error)
+	// OAuthCode returns the code as stored (with Used and Reused), or ErrNotFound.
+	OAuthCode(ctx context.Context, hash string) (OAuthCode, error)
 
 	// InsertOAuthToken stores a token; a duplicate hash is ErrConflict, an
 	// unknown grant ErrNotFound.

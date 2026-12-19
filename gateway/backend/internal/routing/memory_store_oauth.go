@@ -195,12 +195,25 @@ func (m *MemoryStore) ConsumeOAuthCode(_ context.Context, hash string) (OAuthCod
 		return OAuthCode{}, storeerr.ErrNotFound
 	}
 	if c.Used {
+		c.Reused = true
+		m.oauthCodes[hash] = c
 		return OAuthCode{}, storeerr.ErrConflict
 	}
 	out := c
 	c.Used = true
 	m.oauthCodes[hash] = c
 	return out, nil
+}
+
+// OAuthCode returns the code as stored; see routing.OAuthStore.
+func (m *MemoryStore) OAuthCode(_ context.Context, hash string) (OAuthCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.oauthCodes[hash]
+	if !ok {
+		return OAuthCode{}, storeerr.ErrNotFound
+	}
+	return c, nil
 }
 
 // InsertOAuthToken mirrors the SQL insert: a duplicate hash is ErrConflict and

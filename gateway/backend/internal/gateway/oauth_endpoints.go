@@ -40,10 +40,13 @@ var oauthAuthorizeParams = []string{"client_id", "redirect_uri", "response_type"
 var oauthTokenParams = []string{"grant_type", "code", "redirect_uri", "client_id", "code_verifier", "refresh_token", "resource", "scope", "token", "token_type_hint"}
 
 // writeOAuthPage answers an authorization request that must not go back to
-// the client (an unknown client or redirect_uri, a malformed request) with a
-// small static page. The message is a fixed string, escaped anyway; nothing of
-// the request is echoed.
-func writeOAuthPage(w http.ResponseWriter, status int, message string) {
+// the client automatically with a small static page. The message is a fixed
+// string, escaped anyway; nothing of the request is echoed. A non-empty
+// returnURL (the client's registered redirect URI carrying the error) becomes
+// a link the user has to click: the gateway never navigates on its own to a
+// redirect URI before the user has seen the consent page, since anyone can
+// register a client (RFC 9700 4.11.2).
+func writeOAuthPage(w http.ResponseWriter, status int, message, returnURL string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
@@ -51,8 +54,12 @@ func writeOAuthPage(w http.ResponseWriter, status int, message string) {
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	h.Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(status)
+	link := ""
+	if returnURL != "" {
+		link = "<p><a href=\"" + html.EscapeString(returnURL) + "\" rel=\"noreferrer\">Return to the application</a></p>"
+	}
 	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Authorization failed</title></head><body><h1>Authorization failed</h1><p>" +
-		html.EscapeString(message) + "</p></body></html>"))
+		html.EscapeString(message) + "</p>" + link + "</body></html>"))
 }
 
 // duplicateParam reports whether any of names occurs more than once in v.
@@ -66,9 +73,11 @@ func duplicateParam(v url.Values, names []string) bool {
 }
 
 // handleOAuthAuthorize backs GET /oauth/authorize. A valid request is held by
-// the portal and the browser goes to the consent page (302); a refused one goes
-// back to the client with the error (302) unless the client or redirect_uri is
-// unknown (400 page). Without a public base URL it answers 409.
+// the portal and the browser goes to the consent page (302). A refused one is
+// a 400 page; once the client and redirect_uri are known to match, the page
+// carries a "Return to the application" link to the redirect URI with error,
+// state and iss, which the user follows by clicking (no automatic redirect
+// before consent, RFC 9700 4.11.2). Without a public base URL it answers 409.
 func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -76,12 +85,12 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.Portal == nil {
-		writeOAuthPage(w, http.StatusNotFound, "OAuth is not available.")
+		writeOAuthPage(w, http.StatusNotFound, "OAuth is not available.", "")
 		return
 	}
 	q := r.URL.Query()
 	if duplicateParam(q, oauthAuthorizeParams) {
-		writeOAuthPage(w, http.StatusBadRequest, "The authorization request repeats a parameter.")
+		writeOAuthPage(w, http.StatusBadRequest, "The authorization request repeats a parameter.", "")
 		return
 	}
 	id, err := s.Portal.BeginOAuthAuthorization(r.Context(), portal.OAuthAuthorizeQuery{
@@ -95,18 +104,17 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, pathOAuthConsent+"?"+url.Values{"request": {id}}.Encode(), http.StatusFound)
-	case errors.As(err, &oe) && oe.RedirectURL() != "":
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, oe.RedirectURL(), http.StatusFound)
 	case errors.As(err, &oe):
-		writeOAuthPage(w, http.StatusBadRequest, "The application's authorization request is not valid: "+oe.Description+".")
+		// A refused request is shown, not redirected; when the redirect URI is
+		// known the page links back to the application with the error.
+		writeOAuthPage(w, http.StatusBadRequest, "The application's authorization request is not valid: "+oe.Description+".", oe.RedirectURL())
 	case errors.Is(err, portal.ErrMcpPublicURLRequired):
 		writeOAuthError(w, http.StatusConflict, "mcp.public_url_required", "set OP_AI_GATEWAY_PUBLIC_URL to the gateway's public address before using OAuth")
 	case errors.Is(err, portal.ErrOAuthRateLimited):
-		writeOAuthPage(w, http.StatusTooManyRequests, "Too many authorization requests from this address; try again later.")
+		writeOAuthPage(w, http.StatusTooManyRequests, "Too many authorization requests from this address; try again later.", "")
 	default:
 		slog.ErrorContext(r.Context(), "oauth: authorization request failed", "error", err)
-		writeOAuthPage(w, http.StatusInternalServerError, "The authorization request could not be handled.")
+		writeOAuthPage(w, http.StatusInternalServerError, "The authorization request could not be handled.", "")
 	}
 }
 
@@ -202,7 +210,9 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleOAuthRevoke backs POST /oauth/revoke (RFC 7009): it answers 200 for any
-// token, known or not; only a request without a token is refused.
+// token, known or not; only a request without a token is refused. A token
+// issued to another client than the client_id given stays valid.
+// token_type_hint is accepted and not needed.
 func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 	form, ok := readOAuthForm(w, r)
 	if !ok {
@@ -217,7 +227,7 @@ func (s *Server) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, portal.OAuthErrInvalidRequest, "token is required")
 		return
 	}
-	if err := s.Portal.RevokeOAuthToken(r.Context(), token, form.Get("token_type_hint")); err != nil {
+	if err := s.Portal.RevokeOAuthToken(r.Context(), token, form.Get("client_id")); err != nil {
 		writeOAuthTokenError(w, r, err)
 		return
 	}

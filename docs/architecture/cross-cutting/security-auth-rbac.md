@@ -1849,7 +1849,11 @@ It is not an identity provider and not a general login method.
   when matching, the host literal, path and query are not), or a private-use scheme (`vscode`,
   `cursor`, or reverse-domain). Everything else matches exactly.
 - **Authorization request.** An unknown client or redirect URI is answered with a static page and
-  never redirected; every other refusal goes back to the client with `state` and `iss` (RFC 9207).
+  never redirected. Every other refusal is a static page too, with a "Return to the application"
+  link carrying `error`, `state` and `iss` (RFC 9207) that the user clicks: anyone can register a
+  client, so before the user has seen the consent page the gateway never navigates to a redirect URI
+  on its own (no open redirector, RFC 9700 4.11.2). Only the consent decision (code or
+  `access_denied`) redirects.
   A pending request lives 10 minutes in memory (bounded, 120 per client IP per hour), belongs to the
   first user who opens it, and only a portal session decides it: an API token or a service principal
   cannot consent. The decision is a state change with the `X-OP-CSRF` header ([§3](#3-portal-sessions-and-csrf)).
@@ -1857,7 +1861,10 @@ It is not an identity provider and not a general login method.
   (`opmcp_at_…`, 1 h) and refresh tokens (`opmcp_rt_…`, 30 days sliding, rotated on every use) are
   256-bit random values. All of them are stored as SHA-256 hashes only and bound to the client, the
   redirect URI (codes) and the resource. A code presented twice and a spent refresh token presented
-  again revoke every token of the grant and delete it.
+  again (or a refresh that loses the rotation race) revoke every token of the grant and delete it;
+  the code is marked reused, so tokens its first exchange stores afterwards are revoked as well. A
+  refresh stores its new tokens before it spends the old one. Revocation ignores a token presented
+  with another client's `client_id` (RFC 7009).
 - **No new rights.** A connected client inherits live from an API token chosen at consent (the
   parent token): the parent is read on every exchange, refresh and request, so disabling, expiring
   or deleting it locks the client at once. The access token is accepted **only on `/mcp*`**: only

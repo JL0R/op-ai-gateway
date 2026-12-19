@@ -188,7 +188,7 @@ func (s *SQLStore) DeleteOAuthGrant(ctx context.Context, id string) error {
 // InsertOAuthCode stores a code.
 func (s *SQLStore) InsertOAuthCode(ctx context.Context, c routing.OAuthCode) error {
 	_, err := s.exec(ctx, `insert into oauth_codes (`+oauthCodeColumns+`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.CodeHash, c.UserID, c.ParentTokenID, c.ClientID, c.ClientName, c.RedirectURI, c.Resource, c.CodeChallenge, c.ExpiresAt.UTC(), boolInt(c.Used))
+		c.CodeHash, c.UserID, c.ParentTokenID, c.ClientID, c.ClientName, c.RedirectURI, c.Resource, c.CodeChallenge, c.ExpiresAt.UTC(), oauthCodeUsed(c))
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
@@ -201,10 +201,30 @@ func (s *SQLStore) InsertOAuthCode(ctx context.Context, c routing.OAuthCode) err
 	return nil
 }
 
+// The used column of oauth_codes: 0 unused, 1 used once, 2 presented again
+// after its first use (reused).
+const (
+	oauthCodeUnused   = 0
+	oauthCodeUsedOnce = 1
+	oauthCodeReused   = 2
+)
+
+// oauthCodeUsed is the used column value of c.
+func oauthCodeUsed(c routing.OAuthCode) int {
+	switch {
+	case c.Reused:
+		return oauthCodeReused
+	case c.Used:
+		return oauthCodeUsedOnce
+	}
+	return oauthCodeUnused
+}
+
 // ConsumeOAuthCode marks the code used with one conditional update, so exactly
-// one caller wins, and returns the row as stored before the mark.
+// one caller wins, and returns the row as stored before the mark. A loser
+// marks the code reused.
 func (s *SQLStore) ConsumeOAuthCode(ctx context.Context, hash string) (routing.OAuthCode, error) {
-	res, err := s.exec(ctx, `update oauth_codes set used = 1 where code_hash = ? and used = 0`, hash)
+	res, err := s.exec(ctx, `update oauth_codes set used = ? where code_hash = ? and used = ?`, oauthCodeUsedOnce, hash, oauthCodeUnused)
 	if err != nil {
 		return routing.OAuthCode{}, fmt.Errorf("consume oauth code: %w", err)
 	}
@@ -212,21 +232,39 @@ func (s *SQLStore) ConsumeOAuthCode(ctx context.Context, hash string) (routing.O
 	if err != nil {
 		return routing.OAuthCode{}, fmt.Errorf("consume oauth code: %w", err)
 	}
+	if n == 0 {
+		res, err := s.exec(ctx, `update oauth_codes set used = ? where code_hash = ?`, oauthCodeReused, hash)
+		if err != nil {
+			return routing.OAuthCode{}, fmt.Errorf("mark oauth code reused: %w", err)
+		}
+		if err := requireAffected(res); err != nil {
+			return routing.OAuthCode{}, err
+		}
+		return routing.OAuthCode{}, ErrConflict
+	}
+	c, err := s.OAuthCode(ctx, hash)
+	if err != nil {
+		return routing.OAuthCode{}, fmt.Errorf("consume oauth code: %w", err)
+	}
+	c.Used = false
+	return c, nil
+}
+
+// OAuthCode returns the code as stored.
+func (s *SQLStore) OAuthCode(ctx context.Context, hash string) (routing.OAuthCode, error) {
 	var c routing.OAuthCode
 	var used int64
-	err = s.queryRow(ctx, `select `+oauthCodeColumns+` from oauth_codes where code_hash = ?`, hash).
+	err := s.queryRow(ctx, `select `+oauthCodeColumns+` from oauth_codes where code_hash = ?`, hash).
 		Scan(&c.CodeHash, &c.UserID, &c.ParentTokenID, &c.ClientID, &c.ClientName, &c.RedirectURI, &c.Resource, &c.CodeChallenge, &c.ExpiresAt, &used)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.OAuthCode{}, ErrNotFound
 	}
 	if err != nil {
-		return routing.OAuthCode{}, fmt.Errorf("consume oauth code: %w", err)
+		return routing.OAuthCode{}, fmt.Errorf("read oauth code: %w", err)
 	}
 	c.ExpiresAt = c.ExpiresAt.UTC()
-	if n == 0 {
-		return routing.OAuthCode{}, ErrConflict
-	}
-	c.Used = false
+	c.Used = used != oauthCodeUnused
+	c.Reused = used == oauthCodeReused
 	return c, nil
 }
 
