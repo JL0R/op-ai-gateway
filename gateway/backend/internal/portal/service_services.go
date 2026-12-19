@@ -1390,20 +1390,16 @@ func (s *Service) serviceDTO(ctx context.Context, svc routing.Service) (ServiceD
 // serviceTokenDTO maps a store.TokenRecord (kind="service") onto its DTO —
 // NEVER carries the secret value, only SecretPrefix.
 func (s *Service) serviceTokenDTO(ctx context.Context, record store.TokenRecord) (ServiceTokenDTO, error) {
-	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
-	if err != nil {
-		return ServiceTokenDTO{}, err
-	}
-	hostedActive, err := s.hostedWebSearchActive(ctx, record)
+	mcp, err := s.tokenMcpView(ctx, record)
 	if err != nil {
 		return ServiceTokenDTO{}, err
 	}
 	return ServiceTokenDTO{
 		HostedWebSearchServerID:      record.HostedWebSearchServerID,
-		HostedWebSearchActive:        hostedActive,
-		McpAccess:                    mcpAccess,
-		McpServerIDs:                 mcpIDs,
-		McpEffectiveServers:          mcpEffective,
+		HostedWebSearchActive:        mcp.hostedActive,
+		McpAccess:                    mcp.access,
+		McpServerIDs:                 mcp.ids,
+		McpEffectiveServers:          mcp.effective,
 		ID:                           record.ID,
 		ServiceID:                    record.ServiceID,
 		Name:                         record.Name,

@@ -532,3 +532,36 @@ func TestInferenceBearerCannotWidenServiceTokenMcpAccess(t *testing.T) {
 		t.Fatalf("narrowing: %v", err)
 	}
 }
+
+// TestTokenDTOSkipsMcpReadsWhileModuleOff: with the MCP module off nothing is
+// reachable, so the token DTO shows an empty effective set and an inactive
+// hosted web search without reading the grant, and a failing grant read
+// cannot fail the token list. The stored selection is still read and shown,
+// so a client writing the DTO back keeps it.
+func TestTokenDTOSkipsMcpReadsWhileModuleOff(t *testing.T) {
+	m := newMcpFixture(t)
+	a, _ := m.grantTwo(t)
+	ws := m.create(t, "web", mcpconf.KindWebSearch, webSettings(""))
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	dto := m.newUserToken(t, CreateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID), HostedWebSearchServerID: sp(ws.ID)})
+	if len(dto.McpEffectiveServers) != 1 || !dto.HostedWebSearchActive {
+		t.Fatalf("module on: %+v", dto)
+	}
+	setMcpModule(t, m.s, false)
+	m.s.invalidateMcpModule()
+	list, err := m.s.ListTokens(m.ctx, token("usr_pdirect"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(list.Data, func(d TokenDTO) bool { return d.ID == dto.ID })
+	if i < 0 {
+		t.Fatalf("token missing from %+v", list.Data)
+	}
+	got := list.Data[i]
+	if got.McpAccess != "selected" || !slices.Equal(got.McpServerIDs, []string{a.ID}) || got.McpEffectiveServers == nil ||
+		len(got.McpEffectiveServers) != 0 || got.HostedWebSearchActive || got.HostedWebSearchServerID != ws.ID {
+		t.Fatalf("module off: access %q ids %v effective %v hosted %v/%q", got.McpAccess, got.McpServerIDs, got.McpEffectiveServers, got.HostedWebSearchActive, got.HostedWebSearchServerID)
+	}
+}

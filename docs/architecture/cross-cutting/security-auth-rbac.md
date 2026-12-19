@@ -371,7 +371,8 @@ the principal's granted set, `selected` is the granted set intersected with the 
 enabled servers linked into a resource group the principal is provisioned into (a user directly or through a group, a
 service only directly); system scope has no bypass. The token DTO returns the three fields `mcp_access`,
 `mcp_server_ids` and `mcp_effective_servers`; the selection is kept even while a server stops being granted, it simply
-stops counting. Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
+stops counting. While the MCP module is off the DTO shows an empty effective set and an inactive hosted web search
+without reading the grant (the stored selection is still read, so a write-back keeps it). Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
 (`400 token.mcp_server_not_granted`; an unknown `mcp_access` is `400 token.mcp_access_invalid`), because the store
 does not reject an unknown id. A store error while evaluating fails closed (never an allow). A change to the access or
 the selection notifies the session layer for that token. **Widening is a management action**, like

@@ -6788,20 +6788,16 @@ func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRec
 // resolveProjectName — mirrors how ServiceName is resolved for a service
 // token at bearer-lookup time.
 func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) (TokenDTO, error) {
-	mcpAccess, mcpIDs, mcpEffective, err := s.tokenMcpView(ctx, record)
-	if err != nil {
-		return TokenDTO{}, err
-	}
-	hostedActive, err := s.hostedWebSearchActive(ctx, record)
+	mcp, err := s.tokenMcpView(ctx, record)
 	if err != nil {
 		return TokenDTO{}, err
 	}
 	return TokenDTO{
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
-		HostedWebSearchActive:          hostedActive,
-		McpAccess:                      mcpAccess,
-		McpServerIDs:                   mcpIDs,
-		McpEffectiveServers:            mcpEffective,
+		HostedWebSearchActive:          mcp.hostedActive,
+		McpAccess:                      mcp.access,
+		McpServerIDs:                   mcp.ids,
+		McpEffectiveServers:            mcp.effective,
 		ID:                             record.ID,
 		Name:                           record.Name,
 		SecretPrefix:                   record.SecretPrefix,

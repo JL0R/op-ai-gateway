@@ -72,24 +72,42 @@ func tokenMcpPrincipal(record store.TokenRecord) auth.Token {
 	return p
 }
 
-// tokenMcpView renders the three DTO fields of a stored token. A store error
+// tokenMcpFields is what a token DTO shows of the token's MCP settings.
+type tokenMcpFields struct {
+	access       string
+	ids          []string
+	effective    []McpServerRefDTO
+	hostedActive bool
+}
+
+// tokenMcpView renders the MCP fields of a stored token's DTO. A store error
 // fails the read: showing an empty selection would let a client that writes the
-// DTO back erase the stored one.
-func (s *Service) tokenMcpView(ctx context.Context, record store.TokenRecord) (access string, ids []string, effective []McpServerRefDTO, err error) {
+// DTO back erase the stored one. While the MCP module is off nothing is
+// reachable, so the effective set is empty and hosted web search inactive
+// without reading the grant (a grant read cannot fail the token list then);
+// the stored selection is still read, for the same write-back reason. A
+// module switch that cannot be read counts as on here (the reads decide).
+func (s *Service) tokenMcpView(ctx context.Context, record store.TokenRecord) (tokenMcpFields, error) {
 	p := tokenMcpPrincipal(record)
-	ids, err = s.tokens.TokenMcpServers(ctx, record.ID)
+	ids, err := s.tokens.TokenMcpServers(ctx, record.ID)
 	if err != nil {
-		return "", nil, nil, err
+		return tokenMcpFields{}, err
+	}
+	out := tokenMcpFields{access: p.EffectiveMcpAccess(), ids: ids, effective: []McpServerRefDTO{}}
+	if enabled, err := s.McpModuleEnabled(ctx); err == nil && !enabled {
+		return out, nil
 	}
 	servers, err := s.McpEffectiveServers(ctx, p, false)
 	if err != nil {
-		return "", nil, nil, err
+		return tokenMcpFields{}, err
 	}
-	effective = make([]McpServerRefDTO, 0, len(servers))
 	for _, srv := range servers {
-		effective = append(effective, mcpServerRef(srv))
+		out.effective = append(out.effective, mcpServerRef(srv))
 	}
-	return p.EffectiveMcpAccess(), ids, effective, nil
+	if out.hostedActive, err = s.hostedWebSearchActive(ctx, record); err != nil {
+		return tokenMcpFields{}, err
+	}
+	return out, nil
 }
 
 // discardUnfinishedToken removes a token whose creation failed after the record
