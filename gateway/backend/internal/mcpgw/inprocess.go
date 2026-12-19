@@ -115,8 +115,12 @@ func (g *Gateway) CallServerTool(ctx context.Context, p Principal, endpoint, ser
 }
 
 // refuse records c as refused/unknown_tool (no server id) and returns the
-// unknown-tool result.
+// unknown-tool result; over the per-principal unknown-tool limit
+// (admitUnknown) it returns the rate_limited tool error and records nothing.
 func (g *Gateway) refuse(ctx context.Context, c *toolCall, name string) Result {
+	if limited, ok := g.admitUnknown(c.principal); !ok {
+		return limited
+	}
 	c.serverID = ""
 	c.outcome, c.errorCode = OutcomeRefused, codeUnknownTool
 	ctx = g.beginCall(ctx, nil, c)

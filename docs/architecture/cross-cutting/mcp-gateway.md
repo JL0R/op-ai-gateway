@@ -177,9 +177,13 @@ the next request, and to open listen streams through a list change.
 - **Rate limit.** Each call is limited per server instance and per principal (`user:<id>` or
   `service:<id>`) over a sliding 60-second window. The limit is the instance setting
   `calls_per_minute` (default 30, range 1 to 600). Over the limit the call is answered with the tool
-  error `rate_limited: retry after <n> s` and does not reach the server.
-- **Call record.** Every `tools/call`, on the endpoint or in-process, writes one `mcp_tool_calls`
-  row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
+  error `rate_limited: retry after <n> s` and does not reach the server. Calls refused as unknown
+  tool (no server) count per principal against a limit of their own (30 a minute, under the pseudo
+  server id `""`, endpoint and in-process together); over it they get the same `rate_limited` tool
+  error and **no call record and no log line**, so a caller looping random names cannot write
+  unbounded rows.
+- **Call record.** Every `tools/call` the gateway dispatches or refuses itself, on the endpoint or
+  in-process, writes one `mcp_tool_calls` row ([Data Model](../reference/data-model.md#mcp-gateway)): `server_id`, `server_slug`, `tool`,
   the principal (`user_id` or `service_id`, `token_id`, `project_id`, the OAuth client), `endpoint`
   (`aggregate`, `server`, `chat`, `hosted_responses`, `hosted_messages`), `duration_ms`, `outcome`
   and `error_code`, and the client's name and version (cut to 64 bytes).
@@ -193,7 +197,10 @@ the next request, and to open listen streams through a list change.
   | `upstream_error` | the server implementation failed (and, defensively, a call that ended without an outcome, which no path produces today) | `upstream_error` |
 
   Client name and version come from each request's `_meta` on 2026-07-28; an initialize-era client
-  names itself only in `initialize`, so its call records carry them empty.
+  names itself only in `initialize`, so its call records carry them empty. A `tools/call` the SDK
+  refuses before dispatch (a `-32020` header mismatch, [§3](#3-protocol-eras), or a malformed
+  request) never reaches the gateway's middleware, so it writes no call record; neither does an
+  unknown-tool call over its limit (above).
 - **No arguments and no results** are stored or logged (queries can be sensitive).
 - Each call also produces an OTel span `mcp.tools/call` (attributes `mcp.server_slug`, `mcp.tool`,
   `mcp.outcome`) and the structured log line `mcp tool call`, both without arguments.

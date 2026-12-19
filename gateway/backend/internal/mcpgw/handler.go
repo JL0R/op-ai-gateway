@@ -265,7 +265,9 @@ func (g *Gateway) toolHandler(scope *requestScope, e entry) mcp.ToolHandler {
 // mirrored Mcp-Method/Mcp-Name headers), applies the rate limit, opens the
 // span, and writes the log line and the call record. A name outside the
 // request's tools passes to the SDK for its unknown-tool error and is recorded
-// as refused/unknown_tool with no server id.
+// as refused/unknown_tool with no server id, within the per-principal
+// unknown-tool limit (admitUnknown); over it the call gets the rate_limited
+// tool error and no record.
 func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -289,6 +291,11 @@ func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) m
 					} else {
 						c.slug = ""
 					}
+				}
+			}
+			if !known {
+				if limited, ok := g.admitUnknown(scope.principal); !ok {
+					return toSDKResult(limited), nil
 				}
 			}
 			ctx = g.beginCall(ctx, scope.ctx, c)

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -836,5 +837,47 @@ func TestReadOnlyAnnotationOnlyWhenSet(t *testing.T) {
 	}
 	if a := res.Tools[1].Annotations; res.Tools[1].Name != "ws_rw" || a != nil {
 		t.Fatalf("ws_rw annotations = %+v; want none", a)
+	}
+}
+
+// TestUnknownToolCallsAreRateLimited: calls refused as unknown_tool count
+// against a per-principal limit (defaultCallsPerMinute) before they are
+// recorded, so a caller looping random names cannot write unbounded call
+// records. Over it the call is answered rate_limited and not recorded; other
+// principals and known tools keep their own limits.
+func TestUnknownToolCallsAreRateLimited(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.dir.set("tokA", server("srv_ws", "ws"))
+	e.dir.set("tokB", server("srv_ws", "ws"))
+	cs := e.connect(t, "tokA", "/mcp", protoModern, nil, nil)
+	ctx := context.Background()
+	for i := range defaultCallsPerMinute {
+		if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: fmt.Sprintf("zz_t%d", i), Arguments: map[string]any{}}); err == nil {
+			t.Fatalf("unknown call %d succeeded", i)
+		}
+	}
+	if res, text := callText(t, cs, "zz_more"); !res.IsError || !strings.HasPrefix(text, "rate_limited:") {
+		t.Fatalf("over the limit = %+v %q; want the rate_limited tool error", res, text)
+	}
+	if n := len(e.calls.all()); n != defaultCallsPerMinute {
+		t.Fatalf("records = %d, want %d", n, defaultCallsPerMinute)
+	}
+	if res, _ := callText(t, cs, "ws_x"); res.IsError {
+		t.Fatalf("a known tool was limited by the unknown-tool budget: %+v", res)
+	}
+	other := e.connect(t, "tokB", "/mcp", protoModern, nil, nil)
+	if _, err := other.CallTool(ctx, &mcp.CallToolParams{Name: "zz_b", Arguments: map[string]any{}}); err == nil {
+		t.Fatal("another principal's unknown call succeeded")
+	}
+	if n := len(e.calls.all()); n != defaultCallsPerMinute+2 {
+		t.Fatalf("records after the known and the other principal's call = %d, want %d", n, defaultCallsPerMinute+2)
+	}
+	// In-process refusals share the budget.
+	r, err := e.g.CallTool(ctx, e.principals["tokA"], EndpointChat, "zz_inproc", json.RawMessage(`{}`))
+	if err != nil || r.ErrorCode != codeRateLimited {
+		t.Fatalf("in-process over the limit = %+v, %v", r, err)
+	}
+	if n := len(e.calls.all()); n != defaultCallsPerMinute+2 {
+		t.Fatalf("an in-process refusal over the limit was recorded (%d rows)", n)
 	}
 }

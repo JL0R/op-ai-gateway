@@ -214,7 +214,25 @@ func objectSchema(raw json.RawMessage) (json.RawMessage, bool) {
 // rate_limited tool error with a retry hint.
 func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
 	limit, _ := g.settings(e.srv)
-	ok, retry := g.limiter.allow(e.srv.ID, p.Key(), limit)
+	return g.allow(e.srv.ID, p, limit)
+}
+
+// unknownToolServer is the pseudo server id the rate limit counts refused
+// unknown-tool calls under (no server has an empty id).
+const unknownToolServer = ""
+
+// admitUnknown applies defaultCallsPerMinute per principal to calls refused
+// as unknown_tool, before they are recorded: a caller looping names outside
+// its set writes at most that many call records a minute. Over it the call is
+// answered with the rate_limited tool error and not recorded.
+func (g *Gateway) admitUnknown(p Principal) (Result, bool) {
+	return g.allow(unknownToolServer, p, defaultCallsPerMinute)
+}
+
+// allow counts one call of p against serverID's per-minute limit, or returns
+// the rate_limited tool error with a retry hint.
+func (g *Gateway) allow(serverID string, p Principal, limit int) (Result, bool) {
+	ok, retry := g.limiter.allow(serverID, p.Key(), limit)
 	if ok {
 		return Result{}, true
 	}
