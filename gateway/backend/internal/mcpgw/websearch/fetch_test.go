@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // loopbackFetch is a Server whose fetch guard also admits loopback, and the
@@ -201,6 +202,26 @@ func TestWebFetchRefusals(t *testing.T) {
 			t.Errorf("result = %+v", res)
 		}
 	})
+	t.Run("a redirect to a private address", func(t *testing.T) {
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://10.0.0.1:81/secret", http.StatusFound)
+		}))
+		defer redir.Close()
+		res := callFetch(t, s, fetchServer(t, nil), fetchArgs(redir.URL))
+		if res.ErrorCode != "address_not_public" || strings.Contains(resText(res), "10.0.0.1") {
+			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("a redirect to another scheme", func(t *testing.T) {
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "ftp://example.com/x", http.StatusFound)
+		}))
+		defer redir.Close()
+		res := callFetch(t, s, fetchServer(t, nil), fetchArgs(redir.URL))
+		if res.ErrorCode != "invalid_url" || !strings.Contains(resText(res), "redirect") {
+			t.Errorf("result = %+v", res)
+		}
+	})
 	t.Run("an own listener address is refused", func(t *testing.T) {
 		own := New(Options{Fetch: FetchOptions{
 			Resolver:  fakeResolver{"own.example": netip.MustParseAddr("8.8.8.8")},
@@ -214,8 +235,31 @@ func TestWebFetchRefusals(t *testing.T) {
 		ts := httptest.NewServer(http.NotFoundHandler())
 		defer ts.Close()
 		res := callFetch(t, s, fetchServer(t, nil), fetchArgs(ts.URL))
-		if res.ErrorCode != "fetch_failed" {
+		if res.ErrorCode != "fetch_failed" || !strings.Contains(resText(res), "HTTP 404") {
 			t.Errorf("result = %+v", res)
+		}
+	})
+	t.Run("a timeout", func(t *testing.T) {
+		slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer slow.Close()
+		quick := New(Options{Fetch: FetchOptions{Transform: func(o safefetch.Options) safefetch.Options {
+			o.Timeout = 100 * time.Millisecond
+			return safefetchtest.LoopbackOptions(o, nil)
+		}}})
+		res := callFetch(t, quick, fetchServer(t, nil), fetchArgs(slow.URL))
+		if res.ErrorCode != "fetch_failed" || !strings.Contains(resText(res), "timeout") || strings.Contains(resText(res), "127.0.0.1") {
+			t.Errorf("result = %q", resText(res))
+		}
+	})
+	t.Run("a refused connection names no address", func(t *testing.T) {
+		dead := httptest.NewServer(http.NotFoundHandler())
+		u := dead.URL
+		dead.Close()
+		res := callFetch(t, s, fetchServer(t, nil), fetchArgs(u))
+		if res.ErrorCode != "fetch_failed" || strings.Contains(resText(res), "127.0.0.1") {
+			t.Errorf("result = %q", resText(res))
 		}
 	})
 }
@@ -290,6 +334,12 @@ func TestWebFetchPaging(t *testing.T) {
 		t.Errorf("first page has %d characters of content, want 10000", got)
 	}
 
+	res = callFetch(t, s, srv, fetchArgs(ts.URL, `"start_index":30000`))
+	if text = resText(res); res.IsError || strings.Contains(text, "continue") ||
+		!strings.HasSuffix(text, "[no content at start_index=30000; the text has 25000 characters]") {
+		t.Errorf("past the end = %q", text)
+	}
+
 	res = callFetch(t, s, srv, fetchArgs(ts.URL, `"max_length":10000`, `"start_index":20000`))
 	text = resText(res)
 	if strings.Contains(text, "truncated") || strings.Count(text, "ö") != 5000 || strings.Contains(text, "b") {
@@ -337,6 +387,15 @@ func TestWebFetchCapAndHeaders(t *testing.T) {
 		if hdr.Get(h) != "" {
 			t.Errorf("request carries %s: %q", h, hdr.Get(h))
 		}
+	}
+}
+
+func TestWebFetchStripsControlCharacters(t *testing.T) {
+	s, _ := loopbackFetch(t)
+	ts := serve(t, "text/plain", "red\x1b[31m text\x01\r\nnext\tline")
+	got := resText(callFetch(t, s, fetchServer(t, nil), fetchArgs(ts.URL)))
+	if !strings.HasSuffix(got, "red[31m text\nnext\tline") {
+		t.Errorf("text = %q", got)
 	}
 }
 

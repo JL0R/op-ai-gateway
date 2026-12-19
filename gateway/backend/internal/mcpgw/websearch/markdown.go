@@ -4,6 +4,7 @@
 package websearch
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -33,17 +34,22 @@ func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, mark
 	if err != nil {
 		return "", "", err
 	}
-	doc, err := html.Parse(cr)
+	decoded, err := io.ReadAll(cr)
 	if err != nil {
 		return "", "", err
+	}
+	doc, err := html.Parse(bytes.NewReader(decoded))
+	if err != nil {
+		// e.g. nested deeper than the parser allows: keep the text
+		return "", stripControl(tagStrippedText(decoded)), nil
 	}
 	if t := findElem(doc, atom.Title); t != nil {
 		title = oneLine(nodeText(t))
 	}
 	m := &mdRenderer{base: base}
-	root := findElem(doc, atom.Main)
+	root := m.findMain(doc, atom.Main)
 	if root == nil {
-		root = findElem(doc, atom.Article)
+		root = m.findMain(doc, atom.Article)
 	}
 	if root == nil {
 		m.fallback = true
@@ -55,20 +61,46 @@ func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, mark
 	for _, b := range m.blocks(root) {
 		parts = append(parts, b.s)
 	}
-	return title, strings.Join(parts, "\n\n"), nil
+	return stripControl(title), stripControl(strings.Join(parts, "\n\n")), nil
 }
 
-type blockKind int
-
-const (
-	kindText blockKind = iota
-	kindList
-)
-
-type mdBlock struct {
-	s    string
-	kind blockKind
+// tagStrippedText is the fallback when the document cannot be parsed: the text
+// tokens outside script, style and similar elements, one line each.
+func tagStrippedText(data []byte) string {
+	z := html.NewTokenizer(bytes.NewReader(data))
+	var lines []string
+	skip := 0
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return strings.Join(lines, "\n")
+		case html.StartTagToken:
+			if name, _ := z.TagName(); isInertTag(string(name)) {
+				skip++
+			}
+		case html.EndTagToken:
+			if name, _ := z.TagName(); isInertTag(string(name)) && skip > 0 {
+				skip--
+			}
+		case html.TextToken:
+			if skip == 0 {
+				if t := oneLine(string(z.Text())); t != "" {
+					lines = append(lines, t)
+				}
+			}
+		}
+	}
 }
+
+func isInertTag(name string) bool {
+	switch name {
+	case "script", "style", "noscript", "template", "svg", "head":
+		return true
+	}
+	return false
+}
+
+type mdBlock struct{ s string }
 
 type mdRenderer struct {
 	base *url.URL
@@ -113,14 +145,40 @@ func hasAttr(n *html.Node, key string) bool {
 	return false
 }
 
+// findMain returns the first element a of the page that is not inside a
+// subtree the renderer drops (so a <main> in a <template> or a card <article>
+// in an <aside> is never the page's content).
+func (m *mdRenderer) findMain(n *html.Node, a atom.Atom) *html.Node {
+	if n.Type == html.ElementNode {
+		if m.droppedAlways(n) || n.DataAtom == atom.Header || n.DataAtom == atom.Footer {
+			return nil
+		}
+		if n.DataAtom == a {
+			return n
+		}
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if f := m.findMain(c, a); f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
 func (m *mdRenderer) dropped(n *html.Node) bool {
+	switch n.DataAtom {
+	case atom.Header, atom.Footer:
+		return m.fallback
+	}
+	return m.droppedAlways(n)
+}
+
+func (m *mdRenderer) droppedAlways(n *html.Node) bool {
 	switch n.DataAtom {
 	case atom.Script, atom.Style, atom.Noscript, atom.Template, atom.Svg, atom.Iframe,
 		atom.Nav, atom.Form, atom.Head, atom.Object, atom.Button, atom.Select, atom.Textarea,
 		atom.Input, atom.Canvas, atom.Aside:
 		return true
-	case atom.Header, atom.Footer:
-		return m.fallback
 	}
 	return hasAttr(n, "hidden")
 }
@@ -187,7 +245,7 @@ func (m *mdRenderer) block(n *html.Node) []mdBlock {
 		return nil
 	case atom.Ul, atom.Ol:
 		if s := m.list(n); s != "" {
-			return []mdBlock{{s: s, kind: kindList}}
+			return []mdBlock{{s: s}}
 		}
 		return nil
 	case atom.Blockquote:

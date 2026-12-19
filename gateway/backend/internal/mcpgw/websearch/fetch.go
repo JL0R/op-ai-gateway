@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -98,14 +99,17 @@ func (s *Server) callFetch(ctx context.Context, srv routing.McpServer, raw json.
 	if err != nil {
 		return mcpgw.Result{}, err
 	}
-	finalURL, title, text, code := s.fetch(ctx, set, target)
-	if code != "" {
-		slog.InfoContext(ctx, "mcp web fetch refused", "server", srv.Slug, "code", code)
-		return mcpgw.ToolError(code, fetchDetail(code)), nil
+	finalURL, title, text, ferr := s.fetch(ctx, set, target)
+	if ferr != nil {
+		slog.InfoContext(ctx, "mcp web fetch refused", "server", srv.Slug, "code", ferr.code, "detail", ferr.detail)
+		return mcpgw.ToolError(ferr.code, ferr.detail), nil
 	}
 	page, next, more := pageText(text, start, maxLen)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "URL: %s\nTitle: %s\n\n%s", finalURL, title, page)
+	if page == "" && start > 0 {
+		fmt.Fprintf(&sb, "[no content at start_index=%d; the text has %d characters]", start, utf8.RuneCountInString(text))
+	}
 	if more {
 		fmt.Fprintf(&sb, "\n\n[content truncated: call web_fetch again with start_index=%d to continue]", next)
 	}
@@ -123,9 +127,17 @@ func parseFetchURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 
+// fetchError is a refusal: a tool error code and a fixed sentence that never
+// names an address and never carries a response body.
+type fetchError struct{ code, detail string }
+
+func failed(detail string) *fetchError { return &fetchError{codeFetchFailed, detail} }
+
 // fetchDetail is the human text of a refusal; it never names an address.
 func fetchDetail(code string) string {
 	switch code {
+	case codeInvalidURL:
+		return "a redirect led to a URL that is not allowed (scheme, host or credentials)"
 	case codeBlockedByFilter:
 		return "the URL is not allowed by this server's domain filter"
 	case "address_not_public":
@@ -139,8 +151,7 @@ func fetchDetail(code string) string {
 }
 
 // fetch downloads target and returns the final URL, the title and the text.
-// code is empty on success, otherwise the tool error code.
-func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, target *url.URL) (finalURL, title, text, code string) {
+func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, target *url.URL) (finalURL, title, text string, ferr *fetchError) {
 	filters := append([]mcpconf.Filter{set.Filter()}, mcpconf.ExtraFilters(ctx)...)
 	o := safefetch.Options{
 		Resolver:     s.opts.Fetch.Resolver,
@@ -160,20 +171,20 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return "", "", "", codeInvalidURL
+		return "", "", "", &fetchError{codeInvalidURL, "the URL is not valid"}
 	}
 	req.Header.Set("Accept", "text/html, text/markdown, text/plain, application/json;q=0.9, */*;q=0.1")
 	resp, err := safefetch.NewClient(o).Do(req)
 	if err != nil {
-		return "", "", "", fetchErrorCode(err)
+		return "", "", "", fetchErrorOf(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", "", "", codeFetchFailed
+		return "", "", "", failed(fmt.Sprintf("the server answered HTTP %d", resp.StatusCode))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, set.FetchMaxBytes+1))
 	if err != nil {
-		return "", "", "", fetchErrorCode(err)
+		return "", "", "", fetchErrorOf(err)
 	}
 	truncated := int64(len(data)) > set.FetchMaxBytes
 	if truncated {
@@ -183,15 +194,15 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	ct := resp.Header.Get("Content-Type")
 	kind, ok := contentKind(ct, data)
 	if !ok {
-		return "", "", "", codeUnsupportedType
+		return "", "", "", &fetchError{codeUnsupportedType, fetchDetail(codeUnsupportedType)}
 	}
 	switch kind {
-	case kindHTMLDoc:
+	case docHTML:
 		title, text, err = HTMLToMarkdown(bytes.NewReader(data), ct, final)
 		if err != nil {
-			return "", "", "", codeFetchFailed
+			return "", "", "", failed("could not convert the page")
 		}
-	case kindJSONDoc:
+	case docJSON:
 		text = strings.ToValidUTF8(string(data), "\uFFFD")
 	default:
 		r, rerr := charset.NewReader(bytes.NewReader(data), ct)
@@ -199,43 +210,60 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 			break // an empty body
 		}
 		if rerr != nil {
-			return "", "", "", codeFetchFailed
+			return "", "", "", failed("could not decode the page")
 		}
 		b, rerr := io.ReadAll(r)
 		if rerr != nil {
-			return "", "", "", codeFetchFailed
+			return "", "", "", failed("could not decode the page")
 		}
 		text = strings.ToValidUTF8(string(b), "\uFFFD")
 	}
+	text = stripControl(text)
 	if truncated {
 		text += "\n\n" + truncatedDownloadMsg
 	}
-	return final.String(), title, text, ""
+	return final.String(), stripControl(title), text, nil
 }
 
-func fetchErrorCode(err error) string {
+// fetchErrorOf maps a client error to a refusal. Only its class is kept: the
+// error text can carry the resolved address.
+func fetchErrorOf(err error) *fetchError {
+	var code string
 	switch {
 	case errors.Is(err, errBlockedByFilter):
-		return codeBlockedByFilter
+		code = codeBlockedByFilter
 	case errors.Is(err, safefetch.ErrAddressNotPublic):
-		return "address_not_public"
+		code = "address_not_public"
 	case errors.Is(err, safefetch.ErrTooManyRedirects):
-		return "too_many_redirects"
-	case errors.Is(err, safefetch.ErrInvalidURL):
-		return codeInvalidURL
+		code = "too_many_redirects"
+	case errors.Is(err, safefetch.ErrInvalidURL), errors.Is(err, safefetch.ErrSchemeNotAllowed):
+		code = codeInvalidURL
 	}
-	return codeFetchFailed
+	if code != "" {
+		return &fetchError{code, fetchDetail(code)}
+	}
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+		return failed("timeout")
+	case errors.Is(err, context.Canceled):
+		return failed("the call was cancelled")
+	}
+	return failed("the connection failed")
 }
 
+// docKind is how a response is turned into text.
+type docKind int
+
 const (
-	kindTextDoc = iota
-	kindHTMLDoc
-	kindJSONDoc
+	docText docKind = iota
+	docHTML
+	docJSON
 )
 
 // contentKind classifies a response by its Content-Type; a missing type is
 // sniffed from the body.
-func contentKind(contentType string, data []byte) (int, bool) {
+func contentKind(contentType string, data []byte) (docKind, bool) {
 	mt, _, err := mime.ParseMediaType(contentType)
 	if err != nil || mt == "" {
 		mt = http.DetectContentType(data[:min(len(data), 512)])
@@ -243,22 +271,54 @@ func contentKind(contentType string, data []byte) (int, bool) {
 	}
 	switch {
 	case mt == "text/html" || mt == "application/xhtml+xml":
-		return kindHTMLDoc, true
+		return docHTML, true
 	case mt == "application/json" || strings.HasSuffix(mt, "+json"):
-		return kindJSONDoc, true
+		return docJSON, true
 	case mt == "text/plain" || mt == "text/markdown":
-		return kindTextDoc, true
+		return docText, true
 	}
 	return 0, false
 }
 
 // pageText cuts text, counted in runes, at start and max. next is the offset to
-// continue at and more tells whether text goes on after the page.
+// continue at and more tells whether text goes on after the page. The text is
+// walked once and never copied.
 func pageText(text string, start, maxRunes int) (page string, next int, more bool) {
-	rs := []rune(text)
-	if start >= len(rs) {
-		return "", len(rs), false
+	i, n := 0, 0 // byte offset, rune offset
+	for n < start && i < len(text) {
+		_, w := utf8.DecodeRuneInString(text[i:])
+		i += w
+		n++
 	}
-	end := min(start+maxRunes, len(rs))
-	return string(rs[start:end]), end, end < len(rs)
+	if i >= len(text) {
+		return "", n, false
+	}
+	from := i
+	for taken := 0; taken < maxRunes && i < len(text); taken++ {
+		_, w := utf8.DecodeRuneInString(text[i:])
+		i += w
+		n++
+	}
+	return text[from:i], n, i < len(text)
+}
+
+// stripControl removes the C0 control characters except tab and line feed:
+// the text goes to clients that may render it in a terminal.
+func stripControl(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 && c != '\t' && c != '\n' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' && r != '\n' {
+			return -1
+		}
+		return r
+	}, s)
 }

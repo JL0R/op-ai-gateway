@@ -485,3 +485,18 @@ func TestMCPBuiltinsRegisterWebSearch(t *testing.T) {
 		t.Fatalf("tools = %+v, %v", tools, err)
 	}
 }
+
+// The configured listen addresses reach web_fetch's deny list: 8.8.8.8 is public,
+// so only the deny list can make the fetch refuse it (without it the dial would
+// be attempted).
+func TestMCPBuiltinsDenyOwnListenAddrsInWebFetch(t *testing.T) {
+	b := newMCPBuiltins(nil, newMCPProviderClient(), []string{"8.8.8.8:8080"})
+	srv := routing.McpServer{Slug: "web", Kind: mcpconf.KindWebSearch, Settings: json.RawMessage(`{"provider":"searxng","searxng_url":"http://127.0.0.1:9","filter_mode":"blocklist"}`)}
+	res, err := b[mcpconf.KindWebSearch].Call(context.Background(), mcpgw.Principal{}, srv, "web_fetch", json.RawMessage(`{"url":"http://8.8.8.8:8080/x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || res.ErrorCode != "address_not_public" {
+		t.Errorf("result = %+v, want address_not_public", res)
+	}
+}

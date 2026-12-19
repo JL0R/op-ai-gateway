@@ -286,8 +286,10 @@ Fetches one page and returns its main content as text.
   public and connects to exactly the checked address; the gateway's own listen addresses are
   refused too). A refused hop is a tool error with the code `blocked_by_filter`,
   `address_not_public` or `too_many_redirects` and a fixed sentence; the resolved address never
-  appears in the result or the log. Any other failure (an HTTP status outside 2xx, a network error,
-  a timeout) is `fetch_failed`. Any port is allowed on a public address.
+  appears in the result or the log. Any other failure is `fetch_failed` with a short cause in the detail (`the server answered
+  HTTP 404`, `timeout`, `the connection failed`, `could not decode the page`), never the error text,
+  an address or a response body. A redirect to a URL that is not `http(s)` or carries userinfo is
+  `invalid_url` with its own sentence. Any port is allowed on a public address.
 - **Request:** `GET` with the User-Agent `op-ai-gateway-web-fetch/<version>`, a 20 s timeout for
   the whole call, no cookies, no `Authorization`, no proxy and no forwarded headers.
 - **Download cap.** The body is read through `io.LimitReader` at the instance's `fetch_max_bytes`
@@ -297,10 +299,14 @@ Fetches one page and returns its main content as text.
   `text/markdown` and JSON (`application/json`, `+json`) pass through; a response without a
   Content-Type is sniffed. Anything else (PDF, images, binaries) is `unsupported_content_type`. The
   charset comes from the `Content-Type` header, else a `<meta>` tag, else sniffing
-  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD.
+  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and C0 control characters other than tab and line feed are removed
+  from every returned text.
 - **HTML to Markdown** (`HTMLToMarkdown`, in-house on `golang.org/x/net/html`). The main content is
   the first `<main>`, else the first `<article>`, else the `<body>` without `header`, `footer` and
-  `aside`. `script`, `style`, `noscript`, `template`, `svg`, `iframe`, `nav`, `form`, `aside`,
+  `aside`; the search for `<main>`/`<article>` skips every dropped subtree (a `<main>` in a
+  `<template>`, an `<article>` card in an `<aside>` or `<nav>`, a `hidden` element), so inert markup
+  never replaces the page. A page the parser rejects (nested beyond its depth limit) falls back to
+  its tag-stripped text. `script`, `style`, `noscript`, `template`, `svg`, `iframe`, `nav`, `form`, `aside`,
   buttons, inputs and `hidden` elements are always dropped. Headings become `#`, lists `- ` or
   `1. ` (nested by indentation), links `[text](absolute-url)` (only `http` and `https`; fragment,
   `mailto:` and `javascript:` links keep their text), `strong` and `em` `**` and `*`, inline code
@@ -308,7 +314,8 @@ Fetches one page and returns its main content as text.
   (first row as header, `|` escaped), a `<br>` a line break; images contribute nothing.
 - **Paging** counts characters (runes) of the converted text. When more follows, the result ends
   with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
-  beyond the end returns an empty page. Pages are not cached: each call fetches again.
+  beyond the end returns an empty page with the line `[no content at start_index=N; the text has M
+  characters]` (and no continue trailer). Pages are not cached: each call fetches again.
 - **Result:** one text block `URL: <final url>`, `Title: <title>`, a blank line, then the page. The
   title is the `<title>` of an HTML page and empty otherwise.
 - **No `robots.txt`.** The fetch is user-initiated, so `robots.txt` is not consulted (the designer's

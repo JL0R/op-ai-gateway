@@ -79,6 +79,25 @@ func TestHTMLToMarkdownEdgeCases(t *testing.T) {
 	if got := conv(`<p><a href="/x">t</a></p>`); got != "t" {
 		t.Errorf("relative link without base = %q", got)
 	}
+	// inert subtrees never supply the page's content
+	if got := conv("<template><main>TEMPLATE</main></template><main hidden>HIDDEN</main><main>REAL</main>"); got != "REAL" {
+		t.Errorf("main in a template = %q, want REAL", got)
+	}
+	if got := conv("<aside><article><p>Teaser</p></article></aside><div><h1>Story</h1><p>Real body</p></div>"); got != "# Story\n\nReal body" {
+		t.Errorf("article in an aside = %q", got)
+	}
+	if got := conv("<nav><main>NAV</main></nav><header><article>HEAD</article></header><article><p>Body</p></article>"); got != "Body" {
+		t.Errorf("main in a nav = %q", got)
+	}
+	// a page nested beyond the parser's limit falls back to its text
+	deep := strings.Repeat("<div>", 600) + "deep text<script>x()</script>" + strings.Repeat("</div>", 600)
+	if got := conv(deep); got != "deep text" {
+		t.Errorf("deeply nested page = %q, want its text", got)
+	}
+	// control characters never reach the output
+	if got := conv("<p>a&#27;[31mb&#1;c</p><pre>x\x1by</pre>"); strings.ContainsAny(got, "\x1b\x01") {
+		t.Errorf("control characters survive: %q", got)
+	}
 	// a fence inside code never ends the block early
 	if got := conv("<pre>a ``` b</pre>"); got != "````\na ``` b\n````" {
 		t.Errorf("fence = %q", got)
@@ -94,6 +113,9 @@ func TestPageText(t *testing.T) {
 	page, next, more = pageText(text, 20, 10)
 	if len([]rune(page)) != 5 || next != 25 || more {
 		t.Errorf("last page = %d runes, next %d, more %v", len([]rune(page)), next, more)
+	}
+	if page, next, more = pageText("ab", 0, 10); page != "ab" || next != 2 || more {
+		t.Errorf("short text = %q %d %v", page, next, more)
 	}
 	if page, next, more = pageText(text, 99, 10); page != "" || next != 25 || more {
 		t.Errorf("past the end = %q %d %v", page, next, more)
