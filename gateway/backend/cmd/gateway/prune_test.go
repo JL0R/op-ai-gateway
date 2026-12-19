@@ -443,3 +443,20 @@ func TestStartMcpPruneLoopsStops(t *testing.T) {
 	cancel := startMcpPruneLoops(&fakeMcpPruner{})
 	cancel()
 }
+
+func TestStartMcpPruneLoopsRunsFirstPassImmediately(t *testing.T) {
+	p := &fakeMcpPruner{}
+	cancel := startMcpPruneLoops(p)
+	defer cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		done := len(p.callCuts) > 0 && len(p.imageNows) > 0
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("first pass did not run before the interval elapsed")
+}

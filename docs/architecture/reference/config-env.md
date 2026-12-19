@@ -259,6 +259,13 @@ The workload servers module ([Workload Servers](../cross-cutting/workload-server
 |---|---|---|---|
 | `workload_enabled` | `bool` | **off** | The module switch (absent, blank or unparseable reads off). When off the workload view and role option are hidden, the workload portal routes answer `409 workload.module_disabled` and the role cannot be added; every stored role, right and kind stays. |
 | `workload_container_idle_timeout_seconds` | integer seconds, 60 to 86400 (a write outside is `400 system.workload_container_idle_timeout_invalid`; an unset or invalid stored value reads the default) | `1800` | How long a proxied container connection (a response after its headers, or a WebSocket session) may go without a byte in either direction before the gateway closes it ([Workload Containers §5.4](../cross-cutting/workload-containers.md#54-timers)). Not the agent's per-container `idle_timeout_seconds`, which stops an unused `on_demand` container. |
+
+### MCP gateway module (system settings, no env-var form)
+
+The MCP gateway ([MCP Gateway](../cross-cutting/mcp-gateway.md)) has a module switch and a retention window.
+
+| System setting | Values | Default | Effect |
+|---|---|---|---|
 | `mcp_enabled` | `bool` | **off** | The MCP gateway module switch (absent, blank or unparseable reads off). When off the MCP endpoint, the server and access routes and the in-process tools refuse (`409 mcp.module_disabled`); instances, grants and stored records stay ([MCP Gateway §7](../cross-cutting/mcp-gateway.md#7-failure-behaviour)). |
 | `mcp_call_retention_days` | integer days, 1 to 3650 (a write outside is `400 system.mcp_call_retention_days_invalid`; an unset or invalid stored value reads the default) | `90` | How long `mcp_tool_calls` rows are kept; a daily sweeper deletes older ones ([MCP Gateway §6](../cross-cutting/mcp-gateway.md#6-rate-limit-and-call-record)). |
 

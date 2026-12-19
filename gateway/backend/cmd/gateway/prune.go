@@ -151,14 +151,17 @@ type mcpPruner interface {
 var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
 	cancelCalls := startCancellable(func(ctx context.Context) {
 		runLoop(ctx, loopOpts{
-			Interval: func() time.Duration { return mcpCallPruneInterval },
-			Pass:     func(ctx context.Context) { pruneMcpCallsOnce(ctx, p, time.Now().UTC()) },
+			// Immediate: a gateway restarted more often than daily must still prune.
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpCallPruneInterval },
+			Pass:      func(ctx context.Context) { pruneMcpCallsOnce(ctx, p, time.Now().UTC()) },
 		})
 	})
 	cancelImages := startCancellable(func(ctx context.Context) {
 		runLoop(ctx, loopOpts{
-			Interval: func() time.Duration { return mcpImagePruneInterval },
-			Pass:     func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpImagePruneInterval },
+			Pass:      func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
 		})
 	})
 	return func() {
