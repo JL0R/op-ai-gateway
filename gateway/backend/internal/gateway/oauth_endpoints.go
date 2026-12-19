@@ -72,7 +72,7 @@ func duplicateParam(v url.Values, names []string) bool {
 	return false
 }
 
-// handleOAuthAuthorize backs GET /oauth/authorize. A valid request is held by
+// handleOAuthAuthorize backs GET /oauth/authorize (no HEAD). A valid request is held by
 // the portal and the browser goes to the consent page (302). A refused one is
 // a 400 page; once the client and redirect_uri are known to match, the page
 // carries a "Return to the application" link to the redirect URI with error,
@@ -82,8 +82,11 @@ func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	if !s.oauthModuleOn(w, r, oauthGatePage) {
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+	// HEAD is refused too: the request has side effects (it holds a pending
+	// request, counts the limit and may fetch a client document), which a HEAD
+	// must not have.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
 		return
 	}

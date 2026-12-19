@@ -336,6 +336,11 @@ func TestAuthorizeEndpoint(t *testing.T) {
 	if rec := e.serve(t, http.MethodPost, "/oauth/authorize", "", nil, nil); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST = %d", rec.Code)
 	}
+	// HEAD has no side effects: it neither holds a request nor counts the
+	// limit nor fetches a client document, so it is not served at all.
+	if rec := e.serve(t, http.MethodHead, e.authorizeURL(t, oauthGWBase+"/mcp", nil), "", nil, nil); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Location") != "" || rec.Header().Get("Allow") != "GET" {
+		t.Fatalf("HEAD = %d %v", rec.Code, rec.Header())
+	}
 
 	bare := newOAuthGWEnv(t, "http://localhost:8080")
 	bare.clientID = "oc_x"

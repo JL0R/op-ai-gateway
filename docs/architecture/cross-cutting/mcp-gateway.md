@@ -1216,8 +1216,11 @@ token once (a second rotation reports reuse). Expired codes and tokens are swept
 ### 17.4 Authorization and consent
 
 `GET /oauth/authorize` (`internal/gateway/oauth_endpoints.go`, `Service.BeginOAuthAuthorization` in
-`internal/portal/service_oauth.go`) is unauthenticated. Each parameter may appear once (a repeat is a
-`400` page). Each client IP may start 120 requests per hour (`429` page). It validates, in this order:
+`internal/portal/service_oauth.go`) is unauthenticated and GET only (`HEAD` is `405`: the request
+holds state, counts the limit and may fetch a client document, which a HEAD must not do). Each
+parameter may appear once (a repeat is a `400` page). Each client IP may start 120 requests per hour
+(`429` page); with the hop count right ([§17.2](#172-clients)) that bucket is the client's own. It
+validates, in this order:
 
 1. the client (`ResolveOAuthClient`, with the request's client IP for the document fetch limit) and the
    `redirect_uri` against its registered URIs ([§17.2](#172-clients)). Either failing is answered
