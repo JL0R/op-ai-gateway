@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { describe, expect, it, vi } from 'vitest';
-import { createPortalApi, mcpModuleEnabled } from '../api';
+import { createPortalApi, mcpModuleEnabled, mcpModuleState } from '../api';
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -85,6 +85,19 @@ describe('mcpModuleEnabled', () => {
     expect(await mcpModuleEnabled(off)).toBe(false);
     const down = vi.fn().mockImplementation(async () => jsonResponse({ code: 'x' }, 500));
     expect(await mcpModuleEnabled(down)).toBe(false);
+  });
+
+  it('reads can_manage_mcp_servers beside the switch', async () => {
+    const f = vi
+      .fn()
+      .mockImplementation(async () =>
+        jsonResponse({ enabled: true, can_manage_mcp_servers: true }),
+      );
+    expect(await mcpModuleState(f)).toEqual({ enabled: true, canManageServers: true });
+    const old = vi.fn().mockImplementation(async () => jsonResponse({ enabled: true }));
+    expect(await mcpModuleState(old)).toEqual({ enabled: true, canManageServers: false });
+    const down = vi.fn().mockImplementation(async () => jsonResponse({ code: 'x' }, 500));
+    expect(await mcpModuleState(down)).toEqual({ enabled: false, canManageServers: false });
   });
 
   it('reads and writes connections and signing keys on their routes', async () => {

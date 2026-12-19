@@ -44,11 +44,23 @@ func TestMcpModuleProbe(t *testing.T) {
 		env := newMcpEndpointEnv(t) // a fresh service: the switch read is cached for 5 s
 		setMcpSwitch(t, env.settings, on)
 		var got struct {
-			Enabled bool `json:"enabled"`
+			Enabled   bool `json:"enabled"`
+			CanManage bool `json:"can_manage_mcp_servers"`
 		}
 		doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/mcp/enabled", nil, http.StatusOK, &got)
 		if got.Enabled != on {
 			t.Fatalf("probe enabled = %v, want %v", got.Enabled, on)
+		}
+		if got.CanManage {
+			t.Fatal("a stranger must not be told they can manage MCP servers")
+		}
+		// An admin may manage while the module is on, and never while it is off.
+		var admin struct {
+			CanManage bool `json:"can_manage_mcp_servers"`
+		}
+		doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/mcp/enabled", nil, http.StatusOK, &admin)
+		if admin.CanManage != on {
+			t.Fatalf("admin can_manage = %v, want %v", admin.CanManage, on)
 		}
 	}
 	env := newMcpEndpointEnv(t)

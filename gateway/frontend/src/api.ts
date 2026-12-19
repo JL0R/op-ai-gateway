@@ -67,7 +67,7 @@ export * from './api/mirror';
 export * from './api/storageModule';
 export * from './api/workloadContainers';
 export * from './api/mcpServers';
-export { mcpModuleEnabled } from './api/mcpModule';
+export { mcpModuleEnabled, mcpModuleState } from './api/mcpModule';
 
 export function createPortalApi(fetcher: Fetcher = fetch) {
   return {

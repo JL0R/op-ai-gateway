@@ -274,6 +274,8 @@ let netbirdRawCheckboxMock: boolean | null = null;
 let vendorAccountsEnabledMock = false;
 // Drives GET /api/portal/mcp/enabled (the MCP module switch). null = the probe fails.
 let mcpEnabledMock: boolean | null = false;
+// can_manage_mcp_servers of the same answer (an admin or a workload-right holder).
+let mcpCanManageMock = false;
 // Drives GET /api/portal/storage/enabled (the storage module probe; mirror_enabled
 // is the EFFECTIVE value). null = the probe fails. A saved storage_enabled /
 // mirror_enabled in the System-settings PUT below flips it.
@@ -338,6 +340,7 @@ beforeEach(() => {
   vendorAccountsEnabledMock = false;
   storageProbeMock = { storage_enabled: false, mirror_enabled: false };
   mcpEnabledMock = false;
+  mcpCanManageMock = false;
   vendorSubscriptionsEnabledMock = undefined;
   vendorSharingEnabledMock = undefined;
   vendorSubscriptionSharingEnabledMock = undefined;
@@ -610,7 +613,7 @@ beforeEach(() => {
       if (path === '/api/portal/mcp/enabled') {
         return mcpEnabledMock === null
           ? jsonResponse({ code: 'internal', message: 'down' }, 500)
-          : jsonResponse({ enabled: mcpEnabledMock });
+          : jsonResponse({ enabled: mcpEnabledMock, can_manage_mcp_servers: mcpCanManageMock });
       }
       if (path === '/api/portal/storage/enabled') {
         return storageProbeMock
@@ -2905,6 +2908,32 @@ describe('App', () => {
       renderApp();
       await mcpProbeSettled();
       expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+    });
+
+    it('shows the entry to a plain user only when the server says they can manage', async () => {
+      mcpEnabledMock = true;
+      currentRole = 'user';
+      mcpCanManageMock = true;
+      renderApp();
+      await mcpProbeSettled();
+      expect(await screen.findByRole('link', { name: messages.de.mcpServers })).toBeInTheDocument();
+      // Every user still gets My MCP connections while the module is on.
+      expect(screen.getByRole('link', { name: messages.de.mcpConnections })).toBeInTheDocument();
+      cleanup();
+
+      mcpCanManageMock = false;
+      renderApp();
+      await mcpProbeSettled();
+      expect(screen.queryByRole('link', { name: messages.de.mcpServers })).not.toBeInTheDocument();
+      expect(screen.getByRole('link', { name: messages.de.mcpConnections })).toBeInTheDocument();
+    });
+
+    it('does not probe the MCP server list any more', async () => {
+      mcpEnabledMock = true;
+      currentRole = 'user';
+      renderApp();
+      await mcpProbeSettled();
+      expect(fetch).not.toHaveBeenCalledWith('/api/portal/mcp-servers', expect.anything());
     });
   });
 

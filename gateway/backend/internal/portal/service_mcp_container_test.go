@@ -310,6 +310,33 @@ func TestMcpContainerIDImmutable(t *testing.T) {
 	}
 }
 
+// CanManageMcpServers is the list's 200/403 predicate, never a second copy of it.
+func TestCanManageMcpServersFollowsTheList(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	check := func(label string) {
+		t.Helper()
+		for _, p := range []auth.Token{x.plain, x.holder, x.f.stranger, token("usr_pdirect")} {
+			_, lerr := x.s.ListMcpServers(x.ctx, p)
+			got, err := x.s.CanManageMcpServers(x.ctx, p)
+			if err != nil {
+				t.Fatalf("%s %s: %v", label, p.UserID, err)
+			}
+			if want := lerr == nil; got != want {
+				t.Errorf("%s %s: can_manage = %v, list error = %v", label, p.UserID, got, lerr)
+			}
+		}
+	}
+	check("workload on")
+	if ok, _ := x.s.CanManageMcpServers(x.ctx, x.holder); !ok {
+		t.Fatal("a workload-right holder must be able to manage")
+	}
+	setWorkloadModule(t, x.s, false)
+	check("workload off")
+	if ok, _ := x.s.CanManageMcpServers(x.ctx, x.holder); ok {
+		t.Fatal("with the workload module off a holder is just a user")
+	}
+}
+
 func TestMcpServerListVisibility(t *testing.T) {
 	x := newMcpContainerFixture(t)
 	// The answer follows the right, not the data: a holder with no container

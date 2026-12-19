@@ -406,7 +406,7 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     fireEvent.change(field(t.mcpCredentialEnv), { target: { value: 'API_KEY' } });
     fireEvent.click(screen.getByRole('button', { name: t.save }));
     expect(
-      await screen.findByText(new RegExp(t.errorMcpPerUserNotPinnable.slice(0, 30))),
+      await screen.findByText((text) => text.includes(t.errorMcpPerUserNotPinnable)),
     ).toBeInTheDocument();
   });
 
@@ -466,5 +466,55 @@ describe.each(['de', 'en'] as const)('McpServersView [%s]', (locale) => {
     fireEvent.mouseDown(screen.getByLabelText(t.mcpServerKindLabel));
     expect(await screen.findByRole('option', { name: t.mcpKindContainer })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: t.mcpKindWebSearch })).not.toBeInTheDocument();
+  });
+
+  it('keeps the stored instance limit when the identity is not per_user', async () => {
+    const api = renderView(
+      [
+        makeServer({
+          id: 'm9',
+          slug: 'files',
+          kind: 'container',
+          container_id: 'c-mcp',
+          settings: {
+            transport: 'http',
+            identity: 'none',
+            max_instances: 50,
+            approval: 'required',
+          },
+        }),
+      ],
+      { containers },
+    );
+    await clickRowAction(t.mcpServerEdit);
+    fireEvent.click(await screen.findByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateMcpServer).toHaveBeenCalledTimes(1));
+    expect(api.updateMcpServer.mock.calls[0][1].settings).toMatchObject({
+      max_instances: 50,
+      user_credentials: [],
+    });
+  });
+
+  it('flags an invalid MCP path and an over-long credential label inline', async () => {
+    await openContainerForm();
+    fireEvent.mouseDown(await screen.findByLabelText(new RegExp(t.mcpContainerLabel)));
+    fireEvent.click(await screen.findByRole('option', { name: 'Files (files)' }));
+    fireEvent.change(field(t.mcpServerSlugLabel), { target: { value: 'files' } });
+    for (const bad of ['/a/../b', '/a?x=1', '/a b', 'mcp', '/' + 'x'.repeat(256)]) {
+      fireEvent.change(field(t.mcpPathLabel), { target: { value: bad } });
+      expect(screen.getByText(t.mcpPathInvalid)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+    }
+    fireEvent.change(field(t.mcpPathLabel), { target: { value: '/rpc' } });
+    expect(screen.queryByText(t.mcpPathInvalid)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeEnabled();
+
+    await choose(t.mcpIdentityLabel, t.mcpIdentityPerUser);
+    fireEvent.click(screen.getByRole('button', { name: t.mcpCredentialAdd }));
+    fireEvent.change(field(t.mcpCredentialName), { target: { value: 'k' } });
+    fireEvent.change(field(t.mcpCredentialEnv), { target: { value: 'KEY' } });
+    fireEvent.change(field(t.mcpCredentialLabel), { target: { value: 'x'.repeat(121) } });
+    expect(screen.getByText(t.mcpCredentialLabelTooLong)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
   });
 });

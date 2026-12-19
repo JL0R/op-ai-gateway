@@ -17,6 +17,10 @@ export type McpContainerDraft = {
   identity: 'none' | 'jwt' | 'per_user';
   maxInstances: string;
   credentials: McpCredentialField[];
+  // The stored limit as loaded, sent back while the identity is not per_user so
+  // that switching away and back does not silently discard it. (Credential
+  // fields cannot be stored without per_user, and the draft keeps its own rows.)
+  storedMaxInstances?: number;
 };
 
 export const DEFAULT_MCP_PATH = '/mcp';
@@ -24,6 +28,14 @@ export const DEFAULT_MAX_INSTANCES = 20;
 export const MAX_CREDENTIAL_FIELDS = 10;
 const NAME_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const ENV_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const MAX_MCP_PATH = 256;
+const MAX_CREDENTIAL_LABEL = 120;
+
+// Mirrors mcpconf: a leading slash, no query, fragment, whitespace or `..`, at most 256.
+export function mcpPathValid(path: string): boolean {
+  const p = path.trim();
+  return p.startsWith('/') && p.length <= MAX_MCP_PATH && !/[?#\s]/.test(p) && !p.includes('..');
+}
 
 export function initialContainerDraft(
   server: { container_id?: string; settings: Record<string, unknown> } | null,
@@ -39,6 +51,7 @@ export function initialContainerDraft(
     maxInstances: String(
       typeof s.max_instances === 'number' ? s.max_instances : DEFAULT_MAX_INSTANCES,
     ),
+    storedMaxInstances: typeof s.max_instances === 'number' ? s.max_instances : undefined,
     credentials: Array.isArray(s.user_credentials)
       ? (s.user_credentials as McpCredentialField[]).map((f) => ({
           name: f.name,
@@ -54,7 +67,7 @@ export function initialContainerDraft(
 // saved; the backend stays the authority and its errors are shown as they come.
 export function containerDraftValid(d: McpContainerDraft, creating: boolean): boolean {
   if (creating && d.containerId === '') return false;
-  if (d.transport === 'http' && !d.mcpPath.startsWith('/')) return false;
+  if (d.transport === 'http' && !mcpPathValid(d.mcpPath)) return false;
   if (d.identity === 'jwt' && d.transport === 'stdio') return false;
   if (d.identity === 'per_user') {
     const n = Number(d.maxInstances);
@@ -64,6 +77,7 @@ export function containerDraftValid(d: McpContainerDraft, creating: boolean): bo
   const names = new Set<string>();
   const envs = new Set<string>();
   for (const f of d.credentials) {
+    if (f.label.trim().length > MAX_CREDENTIAL_LABEL) return false;
     if (!NAME_RE.test(f.name) || !ENV_RE.test(f.env) || f.env.startsWith('OP_')) return false;
     if (names.has(f.name) || envs.has(f.env)) return false;
     names.add(f.name);
@@ -79,8 +93,12 @@ export function containerDraftSettings(d: McpContainerDraft): Record<string, unk
     transport: d.transport,
     mcp_path: d.transport === 'http' ? d.mcpPath.trim() : DEFAULT_MCP_PATH,
     identity: d.identity,
+    // Not per_user: send back what was loaded (the backend ignores the limit and
+    // refuses credential fields, so only an empty list is valid there).
     user_credentials: perUser ? d.credentials : [],
-    max_instances: perUser ? Number(d.maxInstances) : DEFAULT_MAX_INSTANCES,
+    max_instances: perUser
+      ? Number(d.maxInstances)
+      : (d.storedMaxInstances ?? DEFAULT_MAX_INSTANCES),
   };
 }
 
@@ -164,7 +182,8 @@ export function McpContainerFields({
             label={t.mcpPathLabel}
             value={draft.mcpPath}
             onChange={(e) => set({ mcpPath: e.target.value })}
-            helperText={t.mcpPathHelp}
+            helperText={mcpPathValid(draft.mcpPath) ? t.mcpPathHelp : t.mcpPathInvalid}
+            error={!mcpPathValid(draft.mcpPath)}
           />
         )}
       </Box>
@@ -213,6 +232,12 @@ export function McpContainerFields({
                 label={t.mcpCredentialLabel}
                 value={f.label}
                 onChange={(e) => setField(i, { label: e.target.value })}
+                error={f.label.trim().length > MAX_CREDENTIAL_LABEL}
+                helperText={
+                  f.label.trim().length > MAX_CREDENTIAL_LABEL
+                    ? t.mcpCredentialLabelTooLong
+                    : undefined
+                }
               />
               <Field
                 id={`mcp-credential-env-${i}`}

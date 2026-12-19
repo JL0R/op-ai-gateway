@@ -276,7 +276,11 @@ export function WorkloadContainerEditor({
           label={t.workloadContainerTypeLabel}
           value={workloadType}
           onChange={(e) => setWorkloadType(e.target.value === 'mcp' ? 'mcp' : 'generic')}
-          helperText={t.workloadContainerTypeHelp}
+          helperText={
+            container?.workload_type === 'mcp'
+              ? `${t.workloadContainerTypeHelp} ${t.workloadContainerTypeLockedHelp}`
+              : t.workloadContainerTypeHelp
+          }
         >
           <option value="generic">{t.workloadContainerTypeGeneric}</option>
           <option value="mcp">{t.workloadContainerTypeMcp}</option>

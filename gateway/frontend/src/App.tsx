@@ -101,7 +101,8 @@ export default function App() {
   // leaves it off.
   const [mcpEnabled, setMcpEnabled] = useState(false);
   // A non-admin holder of the workload right on a workload server reaches the MCP
-  // servers page for their container servers; the list answers 403 for everyone else.
+  // servers page for their container servers: the server reports it with the module
+  // switch (can_manage_mcp_servers).
   const [hasWorkloadRight, setHasWorkloadRight] = useState(false);
   // The narrower vendor_subscriptions_enabled switch (on by default), read from
   // the same portal-scoped probe. It does not gate any nav item: the providers
@@ -376,28 +377,14 @@ export default function App() {
   // MCP module probe: same pattern as the workload probe (any authenticated user;
   // the helper reads a failure as off).
   const refreshMcpModule = useCallback(() => {
-    api.mcpModuleEnabled().then(setMcpEnabled);
+    api.mcpModuleState().then((state) => {
+      setMcpEnabled(state.enabled);
+      setHasWorkloadRight(state.canManageServers);
+    });
   }, [api]);
   useEffect(() => {
     if (authState === 'authenticated') refreshMcpModule();
   }, [authState, refreshMcpModule]);
-
-  const mayProbeWorkloadRight =
-    authState === 'authenticated' && mcpEnabled && workloadEnabled && !isAdmin;
-  useEffect(() => {
-    if (!mayProbeWorkloadRight) {
-      setHasWorkloadRight(false);
-      return;
-    }
-    let cancelled = false;
-    api
-      .listMcpServers()
-      .then(() => !cancelled && setHasWorkloadRight(true))
-      .catch(() => !cancelled && setHasWorkloadRight(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [api, mayProbeWorkloadRight]);
 
   // System-admin mode auto-drop: while elevated with a known expiry, schedule a
   // session refetch right at that deadline so the UI de-elevates itself (every

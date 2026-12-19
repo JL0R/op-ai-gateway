@@ -6261,6 +6261,9 @@ const de = {
   mcpTransportHelp: 'HTTP braucht einen Port in der Container-Definition, stdio keinen.',
   mcpPathLabel: 'MCP-Pfad',
   mcpPathHelp: 'Pfad des MCP-Endpunkts im Container (nur HTTP), Standard /mcp.',
+  mcpPathInvalid:
+    'Der Pfad muss mit / beginnen, höchstens 256 Zeichen lang sein und darf weder ?, #, Leerzeichen noch .. enthalten.',
+  mcpCredentialLabelTooLong: 'Die Bezeichnung darf höchstens 120 Zeichen lang sein.',
   mcpIdentityLabel: 'Identität',
   mcpIdentityNone: 'Keine (eine gemeinsame Instanz ohne Benutzeridentität)',
   mcpIdentityJwt: 'JWT (eine gemeinsame Instanz, jede Anfrage trägt ein Gateway-JWT)',
@@ -6324,6 +6327,8 @@ const de = {
   workloadContainerTypeLabel: 'Typ',
   workloadContainerTypeGeneric: 'Allgemein',
   workloadContainerTypeMcp: 'MCP-Server',
+  workloadContainerTypeLockedHelp:
+    'Ein Container, den ein MCP-Server nutzt, lässt sich nicht auf „Allgemein“ zurückstellen; lösche zuerst den MCP-Server.',
   workloadContainerTypeHelp:
     'MCP-Container werden nur über den MCP-Endpunkt erreicht; der Port ist optional (stdio).',
   mcpSettingsHeading: 'Einstellungen',
@@ -12150,6 +12155,9 @@ const en: PortalMessages = {
   mcpTransportHelp: 'HTTP needs a port on the container definition, stdio none.',
   mcpPathLabel: 'MCP path',
   mcpPathHelp: 'Path of the MCP endpoint inside the container (HTTP only), default /mcp.',
+  mcpPathInvalid:
+    'The path must start with /, be at most 256 characters long and contain no ?, #, whitespace or ..',
+  mcpCredentialLabelTooLong: 'The label may be at most 120 characters long.',
   mcpIdentityLabel: 'Identity',
   mcpIdentityNone: 'None (one shared instance without user identity)',
   mcpIdentityJwt: 'JWT (one shared instance, each request carries a gateway JWT)',
@@ -12212,6 +12220,8 @@ const en: PortalMessages = {
   workloadContainerTypeLabel: 'Type',
   workloadContainerTypeGeneric: 'Generic',
   workloadContainerTypeMcp: 'MCP server',
+  workloadContainerTypeLockedHelp:
+    'A container that an MCP server uses cannot be switched back to generic; delete the MCP server first.',
   workloadContainerTypeHelp:
     'MCP containers are reached only through the MCP endpoint; the port is optional (stdio).',
   mcpSettingsHeading: 'Settings',

@@ -5826,8 +5826,11 @@ paths:
       tags: [portal]
       summary: MCP module switch
       description: >
-        {enabled}. Any gateway:use caller; it answers while the module is off,
-        and a read error answers false (fail closed).
+        {enabled, can_manage_mcp_servers}. Any gateway:use caller; it answers
+        while the module is off, and a read error answers false (fail closed).
+        can_manage_mcp_servers is true for an admin or a holder of the workload
+        right on at least one workload server (the callers the MCP server list
+        answers with 200), false otherwise and while the module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

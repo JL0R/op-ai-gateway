@@ -51,9 +51,11 @@ func writeMcpError(w http.ResponseWriter, err error) {
 
 // handlePortalMcpModuleEnabled backs GET /api/portal/mcp/enabled: the module switch
 // for the portal shell (any signed-in user). It answers while the module is off; a
-// read error answers false (fail closed).
+// read error answers false (fail closed). It also tells whether the caller may open
+// the MCP servers page (can_manage_mcp_servers).
 func (s *Server) handlePortalMcpModuleEnabled(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireWebScope(w, r, scopeGatewayUse); !ok {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok {
 		return
 	}
 	if !requireMethod(w, r, http.MethodGet) {
@@ -63,7 +65,15 @@ func (s *Server) handlePortalMcpModuleEnabled(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		enabled = false
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled})
+	// can_manage_mcp_servers is true when the server list answers the caller (admin,
+	// or the workload right on a workload server); false while the module is off.
+	canManage := false
+	if enabled {
+		if ok, cerr := s.Portal.CanManageMcpServers(r.Context(), token); cerr == nil {
+			canManage = ok
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "can_manage_mcp_servers": canManage})
 }
 
 // handlePortalMyMcpServers backs GET /api/portal/me/mcp-servers: the servers the

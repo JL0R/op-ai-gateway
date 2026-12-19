@@ -165,6 +165,37 @@ func providerOf(settings json.RawMessage) string {
 	return probe.Provider
 }
 
+// mcpListAccess is the one predicate behind the MCP server list: the workload
+// servers the caller manages (nil while the workload module is off), or
+// ErrPrincipalForbidden when the caller is neither an admin nor holds the
+// workload right on any server.
+func (s *Service) mcpListAccess(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	var managed map[string]bool
+	if s.RequireWorkloadModule(ctx) == nil {
+		var err error
+		if managed, err = s.manageableWorkloadServers(ctx, principal); err != nil {
+			return nil, err
+		}
+	}
+	if !isAdmin(principal) && len(managed) == 0 {
+		return nil, ErrPrincipalForbidden
+	}
+	return managed, nil
+}
+
+// CanManageMcpServers reports whether the MCP server list answers the caller
+// with 200 (an admin, or a holder of the workload right on at least one
+// workload server); it is the portal's gate for the MCP servers page.
+func (s *Service) CanManageMcpServers(ctx context.Context, principal auth.Token) (bool, error) {
+	if _, err := s.mcpListAccess(ctx, principal); err != nil {
+		if errors.Is(err, ErrPrincipalForbidden) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // ListMcpServers lists the instances the caller may see, ordered by name then
 // id: an admin sees every one (built-ins and container servers); a holder of the
 // workload right sees the container servers on the servers they manage (an empty
@@ -175,15 +206,9 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 		return nil, err
 	}
 	admin := isAdmin(principal)
-	var managed map[string]bool
-	if s.RequireWorkloadModule(ctx) == nil {
-		var err error
-		if managed, err = s.manageableWorkloadServers(ctx, principal); err != nil {
-			return nil, err
-		}
-	}
-	if !admin && len(managed) == 0 {
-		return nil, ErrPrincipalForbidden
+	managed, err := s.mcpListAccess(ctx, principal)
+	if err != nil {
+		return nil, err
 	}
 	list, err := s.routes.McpServers(ctx)
 	if err != nil {

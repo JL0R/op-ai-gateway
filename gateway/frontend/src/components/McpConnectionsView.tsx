@@ -98,10 +98,10 @@ export function McpConnectionsView({
 }: Readonly<{ t: Translation; api: McpConnectionsApi }>) {
   const { showError } = useToast();
   const { data, error } = useResource(() => api.myMcpConnections(), [api, t], t);
-  const [connections, setConnections] = useState<McpConnection[]>([]);
-  useEffect(() => {
-    if (data) setConnections(data);
-  }, [data]);
+  // Saved cards replace their loaded entry; the list itself derives from `data`, so
+  // there is no frame between its arrival and the first render of the cards.
+  const [saved, setSaved] = useState<Record<string, McpConnection>>({});
+  const connections = (data ?? []).map((c) => saved[c.server_id] ?? c);
   useEffect(() => {
     if (error) showError(error);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -120,9 +120,7 @@ export function McpConnectionsView({
             t={t}
             api={api}
             connection={c}
-            onSaved={(next) =>
-              setConnections((list) => list.map((x) => (x.server_id === next.server_id ? next : x)))
-            }
+            onSaved={(next) => setSaved((m) => ({ ...m, [next.server_id]: next }))}
           />
         ))}
       </Box>

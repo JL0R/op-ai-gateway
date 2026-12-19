@@ -362,6 +362,18 @@ func (_d *APIWithTracing) BenchmarkOverrideLeases(ctx context.Context) (m1 map[s
 	return _d.API.BenchmarkOverrideLeases(ctx)
 }
 
+func (_d *APIWithTracing) CanManageMcpServers(ctx context.Context, t1 auth.Token) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CanManageMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CanManageMcpServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) CancelStorageJob(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CancelStorageJob")
 	defer span.End()

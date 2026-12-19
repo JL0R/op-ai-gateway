@@ -63,6 +63,7 @@ type API interface {
 	ExtractToSharedPackage(context.Context, auth.Token, string, ExtractRequest) (StorageJobDTO, error)
 	StorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
 	ServerStorageJobs(context.Context, auth.Token, string, bool, int) ([]StorageJobDTO, error)
+	CanManageMcpServers(context.Context, auth.Token) (bool, error)
 	CancelStorageJob(context.Context, auth.Token, string) error
 	InstalledPackages(context.Context, auth.Token, string) (InstalledPackagesDTO, error)
 	DeleteInstalledPackage(context.Context, auth.Token, string, string) (StorageJobDTO, error)

@@ -255,6 +255,14 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(body).toMatchObject({ workload_type: 'mcp', port: null });
   });
 
+  it('explains that an MCP container cannot go back to generic', async () => {
+    renderView([makeContainer({ workload_type: 'mcp' })]);
+    await clickRowAction(t.workloadContainerEdit);
+    expect(
+      await screen.findByText((text) => text.includes(t.workloadContainerTypeLockedHelp)),
+    ).toBeInTheDocument();
+  });
+
   it('rejects a tag-only image with the translated error', async () => {
     const err = new PortalApiError(400, 'container.image_digest_required', 'digest required');
     const api = renderView([], {
