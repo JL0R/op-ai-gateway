@@ -87,8 +87,10 @@ free, or the OAuth resolution with its live parent-token read; a failed read is 
 refusal), when the token lost its scope or has `mcp_access =
 none`, when the module is off or unreadable, or when the effective set no longer holds: a
 `/mcp/<slug>` stream ends when the slug left the set, an aggregate `/mcp` stream ends when the set
-is empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
-`tools/list_changed` through `NotifyChanged`. This backstops a missed in-process change hook within
+became empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
+`tools/list_changed` through `NotifyChanged`; so is an aggregate stream whose set was empty from the
+start (`mcp_access: all` before the first grant), which stays open and hears the change when its first
+server is linked instead of being closed and reopened every minute. This backstops a missed in-process change hook within
 a minute; after a hooked change it can add one duplicate notification, which only costs the client a
 re-list. The module switch itself is read through the portal's 5 s cache.
 

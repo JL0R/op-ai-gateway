@@ -481,6 +481,20 @@ func TestMCPRecheckEffectiveSet(t *testing.T) {
 		e.dir.set("tok_user")
 		st.awaitEnd(t, 2*time.Second, "/mcp after the set became empty")
 	})
+	// An aggregate stream admitted with an empty set (mcp_access all, no
+	// grants yet) stays open and is told tools/list_changed once a server is
+	// linked, instead of being closed on every re-check.
+	t.Run("aggregate empty at admission", func(t *testing.T) {
+		e := newMCPEnv(t, nil)
+		e.srv.mcpRecheckInterval = 20 * time.Millisecond
+		e.dir.set("tok_user")
+		st := e.listen(t, "user-secret", "/mcp")
+		time.Sleep(100 * time.Millisecond) // five re-checks
+		st.assertOpen(t, "an empty set that was empty at admission")
+		e.dir.set("tok_user", mcpTestServer("srv_1", "one", true))
+		st.awaitNotified(t, "the first server was linked")
+		st.assertOpen(t, "after the first server was linked")
+	})
 }
 
 func TestMCPAcceptsImageEditSizedBody(t *testing.T) {

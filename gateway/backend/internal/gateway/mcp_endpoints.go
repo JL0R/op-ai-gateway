@@ -154,8 +154,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 // recheckMCPStream re-checks an open /mcp request every mcpRecheckInterval:
 // the bearer must still resolve to the admitted token with a usable scope and
 // MCP access, the module must be on, and the effective server set must still
-// hold: /mcp/<slug> ends when the slug left it, /mcp ends when it is empty and
-// is told tools/list_changed when it merely changed. Any failure, a read error
+// hold: /mcp/<slug> ends when the slug left it, /mcp ends when it became empty
+// and is told tools/list_changed when it merely changed (an /mcp stream whose
+// set was empty from the start stays open and is told when it fills). Any failure, a read error
 // included, ends the request (fail closed; a client reconnects). It returns
 // when ctx ends.
 func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, header, slug string, end func()) {
@@ -185,7 +186,7 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			if set, err = s.mcpEffectiveSet(ctx, token); err != nil {
 				reason = "grant_check_failed"
 			} else {
-				reason = mcpSetRefusal(slug, set)
+				reason = mcpSetRefusal(slug, set, haveKnown && len(known) > 0)
 			}
 		}
 		if ctx.Err() != nil {
@@ -306,12 +307,15 @@ func (s *Server) writeMCPUnauthorized(w http.ResponseWriter, slug string) {
 type mcpEntry struct{ ID, Slug string }
 
 // mcpSetRefusal checks the effective set against the endpoint: a slug
-// endpoint needs its slug in the set, the aggregate endpoint a non-empty set.
-func mcpSetRefusal(slug string, set []mcpEntry) string {
+// endpoint needs its slug in the set; the aggregate endpoint ends when its set
+// became empty (hadServers: the last known set was not). An aggregate stream
+// whose set was already empty (mcp_access all before the first grant) stays
+// open, so it hears tools/list_changed when its first server is linked.
+func mcpSetRefusal(slug string, set []mcpEntry, hadServers bool) string {
 	switch {
 	case slug != "" && !slices.ContainsFunc(set, func(e mcpEntry) bool { return e.Slug == slug }):
 		return "grant_revoked"
-	case slug == "" && len(set) == 0:
+	case slug == "" && len(set) == 0 && hadServers:
 		return "grant_revoked"
 	}
 	return ""
