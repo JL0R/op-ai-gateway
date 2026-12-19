@@ -87,6 +87,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'container.request_failed': 'errorContainerRequestFailed',
   'server.workload_router_port_invalid': 'errorWorkloadRouterPortInvalid',
   'system.workload_container_idle_timeout_invalid': 'errorWorkloadContainerIdleTimeoutInvalid',
+  'system.mcp_call_retention_days_invalid': 'errorMcpCallRetentionDaysInvalid',
   'mirror.module_disabled': 'errorMirrorModuleDisabled',
   'mirror.module_in_use': 'errorMirrorModuleInUse',
   'storage.manage_forbidden': 'errorStorageManageForbidden',

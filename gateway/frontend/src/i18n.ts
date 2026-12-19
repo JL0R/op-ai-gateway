@@ -5038,6 +5038,14 @@ const de = {
   systemWorkloadEnabledLabel: 'Workloads aktivieren',
   systemWorkloadEnabledNote:
     'Workload-Server und die Auswahl ihrer Workload-Arten (nativ, Docker, virtuelle Maschine). Ausschalten pausiert die Funktion; gespeicherte Einstellungen bleiben erhalten.',
+  systemMcpTitle: 'MCP-Gateway',
+  systemMcpEnabledLabel: 'MCP aktivieren',
+  systemMcpEnabledNote:
+    'MCP-Server, eingebaute Werkzeuge und der MCP-Endpunkt. Ausschalten pausiert die Funktion; Instanzen und Einstellungen bleiben erhalten.',
+  systemMcpCallRetentionLabel: 'Aufbewahrung von Werkzeugaufrufen (Tage)',
+  systemMcpCallRetentionHelp:
+    'Aufzeichnungen von MCP-Werkzeugaufrufen werden nach dieser Zeit gelöscht (1 bis 3650 Tage, Standard 90).',
+  errorMcpCallRetentionDaysInvalid: 'Die Aufbewahrung muss zwischen 1 und 3650 Tagen liegen.',
   // System settings: the vendor-accounts master flag and the routing precedence.
   systemVendorAccountsIntro:
     'Optionales Anbieter-Modul: Benutzer können eigene Konten bei externen KI-Anbietern (z. B. OpenAI, Anthropic) hinterlegen.',
@@ -10709,6 +10717,14 @@ const en: PortalMessages = {
   systemWorkloadEnabledLabel: 'Enable workloads',
   systemWorkloadEnabledNote:
     'Workload servers and the selection of their workload kinds (native, Docker, virtual machine). Switching off pauses the feature; stored settings are kept.',
+  systemMcpTitle: 'MCP gateway',
+  systemMcpEnabledLabel: 'Enable MCP',
+  systemMcpEnabledNote:
+    'MCP servers, built-in tools and the MCP endpoint. Switching off pauses the feature; instances and settings are kept.',
+  systemMcpCallRetentionLabel: 'Tool-call retention (days)',
+  systemMcpCallRetentionHelp:
+    'MCP tool-call records are deleted after this time (1 to 3650 days, default 90).',
+  errorMcpCallRetentionDaysInvalid: 'Retention must be between 1 and 3650 days.',
   // System settings: the vendor-accounts master flag and the routing precedence.
   systemVendorAccountsIntro:
     'Optional provider module: users can store their own accounts with external AI providers (e.g. OpenAI, Anthropic).',

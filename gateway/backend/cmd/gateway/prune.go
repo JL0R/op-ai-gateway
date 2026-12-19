@@ -129,3 +129,72 @@ func pruneTelemetryOnce(ctx context.Context, pruner telemetryPruner, retention, 
 		}
 	}
 }
+
+// mcpCallPruneInterval and mcpImagePruneInterval are the MCP sweeper cadences:
+// tool-call records daily (the window is days), expired image ids hourly (their
+// lifetime is hours).
+const (
+	mcpCallPruneInterval  = 24 * time.Hour
+	mcpImagePruneInterval = time.Hour
+)
+
+// mcpPruner is the store surface of the two MCP sweepers.
+type mcpPruner interface {
+	SystemSettings(ctx context.Context) (map[string]string, error)
+	PruneMcpToolCalls(ctx context.Context, before time.Time) (int64, error)
+	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
+}
+
+// startMcpPruneLoops launches the tool-call retention loop and the expired
+// image-id loop and returns one cancel stopping both. A package var so a test can
+// observe the wiring.
+var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
+	cancelCalls := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Interval: func() time.Duration { return mcpCallPruneInterval },
+			Pass:     func(ctx context.Context) { pruneMcpCallsOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	cancelImages := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Interval: func() time.Duration { return mcpImagePruneInterval },
+			Pass:     func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	return func() {
+		cancelCalls()
+		cancelImages()
+	}
+}
+
+// pruneMcpCallsOnce deletes MCP tool-call records older than the current
+// mcp_call_retention_days (re-read each pass). Errors are logged and swallowed.
+func pruneMcpCallsOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	values, err := p.SystemSettings(ctx)
+	if err != nil {
+		log.Printf("mcp call prune: read system settings failed: %v", err)
+		return
+	}
+	cutoff := now.Add(-time.Duration(portal.McpCallRetentionDays(values)) * 24 * time.Hour)
+	deleted, err := p.PruneMcpToolCalls(ctx, cutoff)
+	if err != nil {
+		log.Printf("mcp call prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("mcp call prune: removed %d tool-call records older than %s", deleted, cutoff.Format(time.RFC3339))
+	}
+}
+
+// pruneMcpImagesOnce deletes image ids whose lifetime has ended. Errors are
+// logged and swallowed.
+func pruneMcpImagesOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	deleted, err := p.PruneExpiredMcpImages(ctx, now)
+	if err != nil {
+		log.Printf("mcp image prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("mcp image prune: removed %d expired image ids", deleted)
+	}
+}

@@ -258,6 +258,32 @@ func WorkloadContainerIdleTimeoutSeconds(values map[string]string) int {
 	return DefaultWorkloadContainerIdleTimeoutSeconds
 }
 
+// mcpCallRetentionDaysKey is the retention window of the MCP tool-call records.
+const mcpCallRetentionDaysKey = "mcp_call_retention_days"
+
+// ErrMcpCallRetentionDaysInvalid rejects a tool-call retention outside
+// [MinMcpCallRetentionDays,MaxMcpCallRetentionDays].
+var ErrMcpCallRetentionDaysInvalid = errors.New("system.mcp_call_retention_days_invalid")
+
+// DefaultMcpCallRetentionDays is the tool-call retention used when the setting is
+// unset or invalid; Min/Max bound writes and reads.
+const (
+	DefaultMcpCallRetentionDays = 90
+	MinMcpCallRetentionDays     = 1
+	MaxMcpCallRetentionDays     = 3650
+)
+
+// McpCallRetentionDays interprets the persisted mcp_call_retention_days value:
+// a whole number of days within [Min,Max]McpCallRetentionDays, else the default.
+func McpCallRetentionDays(values map[string]string) int {
+	if raw, ok := values[mcpCallRetentionDaysKey]; ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= MinMcpCallRetentionDays && n <= MaxMcpCallRetentionDays {
+			return n
+		}
+	}
+	return DefaultMcpCallRetentionDays
+}
+
 // DefaultCaptureRetentionDays is the retention window used when the setting is
 // unset or invalid. minCaptureRetentionDays/maxCaptureRetentionDays bound writes.
 const (
@@ -1009,6 +1035,10 @@ type SystemSettingsDTO struct {
 	MirrorEnabled  bool `json:"mirror_enabled"`
 	// WorkloadEnabled is the workload_enabled module switch (default false).
 	WorkloadEnabled bool `json:"workload_enabled"`
+	// McpEnabled is the mcp_enabled module switch (default false);
+	// McpCallRetentionDays the tool-call record retention (default 90).
+	McpEnabled           bool `json:"mcp_enabled"`
+	McpCallRetentionDays int  `json:"mcp_call_retention_days"`
 	// VendorSubscriptionSharingEnabled is the vendor_subscription_sharing_enabled
 	// switch for whether SUBSCRIPTION-type vendor accounts may be shared (the
 	// subscription path is ToS-restricted); default false (opt-in, fail-closed).
@@ -1220,6 +1250,9 @@ type UpdateSystemSettingsRequest struct {
 	MirrorEnabled  *bool `json:"mirror_enabled"`
 	// WorkloadEnabled: nil = keep the stored value (a plain boolean).
 	WorkloadEnabled *bool `json:"workload_enabled"`
+	// McpEnabled / McpCallRetentionDays: nil = keep the stored value.
+	McpEnabled           *bool `json:"mcp_enabled"`
+	McpCallRetentionDays *int  `json:"mcp_call_retention_days"`
 	// VendorSubscriptionSharingEnabled: nil = keep the stored value (a plain boolean).
 	VendorSubscriptionSharingEnabled *bool `json:"vendor_subscription_sharing_enabled"`
 	// AnthropicPromptCachingEnabled: nil = keep the stored value.
@@ -1756,6 +1789,7 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 		AgentPresenceTimeoutSeconds: s.activeAgentPresenceTimeoutSeconds(ctx),
 
 		WorkloadContainerIdleTimeoutSeconds: DefaultWorkloadContainerIdleTimeoutSeconds,
+		McpCallRetentionDays:                DefaultMcpCallRetentionDays,
 
 		TOTPMode: s.activeTOTPMode(ctx),
 
@@ -1783,6 +1817,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			storageFlags := ParseStorageModuleFlags(values)
 			dto.StorageEnabled, dto.MirrorEnabled = storageFlags.Storage, storageFlags.Mirror
 			dto.WorkloadEnabled = parseModuleBool(values, workloadEnabledKey)
+			dto.McpEnabled = parseModuleBool(values, mcpEnabledKey)
+			dto.McpCallRetentionDays = McpCallRetentionDays(values)
 			dto.WorkloadContainerIdleTimeoutSeconds = WorkloadContainerIdleTimeoutSeconds(values)
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
@@ -1978,6 +2014,15 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, ErrWorkloadContainerIdleTimeoutInvalid
 		}
 		writes = append(writes, settingWrite{workloadContainerIdleTimeoutKey, strconv.Itoa(*v)})
+	}
+	if req.McpEnabled != nil {
+		writes = append(writes, settingWrite{mcpEnabledKey, strconv.FormatBool(*req.McpEnabled)})
+	}
+	if v := req.McpCallRetentionDays; v != nil {
+		if *v < MinMcpCallRetentionDays || *v > MaxMcpCallRetentionDays {
+			return SystemSettingsDTO{}, ErrMcpCallRetentionDaysInvalid
+		}
+		writes = append(writes, settingWrite{mcpCallRetentionDaysKey, strconv.Itoa(*v)})
 	}
 	if req.TOTPMode != nil {
 		if !isKnownTOTPMode(strings.TrimSpace(*req.TOTPMode)) {

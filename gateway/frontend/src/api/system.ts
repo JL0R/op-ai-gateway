@@ -135,6 +135,10 @@ export type SystemSettings = {
   // Workload MODULE switch (off by default, absent = off): while off the workload
   // servers and their kind selection are paused (409 workload.module_disabled).
   workload_enabled: boolean;
+  // MCP gateway MODULE switch (off by default) and the tool-call record retention
+  // in days (1..3650, default 90). Optional so older fixtures compile.
+  mcp_enabled?: boolean;
+  mcp_call_retention_days?: number;
   // Idle timeout of a connection on the container path (no bytes either way),
   // 60..86400 s, default 1800. Optional so older fixtures compile.
   workload_container_idle_timeout_seconds?: number;
@@ -598,6 +602,9 @@ export function systemApi(fetcher: Fetcher) {
       // jobs or prefill runs are still active.
       storage_enabled?: boolean;
       workload_enabled?: boolean;
+      mcp_enabled?: boolean;
+      // 400 system.mcp_call_retention_days_invalid outside 1..3650.
+      mcp_call_retention_days?: number;
       // 400 system.workload_container_idle_timeout_invalid outside 60..86400.
       workload_container_idle_timeout_seconds?: number;
       mirror_enabled?: boolean;

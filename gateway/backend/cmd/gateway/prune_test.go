@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"op-ai-gateway/internal/config"
 	"path/filepath"
 	"sync"
@@ -350,4 +351,95 @@ func TestSqliteDepsCleanupStopsPruneJob(t *testing.T) {
 	if got := fake.Calls(); got != settled {
 		t.Fatalf("prune loop kept ticking after cleanup: calls %d -> %d", settled, got)
 	}
+}
+
+// fakeMcpPruner records the cutoffs the MCP sweepers pass to the store.
+type fakeMcpPruner struct {
+	mu        sync.Mutex
+	settings  map[string]string
+	settErr   error
+	pruneErr  error
+	callCuts  []time.Time
+	imageNows []time.Time
+}
+
+func (f *fakeMcpPruner) SystemSettings(_ context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.settErr != nil {
+		return nil, f.settErr
+	}
+	out := make(map[string]string, len(f.settings))
+	for k, v := range f.settings {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (f *fakeMcpPruner) PruneMcpToolCalls(_ context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callCuts = append(f.callCuts, before)
+	return 3, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneExpiredMcpImages(_ context.Context, now time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.imageNows = append(f.imageNows, now)
+	return 2, f.pruneErr
+}
+
+func TestPruneMcpCallsUsesCurrentRetention(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{settings: map[string]string{"mcp_call_retention_days": "7"}}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if len(p.callCuts) != 1 || !p.callCuts[0].Equal(now.Add(-7*24*time.Hour)) {
+		t.Fatalf("cutoffs = %v, want [now-7d]", p.callCuts)
+	}
+	// A settings change is picked up by the next pass.
+	p.settings["mcp_call_retention_days"] = "30"
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if len(p.callCuts) != 2 || !p.callCuts[1].Equal(now.Add(-30*24*time.Hour)) {
+		t.Fatalf("cutoffs = %v, want second now-30d", p.callCuts)
+	}
+	// Unset falls back to the 90-day default.
+	p.settings = map[string]string{}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	if !p.callCuts[2].Equal(now.Add(-90 * 24 * time.Hour)) {
+		t.Fatalf("default cutoff = %v, want now-90d", p.callCuts[2])
+	}
+}
+
+func TestPruneMcpImagesPassesNow(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{}
+	pruneMcpImagesOnce(context.Background(), p, now)
+	if len(p.imageNows) != 1 || !p.imageNows[0].Equal(now) {
+		t.Fatalf("image prune now = %v, want [%v]", p.imageNows, now)
+	}
+}
+
+func TestMcpPruneErrorsAreLoggedAndSwallowed(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{pruneErr: errors.New("db down")}
+	pruneMcpCallsOnce(context.Background(), p, now)
+	pruneMcpImagesOnce(context.Background(), p, now)
+	if len(p.callCuts) != 1 || len(p.imageNows) != 1 {
+		t.Fatalf("store not called: calls=%d images=%d", len(p.callCuts), len(p.imageNows))
+	}
+	// A settings read failure skips the call sweep without touching the store.
+	q := &fakeMcpPruner{settErr: errors.New("settings down")}
+	pruneMcpCallsOnce(context.Background(), q, now)
+	if len(q.callCuts) != 0 {
+		t.Fatalf("calls pruned despite unreadable settings: %v", q.callCuts)
+	}
+}
+
+func TestStartMcpPruneLoopsStops(t *testing.T) {
+	if mcpCallPruneInterval != 24*time.Hour || mcpImagePruneInterval != time.Hour {
+		t.Fatalf("intervals = %v, %v", mcpCallPruneInterval, mcpImagePruneInterval)
+	}
+	cancel := startMcpPruneLoops(&fakeMcpPruner{})
+	cancel()
 }

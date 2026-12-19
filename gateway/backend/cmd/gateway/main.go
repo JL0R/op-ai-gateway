@@ -1328,6 +1328,15 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 			return baseCleanup()
 		}
 	}
+	// MCP sweepers (tool-call retention daily, expired image ids hourly): SQL
+	// only, run regardless of the module switch so rows from an earlier enabled
+	// period still age out.
+	cancelMcpPrune := startMcpPruneLoops(sqlStore)
+	baseCleanupForMcp := cleanup
+	cleanup = func() error {
+		cancelMcpPrune()
+		return baseCleanupForMcp()
+	}
 	// Telemetry retention prune loop: runs unconditionally on a SQL store
 	// (rich telemetry samples are always persisted, unlike the cipher-gated
 	// capture rows). Retention is the fixed
