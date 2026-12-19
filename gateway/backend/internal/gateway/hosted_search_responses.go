@@ -83,6 +83,9 @@ func (k *responsesStreamSink) answerText(text string) {
 	_ = k.rw.event("response.output_text.delta", map[string]any{"item_id": k.rw.msgID, "output_index": k.rw.msgIdx, "content_index": 0, "delta": text})
 }
 
+// searchRefused shows nothing: a call past the cap produces no item.
+func (k *responsesStreamSink) searchRefused(hostedOutcome) {}
+
 func (k *responsesStreamSink) searchDone(out hostedOutcome) {
 	_ = k.rw.event("response.web_search_call.completed", map[string]any{"output_index": k.openIdx, "item_id": k.openID})
 	done := webSearchCallItem(k.openID, "completed", out)
@@ -124,6 +127,9 @@ func (k *responsesBufferedSink) roundEnd(resp provider.Response) {
 }
 
 func (k *responsesBufferedSink) searchStarted(hostedOutcome) {}
+
+// searchRefused shows nothing: a call past the cap produces no item.
+func (k *responsesBufferedSink) searchRefused(hostedOutcome) {}
 
 func (k *responsesBufferedSink) items() []any { return k.itemList }
 

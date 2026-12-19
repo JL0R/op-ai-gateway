@@ -57,6 +57,14 @@ type FetchOptions struct {
 
 var errBlockedByFilter = errors.New(codeBlockedByFilter)
 
+// maxConcurrentConversions bounds the HTML conversions running at once in the
+// process: one holds the parsed tree of up to maxConvertHTMLBytes of HTML,
+// some hundred MB at worst, and the rate limit counts calls per minute, not
+// calls at once.
+const maxConcurrentConversions = 2
+
+var convertSlots = make(chan struct{}, maxConcurrentConversions)
+
 const webFetchSchema = `{
   "type": "object",
   "properties": {
@@ -64,8 +72,7 @@ const webFetchSchema = `{
     "max_length": {"type": "integer", "minimum": 500, "maximum": 50000, "description": "How many characters to return (default 10000)."},
     "start_index": {"type": "integer", "minimum": 0, "description": "Character offset to start at, to continue a truncated page (default 0)."}
   },
-  "required": ["url"],
-  "additionalProperties": false
+  "required": ["url"]
 }`
 
 const webFetchDescription = "Fetch a web page and return its main content as Markdown (plain text, Markdown and JSON are returned as they are). " +
@@ -198,7 +205,13 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	}
 	switch kind {
 	case docHTML:
+		select {
+		case convertSlots <- struct{}{}:
+		case <-ctx.Done():
+			return "", "", "", fetchErrorOf(ctx.Err())
+		}
 		title, text, err = HTMLToMarkdown(bytes.NewReader(data), ct, final)
+		<-convertSlots
 		if err != nil {
 			return "", "", "", failed("could not convert the page")
 		}
@@ -302,21 +315,24 @@ func pageText(text string, start, maxRunes int) (page string, next int, more boo
 	return text[from:i], n, i < len(text)
 }
 
-// stripControl removes the C0 control characters except tab and line feed:
-// the text goes to clients that may render it in a terminal.
+// stripControl removes the control characters except tab and line feed: the
+// C0 controls, DEL and the C1 controls (U+0080 to U+009F, among them the 8-bit
+// CSI). The text goes to clients that may render it in a terminal.
 func stripControl(s string) string {
 	clean := true
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 && c != '\t' && c != '\n' {
+	for i := 0; i < len(s) && clean; i++ {
+		switch c := s[i]; {
+		case c < 0x20 && c != '\t' && c != '\n', c == 0x7f:
 			clean = false
-			break
+		case c == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f: // U+0080 to U+009F
+			clean = false
 		}
 	}
 	if clean {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 && r != '\t' && r != '\n' {
+		if (r < 0x20 && r != '\t' && r != '\n') || (r >= 0x7f && r <= 0x9f) {
 			return -1
 		}
 		return r

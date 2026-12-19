@@ -234,8 +234,8 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 
 - **Plain client, 15 s timeout.** Provider requests go through a plain `http.Client`, not the
   public-address client of ADR-164: the provider URL is operator-set, so a SearXNG on the mesh is
-  reachable. The client keeps no cookies and follows a redirect only within the host it was sent to,
-  so the key or auth header never reaches another host.
+  reachable. The client keeps no cookies and follows a redirect only within the host it was sent to
+  and never from `https` to `http`, so the key or auth header never reaches another host and is never resent in clear.
 - **Freshness** (`day`, `week`, `month`, `year`) maps to SearXNG `time_range` (`day`, `week`,
   `month`, `year`), Brave `freshness` (`pd`, `pw`, `pm`, `py`) and DuckDuckGo `df` (`d`, `w`, `m`,
   `y`). Titles and snippets are stripped of markup.
@@ -249,8 +249,10 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 ### 8.2 `web_search` and the domain filter
 
 - **Arguments:** `query` (1 to 400 characters), `count` (at least 1, capped at the instance's
-  `max_results`, which is also the default), `freshness`. Anything else is the tool error
-  `invalid_arguments`.
+  `max_results`, which is also the default), `freshness`. A value out of range or malformed
+  arguments are the tool error `invalid_arguments`. An unknown field is ignored, and no built-in
+  tool's schema sets `additionalProperties`: hosted search and the portal chat pass a model's
+  arguments on as they are, and a stray field must not fail the call.
 - **The provider is asked for up to twice the count** (at most 20), because filtering drops hits.
 - **Narrowing.** In allowlist mode with 1 to 10 domains the query gets ` (site:a.com OR site:b.com)`
   appended (the host only, listed once, even for an entry with a path prefix: the post-filter enforces the path); with more than 10 it is left unchanged, and a blocklist never changes it. An empty
@@ -320,7 +322,7 @@ Fetches one page and returns its main content as text.
   `text/markdown` and JSON (`application/json`, `+json`) pass through; a response without a
   Content-Type is sniffed. Anything else (PDF, images, binaries) is `unsupported_content_type`. The
   charset comes from the `Content-Type` header, else a `<meta>` tag, else sniffing
-  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and C0 control characters other than tab and line feed are removed
+  (`golang.org/x/net/html/charset`); invalid UTF-8 becomes U+FFFD, and control characters (C0 other than tab and line feed, DEL, and C1 such as the 8-bit CSI) are removed
   from every returned text.
 - **HTML to Markdown** (`HTMLToMarkdown`, in-house on `golang.org/x/net/html`). The main content is
   the first `<main>`, else the first `<article>`, else the `<body>` without `header`, `footer` and
@@ -332,7 +334,16 @@ Fetches one page and returns its main content as text.
   `1. ` (nested by indentation), links `[text](absolute-url)` (only `http` and `https`; fragment,
   `mailto:` and `javascript:` links keep their text), `strong` and `em` `**` and `*`, inline code
   backticks, `pre` a fenced block (with the `language-` class as info string), a table a pipe table
-  (first row as header, `|` escaped), a `<br>` a line break; images contribute nothing.
+  (first row as header, padded to the widest row; at most 64 cells per row; `|` escaped), a `<br>` a line break; images contribute nothing.
+- **Bounded conversion.** One conversion costs bounded work whatever the page: at most 2 MiB of
+  decoded HTML reach the parser, the Markdown stops at 1 MiB, and either cut ends the text with
+  `[page truncated at the conversion size limit]` (paging then works on the cut text). Quote and
+  list prefixes are passed down and each line is written once, so deep nesting costs its prefixes
+  only; links, code and emphasis are marked up to 16 levels deep, deeper ones keep their text. A page
+  on which the parser would clone more than about a million reopened formatting elements (a closed
+  paragraph around hundreds of open `<b>`, repeated) is converted to its tag-stripped text instead.
+  At most 2 conversions run at once in the process; a call waits for a slot within its own
+  timeout.
 - **Paging** counts characters (runes) of the converted text. When more follows, the result ends
   with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
   beyond the end returns an empty page with the line `[no content at start_index=N; the text has M
@@ -578,9 +589,14 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
 - **What Claude Code sees.** Each executed search is a `server_tool_use` block (`id` `srvtoolu_<request>_<n>`,
   `name: "web_search"`, `input: {query}`; streamed with the query on the start and on an `input_json_delta`), followed by
   a `web_search_tool_result` block of `web_search_result` entries (`url`, `title`, `page_age` when known,
-  `encrypted_content`). A failed search is a `web_search_tool_result_error` (`unavailable`). A searching round closes its
+  `encrypted_content`). A failed search is a `web_search_tool_result_error` with the vendor's code for the cause
+  (`anthropicSearchErrorCode`): a rate limit (the instance's or the provider's) is `too_many_requests`, invalid
+  arguments are `invalid_tool_input` (`query_too_long` for a query over 400 characters), anything else is `unavailable`.
+  A call past the cap does not run and is a `server_tool_use` block with a `max_uses_exceeded` result, as the vendor
+  answers it (it is not counted in `web_search_requests`). A searching round closes its
   thinking and text blocks first; block indexes rise strictly across rounds; the final `message_delta` carries
-  `usage.server_tool_use.web_search_requests`. A non-streaming body has the same blocks in `content`, ahead of the
+  `usage.server_tool_use.web_search_requests`, and its `stop_reason` is `end_turn` when the loop ended on calls of the
+  withdrawn tool alone (no `tool_use` block is left). A non-streaming body has the same blocks in `content`, ahead of the
   final round's own.
 - **Sealed results.** `encrypted_content` is per result: base64url of `{"v": key version, "s": base64(sealed)}`, where
   the sealed bytes are the JSON of the principal key and the hit, sealed like chat blobs (`SealMcpBlob`). The result
@@ -599,6 +615,15 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
   because the vendor is the native class. This was already broken before (a schema-less function). Native
   passthrough is the working path for that target: it forwards the server tool to the vendor unchanged and the vendor
   searches ([§13](#13-hosted-web-search-native-passthrough-rounds) applies only to targets that are not the vendor).
+- **Known limitation: switching a session to a vendor after a hosted search.** The history then holds
+  gateway-minted search items: Messages `server_tool_use` blocks (`srvtoolu_<request>_<n>`) with
+  `web_search_tool_result` blocks whose `encrypted_content` the gateway sealed, and Responses `web_search_call` items
+  with gateway ids. The provider-switch sanitizing leaves them unchanged for the vendor classes. Anthropic documents
+  that it decrypts `encrypted_content` on replay and refuses a missing or modified value with a 400, so a
+  gateway-sealed value is expected to be refused on every later turn of that session; how OpenAI treats a foreign
+  `web_search_call` item is not known. Neither was verified against the vendor. Converting gateway-minted items to
+  text for vendor targets would remove the risk; until then, a session that used hosted search should be continued
+  on a non-vendor target or started afresh.
 
 ## 13. Hosted web search: native passthrough rounds
 

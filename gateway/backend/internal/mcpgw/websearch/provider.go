@@ -90,8 +90,9 @@ func freshnessParam(freshness string, day, week, month, year string) string {
 }
 
 // providerClient returns a copy of c that keeps no cookies and follows a
-// redirect only within the host it was sent to, so a request header (the Brave
-// key, a SearXNG auth header) never leaves for another host. A nil c gets the
+// redirect only within the host it was sent to and never from https to http,
+// so a request header (the Brave key, a SearXNG auth header) never leaves for
+// another host and is never resent in clear after an https request. A nil c gets the
 // default 15 s client.
 func providerClient(c *http.Client) *http.Client {
 	var out http.Client
@@ -103,7 +104,8 @@ func providerClient(c *http.Client) *http.Client {
 	}
 	out.Jar = nil
 	out.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || req.URL.Host != via[0].URL.Host {
+		downgrade := via[0].URL.Scheme == "https" && req.URL.Scheme != "https"
+		if len(via) >= 3 || req.URL.Host != via[0].URL.Host || downgrade {
 			return http.ErrUseLastResponse
 		}
 		return nil

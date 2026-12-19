@@ -121,3 +121,19 @@ func TestPageText(t *testing.T) {
 		t.Errorf("past the end = %q %d %v", page, next, more)
 	}
 }
+
+// stripControl drops C0 controls (but tab and line feed), DEL and the C1
+// controls (U+0080 to U+009F, among them the 8-bit CSI U+009B).
+func TestStripControl(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain\ttext\n":             "plain\ttext\n",
+		"a\x1b[31mb\x01c\r":         "a[31mbc",
+		"del\x7f!":                  "del!",
+		"csi\u009b31m c1\u0085!":    "csi31m c1!",
+		"keep \u00a0 \u00e4 \u20ac": "keep \u00a0 \u00e4 \u20ac",
+	} {
+		if got := stripControl(in); got != want {
+			t.Errorf("stripControl(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

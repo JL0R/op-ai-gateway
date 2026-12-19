@@ -6,10 +6,11 @@ package websearch
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -20,12 +21,37 @@ import (
 // collapsed around it afterwards.
 const brMark = "\x01"
 
+// The conversion of one page is bounded in input, output and nesting work, so
+// a hostile page costs no more than an ordinary large one.
+const (
+	// maxMarkdownBytes is the output budget: rendering stops once the
+	// Markdown reaches it (20 pages of the largest max_length and more).
+	maxMarkdownBytes = 1 << 20
+	// maxConvertHTMLBytes bounds the decoded HTML handed to the parser, whose
+	// tree costs about 100 times the HTML in memory.
+	maxConvertHTMLBytes = 2 << 20
+	// maxParserClones bounds the elements the parser may clone while it
+	// reopens formatting elements (see parserCloneEstimate); a page above it
+	// is converted to its tag-stripped text instead.
+	maxParserClones = 1 << 20
+	// maxTableColumns caps the cells kept per table row.
+	maxTableColumns = 64
+	// maxInlineNesting caps the nested links, code and emphasis that are
+	// marked up; deeper ones contribute their text only.
+	maxInlineNesting = 16
+
+	truncatedConvertMsg = "[page truncated at the conversion size limit]"
+)
+
 // HTMLToMarkdown converts an HTML document to Markdown. The text is decoded
 // with the charset of contentType or of a <meta> tag. The main content is the
 // first <main>, else the first <article>, else the body minus header, footer
 // and aside; scripts, styles, navigation and forms are always dropped. Links
 // are made absolute against base. Headings, paragraphs, lists, links, code and
-// tables are kept; everything else contributes its text only.
+// tables are kept; everything else contributes its text only. At most
+// maxConvertHTMLBytes of decoded HTML are converted and at most
+// maxMarkdownBytes of Markdown are produced; a cut page ends with
+// truncatedConvertMsg.
 func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, markdown string, err error) {
 	cr, err := charset.NewReader(r, contentType)
 	if errors.Is(err, io.EOF) {
@@ -34,19 +60,43 @@ func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, mark
 	if err != nil {
 		return "", "", err
 	}
-	decoded, err := io.ReadAll(cr)
+	decoded, err := io.ReadAll(io.LimitReader(cr, maxConvertHTMLBytes+1))
 	if err != nil {
 		return "", "", err
+	}
+	cut := false
+	if len(decoded) > maxConvertHTMLBytes {
+		end := maxConvertHTMLBytes
+		for end > 0 && !utf8.RuneStart(decoded[end]) {
+			end--
+		}
+		decoded, cut = decoded[:end], true
+	}
+	finish := func(md string, full bool) string {
+		md = stripControl(md)
+		if cut || full {
+			if md != "" {
+				md += "\n\n"
+			}
+			md += truncatedConvertMsg
+		}
+		return md
+	}
+	if parserCloneEstimate(decoded) > maxParserClones {
+		md, full := cutToBudget(tagStrippedText(decoded))
+		return "", finish(md, full), nil
 	}
 	doc, err := html.Parse(bytes.NewReader(decoded))
 	if err != nil {
 		// e.g. nested deeper than the parser allows: keep the text
-		return "", stripControl(tagStrippedText(decoded)), nil
+		md, full := cutToBudget(tagStrippedText(decoded))
+		return "", finish(md, full), nil
 	}
 	if t := findElem(doc, atom.Title); t != nil {
 		title = oneLine(nodeText(t))
 	}
-	m := &mdRenderer{base: base}
+	m := &mdRenderer{base: base, limit: maxMarkdownBytes}
+	m.frames = []*mdFrame{{}}
 	root := m.findMain(doc, atom.Main)
 	if root == nil {
 		root = m.findMain(doc, atom.Article)
@@ -57,11 +107,65 @@ func HTMLToMarkdown(r io.Reader, contentType string, base *url.URL) (title, mark
 			root = doc
 		}
 	}
-	parts := make([]string, 0)
-	for _, b := range m.blocks(root) {
-		parts = append(parts, b.s)
+	m.render(root)
+	return stripControl(title), finish(m.out.String(), m.full), nil
+}
+
+// cutToBudget cuts s at maxMarkdownBytes (on a rune boundary) and reports
+// whether it did.
+func cutToBudget(s string) (string, bool) {
+	if len(s) <= maxMarkdownBytes {
+		return s, false
 	}
-	return stripControl(title), stripControl(strings.Join(parts, "\n\n")), nil
+	end := maxMarkdownBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end], true
+}
+
+// isFormattingTag reports the elements the parser keeps in its list of active
+// formatting elements and reopens (clones) after they were closed implicitly.
+func isFormattingTag(name string) bool {
+	switch name {
+	case "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u":
+		return true
+	}
+	return false
+}
+
+// parserCloneEstimate is an upper bound of the elements html.Parse clones when
+// it reopens formatting elements: at every token at most the formatting
+// elements opened and not yet closed (per tag name) are reopened. A paragraph
+// closed around 400 open <b> elements otherwise makes every later paragraph
+// cost 400 nodes, so 200 KB of HTML become ten million nodes. Ordinary pages
+// keep a handful of formatting elements open and stay far below the bound.
+func parserCloneEstimate(data []byte) int {
+	z := html.NewTokenizer(bytes.NewReader(data))
+	open := map[string]int{}
+	total, clones := 0, 0
+	for clones <= maxParserClones {
+		switch z.Next() {
+		case html.ErrorToken:
+			return clones
+		case html.StartTagToken:
+			name, _ := z.TagName()
+			if isFormattingTag(string(name)) {
+				open[string(name)]++
+				total++
+			}
+			clones += total
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			if n := open[string(name)]; n > 0 && isFormattingTag(string(name)) {
+				open[string(name)] = n - 1
+				total--
+			}
+		case html.TextToken:
+			clones += total
+		}
+	}
+	return clones
 }
 
 // tagStrippedText is the fallback when the document cannot be parsed: the text
@@ -100,13 +204,109 @@ func isInertTag(name string) bool {
 	return false
 }
 
-type mdBlock struct{ s string }
+// mdFrame is one open container of the output: the document, a blockquote, a
+// list or a list item. Containers pass their line prefixes down, so every line
+// is written once with all of them, however deep the nesting.
+type mdFrame struct {
+	quote   bool   // a blockquote: every line starts with "> "
+	marker  string // a list item: its first line starts with marker, the rest with as many spaces
+	used    bool   // the marker has been written
+	tight   bool   // blocks inside follow each other without a blank line (list, list item)
+	content bool   // a line has been written inside
+	pending bool   // a new block started inside: separate it from the content before
+}
 
 type mdRenderer struct {
 	base *url.URL
 	// fallback is set when no <main> or <article> was found: header, footer and
 	// aside are then dropped as page chrome.
 	fallback bool
+
+	out    strings.Builder
+	line   []byte     // the line being written
+	frames []*mdFrame // the open containers, the document first
+	lines  int        // lines written so far
+	limit  int        // the output budget in bytes
+	full   bool       // the budget is reached: render nothing more
+	depth  int        // nesting of marked-up inline elements
+}
+
+func (m *mdRenderer) top() *mdFrame { return m.frames[len(m.frames)-1] }
+
+func (m *mdRenderer) push(f *mdFrame) {
+	m.top().pending = true
+	m.frames = append(m.frames, f)
+}
+
+func (m *mdRenderer) pop() { m.frames = m.frames[:len(m.frames)-1] }
+
+// leaf writes a finished block (paragraph, heading, code block, table) into
+// the innermost container, separated from what came before.
+func (m *mdRenderer) leaf(text string) {
+	if text == "" || m.full {
+		return
+	}
+	m.top().pending = true
+	for i, f := range m.frames {
+		if f.pending && f.content {
+			if !f.tight {
+				m.writeLine(i+1, "")
+			}
+			break
+		}
+	}
+	for rest := text; !m.full; {
+		l, next, more := strings.Cut(rest, "\n")
+		m.writeLine(len(m.frames), l)
+		if !more {
+			break
+		}
+		rest = next
+	}
+	for _, f := range m.frames {
+		f.pending, f.content = false, true
+	}
+}
+
+// writeLine writes s as one output line behind the prefixes of the outermost
+// depth containers. An empty line and every line inside a blockquote lose
+// their trailing spaces. The line is cut where the output reaches the budget.
+func (m *mdRenderer) writeLine(depth int, s string) {
+	if m.full {
+		return
+	}
+	b := m.line[:0]
+	if m.lines > 0 {
+		b = append(b, '\n')
+	}
+	m.lines++
+	quoted := false
+	for _, f := range m.frames[:depth] {
+		switch {
+		case f.quote:
+			b = append(b, "> "...)
+			quoted = true
+		case f.marker != "" && !f.used:
+			b = append(b, f.marker...)
+			f.used = true
+		case f.marker != "":
+			for range len(f.marker) {
+				b = append(b, ' ')
+			}
+		}
+	}
+	b = append(b, s...)
+	if s == "" || quoted {
+		b = bytes.TrimRight(b, " ")
+	}
+	if room := m.limit - m.out.Len(); len(b) > room {
+		for room > 0 && !utf8.RuneStart(b[room]) {
+			room--
+		}
+		b, m.full = b[:room], true
+	}
+	m.out.Write(b)
+	m.line = b
 }
 
 func findElem(n *html.Node, a atom.Atom) *html.Node {
@@ -194,20 +394,17 @@ func isBlockAtom(a atom.Atom) bool {
 	return false
 }
 
-// blocks renders the children of n as a sequence of blocks; runs of inline
+// render renders the children of n as a sequence of blocks; runs of inline
 // nodes between block elements become one paragraph each.
-func (m *mdRenderer) blocks(n *html.Node) []mdBlock {
-	var out []mdBlock
+func (m *mdRenderer) render(n *html.Node) {
 	var run []*html.Node
 	flush := func() {
 		if len(run) > 0 {
-			if t := m.inlineNodes(run); t != "" {
-				out = append(out, mdBlock{s: t})
-			}
+			m.leaf(m.inlineNodes(run))
 			run = nil
 		}
 	}
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
+	for c := n.FirstChild; c != nil && !m.full; c = c.NextSibling {
 		if c.Type == html.CommentNode {
 			continue
 		}
@@ -217,62 +414,37 @@ func (m *mdRenderer) blocks(n *html.Node) []mdBlock {
 			}
 			if isBlockAtom(c.DataAtom) {
 				flush()
-				out = append(out, m.block(c)...)
+				m.block(c)
 				continue
 			}
 		}
 		run = append(run, c)
 	}
 	flush()
-	return out
 }
 
-func (m *mdRenderer) block(n *html.Node) []mdBlock {
+func (m *mdRenderer) block(n *html.Node) {
 	switch n.DataAtom {
 	case atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
 		t := m.inlineNodes([]*html.Node{n})
-		t = strings.Join(strings.Fields(t), " ")
-		if t == "" {
-			return nil
+		if t = strings.Join(strings.Fields(t), " "); t != "" {
+			m.leaf(strings.Repeat("#", int(n.Data[1]-'0')) + " " + t)
 		}
-		return []mdBlock{{s: strings.Repeat("#", int(n.Data[1]-'0')) + " " + t}}
 	case atom.Hr:
-		return []mdBlock{{s: "---"}}
+		m.leaf("---")
 	case atom.Pre:
-		if s := m.codeBlock(n); s != "" {
-			return []mdBlock{{s: s}}
-		}
-		return nil
+		m.leaf(m.codeBlock(n))
 	case atom.Ul, atom.Ol:
-		if s := m.list(n); s != "" {
-			return []mdBlock{{s: s}}
-		}
-		return nil
+		m.list(n)
 	case atom.Blockquote:
-		inner := joinBlocks(m.blocks(n))
-		if inner == "" {
-			return nil
-		}
-		lines := strings.Split(inner, "\n")
-		for i, l := range lines {
-			lines[i] = strings.TrimRight("> "+l, " ")
-		}
-		return []mdBlock{{s: strings.Join(lines, "\n")}}
+		m.push(&mdFrame{quote: true})
+		m.render(n)
+		m.pop()
 	case atom.Table:
-		if s := m.table(n); s != "" {
-			return []mdBlock{{s: s}}
-		}
-		return nil
+		m.leaf(m.table(n))
+	default:
+		m.render(n)
 	}
-	return m.blocks(n)
-}
-
-func joinBlocks(bs []mdBlock) string {
-	parts := make([]string, 0, len(bs))
-	for _, b := range bs {
-		parts = append(parts, b.s)
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 func (m *mdRenderer) codeBlock(n *html.Node) string {
@@ -318,54 +490,51 @@ func longestBackticks(s string) int {
 	return best
 }
 
-func (m *mdRenderer) list(n *html.Node) string {
-	var items []string
-	i := 0
-	for li := n.FirstChild; li != nil; li = li.NextSibling {
+// list renders the items of a <ul> or <ol>; an item without content is
+// skipped and does not count.
+func (m *mdRenderer) list(n *html.Node) {
+	m.push(&mdFrame{tight: true})
+	count := 0
+	for li := n.FirstChild; li != nil && !m.full; li = li.NextSibling {
 		if li.Type != html.ElementNode || li.DataAtom != atom.Li || m.dropped(li) {
 			continue
 		}
-		var lines []string
-		for _, b := range m.blocks(li) {
-			lines = append(lines, b.s)
-		}
-		body := strings.Join(lines, "\n")
-		if strings.TrimSpace(body) == "" {
-			continue
-		}
-		i++
 		marker := "- "
 		if n.DataAtom == atom.Ol {
-			marker = fmt.Sprintf("%d. ", i)
+			marker = strconv.Itoa(count+1) + ". "
 		}
-		ls := strings.Split(body, "\n")
-		for j := range ls {
-			if j == 0 {
-				ls[j] = marker + ls[j]
-			} else if ls[j] != "" {
-				ls[j] = strings.Repeat(" ", len(marker)) + ls[j]
-			}
+		item := &mdFrame{marker: marker, tight: true}
+		m.push(item)
+		m.render(li)
+		m.pop()
+		if item.content {
+			count++
 		}
-		items = append(items, strings.Join(ls, "\n"))
 	}
-	return strings.Join(items, "\n")
+	m.pop()
 }
 
+// table renders a pipe table. A row keeps at most maxTableColumns cells; the
+// header row is padded to the widest row, the other rows keep their own cells
+// (a short row's missing cells are empty in Markdown). Rows past the remaining
+// output budget are not rendered.
 func (m *mdRenderer) table(n *html.Node) string {
 	var rows [][]string
+	size, room := 0, m.limit-m.out.Len()
 	var walk func(*html.Node)
 	walk = func(x *html.Node) {
-		for c := x.FirstChild; c != nil; c = c.NextSibling {
+		for c := x.FirstChild; c != nil && size <= room; c = c.NextSibling {
 			if c.Type != html.ElementNode || m.dropped(c) {
 				continue
 			}
 			switch c.DataAtom {
 			case atom.Tr:
 				var cells []string
-				for d := c.FirstChild; d != nil; d = d.NextSibling {
+				for d := c.FirstChild; d != nil && len(cells) < maxTableColumns; d = d.NextSibling {
 					if d.Type == html.ElementNode && (d.DataAtom == atom.Td || d.DataAtom == atom.Th) {
 						t := strings.Join(strings.Fields(strings.ReplaceAll(m.inlineNodes(childList(d)), brMark, " ")), " ")
 						cells = append(cells, strings.ReplaceAll(t, "|", `\|`))
+						size += len(t) + 3
 					}
 				}
 				if len(cells) > 0 {
@@ -384,22 +553,16 @@ func (m *mdRenderer) table(n *html.Node) string {
 	for _, r := range rows {
 		width = max(width, len(r))
 	}
-	line := func(r []string) string {
-		cells := make([]string, width)
-		for i := range cells {
-			if i < len(r) {
-				cells[i] = r[i]
-			}
-		}
-		return "| " + strings.Join(cells, " | ") + " |"
-	}
+	row := func(cells []string) string { return "| " + strings.Join(cells, " | ") + " |" }
+	header := make([]string, width)
+	copy(header, rows[0])
 	sep := make([]string, width)
 	for i := range sep {
 		sep[i] = "---"
 	}
-	out := []string{line(rows[0]), "| " + strings.Join(sep, " | ") + " |"}
+	out := []string{row(header), row(sep)}
 	for _, r := range rows[1:] {
-		out = append(out, line(r))
+		out = append(out, row(r))
 	}
 	return strings.Join(out, "\n")
 }
@@ -460,6 +623,15 @@ func (m *mdRenderer) inline(n *html.Node, sb *strings.Builder) {
 		return
 	}
 	switch n.DataAtom {
+	case atom.A, atom.Code, atom.Kbd, atom.Samp, atom.Tt, atom.Strong, atom.B, atom.Em, atom.I:
+		if m.depth >= maxInlineNesting {
+			// each marked-up level copies its content once more: deeper
+			// levels contribute their text only
+			m.inlineChildren(n, sb)
+			return
+		}
+	}
+	switch n.DataAtom {
 	case atom.Br:
 		sb.WriteString(brMark)
 	case atom.Img:
@@ -493,7 +665,9 @@ func (m *mdRenderer) inline(n *html.Node, sb *strings.Builder) {
 
 func (m *mdRenderer) inlineText(n *html.Node) string {
 	var sb strings.Builder
+	m.depth++
 	m.inlineChildren(n, &sb)
+	m.depth--
 	return sb.String()
 }
 

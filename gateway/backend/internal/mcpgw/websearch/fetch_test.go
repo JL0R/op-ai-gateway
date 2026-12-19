@@ -429,3 +429,37 @@ func TestWebFetchListedAndDescribed(t *testing.T) {
 		t.Errorf("schema is not valid JSON")
 	}
 }
+
+// HTML conversions are bounded process-wide: a call waits for a free slot and
+// gives up with its context, plain text needs no slot.
+func TestWebFetchConversionSlots(t *testing.T) {
+	s, _ := loopbackFetch(t)
+	srv := fetchServer(t, nil)
+	page := serve(t, "text/html", "<p>converted</p>")
+	plain := serve(t, "text/plain", "plain words")
+	for range cap(convertSlots) {
+		convertSlots <- struct{}{}
+	}
+	release := func() {
+		for len(convertSlots) > 0 {
+			<-convertSlots
+		}
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	res := callFetchCtx(t, ctx, s, srv, fetchArgs(page.URL))
+	if res.ErrorCode != "fetch_failed" || !strings.Contains(resText(res), "timeout") {
+		t.Fatalf("a conversion with every slot taken = %q (%s), want a timeout", resText(res), res.ErrorCode)
+	}
+	if res := callFetch(t, s, srv, fetchArgs(plain.URL)); res.IsError || !strings.Contains(resText(res), "plain words") {
+		t.Errorf("plain text waited for a conversion slot: %q", resText(res))
+	}
+	release()
+	if res := callFetch(t, s, srv, fetchArgs(page.URL)); res.IsError || !strings.Contains(resText(res), "converted") {
+		t.Errorf("a conversion after the slots were freed = %q", resText(res))
+	}
+	if len(convertSlots) != 0 {
+		t.Errorf("a finished conversion kept its slot")
+	}
+}

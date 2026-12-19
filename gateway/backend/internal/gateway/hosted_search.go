@@ -113,6 +113,10 @@ type hostedOutcome struct {
 	Hits       []websearch.Hit
 	Text       string
 	IsError    bool
+	// ErrorCode is the instance's tool error code of a failed call
+	// (upstream_error when the call could not be made, search_limit_reached
+	// for a call past the cap).
+	ErrorCode string
 }
 
 // hostedRequest is one client request's hosted web search: the hosted tool the
@@ -399,16 +403,19 @@ func (h *hostedSearch) execute(ctx context.Context, s *Server, p mcpgw.Principal
 		tool = "web_fetch"
 	}
 	if s.mcp == nil {
-		out.Text, out.IsError = "upstream_error", true
+		out.Text, out.IsError, out.ErrorCode = "upstream_error", true, "upstream_error"
 		return out, errors.New("hosted web search: no MCP gateway")
 	}
 	res, err := s.mcp.CallServerTool(mcpconf.WithExtraFilters(ctx, h.extra...), p, hostedEndpoint(h.flavor), h.server.ID, tool, json.RawMessage(strings.TrimSpace(call.Arguments)))
 	if err != nil {
-		out.Text, out.IsError = "upstream_error", true
+		out.Text, out.IsError, out.ErrorCode = "upstream_error", true, "upstream_error"
 		return out, err
 	}
 	out.Hits, _ = res.Structured.([]websearch.Hit)
 	out.IsError = res.IsError
+	if res.IsError {
+		out.ErrorCode = res.ErrorCode
+	}
 	texts := make([]string, 0, len(res.Content))
 	for _, c := range res.Content {
 		if c.Type == "text" && c.Text != "" {
@@ -430,6 +437,9 @@ type hostedSink interface {
 	// searchStarted and searchDone frame one executed call.
 	searchStarted(out hostedOutcome)
 	searchDone(out hostedOutcome)
+	// searchRefused shows a call past the cap, which does not run (Messages:
+	// a max_uses_exceeded result, as the vendor answers; Responses: nothing).
+	searchRefused(out hostedOutcome)
 	// answerText adds text to the final answer the loop ends with (the limit
 	// answer of a round that produced none).
 	answerText(text string)
@@ -468,6 +478,10 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 					resp.Text = hostedLimitAnswer
 					sink.answerText(hostedLimitAnswer)
 				}
+				if len(client) == 0 && resp.FinishReason == "tool_calls" {
+					// no tool call is left for the client: not tool_use
+					resp.FinishReason = "stop"
+				}
 			}
 			resp.ToolCalls = client
 			return resp, nil
@@ -481,6 +495,9 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 			}
 			if h.used >= h.maxSearches {
 				results = append(results, hostedToolResult(c.ID, hostedLimitReachedCode))
+				refused := hostedCallTarget(c)
+				refused.Text, refused.IsError, refused.ErrorCode = hostedLimitReachedCode, true, hostedLimitReachedCode
+				sink.searchRefused(refused)
 				continue
 			}
 			sink.searchStarted(hostedCallTarget(c))

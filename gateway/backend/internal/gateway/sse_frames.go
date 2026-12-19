@@ -23,21 +23,29 @@ type sseFrame struct {
 
 // sseParser splits a byte stream into server-sent events (a blank line ends
 // one; CRLF line ends are accepted; comment lines and events without data are
-// skipped).
-type sseParser struct{ buf []byte }
+// skipped). scanned is how much of buf is known to hold no event end, so a
+// frame that grows over many chunks is scanned once, not once per chunk.
+type sseParser struct {
+	buf     []byte
+	scanned int
+}
 
 func (p *sseParser) push(chunk []byte) ([]sseFrame, error) {
 	p.buf = append(p.buf, chunk...)
 	var out []sseFrame
 	for {
-		i, n := sseFrameEnd(p.buf)
+		// an event end ("\r\n\r\n" at most) may straddle the scanned edge
+		from := max(0, p.scanned-3)
+		i, n := sseFrameEnd(p.buf[from:])
 		if i < 0 {
+			p.scanned = len(p.buf)
 			break
 		}
+		i += from
 		if f, ok := parseSSEFrame(p.buf[:i]); ok {
 			out = append(out, f)
 		}
-		p.buf = p.buf[i+n:]
+		p.buf, p.scanned = p.buf[i+n:], 0
 	}
 	if len(p.buf) > hostedFrameMaxBytes {
 		return out, errors.New("hosted web search: an upstream event exceeds the frame limit")
@@ -52,7 +60,7 @@ func (p *sseParser) push(chunk []byte) ([]sseFrame, error) {
 // closing blank line).
 func (p *sseParser) flush() []sseFrame {
 	rest := p.buf
-	p.buf = nil
+	p.buf, p.scanned = nil, 0
 	if f, ok := parseSSEFrame(rest); ok {
 		return []sseFrame{f}
 	}

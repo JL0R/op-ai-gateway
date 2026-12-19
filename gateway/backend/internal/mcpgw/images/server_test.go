@@ -206,6 +206,12 @@ func TestToolsBuildTheModelEnumPerCaller(t *testing.T) {
 		}
 		return sch.Properties.Model.Enum
 	}
+	for _, tool := range tools {
+		// the arguments are decoded leniently: unknown fields are ignored
+		if bytes.Contains(tool.InputSchema, []byte("additionalProperties")) {
+			t.Errorf("%s schema claims additionalProperties: %s", tool.Name, tool.InputSchema)
+		}
+	}
 	if got := enum(tools[0]); !slices.Equal(got, []string{"flux", "sdxl"}) {
 		t.Fatalf("generate enum = %v, want the usable models of the instance list (\"other\" is not usable)", got)
 	}

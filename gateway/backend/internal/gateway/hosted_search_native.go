@@ -539,6 +539,7 @@ type hostedNativeFlavor interface {
 	frame(f sseFrame) error
 	searchStarted(out hostedOutcome)
 	searchDone(out hostedOutcome)
+	searchRefused(out hostedOutcome)
 	answerText(text string)
 	// finish writes the one terminal event (or the assembled body) of a loop
 	// that ended with final.
@@ -888,4 +889,5 @@ type hostedNativeSink struct{ run *hostedNativeRun }
 func (k hostedNativeSink) roundEnd(provider.Response)      { k.run.hold() }
 func (k hostedNativeSink) searchStarted(out hostedOutcome) { k.run.f.searchStarted(out) }
 func (k hostedNativeSink) searchDone(out hostedOutcome)    { k.run.f.searchDone(out) }
+func (k hostedNativeSink) searchRefused(out hostedOutcome) { k.run.f.searchRefused(out) }
 func (k hostedNativeSink) answerText(text string)          { k.run.f.answerText(text) }
