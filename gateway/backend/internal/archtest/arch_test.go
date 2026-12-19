@@ -23,6 +23,11 @@
 package archtest
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -412,6 +417,37 @@ func TestForbiddenEdges(t *testing.T) {
 				if e == "internal/safefetch/safefetchtest" {
 					t.Errorf("forbidden import %s -> %s: safefetchtest is test-only", pkg, e)
 				}
+			}
+		}
+	})
+
+	t.Run("nothing outside safefetchtest calls safefetch.RelaxToLoopback", func(t *testing.T) {
+		// RelaxToLoopback is exported so safefetchtest can reach it; a production
+		// reference would relax the public-address rule in a shipped binary.
+		root := filepath.Join("..", "..")
+		for _, top := range []string{"cmd", "internal"} {
+			err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+					return err
+				}
+				dir := filepath.ToSlash(filepath.Dir(path))
+				if strings.HasSuffix(dir, "internal/safefetch") || strings.HasSuffix(dir, "internal/safefetch/safefetchtest") {
+					return nil
+				}
+				f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+				if err != nil {
+					return err
+				}
+				ast.Inspect(f, func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "RelaxToLoopback" {
+						t.Errorf("forbidden reference in %s: only safefetchtest may call safefetch.RelaxToLoopback", path)
+					}
+					return true
+				})
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
 		}
 	})
