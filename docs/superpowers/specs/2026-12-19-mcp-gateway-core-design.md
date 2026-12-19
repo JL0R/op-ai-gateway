@@ -57,11 +57,9 @@ build on it without changing it.
 - Publishing the server list in MCP Registry or Server Card format. No harness consumes these
   today (see §4.6).
 - Cost prices for web-search provider calls, and budgets per MCP server.
-- Executing the Responses API's hosted `web_search` tool in the gateway for local models.
-  Codex sends that tool type, and today the gateway drops it for local targets
-  (`internal/compat/openai.go`). Step 1 gives local models web search through MCP instead,
-  because MCP tools reach the model as ordinary function tools. Emulating the hosted tool on top
-  of the built-in web search is a possible later issue.
+- Executing the clients' own hosted web-search tools for local models (Codex's Responses
+  `web_search`, Claude Code's Anthropic `web_search_20250305`). That is **step 1b** (§15), its own
+  PR right after step 1, built on step 1's web-search instances.
 
 **Anti-goals: the design treats these as failures**
 - A token that has never been given MCP access suddenly offering tools (§3.3, default `none`).
@@ -545,6 +543,8 @@ verification.
 ## 12. The later steps (for orientation, not designed here)
 
 1. **This document.**
+   - **1b. Hosted web search for local models** (§15): Codex and Claude Code get the web search
+     they already ask for, executed by the gateway, switchable per token.
 2. **MCP servers in containers:**
    - `kind = container`, backed by #506's container definitions with a workload type `mcp`;
    - the stdio adapter;
@@ -593,3 +593,107 @@ verification.
 - Exact JSON schemas of the tool inputs, keeping the names, ranges and enums above.
 - Portal layout details within the existing admin and token page patterns.
 - Error code names not fixed above follow the repo's `area.reason` convention.
+
+## 15. Step 1b: hosted web search for local models
+
+Its own PR after step 1, designed here because it reuses step 1's web-search instances. Operator
+decisions: the gateway executes the clients' built-in web search for local models; it is
+switched on per token; it covers **both** Codex (Responses API) and Claude Code (Anthropic
+Messages API).
+
+### 15.1 The problem today
+
+Both harnesses ask the provider to search:
+
+- **Codex** sends a hosted tool `{"type":"web_search", …}` in `/v1/responses`. For local targets
+  the gateway drops every non-function tool (`internal/compat/openai.go`), so the model has no
+  search.
+- **Claude Code's** WebSearch tool sends a server tool `{"type":"web_search_20250305",
+  "name":"web_search", …}` to `/v1/messages`. The Anthropic compat path forwards it as a plain
+  function tool without a schema (`internal/compat/anthropic.go`), so a local model that calls it
+  produces a `tool_use` the client does not own. This is broken today.
+
+With OpenAI or Anthropic as the target, the vendor searches. That stays unchanged: the emulation
+applies **only** when the resolved target is not the vendor that natively serves the tool.
+
+### 15.2 The token setting
+
+- A new token field `hosted_web_search_server_id`: empty (**default**, off), or the id of a
+  `builtin_web_search` instance granted to the token's principal. Saving an ungranted instance
+  is `400 token.mcp_server_not_granted`.
+- It is independent of `mcp_access`.
+- If the grant later lapses, or the instance is disabled or deleted, the setting behaves as off.
+  The request then behaves exactly as today (tool dropped), and a structured log line is written.
+  The portal marks the setting.
+- Shown in the token dialog as "Web search for local models", with the instance picker.
+
+### 15.3 The loop
+
+1. Before the first upstream call, the gateway replaces the hosted tool with function tools the
+   local model understands:
+   - `web_search(query)`;
+   - for Codex also `open_page(url)`, mapped to the instance's `web_fetch`, matching the Responses
+     tool's `open_page` action;
+   - Claude Code's server tool gets only `web_search`, because Claude Code has its own WebFetch.
+   Tool names that collide with a client function tool keep the client's tool and log
+   `hosted_web_search.name_collision`.
+2. The upstream response is inspected per round.
+   - If the model calls only injected tools: the gateway executes them through the instance
+     (same provider, filter, public-address rule, rate limit and call record as step 1; call
+     record endpoint `hosted_responses` or `hosted_messages`). It appends the call and its
+     result to the conversation, then asks the model again.
+   - If the response contains client tool calls too: the injected calls are executed first, then
+     the response goes to the client with the client calls intact.
+   - A response with no injected call ends the loop.
+3. At most **5 searches** per client request (designer's call). Anthropic's `max_uses` in the
+   tool definition lowers it, never raises it. When the limit is reached the injected tools are
+   removed for the remaining rounds, so the model must answer.
+4. **Client domain lists narrow, never widen.** The request's own allowed or blocked domains
+   (Anthropic `allowed_domains`/`blocked_domains`, OpenAI `filters`) are applied **in addition**
+   to the instance's filter.
+5. **Usage:** every upstream round is an ordinary upstream call. Its tokens count on the one
+   client request (one usage row, tokens summed), so budgets and limits see the real cost. Energy
+   likewise.
+6. The 30 s write deadline does not apply to streaming responses today; the loop keeps the
+   stream alive by emitting the progress events below while it searches.
+
+### 15.4 What the client sees
+
+- **Codex (Responses SSE):** each search becomes a `web_search_call` output item:
+  - `response.output_item.added` with `status: "in_progress"`, then `…searching`,
+    `…completed`, then `response.output_item.done`, carrying `action: {type: "search",
+    query}` (or `open_page` with the URL);
+  - results are not sent to the client, as with OpenAI;
+  - the final text streams as usual, with `url_citation` annotations for URLs the model cites
+    from the results, where they can be matched.
+  - Non-streaming responses contain the same items in `output`.
+- **Claude Code (Messages SSE):** each search becomes a `server_tool_use` block (`id`
+  `srvtoolu_…`, `name: "web_search"`, `input: {query}`) followed by a `web_search_tool_result`
+  block:
+  - the block holds `web_search_result` entries (`url`, `title`, `page_age` when known, and
+    `encrypted_content`);
+  - `encrypted_content` is a gateway-sealed blob of the result snippets (chat blob sealing),
+    bound to the principal;
+  - `usage.server_tool_use.web_search_requests` reports the count.
+
+### 15.5 Earlier searches in the history
+
+- **Claude Code** sends earlier `server_tool_use` and `web_search_tool_result` blocks back. The
+  gateway unseals `encrypted_content` (same principal only; otherwise the block is treated as
+  empty) and gives the local model the old results as a function call and its result. The model
+  keeps its context across turns.
+- **Codex** sends earlier `web_search_call` items without results. They become a short note for
+  the local model ("searched for: <query>"); the old results are not re-run. This replaces the
+  current drop of these items for local targets (#466).
+
+### 15.6 Quality gates (in addition to §10)
+
+- Verify against real clients with the repo's stub pattern:
+  - Codex with a local model: a search appears as "Searched …" in the TUI, and the answer uses
+    the results;
+  - Claude Code's WebSearch tool with a local model returns results;
+  - both with the setting off behave exactly as before.
+- Unit tests:
+  - round limit, client-call mixing, narrowing of client domain lists, sealed-result ownership,
+    vendor targets untouched, usage summation.
+
