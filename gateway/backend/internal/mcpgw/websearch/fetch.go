@@ -57,6 +57,14 @@ type FetchOptions struct {
 
 var errBlockedByFilter = errors.New(codeBlockedByFilter)
 
+// maxConcurrentConversions bounds the HTML conversions running at once in the
+// process: one holds the parsed tree of up to maxConvertHTMLBytes of HTML,
+// some hundred MB at worst, and the rate limit counts calls per minute, not
+// calls at once.
+const maxConcurrentConversions = 2
+
+var convertSlots = make(chan struct{}, maxConcurrentConversions)
+
 const webFetchSchema = `{
   "type": "object",
   "properties": {
@@ -198,7 +206,13 @@ func (s *Server) fetch(ctx context.Context, set mcpconf.WebSearchSettings, targe
 	}
 	switch kind {
 	case docHTML:
+		select {
+		case convertSlots <- struct{}{}:
+		case <-ctx.Done():
+			return "", "", "", fetchErrorOf(ctx.Err())
+		}
 		title, text, err = HTMLToMarkdown(bytes.NewReader(data), ct, final)
+		<-convertSlots
 		if err != nil {
 			return "", "", "", failed("could not convert the page")
 		}

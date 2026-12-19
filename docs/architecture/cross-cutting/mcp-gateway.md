@@ -340,6 +340,8 @@ Fetches one page and returns its main content as text.
   only; links, code and emphasis are marked up to 16 levels deep, deeper ones keep their text. A page
   on which the parser would clone more than about a million reopened formatting elements (a closed
   paragraph around hundreds of open `<b>`, repeated) is converted to its tag-stripped text instead.
+  At most 2 conversions run at once in the process; a call waits for a slot within its own
+  timeout.
 - **Paging** counts characters (runes) of the converted text. When more follows, the result ends
   with `[content truncated: call web_fetch again with start_index=N to continue]`. A `start_index`
   beyond the end returns an empty page with the line `[no content at start_index=N; the text has M
