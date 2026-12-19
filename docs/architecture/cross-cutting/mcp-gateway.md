@@ -1217,8 +1217,8 @@ random id, and the browser is sent (`302`) to the portal's consent route
 enrolled) in place on any route while there is no session and stays on the route afterwards, so this
 one redirect is the login with return.
 
-The consent page (`OAuthConsent` in the portal frontend) refuses to be framed: the nginx location
-`= /portal/oauth/consent` (the shared `locations.conf` and the k8s ConfigMap) sends
+The consent page (`OAuthConsent` in the portal frontend) refuses to be framed: the shipped nginx sends (the Vite dev server does not), from its location
+`= /portal/oauth/consent` (the shared `locations.conf` and the k8s ConfigMap),
 `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, and serves
 `index.html` itself because a `try_files` URI fallback would redirect internally into `/portal/`
 and lose the headers. The SPA is served by nginx, never by the gateway process, and an edge proxy

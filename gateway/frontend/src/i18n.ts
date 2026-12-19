@@ -6355,7 +6355,9 @@ const de = {
     'Die Verbindung übernimmt live die Rechte und Limits dieses Tokens. Wird das Token gelöscht, deaktiviert oder läuft es ab, endet die Verbindung.',
   oauthConsentNoToken:
     'Du hast kein passendes Token. Es muss aktiv sein, den Scope gateway:use und MCP-Zugriff haben.',
-  oauthConsentCreateToken: 'Token anlegen',
+  oauthConsentCreateToken: 'Token auf der Seite „API-Tokens“ anlegen',
+  oauthConsentClientHint:
+    'Der Name der Anwendung stammt von der Anwendung selbst und ist nicht geprüft. Zulassen solltest du nur, was du selbst gestartet hast.',
   oauthConsentReload: 'Neu laden',
   oauthConsentAllow: 'Zulassen',
   oauthConsentDeny: 'Ablehnen',
@@ -12317,7 +12319,9 @@ const en: PortalMessages = {
     'The connection takes this token rights and limits live. If the token is deleted, disabled or expires, the connection ends.',
   oauthConsentNoToken:
     'You have no suitable token. It must be active, have the gateway:use scope and MCP access.',
-  oauthConsentCreateToken: 'Create a token',
+  oauthConsentCreateToken: 'Create a token on the "API tokens" page',
+  oauthConsentClientHint:
+    'The application name is supplied by the application itself and is not verified. Allow only what you started yourself.',
   oauthConsentReload: 'Reload',
   oauthConsentAllow: 'Allow',
   oauthConsentDeny: 'Deny',

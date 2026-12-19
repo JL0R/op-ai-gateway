@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { useRef } from 'react';
 import { Box, Typography } from '@mui/material';
 import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
@@ -17,7 +18,11 @@ export function TokenOAuthConnections({
   tokenId: string;
   load: PortalApi['tokenOAuthGrants'];
 }>) {
-  const grants = useLatestFetch(() => load(tokenId), [load, tokenId]);
+  // The loader is read through a ref: a parent that re-creates it (a bound method)
+  // on every render must not refetch; only another token does.
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const grants = useLatestFetch(() => loadRef.current(tokenId), [tokenId]);
   const list = grants.data ?? [];
   return (
     <Box sx={{ display: 'grid', gap: 1 }} data-testid="token-oauth-connections">

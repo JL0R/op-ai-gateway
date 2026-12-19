@@ -120,6 +120,9 @@ export function OAuthConsent({
             </Typography>
           </Typography>
         </Box>
+        <Typography variant="caption" color="text.secondary">
+          {t.oauthConsentClientHint}
+        </Typography>
         {candidates.length === 0 ? (
           <Alert
             severity="warning"
@@ -135,24 +138,22 @@ export function OAuthConsent({
             </Link>
           </Alert>
         ) : (
-          <>
-            <SelectField
-              id="oauth-parent-token"
-              label={t.oauthConsentParentLabel}
-              value={parentId}
-              onChange={(e) => setChosen(e.target.value)}
-              helperText={t.oauthConsentParentNote}
-            >
-              <option value="" disabled>
-                —
+          <SelectField
+            id="oauth-parent-token"
+            label={t.oauthConsentParentLabel}
+            value={parentId}
+            onChange={(e) => setChosen(e.target.value)}
+            helperText={t.oauthConsentParentNote}
+          >
+            <option value="" disabled>
+              —
+            </option>
+            {candidates.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.project_name ? `${c.name} (${c.project_name})` : c.name}
               </option>
-              {candidates.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.project_name ? `${c.name} (${c.project_name})` : c.name}
-                </option>
-              ))}
-            </SelectField>
-          </>
+            ))}
+          </SelectField>
         )}
         {error && (
           <Alert severity="error" role="alert">

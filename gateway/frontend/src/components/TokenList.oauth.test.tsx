@@ -33,6 +33,7 @@ describe.each(['de', 'en'] as const)('TokenList OAuth connections [%s]', (locale
   const t = messages[locale];
 
   function setup(grants: OAuthGrant[]) {
+    const tokens = [token];
     const api = {
       createToken: vi.fn(),
       updateToken: vi.fn(),
@@ -47,20 +48,21 @@ describe.each(['de', 'en'] as const)('TokenList OAuth connections [%s]', (locale
       tokenMcpCalls: vi.fn(async () => []),
       tokenOAuthGrants: vi.fn(async () => grants),
     };
-    render(
+    const ui = () => (
       <ToastProvider>
         <TokenList
           t={t}
           api={api as never}
-          tokens={[token]}
+          tokens={tokens}
           setTokens={vi.fn()}
           role="user"
           models={[]}
           mcpEnabled
         />
-      </ToastProvider>,
+      </ToastProvider>
     );
-    return api;
+    const view = render(ui());
+    return { ...api, api, rerender: () => view.rerender(ui()) };
   }
 
   it('lists the connections inheriting from the token in its detail', async () => {
@@ -86,5 +88,14 @@ describe.each(['de', 'en'] as const)('TokenList OAuth connections [%s]', (locale
     setup([]);
     fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
     expect(await screen.findByText(t.oauthTokenConnectionsEmpty)).toBeInTheDocument();
+  });
+
+  it('does not refetch the connections when the parent re-renders', async () => {
+    const h = setup([]);
+    fireEvent.click(screen.getByRole('button', { name: t.tokenActionEdit }));
+    expect(await screen.findByText(t.oauthTokenConnectionsEmpty)).toBeInTheDocument();
+    h.rerender();
+    h.rerender();
+    expect(h.tokenOAuthGrants).toHaveBeenCalledTimes(1);
   });
 });
