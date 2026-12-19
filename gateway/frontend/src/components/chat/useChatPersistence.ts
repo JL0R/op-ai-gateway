@@ -28,6 +28,7 @@ import {
   pruneEmptyAssistantTail,
   reasoningSetting,
   SAVE_DEBOUNCE_MS,
+  toolSettings,
   toStoredMessage,
   transcriptionSetting,
   voiceChatSetting,
@@ -93,6 +94,10 @@ export function useChatPersistence(
     serverOverrideRef: RefObject<string>;
     serverOverrideForceUnreachableRef: RefObject<boolean>;
     reasoningEffortRef: RefObject<string>;
+    // The chat's tool servers (already narrowed to the listed ones) and its always-allow: both
+    // are written back on every save, because the PUT full-replaces the document.
+    mcpServerIdsRef: RefObject<string[]>;
+    toolsAlwaysAllowRef: RefObject<boolean>;
     // The active thread's pinned kind ("" text | "image" | "speech" | "transcription"). Read
     // here because buildDoc has to write it back: the backend's PUT full-replaces the
     // opaque content blob with NO merge, so any setting missing from buildDoc
@@ -126,6 +131,8 @@ export function useChatPersistence(
     serverOverride: string;
     serverOverrideForceUnreachable: boolean;
     reasoningEffort: string;
+    mcpServerIds: string[];
+    toolsAlwaysAllow: boolean;
     // A NEW PERSISTED SETTING NEEDS THREE LOCKSTEP EDITS IN THIS FILE: this
     // type, the destructure below, and the debounced effect's EXPLICIT dep
     // array (it sits under an eslint-disable for exhaustive-deps, so a missed
@@ -153,6 +160,8 @@ export function useChatPersistence(
     serverOverrideRef,
     serverOverrideForceUnreachableRef,
     reasoningEffortRef,
+    mcpServerIdsRef,
+    toolsAlwaysAllowRef,
     chatKindRef,
     activeTitleRef,
     apiRef,
@@ -174,9 +183,12 @@ export function useChatPersistence(
     serverOverride,
     serverOverrideForceUnreachable,
     reasoningEffort,
+    mcpServerIds,
+    toolsAlwaysAllow,
     kind,
   } = state;
 
+  const mcpServerIdsKey = mcpServerIds.join('\n');
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRef = useRef(false);
   // Set true when the caller loads a chat's content into state so the save
@@ -219,6 +231,9 @@ export function useChatPersistence(
         // The Voice Chat model picks, likewise present only for a text thread that has made one
         // (keyed off the kind by voiceChatSetting): a pick this omits is erased by the next PUT.
         ...voiceChatSetting(chatKindRef.current, voiceSettingsRef.current),
+        // The tool servers and always-allow, present only when set (see toolSettings): a value
+        // this omits is erased by the next PUT.
+        ...toolSettings(mcpServerIdsRef.current, toolsAlwaysAllowRef.current),
       },
       messages: pruneEmptyAssistantTail(messagesRef.current).map(toStoredMessage),
     }),
@@ -235,6 +250,8 @@ export function useChatPersistence(
       serverOverrideRef,
       serverOverrideForceUnreachableRef,
       reasoningEffortRef,
+      mcpServerIdsRef,
+      toolsAlwaysAllowRef,
       chatKindRef,
       messagesRef,
     ],
@@ -310,6 +327,10 @@ export function useChatPersistence(
     serverOverride,
     serverOverrideForceUnreachable,
     reasoningEffort,
+    // By content: the narrowed list is a new array on every recompute, which must not count as
+    // an edit.
+    mcpServerIdsKey,
+    toolsAlwaysAllow,
     kind,
     activeChatId,
     flushSave,

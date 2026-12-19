@@ -30,6 +30,8 @@ import { AnswerBody } from './AnswerBody';
 import { SpokenAnswer, SpokenBlock, audioPairsBySection } from './SpokenAnswer';
 import { DiarizedTranscript, diarizedTranscriptText } from './DiarizedTranscript';
 import { TranscriptionPendingTurn } from './TranscriptionPendingTurn';
+import { ToolCallBlocks } from './ToolCallBlocks';
+import type { ChatToolCall, ChatUiMessage } from './chat/ChatStore';
 
 function contentText(content: ChatContent): string {
   if (typeof content === 'string') return content;
@@ -120,6 +122,10 @@ function ChatMessageComponent({
   onRefine,
   onDeleteAudio,
   onResynthSection,
+  toolCalls,
+  toolResults,
+  pendingApproval,
+  onApprove,
   canRun = true,
 }: Readonly<{
   t: Translation;
@@ -210,6 +216,17 @@ function ChatMessageComponent({
   // model resolves for the thread. Only the section blocks use it: the summary block and an
   // answer with no sections keep the whole-answer regenerate alone.
   onResynthSection?: (sectionText: string) => Promise<Blob>;
+  // The tool calls this assistant turn made (a round of a tool run), the tool messages that answer
+  // them, the call ids still waiting for the user's approval (passed only while the turn is the
+  // chat's open question) and the answer to them. The calls render as collapsible blocks; a round
+  // with no text of its own renders its blocks and no empty answer.
+  toolCalls?: ChatToolCall[];
+  toolResults?: ChatUiMessage[];
+  pendingApproval?: string[];
+  onApprove?: (
+    decisions: { call_id: string; allow: boolean }[],
+    alwaysAllow: boolean,
+  ) => Promise<void> | void;
   // Whether a new run may be started. False while the model is unavailable —
   // the Edit/Regenerate controls (which each start a run) are disabled to match
   // the blocked Send. Defaults true so callers that don't gate stay unchanged.
@@ -356,7 +373,10 @@ function ChatMessageComponent({
 
     // A row is still waiting for its first text while it streams with none -- unless the answer is
     // there already as a speaker transcript, which has no text to wait for.
-    const awaitingText = streaming && text.length === 0 && !speakerTranscript;
+    const hasToolCalls = (toolCalls?.length ?? 0) > 0;
+    // A round whose answer is its tool calls: no empty answer body, no copy of nothing.
+    const toolOnly = hasToolCalls && text.trim() === '' && images.length === 0;
+    const awaitingText = streaming && text.length === 0 && !speakerTranscript && !hasToolCalls;
     // What Copy hands over: the answer's text -- or, for a diarized turn, which has none, the
     // transcript with its speakers named, as the view shows it.
     const copyText = speakerTranscript ? diarizedTranscriptText(t, speakerTranscript) : text;
@@ -450,7 +470,7 @@ function ChatMessageComponent({
               {hasSummaryBlock && (
                 <SpokenBlock t={t} open={body.trim() === ''} text={summaryText} audio={audioNode} />
               )}
-              <AnswerBody text={body} raw={showRaw} streaming={streaming} />
+              {!toolOnly && <AnswerBody text={body} raw={showRaw} streaming={streaming} />}
             </>
           ))}
         {images.length > 0 && (
@@ -460,6 +480,16 @@ function ChatMessageComponent({
             prompt={promptText}
             turnId={turnId ?? ''}
             onRefine={onRefine}
+          />
+        )}
+        {hasToolCalls && (
+          <ToolCallBlocks
+            t={t}
+            calls={toolCalls ?? []}
+            results={toolResults ?? []}
+            pendingApproval={pendingApproval}
+            running={streaming === true}
+            onApprove={onApprove}
           />
         )}
         {audioBelow && audioNode}
@@ -497,24 +527,28 @@ function ChatMessageComponent({
               </span>
             </Tooltip>
           )}
-          <Tooltip title={t.chatCopy}>
-            <IconButton
-              size="small"
-              aria-label={t.chatCopy}
-              onClick={() => void navigator.clipboard?.writeText(copyText).catch(() => {})}
-            >
-              <ContentCopyIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
-          <Tooltip title={showRaw ? t.chatViewRendered : t.chatViewRaw}>
-            <IconButton
-              size="small"
-              aria-label={showRaw ? t.chatViewRendered : t.chatViewRaw}
-              onClick={() => setShowRaw((v) => !v)}
-            >
-              <CodeIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
+          {!toolOnly && (
+            <Tooltip title={t.chatCopy}>
+              <IconButton
+                size="small"
+                aria-label={t.chatCopy}
+                onClick={() => void navigator.clipboard?.writeText(copyText).catch(() => {})}
+              >
+                <ContentCopyIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          )}
+          {!toolOnly && (
+            <Tooltip title={showRaw ? t.chatViewRendered : t.chatViewRaw}>
+              <IconButton
+                size="small"
+                aria-label={showRaw ? t.chatViewRendered : t.chatViewRaw}
+                onClick={() => setShowRaw((v) => !v)}
+              >
+                <CodeIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          )}
           {canDeleteAudio &&
             (confirmingDelete ? (
               // The confirm of the audio's delete: inline, in the place of the trash icon (not a

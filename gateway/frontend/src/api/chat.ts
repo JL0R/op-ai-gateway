@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { type Fetcher, request } from './transport';
+import type { McpServerRef } from './mcpServers';
 
 // Persistent chat playground documents. `content` is opaque to the backend
 // (stored encrypted); the frontend owns its shape (ChatContentDoc below). A
@@ -11,6 +12,9 @@ export type ChatSummary = {
   title: string;
   created_at: string;
   updated_at: string;
+  // True while the chat's last answer waits for the user to approve tool calls (the chat
+  // list's badge). Omitted by a client-side summary built from a save or create response.
+  pending_approval?: boolean;
 };
 
 export type Chat = ChatSummary & { content: unknown };
@@ -220,6 +224,14 @@ export type ChatSettings = {
   // concrete VoiceChatSettings (chatDoc.ts) and both writers go through voiceChatSetting() so
   // neither can reintroduce the key for another kind.
   voice_chat?: ChatVoiceChatSettings;
+  // The MCP servers whose tools the chat offers the model (the toolbar's picker). Omitted
+  // when none are chosen, so a chat without tools stays byte-identical. The backend narrows
+  // the ids to what the caller may use on every round.
+  mcp_server_ids?: string[];
+  // The chat's "always allow": every tool call runs without asking. SERVER-OWNED: the run
+  // body omits it unless the user toggled it (the stored value is kept), and the approval
+  // answer's always_allow_chat sets it too. Stored only when on.
+  tools_always_allow?: boolean;
 };
 
 // The full opaque content document the frontend stores per chat. Messages are
@@ -233,7 +245,10 @@ export type ChatContentDoc = {
 // Background chat runs: a run streams a single assistant turn server-side
 // (surviving client disconnects) and is subscribed to via SSE elsewhere (the
 // ChatStore); this transport layer only starts/cancels/lists runs.
-export type ChatRunStatus = 'running' | 'completed' | 'error' | 'canceled' | 'interrupted';
+// 'awaiting_approval' is the terminal status of a run that stopped at tool calls the user has to
+// approve; the answer to them (postApprovals) starts a continuation run.
+export type ChatRunStatus =
+  'running' | 'completed' | 'error' | 'canceled' | 'interrupted' | 'awaiting_approval';
 export type ActiveChatRun = {
   chat_id: string;
   run_id: string;
@@ -287,7 +302,18 @@ export type StartChatRunBody = {
     // form fields of /v1/audio/transcriptions (buildTranscriptionBody) and clears them
     // for a non-transcription kind.
     transcription?: ChatTranscriptionSettings;
+    // Mirrors ChatSettings.mcp_server_ids / tools_always_allow (see there).
+    mcp_server_ids?: string[];
+    tools_always_allow?: boolean;
   };
+};
+
+// The user's answer to the tool calls a chat waits for (POST /chats/{id}/approvals). A waiting
+// call left out of `decisions` counts as denied. always_allow_chat turns the chat's "always
+// allow" on; it is omitted otherwise.
+export type ChatApprovalBody = {
+  decisions: { call_id: string; allow: boolean }[];
+  always_allow_chat?: boolean;
 };
 export type StartChatRunResponse = {
   run_id: string;
@@ -386,6 +412,22 @@ export function chatApi(fetcher: Fetcher) {
         `/api/portal/chats/${encodeURIComponent(chatId)}/runs/${encodeURIComponent(runId)}/cancel`,
         { method: 'POST' },
       ),
+    // Answers the tool calls the chat's last answer waits for. 201 {run_id}: a continuation run
+    // to subscribe to. 409 chat.no_pending_approval when nothing waits, 409 portal.chat_run_active
+    // while a run holds the chat, 429 at the run limit.
+    postApprovals: (chatId: string, body: ChatApprovalBody) =>
+      request<{ run_id: string }>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/approvals`,
+        { method: 'POST', body },
+      ),
+    // The MCP servers the chat may offer tools from (the picker's list): the run-as token's
+    // effective set when the chat has one, else the caller's full grant.
+    chatMcpServers: (chatId: string) =>
+      request<{ data: McpServerRef[] }>(
+        fetcher,
+        `/api/portal/chats/${encodeURIComponent(chatId)}/mcp-servers`,
+      ).then((r) => r.data),
     activeChatRuns: () =>
       request<{ data: ActiveChatRun[] }>(fetcher, '/api/portal/chats/runs/active'),
   };

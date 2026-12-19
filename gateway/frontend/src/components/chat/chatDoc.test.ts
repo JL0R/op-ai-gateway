@@ -46,6 +46,8 @@ import {
   maskPart,
   metricsOf,
   normalizeDoc,
+  toolSettings,
+  historyBeforeAnswer,
   optionsOr,
   parseAudioPassthrough,
   parseTranscriptionPassthrough,
@@ -2280,5 +2282,32 @@ describe('tool calling in the document', () => {
       'assistant',
     ]);
     expect(messages.map(toStoredMessage)).toEqual(doc.messages);
+  });
+});
+
+describe('tool settings and answer chains', () => {
+  it('writes the tool settings only when set and round-trips them through normalizeDoc', () => {
+    expect(toolSettings([], false)).toEqual({});
+    expect(toolSettings(['a'], true)).toEqual({ mcp_server_ids: ['a'], tools_always_allow: true });
+    const doc = normalizeDoc({
+      settings: { mcp_server_ids: ['a', 3], tools_always_allow: true },
+      messages: [],
+    });
+    expect(doc.settings.mcp_server_ids).toEqual(['a']);
+    expect(doc.settings.tools_always_allow).toBe(true);
+    expect(normalizeDoc({ settings: {}, messages: [] }).settings).not.toHaveProperty(
+      'mcp_server_ids',
+    );
+  });
+
+  it('regenerates a tool answer as a whole chain back to its user turn', () => {
+    const m = (id: string, role: 'user' | 'assistant' | 'tool'): ChatUiMessage => ({
+      id,
+      role,
+      content: '',
+    });
+    const list = [m('u', 'user'), m('a1', 'assistant'), m('t1', 'tool'), m('a2', 'assistant')];
+    expect(historyBeforeAnswer(list, 3).map((x) => x.id)).toEqual(['u']);
+    expect(historyBeforeAnswer(list, 1).map((x) => x.id)).toEqual(['u']);
   });
 });

@@ -20,6 +20,7 @@ import {
   type Chat,
   type ChatSummary,
   type ImageModelOptions,
+  type McpServerRef,
   type ModelOption,
   type PortalApi,
   type PortalServer,
@@ -32,6 +33,7 @@ import type { Locale } from '../../i18n';
 import type { Translation } from '../shared/types';
 import { formatPortalError } from '../shared/format';
 import { useToast } from '../shared/ToastProvider';
+import { usePreference } from '../shared/preferences';
 import { imageUrlsOf, type ChatContent } from '../shared/chatContent';
 import {
   prepareImageDataUrl,
@@ -60,7 +62,10 @@ import {
   deriveTitle,
   deriveTitleFromMessages,
   deriveTitleFromTranscript,
+  historyBeforeAnswer,
   historyHasImage,
+  mcpServerIdsFrom,
+  toolSettings,
   toStoredMessage,
   holdsStoredAudio,
   imageSetting,
@@ -130,6 +135,8 @@ import {
 // working unchanged after the FA-2 extraction into chatDoc.ts.
 export type { ActiveChatDoc, ChatMessageStatus } from './chatDoc';
 export type { AttachMode, ChatUiMessage };
+// A tool call of an assistant turn, for the views that show it (ToolCallBlocks).
+export type { ChatToolCall } from './chatDoc';
 // The transcription composer's clip, for the view that previews it.
 export type { AudioClip };
 // The live recording's state, for the view that shows it.
@@ -599,6 +606,31 @@ export type ChatStore = {
   setMaxTokens: Dispatch<SetStateAction<number>>;
   setSelectedTokenId: Dispatch<SetStateAction<string>>;
   handlersFor: (id: string) => MessageHandlers;
+  // Tool calling (MCP gateway). The servers the chat may offer tools from (the picker's list: the
+  // run-as token's effective set when one is set, else the caller's full grant), empty until the
+  // list has loaded or when the module is off.
+  mcpServers: McpServerRef[];
+  // The servers the chat uses: the chat's own selection narrowed to the listed ones (an id that is
+  // no longer granted drops out silently), or the raw selection while the list has not loaded.
+  mcpServerIds: string[];
+  setMcpServerIds: (ids: string[]) => void;
+  // Whether the effective model can use tools (`ModelOption.tools !== false`: unknown counts as
+  // capable). The picker is disabled, with a hint, when it cannot.
+  toolsCapable: boolean;
+  // The user's default selection for new chats (preference `mcp_default_server_ids`), and the
+  // action that writes the chat's current selection as that default.
+  mcpDefaultServerIds: string[];
+  saveMcpServersAsDefault: () => void;
+  // The chat's "always allow" (every tool call runs without asking) and its toggle.
+  toolsAlwaysAllow: boolean;
+  setToolsAlwaysAllow: (on: boolean) => void;
+  // Answers the tool calls the chat's last answer waits for: the per-call decisions (a call left
+  // out counts as denied) and whether to also turn "always allow" on for the chat. Starts the
+  // continuation run the gateway answers with and subscribes to it.
+  answerApprovals: (
+    decisions: { call_id: string; allow: boolean }[],
+    alwaysAllow: boolean,
+  ) => Promise<void>;
 };
 
 // The user-facing sentence for a failed attachment: the reason an image could not be
@@ -701,7 +733,9 @@ export function ChatStoreProvider({
     | 'serverModels'
     | 'startChatRun'
     | 'synthVoiceSection'
-  >;
+  > &
+    // Tool calling: optional so renders that never touch it keep working unchanged.
+    Partial<Pick<PortalApi, 'chatMcpServers' | 'myMcpServers' | 'postApprovals'>>;
   models: ModelOption[];
   tokens: PortalToken[];
   // The caller's MANAGEABLE servers (api.servers() -> ListServers, which is
@@ -787,6 +821,28 @@ export function ChatStoreProvider({
   const [selectedTokenId, setSelectedTokenId] = useState<string>(DEFAULTS.run_as_token_id);
   const [serverOverride, setServerOverride] = useState<string>(DEFAULTS.server_override);
   const [reasoningEffort, setReasoningEffort] = useState<string>('');
+  // The chat's tool servers (its own selection) and always-allow, and the list the picker offers.
+  // `toolsAlwaysAllowTouched` is whether THIS tab's user set the toggle since the chat was loaded:
+  // always-allow is server-owned, so a run body names it only then (an omitted value keeps the
+  // stored one, which an approval answer may have changed meanwhile).
+  const [mcpServerIds, setMcpServerIdsState] = useState<string[]>([]);
+  const [toolsAlwaysAllow, setToolsAlwaysAllowState] = useState(false);
+  const toolsAlwaysAllowTouchedRef = useRef(false);
+  const [mcpServers, setMcpServers] = useState<McpServerRef[]>([]);
+  const [mcpServersLoaded, setMcpServersLoaded] = useState(false);
+  const [mcpDefaultPref, setMcpDefaultPref] = usePreference<string[]>('mcp_default_server_ids', []);
+  const mcpDefaultServerIds = useMemo(() => mcpServerIdsFrom(mcpDefaultPref), [mcpDefaultPref]);
+  const mcpDefaultRef = useRef(mcpDefaultServerIds);
+  mcpDefaultRef.current = mcpDefaultServerIds;
+  // The document a new chat starts with: the defaults, plus the user's default tool servers
+  // (preference `mcp_default_server_ids`), which the chat then owns.
+  const newChatContent = useCallback(
+    () => ({
+      settings: { ...DEFAULTS, ...toolSettings(mcpDefaultRef.current, false) },
+      messages: [],
+    }),
+    [],
+  );
   const [serverOverrideForceUnreachable, setServerOverrideForceUnreachable] = useState<boolean>(
     DEFAULTS.server_override_force_unreachable,
   );
@@ -850,7 +906,7 @@ export function ChatStoreProvider({
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [chatsLoading, setChatsLoading] = useState(true);
 
-  const { showError } = useToast();
+  const { showError, showSuccess } = useToast();
 
   // A model is offered when the chat can send it something the gateway will
   // serve: a text request (chat completions, the openai flavor) or an image
@@ -1020,6 +1076,18 @@ export function ChatStoreProvider({
   // composer here (the kind precedence is image → speech → transcription).
   const effectiveOption = chatModels.find((option) => option.id === effectiveModel);
   const modelSpeechCapable = speechOffered(effectiveOption);
+  // Fail-open: a model that reports nothing counts as tool-capable (see ModelOption.tools).
+  const toolsCapable = effectiveOption?.tools !== false;
+  // The chat's selection narrowed to the servers it may use: an id that is no longer granted (or
+  // not in the run-as token's set) drops out silently. Until the list has loaded the selection
+  // is taken as it is.
+  const effectiveMcpServerIds = useMemo(
+    () =>
+      mcpServersLoaded
+        ? mcpServerIds.filter((id) => mcpServers.some((server) => server.id === id))
+        : mcpServerIds,
+    [mcpServerIds, mcpServers, mcpServersLoaded],
+  );
   // The reasoning levels of the model the next run actually uses (a run-as token's
   // override wins over the picked model), from the same listing the picker shows.
   const effectiveReasoning = effectiveOption?.reasoning;
@@ -1163,6 +1231,8 @@ export function ChatStoreProvider({
   const selectedTokenIdRef = useRef(selectedTokenId);
   const serverOverrideRef = useRef(serverOverride);
   const reasoningEffortRef = useRef(reasoningEffort);
+  const mcpServerIdsRef = useRef<string[]>([]);
+  const toolsAlwaysAllowRef = useRef(false);
   const serverOverrideForceUnreachableRef = useRef(serverOverrideForceUnreachable);
 
   const chatsRef = useRef(chats);
@@ -1201,6 +1271,8 @@ export function ChatStoreProvider({
   localeRef.current = locale;
   const showErrorRef = useRef(showError);
   showErrorRef.current = showError;
+  const showSuccessRef = useRef(showSuccess);
+  showSuccessRef.current = showSuccess;
   // Mirror the derived availability so the stable send/edit/regenerate callbacks
   // (which read via refs, not props) can gate on the latest value.
   const modelAvailableRef = useRef(modelAvailable);
@@ -1345,6 +1417,7 @@ export function ChatStoreProvider({
     closeAll: closeAllRuns,
     refreshTranscript,
     onTerminal,
+    onAwaitingApproval,
     onTranscriptStale,
   } = runs;
 
@@ -1405,6 +1478,8 @@ export function ChatStoreProvider({
       serverOverrideRef,
       serverOverrideForceUnreachableRef,
       reasoningEffortRef,
+      mcpServerIdsRef,
+      toolsAlwaysAllowRef,
       chatKindRef,
       activeTitleRef,
       apiRef,
@@ -1426,6 +1501,8 @@ export function ChatStoreProvider({
       serverOverride,
       serverOverrideForceUnreachable,
       reasoningEffort,
+      mcpServerIds: effectiveMcpServerIds,
+      toolsAlwaysAllow,
       kind: chatKind,
     },
     isTranscriptHeld,
@@ -1457,6 +1534,24 @@ export function ChatStoreProvider({
   // active transcript and be PUT over the server's good copy.
   onTranscriptStale(setTranscriptStale);
 
+  // A run that ends on tool calls waiting for the user: the chat list's badge and, with the page
+  // open, a notification naming the chat. The badge is cleared again when the calls are answered
+  // or a new message denies them (the list's own flag then follows the server's on its next load).
+  const setChatApprovalPending = useCallback((chatId: string, pending: boolean) => {
+    setChats((prev) =>
+      prev.some((chat) => chat.id === chatId && (chat.pending_approval ?? false) !== pending)
+        ? prev.map((chat) => (chat.id === chatId ? { ...chat, pending_approval: pending } : chat))
+        : prev,
+    );
+  }, []);
+  onAwaitingApproval((chatId) => {
+    setChatApprovalPending(chatId, true);
+    const title = chatsRef.current.find((chat) => chat.id === chatId)?.title.trim();
+    showSuccessRef.current(
+      tRef.current.chatApprovalNotification(title || tRef.current.chatUntitled),
+    );
+  });
+
   useEffect(() => {
     messagesRef.current = messages;
     modelRef.current = model;
@@ -1472,6 +1567,8 @@ export function ChatStoreProvider({
     serverOverrideRef.current = serverOverride;
     serverOverrideForceUnreachableRef.current = serverOverrideForceUnreachable;
     reasoningEffortRef.current = reasoningEffort;
+    mcpServerIdsRef.current = effectiveMcpServerIds;
+    toolsAlwaysAllowRef.current = toolsAlwaysAllow;
     chatsRef.current = chats;
     activeChatIdRef.current = activeChatId;
   });
@@ -1501,6 +1598,12 @@ export function ChatStoreProvider({
       setServerOverride(doc.settings.server_override);
       setServerOverrideForceUnreachable(doc.settings.server_override_force_unreachable);
       setReasoningEffort(doc.settings.reasoning_effort ?? '');
+      // The chat's tool servers and always-allow, seeded like every other setting (a setting
+      // activateChat does not seed reverts to its default and is written over the stored value
+      // by the next save). A freshly loaded chat has had no toggle yet in this tab.
+      setMcpServerIdsState(mcpServerIdsFrom(doc.settings.mcp_server_ids));
+      setToolsAlwaysAllowState(doc.settings.tools_always_allow === true);
+      toolsAlwaysAllowTouchedRef.current = false;
       // The thread's pinned kind, like every other setting: seeded from the
       // loaded document. A setting activateChat does NOT seed reverts to its
       // default here and is then written over the stored value by the next
@@ -1615,8 +1718,95 @@ export function ChatStoreProvider({
       // body carries no transcription key. The backend forwards the set fields as form fields
       // of /v1/audio/transcriptions.
       ...transcriptionSetting(chatKindRef.current, transcriptionSettingsRef.current),
+      // The tool servers the chat uses, omitted when none (the backend stores them omitempty).
+      // Always-allow is server-owned, so it rides only when this tab's user set it: an omitted
+      // value keeps the stored one.
+      ...toolSettings(
+        mcpServerIdsRef.current,
+        toolsAlwaysAllowTouchedRef.current ? toolsAlwaysAllowRef.current : undefined,
+      ),
+      ...(toolsAlwaysAllowTouchedRef.current && !toolsAlwaysAllowRef.current
+        ? { tools_always_allow: false }
+        : {}),
     }),
     [],
+  );
+
+  // The servers the picker offers: the chat's own list (the run-as token's effective set when
+  // one is set, else the full grant), or the caller's full grant before a chat is open. Fetched
+  // when the chat changes and again, after the pending save has put the new token in the stored
+  // document the gateway reads it from, when the run-as token does. A failed fetch leaves the
+  // picker empty rather than failing the page.
+  const flushSaveRef = useRef(flushSave);
+  flushSaveRef.current = flushSave;
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        if (activeChatId) await flushSaveRef.current();
+        const list = activeChatId
+          ? await apiRef.current.chatMcpServers?.(activeChatId)
+          : await apiRef.current.myMcpServers?.();
+        if (cancelled) return;
+        setMcpServers(list ?? []);
+        setMcpServersLoaded(list !== undefined);
+      } catch {
+        if (!cancelled) {
+          setMcpServers([]);
+          setMcpServersLoaded(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChatId, selectedTokenId]);
+
+  const setMcpServerIds = useCallback((ids: string[]) => {
+    setMcpServerIdsState(ids);
+  }, []);
+  const setToolsAlwaysAllow = useCallback((on: boolean) => {
+    toolsAlwaysAllowTouchedRef.current = true;
+    setToolsAlwaysAllowState(on);
+  }, []);
+  const saveMcpServersAsDefault = useCallback(() => {
+    setMcpDefaultPref([...mcpServerIdsRef.current]);
+  }, [setMcpDefaultPref]);
+
+  // Answers the tool calls the chat waits for. The gateway starts a continuation run with the
+  // allowed calls executed and the denied ones answered `denied_by_user`; this subscribes to it
+  // like any run. The answered round stops waiting here at once, and the canonical refetch at the
+  // run's end brings the stored tool messages.
+  const answerApprovals = useCallback(
+    async (decisions: { call_id: string; allow: boolean }[], alwaysAllow: boolean) => {
+      const chatId = activeChatIdRef.current;
+      if (!chatId) return;
+      if (isRunning(chatId)) {
+        showErrorRef.current(tRef.current.chatBusy);
+        return;
+      }
+      const postApprovals = apiRef.current.postApprovals;
+      if (!postApprovals) return;
+      try {
+        const res = await postApprovals(chatId, {
+          decisions,
+          ...(alwaysAllow ? { always_allow_chat: true } : {}),
+        });
+        if (alwaysAllow) setToolsAlwaysAllowState(true);
+        const answered = messagesRef.current.map((m) =>
+          m.pendingApproval ? { ...m, pendingApproval: undefined, status: 'complete' as const } : m,
+        );
+        setMessages(answered);
+        messagesRef.current = answered;
+        chatBuffers.set(chatId, answered);
+        handlerCacheRef.current.clear();
+        setChatApprovalPending(chatId, false);
+        subscribeRun(chatId, res.run_id);
+      } catch (err) {
+        showErrorRef.current(formatPortalError(err, tRef.current));
+      }
+    },
+    [isRunning, chatBuffers, setChatApprovalPending, subscribeRun],
   );
 
   // buildDoc/flushSave, the debounced-save effect, and the pagehide keepalive
@@ -1679,7 +1869,7 @@ export function ChatStoreProvider({
               })
             : await apiRef.current.createChat({
                 title: '',
-                content: { settings: DEFAULTS, messages: [] },
+                content: newChatContent(),
               });
           clearLegacyKeys();
           if (cancelled) return;
@@ -2305,7 +2495,9 @@ export function ChatStoreProvider({
       const current = messagesRef.current;
       const index = current.findIndex((message) => message.id === id);
       if (index < 0) return;
-      const history = current.slice(0, index); // drop this assistant turn + anything after
+      // Drop this answer and everything after it. An answer that used tools is one chain of
+      // rounds and tool messages: it goes back to the user turn that started it.
+      const history = historyBeforeAnswer(current, index);
       if (history.length === 0) return;
       void startRunWithHistory(chatId, history);
     },
@@ -2824,6 +3016,8 @@ export function ChatStoreProvider({
       ? audioTurnContent(clip.url)
       : userTurnContent(text, images, mask, attachModeRef.current);
     maybeAutoTitle(text);
+    // A new message answers every pending tool call `denied_by_user` on the gateway.
+    setChatApprovalPending(chatId, false);
     const userMessage: ChatUiMessage = { id: nextId(), role: 'user', content };
     const next = [...messagesRef.current, userMessage];
     setMessages(next);
@@ -2872,7 +3066,7 @@ export function ChatStoreProvider({
       try {
         const created = await apiRef.current.createChat({
           title: '',
-          content: { settings: DEFAULTS, messages: [] },
+          content: newChatContent(),
         });
         setChats((prev) =>
           byNewest([summaryOf(created), ...prev.filter((chat) => chat.id !== created.id)]),
@@ -2885,7 +3079,7 @@ export function ChatStoreProvider({
         messagesRef.current = [];
       }
     })();
-  }, [flushSave, activateChat, skipNextSave]);
+  }, [flushSave, activateChat, skipNextSave, newChatContent]);
 
   // Switch chats: always allowed now (background runs keep progressing via their
   // own EventSource + buffer). Flushes the current chat, then loads the target's
@@ -2940,7 +3134,7 @@ export function ChatStoreProvider({
           } else {
             const created = await apiRef.current.createChat({
               title: '',
-              content: { settings: DEFAULTS, messages: [] },
+              content: newChatContent(),
             });
             setChats([summaryOf(created)]);
             activateChat(created);
@@ -2950,7 +3144,7 @@ export function ChatStoreProvider({
         }
       })();
     },
-    [activateChat, forgetRun, cancelPendingSave],
+    [activateChat, forgetRun, cancelPendingSave, newChatContent],
   );
 
   const renameChat = useCallback((id: string, title: string) => {
@@ -3288,6 +3482,15 @@ export function ChatStoreProvider({
     setMaxTokens,
     setSelectedTokenId,
     handlersFor,
+    mcpServers,
+    mcpServerIds: effectiveMcpServerIds,
+    setMcpServerIds,
+    toolsCapable,
+    mcpDefaultServerIds,
+    saveMcpServersAsDefault,
+    toolsAlwaysAllow,
+    setToolsAlwaysAllow,
+    answerApprovals,
   };
 
   // Streaming boolean in its own (primitive) provider so per-token store-value

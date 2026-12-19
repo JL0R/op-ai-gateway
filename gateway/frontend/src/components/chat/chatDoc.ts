@@ -134,6 +134,8 @@ export function messageStatusForRun(status: ChatRunStatus): ChatMessageStatus {
       return 'canceled';
     case 'interrupted':
       return 'interrupted';
+    case 'awaiting_approval':
+      return 'awaiting_approval';
     default:
       return 'complete';
   }
@@ -1119,6 +1121,27 @@ export function voiceChatSetting(
   return Object.keys(voiceChat).length > 0 ? { voice_chat: voiceChat } : {};
 }
 
+// The tool settings of a chat, as a SPREADABLE fragment like reasoningSetting: `mcp_server_ids`
+// only when at least one server is chosen and `tools_always_allow` only when on (the backend
+// stores both omitempty), so a chat without tools stays byte-identical. Both are written back
+// on every save because the PUT full-replaces the document.
+export function toolSettings(
+  serverIds: readonly string[] | undefined,
+  alwaysAllow: boolean | undefined,
+): { mcp_server_ids?: string[]; tools_always_allow?: boolean } {
+  const out: { mcp_server_ids?: string[]; tools_always_allow?: boolean } = {};
+  if (serverIds && serverIds.length > 0) out.mcp_server_ids = [...serverIds];
+  if (alwaysAllow === true) out.tools_always_allow = true;
+  return out;
+}
+
+// The server ids of a stored `mcp_server_ids`: strings only, anything else dropped.
+export function mcpServerIdsFrom(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.filter((id): id is string => typeof id === 'string' && id !== '')
+    : [];
+}
+
 // Coerce a persisted (all-optional) ChatVoiceChatSettings into the concrete store state, a
 // mistyped pick being no pick, and an absent, blank or mistyped prompt the built-in one (what the
 // backend runs with in those cases). The inverse of voiceChatSetting, used to seed the thread's
@@ -1292,6 +1315,10 @@ export function normalizeDoc(content: unknown): ActiveChatDoc {
       // only a pick that is made and a prompt that is not the default, so a text thread that
       // never chose, and every other kind of thread, stay byte-identical (no voice_chat key).
       ...voiceChatSetting(kind, voiceChatSettingsFrom(s.voice_chat)),
+      // The chat's tool servers and always-allow, round-tripped for the same reason (the PUT
+      // full-replaces the blob): a thread whose normalizeDoc dropped them would lose them on
+      // the next autosave.
+      ...toolSettings(mcpServerIdsFrom(s.mcp_server_ids), s.tools_always_allow),
     },
     messages,
   };
@@ -1409,6 +1436,16 @@ export function pruneEmptyAssistantTail(list: ChatUiMessage[]): ChatUiMessage[] 
     !last.reasoning &&
     !last.toolCalls?.length;
   return empty ? list.slice(0, -1) : list;
+}
+
+// The history a regenerate replays for the answer at `index`: everything up to and including the
+// user turn that started it. An answer that used tools is a CHAIN (assistant round, its tool
+// messages, next round, ..., final answer) and is regenerated as a whole, so the cut goes back
+// past every round of the chain, not just the one message the control sits on.
+export function historyBeforeAnswer(messages: ChatUiMessage[], index: number): ChatUiMessage[] {
+  let end = index;
+  while (end > 0 && messages[end - 1].role !== 'user') end--;
+  return messages.slice(0, end);
 }
 
 // Whether a replayed message history carries an image attachment — used by

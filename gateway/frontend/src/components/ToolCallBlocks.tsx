@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { useState } from 'react';
+import { Box, Button, Checkbox, FormControlLabel, Stack, Typography } from '@mui/material';
+import type { ChatContent } from './shared/chatContent';
+import { imageUrlsOf } from './shared/chatContent';
+import { mcpOutcomeLabel } from './shared/mcpLabels';
+import type { Translation } from './shared/types';
+import type { ChatToolCall, ChatUiMessage } from './chat/ChatStore';
+
+// The tool error text of a call the user denied (portal.ToolDeniedByUser): the gateway stores it as
+// the tool error of the call, with the ordinary tool_error outcome.
+const DENIED_BY_USER = 'denied_by_user';
+
+function textOf(content: ChatContent): string {
+  if (typeof content === 'string') return content;
+  return content
+    .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+    .map((part) => part.text)
+    .join('\n');
+}
+
+// The label of how a call ended: the chat-only outcomes (canceled by a Stop or a chat delete,
+// denied by the user) first, then the call record's own outcome words.
+export function toolOutcomeLabel(t: Translation, outcome: string, text: string): string {
+  if (outcome === 'canceled') return t.chatToolOutcomeCanceled;
+  if (text.trim() === DENIED_BY_USER) return t.chatToolOutcomeDenied;
+  return mcpOutcomeLabel(t, outcome);
+}
+
+function argumentsText(args: unknown): string {
+  if (typeof args === 'string') return args;
+  try {
+    return JSON.stringify(args ?? {}, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+const blockSx = {
+  mt: 1.25,
+  border: '1px solid var(--line)',
+  bgcolor: 'var(--page)',
+  borderRadius: '8px',
+  color: 'var(--text)',
+  fontSize: 13,
+  '& > summary': { cursor: 'pointer', p: '8px 12px', fontWeight: 700 },
+} as const;
+
+const preSx = {
+  m: 0,
+  p: '8px 12px',
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
+  fontFamily: 'monospace',
+  fontSize: 12,
+} as const;
+
+// One tool call as a collapsible block: server, tool and arguments in the summary's body, and the
+// result in a block of its own that is collapsed by default. A result's images are shown inline.
+function ToolCallBlock({
+  t,
+  call,
+  result,
+  waiting,
+  running,
+}: Readonly<{
+  t: Translation;
+  call: ChatToolCall;
+  result: ChatUiMessage | undefined;
+  waiting: boolean;
+  running: boolean;
+}>) {
+  const resultText = result ? textOf(result.content) : '';
+  const images = result ? imageUrlsOf(result.content) : [];
+  let status: string | null = null;
+  if (result) status = toolOutcomeLabel(t, result.outcome ?? '', resultText);
+  else if (waiting) status = t.chatToolCallWaiting;
+  else if (running) status = t.chatToolCallRunning;
+  return (
+    <Box component="details" data-testid="tool-call" sx={blockSx}>
+      <summary>
+        {call.serverSlug} · {call.tool}
+        {status !== null && (
+          <Typography component="span" sx={{ ml: 1, color: 'var(--muted)', fontSize: 12 }}>
+            {status}
+          </Typography>
+        )}
+      </summary>
+      <Typography sx={{ px: '12px', pt: 0.5, color: 'var(--muted)', fontSize: 12 }}>
+        {t.chatToolCallArguments}
+      </Typography>
+      <Box component="pre" sx={preSx}>
+        {argumentsText(call.arguments)}
+      </Box>
+      {result && (
+        <Box
+          component="details"
+          data-testid="tool-result"
+          sx={{ m: '0 8px 8px', '& > summary': { cursor: 'pointer', p: '4px 4px' } }}
+        >
+          <summary>{t.chatToolCallResult}</summary>
+          {resultText !== '' ? (
+            <Box component="pre" sx={preSx}>
+              {resultText}
+            </Box>
+          ) : (
+            images.length === 0 && (
+              <Typography sx={{ p: '4px 12px', color: 'var(--muted)', fontSize: 12 }}>
+                {t.chatToolCallNoResult}
+              </Typography>
+            )
+          )}
+        </Box>
+      )}
+      {images.length > 0 && (
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, p: '0 12px 12px' }}>
+          {images.map((url) => (
+            <Box
+              component="img"
+              key={url}
+              src={url}
+              alt={t.chatToolCallImageAlt}
+              sx={{ maxWidth: '100%', maxHeight: 320, borderRadius: '8px' }}
+            />
+          ))}
+        </Box>
+      )}
+    </Box>
+  );
+}
+
+// The Allow / Deny controls of the calls a chat waits for, with "always allow in this chat", and
+// the button that sends the decisions. A call without an answer counts as denied on the gateway,
+// so each one is asked: the button waits until every call is answered, unless "always allow" is
+// on, which allows every call left open.
+function ApprovalControls({
+  t,
+  calls,
+  onAnswer,
+}: Readonly<{
+  t: Translation;
+  calls: ChatToolCall[];
+  onAnswer: (
+    decisions: { call_id: string; allow: boolean }[],
+    alwaysAllow: boolean,
+  ) => Promise<void> | void;
+}>) {
+  const [decided, setDecided] = useState<Record<string, boolean>>({});
+  const [always, setAlways] = useState(false);
+  const [sending, setSending] = useState(false);
+  const complete = always || calls.every((c) => decided[c.id] !== undefined);
+
+  async function submit() {
+    setSending(true);
+    try {
+      await onAnswer(
+        calls.map((c) => ({ call_id: c.id, allow: decided[c.id] ?? always })),
+        always,
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <Box
+      role="group"
+      aria-label={t.chatApprovalTitle}
+      data-testid="tool-approval"
+      sx={{
+        mt: 1.25,
+        p: '10px 12px',
+        border: '1px solid var(--brand-primary)',
+        borderRadius: '8px',
+        display: 'grid',
+        gap: 1,
+      }}
+    >
+      <Typography sx={{ fontWeight: 700, fontSize: 13 }}>{t.chatApprovalTitle}</Typography>
+      <Typography sx={{ color: 'var(--muted)', fontSize: 12 }}>{t.chatApprovalHint}</Typography>
+      {calls.map((call) => (
+        <Stack
+          key={call.id}
+          direction="row"
+          sx={{ alignItems: 'center', flexWrap: 'wrap', gap: 1 }}
+          role="group"
+          aria-label={`${call.serverSlug} · ${call.tool}`}
+        >
+          <Typography sx={{ flex: '1 1 auto', fontSize: 13 }}>
+            {call.serverSlug} · {call.tool}
+          </Typography>
+          <Button
+            size="small"
+            variant={decided[call.id] === true ? 'contained' : 'outlined'}
+            aria-pressed={decided[call.id] === true}
+            onClick={() => setDecided((d) => ({ ...d, [call.id]: true }))}
+          >
+            {t.chatApprovalAllow}
+          </Button>
+          <Button
+            size="small"
+            color="error"
+            variant={decided[call.id] === false ? 'contained' : 'outlined'}
+            aria-pressed={decided[call.id] === false}
+            onClick={() => setDecided((d) => ({ ...d, [call.id]: false }))}
+          >
+            {t.chatApprovalDeny}
+          </Button>
+        </Stack>
+      ))}
+      <FormControlLabel
+        control={<Checkbox size="small" checked={always} onChange={(_, v) => setAlways(v)} />}
+        label={t.chatToolsAlwaysAllow}
+      />
+      <Box>
+        <Button
+          size="small"
+          variant="contained"
+          disabled={!complete || sending}
+          onClick={() => void submit()}
+        >
+          {t.chatApprovalSubmit}
+        </Button>
+      </Box>
+    </Box>
+  );
+}
+
+// The tool calls of one assistant turn: a collapsible block per call and, while the turn waits for
+// the user (`pendingApproval`), the approval controls for the waiting calls. `results` are the tool
+// messages that answer the turn's calls, in any order; `running` is whether the run is live (a call
+// without a result is then still being executed).
+export function ToolCallBlocks({
+  t,
+  calls,
+  results,
+  pendingApproval,
+  running,
+  onApprove,
+}: Readonly<{
+  t: Translation;
+  calls: ChatToolCall[];
+  results: ChatUiMessage[];
+  pendingApproval?: string[];
+  running: boolean;
+  onApprove?: (
+    decisions: { call_id: string; allow: boolean }[],
+    alwaysAllow: boolean,
+  ) => Promise<void> | void;
+}>) {
+  const byId = new Map<string, ChatUiMessage>();
+  for (const r of results) if (r.toolCallId) byId.set(r.toolCallId, r);
+  const waitingIds = new Set(pendingApproval ?? []);
+  const waitingCalls = calls.filter((c) => waitingIds.has(c.id) && !byId.has(c.id));
+  return (
+    <>
+      {calls.map((call) => (
+        <ToolCallBlock
+          key={call.id}
+          t={t}
+          call={call}
+          result={byId.get(call.id)}
+          waiting={waitingIds.has(call.id)}
+          running={running}
+        />
+      ))}
+      {waitingCalls.length > 0 && onApprove && (
+        <ApprovalControls t={t} calls={waitingCalls} onAnswer={onApprove} />
+      )}
+    </>
+  );
+}

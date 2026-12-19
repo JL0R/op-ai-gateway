@@ -758,6 +758,8 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   // send, rename and delete.
   'portal.chat_not_found': 'errorChatNotFound',
   'portal.chat_run_active': 'errorChatRunActive',
+  // An approval answer (POST /chats/{id}/approvals) for calls nothing waits for any more.
+  'chat.no_pending_approval': 'errorChatNoPendingApproval',
   'portal.chat_run_limit': 'errorChatRunLimit',
   'mapping.capability_reserved': 'errorMappingCapabilityReserved',
   'mapping.reasoning_unsupported_kind': 'errorMappingReasoningUnsupportedKind',
