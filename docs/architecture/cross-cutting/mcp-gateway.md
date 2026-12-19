@@ -445,7 +445,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-151-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-152-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -768,7 +768,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
 - **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
-  150](../reference/data-model.md#4-migration-history-151-migrations)); the PKCS#8 PEM is sealed
+  150](../reference/data-model.md#4-migration-history-152-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
   JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
   key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
@@ -1108,3 +1108,67 @@ after a `tool_call` belong to the next round, and a snapshot carries the current
 Tool events are not replayed by a snapshot; the document, checkpointed after every round, holds the
 calls and results. Calls answered in a continuation get a `tool_result` but no new `tool_call`. A run
 ending `awaiting_approval` sends `done` with that status and no content.
+
+## 17. OAuth browser login for MCP clients
+
+External clients first use an API token as the bearer. This chapter covers the second way in: an MCP
+client that knows only the `/mcp` URL discovers the gateway's authorization server, registers, and
+sends the user through a browser login. A client connected this way **inherits live from an API token
+the user picks at consent** (its settings, limits, budgets, project and MCP access; a disabled parent
+locks the connection). This section describes the discovery documents and the two ways a client is
+identified (migration 152); consent, tokens and the portal view follow in later tasks.
+
+### 17.1 Metadata
+
+All of these answer `409 mcp.public_url_required` while `OP_AI_GATEWAY_PUBLIC_URL` is unset or the
+default; the base is the origin only (`mcpconf.PublicBaseURL`, the same source the JWT minter uses).
+They are public, CORS-open (`Access-Control-Allow-Origin: *`, preflight answered) and cached for 60 s.
+
+- `GET /.well-known/oauth-protected-resource` (RFC 9728) for `/mcp`, and
+  `GET /.well-known/oauth-protected-resource/mcp/<slug>` for one server (`404 mcp.server_not_found`
+  for an unknown slug): `resource` (`<base>/mcp` or `<base>/mcp/<slug>`), `authorization_servers:
+  [<base>]`, `scopes_supported: ["mcp"]`, `bearer_methods_supported: ["header"]`.
+- `GET /.well-known/oauth-authorization-server` (RFC 8414): `issuer`, `authorization_endpoint`
+  (`/oauth/authorize`), `token_endpoint` (`/oauth/token`), `registration_endpoint`
+  (`/oauth/register`), `revocation_endpoint` (`/oauth/revoke`), `response_types_supported: ["code"]`,
+  `grant_types_supported: ["authorization_code", "refresh_token"]`, `code_challenge_methods_supported:
+  ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, `client_id_metadata_document_supported:
+  true`, `authorization_response_iss_parameter_supported: true`, `scopes_supported: ["mcp"]`.
+
+The edge proxy forwards `/.well-known/oauth-*` and `/oauth/` to the gateway (`locations.conf`, the
+ConfigMap and the Certificates-page edge configuration); the prefix does not touch the exact
+`/.well-known/jwks.json` location or the ACME challenge prefix.
+
+### 17.2 Clients
+
+Pre-registration is not offered. Preferred are **client ID metadata documents**; dynamic
+registration remains for clients that still use it.
+
+- **Client ID metadata document (CIMD).** A `client_id` that is an https URL (with a path, no
+  credentials or fragment) is fetched through `safefetch` (public addresses only, 5 s timeout, 64 KiB
+  cap, no redirects): a document over the cap is refused with `safefetch.ErrTooLarge`, never
+  truncated. It must be a JSON object whose `client_id` equals the URL, with `redirect_uris` (1 to
+  20, each valid) and, if present, `token_endpoint_auth_method` `none` and no `client_secret`.
+  `client_name` is cleaned (control characters out, 120 bytes) and used for display, the host when
+  empty. The result is stored in `oauth_clients` (`kind = cimd`) and reused for 1 hour (`fetched_at`);
+  after that the next resolve fetches again. A failure is `invalid_client`.
+- **Dynamic registration** (`POST /oauth/register`, RFC 7591). Creates an `oauth_clients` row (`kind =
+  dcr`, public, `token_endpoint_auth_method: none`) and answers `201`. `redirect_uris` are required
+  and validated (`invalid_redirect_uri`); grant types other than `authorization_code` and
+  `refresh_token`, response types other than `code`, other auth methods and scopes other than `mcp`
+  are `invalid_client_metadata`. Every attempt counts toward **20 per hour per client IP**
+  (`429 oauth.rate_limited`); the IP is the peer address, or, when the peer is loopback or private
+  (the edge proxy), the last `X-Forwarded-For` entry. Clients unused for 30 days are swept daily.
+- **Redirect URIs.** Allowed: `https`; loopback `http://127.0.0.1:<port>`, `http://[::1]:<port>`
+  and, since some clients send it, `http://localhost:<port>`; private-use schemes `vscode`, `cursor`
+  and reverse-domain schemes (`com.example.app`). No fragment, no credentials. Matching is exact,
+  except that a loopback URI ignores the port (RFC 8252); the host literal, path and query must still
+  be equal, so a registered `127.0.0.1` does not match `localhost`.
+
+### 17.3 Tables
+
+`oauth_clients`, `oauth_grants`, `oauth_codes` and `oauth_tokens` ([data model](../reference/data-model.md)).
+Codes and tokens are stored as hashes only; a code cascades from the user and the parent token (it
+exists before its grant), a token from its grant, a grant from the user and the parent token. The
+store consumes a code with one conditional update, so exactly one caller wins, and rotates a refresh
+token once (a second rotation reports reuse). Expired codes and tokens are swept hourly.

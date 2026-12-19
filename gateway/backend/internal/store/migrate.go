@@ -185,6 +185,7 @@ var migrations = []migration{
 	{version: 149, name: "mcp_container_servers", up: migration149Up},
 	{version: 150, name: "mcp_signing_keys", up: migration150Up},
 	{version: 151, name: "chat_pending_approval", up: migration151Up},
+	{version: 152, name: "mcp_oauth", up: migration152Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6541,4 +6542,80 @@ func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // the list. addColumnIfMissing keeps the migration re-runnable.
 func migration151Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "chats", "pending_approval integer not null default 0")
+}
+
+// migration152Up adds the OAuth authorization-server tables of the MCP gateway
+// (spec 18.5). oauth_clients holds the dynamically registered clients and the
+// cached display data of client ID metadata documents (redirect_uris is JSON
+// text). oauth_grants is one connection of a client to a user, inheriting from
+// the parent API token: both foreign keys cascade, so a deleted user or token
+// takes its grants along. oauth_codes keeps the single-use authorization codes
+// by hash; a code exists before its grant does, so it cascades from the user and
+// the parent token instead. oauth_tokens keeps access and refresh tokens by
+// hash with their rotation family; it cascades from the grant. Re-runnable.
+func migration152Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists oauth_clients (
+			id text primary key,
+			client_id text not null unique,
+			kind text not null,
+			client_name text not null default '',
+			redirect_uris text not null default '[]',
+			created_at ` + ts + ` not null,
+			last_used_at ` + ts + ` not null,
+			fetched_at ` + ts + ` not null
+		)`,
+		`create index if not exists idx_oauth_clients_last_used on oauth_clients(last_used_at)`,
+		`create table if not exists oauth_grants (
+			id text primary key,
+			user_id text not null,
+			parent_token_id text not null,
+			client_id text not null,
+			client_name text not null default '',
+			resource text not null,
+			created_at ` + ts + ` not null,
+			last_used_at ` + ts + ` not null,
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(parent_token_id) references api_tokens(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_grants_user on oauth_grants(user_id)`,
+		`create index if not exists idx_oauth_grants_parent_token on oauth_grants(parent_token_id)`,
+		`create table if not exists oauth_codes (
+			code_hash text primary key,
+			user_id text not null,
+			parent_token_id text not null,
+			client_id text not null,
+			client_name text not null default '',
+			redirect_uri text not null,
+			resource text not null,
+			code_challenge text not null,
+			expires_at ` + ts + ` not null,
+			used integer not null default 0,
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(parent_token_id) references api_tokens(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_codes_expires on oauth_codes(expires_at)`,
+		`create table if not exists oauth_tokens (
+			token_hash text primary key,
+			kind text not null,
+			grant_id text not null,
+			family_id text not null,
+			client_id text not null,
+			resource text not null,
+			expires_at ` + ts + ` not null,
+			rotated_at ` + ts + `,
+			revoked integer not null default 0,
+			foreign key(grant_id) references oauth_grants(id) on delete cascade
+		)`,
+		`create index if not exists idx_oauth_tokens_grant on oauth_tokens(grant_id)`,
+		`create index if not exists idx_oauth_tokens_family on oauth_tokens(family_id)`,
+		`create index if not exists idx_oauth_tokens_expires on oauth_tokens(expires_at)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -355,12 +355,48 @@ func TestSqliteDepsCleanupStopsPruneJob(t *testing.T) {
 
 // fakeMcpPruner records the cutoffs the MCP sweepers pass to the store.
 type fakeMcpPruner struct {
-	mu        sync.Mutex
-	settings  map[string]string
-	settErr   error
-	pruneErr  error
-	callCuts  []time.Time
-	imageNows []time.Time
+	mu         sync.Mutex
+	settings   map[string]string
+	settErr    error
+	pruneErr   error
+	callCuts   []time.Time
+	imageNows  []time.Time
+	oauthNows  []time.Time
+	clientCuts []time.Time
+}
+
+func (f *fakeMcpPruner) PruneOAuth(_ context.Context, now time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.oauthNows = append(f.oauthNows, now)
+	return 4, f.pruneErr
+}
+
+func (f *fakeMcpPruner) PruneOAuthClients(_ context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientCuts = append(f.clientCuts, before)
+	return 1, f.pruneErr
+}
+
+func TestPruneOAuthSweeps(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	p := &fakeMcpPruner{}
+	pruneOAuthOnce(context.Background(), p, now)
+	pruneOAuthClientsOnce(context.Background(), p, now)
+	if len(p.oauthNows) != 1 || !p.oauthNows[0].Equal(now) {
+		t.Fatalf("oauth prune now = %v, want [%v]", p.oauthNows, now)
+	}
+	if len(p.clientCuts) != 1 || !p.clientCuts[0].Equal(now.Add(-30*24*time.Hour)) {
+		t.Fatalf("client cutoff = %v, want [now-30d]", p.clientCuts)
+	}
+	// Errors are logged and swallowed.
+	e := &fakeMcpPruner{pruneErr: errors.New("db down")}
+	pruneOAuthOnce(context.Background(), e, now)
+	pruneOAuthClientsOnce(context.Background(), e, now)
+	if len(e.oauthNows) != 1 || len(e.clientCuts) != 1 {
+		t.Fatalf("store not called: %d %d", len(e.oauthNows), len(e.clientCuts))
+	}
 }
 
 func (f *fakeMcpPruner) SystemSettings(_ context.Context) (map[string]string, error) {

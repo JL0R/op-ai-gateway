@@ -241,7 +241,9 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 // TestSQLTokenMcpAccessAndServers. container_id and mcp_user_credentials
 // (migration 149) round-trip through TestMcpContainerServerStoreConformance;
 // mcp_signing_keys (migration 150) through TestMcpSigningKeyStoreConformance;
-// chats.pending_approval (migration 151) through TestMigration151.
+// chats.pending_approval (migration 151) through TestMigration151;
+// oauth_clients, oauth_grants, oauth_codes and oauth_tokens (migration 152)
+// through TestOAuthStoreConformance.
 func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"mcp_servers": {
@@ -252,6 +254,18 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		},
 		"mcp_signing_keys": {
 			seeded: []string{"activate_at", "created_at", "kid", "private_key", "public_jwk", "rotated_at"},
+		},
+		"oauth_clients": {
+			seeded: []string{"client_id", "client_name", "created_at", "fetched_at", "id", "kind", "last_used_at", "redirect_uris"},
+		},
+		"oauth_grants": {
+			seeded: []string{"client_id", "client_name", "created_at", "id", "last_used_at", "parent_token_id", "resource", "user_id"},
+		},
+		"oauth_codes": {
+			seeded: []string{"client_id", "client_name", "code_challenge", "code_hash", "expires_at", "parent_token_id", "redirect_uri", "resource", "used", "user_id"},
+		},
+		"oauth_tokens": {
+			seeded: []string{"client_id", "expires_at", "family_id", "grant_id", "kind", "resource", "revoked", "rotated_at", "token_hash"},
 		},
 		"resource_group_mcp_servers": {
 			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},

@@ -1627,6 +1627,13 @@ func TestEdgeProxyConfigCarriesTheStreamingAndHeaderRules(t *testing.T) {
 	if !strings.Contains(cfg, "location = /.well-known/jwks.json { proxy_pass ") {
 		t.Fatalf("missing the JWKS location:\n%s", cfg)
 	}
+	// The OAuth discovery documents and endpoints are prefix locations of their own, also
+	// inheriting the server-level set.
+	for _, loc := range []string{"location /.well-known/oauth- { proxy_pass ", "location /oauth/ { proxy_pass "} {
+		if !strings.Contains(cfg, loc) {
+			t.Fatalf("missing the OAuth location %q:\n%s", loc, cfg)
+		}
+	}
 	for _, loc := range []string{"location = /mcp {", "location /mcp/ {"} {
 		i := strings.Index(cfg, loc)
 		if i < 0 {

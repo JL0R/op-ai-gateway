@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/safefetch"
+	"op-ai-gateway/internal/storeerr"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// OAuth client handling of the MCP authorization server (spec 18.1 and 18.2):
+// the discovery documents, dynamic client registration (RFC 7591) and client ID
+// metadata documents.
+const (
+	// oauthScope is the only scope the authorization server knows.
+	oauthScope = "mcp"
+	// oauthRegisterPerHour is the dynamic registrations one IP may make per hour.
+	oauthRegisterPerHour = 20
+	// oauthRegisterWindow is the registration rate window.
+	oauthRegisterWindow = time.Hour
+	// oauthRegisterIPCap bounds the rate table; expired entries go first.
+	oauthRegisterIPCap = 10000
+	// oauthClientDocTTL is how long a fetched client metadata document is reused.
+	oauthClientDocTTL = time.Hour
+	// oauthClientDocTimeout and oauthClientDocMaxBytes bound the fetch (spec 18.2).
+	oauthClientDocTimeout  = 5 * time.Second
+	oauthClientDocMaxBytes = 64 << 10
+	// oauthMaxRedirectURIs and oauthMaxRedirectURILen bound what a client may register.
+	oauthMaxRedirectURIs   = 20
+	oauthMaxRedirectURILen = 2048
+	oauthClientNameMax     = 120
+	oauthDefaultClientName = "MCP client"
+)
+
+var (
+	// ErrOAuthRateLimited refuses a dynamic client registration over the per-IP
+	// rate (429).
+	ErrOAuthRateLimited = errors.New("oauth.rate_limited")
+	// ErrOAuthInvalidRedirectURI is RFC 7591's invalid_redirect_uri.
+	ErrOAuthInvalidRedirectURI = errors.New("invalid_redirect_uri")
+	// ErrOAuthInvalidClientMetadata is RFC 7591's invalid_client_metadata.
+	ErrOAuthInvalidClientMetadata = errors.New("invalid_client_metadata")
+	// ErrOAuthInvalidClient is an unknown client or a client metadata document
+	// that cannot be fetched or does not validate (invalid_client).
+	ErrOAuthInvalidClient = errors.New("invalid_client")
+)
+
+// OAuthProtectedResourceDTO is the protected-resource metadata of RFC 9728.
+type OAuthProtectedResourceDTO struct {
+	Resource               string   `json:"resource"`
+	AuthorizationServers   []string `json:"authorization_servers"`
+	ScopesSupported        []string `json:"scopes_supported"`
+	BearerMethodsSupported []string `json:"bearer_methods_supported"`
+}
+
+// OAuthServerMetadataDTO is the authorization-server metadata of RFC 8414.
+type OAuthServerMetadataDTO struct {
+	Issuer                                     string   `json:"issuer"`
+	AuthorizationEndpoint                      string   `json:"authorization_endpoint"`
+	TokenEndpoint                              string   `json:"token_endpoint"`
+	RegistrationEndpoint                       string   `json:"registration_endpoint"`
+	RevocationEndpoint                         string   `json:"revocation_endpoint"`
+	ResponseTypesSupported                     []string `json:"response_types_supported"`
+	GrantTypesSupported                        []string `json:"grant_types_supported"`
+	CodeChallengeMethodsSupported              []string `json:"code_challenge_methods_supported"`
+	TokenEndpointAuthMethodsSupported          []string `json:"token_endpoint_auth_methods_supported"`
+	ClientIDMetadataDocumentSupported          bool     `json:"client_id_metadata_document_supported"`
+	AuthorizationResponseIssParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
+	ScopesSupported                            []string `json:"scopes_supported"`
+}
+
+// OAuthRegisterRequest is the RFC 7591 client metadata the gateway reads.
+type OAuthRegisterRequest struct {
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	Scope                   string   `json:"scope"`
+}
+
+// OAuthClientDTO is the RFC 7591 registration response.
+type OAuthClientDTO struct {
+	ClientID                string   `json:"client_id"`
+	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+	Scope                   string   `json:"scope"`
+}
+
+// SetOAuthFetchOptions is the test seam of the client metadata fetch: tests pass
+// a function that relaxes the options to a loopback TLS server (safefetchtest).
+// It is nil in production.
+func (s *Service) SetOAuthFetchOptions(f func(safefetch.Options) safefetch.Options) {
+	s.oauthFetchOptions = f
+}
+
+// OAuthProtectedResource answers the protected-resource metadata of /mcp (empty
+// slug) or of /mcp/<slug>. An unknown slug is ErrMcpServerNotFound.
+func (s *Service) OAuthProtectedResource(ctx context.Context, slug string) (OAuthProtectedResourceDTO, error) {
+	base, err := s.mcpPublicBase()
+	if err != nil {
+		return OAuthProtectedResourceDTO{}, err
+	}
+	resource := base + "/mcp"
+	if slug != "" {
+		if _, err := s.routes.McpServerBySlug(ctx, slug); err != nil {
+			if errors.Is(err, storeerr.ErrNotFound) {
+				return OAuthProtectedResourceDTO{}, ErrMcpServerNotFound
+			}
+			return OAuthProtectedResourceDTO{}, err
+		}
+		resource += "/" + slug
+	}
+	return OAuthProtectedResourceDTO{
+		Resource:               resource,
+		AuthorizationServers:   []string{base},
+		ScopesSupported:        []string{oauthScope},
+		BearerMethodsSupported: []string{"header"},
+	}, nil
+}
+
+// OAuthAuthorizationServer answers the authorization-server metadata.
+func (s *Service) OAuthAuthorizationServer(context.Context) (OAuthServerMetadataDTO, error) {
+	base, err := s.mcpPublicBase()
+	if err != nil {
+		return OAuthServerMetadataDTO{}, err
+	}
+	return OAuthServerMetadataDTO{
+		Issuer:                                     base,
+		AuthorizationEndpoint:                      base + "/oauth/authorize",
+		TokenEndpoint:                              base + "/oauth/token",
+		RegistrationEndpoint:                       base + "/oauth/register",
+		RevocationEndpoint:                         base + "/oauth/revoke",
+		ResponseTypesSupported:                     []string{"code"},
+		GrantTypesSupported:                        []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported:              []string{"S256"},
+		TokenEndpointAuthMethodsSupported:          []string{"none"},
+		ClientIDMetadataDocumentSupported:          true,
+		AuthorizationResponseIssParameterSupported: true,
+		ScopesSupported:                            []string{oauthScope},
+	}, nil
+}
+
+// allowOAuthRegistration counts one registration attempt of ip and reports
+// whether it is within the per-hour rate.
+func (s *Service) allowOAuthRegistration(ip string, now time.Time) bool {
+	s.oauthRegMu.Lock()
+	defer s.oauthRegMu.Unlock()
+	if s.oauthRegs == nil {
+		s.oauthRegs = map[string][]time.Time{}
+	}
+	cutoff := now.Add(-oauthRegisterWindow)
+	if _, known := s.oauthRegs[ip]; !known && len(s.oauthRegs) >= oauthRegisterIPCap {
+		for k, stamps := range s.oauthRegs {
+			if len(stamps) == 0 || !stamps[len(stamps)-1].After(cutoff) {
+				delete(s.oauthRegs, k)
+			}
+		}
+	}
+	kept := s.oauthRegs[ip][:0]
+	for _, at := range s.oauthRegs[ip] {
+		if at.After(cutoff) {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) >= oauthRegisterPerHour {
+		s.oauthRegs[ip] = kept
+		return false
+	}
+	s.oauthRegs[ip] = append(kept, now)
+	return true
+}
+
+// RegisterOAuthClient is dynamic client registration (RFC 7591): it creates a
+// public client (token_endpoint_auth_method none). At most 20 attempts per hour
+// per ip are accepted (ErrOAuthRateLimited). Without a public base URL it is
+// ErrMcpPublicURLRequired.
+func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequest, ip string) (OAuthClientDTO, error) {
+	if _, err := s.mcpPublicBase(); err != nil {
+		return OAuthClientDTO{}, err
+	}
+	now := s.clock()
+	if !s.allowOAuthRegistration(ip, now) {
+		return OAuthClientDTO{}, ErrOAuthRateLimited
+	}
+	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > oauthMaxRedirectURIs {
+		return OAuthClientDTO{}, ErrOAuthInvalidRedirectURI
+	}
+	for _, u := range req.RedirectURIs {
+		if !ValidRedirectURI(u) {
+			return OAuthClientDTO{}, ErrOAuthInvalidRedirectURI
+		}
+	}
+	if m := req.TokenEndpointAuthMethod; m != "" && m != "none" {
+		return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
+	}
+	for _, g := range req.GrantTypes {
+		if g != "authorization_code" && g != "refresh_token" {
+			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
+		}
+	}
+	for _, rt := range req.ResponseTypes {
+		if rt != "code" {
+			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
+		}
+	}
+	for _, sc := range strings.Fields(req.Scope) {
+		if sc != oauthScope {
+			return OAuthClientDTO{}, ErrOAuthInvalidClientMetadata
+		}
+	}
+	name := cleanOAuthClientName(req.ClientName)
+	if name == "" {
+		name = oauthDefaultClientName
+	}
+	c := routing.OAuthClient{
+		ID:           "oac_" + compactRandomHex(16),
+		ClientID:     "oc_" + compactRandomHex(24),
+		Kind:         routing.OAuthClientDCR,
+		ClientName:   name,
+		RedirectURIs: append([]string{}, req.RedirectURIs...),
+		CreatedAt:    now,
+		LastUsedAt:   now,
+		FetchedAt:    now,
+	}
+	if err := s.routes.UpsertOAuthClient(ctx, c); err != nil {
+		return OAuthClientDTO{}, err
+	}
+	return OAuthClientDTO{
+		ClientID:                c.ClientID,
+		ClientIDIssuedAt:        now.Unix(),
+		ClientName:              name,
+		RedirectURIs:            c.RedirectURIs,
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "none",
+		Scope:                   oauthScope,
+	}, nil
+}
+
+// cleanOAuthClientName makes a client-supplied name safe to display: control
+// characters go, whitespace collapses, and the result is cut to 120 bytes at a
+// rune boundary.
+func cleanOAuthClientName(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case unicode.IsSpace(r):
+			b.WriteRune(' ')
+		case unicode.IsControl(r) || !unicode.IsPrint(r):
+		default:
+			b.WriteRune(r)
+		}
+	}
+	name := strings.Join(strings.Fields(b.String()), " ")
+	if len(name) > oauthClientNameMax {
+		name = name[:oauthClientNameMax]
+		for !utf8.ValidString(name) {
+			name = name[:len(name)-1]
+		}
+	}
+	return name
+}
+
+// ResolveOAuthClient returns the client for a client_id. An https client_id is a
+// client ID metadata document: fetched through safefetch and reused for an hour.
+// Any other client_id must be a registered client. An unknown client, a document
+// that cannot be fetched or fails validation is ErrOAuthInvalidClient (an
+// oversize document also matches safefetch.ErrTooLarge).
+func (s *Service) ResolveOAuthClient(ctx context.Context, clientID string) (routing.OAuthClient, error) {
+	cached, err := s.routes.OAuthClient(ctx, clientID)
+	if err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+		return routing.OAuthClient{}, err
+	}
+	known := err == nil
+	now := s.clock()
+	if !strings.HasPrefix(clientID, "https://") {
+		if !known || cached.Kind != routing.OAuthClientDCR {
+			return routing.OAuthClient{}, ErrOAuthInvalidClient
+		}
+		return cached, nil
+	}
+	if known && cached.Kind == routing.OAuthClientCIMD && now.Sub(cached.FetchedAt) < oauthClientDocTTL {
+		return cached, nil
+	}
+	doc, err := s.fetchOAuthClientDocument(ctx, clientID)
+	if err != nil {
+		return routing.OAuthClient{}, err
+	}
+	c := routing.OAuthClient{
+		ID:           "oac_" + compactRandomHex(16),
+		ClientID:     clientID,
+		Kind:         routing.OAuthClientCIMD,
+		ClientName:   doc.name,
+		RedirectURIs: doc.redirectURIs,
+		CreatedAt:    now,
+		LastUsedAt:   now,
+		FetchedAt:    now,
+	}
+	if known {
+		c.ID, c.CreatedAt, c.LastUsedAt = cached.ID, cached.CreatedAt, cached.LastUsedAt
+	}
+	if err := s.routes.UpsertOAuthClient(ctx, c); err != nil {
+		return routing.OAuthClient{}, err
+	}
+	return c, nil
+}
+
+type oauthClientDocument struct {
+	name         string
+	redirectURIs []string
+}
+
+func invalidOAuthClient(reason string, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("%w: %s: %w", ErrOAuthInvalidClient, reason, cause)
+	}
+	return fmt.Errorf("%w: %s", ErrOAuthInvalidClient, reason)
+}
+
+// fetchOAuthClientDocument reads and validates the metadata document at rawURL.
+func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (oauthClientDocument, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+		u.Path == "" || u.Path == "/" || len(rawURL) > oauthMaxRedirectURILen {
+		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
+	}
+	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes}
+	if s.oauthFetchOptions != nil {
+		opts = s.oauthFetchOptions(opts)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := safefetch.NewClient(opts).Do(req)
+	if err != nil {
+		return oauthClientDocument{}, invalidOAuthClient("the client metadata document cannot be fetched", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return oauthClientDocument{}, invalidOAuthClient(fmt.Sprintf("the client metadata document answered %d", resp.StatusCode), nil)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return oauthClientDocument{}, invalidOAuthClient("the client metadata document cannot be read", err)
+	}
+	var doc struct {
+		ClientID                string   `json:"client_id"`
+		ClientName              string   `json:"client_name"`
+		RedirectURIs            []string `json:"redirect_uris"`
+		TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+		ClientSecret            string   `json:"client_secret"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return oauthClientDocument{}, invalidOAuthClient("the client metadata document is not JSON", nil)
+	}
+	if doc.ClientID != rawURL {
+		return oauthClientDocument{}, invalidOAuthClient("client_id in the document differs from its URL", nil)
+	}
+	if doc.ClientSecret != "" || (doc.TokenEndpointAuthMethod != "" && doc.TokenEndpointAuthMethod != "none") {
+		return oauthClientDocument{}, invalidOAuthClient("only public clients are supported", nil)
+	}
+	if len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > oauthMaxRedirectURIs {
+		return oauthClientDocument{}, invalidOAuthClient("redirect_uris are missing or too many", nil)
+	}
+	for _, r := range doc.RedirectURIs {
+		if !ValidRedirectURI(r) {
+			return oauthClientDocument{}, invalidOAuthClient("a redirect_uri is not allowed", nil)
+		}
+	}
+	name := cleanOAuthClientName(doc.ClientName)
+	if name == "" {
+		name = u.Hostname()
+	}
+	return oauthClientDocument{name: name, redirectURIs: doc.RedirectURIs}, nil
+}
+
+var oauthLoopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}
+
+func isLoopbackRedirect(u *url.URL) bool {
+	return u.Scheme == "http" && oauthLoopbackHosts[strings.ToLower(u.Hostname())]
+}
+
+// privateUseScheme reports whether scheme is allowed as a private-use redirect
+// scheme: the known desktop apps, or a reverse-domain name (RFC 8252, 7.1).
+func privateUseScheme(scheme string) bool {
+	if scheme == "vscode" || scheme == "cursor" {
+		return true
+	}
+	if !strings.Contains(scheme, ".") {
+		return false
+	}
+	for _, label := range strings.Split(scheme, ".") {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ValidRedirectURI reports whether u may be registered as a redirect URI: an
+// https URI, a loopback http URI (127.0.0.1, [::1] or localhost, any port), or a
+// private-use scheme (vscode, cursor, or reverse-domain). No fragment, no
+// credentials.
+func ValidRedirectURI(raw string) bool {
+	if raw == "" || len(raw) > oauthMaxRedirectURILen {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Fragment != "" || u.User != nil || strings.Contains(raw, "#") {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Hostname() != ""
+	case "http":
+		return isLoopbackRedirect(u)
+	case "":
+		return false
+	default:
+		return privateUseScheme(u.Scheme)
+	}
+}
+
+// RedirectURIAllowed reports whether presented matches one of the registered
+// redirect URIs: exactly, or, for a loopback http URI, with the port ignored but
+// the host literal, path and query equal (RFC 8252, 7.3).
+func RedirectURIAllowed(registered []string, presented string) bool {
+	if !ValidRedirectURI(presented) {
+		return false
+	}
+	p, err := url.Parse(presented)
+	if err != nil {
+		return false
+	}
+	for _, r := range registered {
+		if r == presented {
+			return true
+		}
+		ru, err := url.Parse(r)
+		if err != nil || !isLoopbackRedirect(ru) || !isLoopbackRedirect(p) {
+			continue
+		}
+		if strings.EqualFold(ru.Hostname(), p.Hostname()) && ru.EscapedPath() == p.EscapedPath() && ru.RawQuery == p.RawQuery {
+			return true
+		}
+	}
+	return false
+}

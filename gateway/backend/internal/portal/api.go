@@ -425,8 +425,12 @@ type API interface {
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
 	MyMcpConnections(context.Context, auth.Token) ([]McpConnectionDTO, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
+	OAuthAuthorizationServer(context.Context) (OAuthServerMetadataDTO, error)
+	OAuthProtectedResource(context.Context, string) (OAuthProtectedResourceDTO, error)
 	OpenMcpBlob(int, []byte) ([]byte, error)
+	RegisterOAuthClient(context.Context, OAuthRegisterRequest, string) (OAuthClientDTO, error)
 	RequireMcpModule(context.Context) error
+	ResolveOAuthClient(context.Context, string) (routing.OAuthClient, error)
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	RotateMcpSigningKey(context.Context, auth.Token) error
 	SealMcpBlob([]byte) (int, []byte)

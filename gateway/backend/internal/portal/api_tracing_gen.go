@@ -2393,6 +2393,30 @@ func (_d *APIWithTracing) NotifyMirrorDependents(ctx context.Context, s1 string)
 	return
 }
 
+func (_d *APIWithTracing) OAuthAuthorizationServer(ctx context.Context) (o1 OAuthServerMetadataDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.OAuthAuthorizationServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.OAuthAuthorizationServer(ctx)
+}
+
+func (_d *APIWithTracing) OAuthProtectedResource(ctx context.Context, s1 string) (o1 OAuthProtectedResourceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.OAuthProtectedResource")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.OAuthProtectedResource(ctx, s1)
+}
+
 func (_d *APIWithTracing) OpenMcpBlob(i1 int, ba1 []byte) (ba2 []byte, err error) {
 	return _d.API.OpenMcpBlob(i1, ba1)
 }
@@ -2757,6 +2781,18 @@ func (_d *APIWithTracing) RegenerateNetbirdKey(ctx context.Context, t1 auth.Toke
 	return _d.API.RegenerateNetbirdKey(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) RegisterOAuthClient(ctx context.Context, o1 OAuthRegisterRequest, s1 string) (o2 OAuthClientDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RegisterOAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RegisterOAuthClient(ctx, o1, s1)
+}
+
 func (_d *APIWithTracing) ReissueAllCertificates(ctx context.Context, t1 auth.Token) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ReissueAllCertificates")
 	defer span.End()
@@ -3012,6 +3048,18 @@ func (_d *APIWithTracing) ResolveInviteAdminGroup(ctx context.Context, t1 auth.T
 		}
 	}()
 	return _d.API.ResolveInviteAdminGroup(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ResolveOAuthClient(ctx context.Context, s1 string) (o1 routing.OAuthClient, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResolveOAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResolveOAuthClient(ctx, s1)
 }
 
 func (_d *APIWithTracing) ResourceGroupAdminGroupCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminGroupCandidateDTO, err error) {

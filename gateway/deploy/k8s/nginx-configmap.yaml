@@ -396,6 +396,10 @@ data:
     # The gateway's JWKS (public keys container MCP servers verify its JWTs with);
     # public and unauthenticated, the server-level header set is inherited.
     location = /.well-known/jwks.json { proxy_pass http://op-gateway-backend:8080; }
+    # The MCP OAuth authorization server: discovery documents and /oauth/ endpoints.
+    # Public; the prefix cannot shadow the exact JWKS location or the ACME challenge.
+    location /.well-known/oauth- { proxy_pass http://op-gateway-backend:8080; }
+    location /oauth/ { proxy_pass http://op-gateway-backend:8080; }
     # Workload containers: /containers/<slug>/... is the gateway's proxy to a container's
     # HTTP port (a web UI, an API, its WebSockets and event streams). It is a WebSocket
     # location AND an upload location at once, so on top of the realtime block's upgrade

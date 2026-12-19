@@ -364,6 +364,18 @@ func (_d *RoutingStoreWithTracing) CoResidencyRulesByApplication(ctx context.Con
 	return _d.Store.CoResidencyRulesByApplication(ctx, appID)
 }
 
+func (_d *RoutingStoreWithTracing) ConsumeOAuthCode(ctx context.Context, hash string) (o1 _sourceRouting.OAuthCode, err error) {
+	ctx, span := Start(ctx, "routing.Store.ConsumeOAuthCode")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ConsumeOAuthCode(ctx, hash)
+}
+
 func (_d *RoutingStoreWithTracing) ContainerIDsInResourceGroups(ctx context.Context, rgIDs []string) (sa1 []string, err error) {
 	ctx, span := Start(ctx, "routing.Store.ContainerIDsInResourceGroups")
 	defer span.End()
@@ -494,6 +506,18 @@ func (_d *RoutingStoreWithTracing) CreateModelGroup(ctx context.Context, group _
 		}
 	}()
 	return _d.Store.CreateModelGroup(ctx, group)
+}
+
+func (_d *RoutingStoreWithTracing) CreateOAuthGrant(ctx context.Context, g _sourceRouting.OAuthGrant) (o1 _sourceRouting.OAuthGrant, err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateOAuthGrant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateOAuthGrant(ctx, g)
 }
 
 func (_d *RoutingStoreWithTracing) CreateResourceGroup(ctx context.Context, rg _sourceRouting.ResourceGroup) (err error) {
@@ -796,6 +820,18 @@ func (_d *RoutingStoreWithTracing) DeleteModelMappingCache(ctx context.Context, 
 	return _d.Store.DeleteModelMappingCache(ctx, mappingID)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteOAuthGrant(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteOAuthGrant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteOAuthGrant(ctx, id)
+}
+
 func (_d *RoutingStoreWithTracing) DeletePrincipalLimits(ctx context.Context, principalType string, principalID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeletePrincipalLimits")
 	defer span.End()
@@ -1058,6 +1094,30 @@ func (_d *RoutingStoreWithTracing) InsertMcpToolCall(ctx context.Context, c _sou
 		}
 	}()
 	return _d.Store.InsertMcpToolCall(ctx, c)
+}
+
+func (_d *RoutingStoreWithTracing) InsertOAuthCode(ctx context.Context, c _sourceRouting.OAuthCode) (err error) {
+	ctx, span := Start(ctx, "routing.Store.InsertOAuthCode")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InsertOAuthCode(ctx, c)
+}
+
+func (_d *RoutingStoreWithTracing) InsertOAuthToken(ctx context.Context, t _sourceRouting.OAuthToken) (err error) {
+	ctx, span := Start(ctx, "routing.Store.InsertOAuthToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InsertOAuthToken(ctx, t)
 }
 
 func (_d *RoutingStoreWithTracing) InsertServerAvailabilitySample(ctx context.Context, sample _sourceRouting.ServerAvailabilitySample) (err error) {
@@ -1456,6 +1516,66 @@ func (_d *RoutingStoreWithTracing) ModelSettings(ctx context.Context) (ma1 []_so
 	return _d.Store.ModelSettings(ctx)
 }
 
+func (_d *RoutingStoreWithTracing) OAuthClient(ctx context.Context, clientID string) (o1 _sourceRouting.OAuthClient, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthClient(ctx, clientID)
+}
+
+func (_d *RoutingStoreWithTracing) OAuthGrant(ctx context.Context, id string) (o1 _sourceRouting.OAuthGrant, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthGrant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthGrant(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) OAuthGrantsByParentToken(ctx context.Context, tokenID string) (oa1 []_sourceRouting.OAuthGrant, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthGrantsByParentToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthGrantsByParentToken(ctx, tokenID)
+}
+
+func (_d *RoutingStoreWithTracing) OAuthGrantsByUser(ctx context.Context, userID string) (oa1 []_sourceRouting.OAuthGrant, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthGrantsByUser")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthGrantsByUser(ctx, userID)
+}
+
+func (_d *RoutingStoreWithTracing) OAuthTokenByHash(ctx context.Context, hash string) (o1 _sourceRouting.OAuthToken, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthTokenByHash")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthTokenByHash(ctx, hash)
+}
+
 func (_d *RoutingStoreWithTracing) OpenRPCSession(ctx context.Context, s _sourceRouting.RPCSession) (err error) {
 	ctx, span := Start(ctx, "routing.Store.OpenRPCSession")
 	defer span.End()
@@ -1562,6 +1682,30 @@ func (_d *RoutingStoreWithTracing) PruneMcpToolCalls(ctx context.Context, before
 		}
 	}()
 	return _d.Store.PruneMcpToolCalls(ctx, before)
+}
+
+func (_d *RoutingStoreWithTracing) PruneOAuth(ctx context.Context, now time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneOAuth")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneOAuth(ctx, now)
+}
+
+func (_d *RoutingStoreWithTracing) PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneOAuthClients")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneOAuthClients(ctx, unusedBefore)
 }
 
 func (_d *RoutingStoreWithTracing) PruneRPCSessions(ctx context.Context, before time.Time) (err error) {
@@ -2090,6 +2234,30 @@ func (_d *RoutingStoreWithTracing) ResourceGroupsByVendorAccount(ctx context.Con
 		}
 	}()
 	return _d.Store.ResourceGroupsByVendorAccount(ctx, accountID)
+}
+
+func (_d *RoutingStoreWithTracing) RevokeOAuthFamily(ctx context.Context, familyID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.RevokeOAuthFamily")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.RevokeOAuthFamily(ctx, familyID)
+}
+
+func (_d *RoutingStoreWithTracing) RotateOAuthToken(ctx context.Context, hash string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.RotateOAuthToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.RotateOAuthToken(ctx, hash, at)
 }
 
 func (_d *RoutingStoreWithTracing) RuntimeSpecByID(ctx context.Context, id string) (r1 _sourceRouting.RuntimeSpec, b1 bool, err error) {
@@ -2944,6 +3112,30 @@ func (_d *RoutingStoreWithTracing) TelemetrySamples(ctx context.Context, serverI
 	return _d.Store.TelemetrySamples(ctx, serverID, from, to, limit)
 }
 
+func (_d *RoutingStoreWithTracing) TouchOAuthClient(ctx context.Context, clientID string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.TouchOAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.TouchOAuthClient(ctx, clientID, at)
+}
+
+func (_d *RoutingStoreWithTracing) TouchOAuthGrant(ctx context.Context, id string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.TouchOAuthGrant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.TouchOAuthGrant(ctx, id, at)
+}
+
 func (_d *RoutingStoreWithTracing) TransferCapabilities(ctx context.Context, serverID string) (t1 _sourceRouting.TransferCapabilities, b1 bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.TransferCapabilities")
 	defer span.End()
@@ -3650,6 +3842,18 @@ func (_d *RoutingStoreWithTracing) UpsertModelSetting(ctx context.Context, setti
 		}
 	}()
 	return _d.Store.UpsertModelSetting(ctx, setting)
+}
+
+func (_d *RoutingStoreWithTracing) UpsertOAuthClient(ctx context.Context, c _sourceRouting.OAuthClient) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpsertOAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpsertOAuthClient(ctx, c)
 }
 
 func (_d *RoutingStoreWithTracing) UpsertRPCMemberSpec(ctx context.Context, s _sourceRouting.RPCMemberSpec) (err error) {

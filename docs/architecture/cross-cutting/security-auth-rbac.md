@@ -1828,18 +1828,36 @@ load, and the error echoes only the HTTP status of a non-2xx response or the tra
 error, never the response body (a 2xx body that is no price list yields the JSON parse
 error, which names at most the offending character) ([External Vendor Accounts §5.6](external-vendor-accounts.md#56-cost-price-table-and-api-equivalent)).
 
-## 16. OIDC readiness
+## 16. OAuth authorization server (MCP only)
 
-The gateway's only implemented authentication method today is local
-email+password (optionally gated by TOTP, [§9](#9-totp-two-factor-authentication)).
-There is no OIDC/SSO integration, interface, or stub anywhere in the current
-codebase — a deployment that needs federated identity must front the gateway
-with its own identity-aware proxy for now. The session and scope model
-(cookie-carried opaque session ID, resolved server-side to an `auth.Token`)
-places no protocol-specific assumption in the request path, which keeps the
-door open for an OIDC login method to be added as an additional way to reach
-`IssueSession` without touching how sessions, CSRF, or scopes work once
-issued.
+The gateway is an OAuth 2.1 authorization server for exactly one purpose: letting an MCP client that
+knows only the `/mcp` URL log a user in through the browser ([MCP Gateway §17](mcp-gateway.md#17-oauth-browser-login-for-mcp-clients)).
+It is not an identity provider and not a general login method.
+
+- **Surface.** Discovery documents (RFC 9728, RFC 8414) and client registration are public and
+  unauthenticated by design; they publish no secrets. Everything they name is built from the one
+  fixed public base URL (`OP_AI_GATEWAY_PUBLIC_URL`), never from a request header, and they answer
+  `409 mcp.public_url_required` while it is unset.
+- **Clients are public.** No client secret exists. PKCE `S256` is the only method. A client is a
+  client ID metadata document (fetched only through `safefetch`: public addresses, 5 s, 64 KiB, no
+  redirects) or a dynamic registration (20 per hour per client IP; the IP is the peer address, or,
+  behind the edge proxy, the last `X-Forwarded-For` entry the proxy appended).
+- **Redirect URIs** are https, loopback `http` (127.0.0.1, `[::1]`, `localhost`; the port is ignored
+  when matching, the host literal, path and query are not), or a private-use scheme (`vscode`,
+  `cursor`, or reverse-domain). Everything else matches exactly.
+- **Secrets at rest.** Codes and tokens (later tasks) are stored as hashes only.
+- **No new rights.** A connected client inherits live from an API token chosen at consent; the
+  token is accepted only on `/mcp*`.
+
+### Still no OIDC login
+
+The gateway's only authentication method for the portal remains local email and password
+(optionally gated by TOTP, [§9](#9-totp-two-factor-authentication)). There is no OIDC/SSO
+integration; a deployment that needs federated identity must front the gateway with its own
+identity-aware proxy. The session and scope model (cookie-carried opaque session ID, resolved
+server-side to an `auth.Token`) places no protocol-specific assumption in the request path, which
+keeps the door open for an OIDC login method as an additional way to reach `IssueSession`.
+
 
 ---
 

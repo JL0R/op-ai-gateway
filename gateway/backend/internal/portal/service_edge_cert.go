@@ -1185,6 +1185,11 @@ server {
     # Public and unauthenticated; the server-level header set is inherited.
     location = /.well-known/jwks.json { proxy_pass %[1]s; }
 
+    # The MCP OAuth authorization server: discovery documents and /oauth/ endpoints.
+    # Public; the prefix cannot shadow the exact JWKS location above.
+    location /.well-known/oauth- { proxy_pass %[1]s; }
+    location /oauth/ { proxy_pass %[1]s; }
+
     # WebSocket agent-telemetry stream. Setting any proxy_set_header inside a
     # location DISCARDS the inherited set, so all of them are repeated here.
     location = /api/agent/v1/stream {

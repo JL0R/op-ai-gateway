@@ -4000,6 +4000,7 @@ type Store interface {
 	WorkloadKindsStore
 	WorkloadContainerStore
 	McpServerStore
+	OAuthStore
 	WorkloadEnergyStore
 	StorageCatalogStore
 	InstalledPackageStore

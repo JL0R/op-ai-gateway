@@ -8055,6 +8055,54 @@ paths:
       security: []
       responses:
         '200': { description: 'A JWKS document {"keys": [...]}' }
+  /.well-known/oauth-protected-resource:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of /mcp (RFC 9728)
+      description: >
+        Public, unauthenticated, CORS-open. 409 mcp.public_url_required while
+        OP_AI_GATEWAY_PUBLIC_URL is unset or the default.
+      security: []
+      responses:
+        '200': { description: 'resource, authorization_servers, scopes_supported, bearer_methods_supported' }
+        '409': { description: mcp.public_url_required }
+  /.well-known/oauth-protected-resource/mcp/{slug}:
+    get:
+      tags: [health]
+      summary: OAuth protected-resource metadata of one MCP server (RFC 9728)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      security: []
+      responses:
+        '200': { description: The metadata with resource <base>/mcp/<slug> }
+        '404': { description: mcp.server_not_found }
+        '409': { description: mcp.public_url_required }
+  /.well-known/oauth-authorization-server:
+    get:
+      tags: [health]
+      summary: OAuth authorization-server metadata (RFC 8414)
+      security: []
+      responses:
+        '200': { description: The authorization-server metadata }
+        '409': { description: mcp.public_url_required }
+  /oauth/register:
+    post:
+      tags: [health]
+      summary: Dynamic OAuth client registration (RFC 7591)
+      description: >
+        Registers a public client (token_endpoint_auth_method none). At most 20
+        registrations per hour per client IP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '201': { description: The registered client metadata }
+        '400': { description: invalid_redirect_uri or invalid_client_metadata }
+        '409': { description: mcp.public_url_required }
+        '429': { description: oauth.rate_limited }
   /.well-known/acme-challenge/{token}:
     get:
       tags: [health]

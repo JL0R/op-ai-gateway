@@ -143,7 +143,13 @@ type mcpPruner interface {
 	SystemSettings(ctx context.Context) (map[string]string, error)
 	PruneMcpToolCalls(ctx context.Context, before time.Time) (int64, error)
 	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
+	PruneOAuth(ctx context.Context, now time.Time) (int64, error)
+	PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (int64, error)
 }
+
+// oauthClientUnusedFor is how long a registered OAuth client may sit unused
+// before the daily sweep deletes it (spec 18.2).
+const oauthClientUnusedFor = 30 * 24 * time.Hour
 
 // startMcpPruneLoops launches the tool-call retention loop and the expired
 // image-id loop and returns one cancel stopping both. A package var so a test can
@@ -164,9 +170,52 @@ var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
 			Pass:      func(ctx context.Context) { pruneMcpImagesOnce(ctx, p, time.Now().UTC()) },
 		})
 	})
+	// Expired authorization codes and tokens hourly, unused clients daily.
+	cancelOAuth := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpImagePruneInterval },
+			Pass:      func(ctx context.Context) { pruneOAuthOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
+	cancelOAuthClients := startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpCallPruneInterval },
+			Pass:      func(ctx context.Context) { pruneOAuthClientsOnce(ctx, p, time.Now().UTC()) },
+		})
+	})
 	return func() {
 		cancelCalls()
 		cancelImages()
+		cancelOAuth()
+		cancelOAuthClients()
+	}
+}
+
+// pruneOAuthOnce deletes the expired OAuth codes and tokens. Errors are logged
+// and swallowed.
+func pruneOAuthOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	deleted, err := p.PruneOAuth(ctx, now)
+	if err != nil {
+		log.Printf("oauth prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("oauth prune: removed %d expired codes and tokens", deleted)
+	}
+}
+
+// pruneOAuthClientsOnce deletes the OAuth clients unused for 30 days. Errors are
+// logged and swallowed.
+func pruneOAuthClientsOnce(ctx context.Context, p mcpPruner, now time.Time) {
+	deleted, err := p.PruneOAuthClients(ctx, now.Add(-oauthClientUnusedFor))
+	if err != nil {
+		log.Printf("oauth client prune: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("oauth client prune: removed %d clients unused for 30 days", deleted)
 	}
 }
 

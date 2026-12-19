@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/portal"
+	"strings"
+)
+
+// The public OAuth discovery and registration endpoints of the MCP authorization
+// server (spec 18.1 and 18.2). They are unauthenticated by design and CORS-open,
+// because browser-based MCP clients read them cross-origin.
+const (
+	pathOAuthProtectedResource     = "/.well-known/oauth-protected-resource"
+	pathOAuthProtectedResourceMcp  = pathOAuthProtectedResource + "/mcp/"
+	pathOAuthAuthorizationServer   = "/.well-known/oauth-authorization-server"
+	pathOAuthRegister              = "/oauth/register"
+	oauthRegisterMaxBody           = 64 << 10
+	oauthMetadataCacheControl      = "max-age=60"
+	messageOAuthInvalidRegisterReq = "the registration request is not valid JSON client metadata"
+)
+
+// clientIP is the address a request came from for rate limiting. Behind the
+// edge proxy (loopback or private peer) it is the last X-Forwarded-For entry,
+// the one the proxy itself appended (nginx $proxy_add_x_forwarded_for); earlier
+// entries are client-controlled and are never read. A public peer is the client.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, perr := netip.ParseAddr(host)
+	if perr != nil || !(peer.IsLoopback() || peer.IsPrivate() || peer.IsLinkLocalUnicast()) {
+		return host
+	}
+	xff := r.Header.Values("X-Forwarded-For")
+	if len(xff) == 0 {
+		return host
+	}
+	parts := strings.Split(xff[len(xff)-1], ",")
+	last := strings.TrimSpace(parts[len(parts)-1])
+	if ip, err := netip.ParseAddr(last); err == nil {
+		return ip.Unmap().String()
+	}
+	return host
+}
+
+func writeOAuthCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}
+
+// oauthPreflight answers a CORS preflight; it reports whether it did.
+func oauthPreflight(w http.ResponseWriter, r *http.Request, methods string) bool {
+	if r.Method != http.MethodOptions {
+		return false
+	}
+	writeOAuthCORS(w)
+	w.Header().Set("Access-Control-Allow-Methods", methods)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, MCP-Protocol-Version")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func writeOAuthMetadataError(w http.ResponseWriter, err error) {
+	writeOAuthCORS(w)
+	writeMappedError(w, err, nil, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
+}
+
+func (s *Server) writeOAuthMetadata(w http.ResponseWriter, doc any) {
+	writeOAuthCORS(w)
+	w.Header().Set("Cache-Control", oauthMetadataCacheControl)
+	writeJSON(w, http.StatusOK, doc)
+}
+
+// handleOAuthProtectedResource backs GET /.well-known/oauth-protected-resource
+// (the /mcp endpoint) and GET /.well-known/oauth-protected-resource/mcp/<slug>.
+func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
+	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+		return
+	}
+	slug := ""
+	if r.URL.Path != pathOAuthProtectedResource {
+		slug = strings.TrimPrefix(r.URL.Path, pathOAuthProtectedResourceMcp)
+		if slug == "" || strings.Contains(slug, "/") || !strings.HasPrefix(r.URL.Path, pathOAuthProtectedResourceMcp) {
+			writeOAuthMetadataError(w, portal.ErrMcpServerNotFound)
+			return
+		}
+	}
+	doc, err := s.Portal.OAuthProtectedResource(r.Context(), slug)
+	if err != nil {
+		writeOAuthMetadataError(w, err)
+		return
+	}
+	s.writeOAuthMetadata(w, doc)
+}
+
+// handleOAuthAuthorizationServer backs GET /.well-known/oauth-authorization-server.
+func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.Request) {
+	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+		return
+	}
+	doc, err := s.Portal.OAuthAuthorizationServer(r.Context())
+	if err != nil {
+		writeOAuthMetadataError(w, err)
+		return
+	}
+	s.writeOAuthMetadata(w, doc)
+}
+
+// writeOAuthError is the RFC 6749 / 7591 error body.
+func writeOAuthError(w http.ResponseWriter, status int, code, description string) {
+	writeOAuthCORS(w)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
+}
+
+// handleOAuthRegister backs POST /oauth/register: dynamic client registration
+// (RFC 7591) for public clients. It answers 201 with the client metadata.
+func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	if oauthPreflight(w, r, "POST, OPTIONS") {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
+		return
+	}
+	var req portal.OAuthRegisterRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, oauthRegisterMaxBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeBodyTooLarge(w)
+			return
+		}
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", messageOAuthInvalidRegisterReq)
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", messageOAuthInvalidRegisterReq)
+		return
+	}
+	dto, err := s.Portal.RegisterOAuthClient(r.Context(), req, clientIP(r))
+	switch {
+	case err == nil:
+		writeOAuthCORS(w)
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusCreated, dto)
+	case errors.Is(err, portal.ErrOAuthInvalidRedirectURI):
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "a redirect URI must be https, a loopback http address or a private-use scheme, at most 20 of them")
+	case errors.Is(err, portal.ErrOAuthInvalidClientMetadata):
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only public clients with the authorization_code and refresh_token grants and the mcp scope are supported")
+	case errors.Is(err, portal.ErrOAuthRateLimited), errors.Is(err, portal.ErrMcpPublicURLRequired):
+		writeOAuthCORS(w)
+		writeMappedError(w, err, nil, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
+	default:
+		slog.ErrorContext(r.Context(), "oauth: client registration failed", "error", err)
+		writeOAuthError(w, http.StatusInternalServerError, "server_error", "the client could not be registered")
+	}
+}

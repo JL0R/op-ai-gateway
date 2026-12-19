@@ -227,6 +227,10 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
     || bad "$f: the ACME HTTP-01 challenge location is gone"
   grep -q '^[[:space:]]*location = /\.well-known/jwks\.json { proxy_pass ' "$f" \
     || bad "$f: the JWKS location is gone -- container MCP servers verify the gateway's JWTs against it"
+  grep -q '^[[:space:]]*location /\.well-known/oauth- { proxy_pass ' "$f" \
+    || bad "$f: the OAuth discovery location is gone -- MCP clients that know only the /mcp URL cannot log in"
+  grep -q '^[[:space:]]*location /oauth/ { proxy_pass ' "$f" \
+    || bad "$f: the /oauth/ location is gone -- MCP client registration and login depend on it"
   grep -q 'location = /api/agent/v1/stream' "$f" \
     || bad "$f: the agent WebSocket location is gone -- the agent transport depends on it"
   grep -q 'location = /api/portal/transcription-live ' "$f" \

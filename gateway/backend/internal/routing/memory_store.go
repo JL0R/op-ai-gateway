@@ -133,6 +133,14 @@ type MemoryStore struct {
 	mcpUserCredentials map[mcpCredentialKey]McpUserCredentials
 	// mcpSigningKeys mirrors mcp_signing_keys (migration 150), keyed by kid.
 	mcpSigningKeys map[string]McpSigningKey
+	// oauthClients (by client_id), oauthGrants, oauthCodes and oauthTokens mirror
+	// the migration 152 tables. Like mcpUserCredentials they have no user or token
+	// foreign key (users and tokens live in portal.MemoryDirectory); a grant's
+	// tokens do cascade with the grant.
+	oauthClients map[string]OAuthClient
+	oauthGrants  map[string]OAuthGrant
+	oauthCodes   map[string]OAuthCode
+	oauthTokens  map[string]OAuthToken
 	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
 	// by container id and the bucket's UTC minute. No cascade: the history
 	// outlives the container and the server, like the table without an FK.
@@ -316,6 +324,10 @@ func NewMemoryStore() *MemoryStore {
 		mcpImages:                      map[string]McpImage{},
 		mcpUserCredentials:             map[mcpCredentialKey]McpUserCredentials{},
 		mcpSigningKeys:                 map[string]McpSigningKey{},
+		oauthClients:                   map[string]OAuthClient{},
+		oauthGrants:                    map[string]OAuthGrant{},
+		oauthCodes:                     map[string]OAuthCode{},
+		oauthTokens:                    map[string]OAuthToken{},
 		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},

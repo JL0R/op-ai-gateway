@@ -1997,6 +1997,12 @@ func (s *Server) routes() {
 	// The JWKS the container MCP servers verify their JWTs with: public and
 	// unauthenticated by design (it holds public keys only).
 	s.mux.HandleFunc(pathJWKS, s.handleJWKS)
+	// The OAuth discovery documents and client registration of the MCP
+	// authorization server: public and unauthenticated by design.
+	s.mux.HandleFunc(pathOAuthProtectedResource, s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(pathOAuthProtectedResourceMcp, s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(pathOAuthAuthorizationServer, s.handleOAuthAuthorizationServer)
+	s.mux.HandleFunc(pathOAuthRegister, s.handleOAuthRegister)
 	s.mux.HandleFunc(pathPortalMcpSigningKeys, s.handlePortalMcpSigningKeys)
 	s.mux.HandleFunc(pathPortalMcpSigningKeys+"/rotate", s.handlePortalMcpSigningKeysRotate)
 	// The MCP gateway: bearer-only, on the public mux alone (the agent mux has

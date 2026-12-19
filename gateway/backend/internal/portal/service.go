@@ -21,6 +21,7 @@ import (
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/theme"
 	"op-ai-gateway/internal/ttlcache"
@@ -1195,6 +1196,12 @@ type Service struct {
 	mcpKeysMu    sync.Mutex
 	// mcpJWKS caches the public JWKS document for a few seconds.
 	mcpJWKS ttlcache.Cache[mcpJWKSResult]
+	// oauthRegs counts the dynamic client registrations per IP (oauthRegMu);
+	// oauthFetchOptions is the test seam of the client metadata fetch
+	// (service_oauth_clients.go).
+	oauthRegMu        sync.Mutex
+	oauthRegs         map[string][]time.Time
+	oauthFetchOptions func(safefetch.Options) safefetch.Options
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
