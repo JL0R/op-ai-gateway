@@ -408,9 +408,13 @@ type API interface {
 	VisibleUserIDs(context.Context, auth.Token) (map[string]bool, error)
 	VisionProbeMode(context.Context) string
 	VoiceRunHistory(context.Context, auth.Token, string, string) ([]ChatAPIMessage, error)
+	BeginOAuthAuthorization(context.Context, OAuthAuthorizeQuery) (string, error)
 	CreateMcpServer(context.Context, auth.Token, McpServerRequest) (McpServerDTO, error)
 	CurrentMcpSigningKey(context.Context) (mcpjwt.Key, error)
+	DecideOAuthConsent(context.Context, auth.Token, string, bool, string) (string, error)
 	DeleteMcpServer(context.Context, auth.Token, string) error
+	DeleteMyOAuthGrant(context.Context, auth.Token, string) error
+	ExchangeOAuthCode(context.Context, OAuthTokenRequest) (OAuthTokenResponse, error)
 	GetMcpServer(context.Context, auth.Token, string) (McpServerDTO, error)
 	ListMcpServers(context.Context, auth.Token) ([]McpServerDTO, error)
 	ListMcpSigningKeys(context.Context, auth.Token) ([]McpSigningKeyDTO, error)
@@ -425,14 +429,20 @@ type API interface {
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
 	MyMcpConnections(context.Context, auth.Token) ([]McpConnectionDTO, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
+	MyOAuthGrants(context.Context, auth.Token) ([]OAuthGrantDTO, error)
 	OAuthAuthorizationServer(context.Context) (OAuthServerMetadataDTO, error)
+	OAuthConsentRequest(context.Context, auth.Token, string) (OAuthConsentDTO, error)
+	OAuthGrantCounts(context.Context, auth.Token) (map[string]int, error)
 	OAuthProtectedResource(context.Context, string) (OAuthProtectedResourceDTO, error)
 	OpenMcpBlob(int, []byte) ([]byte, error)
 	PersistOAuthClient(context.Context, routing.OAuthClient) error
+	RefreshOAuthToken(context.Context, OAuthTokenRequest) (OAuthTokenResponse, error)
 	RegisterOAuthClient(context.Context, OAuthRegisterRequest, string) (OAuthClientDTO, error)
 	RequireMcpModule(context.Context) error
+	ResolveOAuthAccessToken(context.Context, string, string) (auth.Token, OAuthContext, error)
 	ResolveOAuthClient(context.Context, string, string) (routing.OAuthClient, error)
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
+	RevokeOAuthToken(context.Context, string, string) error
 	RotateMcpSigningKey(context.Context, auth.Token) error
 	SealMcpBlob([]byte) (int, []byte)
 	ServiceMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
@@ -442,6 +452,7 @@ type API interface {
 	SetMyMcpCredentials(context.Context, auth.Token, string, map[string]*string) (McpConnectionDTO, error)
 	SetResourceGroupMcpServers(context.Context, auth.Token, string, []string) error
 	TokenMcpCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
+	TokenOAuthGrants(context.Context, auth.Token, string) ([]OAuthGrantDTO, error)
 	UpdateMcpServer(context.Context, auth.Token, string, McpServerRequest) (McpServerDTO, error)
 }
 

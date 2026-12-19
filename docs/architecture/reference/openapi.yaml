@@ -5954,6 +5954,69 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/oauth-grants:
+    get:
+      tags: [portal]
+      summary: The caller's connected MCP OAuth applications
+      description: >
+        {data: [{id, client_id, client_name, redirect_host, resource,
+        parent_token_id, parent_token_name, created_at, last_used_at}]},
+        newest first.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/me/oauth-grants/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [portal]
+      summary: Disconnect a connected application
+      description: >
+        Deletes the grant and its tokens. Another user's or an unknown grant
+        is 404 oauth.grant_not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [], csrfHeader: [] }]
+      responses:
+        '204': { description: Disconnected }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/oauth/requests/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: A pending MCP OAuth authorization request (consent page data)
+      description: >
+        {request_id, client_id, client_name, redirect_host, resource,
+        server_slug, server_name, parent_tokens, expires_at}. Portal session
+        only (an API token is 403); the first user who opens it owns it; 404
+        oauth.request_not_found for an unknown, expired, decided or foreign
+        request.
+      security: [{ sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/portal/oauth/requests/{id}/decision:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Allow or deny a pending MCP OAuth authorization request
+      description: >
+        Body {"allow": bool, "parent_token_id": string}; answers
+        {"redirect_url"} carrying code, state and iss (allow) or
+        error=access_denied, state and iss (deny). 400
+        oauth.parent_token_invalid, 404 oauth.request_not_found.
+      security: [{ sessionCookie: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/mcp-servers:
     get:
       tags: [portal]
@@ -6137,6 +6200,19 @@ paths:
         '204': { description: Rotated }
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/tokens/{id}/oauth-grants:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: MCP OAuth connections inheriting from one of the caller's tokens
+      description: >
+        {data: [...]} of the same items as /api/portal/me/oauth-grants; any
+        token but the caller's own is 404 portal.token_not_found.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/tokens/{id}/mcp-calls:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -8103,6 +8179,56 @@ paths:
         '400': { description: invalid_redirect_uri or invalid_client_metadata }
         '409': { description: mcp.public_url_required }
         '429': { description: oauth.rate_limited }
+  /oauth/authorize:
+    get:
+      tags: [health]
+      summary: OAuth authorization request (MCP clients)
+      description: >
+        PKCE S256, scope mcp, resource <base>/mcp or <base>/mcp/<slug>. 302 to
+        /portal/oauth/consent?request=<id> (the portal shows its login first
+        without a session); a refusal 302 back to the client with error, state
+        and iss; an unknown client or redirect_uri a static 400 page.
+      security: []
+      responses:
+        '302': { description: To the consent page or back to the client }
+        '400': { description: Static error page (not redirected) }
+        '409': { description: mcp.public_url_required }
+        '429': { description: Too many authorization requests from this address }
+  /oauth/token:
+    post:
+      tags: [health]
+      summary: OAuth token endpoint (authorization_code, refresh_token)
+      description: >
+        Form-encoded. Public clients only. Answers access_token (opmcp_at_...,
+        1 h), refresh_token (opmcp_rt_..., 30 days, rotated on every use),
+        token_type Bearer, expires_in, scope mcp; errors as
+        {error, error_description}. Never cached.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object }
+      responses:
+        '200': { description: The token response }
+        '400': { description: invalid_request, invalid_grant, invalid_scope or unsupported_grant_type }
+        '409': { description: mcp.public_url_required }
+  /oauth/revoke:
+    post:
+      tags: [health]
+      summary: OAuth token revocation (RFC 7009)
+      description: >
+        Form field token (and token_type_hint). Always 200; a known token's
+        grant is disconnected. 400 invalid_request without token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object }
+      responses:
+        '200': { description: Revoked or unknown }
+        '400': { description: invalid_request }
   /.well-known/acme-challenge/{token}:
     get:
       tags: [health]

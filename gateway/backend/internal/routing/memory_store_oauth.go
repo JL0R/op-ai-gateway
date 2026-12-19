@@ -136,6 +136,17 @@ func (m *MemoryStore) OAuthGrantsByParentToken(_ context.Context, tokenID string
 	return m.oauthGrantsWhere(func(g OAuthGrant) bool { return g.ParentTokenID == tokenID }), nil
 }
 
+// OAuthGrantCountsByUser counts the grants per user.
+func (m *MemoryStore) OAuthGrantCountsByUser(context.Context) (map[string]int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := map[string]int{}
+	for _, g := range m.oauthGrants {
+		out[g.UserID]++
+	}
+	return out, nil
+}
+
 // TouchOAuthGrant sets last_used_at.
 func (m *MemoryStore) TouchOAuthGrant(_ context.Context, id string, at time.Time) error {
 	m.mu.Lock()

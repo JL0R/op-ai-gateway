@@ -1045,6 +1045,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		Users: b.Users, Tokens: b.Tokens, Usage: b.Usage, Routes: tracedRoutes, ModelLister: mux,
 		SystemSettings: b.SystemSettings, UIPrefs: b.UIPrefs, Captures: b.Captures, Chats: b.Chats,
 		Cipher: b.Cipher, CertCipher: b.CertCipher,
+		OAuthAccessTTL: cfg.OAuthAccessTTL, OAuthRefreshTTL: cfg.OAuthRefreshTTL,
 		CertEdgeOutputDir: cfg.CertEdgeOutputDir, CertEdgeProbeTarget: cfg.CertEdgeProbeTarget,
 		Reachability: appHealth, LoadedModels: loadedModels, AgentPresence: agentPresence, AgentClockOffsets: agentPresence, AgentFeatures: agentFeatures,
 		AgentCertReports: agentCertReports, AgentTransport: agentTransport,

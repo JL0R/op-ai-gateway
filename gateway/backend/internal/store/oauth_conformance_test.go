@@ -91,6 +91,9 @@ func TestOAuthStoreConformance(t *testing.T) {
 		if got, err := s.OAuthGrantsByUser(ctx, "nobody"); err != nil || got == nil || len(got) != 0 {
 			t.Fatalf("empty list = %#v, %v", got, err)
 		}
+		if got, err := s.OAuthGrantCountsByUser(ctx); err != nil || !reflect.DeepEqual(got, map[string]int{"u_o": 2}) {
+			t.Fatalf("counts = %v, %v; want u_o: 2", got, err)
+		}
 		if err := s.TouchOAuthGrant(ctx, "g1", now.Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}

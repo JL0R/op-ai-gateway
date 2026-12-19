@@ -291,6 +291,12 @@ func TestMCPBearerOnly(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != `Bearer realm="op-ai-gateway"` {
 		t.Errorf("no header = %d %q; want 401 with the realm", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
 	}
+	// Without a public base URL an OAuth-shaped bearer gets the same realm
+	// challenge (TestMcp401CarriesResourceMetadata covers the configured form).
+	resp, _ = e.do(t, http.MethodPost, "/mcp", "opmcp_at_unknown", nil)
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != `Bearer realm="op-ai-gateway"` {
+		t.Errorf("OAuth bearer without a public URL = %d %q; want 401 with the realm", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+	}
 	resp, _ = e.do(t, http.MethodPost, "/mcp", "", func(r *http.Request) { r.Header.Set("Cookie", "op_session=anything") })
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("cookie only = %d; want 401", resp.StatusCode)

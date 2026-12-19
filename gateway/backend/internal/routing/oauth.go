@@ -102,6 +102,9 @@ type OAuthStore interface {
 	// OAuthGrantsByParentToken lists the grants inheriting from the token,
 	// newest first; never nil.
 	OAuthGrantsByParentToken(ctx context.Context, tokenID string) ([]OAuthGrant, error)
+	// OAuthGrantCountsByUser counts the grants per user id (users without a
+	// grant are absent); never nil.
+	OAuthGrantCountsByUser(ctx context.Context) (map[string]int, error)
 	// TouchOAuthGrant sets last_used_at; a no-op for an unknown grant.
 	TouchOAuthGrant(ctx context.Context, id string, at time.Time) error
 	// DeleteOAuthGrant deletes the grant and its tokens; an unknown id is ErrNotFound.

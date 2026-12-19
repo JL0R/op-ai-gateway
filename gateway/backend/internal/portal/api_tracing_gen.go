@@ -326,6 +326,18 @@ func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
 	return
 }
 
+func (_d *APIWithTracing) BeginOAuthAuthorization(ctx context.Context, o1 OAuthAuthorizeQuery) (s1 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.BeginOAuthAuthorization")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.BeginOAuthAuthorization(ctx, o1)
+}
+
 func (_d *APIWithTracing) BeginVendorAccountConnect(ctx context.Context, t1 auth.Token, s1 string) (s2 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.BeginVendorAccountConnect")
 	defer span.End()
@@ -984,6 +996,18 @@ func (_d *APIWithTracing) Dashboard(ctx context.Context, t1 auth.Token) (d1 Dash
 	return _d.API.Dashboard(ctx, t1)
 }
 
+func (_d *APIWithTracing) DecideOAuthConsent(ctx context.Context, t1 auth.Token, s1 string, b1 bool, s2 string) (s3 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DecideOAuthConsent")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DecideOAuthConsent(ctx, t1, s1, b1, s2)
+}
+
 func (_d *APIWithTracing) DeleteApplication(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteApplication")
 	defer span.End()
@@ -1142,6 +1166,18 @@ func (_d *APIWithTracing) DeleteModelGroup(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.DeleteModelGroup(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DeleteMyOAuthGrant(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMyOAuthGrant")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteMyOAuthGrant(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DeleteProject(ctx context.Context, t1 auth.Token, s1 string) (err error) {
@@ -1400,6 +1436,18 @@ func (_d *APIWithTracing) EnrollGatewaySidecar(ctx context.Context, t1 auth.Toke
 		}
 	}()
 	return _d.API.EnrollGatewaySidecar(ctx, t1)
+}
+
+func (_d *APIWithTracing) ExchangeOAuthCode(ctx context.Context, o1 OAuthTokenRequest) (o2 OAuthTokenResponse, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ExchangeOAuthCode")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ExchangeOAuthCode(ctx, o1)
 }
 
 func (_d *APIWithTracing) ExternalThemeAsset(s1 string, s2 string) (s3 string, b1 bool) {
@@ -2234,6 +2282,18 @@ func (_d *APIWithTracing) MyMcpServers(ctx context.Context, t1 auth.Token) (ma1 
 	return _d.API.MyMcpServers(ctx, t1)
 }
 
+func (_d *APIWithTracing) MyOAuthGrants(ctx context.Context, t1 auth.Token) (oa1 []OAuthGrantDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyOAuthGrants")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyOAuthGrants(ctx, t1)
+}
+
 func (_d *APIWithTracing) MyProjects(ctx context.Context, t1 auth.Token) (pa1 []ProjectRefDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyProjects")
 	defer span.End()
@@ -2403,6 +2463,30 @@ func (_d *APIWithTracing) OAuthAuthorizationServer(ctx context.Context) (o1 OAut
 		}
 	}()
 	return _d.API.OAuthAuthorizationServer(ctx)
+}
+
+func (_d *APIWithTracing) OAuthConsentRequest(ctx context.Context, t1 auth.Token, s1 string) (o1 OAuthConsentDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.OAuthConsentRequest")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.OAuthConsentRequest(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) OAuthGrantCounts(ctx context.Context, t1 auth.Token) (m1 map[string]int, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.OAuthGrantCounts")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.OAuthGrantCounts(ctx, t1)
 }
 
 func (_d *APIWithTracing) OAuthProtectedResource(ctx context.Context, s1 string) (o1 OAuthProtectedResourceDTO, err error) {
@@ -2757,6 +2841,18 @@ func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a
 	return _d.API.RecordTransferReport(ctx, s1, a1)
 }
 
+func (_d *APIWithTracing) RefreshOAuthToken(ctx context.Context, o1 OAuthTokenRequest) (o2 OAuthTokenResponse, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RefreshOAuthToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RefreshOAuthToken(ctx, o1)
+}
+
 func (_d *APIWithTracing) RefreshVendorAccountModels(ctx context.Context, t1 auth.Token, s1 string) (v1 VendorAccountDTO, r1 RefreshResult, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RefreshVendorAccountModels")
 	defer span.End()
@@ -3062,6 +3158,18 @@ func (_d *APIWithTracing) ResolveInviteAdminGroup(ctx context.Context, t1 auth.T
 	return _d.API.ResolveInviteAdminGroup(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ResolveOAuthAccessToken(ctx context.Context, s1 string, s2 string) (t1 auth.Token, o1 OAuthContext, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResolveOAuthAccessToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResolveOAuthAccessToken(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) ResolveOAuthClient(ctx context.Context, s1 string, s2 string) (o1 routing.OAuthClient, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResolveOAuthClient")
 	defer span.End()
@@ -3192,6 +3300,18 @@ func (_d *APIWithTracing) RevokeAgentToken(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.RevokeAgentToken(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) RevokeOAuthToken(ctx context.Context, s1 string, s2 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeOAuthToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RevokeOAuthToken(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) RotateCertificateCA(ctx context.Context, t1 auth.Token) (err error) {
@@ -4183,6 +4303,18 @@ func (_d *APIWithTracing) TokenMcpCalls(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.TokenMcpCalls(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) TokenOAuthGrants(ctx context.Context, t1 auth.Token, s1 string) (oa1 []OAuthGrantDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.TokenOAuthGrants")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.TokenOAuthGrants(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) ToolRoundsHistory(ctx context.Context, s1 string, ta1 []ToolRound, b1 bool) (ca1 []ChatAPIMessage, err error) {

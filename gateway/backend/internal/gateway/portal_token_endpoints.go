@@ -147,6 +147,8 @@ func (s *Server) handlePortalTokenItem(w http.ResponseWriter, r *http.Request) {
 		s.handlePortalTokenRotate(w, r, id)
 	case len(parts) == 2 && parts[1] == "mcp-calls": // /{id}/mcp-calls
 		s.handlePortalTokenMcpCalls(w, r, id)
+	case len(parts) == 2 && parts[1] == "oauth-grants": // /{id}/oauth-grants
+		s.handlePortalTokenOAuthGrants(w, r, id)
 	default:
 		writeJSON(w, http.StatusNotFound, apierror.Response(portal.CodeTokenNotFound, msgTokenNotFound, ""))
 	}

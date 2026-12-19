@@ -1540,6 +1540,18 @@ func (_d *RoutingStoreWithTracing) OAuthGrant(ctx context.Context, id string) (o
 	return _d.Store.OAuthGrant(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) OAuthGrantCountsByUser(ctx context.Context) (m1 map[string]int, err error) {
+	ctx, span := Start(ctx, "routing.Store.OAuthGrantCountsByUser")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OAuthGrantCountsByUser(ctx)
+}
+
 func (_d *RoutingStoreWithTracing) OAuthGrantsByParentToken(ctx context.Context, tokenID string) (oa1 []_sourceRouting.OAuthGrant, err error) {
 	ctx, span := Start(ctx, "routing.Store.OAuthGrantsByParentToken")
 	defer span.End()

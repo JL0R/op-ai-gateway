@@ -2010,6 +2010,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(strings.TrimSuffix(pathOAuthProtectedResourceMcp, "/"), s.handleOAuthProtectedResource)
 	s.mux.HandleFunc(pathOAuthAuthorizationServer, s.handleOAuthAuthorizationServer)
 	s.mux.HandleFunc(pathOAuthRegister, s.handleOAuthRegister)
+	// The authorization, token and revocation endpoints (unauthenticated: the
+	// code, its PKCE verifier or the refresh token authenticate) and the
+	// portal's consent and connected-application routes (session).
+	s.mux.HandleFunc(pathOAuthAuthorize, s.handleOAuthAuthorize)
+	s.mux.HandleFunc(pathOAuthToken, s.handleOAuthToken)
+	s.mux.HandleFunc(pathOAuthRevoke, s.handleOAuthRevoke)
+	s.mux.HandleFunc(pathPortalOAuthRequests, s.handlePortalOAuthRequest)
+	s.mux.HandleFunc(pathPortalMyOAuthGrants, s.handlePortalMyOAuthGrants)
+	s.mux.HandleFunc(pathPortalMyOAuthGrants+"/", s.handlePortalMyOAuthGrants)
 	s.mux.HandleFunc(pathPortalMcpSigningKeys, s.handlePortalMcpSigningKeys)
 	s.mux.HandleFunc(pathPortalMcpSigningKeys+"/rotate", s.handlePortalMcpSigningKeysRotate)
 	// The MCP gateway: bearer-only, on the public mux alone (the agent mux has

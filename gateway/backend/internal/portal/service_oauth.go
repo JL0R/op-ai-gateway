@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net/url"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"op-ai-gateway/internal/storeerr"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The OAuth 2.1 authorization flow of the MCP authorization server (spec 18.3
+// to 18.5): the authorization request and consent, the token endpoint with
+// PKCE and refresh rotation, revocation, and the resolution of an access token
+// on /mcp*. A grant inherits live from the API token the user picked at
+// consent (the parent token); its access token is valid only on /mcp*, and only
+// the gateway's handleMCP resolves it.
+const (
+	// OAuthAccessTokenPrefix and OAuthRefreshTokenPrefix mark the two opaque
+	// token kinds; each is followed by 43 base64url characters (32 random bytes).
+	OAuthAccessTokenPrefix  = "opmcp_at_"
+	OAuthRefreshTokenPrefix = "opmcp_rt_"
+
+	// DefaultOAuthAccessTTL and DefaultOAuthRefreshTTL are the token lifetimes
+	// without the env knobs; the refresh lifetime slides with every rotation.
+	DefaultOAuthAccessTTL  = time.Hour
+	DefaultOAuthRefreshTTL = 720 * time.Hour
+
+	// oauthCodeTTL is the authorization code's lifetime, oauthRequestTTL how
+	// long a pending authorization request waits for the consent.
+	oauthCodeTTL    = 60 * time.Second
+	oauthRequestTTL = 10 * time.Minute
+	// oauthPendingMax bounds the pending requests (expired ones go first);
+	// oauthAuthorizePerHour is the authorization requests one IP may start per
+	// hour (the endpoint is unauthenticated).
+	oauthPendingMax       = 10000
+	oauthAuthorizePerHour = 120
+	// oauthTouchEvery throttles the last-used writes to one per grant per ten
+	// minutes; oauthTouchedMax bounds the throttle table.
+	oauthTouchEvery = 10 * time.Minute
+	oauthTouchedMax = 10000
+	// oauthStateMax and oauthResourceMax bound the echoed parameters.
+	oauthStateMax    = 1024
+	oauthResourceMax = 2048
+)
+
+// The OAuth error codes the flow answers with (RFC 6749 4.1.2.1 and 5.2,
+// RFC 8707).
+const (
+	OAuthErrInvalidRequest          = "invalid_request"
+	OAuthErrInvalidClient           = "invalid_client"
+	OAuthErrInvalidGrant            = "invalid_grant"
+	OAuthErrUnsupportedGrantType    = "unsupported_grant_type"
+	OAuthErrUnsupportedResponseType = "unsupported_response_type"
+	OAuthErrInvalidScope            = "invalid_scope"
+	OAuthErrInvalidTarget           = "invalid_target"
+	OAuthErrAccessDenied            = "access_denied"
+)
+
+var (
+	// ErrOAuthRequestNotFound is an unknown, expired, decided or foreign
+	// pending authorization request (404).
+	ErrOAuthRequestNotFound = errors.New("oauth.request_not_found")
+	// ErrOAuthParentTokenInvalid is a consent naming a parent token that is not
+	// one of the user's candidates (400).
+	ErrOAuthParentTokenInvalid = errors.New("oauth.parent_token_invalid")
+	// ErrOAuthGrantNotFound is an unknown or foreign grant (404).
+	ErrOAuthGrantNotFound = errors.New("oauth.grant_not_found")
+)
+
+// OAuthError is an OAuth protocol error. An authorization-endpoint error that
+// may go back to the client carries the redirect; RedirectURL is empty when it
+// must not be redirected (an unknown client or redirect_uri, RFC 6749 4.1.2.1).
+type OAuthError struct {
+	Code        string
+	Description string
+	redirectURI string
+	state       string
+	issuer      string
+}
+
+func (e *OAuthError) Error() string { return e.Code + ": " + e.Description }
+
+// RedirectURL is the client's redirect URI carrying error, state and iss, or ""
+// when the error is answered to the browser instead.
+func (e *OAuthError) RedirectURL() string {
+	if e.redirectURI == "" {
+		return ""
+	}
+	params := url.Values{"error": {e.Code}, "error_description": {e.Description}, "iss": {e.issuer}}
+	if e.state != "" {
+		params.Set("state", e.state)
+	}
+	return withQuery(e.redirectURI, params)
+}
+
+func oauthErr(code, description string) *OAuthError {
+	return &OAuthError{Code: code, Description: description}
+}
+
+// withQuery adds params to raw's query, keeping what it already carries.
+func withQuery(raw string, params url.Values) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for k, v := range params {
+		q[k] = v
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// OAuthAuthorizeQuery is the authorization request (GET /oauth/authorize) plus
+// the client's address for the per-IP limits.
+type OAuthAuthorizeQuery struct {
+	ClientID            string
+	RedirectURI         string
+	ResponseType        string
+	Scope               string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	Resource            string
+	IP                  string
+}
+
+// OAuthParentTokenDTO is one parent-token candidate of the consent page.
+type OAuthParentTokenDTO struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	McpAccess   string     `json:"mcp_access"`
+	ProjectName string     `json:"project_name,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+}
+
+// OAuthConsentDTO is what the consent page shows: the client, where it
+// redirects, the resource (ServerSlug empty for the aggregate /mcp) and the
+// user's parent-token candidates.
+type OAuthConsentDTO struct {
+	RequestID    string                `json:"request_id"`
+	ClientID     string                `json:"client_id"`
+	ClientName   string                `json:"client_name"`
+	RedirectHost string                `json:"redirect_host"`
+	Resource     string                `json:"resource"`
+	ServerSlug   string                `json:"server_slug,omitempty"`
+	ServerName   string                `json:"server_name,omitempty"`
+	ParentTokens []OAuthParentTokenDTO `json:"parent_tokens"`
+	ExpiresAt    time.Time             `json:"expires_at"`
+}
+
+// OAuthTokenRequest is a token endpoint request (form fields of POST
+// /oauth/token).
+type OAuthTokenRequest struct {
+	GrantType    string
+	Code         string
+	RedirectURI  string
+	ClientID     string
+	CodeVerifier string
+	RefreshToken string
+	Resource     string
+	Scope        string
+}
+
+// OAuthTokenResponse is the RFC 6749 5.1 token response.
+type OAuthTokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+	Scope        string `json:"scope"`
+}
+
+// OAuthContext is what an OAuth access token adds to its parent token on /mcp*.
+type OAuthContext struct {
+	ClientID string
+	GrantID  string
+}
+
+// OAuthGrantDTO is one connected application (a grant) as its user and the
+// parent token's detail see it.
+type OAuthGrantDTO struct {
+	ID              string    `json:"id"`
+	ClientID        string    `json:"client_id"`
+	ClientName      string    `json:"client_name"`
+	RedirectHost    string    `json:"redirect_host"`
+	Resource        string    `json:"resource"`
+	ParentTokenID   string    `json:"parent_token_id"`
+	ParentTokenName string    `json:"parent_token_name"`
+	CreatedAt       time.Time `json:"created_at"`
+	LastUsedAt      time.Time `json:"last_used_at"`
+}
+
+// oauthPending is a validated authorization request waiting for the consent.
+// userID binds it to the first user who opened it.
+type oauthPending struct {
+	client      routing.OAuthClient
+	redirectURI string
+	state       string
+	challenge   string
+	resource    string
+	serverSlug  string
+	serverName  string
+	userID      string
+	expires     time.Time
+}
+
+// oauthFlowState is the in-memory state of the flow. Its zero value is usable;
+// the TTLs are zero for the defaults.
+type oauthFlowState struct {
+	accessTTL  time.Duration
+	refreshTTL time.Duration
+
+	mu      sync.Mutex
+	pending map[string]*oauthPending
+	touched map[string]time.Time
+}
+
+func (s *Service) oauthAccessTTL() time.Duration {
+	if s.oauthFlow.accessTTL > 0 {
+		return s.oauthFlow.accessTTL
+	}
+	return DefaultOAuthAccessTTL
+}
+
+func (s *Service) oauthRefreshTTL() time.Duration {
+	if s.oauthFlow.refreshTTL > 0 {
+		return s.oauthFlow.refreshTTL
+	}
+	return DefaultOAuthRefreshTTL
+}
+
+// oauthRandom is 32 random bytes, base64url without padding (43 characters).
+func oauthRandom() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// oauthHash is how codes and tokens are stored: SHA-256, hex.
+func oauthHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// oauthGrantID is the grant id the exchange of the code with codeHash creates.
+// It is derived from the code, so a code presented twice finds the grant its
+// first use created (RFC 6749 4.1.2).
+func oauthGrantID(codeHash string) string {
+	return "oag_" + oauthHash("grant:" + codeHash)[:32]
+}
+
+// isBase64URL reports whether s consists of base64url characters only.
+func isBase64URL(s string) bool {
+	for _, r := range s {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// validCodeVerifier is RFC 7636 4.1: 43 to 128 unreserved characters.
+func validCodeVerifier(v string) bool {
+	if len(v) < 43 || len(v) > 128 {
+		return false
+	}
+	for _, r := range v {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_' || r == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+// redirectHost is the part of a redirect URI the consent page shows: the host
+// of an https URI, the loopback host (the port is ignored), or the scheme and
+// host of a private-use URI.
+func redirectHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Host
+	case "http":
+		return u.Hostname()
+	default:
+		if u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
+		return u.Scheme + ":"
+	}
+}
+
+// oauthResource checks resource against the public base: <base>/mcp, or
+// <base>/mcp/<slug> of an existing server (its slug and name are returned).
+// Anything else is invalid_target.
+func (s *Service) oauthResource(ctx context.Context, base, resource string) (slug, name string, err error) {
+	if resource == base+"/mcp" {
+		return "", "", nil
+	}
+	rest, ok := strings.CutPrefix(resource, base+"/mcp/")
+	if !ok || rest == "" || strings.ContainsAny(rest, "/?#%") || len(resource) > oauthResourceMax {
+		return "", "", oauthErr(OAuthErrInvalidTarget, "resource must be "+base+"/mcp or "+base+"/mcp/<slug> of an existing server")
+	}
+	srv, err := s.routes.McpServerBySlug(ctx, rest)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return "", "", oauthErr(OAuthErrInvalidTarget, "resource names no MCP server")
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return srv.Slug, srv.Name, nil
+}
+
+// BeginOAuthAuthorization validates an authorization request and holds it for
+// the consent (10 min); it returns the request id the consent page reads. An
+// unknown client or redirect_uri is an *OAuthError that is not redirected; any
+// other invalid parameter is an *OAuthError redirected to the client with
+// state and iss. Without a public base URL it is ErrMcpPublicURLRequired; an IP
+// over its limit (120 requests or 30 client document fetches an hour) is
+// ErrOAuthRateLimited.
+func (s *Service) BeginOAuthAuthorization(ctx context.Context, q OAuthAuthorizeQuery) (string, error) {
+	base, err := s.mcpPublicBase()
+	if err != nil {
+		return "", err
+	}
+	now := s.clock()
+	if !s.allowOAuthRate("authorize", q.IP, oauthAuthorizePerHour, now) {
+		return "", ErrOAuthRateLimited
+	}
+	if q.ClientID == "" {
+		return "", oauthErr(OAuthErrInvalidRequest, "client_id is required")
+	}
+	client, err := s.ResolveOAuthClient(ctx, q.ClientID, q.IP)
+	switch {
+	case errors.Is(err, ErrOAuthInvalidClient):
+		return "", oauthErr(OAuthErrInvalidClient, "the client is unknown or its metadata document is not valid")
+	case err != nil:
+		return "", err
+	}
+	if q.RedirectURI == "" || !RedirectURIAllowed(client.RedirectURIs, q.RedirectURI) {
+		return "", oauthErr(OAuthErrInvalidRequest, "redirect_uri is not registered for this client")
+	}
+	// From here on errors go back to the client.
+	state := q.State
+	if len(state) > oauthStateMax {
+		state = ""
+	}
+	fail := func(code, description string) (string, error) {
+		return "", &OAuthError{Code: code, Description: description, redirectURI: q.RedirectURI, state: state, issuer: base}
+	}
+	switch {
+	case q.ResponseType != "code":
+		return fail(OAuthErrUnsupportedResponseType, "response_type must be code")
+	case q.State == "" || len(q.State) > oauthStateMax:
+		return fail(OAuthErrInvalidRequest, "state is required (at most 1024 bytes)")
+	case q.CodeChallengeMethod != "S256":
+		return fail(OAuthErrInvalidRequest, "PKCE with code_challenge_method S256 is required")
+	case len(q.CodeChallenge) != 43 || !isBase64URL(q.CodeChallenge):
+		return fail(OAuthErrInvalidRequest, "code_challenge must be a base64url SHA-256 (43 characters)")
+	}
+	for _, sc := range strings.Fields(q.Scope) {
+		if sc != oauthScope {
+			return fail(OAuthErrInvalidScope, "the only scope is mcp")
+		}
+	}
+	slug, name, err := s.oauthResource(ctx, base, q.Resource)
+	if err != nil {
+		var oe *OAuthError
+		if errors.As(err, &oe) {
+			return fail(oe.Code, oe.Description)
+		}
+		return "", err
+	}
+	id, err := oauthRandom()
+	if err != nil {
+		return "", err
+	}
+	p := &oauthPending{
+		client: client, redirectURI: q.RedirectURI, state: q.State, challenge: q.CodeChallenge,
+		resource: q.Resource, serverSlug: slug, serverName: name, expires: now.Add(oauthRequestTTL),
+	}
+	f := &s.oauthFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending == nil {
+		f.pending = map[string]*oauthPending{}
+	}
+	if len(f.pending) >= oauthPendingMax {
+		evictOAuthPending(f.pending, now)
+	}
+	f.pending[id] = p
+	return id, nil
+}
+
+// evictOAuthPending makes room for one request: the expired ones go first,
+// then the ones expiring soonest.
+func evictOAuthPending(pending map[string]*oauthPending, now time.Time) {
+	for id, p := range pending {
+		if !now.Before(p.expires) {
+			delete(pending, id)
+		}
+	}
+	if len(pending) < oauthPendingMax {
+		return
+	}
+	ids := make([]string, 0, len(pending))
+	for id := range pending {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return pending[ids[i]].expires.Before(pending[ids[j]].expires) })
+	for _, id := range ids[:len(pending)-oauthPendingMax+1] {
+		delete(pending, id)
+	}
+}
+
+// oauthSessionUser refuses everything but a portal session of a user: an API
+// token (it has an id) or a service principal cannot consent.
+func oauthSessionUser(user auth.Token) error {
+	if user.ID != "" || user.IsService() || user.UserID == "" || !hasGatewayUse(user) {
+		return ErrPrincipalForbidden
+	}
+	return nil
+}
+
+// pendingFor returns the live request id for user, binding an unbound request
+// to them; take removes it. Caller holds no lock.
+func (s *Service) pendingFor(user auth.Token, requestID string, take bool) (oauthPending, error) {
+	now := s.clock()
+	f := &s.oauthFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.pending[requestID]
+	if !ok || requestID == "" {
+		return oauthPending{}, ErrOAuthRequestNotFound
+	}
+	if !now.Before(p.expires) {
+		delete(f.pending, requestID)
+		return oauthPending{}, ErrOAuthRequestNotFound
+	}
+	if p.userID != "" && p.userID != user.UserID {
+		return oauthPending{}, ErrOAuthRequestNotFound
+	}
+	p.userID = user.UserID
+	if take {
+		delete(f.pending, requestID)
+	}
+	return *p, nil
+}
+
+// putBackPending restores a request taken by a decision that failed after the
+// take (the user may pick another parent token).
+func (s *Service) putBackPending(requestID string, p oauthPending) {
+	f := &s.oauthFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending == nil {
+		f.pending = map[string]*oauthPending{}
+	}
+	if _, taken := f.pending[requestID]; !taken {
+		f.pending[requestID] = &p
+	}
+}
+
+// oauthCandidate reports whether record may be the parent of a user's grant:
+// the user's own active, unexpired user token with gateway:use and MCP access.
+func oauthCandidate(record store.TokenRecord, userID string, now time.Time) bool {
+	if record.UserID != userID || record.UserID == "" || record.Kind == store.TokenKindService || record.Status != store.TokenStatusActive {
+		return false
+	}
+	if record.ExpiresAt != nil && !record.ExpiresAt.After(now) {
+		return false
+	}
+	if !hasGatewayUse(auth.Token{Scopes: parseScopes(record.Scopes)}) {
+		return false
+	}
+	return auth.Token{McpAccess: record.McpAccess}.EffectiveMcpAccess() != auth.McpAccessNone
+}
+
+// OAuthConsentRequest returns the pending request for the consent page. Only a
+// portal session of a user may read it (ErrPrincipalForbidden otherwise); the
+// first user who reads it owns it, and an unknown, expired or foreign request
+// is ErrOAuthRequestNotFound.
+func (s *Service) OAuthConsentRequest(ctx context.Context, user auth.Token, requestID string) (OAuthConsentDTO, error) {
+	if err := oauthSessionUser(user); err != nil {
+		return OAuthConsentDTO{}, err
+	}
+	p, err := s.pendingFor(user, requestID, false)
+	if err != nil {
+		return OAuthConsentDTO{}, err
+	}
+	records, err := s.tokens.TokensByUser(ctx, user.UserID)
+	if err != nil {
+		return OAuthConsentDTO{}, err
+	}
+	now := s.clock()
+	candidates := []OAuthParentTokenDTO{}
+	for _, r := range records {
+		if !oauthCandidate(r, user.UserID, now) {
+			continue
+		}
+		candidates = append(candidates, OAuthParentTokenDTO{
+			ID: r.ID, Name: r.Name, McpAccess: r.McpAccess, ProjectName: s.resolveProjectName(ctx, r.ProjectID), ExpiresAt: r.ExpiresAt,
+		})
+	}
+	return OAuthConsentDTO{
+		RequestID: requestID, ClientID: p.client.ClientID, ClientName: p.client.ClientName,
+		RedirectHost: redirectHost(p.redirectURI), Resource: p.resource, ServerSlug: p.serverSlug, ServerName: p.serverName,
+		ParentTokens: candidates, ExpiresAt: p.expires,
+	}, nil
+}
+
+// DecideOAuthConsent answers the consent and returns the URL the browser goes
+// to. Allow needs one of the user's candidates as parentTokenID
+// (ErrOAuthParentTokenInvalid otherwise; the request stays open) and issues a
+// single-use code valid for 60 s, redirecting with code, state and iss; it also
+// persists the client. Deny redirects with access_denied, state and iss. Either
+// way the request is gone afterwards.
+func (s *Service) DecideOAuthConsent(ctx context.Context, user auth.Token, requestID string, allow bool, parentTokenID string) (string, error) {
+	if err := oauthSessionUser(user); err != nil {
+		return "", err
+	}
+	base, err := s.mcpPublicBase()
+	if err != nil {
+		return "", err
+	}
+	p, err := s.pendingFor(user, requestID, true)
+	if err != nil {
+		return "", err
+	}
+	if !allow {
+		return withQuery(p.redirectURI, url.Values{"error": {OAuthErrAccessDenied}, "state": {p.state}, "iss": {base}}), nil
+	}
+	redirect, err := s.issueOAuthCode(ctx, user, p, base, parentTokenID)
+	if err != nil {
+		s.putBackPending(requestID, p)
+		return "", err
+	}
+	return redirect, nil
+}
+
+func (s *Service) issueOAuthCode(ctx context.Context, user auth.Token, p oauthPending, base, parentTokenID string) (string, error) {
+	now := s.clock()
+	parentTokenID = strings.TrimSpace(parentTokenID)
+	if parentTokenID == "" {
+		return "", ErrOAuthParentTokenInvalid
+	}
+	record, err := s.tokens.TokenByID(ctx, parentTokenID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return "", ErrOAuthParentTokenInvalid
+	}
+	if err != nil {
+		return "", err
+	}
+	if !oauthCandidate(record, user.UserID, now) {
+		return "", ErrOAuthParentTokenInvalid
+	}
+	if err := s.PersistOAuthClient(ctx, p.client); err != nil {
+		return "", err
+	}
+	code, err := oauthRandom()
+	if err != nil {
+		return "", err
+	}
+	if err := s.routes.InsertOAuthCode(ctx, routing.OAuthCode{
+		CodeHash: oauthHash(code), UserID: user.UserID, ParentTokenID: record.ID, ClientID: p.client.ClientID,
+		ClientName: p.client.ClientName, RedirectURI: p.redirectURI, Resource: p.resource, CodeChallenge: p.challenge,
+		ExpiresAt: now.Add(oauthCodeTTL),
+	}); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return "", ErrOAuthParentTokenInvalid
+		}
+		return "", err
+	}
+	return withQuery(p.redirectURI, url.Values{"code": {code}, "state": {p.state}, "iss": {base}}), nil
+}
+
+// errOAuthParentGone is a parent token that no longer exists.
+var errOAuthParentGone = errors.New("oauth parent token gone")
+
+// oauthParent reads the parent token live: it must exist (errOAuthParentGone),
+// belong to userID and be an active, unexpired user token with gateway:use
+// (auth.ErrBearerRefused otherwise). Any other error is a read that failed.
+func (s *Service) oauthParent(ctx context.Context, userID, tokenID string) (auth.Token, error) {
+	record, err := s.tokens.TokenByID(ctx, tokenID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return auth.Token{}, errOAuthParentGone
+	}
+	if err != nil {
+		return auth.Token{}, err
+	}
+	now := s.clock()
+	if record.UserID != userID || record.UserID == "" || record.Kind == store.TokenKindService || record.Status != store.TokenStatusActive ||
+		(record.ExpiresAt != nil && !record.ExpiresAt.After(now)) {
+		return auth.Token{}, auth.ErrBearerRefused
+	}
+	tok := s.authTokenFromRecord(ctx, record)
+	if !hasGatewayUse(tok) {
+		return auth.Token{}, auth.ErrBearerRefused
+	}
+	return tok, nil
+}
+
+// issueOAuthTokens stores a fresh access and refresh token of grant in family.
+func (s *Service) issueOAuthTokens(ctx context.Context, grant routing.OAuthGrant, family string, now time.Time) (OAuthTokenResponse, error) {
+	at, err := oauthRandom()
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	rt, err := oauthRandom()
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	at, rt = OAuthAccessTokenPrefix+at, OAuthRefreshTokenPrefix+rt
+	for _, t := range []routing.OAuthToken{
+		{TokenHash: oauthHash(at), Kind: routing.OAuthTokenAccess, GrantID: grant.ID, FamilyID: family, ClientID: grant.ClientID, Resource: grant.Resource, ExpiresAt: now.Add(s.oauthAccessTTL())},
+		{TokenHash: oauthHash(rt), Kind: routing.OAuthTokenRefresh, GrantID: grant.ID, FamilyID: family, ClientID: grant.ClientID, Resource: grant.Resource, ExpiresAt: now.Add(s.oauthRefreshTTL())},
+	} {
+		if err := s.routes.InsertOAuthToken(ctx, t); err != nil {
+			return OAuthTokenResponse{}, err
+		}
+	}
+	return OAuthTokenResponse{
+		AccessToken: at, TokenType: "Bearer", ExpiresIn: int64(s.oauthAccessTTL() / time.Second), RefreshToken: rt, Scope: oauthScope,
+	}, nil
+}
+
+// revokeOAuthGrant revokes the family's tokens and deletes the grant (reuse
+// detection, revocation, a gone parent). It is best effort: failures are
+// logged, and the grant's tokens go with the grant in any case.
+func (s *Service) revokeOAuthGrant(ctx context.Context, family, grantID string) {
+	ctx = context.WithoutCancel(ctx)
+	if family != "" {
+		if err := s.routes.RevokeOAuthFamily(ctx, family); err != nil {
+			slog.WarnContext(ctx, "oauth: revoking a token family failed", "error", err)
+		}
+	}
+	if grantID != "" {
+		if err := s.routes.DeleteOAuthGrant(ctx, grantID); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+			slog.WarnContext(ctx, "oauth: deleting a grant failed", "grant_id", grantID, "error", err)
+		}
+	}
+}
+
+// ExchangeOAuthCode is the authorization_code grant: the code (single use, 60
+// s), the code_verifier against its S256 challenge, the same redirect_uri,
+// client_id and resource (an absent resource is the code's), and a parent
+// token that is still a valid candidate. It creates the grant and answers an
+// access token (1 h) and a refresh token (30 days). A code presented twice
+// revokes what its first use issued and deletes that grant. Every failure is
+// an *OAuthError (invalid_request or invalid_grant) or a server error.
+func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
+	if _, err := s.mcpPublicBase(); err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	if req.Code == "" || req.RedirectURI == "" || req.ClientID == "" || req.CodeVerifier == "" {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidRequest, "code, redirect_uri, client_id and code_verifier are required")
+	}
+	if !validCodeVerifier(req.CodeVerifier) {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidRequest, "code_verifier must be 43 to 128 unreserved characters")
+	}
+	invalid := oauthErr(OAuthErrInvalidGrant, "the authorization code is invalid, expired or was issued to another request")
+	codeHash := oauthHash(req.Code)
+	code, err := s.routes.ConsumeOAuthCode(ctx, codeHash)
+	switch {
+	case errors.Is(err, storeerr.ErrNotFound):
+		return OAuthTokenResponse{}, invalid
+	case errors.Is(err, storeerr.ErrConflict):
+		s.revokeOAuthGrant(ctx, codeHash, oauthGrantID(codeHash))
+		return OAuthTokenResponse{}, invalid
+	case err != nil:
+		return OAuthTokenResponse{}, err
+	}
+	now := s.clock()
+	if !now.Before(code.ExpiresAt) || code.ClientID != req.ClientID || code.RedirectURI != req.RedirectURI ||
+		(req.Resource != "" && req.Resource != code.Resource) {
+		return OAuthTokenResponse{}, invalid
+	}
+	if subtle.ConstantTimeCompare([]byte(oauthChallengeOf(req.CodeVerifier)), []byte(code.CodeChallenge)) != 1 {
+		return OAuthTokenResponse{}, invalid
+	}
+	record, err := s.tokens.TokenByID(ctx, code.ParentTokenID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return OAuthTokenResponse{}, invalid
+	}
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	if !oauthCandidate(record, code.UserID, now) {
+		return OAuthTokenResponse{}, invalid
+	}
+	grant, err := s.routes.CreateOAuthGrant(ctx, routing.OAuthGrant{
+		ID: oauthGrantID(codeHash), UserID: code.UserID, ParentTokenID: code.ParentTokenID, ClientID: code.ClientID,
+		ClientName: code.ClientName, Resource: code.Resource, CreatedAt: now, LastUsedAt: now,
+	})
+	if errors.Is(err, storeerr.ErrNotFound) || errors.Is(err, storeerr.ErrConflict) {
+		return OAuthTokenResponse{}, invalid
+	}
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	resp, err := s.issueOAuthTokens(ctx, grant, codeHash, now)
+	if err != nil {
+		s.revokeOAuthGrant(ctx, codeHash, grant.ID)
+		return OAuthTokenResponse{}, err
+	}
+	s.touchOAuthUse(ctx, grant.ID, grant.ClientID, now)
+	return resp, nil
+}
+
+// oauthChallengeOf is the S256 challenge of a verifier.
+func oauthChallengeOf(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// RefreshOAuthToken is the refresh_token grant: the refresh token must be
+// unexpired, unrevoked and the client's, for the same resource (when given),
+// with a parent token that is still active. It is rotated: the answer carries a
+// new access and refresh token (30 days from now), and the presented one is
+// spent. Presenting a spent refresh token again revokes every token of the
+// grant and deletes it (reuse detection). Failures are *OAuthError
+// invalid_request or invalid_grant, or a server error.
+func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
+	if _, err := s.mcpPublicBase(); err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	if req.RefreshToken == "" || req.ClientID == "" {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidRequest, "refresh_token and client_id are required")
+	}
+	for _, sc := range strings.Fields(req.Scope) {
+		if sc != oauthScope {
+			return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidScope, "the only scope is mcp")
+		}
+	}
+	invalid := oauthErr(OAuthErrInvalidGrant, "the refresh token is invalid, expired or revoked")
+	if !strings.HasPrefix(req.RefreshToken, OAuthRefreshTokenPrefix) {
+		return OAuthTokenResponse{}, invalid
+	}
+	hash := oauthHash(req.RefreshToken)
+	tok, err := s.routes.OAuthTokenByHash(ctx, hash)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return OAuthTokenResponse{}, invalid
+	}
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	now := s.clock()
+	if tok.Kind != routing.OAuthTokenRefresh || tok.Revoked || tok.ClientID != req.ClientID {
+		return OAuthTokenResponse{}, invalid
+	}
+	if tok.RotatedAt != nil {
+		s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
+		return OAuthTokenResponse{}, invalid
+	}
+	if !now.Before(tok.ExpiresAt) || (req.Resource != "" && req.Resource != tok.Resource) {
+		return OAuthTokenResponse{}, invalid
+	}
+	grant, err := s.routes.OAuthGrant(ctx, tok.GrantID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return OAuthTokenResponse{}, invalid
+	}
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	switch _, err := s.oauthParent(ctx, grant.UserID, grant.ParentTokenID); {
+	case errors.Is(err, errOAuthParentGone):
+		s.revokeOAuthGrant(ctx, tok.FamilyID, grant.ID)
+		return OAuthTokenResponse{}, invalid
+	case errors.Is(err, auth.ErrBearerRefused):
+		return OAuthTokenResponse{}, invalid
+	case err != nil:
+		return OAuthTokenResponse{}, err
+	}
+	switch err := s.routes.RotateOAuthToken(ctx, hash, now); {
+	case errors.Is(err, storeerr.ErrConflict):
+		// A concurrent use won the rotation: that is reuse too.
+		s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
+		return OAuthTokenResponse{}, invalid
+	case errors.Is(err, storeerr.ErrNotFound):
+		return OAuthTokenResponse{}, invalid
+	case err != nil:
+		return OAuthTokenResponse{}, err
+	}
+	resp, err := s.issueOAuthTokens(ctx, grant, tok.FamilyID, now)
+	if err != nil {
+		return OAuthTokenResponse{}, err
+	}
+	s.touchOAuthUse(ctx, grant.ID, grant.ClientID, now)
+	return resp, nil
+}
+
+// RevokeOAuthToken is RFC 7009 revocation: revoking an access or a refresh
+// token disconnects its grant (every token of the grant stops working, the
+// grant is deleted). An unknown token is not an error (the endpoint always
+// answers 200). hint is accepted and not needed: the prefix says the kind.
+func (s *Service) RevokeOAuthToken(ctx context.Context, token, _ string) error {
+	if !strings.HasPrefix(token, OAuthAccessTokenPrefix) && !strings.HasPrefix(token, OAuthRefreshTokenPrefix) {
+		return nil
+	}
+	tok, err := s.routes.OAuthTokenByHash(ctx, oauthHash(token))
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
+	return nil
+}
+
+// oauthResourceCovers reports whether a token for tokenResource is valid on a
+// request to requestResource: the same resource, or a token for <base>/mcp on
+// <base>/mcp/<slug>. requestResource must itself be <base>/mcp or
+// <base>/mcp/<slug>.
+func oauthResourceCovers(base, tokenResource, requestResource string) bool {
+	all := base + "/mcp"
+	if requestResource != all {
+		slug, ok := strings.CutPrefix(requestResource, all+"/")
+		if !ok || slug == "" || strings.ContainsAny(slug, "/?#") {
+			return false
+		}
+	}
+	return tokenResource == requestResource || tokenResource == all
+}
+
+// ResolveOAuthAccessToken resolves an OAuth access token presented on /mcp*
+// for requestResource (<base>/mcp or <base>/mcp/<slug>) to the parent token,
+// read live, and the client and grant it came through. A token for
+// /mcp/<slug> is valid only there, one for /mcp everywhere under it. An
+// unknown, expired, revoked or misbound token, a gone grant, or a parent that
+// is disabled, expired or deleted (its grant is then deleted) is
+// auth.ErrBearerRefused; any other error is a read that failed. Only the
+// gateway's /mcp handler calls it: an OAuth token is never a credential
+// anywhere else.
+func (s *Service) ResolveOAuthAccessToken(ctx context.Context, raw, requestResource string) (auth.Token, OAuthContext, error) {
+	if !strings.HasPrefix(raw, OAuthAccessTokenPrefix) {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	base, err := s.mcpPublicBase()
+	if err != nil {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	tok, err := s.routes.OAuthTokenByHash(ctx, oauthHash(raw))
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	if err != nil {
+		return auth.Token{}, OAuthContext{}, err
+	}
+	now := s.clock()
+	if tok.Kind != routing.OAuthTokenAccess || tok.Revoked || !now.Before(tok.ExpiresAt) || !oauthResourceCovers(base, tok.Resource, requestResource) {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	grant, err := s.routes.OAuthGrant(ctx, tok.GrantID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	if err != nil {
+		return auth.Token{}, OAuthContext{}, err
+	}
+	if grant.ClientID != tok.ClientID {
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	}
+	parent, err := s.oauthParent(ctx, grant.UserID, grant.ParentTokenID)
+	switch {
+	case errors.Is(err, errOAuthParentGone):
+		s.revokeOAuthGrant(ctx, tok.FamilyID, grant.ID)
+		return auth.Token{}, OAuthContext{}, auth.ErrBearerRefused
+	case err != nil:
+		return auth.Token{}, OAuthContext{}, err
+	}
+	s.touchOAuthUse(ctx, grant.ID, grant.ClientID, now)
+	return parent, OAuthContext{ClientID: grant.ClientID, GrantID: grant.ID}, nil
+}
+
+// touchOAuthUse writes the grant's and the client's last use, at most once per
+// grant per ten minutes (the 30-day client sweep and the portal read it).
+// Failures are logged.
+func (s *Service) touchOAuthUse(ctx context.Context, grantID, clientID string, now time.Time) {
+	f := &s.oauthFlow
+	f.mu.Lock()
+	if last, ok := f.touched[grantID]; ok && now.Sub(last) < oauthTouchEvery && !now.Before(last) {
+		f.mu.Unlock()
+		return
+	}
+	if f.touched == nil {
+		f.touched = map[string]time.Time{}
+	}
+	if _, known := f.touched[grantID]; !known && len(f.touched) >= oauthTouchedMax {
+		for id, at := range f.touched {
+			if now.Sub(at) >= oauthTouchEvery {
+				delete(f.touched, id)
+			}
+		}
+		for id := range f.touched {
+			if len(f.touched) < oauthTouchedMax {
+				break
+			}
+			delete(f.touched, id)
+		}
+	}
+	f.touched[grantID] = now
+	f.mu.Unlock()
+	ctx = context.WithoutCancel(ctx)
+	if err := s.routes.TouchOAuthGrant(ctx, grantID, now); err != nil {
+		slog.WarnContext(ctx, "oauth: recording a grant's use failed", "grant_id", grantID, "error", err)
+	}
+	if err := s.routes.TouchOAuthClient(ctx, clientID, now); err != nil {
+		slog.WarnContext(ctx, "oauth: recording a client's use failed", "error", err)
+	}
+}
+
+// deleteOAuthGrantsOfToken deletes the grants inheriting from a deleted token
+// (best effort; the SQL stores cascade them anyway).
+func (s *Service) deleteOAuthGrantsOfToken(ctx context.Context, tokenID string) {
+	if s.routes == nil {
+		return
+	}
+	grants, err := s.routes.OAuthGrantsByParentToken(ctx, tokenID)
+	if err != nil {
+		slog.WarnContext(ctx, "oauth: listing a deleted token's grants failed", "error", err)
+		return
+	}
+	for _, g := range grants {
+		s.revokeOAuthGrant(ctx, "", g.ID)
+	}
+}
+
+// oauthGrantDTOs renders grants with their parent token names (from the
+// user's tokens) and the client's redirect host.
+func (s *Service) oauthGrantDTOs(ctx context.Context, userID string, grants []routing.OAuthGrant) ([]OAuthGrantDTO, error) {
+	names := map[string]string{}
+	if len(grants) > 0 {
+		records, err := s.tokens.TokensByUser(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range records {
+			names[r.ID] = r.Name
+		}
+	}
+	hosts := map[string]string{}
+	out := make([]OAuthGrantDTO, 0, len(grants))
+	for _, g := range grants {
+		host, seen := hosts[g.ClientID]
+		if !seen {
+			if c, err := s.routes.OAuthClient(ctx, g.ClientID); err == nil && len(c.RedirectURIs) > 0 {
+				host = redirectHost(c.RedirectURIs[0])
+			} else if err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+				return nil, err
+			}
+			hosts[g.ClientID] = host
+		}
+		out = append(out, OAuthGrantDTO{
+			ID: g.ID, ClientID: g.ClientID, ClientName: g.ClientName, RedirectHost: host, Resource: g.Resource,
+			ParentTokenID: g.ParentTokenID, ParentTokenName: names[g.ParentTokenID], CreatedAt: g.CreatedAt, LastUsedAt: g.LastUsedAt,
+		})
+	}
+	return out, nil
+}
+
+// MyOAuthGrants lists the caller's connected applications, newest first.
+func (s *Service) MyOAuthGrants(ctx context.Context, user auth.Token) ([]OAuthGrantDTO, error) {
+	if user.IsService() || user.UserID == "" {
+		return nil, ErrPrincipalForbidden
+	}
+	grants, err := s.routes.OAuthGrantsByUser(ctx, user.UserID)
+	if err != nil {
+		return nil, err
+	}
+	return s.oauthGrantDTOs(ctx, user.UserID, grants)
+}
+
+// DeleteMyOAuthGrant disconnects one of the caller's applications: the grant
+// and its tokens are deleted. A foreign or unknown grant is
+// ErrOAuthGrantNotFound.
+func (s *Service) DeleteMyOAuthGrant(ctx context.Context, user auth.Token, id string) error {
+	if user.IsService() || user.UserID == "" {
+		return ErrPrincipalForbidden
+	}
+	g, err := s.routes.OAuthGrant(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) || (err == nil && g.UserID != user.UserID) {
+		return ErrOAuthGrantNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.routes.DeleteOAuthGrant(ctx, g.ID); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ErrOAuthGrantNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+// TokenOAuthGrants lists the connections inheriting from one of the caller's
+// tokens; a foreign or unknown token is ErrTokenNotFound (no admin reads
+// another user's tokens).
+func (s *Service) TokenOAuthGrants(ctx context.Context, p auth.Token, tokenID string) ([]OAuthGrantDTO, error) {
+	record, err := s.tokens.TokenByID(ctx, strings.TrimSpace(tokenID))
+	if err != nil || record.UserID == "" || record.UserID != p.UserID {
+		return nil, ErrTokenNotFound
+	}
+	grants, err := s.routes.OAuthGrantsByParentToken(ctx, record.ID)
+	if err != nil {
+		return nil, err
+	}
+	return s.oauthGrantDTOs(ctx, p.UserID, grants)
+}
+
+// OAuthGrantCounts is the number of connected applications per user id, for
+// the admin user list (admins see only the count). Non-admins are refused.
+func (s *Service) OAuthGrantCounts(ctx context.Context, principal auth.Token) (map[string]int, error) {
+	if !isAdmin(principal) {
+		return nil, ErrPrincipalForbidden
+	}
+	return s.routes.OAuthGrantCountsByUser(ctx)
+}

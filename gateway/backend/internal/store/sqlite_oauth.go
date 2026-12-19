@@ -146,6 +146,28 @@ func (s *SQLStore) OAuthGrantsByParentToken(ctx context.Context, tokenID string)
 	return s.oauthGrantsWhere(ctx, "parent_token_id", tokenID)
 }
 
+// OAuthGrantCountsByUser counts the grants per user.
+func (s *SQLStore) OAuthGrantCountsByUser(ctx context.Context) (map[string]int, error) {
+	rows, err := s.query(ctx, `select user_id, count(*) from oauth_grants group by user_id`)
+	if err != nil {
+		return nil, fmt.Errorf("count oauth grants: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var userID string
+		var n int
+		if err := rows.Scan(&userID, &n); err != nil {
+			return nil, fmt.Errorf("count oauth grants: %w", err)
+		}
+		out[userID] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count oauth grants: %w", err)
+	}
+	return out, nil
+}
+
 // TouchOAuthGrant sets last_used_at.
 func (s *SQLStore) TouchOAuthGrant(ctx context.Context, id string, at time.Time) error {
 	if _, err := s.exec(ctx, `update oauth_grants set last_used_at = ? where id = ?`, at.UTC(), id); err != nil {

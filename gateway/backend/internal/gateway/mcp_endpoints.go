@@ -111,14 +111,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	header := r.Header.Get("Authorization")
-	var token auth.Token
-	ok := false
-	if s.Tokens != nil {
-		token, ok = s.Tokens.LookupBearer(header)
-	}
-	if !ok {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="op-ai-gateway"`)
-		writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
+	slug := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, mcpPath), "/")
+	token, oauth, err := s.resolveMCPBearer(ctx, header, slug, false)
+	switch {
+	case errors.Is(err, auth.ErrBearerRefused):
+		s.writeMCPUnauthorized(w, slug)
+		return
+	case err != nil:
+		slog.ErrorContext(ctx, "mcp: resolving an OAuth token failed", "error", err)
+		writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
 		return
 	}
 	if !hasAnyScope(token, containerProxyScopes) {
@@ -133,10 +134,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	liftInferenceDeadlines(w)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	slug := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, mcpPath), "/")
 	go s.recheckMCPStream(ctx, token, header, slug, cancel)
 
-	r = r.WithContext(mcpgw.WithPrincipal(ctx, mcpgw.Principal{Token: token, Bearer: header}))
+	p := mcpgw.Principal{Token: token, Bearer: header}
+	if oauth.GrantID != "" {
+		// An OAuth access token acts as its parent token; it is never handed on
+		// (the principal's bearer is only forwarded for service tokens).
+		p.Bearer, p.OAuthClientID, p.OAuthGrantID = "", oauth.ClientID, oauth.GrantID
+	}
+	r = r.WithContext(mcpgw.WithPrincipal(ctx, p))
 	s.mcp.Handler().ServeHTTP(newMCPDeadlineWriter(w, mcpStreamIdleTimeout), r)
 }
 
@@ -167,7 +173,7 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			return
 		case <-ticker.C:
 		}
-		token, reason := s.mcpRefusal(ctx, admitted, header)
+		token, reason := s.mcpRefusal(ctx, admitted, header, slug)
 		var set []mcpEntry
 		if reason == "" {
 			var err error
@@ -196,25 +202,13 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 
 // mcpRefusal is "" while the credential and the module still allow the stream,
 // else the reason it must end; it returns the freshly resolved token.
-func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header string) (auth.Token, string) {
-	if s.Tokens == nil {
+func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header, slug string) (auth.Token, string) {
+	token, _, err := s.resolveMCPBearer(ctx, header, slug, true)
+	switch {
+	case errors.Is(err, auth.ErrBearerRefused):
 		return auth.Token{}, "token_revoked"
-	}
-	var token auth.Token
-	if rechecker, ok := s.Tokens.(auth.BearerRechecker); ok {
-		var err error
-		token, err = rechecker.RecheckBearer(ctx, header)
-		switch {
-		case errors.Is(err, auth.ErrBearerRefused):
-			return auth.Token{}, "token_revoked"
-		case err != nil:
-			return auth.Token{}, "grant_check_failed"
-		}
-	} else {
-		var ok bool
-		if token, ok = s.Tokens.LookupBearer(header); !ok {
-			return auth.Token{}, "token_revoked"
-		}
+	case err != nil:
+		return auth.Token{}, "grant_check_failed"
 	}
 	if token.ID != admitted.ID || !hasAnyScope(token, containerProxyScopes) {
 		return auth.Token{}, "token_revoked"
@@ -229,6 +223,78 @@ func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header str
 		return auth.Token{}, "module_disabled"
 	}
 	return token, ""
+}
+
+// resolveMCPBearer resolves the Authorization header of a /mcp request: an
+// OAuth access token (opmcp_at_) through the portal for the request's resource,
+// anything else as an API token (recheck: without recording the use, telling a
+// refusal from a failed read). A credential that does not authenticate is
+// auth.ErrBearerRefused. This is the only place an OAuth access token is
+// resolved: on every other route it is an unknown bearer.
+func (s *Server) resolveMCPBearer(ctx context.Context, header, slug string, recheck bool) (auth.Token, portal.OAuthContext, error) {
+	if secret, ok := auth.ExtractBearerSecret(header); ok && strings.HasPrefix(secret, portal.OAuthAccessTokenPrefix) {
+		resource, ok := s.mcpResource(slug)
+		if !ok || s.Portal == nil {
+			return auth.Token{}, portal.OAuthContext{}, auth.ErrBearerRefused
+		}
+		return s.Portal.ResolveOAuthAccessToken(ctx, secret, resource)
+	}
+	if s.Tokens == nil {
+		return auth.Token{}, portal.OAuthContext{}, auth.ErrBearerRefused
+	}
+	if rechecker, ok := s.Tokens.(auth.BearerRechecker); ok && recheck {
+		token, err := rechecker.RecheckBearer(ctx, header)
+		return token, portal.OAuthContext{}, err
+	}
+	token, ok := s.Tokens.LookupBearer(header)
+	if !ok {
+		return auth.Token{}, portal.OAuthContext{}, auth.ErrBearerRefused
+	}
+	return token, portal.OAuthContext{}, nil
+}
+
+// mcpResource is the canonical resource URI of a request to /mcp (slug "") or
+// /mcp/<slug> under the configured public base URL; false without one.
+func (s *Server) mcpResource(slug string) (string, bool) {
+	base, ok := mcpconf.PublicBaseURL(s.PublicURL)
+	if !ok {
+		return "", false
+	}
+	if slug == "" {
+		return base + mcpPath, true
+	}
+	return base + mcpPath + "/" + slug, true
+}
+
+// mcpHeaderSlug reports whether slug may be written into a header value: the
+// slug alphabet only (2 to 32 lowercase letters, digits or hyphens).
+func mcpHeaderSlug(slug string) bool {
+	if len(slug) < 2 || len(slug) > 32 {
+		return false
+	}
+	for _, r := range slug {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// writeMCPUnauthorized answers 401 on /mcp*. With a public base URL the
+// challenge names the RFC 9728 protected-resource metadata (per server for
+// /mcp/<slug>) and the mcp scope, which starts an MCP client's OAuth login;
+// without one the OAuth endpoints answer 409, so it keeps the plain realm.
+func (s *Server) writeMCPUnauthorized(w http.ResponseWriter, slug string) {
+	challenge := `Bearer realm="op-ai-gateway"`
+	if base, ok := mcpconf.PublicBaseURL(s.PublicURL); ok {
+		meta := base + pathOAuthProtectedResource
+		if slug != "" && mcpHeaderSlug(slug) {
+			meta += mcpPath + "/" + slug
+		}
+		challenge = `Bearer resource_metadata="` + meta + `", scope="mcp"`
+	}
+	w.Header().Set("WWW-Authenticate", challenge)
+	writeJSON(w, http.StatusUnauthorized, apierror.Response("auth.invalid_token", "invalid bearer token", ""))
 }
 
 // mcpEntry is one enabled server of a principal's effective set.

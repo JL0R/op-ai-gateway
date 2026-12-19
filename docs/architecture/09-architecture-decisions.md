@@ -18125,3 +18125,44 @@ once waiting is free), giving every chat caller the owner's full grant (a token 
 reach the user's tools through the chat), refusing tool runs to bearer callers outright (the token's own set
 already says what it may use), and putting the unrun calls of a cancelled continuation back to waiting (a
 partly answered round would then wait for calls that already have results).
+
+## ADR-173 — OAuth grants inherit live from a parent API token and are valid only on /mcp*
+
+**Context:** MCP clients such as Claude Code and VS Code can connect with only the server URL: they read the
+`401` challenge, discover the authorization server and send the user through a browser login (OAuth 2.1 with
+PKCE). The gateway already has a complete authorization model in its API tokens: scopes, limits, budgets,
+project, vendor access and the token's MCP access and server selection. A second, parallel set of settings for
+OAuth clients would drift from it, and an OAuth token that works on `/v1/*` or the portal would turn a browser
+login meant for MCP into a general credential.
+
+**Decision:**
+
+- **A grant inherits from a parent token.** At consent the user picks one of their own active user tokens with
+  `gateway:use` and `mcp_access` other than `none` (service principals have no portal login, an API token cannot
+  consent). The grant stores only that token's id. On every exchange, refresh and `/mcp` request the parent is
+  read live; the request acts as the parent token (principal, limits, MCP set, JWT `token_id`) plus the OAuth
+  `client_id` and grant id (call record, JWT `client_id`).
+- **Locking follows the parent.** A disabled or expired parent stops its grants (refused like an unknown
+  token, `401`); re-enabling it brings them back. A deleted parent deletes its grants (foreign key cascade, and
+  the portal deletes them explicitly too).
+- **Valid only on `/mcp*`.** Access tokens are opaque (`opmcp_at_` plus 43 base64url characters, refresh
+  `opmcp_rt_`), stored as SHA-256 hashes, bound to the client, the grant and the resource. Only the gateway's
+  `/mcp` handler resolves them; everywhere else they are an unknown bearer. A token for `<base>/mcp/<slug>` is
+  valid only there, one for `<base>/mcp` on every server.
+- **Short access, rotating refresh.** Access tokens live 1 h, refresh tokens 30 days, sliding, rotated on every
+  use (both configurable within bounds). Reusing a spent refresh token, or presenting an authorization code a
+  second time, revokes every token of the grant and deletes it.
+- **Login is the portal's.** `/oauth/authorize` holds the validated request for 10 minutes and sends the browser
+  to the portal's consent route, where the normal portal login (password plus TOTP) appears first when there is
+  no session. The decision is a session request with the CSRF header.
+
+**Consequence:** OAuth adds no authorization settings of its own: an admin or user changes what a connected
+client may do by changing its parent token, and disabling the token cuts the client off within one request (an
+open stream within one re-check). A user needs at least one token with MCP access before connecting a client;
+the consent page links to creating one. Admins see a count of grants per user, never the grants' tokens.
+
+**Rejected:** OAuth clients with their own settings (a second permission model to keep in step), grants
+inheriting from the user rather than a token (the full grant of the user, bypassing the token as the unit an
+admin limits), OAuth tokens accepted on `/v1/*` (an MCP login becoming an inference credential), JWT access
+tokens (revocation and live locking need a lookup anyway), long-lived access tokens without rotation, and a
+separate OAuth login page (a second login surface beside the portal's, without its TOTP and session handling).

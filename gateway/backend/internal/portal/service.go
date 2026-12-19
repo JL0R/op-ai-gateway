@@ -924,9 +924,14 @@ type ServiceDeps struct {
 	// password fallback: a disk store without a cipher refuses to store a
 	// password (ErrSMTPKeyRequired) rather than write plaintext to disk.
 	SettingsVolatile bool
-	Clock            func() time.Time
-	SecretGenerator  func() (string, error)
-	IDGenerator      func() string
+	// OAuthAccessTTL and OAuthRefreshTTL are the lifetimes of the MCP OAuth
+	// access and refresh tokens (OP_AI_GATEWAY_OAUTH_ACCESS_TTL /
+	// OP_AI_GATEWAY_OAUTH_REFRESH_TTL); zero is the default, 1 h and 720 h.
+	OAuthAccessTTL  time.Duration
+	OAuthRefreshTTL time.Duration
+	Clock           func() time.Time
+	SecretGenerator func() (string, error)
+	IDGenerator     func() string
 	// Themes is the registry of externally supplied, deployable theme
 	// definitions loaded at startup from config.Config.ThemesDir (see
 	// theme.Load, called by cmd/gateway). nil (an omitted test/deps literal,
@@ -1206,6 +1211,9 @@ type Service struct {
 	oauthDocs         map[string]oauthDocEntry
 	oauthFlights      map[string]*oauthFlight
 	oauthFetchOptions func(safefetch.Options) safefetch.Options
+	// oauthFlow holds the pending authorization requests, the last-used write
+	// throttle and the token lifetimes of the OAuth flow (service_oauth.go).
+	oauthFlow oauthFlowState
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
@@ -1370,6 +1378,7 @@ func NewService(deps ServiceDeps) *Service {
 		instanceIdleFactor:          instanceIdleFactor,
 		instanceIdleFloorSeconds:    instanceIdleFloor,
 		settingsVolatile:            deps.SettingsVolatile,
+		oauthFlow:                   oauthFlowState{accessTTL: deps.OAuthAccessTTL, refreshTTL: deps.OAuthRefreshTTL},
 		runtimeChanged:              deps.OnRuntimeConfigChanged,
 		clock:                       clock,
 		monotonicMarks:              monotonicMarks,
@@ -2717,7 +2726,13 @@ func (s *Service) DeleteToken(ctx context.Context, owner auth.Token, tokenID str
 	if err != nil || record.UserID != owner.UserID {
 		return ErrTokenNotFound
 	}
-	return s.tokens.DeleteToken(ctx, record.ID)
+	if err := s.tokens.DeleteToken(ctx, record.ID); err != nil {
+		return err
+	}
+	// The SQL stores cascade the token's OAuth grants; this also covers a store
+	// without the foreign key (the memory driver).
+	s.deleteOAuthGrantsOfToken(ctx, record.ID)
+	return nil
 }
 
 // RotateToken replaces an existing token's secret in place, keeping its id,
@@ -6725,9 +6740,20 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 	if record.ExpiresAt != nil && !record.ExpiresAt.After(s.clock().UTC()) {
 		return auth.Token{}, ErrTokenForbidden
 	}
-	scopes := parseScopes(record.Scopes)
-	runAs := auth.Token{
-		ID: record.ID, UserID: record.UserID, Name: record.Name, Active: true, Scopes: scopes,
+	runAs := s.authTokenFromRecord(ctx, record)
+	if !hasGatewayUse(runAs) {
+		return auth.Token{}, ErrTokenForbidden
+	}
+	return runAs, nil
+}
+
+// authTokenFromRecord is the auth.Token of an active user token record, as the
+// run-as path and the OAuth resolution (service_oauth.go) build it; the caller
+// checks ownership, status and expiry.
+func (s *Service) authTokenFromRecord(ctx context.Context, record store.TokenRecord) auth.Token {
+	return auth.Token{
+		ID: record.ID, UserID: record.UserID, Name: record.Name, Active: true, Scopes: parseScopes(record.Scopes),
+		ExpiresAt:                      record.ExpiresAt,
 		ModelOverride:                  record.ModelOverride,
 		ModelOverrideRules:             store.AuthModelOverrideRules(store.DecodeModelOverrideRules(record.ModelOverrideMap)),
 		LogCommunication:               record.LogCommunication,
@@ -6750,10 +6776,6 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 		McpAccess:                      record.McpAccess,
 		HostedWebSearchServerID:        record.HostedWebSearchServerID,
 	}
-	if !hasGatewayUse(runAs) {
-		return auth.Token{}, ErrTokenForbidden
-	}
-	return runAs, nil
 }
 
 // tokenDTO renders record, resolving its ProjectName (best-effort) via

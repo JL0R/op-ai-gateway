@@ -47,8 +47,8 @@ record, one `Builtin` per built-in server kind, and `RemoteOptions` for the cont
 | `POST`/`GET`/`DELETE /mcp` | every server in the caller's effective set (the **aggregate endpoint**) | `<slug>_<tool>` |
 | `POST`/`GET`/`DELETE /mcp/<slug>` | that one server | the server's own names |
 
-- **Authentication** happens before `mcpgw`: the gateway's HTTP layer accepts only an API token as
-  `Authorization: Bearer` and puts the resulting principal (`mcpgw.Principal`: the token, whether
+- **Authentication** happens before `mcpgw`: the gateway's HTTP layer accepts only an API token or an
+  OAuth access token ([§17](#17-oauth-browser-login-for-mcp-clients)) as `Authorization: Bearer` and puts the resulting principal (`mcpgw.Principal`: the token, whether
   it holds the full grant, the OAuth client it came through) into the request context.
   `mcpgw.Handler` answers `500` if no principal is there (a wiring fault, never an open door).
   The principal's bearer is never logged (`Principal.LogValue` leaves it out).
@@ -61,9 +61,14 @@ record, one `Builtin` per built-in server kind, and `RemoteOptions` for the cont
 - **Mounting** (`internal/gateway/mcp_endpoints.go`): `/mcp` and `/mcp/` are registered on the public
   mux only (the agent listener has no route), and `handleMCP` hands `mcpgw.Handler` the full path.
   Order of checks: the module switch (`404 mcp.not_found`, answered **before** authentication, so a
-  switched-off module reveals nothing; `500` when unreadable), then `Tokens.LookupBearer` on the
-  `Authorization` header alone (no session cookie, no `x-api-key`; a miss is `401` with
-  `WWW-Authenticate: Bearer realm="op-ai-gateway"` and no `resource_metadata`), then a scope check
+  switched-off module reveals nothing; `500` when unreadable), then the bearer of the
+  `Authorization` header alone (no session cookie, no `x-api-key`): an `opmcp_at_` token through
+  `Portal.ResolveOAuthAccessToken` for the request's resource (`500 mcp.internal_error` when that read
+  fails), any other through `Tokens.LookupBearer`. A miss is `401` with `WWW-Authenticate: Bearer
+  resource_metadata="<base>/.well-known/oauth-protected-resource[/mcp/<slug>]", scope="mcp"` when a
+  public base URL is configured (a path that is no valid slug names the `/mcp` document), and with
+  the plain `Bearer realm="op-ai-gateway"` without one, since the OAuth endpoints then answer `409`.
+  Then a scope check
   (`gateway:use` for users, `llm:invoke` for services, as for container URLs; `403
   auth.insufficient_scope`), then `mcp_access = none` (`403 mcp.access_none`).
 - **Deadlines.** The main listener's 30 s read and write deadlines are lifted for these routes and
@@ -78,7 +83,8 @@ record, one `Builtin` per built-in server kind, and `RemoteOptions` for the cont
 An open request (an SSE response, a `subscriptions/listen` stream) re-checks every
 `mcpRecheckEvery` (60 s), the same shape as a container session. It ends, by cancelling the request
 context, when the bearer no longer resolves to the admitted token (`RecheckBearer`, side-effect
-free, with a failed read treated as a refusal), when the token lost its scope or has `mcp_access =
+free, or the OAuth resolution with its live parent-token read; a failed read is treated as a
+refusal), when the token lost its scope or has `mcp_access =
 none`, when the module is off or unreadable, or when the effective set no longer holds: a
 `/mcp/<slug>` stream ends when the slug left the set, an aggregate `/mcp` stream ends when the set
 is empty. A merely changed, non-empty set keeps the aggregate stream and is signalled as
@@ -1115,8 +1121,9 @@ External clients first use an API token as the bearer. This chapter covers the s
 client that knows only the `/mcp` URL discovers the gateway's authorization server, registers, and
 sends the user through a browser login. A client connected this way **inherits live from an API token
 the user picks at consent** (its settings, limits, budgets, project and MCP access; a disabled parent
-locks the connection). This section describes the discovery documents and the two ways a client is
-identified (migration 152); consent, tokens and the portal view follow in later tasks.
+locks the connection). It covers the discovery documents, the two ways a client is identified
+(migration 152), the authorization request and consent, the tokens, their resolution on `/mcp*` and
+the portal view ([ADR-173](../09-architecture-decisions.md)).
 
 ### 17.1 Metadata
 
@@ -1184,3 +1191,107 @@ Codes and tokens are stored as hashes only; a code cascades from the user and th
 exists before its grant), a token from its grant, a grant from the user and the parent token. The
 store consumes a code with one conditional update, so exactly one caller wins, and rotates a refresh
 token once (a second rotation reports reuse). Expired codes and tokens are swept hourly.
+
+### 17.4 Authorization and consent
+
+`GET /oauth/authorize` (`internal/gateway/oauth_endpoints.go`, `Service.BeginOAuthAuthorization` in
+`internal/portal/service_oauth.go`) is unauthenticated. Each parameter may appear once (a repeat is a
+`400` page). Each client IP may start 120 requests per hour (`429` page). It validates, in this order:
+
+1. the client (`ResolveOAuthClient`, with the request's client IP for the document fetch limit) and the
+   `redirect_uri` against its registered URIs ([§17.2](#172-clients)). Either failing is answered
+   with a small static `400` page and **never redirected** (RFC 6749 4.1.2.1);
+2. then, redirected to the client with `error`, `error_description`, `state` and `iss`:
+   `response_type=code` (`unsupported_response_type`), a non-empty `state` of at most 1024 bytes,
+   `code_challenge_method=S256` with a 43-character base64url `code_challenge` (plain or missing PKCE:
+   `invalid_request`), `scope` only `mcp` (absent means `mcp`; anything else `invalid_scope`), and
+   `resource` exactly `<base>/mcp` or `<base>/mcp/<slug>` of an existing server (anything else,
+   absent included: `invalid_target`).
+
+A valid request is held in memory for **10 minutes** (at most 10 000; the oldest go first) under a
+random id, and the browser is sent (`302`) to the portal's consent route
+`/portal/oauth/consent?request=<id>`. The portal shows its normal login (password plus TOTP when
+enrolled) in place on any route while there is no session and stays on the route afterwards, so this
+one redirect is the login with return.
+
+The consent page reads `GET /api/portal/oauth/requests/{id}`: client id and name, the redirect host,
+the resource (with the server's slug and name), the expiry and the **parent-token candidates**: the
+user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`. Only a
+portal session of a user may read or decide (an API token or a service principal is `403
+portal.principal_forbidden`); the first user who opens a request owns it, and for anyone else, as
+for an unknown, expired or decided one, it is `404 oauth.request_not_found`.
+
+`POST /api/portal/oauth/requests/{id}/decision` (session, `X-OP-CSRF: 1`) takes `{"allow": bool,
+"parent_token_id": string}` and answers `{"redirect_url"}`, where the page sends the browser:
+
+- **Allow** with a candidate (else `400 oauth.parent_token_invalid`, and the request stays open):
+  the client is persisted (`PersistOAuthClient`) and a single-use authorization code (60 s, stored
+  hashed with the user, parent token, client, redirect URI, resource and challenge) is issued; the
+  redirect carries `code`, `state` and `iss` (RFC 9207).
+- **Deny** redirects with `error=access_denied`, `state` and `iss`.
+
+Either way the request is gone afterwards.
+
+### 17.5 Tokens
+
+`POST /oauth/token` takes a form body (`application/x-www-form-urlencoded`, at most 64 KiB, each
+field once) and answers the RFC 6749 token response or `{"error","error_description"}`, always
+`Cache-Control: no-store` and CORS-open. Clients are public: no client authentication.
+
+- **`authorization_code`** needs `code`, `redirect_uri`, `client_id` and a `code_verifier` of 43 to 128
+  unreserved characters (`invalid_request` otherwise). The code is consumed atomically first; then an
+  expired code (60 s), another `client_id`, `redirect_uri` or `resource` (an absent `resource` is the
+  code's), a verifier whose S256 hash is not the challenge, or a parent token that is no longer a
+  candidate (read live) is `invalid_grant`. The exchange creates the grant (its id derived from the
+  code's hash) and issues an **access token** (`opmcp_at_` plus 43 base64url characters, 1 hour) and a
+  **refresh token** (`opmcp_rt_` plus 43, 30 days), both stored as SHA-256 hashes, bound to the
+  client, the grant and the resource, with the code's hash as their family. A code presented a
+  **second time** revokes that family and deletes the grant its first use created (RFC 6749 4.1.2).
+- **`refresh_token`** needs `refresh_token` and `client_id`. An unknown, revoked or expired token,
+  another client's, one for another `resource`, a grant that is gone or a parent that is disabled or
+  expired is `invalid_grant` (a deleted parent also deletes the grant). The token is **rotated**: it is
+  spent and a new access token and refresh token (30 days from now, so the lifetime slides) are issued.
+  Presenting a **spent refresh token** again (or losing the rotation to a concurrent use) revokes every
+  token of the grant and deletes it (reuse detection).
+- Any other `grant_type` is `unsupported_grant_type`; without a public base URL the endpoint answers
+  `409 mcp.public_url_required`.
+- **Lifetimes** are `OP_AI_GATEWAY_OAUTH_ACCESS_TTL` (default `1h`, 30 s to 24 h) and
+  `OP_AI_GATEWAY_OAUTH_REFRESH_TTL` (default `720h`, 1 h to 2160 h); a value outside its bounds stops
+  the gateway at startup ([config](../reference/config-env.md)).
+- **Revocation** (`POST /oauth/revoke`, RFC 7009, form `token` and optional `token_type_hint`) answers
+  `200` for any token, known or not (`400 invalid_request` only without `token`). Revoking an access
+  or a refresh token disconnects its grant: every token of the grant stops working and the grant is
+  deleted.
+- **Last used.** The exchange, a refresh and a `/mcp` request write the grant's and the client's
+  `last_used_at`, at most once per grant per 10 minutes (an in-memory throttle), which keeps a used
+  client out of the 30-day sweep.
+
+### 17.6 Resolution and locking
+
+On `/mcp*` an `opmcp_at_` bearer resolves through `Service.ResolveOAuthAccessToken`, the **only**
+caller being `handleMCP` (and its re-check): on `/v1/*`, the portal and every other route it is an
+unknown bearer (`401`). The request's resource is `<base>/mcp` or `<base>/mcp/<slug>`; a token for
+`/mcp/<slug>` is valid only there, a token for `/mcp` on `/mcp` and every `/mcp/<slug>`. The token
+must be an unexpired, unrevoked access token whose grant exists; then the **parent token is read
+live** and must belong to the grant's user and be an active, unexpired user token with `gateway:use`.
+The principal is the parent token (so its scope, `mcp_access`, selection, limits, budgets and project
+apply unchanged) plus `OAuthClientID` and `OAuthGrantID`; its bearer stays empty, so the OAuth token
+is never forwarded (the image tools run as the parent token through the run-as header). Call records
+carry `oauth_client_id`, and a container server's JWT carries `client_id` ([§14.4](#144-the-per-server-jwt)).
+
+Locking follows the parent: disabled or expired, its grants answer `401` until it is active again;
+deleted, its grants are deleted (the foreign key cascades, and `DeleteToken` deletes them too). An
+open stream ends at its next re-check.
+
+### 17.7 Portal
+
+- `GET /api/portal/me/oauth-grants` lists the caller's **connected applications**: client name and
+  id, redirect host (of the client's first registered redirect URI), resource, parent token id and
+  name, created and last used. `DELETE /api/portal/me/oauth-grants/{id}` (**Disconnect**, `204`)
+  deletes the grant and its tokens; another user's grant is `404 oauth.grant_not_found`.
+- `GET /api/portal/tokens/{id}/oauth-grants` lists the connections inheriting from one of the
+  caller's own tokens (`404` for any other).
+- `GET /api/admin/users` carries `oauth_grant_count` per user. No admin reads another user's grants
+  or tokens.
+
+The consent page and these views in the frontend are the next task.
