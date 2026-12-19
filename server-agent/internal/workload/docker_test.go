@@ -65,6 +65,35 @@ func TestDockerUsable(t *testing.T) {
 	}
 }
 
+// An engine whose API range the agent's Docker client cannot speak is
+// reachable but not usable: the kind says so, with the engine's version.
+func TestDockerAPIVersionUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		available  bool
+		reason     string
+	}{
+		{"engine minimum above the client", `{"Version":"30.0.0","ApiVersion":"1.50","MinAPIVersion":"1.44"}`, false, "docker_api_unsupported"},
+		{"engine older than the client", `{"Version":"19.03.0","ApiVersion":"1.40","MinAPIVersion":"1.12"}`, false, "docker_api_unsupported"},
+		{"engine in range", `{"Version":"29.1.0","ApiVersion":"1.52","MinAPIVersion":"1.24"}`, true, ""},
+		{"no API version reported", `{"Version":"27.3.1"}`, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/version" {
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			d := New(dockerOnly(sock)).Caps(context.Background()).Docker
+			if d.Available != tc.available || d.Reason != tc.reason || d.Version == "" {
+				t.Fatalf("docker = %+v", d)
+			}
+		})
+	}
+}
+
 func TestDockerNoAccess(t *testing.T) {
 	o := dockerOnly("/var/run/docker.sock")
 	o.Stat = func(string) (fs.FileInfo, error) { return nil, nil }

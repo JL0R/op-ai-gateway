@@ -906,6 +906,8 @@ const de = {
   workloadReasonDockerNoAccess:
     'Kein Zugriff auf den Docker-Socket: den Agent-Benutzer zur Gruppe docker hinzufügen oder workload_docker_socket auf einen Rootless-Docker- oder Podman-Socket setzen.',
   workloadReasonDockerUnreachable: 'Der Docker-Dienst antwortet nicht.',
+  workloadReasonDockerApiUnsupported:
+    'Die Docker-Engine-API-Version dieses Servers wird vom Agent nicht unterstützt (er spricht API 1.41).',
   workloadReasonKvmMissing: 'KVM ist auf dem Server nicht verfügbar.',
   workloadReasonKvmNoAccess: 'Kein Zugriff auf KVM: den Agent-Benutzer zur Gruppe kvm hinzufügen.',
   workloadReasonQemuBinaryMissing: 'Das QEMU-Programm wurde nicht gefunden.',
@@ -1101,6 +1103,8 @@ const de = {
   workloadContainerReasonDockerNotUsable: 'Docker ist auf dem Server nicht nutzbar.',
   workloadContainerReasonAgentOffline: 'Der Agent ist offline.',
   workloadContainerReasonDockerUnreachable: 'Der Docker-Dienst antwortet nicht.',
+  workloadContainerReasonDockerApiUnsupported:
+    'Die Docker-Engine-API-Version wird vom Agent nicht unterstützt.',
   workloadContainerReasonDockerNoAccess: 'Kein Zugriff auf den Docker-Socket.',
   workloadContainerReasonImagePullFailed: 'Das Image konnte nicht geladen werden.',
   workloadContainerReasonLimitsUnsupported:
@@ -2627,6 +2631,8 @@ const de = {
   errorApplicationFlavorInvalid: 'Ungültige API-Variante',
   errorApplicationStatusInvalid: 'Ungültiger Anwendungsstatus',
   errorApplicationConflict: 'Port wird bereits verwendet',
+  errorApplicationPortWorkloadRouter:
+    'Dieser Port ist der Workload-Router-Port des Servers. Wähle einen anderen Port oder ändere den Router-Port.',
   errorApplicationSyncFailed: 'Modellabgleich fehlgeschlagen',
   errorMappingNotFound: 'Zuordnung nicht gefunden',
   errorMappingGatewayNameRequired: 'Gateway-Modellname ist erforderlich',
@@ -6760,6 +6766,8 @@ const en: PortalMessages = {
   workloadReasonDockerNoAccess:
     'No access to the Docker socket: add the agent user to the docker group or point workload_docker_socket at a rootless Docker or Podman socket.',
   workloadReasonDockerUnreachable: 'The Docker service does not respond.',
+  workloadReasonDockerApiUnsupported:
+    "This server's Docker Engine API version is not supported by the agent (it speaks API 1.41).",
   workloadReasonKvmMissing: 'KVM is not available on the server.',
   workloadReasonKvmNoAccess: 'No access to KVM: add the agent user to the kvm group.',
   workloadReasonQemuBinaryMissing: 'The QEMU binary was not found.',
@@ -6948,6 +6956,8 @@ const en: PortalMessages = {
   workloadContainerReasonDockerNotUsable: 'Docker is not usable on the server.',
   workloadContainerReasonAgentOffline: 'The agent is offline.',
   workloadContainerReasonDockerUnreachable: 'The Docker service does not respond.',
+  workloadContainerReasonDockerApiUnsupported:
+    'The Docker Engine API version is not supported by the agent.',
   workloadContainerReasonDockerNoAccess: 'No access to the Docker socket.',
   workloadContainerReasonImagePullFailed: 'The image could not be pulled.',
   workloadContainerReasonLimitsUnsupported:
@@ -8367,6 +8377,8 @@ const en: PortalMessages = {
   errorApplicationFlavorInvalid: 'Invalid API flavor',
   errorApplicationStatusInvalid: 'Invalid application status',
   errorApplicationConflict: 'Port is already in use',
+  errorApplicationPortWorkloadRouter:
+    "This port is the server's workload router port. Choose another port or change the router port.",
   errorApplicationSyncFailed: 'Model sync failed',
   errorMappingNotFound: 'Mapping not found',
   errorMappingGatewayNameRequired: 'Gateway model name is required',

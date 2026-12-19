@@ -258,11 +258,34 @@ only when it changed or none was applied yet.
 With `workload_allow_docker` on, the agent builds the runtime (`wlrt.Runtime`) and the document
 source; without it neither exists and nothing runs. The runtime reaches the daemon at the socket
 resolved as for the probe ([Workload Servers §5.1](workload-servers.md#51-the-opt-ins)) through its
-own Docker client (`wlrt/docker`): **no Docker SDK**, plain `net/http` over a unix dialer, API
-prefix `/v1.41`, no proxy, no redirects, JSON bodies capped at 1 MiB, a pull bounded at 10 minutes,
-and the socket path never logged. Daemon failures are reduced to stable reason codes
-(`docker_unreachable`, `docker_no_access`, `image_pull_failed`, `limits_unsupported`, `docker_error`),
-never daemon text.
+own Docker client (`wlrt/docker`): **no Docker SDK**, plain `net/http` over a unix dialer, no proxy,
+no redirects, JSON bodies capped at 1 MiB, a pull bounded at 10 minutes, and the socket path never
+logged. Daemon failures are reduced to stable reason codes (`docker_unreachable`, `docker_no_access`,
+`docker_api_unsupported`, `image_pull_failed`, `limits_unsupported`, `docker_error`), never daemon
+text.
+
+**API version.** The client (agent 0.36.1 and later) speaks Engine API **1.41**
+(`ClientMinAPIVersion` = `ClientMaxAPIVersion` = 1.41: the version its calls are written and tested
+against; 1.40 is excluded because the stats reading's `one-shot` is honoured only from 1.41). On
+first use it negotiates, lazily and once per client: the unversioned `GET /version` gives the
+engine's `ApiVersion` and `MinAPIVersion` (the only answer that reports the minimum); when it
+answers no `ApiVersion`, the `API-Version` header of `GET /_ping` gives the maximum alone. Every
+call then goes to `/v<min(engine maximum, 1.41)>/…`. An engine whose maximum is below 1.41 or whose
+minimum is above 1.41 is refused with `docker_api_unsupported` before any versioned call; no version
+from either answer keeps `docker_error`, a `401` or `403` from `/version` is `docker_no_access`, and
+a transport failure keeps `docker_unreachable` or `docker_no_access`. Only a success is cached, and
+exactly two things drop it so the next negotiation reads the engine afresh: a connection-level
+failure of a versioned call (`docker_unreachable` or `docker_no_access`), and a versioned call
+answered `400` whose body (its first 4 KiB) contains `client version` (case-insensitive), which is
+how dockerd refuses an API version outside its range (`client version 1.41 is too old …`). The
+second covers a daemon restarted or upgraded behind a kept-alive or quietly redialled connection:
+the client re-negotiates at once and that same call fails with `docker_api_unsupported` when the
+engine no longer overlaps (should it negotiate the very version it refused, the call reads
+`docker_error`); any other `400` (a bad create body) keeps the version and reads `docker_error`. A
+refusal is never cached, so every later call negotiates again until the engine fits. While the
+adoption sweep fails with `docker_api_unsupported` every container reads `stopped` with that reason
+(a waiter still gets `docker_not_usable`); the kind probe reports the same engine as not available
+([Workload Servers §5.3](workload-servers.md#53-detection)).
 
 **Platforms.** Linux is supported and macOS best-effort (Docker Desktop; host memory readings may be
 missing, so admission then checks only the count). On **Windows** the runtime has no Docker client
@@ -317,7 +340,7 @@ WebSocket or a waiting request pins it). `pinned` is kept running. `manual` runs
 
 | State | Reason codes it may carry |
 |---|---|
-| `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable` |
+| `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable`, `docker_api_unsupported` |
 | `pulling` | — (the image is missing locally and is being pulled) |
 | `starting` | `""`, `admission_wait` ([§3.5](#35-admission)) |
 | `running` | — |
@@ -455,12 +478,27 @@ server's access policy already opens for an application, its HTTPS proxy or the 
 else `400 server.workload_router_port_invalid`. Enabling the `docker` kind
 (`PUT …/workload-kinds`) checks the effective port the same way, with the same `400`; re-saving the
 kinds while docker stays enabled does not (adding the role needs no check: dropping the role clears
-the kinds). It keeps the
-token, pushes the document and reconciles the policy. `POST …/workload-router/rotate` replaces the
-token (`204`); the agent closes the upgraded sessions the old token opened when it applies the new
-document, and until it has, its router refuses the gateway's new token — the caller sees
-`503`/`agent_offline` and the gateway logs a warning. Both routes need the workload right and the
-module. The server DTO's `workload` block carries the effective `router_port`.
+the kinds).
+
+The reverse direction holds too. While the router port is in use (the server has the `workload` role
+and the `docker` kind enabled), an application create or update whose `port` or explicit non-zero
+`proxy_listen_port` equals the effective router port is refused with
+`409 application.port_workload_router`; an update checks only a port it changes, so an application
+stored on the port before docker was enabled stays editable. An automatically assigned HTTPS proxy port
+([Certificates & TLS §6](certificates-tls.md#6-the-agent-side-tls-terminating-reverse-proxy-cert_modeproxy)) skips the
+in-use router port; one already assigned is kept. The storage listener's port is configured on the
+agent (`storage_listen_port`), so the gateway cannot refuse it: when a document's router port equals
+the port of a configured storage listener, the agent leaves the port to the storage listener, does
+not bind the router (as with port `0`, no bind retries) and logs a warning naming both ports, at
+most every 10 minutes, telling the operator to change the router port in the portal; the server's
+containers then answer `503 container.unavailable`, reason `agent_offline`.
+
+Setting the router port keeps the token, pushes the document and reconciles the policy.
+`POST …/workload-router/rotate` replaces the token (`204`); the agent closes the upgraded sessions the old
+token opened when it applies the new document, and until it has, its router refuses the gateway's
+new token — the caller sees `503`/`agent_offline` and the gateway logs a warning. Both routes need
+the workload right and the module. The server DTO's `workload` block carries the effective
+`router_port`.
 
 The NetBird access policy of the server opens the router port **only while** the server carries the
 `workload` role, has the `docker` kind enabled **and** its agent declares `workload_docker`. While the
@@ -762,6 +800,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `docker_not_enabled` | Enable the `docker` kind of the server |
 | `agent_unsupported` | The agent is older than 0.36.0; update it |
 | `docker_not_usable` | The host's Docker kind is not allowed or not available ([Workload Servers §9](workload-servers.md#9-operator-notes)), or the adoption sweep failed |
+| `docker_not_usable` / `docker_api_unsupported` | The Docker Engine's API range does not include 1.41 (an engine older than Docker 20.10, or one whose minimum API is above 1.41). Once the kind probe agrees (within its 5-minute cadence) the portal shows `docker_not_usable` with this reason, as for every unavailable kind; in the window before, the agent's own state shows: `stopped` / `docker_api_unsupported` |
+| URL answers `503` / `agent_offline`, agent log warns that the router port is the storage listener's port | Change the server's workload router port in the portal |
 | `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
 | `not_permitted` / `image_digest_required` | The image carries no digest |
 | `not_permitted` / `unsupported_os` | Windows hosts run no containers |

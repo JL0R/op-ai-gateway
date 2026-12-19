@@ -91,6 +91,14 @@ var (
 	// ErrApplicationProxyListenPortConflict rejects a non-zero ProxyListenPort
 	// already used by another application on the same server.
 	ErrApplicationProxyListenPortConflict = errors.New("application.proxy_listen_port_conflict")
+	// ErrApplicationPortWorkloadRouter rejects an application Port or an
+	// explicit non-zero ProxyListenPort equal to the server's workload router
+	// port while that port is in use (the server has the workload role with
+	// the docker kind enabled): the agent's container router listens there.
+	// HTTP 409 like the other port conflicts. The reverse direction (the
+	// router port set onto an application's port) is
+	// server.workload_router_port_invalid.
+	ErrApplicationPortWorkloadRouter = errors.New("application.port_workload_router")
 	// ErrApplicationProxyExcludedPortConflict rejects proxy_excluded:true sent
 	// together with an EXPLICIT non-zero proxy_listen_port. Silently zeroing
 	// what the caller asked for in the same breath would be a lie; the STORED
@@ -813,6 +821,9 @@ func (s *Service) CreateApplication(ctx context.Context, principal auth.Token, s
 		// llama.cpp RPC cluster member on the server holds this port.
 		return ApplicationDTO{}, ErrApplicationConflict
 	}
+	if err := s.checkWorkloadRouterPortFree(ctx, server, port, proxyListenPort); err != nil {
+		return ApplicationDTO{}, err
+	}
 	if appType == routing.ProviderServerAgent {
 		exists, err := s.serverAgentApplicationExistsOnServer(ctx, server.ID, "")
 		if err != nil {
@@ -1126,6 +1137,19 @@ func (s *Service) UpdateApplication(ctx context.Context, principal auth.Token, a
 		} else if memberPort {
 			return ApplicationDTO{}, ErrApplicationConflict
 		}
+	}
+	// Only a changed port is checked against the router port, like the RPC
+	// member check: an application stored on it before docker was enabled
+	// stays editable.
+	changedPort, changedProxyPort := 0, 0
+	if req.Port != nil && port != app.Port {
+		changedPort = port
+	}
+	if req.ProxyListenPort != nil && proxyListenPort != app.ProxyListenPort {
+		changedProxyPort = proxyListenPort
+	}
+	if err := s.checkWorkloadRouterPortFree(ctx, server, changedPort, changedProxyPort); err != nil {
+		return ApplicationDTO{}, err
 	}
 	// The same "at most one server_agent application per server" invariant the
 	// create path enforces. Gated on req.Type being present AND resolving to
@@ -1965,6 +1989,23 @@ func (s *Service) proxyListenPortTakenOnServer(ctx context.Context, serverID str
 	}
 	// An llama.cpp RPC cluster member on the server listens there too.
 	return s.rpcMemberPortTaken(ctx, serverID, port)
+}
+
+// checkWorkloadRouterPortFree refuses an application port or a non-zero proxy
+// listen port equal to the server's workload router port while that port is
+// in use (workloadRouterPortInUse). A zero port is not checked.
+func (s *Service) checkWorkloadRouterPortFree(ctx context.Context, server routing.AIServer, port, proxyListenPort int) error {
+	if port == 0 && proxyListenPort == 0 {
+		return nil
+	}
+	router, inUse, err := s.workloadRouterPortInUse(ctx, server)
+	if err != nil {
+		return err
+	}
+	if inUse && (port == router || proxyListenPort == router) {
+		return ErrApplicationPortWorkloadRouter
+	}
+	return nil
 }
 
 // serverAgentApplicationExistsOnServer reports whether serverID already has a

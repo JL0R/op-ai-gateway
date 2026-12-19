@@ -429,3 +429,46 @@ func TestAgentProxyRoutesSkipsExcludedApplicationEntirely(t *testing.T) {
 		t.Fatalf("excluded application changed shape: %+v", after)
 	}
 }
+
+// An auto-assigned proxy port never lands on the server's workload router
+// port while that port is in use (workload role and docker enabled); without
+// docker the port is an ordinary free one.
+func TestAgentProxyRoutesSkipsTheWorkloadRouterPort(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		docker bool
+		want   int
+	}{
+		{"docker enabled", true, routing.DefaultWorkloadRouterPort + 1},
+		{"docker not enabled", false, routing.DefaultWorkloadRouterPort},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, ctx := certEnv(t)
+			setHTTPSSwitchMode(t, svc, ctx, "auto")
+			base := routing.DefaultWorkloadRouterPort
+			if _, err := svc.UpdateSystemSettings(ctx, systemToken(), UpdateSystemSettingsRequest{CertProxyListenPortBase: &base}); err != nil {
+				t.Fatalf("set port base: %v", err)
+			}
+			now := time.Now().UTC()
+			if err := svc.routes.CreateAIServer(ctx, routing.AIServer{
+				ID: "srv-wl", Name: "srv-wl", Domain: "srv-wl.int.example.test", Provider: "vllm", Status: "active",
+				Roles: []string{routing.ServerRoleAI, routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.docker {
+				if err := svc.routes.ReplaceWorkloadKinds(ctx, "srv-wl", []routing.WorkloadKind{{Kind: routing.WorkloadKindDocker}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustCreateSwitchTestApp(t, svc, ctx, "app-wl", "srv-wl", 7000, 0)
+			dto, err := svc.AgentProxyRoutes(ctx, "srv-wl")
+			if err != nil {
+				t.Fatalf("AgentProxyRoutes: %v", err)
+			}
+			if len(dto.Routes) != 1 || dto.Routes[0].Listen != tc.want {
+				t.Fatalf("routes = %+v, want listen=%d", dto.Routes, tc.want)
+			}
+		})
+	}
+}

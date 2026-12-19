@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/wlrt/docker"
 	"syscall"
 	"time"
 	"unicode"
@@ -42,14 +43,25 @@ func (p *Prober) probeDocker(ctx context.Context) *sample.WorkloadKindCaps {
 	client := p.dockerClient()
 	defer client.CloseIdleConnections()
 	var ver struct {
-		Version string `json:"Version"`
+		Version       string `json:"Version"`
+		APIVersion    string `json:"ApiVersion"`
+		MinAPIVersion string `json:"MinAPIVersion"`
 	}
 	if err := getJSON(ctx, client, "http://docker/version", &ver); err != nil {
 		k.Reason = dockerReason(err)
 		return k
 	}
-	k.Available = true
 	k.Version = sanitizeVersion(ver.Version)
+	// The runtime's client would refuse this engine: report it unusable. An
+	// engine that reports no API version is left to the client's own
+	// negotiation.
+	if ver.APIVersion != "" {
+		if _, err := docker.NegotiateAPIVersion(ver.APIVersion, ver.MinAPIVersion); err != nil {
+			k.Reason = ReasonDockerAPIUnsupported
+			return k
+		}
+	}
+	k.Available = true
 	var info struct {
 		SecurityOptions []string `json:"SecurityOptions"`
 	}

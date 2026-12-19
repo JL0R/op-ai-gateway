@@ -102,6 +102,8 @@ function reasonHint(t: Translation, kind: WorkloadKindName, reason: WorkloadReas
       return t.workloadReasonDockerNoAccess;
     case 'docker_unreachable':
       return t.workloadReasonDockerUnreachable;
+    case 'docker_api_unsupported':
+      return t.workloadReasonDockerApiUnsupported;
     case 'kvm_missing':
       return t.workloadReasonKvmMissing;
     case 'kvm_no_access':

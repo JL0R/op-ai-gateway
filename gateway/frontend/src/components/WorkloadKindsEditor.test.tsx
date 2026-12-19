@@ -116,6 +116,22 @@ describe.each(['de', 'en'] as const)('WorkloadKindsEditor [%s]', (locale) => {
     expect(within(row).getByText(t.workloadReasonDockerNoAccess)).toBeInTheDocument();
   });
 
+  it('explains an unsupported Docker Engine API version', () => {
+    renderEditor([
+      { kind: 'native', enabled: false, state: 'not_enabled' },
+      {
+        kind: 'docker',
+        enabled: true,
+        state: 'unavailable',
+        reason: 'docker_api_unsupported',
+        version: '30.0.0',
+      },
+      { kind: 'vm', hypervisor: 'qemu', enabled: false, state: 'not_enabled' },
+    ]);
+    const row = screen.getByTestId('workload-kind-docker');
+    expect(within(row).getByText(t.workloadReasonDockerApiUnsupported)).toBeInTheDocument();
+  });
+
   it('names the concrete agent setting in the not_allowed hint', () => {
     renderEditor([
       { kind: 'native', enabled: true, state: 'not_allowed' },

@@ -311,6 +311,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'application.flavor_invalid': 'errorApplicationFlavorInvalid',
   'application.status_invalid': 'errorApplicationStatusInvalid',
   'application.port_conflict': 'errorApplicationConflict',
+  'application.port_workload_router': 'errorApplicationPortWorkloadRouter',
   'application.sync_failed': 'errorApplicationSyncFailed',
   'mapping.not_found': 'errorMappingNotFound',
   'mapping.gateway_name_required': 'errorMappingGatewayNameRequired',

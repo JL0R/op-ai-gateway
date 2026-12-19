@@ -1171,6 +1171,7 @@ sentinel is a breaking API change that must be applied in both places):
 | `application.api_token_key_required` | 400 — the application-surface twin of `runtime_spec.api_token_key_required` above: `capture.SealSecret` returned `capture.ErrKeyRequired` sealing a non-empty `api_token` on a disk-backed store with no encryption key. Mapped from the shared `capture.ErrKeyRequired`; before #85 it had no row here (nor in `sharedErrorMap`) and fell through to the 500 `application.request_failed` fallback below |
 | `application.proxy_listen_port_invalid` | 400 |
 | `application.proxy_excluded_port_conflict`, `application.proxy_entry_scheme`, `application.proxy_listen_port_conflict` | **409** — the request shape is valid, it conflicts with the target's own state |
+| `application.port_workload_router` | **409** — a create's `port` or explicit non-zero `proxy_listen_port`, or an update's changed one, equals the server's workload router port while that port is in use (the server has the `workload` role with the `docker` kind enabled; [Workload Containers §4.4](../cross-cutting/workload-containers.md#44-the-router-port-and-the-access-policy)). An application stored on the port before docker was enabled stays editable |
 | unmapped | 500 `runtime_spec.request_failed` |
 
 The manual start and stop (`POST …/runtime/start`, `…/runtime/stop`) answer the

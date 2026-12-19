@@ -194,11 +194,17 @@ func (r *Runtime) reconcile(c *ctr) {
 	}
 	if r.dockerErr != "" && c.dockerID == "" && !c.busy {
 		// The adoption sweep failed: nothing can start until it succeeds.
-		r.setState(c, StateStopped, ReasonDockerNotUsable)
+		// An engine whose API range the client cannot speak is named as
+		// such; every other failure reads docker_not_usable.
+		reason := ReasonDockerNotUsable
+		if r.dockerErr == docker.ReasonAPIVersionUnsupported {
+			reason = docker.ReasonAPIVersionUnsupported
+		}
+		r.setState(c, StateStopped, reason)
 		r.failWaiters(c, ErrUnavailable{Reason: ReasonDockerNotUsable})
 		return
 	}
-	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable)) {
+	if c.state == StateNotPermitted || (c.state == StateStopped && (c.reason == ReasonForceStopped || c.reason == ReasonManual || c.reason == ReasonDockerNotUsable || c.reason == docker.ReasonAPIVersionUnsupported)) {
 		r.setState(c, StateStopped, "")
 	}
 	if c.backoffT != nil {

@@ -4956,6 +4956,7 @@ describe('workload server i18n keys', () => {
       'workloadReasonDockerSocketMissing',
       'workloadReasonDockerNoAccess',
       'workloadReasonDockerUnreachable',
+      'workloadReasonDockerApiUnsupported',
       'workloadReasonKvmMissing',
       'workloadReasonKvmNoAccess',
       'workloadReasonQemuBinaryMissing',
@@ -4999,6 +5000,7 @@ describe('workload container i18n keys', () => {
 
   it('has a text for every reason', () => {
     const reasons = Object.keys(workloadContainerReasonKeys);
+    expect(reasons).toContain('docker_api_unsupported');
     expect(reasons.length).toBeGreaterThan(0);
     for (const reason of reasons) nonEmpty(workloadContainerReasonKeys[reason]);
   });
@@ -5032,6 +5034,7 @@ describe('workload container i18n keys', () => {
       'container.unavailable',
       'container.not_found',
       'server.workload_router_port_invalid',
+      'application.port_workload_router',
     ]) {
       const err = new PortalApiError(400, code, 'raw backend text');
       for (const locale of ['de', 'en'] as const) {

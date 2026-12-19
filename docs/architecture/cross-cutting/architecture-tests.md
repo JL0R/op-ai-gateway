@@ -99,6 +99,13 @@ import it for that (`transfer → fsx`, `mirror → fsx`, `mirror/forward → fs
 the mirror's adapters, `serve` and `prefill` reach it through `mirror.PathFree`,
 so they gained no edge.
 
+`internal/wlrt/docker` (the workload runtime's Engine API client) is a leaf with an
+empty entry. Besides `internal/wlrt`, the host probe `internal/workload` imports it
+(`workload → wlrt/docker`) for one pure function, `NegotiateAPIVersion`, so the `docker`
+kind probe and the runtime judge an engine's API range by the same rule
+([Workload Containers §3.1](workload-containers.md#31-wiring)); the probe keeps its own
+HTTP client and never builds a `docker.Client`.
+
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a
 leaf: its allowlist entry is empty, and its one importer is `internal/agent`

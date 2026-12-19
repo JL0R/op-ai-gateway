@@ -245,6 +245,25 @@ func TestAssignProxyListenPort(t *testing.T) {
 		}
 	})
 
+	t.Run("skips reserved ports", func(t *testing.T) {
+		app := Application{ID: "app_new"}
+		serverApps := []Application{{ID: "app_a", ProxyListenPort: 8600}, app}
+		if got := AssignProxyListenPort(serverApps, app, base, 8601, 8602); got != 8603 {
+			t.Fatalf("AssignProxyListenPort = %d, want 8603 (8601 and 8602 reserved)", got)
+		}
+		// A zero reservation (nothing in use) reserves nothing.
+		if got := AssignProxyListenPort(nil, app, base, 0); got != base {
+			t.Fatalf("AssignProxyListenPort = %d, want %d", got, base)
+		}
+	})
+
+	t.Run("keeps an assigned port even when it is reserved", func(t *testing.T) {
+		app := Application{ID: "app_1", ProxyListenPort: 8601}
+		if got := AssignProxyListenPort(nil, app, base, 8601); got != 8601 {
+			t.Fatalf("AssignProxyListenPort = %d, want 8601 (never churned)", got)
+		}
+	})
+
 	t.Run("stable across repeated calls once assigned", func(t *testing.T) {
 		app := Application{ID: "app_new"}
 		serverApps := []Application{{ID: "app_a", ProxyListenPort: 8600}, app}

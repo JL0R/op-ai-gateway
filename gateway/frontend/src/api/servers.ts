@@ -46,6 +46,7 @@ export type WorkloadReason =
   | 'docker_socket_missing'
   | 'docker_no_access'
   | 'docker_unreachable'
+  | 'docker_api_unsupported'
   | 'kvm_missing'
   | 'kvm_no_access'
   | 'qemu_binary_missing';

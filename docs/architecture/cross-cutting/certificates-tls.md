@@ -218,8 +218,10 @@ additionally runs its own TLS-terminating reverse proxy
   actual https-auto-switch candidates (§7) on an in-scope server get a
   listener; each gets a stable `ProxyListenPort` assigned once
   (`routing.AssignProxyListenPort`, lowest free port ≥
-  `cert_proxy_listen_port_base`, default `8600`) and persisted so it never
-  churns across polls.
+  `cert_proxy_listen_port_base`, default `8600`, skipping the server's
+  workload router port while that is in use —
+  [Workload Containers §4.4](workload-containers.md#44-the-router-port-and-the-access-policy))
+  and persisted so it never churns across polls.
 - **The proxy itself** (`proxy.Manager`) binds a TLS listener **per route** on
   the address derived from the installed leaf's own SAN (never
   all-interfaces — a mesh-terminating proxy must bind exactly where mesh
