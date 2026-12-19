@@ -116,8 +116,10 @@ func TestJwtContainerEnv(t *testing.T) {
 	if after.SpecHash == before.SpecHash {
 		t.Fatal("rotation did not change the spec hash")
 	}
-	if kids := jwksKids(t, []byte(after.Env["OP_GATEWAY_JWKS"])); len(kids) != 2 {
-		t.Fatalf("OP_GATEWAY_JWKS after rotation = %s", after.Env["OP_GATEWAY_JWKS"])
+	// A manual rotation revokes: only the new key is left in the injected JWKS.
+	oldKids := jwksKids(t, []byte(before.Env["OP_GATEWAY_JWKS"]))
+	if kids := jwksKids(t, []byte(after.Env["OP_GATEWAY_JWKS"])); len(kids) != 1 || len(oldKids) != 1 || kids[0] == oldKids[0] {
+		t.Fatalf("OP_GATEWAY_JWKS after rotation = %s, before %v", after.Env["OP_GATEWAY_JWKS"], oldKids)
 	}
 	// A key that cannot be read fails the document, never a container without env.
 	x.s.cipher = nil
@@ -158,6 +160,9 @@ func TestSigningKeyStoredSealed(t *testing.T) {
 	}
 }
 
+// TestJWKSOverlapSevenDays: after a scheduled rotation the replaced key
+// stays in the JWKS for 7 days after the switch, and the published document
+// verifies its tokens meanwhile.
 func TestJWKSOverlapSevenDays(t *testing.T) {
 	x := newMcpContainerFixture(t)
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -169,9 +174,12 @@ func TestJWKSOverlapSevenDays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := x.s.RotateMcpSigningKey(x.ctx, x.f.owner); err != nil {
+	due := now.Add(90 * 24 * time.Hour)
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err != nil {
 		t.Fatal(err)
 	}
+	switchAt := due.Add(24 * time.Hour)
+	setClock(x, switchAt)
 	cur, _ := x.s.CurrentMcpSigningKey(x.ctx)
 	if cur.KID == old.KID {
 		t.Fatal("rotation kept the key")
@@ -189,22 +197,103 @@ func TestJWKSOverlapSevenDays(t *testing.T) {
 		}
 		return false
 	}
-	if !has(now.Add(time.Hour), old.KID) || !has(now.Add(7*24*time.Hour-time.Second), old.KID) {
+	if !has(switchAt.Add(time.Hour), old.KID) || !has(switchAt.Add(7*24*time.Hour-time.Second), old.KID) {
 		t.Error("the rotated key left the JWKS inside the 7-day overlap")
 	}
-	if has(now.Add(7*24*time.Hour+time.Second), old.KID) {
+	if has(switchAt.Add(7*24*time.Hour+time.Second), old.KID) {
 		t.Error("the rotated key stayed past the overlap")
 	}
-	if !has(now.Add(30*24*time.Hour), cur.KID) {
+	if !has(switchAt.Add(30*24*time.Hour), cur.KID) {
 		t.Error("the active key is missing")
 	}
 	// The published document verifies a token of the old key during the overlap.
-	tok, _ := mcpjwt.Sign(old, mcpjwt.Claims{Iss: "i", Aud: "a", Sub: "s", Iat: now.Unix(), Exp: now.Add(time.Hour).Unix(), Jti: "j"})
-	setClock(x, now.Add(time.Hour))
+	at := switchAt.Add(-time.Minute)
+	tok, _ := mcpjwt.Sign(old, mcpjwt.Claims{Iss: "i", Aud: "a", Sub: "s", Iat: at.Unix(), Exp: at.Add(time.Hour).Unix(), Jti: "j"})
+	setClock(x, switchAt.Add(time.Minute))
 	doc, _ := x.s.McpJWKS(x.ctx)
-	if _, err := mcpjwt.Verify(tok, doc, "i", "a", now); err != nil {
+	if _, err := mcpjwt.Verify(tok, doc, "i", "a", switchAt.Add(time.Minute)); err != nil {
 		t.Fatalf("old token in the overlap: %v", err)
 	}
+}
+
+// TestManualRotationRevokesAtOnce: "rotate now" is the response to a key that
+// may be compromised, so every replaced key leaves the JWKS (and the store,
+// sealed private half included) at once and its tokens stop verifying; the
+// change is announced so jwt containers get the new OP_GATEWAY_JWKS. That
+// holds in the pre-publish window of a scheduled rotation too, and for a key
+// still inside its overlap.
+func TestManualRotationRevokesAtOnce(t *testing.T) {
+	kidsNow := func(t *testing.T, x *mcpContainerFixture) []string {
+		t.Helper()
+		x.s.mcpJWKS.Invalidate()
+		doc, err := x.s.McpJWKS(x.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jwksKids(t, doc)
+	}
+	rotateNow := func(t *testing.T, x *mcpContainerFixture, at time.Time) mcpjwt.Key {
+		t.Helper()
+		setClock(x, at)
+		if err := x.s.RotateMcpSigningKey(x.ctx, x.f.owner); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := x.s.CurrentMcpSigningKey(x.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kids := kidsNow(t, x); len(kids) != 1 || kids[0] != cur.KID {
+			t.Fatalf("jwks after rotate now = %v, want only the new key %s", kids, cur.KID)
+		}
+		if rows, _ := x.s.routes.McpSigningKeys(x.ctx); len(rows) != 1 || rows[0].KID != cur.KID {
+			t.Fatalf("stored keys after rotate now = %+v, want only the new key", rows)
+		}
+		return cur
+	}
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	t.Run("signing key", func(t *testing.T) {
+		x := newMcpContainerFixture(t)
+		setClock(x, now)
+		c := x.container(t, routing.WorkloadTypeMcp, nil)
+		if _, err := x.createServer(x.wlCM, c.ID, "rev", `{"identity":"jwt"}`); err != nil {
+			t.Fatal(err)
+		}
+		old, _ := x.s.CurrentMcpSigningKey(x.ctx)
+		tok, _ := mcpjwt.Sign(old, mcpjwt.Claims{Iss: "i", Aud: "a", Sub: "s", Iat: now.Unix(), Exp: now.Add(5 * time.Minute).Unix(), Jti: "j"})
+		changes := x.docChanges.Load()
+		cur := rotateNow(t, x, now.Add(time.Second))
+		if cur.KID == old.KID {
+			t.Fatal("a manual rotation did not switch at once")
+		}
+		if x.docChanges.Load() == changes {
+			t.Error("the revocation announced no document change")
+		}
+		doc, _ := x.s.McpJWKS(x.ctx)
+		if _, err := mcpjwt.Verify(tok, doc, "i", "a", now.Add(2*time.Second)); err == nil {
+			t.Fatal("a token of the replaced key still verifies after rotate now")
+		}
+	})
+	t.Run("in the pre-publish window", func(t *testing.T) {
+		x := newMcpContainerFixture(t)
+		setClock(x, now)
+		_, _ = x.s.CurrentMcpSigningKey(x.ctx)
+		due := now.Add(90 * 24 * time.Hour)
+		if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err != nil {
+			t.Fatal(err)
+		}
+		rotateNow(t, x, due.Add(time.Hour))
+	})
+	t.Run("a key inside its overlap", func(t *testing.T) {
+		x := newMcpContainerFixture(t)
+		setClock(x, now)
+		_, _ = x.s.CurrentMcpSigningKey(x.ctx)
+		due := now.Add(90 * 24 * time.Hour)
+		if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err != nil {
+			t.Fatal(err)
+		}
+		rotateNow(t, x, due.Add(48*time.Hour))
+	})
 }
 
 func TestRotationDueAt90Days(t *testing.T) {
@@ -313,19 +402,6 @@ func TestScheduledRotationPrePublishes(t *testing.T) {
 	list, err := x.s.ListMcpSigningKeys(x.ctx, x.f.owner)
 	if err != nil || len(list) != 2 || !list[0].Active {
 		t.Fatalf("list = %+v, %v", list, err)
-	}
-}
-
-func TestManualRotationSwitchesAtOnce(t *testing.T) {
-	x := newMcpContainerFixture(t)
-	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	setClock(x, now)
-	old, _ := x.s.CurrentMcpSigningKey(x.ctx)
-	if err := x.s.RotateMcpSigningKey(x.ctx, x.f.owner); err != nil {
-		t.Fatal(err)
-	}
-	if cur, _ := x.s.CurrentMcpSigningKey(x.ctx); cur.KID == old.KID {
-		t.Fatal("a manual rotation did not switch at once")
 	}
 }
 

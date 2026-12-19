@@ -18058,9 +18058,11 @@ container, and the container may or may not be able to reach the gateway to fetc
   for 24 hours and then switches. The JWKS does not change at the switch, so there is no second recreation, and a
   container that only holds the injected JWKS already knows the new key when the first token carries its `kid`.
   The old key leaves the JWKS 7 days after the switch, so tokens it signed still verify. An admin's "rotate now"
-  is the emergency path and switches at once: containers that rely on the injected JWKS reject the new tokens
-  until the announced document recreates them (seconds to minutes), which is accepted for a key that may be
-  compromised.
+  is the emergency path for a key that may be compromised and **revokes**: the new key signs at once, and every
+  key it replaces (the signing key, a pending successor, a key still in its overlap) is deleted at once, sealed
+  private half included, so it leaves the JWKS and its tokens stop verifying. Containers that rely on the
+  injected JWKS reject the new tokens, and still accept the old key's, until the announced document recreates
+  them (seconds to minutes), which is accepted for a key that may be compromised.
 - **Published and injected.** The JWKS is served unauthenticated at `GET /.well-known/jwks.json` (cached 300 s),
   and every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`, `OP_GATEWAY_JWKS_URL` and
   `OP_GATEWAY_JWKS` as environment. The environment is part of the container's spec hash, so a rotation recreates
@@ -18070,7 +18072,10 @@ container, and the container may or may not be able to reach the gateway to fetc
   refuses to derive for an existing one instead of emitting a container that cannot verify anything.
 
 **Consequence:** A container verifies callers with any JWT library and no gateway round trip, and a leaked JWT
-is valid for at most five minutes for one server. The price is a recreation of every `jwt` container at each
+is valid for at most five minutes for one server. After "rotate now" a leaked key stops being trusted by a
+container that reads `OP_GATEWAY_JWKS` once the agent has applied the pushed document and recreated it (an agent
+that is not connected applies it when it reconnects), and by one that fetches `OP_GATEWAY_JWKS_URL` once its own
+JWKS cache expires (the endpoint allows 300 s; a library may hold its copy longer). The price is a recreation of every `jwt` container at each
 rotation and at the end of each overlap, a gateway reachable under several names being identified by only one of
 them, and a private key whose loss (the capture key) makes every `jwt` container fail closed until the key is
 restored or a new one is made.
@@ -18078,7 +18083,9 @@ restored or a new one is made.
 **Rejected:** forwarding the client's token (the anti-goal), HS256 with a shared secret (every container could
 mint tokens), a JWKS only by URL (containers without a route to the gateway), switching the signing key at the
 same moment the new key is published (a container not yet recreated would reject every new token), and removing
-the old key at the switch (tokens it signed in the last five minutes would fail). The injected `OP_`-prefixed
+the old key at the switch (tokens it signed in the last five minutes would fail; a manual rotation accepts exactly
+that, because it answers a compromise), and keeping the 7-day overlap for a manual rotation too (the emergency
+path would change who signs but not what is trusted). The injected `OP_`-prefixed
 names are reserved: an `mcp` definition may declare no `OP_` env or secret name (`400 container.env_invalid`),
 because the agent lets a secret win over env and would otherwise replace the gateway's trust anchor.
 

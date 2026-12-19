@@ -20,6 +20,7 @@ import (
 // The signing key schedule (spec §16.4): the active key is replaced after 90
 // days, and the replaced key stays in the JWKS for 7 days so tokens signed just
 // before the rotation (and containers that have not re-read the JWKS) stay valid.
+// A manual rotation (RotateMcpSigningKey) has no overlap: it revokes.
 const (
 	mcpSigningKeyLifetime = 90 * 24 * time.Hour
 	mcpSigningKeyOverlap  = 7 * 24 * time.Hour
@@ -231,13 +232,17 @@ func (s *Service) ListMcpSigningKeys(ctx context.Context, principal auth.Token) 
 	return out, nil
 }
 
-// RotateMcpSigningKey replaces the signing key now (admin, the emergency path):
-// the new key signs at once, so a container that only holds OP_GATEWAY_JWKS
-// rejects the new tokens until the announced document recreates it. Scheduled
-// rotations pre-publish instead (RotateMcpSigningKeyIfDue). The new key is
-// stored before the old one is marked, so a signing key exists at every moment.
-// The document change is announced whenever a key was stored, whatever fails
-// afterwards.
+// RotateMcpSigningKey replaces the signing key now and revokes every replaced
+// key (admin, the emergency path for a key that may be compromised): the new
+// key signs at once, and every key it replaces (the signing one, a pending
+// successor, a key still in its overlap) is deleted, so it leaves the JWKS at
+// once, its tokens stop verifying and its sealed private half is gone. A
+// container that only holds OP_GATEWAY_JWKS rejects the new tokens (and still
+// accepts the old key's) until the announced document recreates it. Scheduled
+// rotations pre-publish and keep the overlap instead (RotateMcpSigningKeyIfDue).
+// The new key is stored before the old ones are marked and deleted, so a
+// signing key exists at every moment. The document change is announced
+// whenever a key was stored, whatever fails afterwards.
 func (s *Service) RotateMcpSigningKey(ctx context.Context, principal auth.Token) error {
 	if err := s.requireMcpAdmin(ctx, principal); err != nil {
 		return err
@@ -245,6 +250,11 @@ func (s *Service) RotateMcpSigningKey(ctx context.Context, principal auth.Token)
 	s.mcpKeysMu.Lock()
 	now := s.clock()
 	stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now)
+	if err == nil {
+		// Every replaced key: a scheduled switch lies at most
+		// mcpSigningKeyPrePublish ahead, and the new key is unreplaced.
+		_, err = s.routes.DeleteMcpSigningKeysRotatedBefore(ctx, now.Add(mcpSigningKeyPrePublish+time.Second))
+	}
 	s.mcpKeysMu.Unlock()
 	if stored {
 		s.mcpJWKS.Invalidate()
