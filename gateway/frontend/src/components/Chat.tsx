@@ -467,6 +467,7 @@ export function Chat({ t }: Readonly<{ t: Translation }>) {
               <McpServerPicker
                 t={t}
                 servers={c.mcpServers}
+                loaded={c.mcpServersLoaded}
                 selected={c.mcpServerIds}
                 onChange={c.setMcpServerIds}
                 toolsCapable={c.toolsCapable}

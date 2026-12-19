@@ -104,6 +104,11 @@ function setup(
     chatMcpServers: vi.fn(async (_id: string) => servers),
     myMcpServers: vi.fn(async () => servers),
     postApprovals: vi.fn(async (_id: string, _b: unknown) => ({ run_id: 'run_2' })),
+    startChatRun: vi.fn(async (chatId: string, _b: unknown) => ({
+      run_id: 'run_9',
+      chat_id: chatId,
+      status: 'running' as const,
+    })),
   };
   const apiProxy = new Proxy(api, {
     get: (target, prop: string) =>
@@ -140,15 +145,78 @@ describe('chat tools', () => {
     vi.unstubAllGlobals();
   });
 
-  it('lists the chat servers in the picker and silently drops ungranted ids', async () => {
+  it('lists the chat servers in the picker and marks a selected id that is no longer offered', async () => {
     const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    // The count is what the chat can use now: the lapsed id does not count.
     const button = await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
     expect(api.chatMcpServers).toHaveBeenCalledWith('c');
     fireEvent.click(button);
-    const boxes = await screen.findAllByRole('checkbox', { name: /Search|Images/ });
-    expect(boxes).toHaveLength(2);
-    expect(screen.getByRole('checkbox', { name: /Search/ })).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: /Images/ })).not.toBeChecked();
+    const group = await screen.findByRole('group', { name: t.chatToolsPickerLabel });
+    const boxes = within(group).getAllByRole('checkbox');
+    expect(boxes).toHaveLength(3);
+    expect(within(group).getByRole('checkbox', { name: /Search/ })).toBeChecked();
+    expect(within(group).getByRole('checkbox', { name: /Images/ })).not.toBeChecked();
+    const lapsed = within(group).getByRole('checkbox', {
+      name: `gone · ${t.chatToolsNoLongerAvailable}`,
+    });
+    expect(lapsed).toBeChecked();
+    // Unticking the lapsed entry is how the user drops it from the chat for good.
+    fireEvent.click(lapsed);
+    expect(within(group).queryByRole('checkbox', { name: /gone/ })).toBeNull();
+  });
+
+  it('exposes the picker trigger state for assistive technology', async () => {
+    setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    const button = await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    const group = await screen.findByRole('group', { name: t.chatToolsPickerLabel });
+    expect(button.getAttribute('aria-controls')).toBe(group.closest('[id]')?.id);
+  });
+
+  it('keeps the stored selection when a save happens while no server is offered', async () => {
+    const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    api.chatMcpServers.mockResolvedValue([]);
+    // The picker still shows (the chat has a selection); ticking always allow schedules a save.
+    const always = await screen.findByRole('checkbox', { name: t.chatToolsAlwaysAllow });
+    await waitFor(() => expect(api.chatMcpServers).toHaveBeenCalled());
+    fireEvent.click(always);
+    await waitFor(() => expect(api.saveChat).toHaveBeenCalled(), { timeout: 3000 });
+    for (const call of api.saveChat.mock.calls) {
+      const body = call[1] as unknown as { content: { settings: Record<string, unknown> } };
+      expect(body.content.settings.mcp_server_ids).toEqual(['a', 'gone']);
+    }
+  });
+
+  it('sends the stored selection in the run body, lapsed ids included', async () => {
+    const api = setup([{ id: 'c', title: 'T', content: toolDoc({}, null) }]);
+    await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    fireEvent.change(screen.getByLabelText(t.messageLabel), { target: { value: 'again' } });
+    fireEvent.click(screen.getByRole('button', { name: t.send }));
+    await waitFor(() => expect(api.startChatRun).toHaveBeenCalled());
+    const body = api.startChatRun.mock.calls[0][1] as { settings: Record<string, unknown> };
+    // The gateway narrows the selection on every round; the client sends what the user chose.
+    expect(body.settings.mcp_server_ids).toEqual(['a', 'gone']);
+  });
+
+  it('does not judge a newly opened chat by the previous chat list', async () => {
+    const api = setup([
+      { id: 'c', title: 'T', content: toolDoc({}, null) },
+      { id: 'd', title: 'U', content: toolDoc({ mcp_server_ids: ['a', 'b'] }, null) },
+    ]);
+    // c's list offers only Search; d's list (still in flight below) offers both.
+    api.chatMcpServers.mockResolvedValueOnce([servers[0]]);
+    await screen.findByRole('button', { name: t.chatToolsPickerCount(1) });
+    let release: (list: McpServerRef[]) => void = () => {};
+    api.chatMcpServers.mockImplementationOnce(
+      () => new Promise<McpServerRef[]>((resolve) => (release = resolve)),
+    );
+    fireEvent.click(screen.getByText('U'));
+    // While d's list loads, its selection is taken as it is, not narrowed by c's list.
+    expect(await screen.findByRole('button', { name: t.chatToolsPickerCount(2) })).toBeVisible();
+    await act(async () => release(servers));
+    expect(screen.getByRole('button', { name: t.chatToolsPickerCount(2) })).toBeVisible();
   });
 
   it('disables the picker with a hint for a model that reports no tool support', async () => {
