@@ -19,6 +19,9 @@ func TestCheckAddrRefusesEveryNonPublicClass(t *testing.T) {
 		"64:ff9b:1:0:0:a:0:100" /* local NAT64 /48 -> 10.0.0.1 */, "2002:0a00:0001::1", /* 6to4 -> 10.0.0.1 */
 		"240.0.0.1", "192.0.0.1",
 		"::a00:1" /* IPv4-compatible -> 10.0.0.1 */, "::808:808",
+		"::ffff:0:a00:1" /* SIIT IPv4-translated -> 10.0.0.1 */, "::ffff:0:7f00:1",
+		"2001:0:4136:e378:8000:63bf:f5ff:fffe", /* Teredo, client 10.0.0.1 */
+		"2001:0:a00:1:8000:63bf:a247:27dd",     /* Teredo, server 10.0.0.1 */
 	} {
 		if !errors.Is(CheckAddr(netip.MustParseAddr(s), nil), ErrAddressNotPublic) {
 			t.Errorf("%s allowed", s)
@@ -27,7 +30,8 @@ func TestCheckAddrRefusesEveryNonPublicClass(t *testing.T) {
 	if CheckAddr(netip.Addr{}, nil) == nil {
 		t.Error("invalid address allowed")
 	}
-	for _, s := range []string{"93.184.216.34", "2606:2800:220:1::1", "64:ff9b::5db8:d822" /* NAT64 -> public */} {
+	for _, s := range []string{"93.184.216.34", "2606:2800:220:1::1", "64:ff9b::5db8:d822" /* NAT64 -> public */, "::ffff:0:5db8:d822", /* SIIT -> public */
+		"2001:0:4136:e378:8000:63bf:a247:27dd" /* Teredo, server and client public */} {
 		if err := CheckAddr(netip.MustParseAddr(s), nil); err != nil {
 			t.Errorf("public %s refused: %v", s, err)
 		}

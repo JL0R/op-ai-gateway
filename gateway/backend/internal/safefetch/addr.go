@@ -9,8 +9,8 @@ import (
 )
 
 // denyPrefixes are the address ranges a fetch never connects to. Ranges that merely
-// embed an IPv4 address (IPv4-mapped, NAT64, 6to4) are handled in CheckAddr, which
-// re-checks the embedded address.
+// embed an IPv4 address (IPv4-mapped, SIIT IPv4-translated, NAT64, 6to4, Teredo) are
+// handled in CheckAddr, which re-checks the embedded addresses.
 var denyPrefixes = mustPrefixes(
 	"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
 	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
@@ -23,6 +23,8 @@ var (
 	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 	nat64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
 	sixToFour      = netip.MustParsePrefix("2002::/16")
+	siit           = netip.MustParsePrefix("::ffff:0:0:0/96")
+	teredo         = netip.MustParsePrefix("2001::/32")
 )
 
 func mustPrefixes(ss ...string) []netip.Prefix {
@@ -54,26 +56,36 @@ func CheckAddr(a netip.Addr, deny []netip.Addr) error {
 		}
 	}
 	if a.Is6() {
-		if v4, ok := embeddedIPv4(a); ok {
-			return CheckAddr(v4, deny)
+		for _, v4 := range embeddedIPv4(a) {
+			if err := CheckAddr(v4, deny); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-// embeddedIPv4 extracts the IPv4 address a NAT64 (RFC 6052) or 6to4 address carries.
-func embeddedIPv4(a netip.Addr) (netip.Addr, bool) {
+// embeddedIPv4 extracts the IPv4 addresses a SIIT (RFC 6145), NAT64 (RFC 6052), 6to4
+// or Teredo (RFC 4380: the server and the obfuscated client address) address carries.
+func embeddedIPv4(a netip.Addr) []netip.Addr {
 	b := a.As16()
+	v4 := func(i, j, k, l int) netip.Addr { return netip.AddrFrom4([4]byte{b[i], b[j], b[k], b[l]}) }
 	switch {
-	case nat64WellKnown.Contains(a):
-		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case siit.Contains(a), nat64WellKnown.Contains(a):
+		return []netip.Addr{v4(12, 13, 14, 15)}
 	case nat64Local.Contains(a):
 		// RFC 6052 /48 layout: the IPv4 address straddles the reserved "u" octet.
-		return netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]}), true
+		return []netip.Addr{v4(6, 7, 9, 10)}
 	case sixToFour.Contains(a):
-		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+		return []netip.Addr{v4(2, 3, 4, 5)}
+	case teredo.Contains(a):
+		client := v4(12, 13, 14, 15).As4()
+		for i := range client {
+			client[i] = ^client[i]
+		}
+		return []netip.Addr{v4(4, 5, 6, 7), netip.AddrFrom4(client)}
 	}
-	return netip.Addr{}, false
+	return nil
 }
 
 // OwnAddrs returns the addresses the gateway itself listens on, for Options.DenyAddrs.

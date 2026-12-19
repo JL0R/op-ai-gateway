@@ -17789,7 +17789,7 @@ cloud metadata address.
 
 - **Every address must be public.** The dialer resolves the host once per hop, refuses the hop if *any* answer is
   loopback, unspecified, link-local, multicast, broadcast, private (RFC 1918, ULA), CGNAT (which covers the
-  NetBird mesh), reserved, documentation or benchmark space, an IPv4-mapped or NAT64 or 6to4 form of any of
+  NetBird mesh), reserved, documentation or benchmark space, an IPv4-mapped, SIIT, NAT64, 6to4 or Teredo form of any of
   these, or one of the gateway's own listener addresses; it then dials exactly the first checked IP, keeping the
   original host for SNI and the Host header. A second check in `net.Dialer.Control` re-checks the connected IP.
 - **Every hop is checked**, redirects included: scheme (http/https), no userinfo, and a caller-supplied `CheckURL`
