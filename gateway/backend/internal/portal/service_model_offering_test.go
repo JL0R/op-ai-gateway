@@ -829,9 +829,10 @@ func TestModelToolsFlag(t *testing.T) {
 		{Name: "grp-no", OrderedOfferableMembers: []string{"allno", "gno"}},
 		{Name: "grp-mixed", OrderedOfferableMembers: []string{"allno", "vendor"}},
 		{Name: "grp-empty"},
+		{Name: "grp-unknown-member", OrderedOfferableMembers: []string{"no-view-at-all"}},
 	}
 	groups := groupToolsFlags(entries, flags)
-	for name, w := range map[string]bool{"grp-no": false, "grp-mixed": true, "grp-empty": true} {
+	for name, w := range map[string]bool{"grp-no": false, "grp-mixed": true, "grp-empty": true, "grp-unknown-member": true} {
 		if got := groups[name]; got != w {
 			t.Errorf("groupToolsFlags[%q] = %v, want %v", name, got, w)
 		}
@@ -856,5 +857,41 @@ func TestModelsResponseToolsFlag(t *testing.T) {
 		if m.Tools != want {
 			t.Errorf("Models()[%q].Tools = %v, want %v", name, m.Tools, want)
 		}
+	}
+}
+
+// The alias row of a model and a group overlay both carry the tools flag the
+// way Models() folds it.
+func TestModelsResponseToolsFlagAliasAndGroup(t *testing.T) {
+	ctx := context.Background()
+	svc, rs := newClaudeAliasWorld(t)
+	no := routing.CapabilityRow{Capability: routing.CapabilityTools, Verdict: routing.CapabilityNo, Source: routing.CapabilitySourceManual, CheckedAt: offeringTime}
+	// map_cla_0 is local-ok; map_cla_7/8 are member-hidden/member-shown, the
+	// members of group "team"; "hidden-grp" holds member-shown only.
+	for _, id := range []string{"map_cla_0", "map_cla_7", "map_cla_8"} {
+		if err := rs.UpsertMappingCapabilities(ctx, id, []routing.CapabilityRow{no}); err != nil {
+			t.Fatalf("UpsertMappingCapabilities %s: %v", id, err)
+		}
+	}
+	resp := svc.Models(ctx, claudeToken(nil))
+	byID := modelsByID(resp)
+	for name, want := range map[string]bool{"local-ok": false, "team": false, "local-all": true, "openai-grp": true} {
+		m, ok := byID[name]
+		if !ok {
+			t.Fatalf("model %q missing from the listing", name)
+		}
+		if m.Tools != want {
+			t.Errorf("Models()[%q].Tools = %v, want %v", name, m.Tools, want)
+		}
+	}
+	alias, ok := claudeAliasRows(resp)["local-ok"]
+	if !ok {
+		t.Fatal("no alias row for local-ok")
+	}
+	if alias.Tools {
+		t.Errorf("alias of local-ok: Tools = true, want false (inherited from its target)")
+	}
+	if other := claudeAliasRows(resp)["local-all"]; !other.Tools {
+		t.Errorf("alias of local-all: Tools = false, want true")
 	}
 }

@@ -682,7 +682,8 @@ export type ModelOption = {
   // client never recomputes it.
   //
   // OPTIONAL and fail-open: a model that omits it counts as tool-capable, as does
-  // one whose support is unknown (vendor models report nothing).
+  // one whose support is unknown (vendor models report nothing). Consumers must
+  // therefore read `tools !== false`, never `!tools`.
   tools?: boolean;
 };
 

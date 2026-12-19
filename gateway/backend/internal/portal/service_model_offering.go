@@ -552,19 +552,25 @@ func toolsFlagsByName(views []mappingView, capsByMapping map[string][]routing.Ca
 
 // groupToolsFlags is the group half of toolsFlagsByName: a group follows its
 // offerable members by the same rule, so it is false only when it has members
-// and every one of them is false. A group without an offerable member is
-// unknown, hence true.
+// and every one of them is false. A member with no entry in flags is unknown,
+// hence capable, and a group without an offerable member is unknown too. It is
+// groupCapabilityFlagsOr over the flags with unknown members filled in true.
 func groupToolsFlags(entries []groupOverlayEntry, flags map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(entries))
+	filled := make(map[string]bool, len(flags))
+	for name, flag := range flags {
+		filled[name] = flag
+	}
 	for _, e := range entries {
-		capable := len(e.OrderedOfferableMembers) == 0
 		for _, member := range e.OrderedOfferableMembers {
-			if flags[member] {
-				capable = true
-				break
+			if _, known := filled[member]; !known {
+				filled[member] = true
 			}
 		}
-		out[e.Name] = capable
+	}
+	anyCapable := groupCapabilityFlagsOr(entries, filled)
+	out := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		out[e.Name] = len(e.OrderedOfferableMembers) == 0 || anyCapable[e.Name]
 	}
 	return out
 }
