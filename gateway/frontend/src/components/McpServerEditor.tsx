@@ -171,7 +171,10 @@ export function McpServerEditor({
     if (isWebSearch) {
       out.provider = provider;
       // Only the selected provider's settings are sent, so a hidden field cannot
-      // block the save. An empty URL / no secret key keeps nothing stale.
+      // block the save. The other provider's URL is sent empty, but its secret is
+      // left out of the body, and an absent secret key keeps the stored value: a
+      // stored Brave key or SearXNG header survives a provider switch, so switching
+      // back needs no re-entry.
       out.searxng_url = provider === 'searxng' ? searxngUrl.trim() : '';
       out.filter_mode = filterMode;
       out.domains = domainList;
