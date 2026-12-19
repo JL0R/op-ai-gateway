@@ -38,15 +38,28 @@ type scopeKey struct{}
 // Streamable HTTP handler: initialize-era clients get initialize answered
 // without a session id and 405 on GET and DELETE; 2026-07-28 clients get the
 // stateless protocol including subscriptions/listen.
+//
+// The handler is built once per Gateway and shared by every request.
 func (g *Gateway) Handler() http.Handler {
-	sdk := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
-		Stateless:                  true,
-		DisableLocalhostProtection: true,
-		MaxRequestBodyBytes:        g.o.MaxRequestBodyBytes,
+	g.handlerOnce.Do(func() {
+		g.handler = &gatewayHandler{g: g, sdk: mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
+			Stateless:                  true,
+			DisableLocalhostProtection: true,
+			MaxRequestBodyBytes:        g.o.MaxRequestBodyBytes,
+		})}
 	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		g.serveHTTP(w, r, sdk)
-	})
+	return g.handler
+}
+
+// gatewayHandler is the Gateway's HTTP handler around the SDK's stateless
+// Streamable HTTP handler.
+type gatewayHandler struct {
+	g   *Gateway
+	sdk http.Handler
+}
+
+func (h *gatewayHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.g.serveHTTP(w, r, h.sdk)
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Handler) {

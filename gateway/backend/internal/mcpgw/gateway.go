@@ -24,6 +24,7 @@ import (
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,9 @@ type Gateway struct {
 	remote *remote
 	// log overrides slog.Default when set (tests).
 	log *slog.Logger
+	// handler is Handler's answer, built once.
+	handlerOnce sync.Once
+	handler     *gatewayHandler
 }
 
 // Close ends the container client (its idle sweep and open sessions); the

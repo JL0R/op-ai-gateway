@@ -881,3 +881,14 @@ func TestUnknownToolCallsAreRateLimited(t *testing.T) {
 		t.Fatalf("an in-process refusal over the limit was recorded (%d rows)", n)
 	}
 }
+
+// TestHandlerBuiltOnce: the SDK handler is built once per Gateway, not per
+// request (handleMCP asks for it on every request).
+func TestHandlerBuiltOnce(t *testing.T) {
+	e := newTestEnv(t, nil)
+	a, ok1 := e.g.Handler().(*gatewayHandler)
+	b, ok2 := e.g.Handler().(*gatewayHandler)
+	if !ok1 || !ok2 || a != b {
+		t.Fatalf("Handler() returned %p and %p; want one shared handler", a, b)
+	}
+}
