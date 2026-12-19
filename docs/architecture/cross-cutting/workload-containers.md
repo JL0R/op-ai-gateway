@@ -553,8 +553,11 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
 - **The instance environment.** An instance is created only by a request that carries
   **`X-OP-Instance-Env`**, base64 of a JSON object `{name: value}` (names `[A-Za-z_][A-Za-z0-9_]*`, at
   most 128 characters; a value may hold no NUL or other control character except tab, newline and
-  carriage return; the decoded document is at most 64 KiB, but the router's 64 KiB budget for **all**
-  headers together binds first, so in practice about 48 KiB; otherwise `400 router.bad_instance_env`).
+  carriage return; the decoded document is at most 128 KiB; otherwise `400 router.bad_instance_env`).
+  That holds the largest environment bounded credentials produce (ten values of 4096 bytes, about
+  82 KiB even if every byte is escaped) beside the identity variables, and the router's 256 KiB budget
+  for **all** headers together fits its base64 with room to spare: a header set over that budget is
+  answered `431` by the HTTP server itself, without the router's marker.
   A request for an instance that does not exist and carries no header is answered `409
   instance_env_required`; the gateway then retries once with the header. An existing instance ignores
   the header entirely: a malformed one is refused only when the instance has to be created. The values
