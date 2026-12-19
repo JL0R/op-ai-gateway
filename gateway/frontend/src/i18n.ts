@@ -6461,6 +6461,9 @@ const de = {
     'Wer in einer verknüpften Ressourcengruppe berechtigt ist, darf den Server aufrufen.',
   mcpServerResourceGroupsSave: 'Ressourcengruppen speichern',
   mcpServerResourceGroupsSaved: 'Ressourcengruppen gespeichert.',
+  mcpServerResourceGroupsAdminOnly:
+    'Nur ein Administrator kann den Server mit Ressourcengruppen verknüpfen.',
+  mcpServerResourceGroupsNone: 'Mit keiner Ressourcengruppe verknüpft.',
   mcpCallsTitle: 'Letzte Aufrufe',
   mcpCallsEmpty: 'Noch keine Aufrufe aufgezeichnet.',
   mcpCallsNote: 'Aufgezeichnet werden nur Metadaten, keine Argumente oder Ergebnisse.',
@@ -12420,6 +12423,9 @@ const en: PortalMessages = {
     'Whoever is provisioned in a linked resource group may call the server.',
   mcpServerResourceGroupsSave: 'Save resource groups',
   mcpServerResourceGroupsSaved: 'Resource groups saved.',
+  mcpServerResourceGroupsAdminOnly:
+    'Only an administrator can link the server into resource groups.',
+  mcpServerResourceGroupsNone: 'Not linked into any resource group.',
   mcpCallsTitle: 'Recent calls',
   mcpCallsEmpty: 'No calls recorded yet.',
   mcpCallsNote: 'Only metadata is recorded, never arguments or results.',

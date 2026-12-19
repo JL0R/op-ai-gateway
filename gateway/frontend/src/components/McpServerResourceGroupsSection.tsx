@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Box, Button, Typography } from '@mui/material';
+import { Box, Button, Chip, Typography } from '@mui/material';
 import type { McpServer } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
@@ -14,14 +14,20 @@ import { useToast } from './shared/ToastProvider';
 // The resource groups an MCP server is linked into: whoever is provisioned in a
 // linked group may call the server. A full replace of the linked set (the
 // same shape as the resource-group member editors), edited locally until Save.
+// Linking from the server side needs the admin scope (the backend's
+// requireMcpAdmin), so a non-admin (a holder of the workload right editing a
+// container server) sees the linked groups read-only, with the note that an
+// administrator links the server.
 export function McpServerResourceGroupsSection({
   t,
   api,
   server,
+  readOnly = false,
 }: Readonly<{
   t: Translation;
   api: Pick<PortalApi, 'resourceGroups' | 'setMcpServerResourceGroups'>;
   server: McpServer;
+  readOnly?: boolean;
 }>) {
   const { showError, showSuccess } = useToast();
   const load = useLatestFetch(() => api.resourceGroups().then((r) => r.data), [api]);
@@ -51,6 +57,29 @@ export function McpServerResourceGroupsSection({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (readOnly) {
+    const names = new Map(groups.map((g) => [g.id, g.name]));
+    return (
+      <Panel titleId="mcp-server-rg-heading" title={t.mcpServerResourceGroupsLabel}>
+        <Typography variant="body2" color="text.secondary">
+          {t.mcpServerResourceGroupsHelp}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {t.mcpServerResourceGroupsAdminOnly}
+        </Typography>
+        {selected.length === 0 ? (
+          <Typography variant="body2">{t.mcpServerResourceGroupsNone}</Typography>
+        ) : (
+          <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
+            {selected.map((id) => (
+              <Chip key={id} size="small" label={names.get(id) ?? id} />
+            ))}
+          </Box>
+        )}
+      </Panel>
+    );
   }
 
   return (
