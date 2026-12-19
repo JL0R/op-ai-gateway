@@ -1614,8 +1614,31 @@ func TestEdgeProxyConfigCarriesTheStreamingAndHeaderRules(t *testing.T) {
 	// The four internal headers must be blanked in the server block AND in each
 	// WebSocket location (the agent stream and the portal live transcription and
 	// voice chat), since a location with any proxy_set_header resets the inherited set.
-	if n := strings.Count(cfg, `proxy_set_header X-OP-Internal-Auth "";`); n != 4 {
-		t.Fatalf("X-OP-Internal-Auth blanked %d times, want 4 (server block + agent + portal live-transcription and voice-chat WebSocket locations)", n)
+	if n := strings.Count(cfg, `proxy_set_header X-OP-Internal-Auth "";`); n != 6 {
+		t.Fatalf("X-OP-Internal-Auth blanked %d times, want 6 (server block + agent + portal live-transcription and voice-chat WebSocket locations + the two MCP locations)", n)
+	}
+	// The MCP marker is blanked wherever the internal set is, and both MCP
+	// locations stream (no buffering either way, no body cap, day-long limits).
+	if n := strings.Count(cfg, `proxy_set_header X-OP-MCP-Source "";`); n != 6 {
+		t.Fatalf("X-OP-MCP-Source blanked %d times, want 6", n)
+	}
+	for _, loc := range []string{"location = /mcp {", "location /mcp/ {"} {
+		i := strings.Index(cfg, loc)
+		if i < 0 {
+			t.Fatalf("missing %q:\n%s", loc, cfg)
+		}
+		block := cfg[i : i+strings.Index(cfg[i:], "\n    }")]
+		for _, want := range []string{
+			"proxy_http_version 1.1;", "proxy_buffering off;", "proxy_request_buffering off;",
+			"client_max_body_size 0;", "client_body_timeout 86400s;", "proxy_read_timeout 86400s;", "proxy_send_timeout 86400s;",
+			`proxy_set_header X-OP-Internal-Auth "";`, `proxy_set_header X-OP-Internal-User "";`,
+			`proxy_set_header X-OP-Server-Override "";`, `proxy_set_header X-OP-Server-Override-Force "";`,
+			`proxy_set_header X-OP-MCP-Source "";`,
+		} {
+			if !strings.Contains(block, want) {
+				t.Fatalf("%s lacks %q:\n%s", loc, want, block)
+			}
+		}
 	}
 	// The ticket mint (POST /api/portal/voice-chat-ticket) blocks on the model co-load
 	// gate for up to 120 s by default and has no location of its own: the catch-all

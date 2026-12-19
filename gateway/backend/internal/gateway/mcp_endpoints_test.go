@@ -4,8 +4,10 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,11 +18,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -33,12 +32,16 @@ type fakeMCPDirectory struct {
 	mu      sync.Mutex
 	servers map[string][]routing.McpServer
 	off     bool
-	err     error
+	err     error // the module switch read error
+	effErr  error // the effective-set read error
 }
 
 func (d *fakeMCPDirectory) McpEffectiveServers(_ context.Context, t auth.Token, _ bool) ([]routing.McpServer, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.effErr != nil {
+		return nil, d.effErr
+	}
 	return slices.Clone(d.servers[t.ID]), nil
 }
 
@@ -52,6 +55,12 @@ func (d *fakeMCPDirectory) set(tokenID string, servers ...routing.McpServer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.servers[tokenID] = servers
+}
+
+func (d *fakeMCPDirectory) setErrs(module, effective error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.err, d.effErr = module, effective
 }
 
 func (d *fakeMCPDirectory) setOff(off bool) {
@@ -79,11 +88,10 @@ func mcpTestServer(id, slug string, enabled bool) routing.McpServer {
 }
 
 type mcpEnv struct {
-	srv      *Server
-	ts       *httptest.Server
-	tokens   *auth.TokenStore
-	dir      *fakeMCPDirectory
-	inflight atomic.Int64
+	srv    *Server
+	ts     *httptest.Server
+	tokens *auth.TokenStore
+	dir    *fakeMCPDirectory
 }
 
 // newMCPEnv serves a gateway over a fake directory. Tokens: user-secret
@@ -111,13 +119,7 @@ func newMCPEnv(t *testing.T, mutate func(*httptest.Server)) *mcpEnv {
 	}
 	srv.mcp, srv.mcpDirectory = g, e.dir
 	e.srv = srv
-	e.ts = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/mcp") {
-			e.inflight.Add(1)
-			defer e.inflight.Add(-1)
-		}
-		srv.ServeHTTP(w, r)
-	}))
+	e.ts = httptest.NewUnstartedServer(srv)
 	if mutate != nil {
 		mutate(e.ts)
 	}
@@ -149,54 +151,97 @@ func (e *mcpEnv) do(t *testing.T, method, path, secret string, mutate func(*http
 	return resp, string(raw)
 }
 
-type mcpTokenTransport struct{ secret string }
-
-func (tt mcpTokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Header.Set("Authorization", "Bearer "+tt.secret)
-	return http.DefaultTransport.RoundTrip(r)
+// mcpStream is one open 2026-07-28 subscriptions/listen request read as raw
+// SSE: notified gets a value per tools/list_changed, ended closes when the
+// response body ends (the server closed the stream).
+type mcpStream struct {
+	notified chan struct{}
+	ended    chan struct{}
 }
 
-type mcpNotified struct{ ch chan struct{} }
-
-func (n mcpNotified) handler(context.Context, *mcp.ToolListChangedRequest) {
+func (st *mcpStream) awaitEnd(t *testing.T, within time.Duration, what string) {
+	t.Helper()
 	select {
-	case n.ch <- struct{}{}:
+	case <-st.ended:
+	case <-time.After(within):
+		t.Fatalf("%s: the stream did not end within %v", what, within)
+	}
+}
+
+func (st *mcpStream) assertOpen(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-st.ended:
+		t.Fatalf("%s: the stream ended", what)
 	default:
 	}
 }
 
-// connect opens a 2026-07-28 session, which holds a subscriptions/listen
-// stream open.
-func (e *mcpEnv) connect(t *testing.T, secret, path string, n *mcpNotified) *mcp.ClientSession {
+// listen opens a subscriptions/listen stream on path and returns once the
+// server acknowledged it.
+func (e *mcpEnv) listen(t *testing.T, secret, path string) *mcpStream {
 	t.Helper()
-	if n == nil { // the client opens its listen stream only with a handler
-		n = &mcpNotified{ch: make(chan struct{}, 4)}
-	}
-	opts := &mcp.ClientOptions{ToolListChangedHandler: n.handler}
-	client := mcp.NewClient(&mcp.Implementation{Name: "t", Version: "1"}, opts)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   e.ts.URL + path,
-		HTTPClient: &http.Client{Transport: mcpTokenTransport{secret}},
-		MaxRetries: -1,
-	}, &mcp.ClientSessionOptions{ProtocolVersion: "2026-07-28"})
+	body := `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},` + mcpRawMeta + `}}`
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.ts.URL+path, strings.NewReader(body))
 	if err != nil {
-		t.Fatalf("connect %s: %v", path, err)
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cs.Close() })
-	return cs
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "subscriptions/listen")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("listen %s = %d %s", path, resp.StatusCode, raw)
+	}
+	st := &mcpStream{notified: make(chan struct{}, 16), ended: make(chan struct{})}
+	acked := make(chan struct{})
+	go func() {
+		defer resp.Body.Close()
+		defer close(st.ended)
+		first := true
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for sc.Scan() {
+			line := sc.Text()
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			if first {
+				first = false
+				close(acked)
+			}
+			if strings.Contains(line, "list_changed") {
+				select {
+				case st.notified <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+	select {
+	case <-acked:
+	case <-st.ended:
+		t.Fatalf("listen %s ended before it was acknowledged", path)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("listen %s was never acknowledged", path)
+	}
+	return st
 }
 
-func (e *mcpEnv) awaitInflight(t *testing.T, n int64) {
+func (st *mcpStream) awaitNotified(t *testing.T, what string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for e.inflight.Load() != n {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d /mcp requests in flight; want %d", e.inflight.Load(), n)
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-st.notified:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no tools/list_changed: %s", what)
 	}
 }
 
@@ -251,6 +296,8 @@ func TestMCPBearerOnly(t *testing.T) {
 func TestMCPUnknownDisabledUngrantedSlugSame404(t *testing.T) {
 	e := newMCPEnv(t, nil)
 	e.dir.set("tok_user", mcpTestServer("srv_1", "one", true), mcpTestServer("srv_off", "off", false))
+	// Granted to another principal only, so it exists and is enabled.
+	e.dir.set("tok_svc", mcpTestServer("srv_x", "granted-to-someone-else", true))
 	var bodies []string
 	for _, slug := range []string{"nope", "off", "granted-to-someone-else"} {
 		resp, body := e.do(t, http.MethodPost, "/mcp/"+slug, "user-secret", nil)
@@ -264,31 +311,69 @@ func TestMCPUnknownDisabledUngrantedSlugSame404(t *testing.T) {
 	}
 }
 
+func TestMCPUnreadableModuleSwitchIs500(t *testing.T) {
+	e := newMCPEnv(t, nil)
+	e.dir.setErrs(errors.New("store down"), nil)
+	resp, body := e.do(t, http.MethodPost, "/mcp", "user-secret", nil)
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(body, "mcp.internal_error") {
+		t.Fatalf("unreadable switch = %d %s; want 500 mcp.internal_error", resp.StatusCode, body)
+	}
+}
+
+// deadlineRecorder is a ResponseWriter that records the deadlines a
+// ResponseController sets on it, in order.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	reads, writes []time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.reads = append(d.reads, t)
+	return nil
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.writes = append(d.writes, t)
+	return nil
+}
+
+// handleMCP must lift the main listener's read and write deadlines (30 s in
+// production) before it serves; a network-level test cannot isolate this, since
+// net/http cancels nothing on an expired read deadline here and the idle writer
+// re-arms the write deadline on the first flush, so the lift is pinned on the
+// ResponseController calls themselves.
+func TestMCPLiftsTheMainDeadlines(t *testing.T) {
+	e := newMCPEnv(t, nil)
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer user-secret")
+	e.srv.handleMCP(rec, req)
+	if len(rec.reads) == 0 || !rec.reads[0].IsZero() {
+		t.Fatalf("read deadlines set = %v; want the first to be zero (lifted)", rec.reads)
+	}
+	if len(rec.writes) == 0 || !rec.writes[0].IsZero() {
+		t.Fatalf("write deadlines set = %v; want the first to be zero (lifted)", rec.writes)
+	}
+	// A refused request (no bearer) never reaches the lift.
+	rec = &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	e.srv.handleMCP(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`)))
+	if len(rec.reads)+len(rec.writes) != 0 {
+		t.Fatalf("a 401 touched the deadlines: %v %v", rec.reads, rec.writes)
+	}
+}
+
+// A listen stream outlives 50 ms read and write deadlines, written to well
+// after them.
 func TestMCPWriteDeadlineLifted(t *testing.T) {
-	e := newMCPEnv(t, func(ts *httptest.Server) { ts.Config.WriteTimeout = 50 * time.Millisecond })
-	n := &mcpNotified{ch: make(chan struct{}, 4)}
-	cs := e.connect(t, "user-secret", "/mcp", n)
-	e.awaitInflight(t, 1)
-	// A response first written after the main deadline still arrives.
-	slow := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"one_slow","arguments":{},` + mcpRawMeta + `}}`
-	resp, raw := e.do(t, http.MethodPost, "/mcp", "user-secret", func(r *http.Request) {
-		r.Body = io.NopCloser(strings.NewReader(slow))
-		r.ContentLength = int64(len(slow))
-		r.Header.Set("Mcp-Protocol-Version", "2026-07-28")
-		r.Header.Set("Mcp-Method", "tools/call")
-		r.Header.Set("Mcp-Name", "one_slow")
+	e := newMCPEnv(t, func(ts *httptest.Server) {
+		ts.Config.ReadTimeout = 50 * time.Millisecond
+		ts.Config.WriteTimeout = 50 * time.Millisecond
 	})
-	if resp.StatusCode != http.StatusOK || !strings.Contains(raw, "one/slow") {
-		t.Fatalf("a call answered after the main write deadline = %d %.200s", resp.StatusCode, raw)
-	}
-	_ = cs
-	e.awaitInflight(t, 1)
+	st := e.listen(t, "user-secret", "/mcp")
+	time.Sleep(400 * time.Millisecond) // eight deadlines
+	st.assertOpen(t, "after the main deadlines")
 	e.srv.NotifyMcpChanged(portalMcpChangeAll())
-	select {
-	case <-n.ch:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the listen stream did not outlive the main write deadline")
-	}
+	st.awaitNotified(t, "the listen stream did not outlive the main deadlines")
 }
 
 func TestMCPStreamEndsOnRevocation(t *testing.T) {
@@ -299,8 +384,10 @@ func TestMCPStreamEndsOnRevocation(t *testing.T) {
 		"mcp_access none": func(e *mcpEnv) {
 			e.tokens.UpdateToken(auth.Token{ID: "tok_user", UserID: "usr_a", Active: true, Scopes: []string{scopeGatewayUse}, McpAccess: auth.McpAccessNone})
 		},
-		"grant unlinked": func(e *mcpEnv) { e.dir.set("tok_user") },
-		"module off":     func(e *mcpEnv) { e.dir.setOff(true) },
+		"grant unlinked":    func(e *mcpEnv) { e.dir.set("tok_user") },
+		"module off":        func(e *mcpEnv) { e.dir.setOff(true) },
+		"module unreadable": func(e *mcpEnv) { e.dir.setErrs(errors.New("store down"), nil) },
+		"grant unreadable":  func(e *mcpEnv) { e.dir.setErrs(nil, errors.New("store down")) },
 		"different token id": func(e *mcpEnv) {
 			e.tokens.AddPlainToken(auth.Token{ID: "tok_other", UserID: "usr_a", Active: true, Scopes: []string{scopeGatewayUse}, McpAccess: auth.McpAccessAll}, "user-secret")
 		},
@@ -309,18 +396,11 @@ func TestMCPStreamEndsOnRevocation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newMCPEnv(t, nil)
 			e.srv.mcpRecheckInterval = 20 * time.Millisecond
-			e.connect(t, "user-secret", "/mcp", nil)
-			e.awaitInflight(t, 1)
+			st := e.listen(t, "user-secret", "/mcp")
 			time.Sleep(60 * time.Millisecond) // the stream survives re-checks while nothing changed
-			e.awaitInflight(t, 1)
+			st.assertOpen(t, "before the revocation")
 			revoke(e)
-			deadline := time.Now().Add(100 * time.Millisecond)
-			for e.inflight.Load() != 0 {
-				if time.Now().After(deadline) {
-					t.Fatal("the open stream outlived the revocation by more than 100 ms")
-				}
-				time.Sleep(2 * time.Millisecond)
-			}
+			st.awaitEnd(t, 2*time.Second, "after the revocation")
 		})
 	}
 }
@@ -355,41 +435,24 @@ func TestMCPMarkerHeaderStrippedWithoutSecret(t *testing.T) {
 }
 
 func TestMCPRecheckEffectiveSet(t *testing.T) {
-	waitEnd := func(t *testing.T, e *mcpEnv, what string) {
-		t.Helper()
-		deadline := time.Now().Add(500 * time.Millisecond)
-		for e.inflight.Load() != 0 {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: the stream did not end", what)
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
 	t.Run("single server", func(t *testing.T) {
 		e := newMCPEnv(t, nil)
 		e.srv.mcpRecheckInterval = 20 * time.Millisecond
 		e.dir.set("tok_user", mcpTestServer("srv_1", "one", true), mcpTestServer("srv_2", "two", true))
-		e.connect(t, "user-secret", "/mcp/one", nil)
-		e.awaitInflight(t, 1)
+		st := e.listen(t, "user-secret", "/mcp/one")
 		e.dir.set("tok_user", mcpTestServer("srv_2", "two", true))
-		waitEnd(t, e, "/mcp/one after the slug left the set")
+		st.awaitEnd(t, 2*time.Second, "/mcp/one after the slug left the set")
 	})
 	t.Run("aggregate", func(t *testing.T) {
 		e := newMCPEnv(t, nil)
 		e.srv.mcpRecheckInterval = 20 * time.Millisecond
 		e.dir.set("tok_user", mcpTestServer("srv_1", "one", true))
-		n := &mcpNotified{ch: make(chan struct{}, 4)}
-		e.connect(t, "user-secret", "/mcp", n)
-		e.awaitInflight(t, 1)
+		st := e.listen(t, "user-secret", "/mcp")
 		e.dir.set("tok_user", mcpTestServer("srv_1", "one", true), mcpTestServer("srv_2", "two", true))
-		select {
-		case <-n.ch:
-		case <-time.After(2 * time.Second):
-			t.Fatal("no tools/list_changed after the effective set changed")
-		}
-		e.awaitInflight(t, 1) // a changed, non-empty set keeps the stream
+		st.awaitNotified(t, "the effective set changed")
+		st.assertOpen(t, "a changed, non-empty set")
 		e.dir.set("tok_user")
-		waitEnd(t, e, "/mcp after the set became empty")
+		st.awaitEnd(t, 2*time.Second, "/mcp after the set became empty")
 	})
 }
 

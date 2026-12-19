@@ -147,11 +147,11 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 	if every <= 0 {
 		every = mcpRecheckEvery
 	}
-	var known []string
+	var known []mcpEntry
 	haveKnown := false
 	if slug == "" {
-		if ids, err := s.mcpEffectiveIDs(ctx, admitted); err == nil {
-			known, haveKnown = ids, true
+		if set, err := s.mcpEffectiveSet(ctx, admitted); err == nil {
+			known, haveKnown = set, true
 		}
 	}
 	ticker := time.NewTicker(every)
@@ -163,13 +163,13 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 		case <-ticker.C:
 		}
 		token, reason := s.mcpRefusal(ctx, admitted, header)
-		var ids []string
+		var set []mcpEntry
 		if reason == "" {
 			var err error
-			if ids, err = s.mcpEffectiveIDs(ctx, token); err != nil {
+			if set, err = s.mcpEffectiveSet(ctx, token); err != nil {
 				reason = "grant_check_failed"
 			} else {
-				reason = s.mcpSetRefusal(ctx, token, slug, ids)
+				reason = mcpSetRefusal(slug, set)
 			}
 		}
 		if ctx.Err() != nil {
@@ -181,10 +181,10 @@ func (s *Server) recheckMCPStream(ctx context.Context, admitted auth.Token, head
 			return
 		}
 		if slug == "" {
-			if haveKnown && !slices.Equal(known, ids) {
+			if haveKnown && !slices.Equal(known, set) {
 				s.mcp.NotifyChanged(mcpgw.Change{TokenIDs: []string{token.ID}})
 			}
-			known, haveKnown = ids, true
+			known, haveKnown = set, true
 		}
 	}
 }
@@ -217,47 +217,43 @@ func (s *Server) mcpRefusal(ctx context.Context, admitted auth.Token, header str
 	if token.EffectiveMcpAccess() == auth.McpAccessNone {
 		return auth.Token{}, "access_none"
 	}
-	if on, err := s.mcpDirectory.McpModuleEnabled(ctx); err != nil || !on {
+	switch on, err := s.mcpDirectory.McpModuleEnabled(ctx); {
+	case err != nil:
+		return auth.Token{}, "module_check_failed"
+	case !on:
 		return auth.Token{}, "module_disabled"
 	}
 	return token, ""
 }
 
-// mcpSetRefusal checks the effective set entries (mcpEffectiveIDs) against the
-// endpoint.
-func (s *Server) mcpSetRefusal(_ context.Context, _ auth.Token, slug string, ids []string) string {
+// mcpEntry is one enabled server of a principal's effective set.
+type mcpEntry struct{ ID, Slug string }
+
+// mcpSetRefusal checks the effective set against the endpoint: a slug
+// endpoint needs its slug in the set, the aggregate endpoint a non-empty set.
+func mcpSetRefusal(slug string, set []mcpEntry) string {
 	switch {
-	case slug != "" && !mcpHasSlug(ids, slug):
+	case slug != "" && !slices.ContainsFunc(set, func(e mcpEntry) bool { return e.Slug == slug }):
 		return "grant_revoked"
-	case slug == "" && len(ids) == 0:
+	case slug == "" && len(set) == 0:
 		return "grant_revoked"
 	}
 	return ""
 }
 
-func mcpHasSlug(entries []string, slug string) bool {
-	for _, e := range entries {
-		if _, s, _ := strings.Cut(e, "\x00"); s == slug {
-			return true
-		}
-	}
-	return false
-}
-
-// mcpEffectiveIDs is the sorted "<id>\x00<slug>" entries of token's enabled
-// effective servers.
-func (s *Server) mcpEffectiveIDs(ctx context.Context, token auth.Token) ([]string, error) {
+// mcpEffectiveSet is token's enabled effective servers, sorted by id.
+func (s *Server) mcpEffectiveSet(ctx context.Context, token auth.Token) ([]mcpEntry, error) {
 	servers, err := s.mcpDirectory.McpEffectiveServers(ctx, token, false)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(servers))
+	out := make([]mcpEntry, 0, len(servers))
 	for _, srv := range servers {
 		if srv.Enabled {
-			out = append(out, srv.ID+"\x00"+srv.Slug)
+			out = append(out, mcpEntry{ID: srv.ID, Slug: srv.Slug})
 		}
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b mcpEntry) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
 }
 

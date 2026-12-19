@@ -1169,6 +1169,7 @@ server {
     proxy_set_header X-OP-Internal-User "";
     proxy_set_header X-OP-Server-Override "";
     proxy_set_header X-OP-Server-Override-Force "";
+    proxy_set_header X-OP-MCP-Source "";
     proxy_buffering off;
     proxy_read_timeout 3600s;
 
@@ -1194,6 +1195,7 @@ server {
         proxy_set_header X-OP-Internal-User "";
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1217,6 +1219,7 @@ server {
         proxy_set_header X-OP-Internal-User "";
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1242,6 +1245,7 @@ server {
         proxy_set_header X-OP-Internal-User "";
         proxy_set_header X-OP-Server-Override "";
         proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-MCP-Source "";
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }
@@ -1263,6 +1267,49 @@ server {
         proxy_http_version 1.1;
         proxy_read_timeout 3600s;
         proxy_pass %[1]s;
+    }
+
+    # The MCP endpoint (/mcp, /mcp/<slug>): SSE and subscriptions/listen streams
+    # that stay open for hours and tools/call bodies of any size, so unbuffered
+    # both ways, no body cap and day-long idle limits. The location sets its own
+    # headers, so the whole X-OP set is repeated, X-OP-MCP-Source included.
+    location = /mcp {
+        proxy_pass %[1]s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-OP-Internal-Auth "";
+        proxy_set_header X-OP-Internal-User "";
+        proxy_set_header X-OP-Server-Override "";
+        proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-MCP-Source "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 86400s;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+    location /mcp/ {
+        proxy_pass %[1]s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-OP-Internal-Auth "";
+        proxy_set_header X-OP-Internal-User "";
+        proxy_set_header X-OP-Server-Override "";
+        proxy_set_header X-OP-Server-Override-Force "";
+        proxy_set_header X-OP-MCP-Source "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 86400s;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
     }
 
     # Inference endpoints carry base64 image data -- no body cap (the rest of
