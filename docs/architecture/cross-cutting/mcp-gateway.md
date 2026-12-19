@@ -458,8 +458,7 @@ Codex asks its provider to search with the hosted tool `{"type":"web_search"}` i
 has no such tool, and the translate path drops every non-function tool, so a local model cannot search. With the
 token setting of §10 in force, the gateway runs the search itself
 ([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
-This step covers Codex on the **translate path**; Claude Code's `web_search_20250305` and the native passthrough
-follow.
+This section covers Codex on the **translate path**; Claude Code's `web_search_20250305` is [§12](#12-hosted-web-search-claude-code-messages), the native passthrough follows.
 
 ### 11.1 When it runs
 
@@ -548,3 +547,33 @@ become short assistant notes for the model (`searched for: <query>`, `opened pag
 `compat.ParseOpenAIResponsesHosted`, which reads them in the same decode as the request and the hosted tool); the old searches are not re-run. With the setting off, or
 when the loop does not run, they are dropped as before ([Compatibility §6](compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough)).
 
+## 12. Hosted web search: Claude Code (Messages)
+
+Claude Code's WebSearch sends the server tool `{"type":"web_search_20250305","name":"web_search"}` (with optional
+`allowed_domains`, `blocked_domains`, `max_uses`) to `/v1/messages`. The same loop as §11 runs on the Anthropic
+Messages **translate path** with a Messages sink (`hosted_search_messages.go`); the activation rules of §11.1 apply
+with the Anthropic vendor as the native class. The call record endpoint is `hosted_messages`.
+
+- **Tool handling.** `compat` always drops `web_search_20250305` from the parsed request (it is no longer forwarded
+  as a schema-less function) and reports it through `compat.AnthropicHostedWebSearch`. With the loop active the gateway
+  injects exactly one function tool, `web_search(query)`; there is no `open_page` (Claude Code has its own WebFetch).
+  **With the setting off, or the loop inactive, the tool is simply dropped**: the model has no search tool. This
+  removes the broken schema-less forward and is the only behaviour change for Claude Code without the setting.
+- **Cap.** `max_uses` lowers the cap of 5, never raises it; `allowed_domains` and `blocked_domains` narrow the
+  instance's filter as in §11.2.
+- **What Claude Code sees.** Each executed search is a `server_tool_use` block (`id` `srvtoolu_<request>_<n>`,
+  `name: "web_search"`, `input: {query}`; streamed with the query on the start and on an `input_json_delta`), followed by
+  a `web_search_tool_result` block of `web_search_result` entries (`url`, `title`, `page_age` when known,
+  `encrypted_content`). A failed search is a `web_search_tool_result_error` (`unavailable`). A searching round closes its
+  thinking and text blocks first; block indexes rise strictly across rounds; the final `message_delta` carries
+  `usage.server_tool_use.web_search_requests`. A non-streaming body has the same blocks in `content`, ahead of the
+  final round's own.
+- **Sealed results.** `encrypted_content` is per result: base64url of `{"v": key version, "s": base64(sealed)}`, where
+  the sealed bytes are the JSON of the principal key and the hit, sealed like chat blobs (`SealMcpBlob`). The result
+  snippets reach the client only inside it. `openSearchResult` returns the hit only for the same principal; another
+  principal's value, a tampered or key-stripped seal and a malformed envelope yield nothing, never an error.
+- **Earlier searches.** Claude Code sends earlier `server_tool_use` and `web_search_tool_result` blocks back. While the
+  loop is active they are unsealed for the token's principal (`compat.AnthropicReplayedSearches`,
+  `ParseAnthropicMessagesReplaying`) and the local model sees an assistant `web_search` call and its result (the
+  formatted hits; empty when nothing opens). A call without a result block still gets an empty result. With the loop
+  inactive the blocks are dropped as before.

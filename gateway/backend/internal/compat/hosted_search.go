@@ -129,3 +129,124 @@ func webSearchCallNote(item map[string]any) (string, bool) {
 	}
 	return "", false
 }
+
+// anthropicHostedSearchType is the Anthropic server tool of the hosted web
+// search (Claude Code's WebSearch).
+const anthropicHostedSearchType = "web_search_20250305"
+
+// AnthropicHostedWebSearch reads the hosted web search tool of a Messages
+// body: the first tools[] entry of type "web_search_20250305", with its
+// allowed_domains, blocked_domains and max_uses. The read is tolerant: a body
+// or entry that does not parse counts as no tool. compat itself always drops
+// the tool from the request it parses; the gateway decides whether it runs.
+func AnthropicHostedWebSearch(raw []byte) HostedWebSearch {
+	var body struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return HostedWebSearch{}
+	}
+	for _, t := range body.Tools {
+		var tool struct {
+			Type           string   `json:"type"`
+			AllowedDomains []string `json:"allowed_domains"`
+			BlockedDomains []string `json:"blocked_domains"`
+			MaxUses        int      `json:"max_uses"`
+		}
+		if json.Unmarshal(t, &tool) != nil || tool.Type != anthropicHostedSearchType {
+			continue
+		}
+		out := HostedWebSearch{Present: true, AllowedDomains: trimmedNonEmpty(tool.AllowedDomains), BlockedDomains: trimmedNonEmpty(tool.BlockedDomains)}
+		if tool.MaxUses > 0 {
+			out.MaxUses = tool.MaxUses
+		}
+		return out
+	}
+	return HostedWebSearch{}
+}
+
+// ReplayedSearch is an earlier hosted search of a Messages history: the
+// server_tool_use id, its query and the encrypted_content of each result of
+// the matching web_search_tool_result block (one string per result).
+type ReplayedSearch struct {
+	ToolUseID, Query string
+	Sealed           []string
+}
+
+// AnthropicReplayedSearches lists the earlier web searches a Messages body
+// carries, in order. A search without a result block has no Sealed entries.
+// The read is tolerant of anything it does not recognise.
+func AnthropicReplayedSearches(raw []byte) []ReplayedSearch {
+	var body struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return nil
+	}
+	var out []ReplayedSearch
+	at := map[string]int{}
+	for _, m := range body.Messages {
+		var blocks []json.RawMessage
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			var blk struct {
+				Type      string          `json:"type"`
+				ID        string          `json:"id"`
+				Name      string          `json:"name"`
+				ToolUseID string          `json:"tool_use_id"`
+				Input     json.RawMessage `json:"input"`
+				Content   json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(b, &blk) != nil {
+				continue
+			}
+			switch blk.Type {
+			case "server_tool_use":
+				if blk.Name != "web_search" || blk.ID == "" {
+					continue
+				}
+				var in struct {
+					Query string `json:"query"`
+				}
+				_ = json.Unmarshal(blk.Input, &in)
+				at[blk.ID] = len(out)
+				out = append(out, ReplayedSearch{ToolUseID: blk.ID, Query: in.Query})
+			case "web_search_tool_result":
+				i, ok := at[blk.ToolUseID]
+				if !ok {
+					continue
+				}
+				var results []struct {
+					Encrypted string `json:"encrypted_content"`
+				}
+				if json.Unmarshal(blk.Content, &results) != nil {
+					continue
+				}
+				for _, r := range results {
+					out[i].Sealed = append(out[i].Sealed, r.Encrypted)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ParseAnthropicMessagesReplaying is ParseAnthropicMessages that gives the
+// earlier hosted searches of the history to the model as a web_search call and
+// its result: resultText maps a server_tool_use id to the result text (empty
+// or absent: an empty result). The gateway uses it only once the search runs.
+func ParseAnthropicMessagesReplaying(raw []byte, resultText map[string]string) (inference.Request, error) {
+	if resultText == nil {
+		resultText = map[string]string{}
+	}
+	return parseAnthropicMessagesReplay(raw, true, resultText)
+}
+
+// replayedSearchResult is the tool message answering a replayed web_search call.
+func replayedSearchResult(id, text string) inference.Message {
+	return inference.Message{Role: inference.RoleTool, ToolCallID: id, Content: []inference.ContentPart{{Type: inference.ContentText, Text: text}}}
+}

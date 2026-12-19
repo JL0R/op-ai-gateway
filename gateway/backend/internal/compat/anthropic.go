@@ -6,6 +6,7 @@ package compat
 import (
 	"encoding/json"
 	"op-ai-gateway/internal/inference"
+	"slices"
 	"strings"
 )
 
@@ -94,6 +95,9 @@ type anthropicMessage struct {
 // anthropicTool is a Claude tool definition. The JSON-Schema field is
 // `input_schema` (not `parameters`), which maps to the internal Tool.Parameters.
 type anthropicTool struct {
+	// Type is set on Anthropic's server tools ("web_search_20250305"); a client
+	// function tool has none.
+	Type        string         `json:"type"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
@@ -118,6 +122,15 @@ func ParseAnthropicMessages(raw []byte) (inference.Request, error) {
 // reasoning fields entirely (CountAnthropicTokens, which has no use for them
 // and must not newly reject a malformed output_config).
 func parseAnthropicMessages(raw []byte, readEffort bool) (inference.Request, error) {
+	return parseAnthropicMessagesReplay(raw, readEffort, nil)
+}
+
+// parseAnthropicMessagesReplay is parseAnthropicMessages that, with replay
+// non-nil, turns earlier hosted searches (server_tool_use and
+// web_search_tool_result blocks) into a web_search function call and its
+// result, the result text being replay[tool_use_id] (empty when absent). With
+// replay nil those blocks are skipped, as before.
+func parseAnthropicMessagesReplay(raw []byte, readEffort bool, replay map[string]string) (inference.Request, error) {
 	var input anthropicMessagesRequest
 	if err := json.Unmarshal(raw, &input); err != nil {
 		return inference.Request{}, err
@@ -141,7 +154,7 @@ func parseAnthropicMessages(raw []byte, readEffort bool) (inference.Request, err
 		})
 	}
 	for _, msg := range input.Messages {
-		parsed, err := parseAnthropicContentBlocks(normalizeAnthropicRole(msg.Role), msg.Content)
+		parsed, err := parseAnthropicContentBlocks(normalizeAnthropicRole(msg.Role), msg.Content, replay)
 		if err != nil {
 			return inference.Request{}, err
 		}
@@ -162,7 +175,10 @@ func parseAnthropicMessages(raw []byte, readEffort bool) (inference.Request, err
 		req.ReasoningEffortSource = inference.ReasoningEffortSourceAnthropic
 	}
 	for _, tool := range input.Tools {
-		if strings.TrimSpace(tool.Name) == "" {
+		// Anthropic's hosted web search is a server tool the client's provider
+		// runs, not a function: it is never forwarded as one (the gateway runs it
+		// itself when the token asks, see AnthropicHostedWebSearch).
+		if strings.TrimSpace(tool.Name) == "" || tool.Type == anthropicHostedSearchType {
 			continue
 		}
 		req.Tools = append(req.Tools, inference.Tool{
@@ -184,7 +200,7 @@ func parseAnthropicMessages(raw []byte, readEffort bool) (inference.Request, err
 // (which Anthropic carries inside a user message) become separate tool-role
 // messages emitted BEFORE this message's own text, so the upstream chat history
 // is the strict assistant(tool_calls) → tool(result) → user(text) shape.
-func parseAnthropicContentBlocks(role inference.Role, content any) ([]inference.Message, error) {
+func parseAnthropicContentBlocks(role inference.Role, content any, replay map[string]string) ([]inference.Message, error) {
 	switch typed := content.(type) {
 	case string:
 		text, err := requireContent(typed, "anthropic.content_required", "anthropic message content is required")
@@ -193,7 +209,7 @@ func parseAnthropicContentBlocks(role inference.Role, content any) ([]inference.
 		}
 		return []inference.Message{{Role: role, Content: []inference.ContentPart{{Type: inference.ContentText, Text: text}}}}, nil
 	case []any:
-		return parseAnthropicBlockArray(role, typed)
+		return parseAnthropicBlockArray(role, typed, replay)
 	case nil:
 		return nil, &inference.Error{Code: "anthropic.content_required", Message: "anthropic message content is required"}
 	default:
@@ -201,11 +217,13 @@ func parseAnthropicContentBlocks(role inference.Role, content any) ([]inference.
 	}
 }
 
-func parseAnthropicBlockArray(role inference.Role, blocks []any) ([]inference.Message, error) {
+func parseAnthropicBlockArray(role inference.Role, blocks []any, replay map[string]string) ([]inference.Message, error) {
 	var out []inference.Message
 	parts := make([]inference.ContentPart, 0, len(blocks))
 	var toolCalls []inference.ToolCall
 	var reasoning strings.Builder
+	// pending are the replayed search calls whose result block has not come yet.
+	var pending []string
 
 	for _, item := range blocks {
 		block, ok := item.(map[string]any)
@@ -254,6 +272,30 @@ func parseAnthropicBlockArray(role inference.Role, blocks []any) ([]inference.Me
 				ToolCallID: stringField(block, "tool_use_id"),
 				Content:    []inference.ContentPart{{Type: inference.ContentText, Text: anthropicToolResultText(block["content"])}},
 			})
+		case "server_tool_use":
+			// An earlier hosted search, replayed (spec §15.5) only while the
+			// gateway runs the search: the local model sees a web_search call.
+			if replay == nil || stringField(block, "name") != "web_search" || stringField(block, "id") == "" {
+				continue
+			}
+			in, _ := block["input"].(map[string]any)
+			q, _ := in["query"].(string)
+			args, _ := json.Marshal(map[string]string{"query": q})
+			toolCalls = append(toolCalls, inference.ToolCall{ID: stringField(block, "id"), Name: "web_search", Arguments: string(args)})
+			pending = append(pending, stringField(block, "id"))
+		case "web_search_tool_result":
+			id := stringField(block, "tool_use_id")
+			if replay == nil || !slices.Contains(pending, id) {
+				continue
+			}
+			// The assistant turn so far ends with the call; its result follows.
+			if len(parts) > 0 || len(toolCalls) > 0 {
+				out = append(out, inference.Message{Role: role, Content: parts, ToolCalls: toolCalls, Reasoning: reasoning.String()})
+				parts, toolCalls = nil, nil
+				reasoning.Reset()
+			}
+			out = append(out, replayedSearchResult(id, replay[id]))
+			pending = slices.DeleteFunc(pending, func(p string) bool { return p == id })
 		default:
 			// Tolerant: unmodeled blocks (thinking, …) are skipped, not rejected.
 			continue
@@ -267,6 +309,10 @@ func parseAnthropicBlockArray(role inference.Role, blocks []any) ([]inference.Me
 	// drops out rather than producing a message that fails Validate.
 	if len(parts) > 0 || len(toolCalls) > 0 {
 		out = append(out, inference.Message{Role: role, Content: parts, ToolCalls: toolCalls, Reasoning: reasoning.String()})
+	}
+	// A replayed call whose result block is missing still needs an answer.
+	for _, id := range pending {
+		out = append(out, replayedSearchResult(id, replay[id]))
 	}
 
 	// A block array with nothing representable (e.g. an empty array) yields no
@@ -463,6 +509,14 @@ type AnthropicUsage struct {
 	// Anthropic reports cache reads separately from input_tokens, so InputTokens
 	// above already EXCLUDES these (see AnthropicInputTokens).
 	CacheReadInputTokens int `json:"cache_read_input_tokens,omitempty"`
+	// ServerToolUse counts the hosted web searches the gateway ran for the
+	// request (omitted when none ran).
+	ServerToolUse *AnthropicServerToolUse `json:"server_tool_use,omitempty"`
+}
+
+// AnthropicServerToolUse is usage.server_tool_use.
+type AnthropicServerToolUse struct {
+	WebSearchRequests int `json:"web_search_requests"`
 }
 
 // AnthropicInputTokens returns the prompt-token count to report as Anthropic

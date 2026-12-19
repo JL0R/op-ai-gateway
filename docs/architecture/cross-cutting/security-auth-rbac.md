@@ -386,6 +386,12 @@ rename never fails on a lapsed setting. The DTO returns the id as stored plus `h
 the server is disabled, deleted, no longer granted or not a web search server. `Service.McpGrantedServer` is the
 single check (`ErrMcpServerNotFound` for unknown, disabled and ungranted alike).
 
+For Claude Code the hosted search results reach the client only as per-result `encrypted_content`, sealed with the chat
+blob key and bound to the principal (user or service key): the gateway returns a result from a replayed history only to
+the principal it was sealed for; another principal's, a tampered or a malformed value is an empty result, never an error
+([MCP Gateway §12](mcp-gateway.md#12-hosted-web-search-claude-code-messages)). Without a configured cipher the portal
+seals with key version 0 (plain), so the binding is then not tamper-proof; that is the same fallback as chat blobs.
+
 ## 5. Run-as token (`X-OP-Run-As-Token`)
 
 Portal chat runs as the logged-in **session** principal, but the operator may

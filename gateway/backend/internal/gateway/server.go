@@ -512,6 +512,9 @@ type Server struct {
 	// mcpRecheckEvery when > 0 (tests).
 	mcp          *mcpgw.Gateway
 	mcpDirectory mcpgw.Directory
+	// mcpSealer seals and opens the encrypted_content of hosted web search
+	// results (the portal, like the MCP image ids; a test swaps a fake).
+	mcpSealer mcpBlobSealer
 	// mcpSearchTest runs the test search of POST /api/portal/mcp-servers/{id}/test.
 	mcpSearchTest      func(context.Context, mcpconf.WebSearchSettings) error
 	mcpRecheckInterval time.Duration
@@ -1495,6 +1498,7 @@ func New(deps ServerDeps) *Server {
 	s.routes()
 	if deps.Portal != nil {
 		s.mcpDirectory = deps.Portal
+		s.mcpSealer = deps.Portal
 		client := newMCPProviderClient()
 		s.mcpSearchTest = mcpSearchTester(client)
 		if deps.SetMcpProviderBlockedAt != nil {

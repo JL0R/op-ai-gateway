@@ -143,7 +143,7 @@ func newHostedSearx(t *testing.T, hits ...websearch.Hit) *hostedSearx {
 		time.Sleep(delay)
 		rows := []map[string]string{}
 		for _, h := range s.hits {
-			rows = append(rows, map[string]string{"url": h.URL, "title": h.Title, "content": h.Snippet})
+			rows = append(rows, map[string]string{"url": h.URL, "title": h.Title, "content": h.Snippet, "publishedDate": h.PageAge})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": rows})
 	}))

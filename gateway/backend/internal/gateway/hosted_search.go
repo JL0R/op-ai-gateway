@@ -512,10 +512,18 @@ func (s *Server) completeHostedRounds(r *http.Request, target routing.Target, re
 		ctx = s.upstreamAuthCtx(copilotInitiatorCtx(ctx, target, providerReq), target)
 		return s.completeProvider(r.Context(), ctx, target, providerReq)
 	}
-	bs := &responsesBufferedSink{reqID: reqID, hs: hs}
+	var bs hostedSink
+	var items func() []any
+	if hs.flavor == inference.APIFlavorAnthropicMessages {
+		k := &messagesBufferedSink{s: s, reqID: reqID, hs: hs}
+		bs, items = k, func() []any { return k.items }
+	} else {
+		k := &responsesBufferedSink{reqID: reqID, hs: hs}
+		bs, items = k, func() []any { return k.items }
+	}
 	resp, err := hs.run(r.Context(), s, req, round, bs)
 	if hr := hostedRequestFrom(r.Context()); hr != nil {
-		hr.items = bs.items
+		hr.items = items()
 	}
 	return resp, err
 }

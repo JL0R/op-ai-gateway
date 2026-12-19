@@ -394,8 +394,9 @@ func (s *Server) completeStreamResponses(w http.ResponseWriter, r *http.Request,
 // message_stop. There is NO [DONE] sentinel (Anthropic ends on message_stop).
 func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request, token auth.Token, req inference.Request, raw []byte) {
 	id := nextRequestID()
+	hr := hostedRequestFrom(r.Context())
 	ss, ok := s.beginStream(w, r, token, req, raw, id, func(resp provider.Response) any {
-		return compat.AnthropicMessageResponse("msg_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage)
+		return hr.messagesBody(compat.AnthropicMessageResponse("msg_"+id, req.Model, resp.Text, resp.Reasoning, resp.ToolCalls, resp.FinishReason, resp.Usage))
 	})
 	if !ok {
 		return
@@ -428,101 +429,39 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		},
 	})
 
-	// Content blocks are assigned a contiguous index in emission order via nextIndex.
-	// A thinking block (if the model reasoned) opens first (index 0), then the text
-	// block, then tool_use blocks — the Anthropic ordering rule. Each opens LAZILY so
-	// a turn omits the blocks it doesn't produce (a tool-only turn puts its first
-	// tool_use at index 0). Anthropic streams one block at a time, so the thinking
-	// block must be fully STOPPED before the text block starts (see closeThinking).
-	nextIndex := 0
-	thinkingOpened := false
-	thinkingClosed := false
-	thinkingIdx := 0
-	openThinking := func() {
-		if thinkingOpened {
-			return
-		}
-		thinkingOpened = true
-		thinkingIdx = nextIndex
-		nextIndex++
-		_ = emitEvent("content_block_start", map[string]any{"index": thinkingIdx, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
-	}
-	closeThinking := func() {
-		if !thinkingOpened || thinkingClosed {
-			return
-		}
-		thinkingClosed = true
-		// Anthropic thinking blocks carry a signature; on the translate path we mint
-		// none, so emit an empty signature_delta before the stop (mirroring llama.cpp).
-		_ = emitEvent("content_block_delta", map[string]any{"index": thinkingIdx, "delta": map[string]any{"type": "signature_delta", "signature": ""}})
-		_ = emitEvent("content_block_stop", map[string]any{"index": thinkingIdx})
-	}
-	textOpened := false
-	textIdx := 0
-	openText := func() {
-		if textOpened {
-			return
-		}
-		closeThinking() // a thinking block must be fully closed before the text block starts
-		textOpened = true
-		textIdx = nextIndex
-		nextIndex++
-		_ = emitEvent("content_block_start", map[string]any{"index": textIdx, "content_block": map[string]any{"type": "text", "text": ""}})
-	}
+	// Content blocks are assigned a contiguous index in emission order (see
+	// anthropicStreamBlocks): a thinking block (if the model reasoned) opens first,
+	// then the text block, then tool_use blocks — the Anthropic ordering rule.
+	blocks := &anthropicStreamBlocks{emit: emitEvent}
 
 	var usage inference.Usage
 	var finishReason string
 	var toolCalls []inference.ToolCall
-	streamErr := ss.stream(func(ev inference.StreamEvent) error {
-		switch ev.Type {
-		case inference.StreamEventTextDelta:
-			// Reasoning (the model's analysis channel) streams as a thinking block —
-			// emitted BEFORE the answer, mirroring llama.cpp — so Claude Code records
-			// the chain-of-thought and replays it next turn (which threads back as
-			// reasoning_content). The assembled text/reasoning is never re-sent
-			// (Anthropic reconstructs from the deltas), so neither is accumulated.
-			if ev.Reasoning != "" {
-				openThinking() // ensure the thinking block exists before its first delta
-				if err := emitEvent("content_block_delta", map[string]any{"index": thinkingIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": ev.Reasoning}}); err != nil {
-					return err
-				}
-			}
-			if ev.Text != "" {
-				openText() // ensure the text block exists (closing any thinking block first)
-				if err := emitEvent("content_block_delta", map[string]any{"index": textIdx, "delta": map[string]any{"type": "text_delta", "text": ev.Text}}); err != nil {
-					return err
-				}
-			}
-			return nil
-		case inference.StreamEventToolCall:
-			// Buffer assembled tool calls; they are emitted as tool_use content blocks
-			// after the text block closes.
-			if ev.ToolCall != nil {
-				toolCalls = append(toolCalls, *ev.ToolCall)
-			}
-			return nil
-		case inference.StreamEventCompleted:
-			if ev.Usage != nil {
-				usage = *ev.Usage
-			}
-			finishReason = ev.FinishReason
-			return nil
-		}
-		return nil
-	})
+	var hs *hostedSearch
+	var streamErr error
+	roundReq := ss.req
+	if hs = s.activateHostedSearch(r, ss.token, ss.target, &roundReq); hs != nil {
+		// Hosted web search (spec §15): the rounds stream into this one message.
+		var final provider.Response
+		final, streamErr = s.streamHostedMessages(ss, blocks, hs, roundReq)
+		usage, toolCalls, finishReason = final.Usage, final.ToolCalls, final.FinishReason
+	} else {
+		streamErr = ss.stream(blocks.handler(&toolCalls, &usage, &finishReason))
+	}
+	nextIndex := &blocks.next
 
 	status, errorCode, _ := ss.terminalStatus(streamErr)
 	switch errorCode {
 	case "":
 		// Close any thinking block first (e.g. a reasoning-only turn that never
 		// produced text closes it here); no-op once the text block already closed it.
-		closeThinking()
+		blocks.closeThinking()
 		// Close the text block when it was opened, or when there are no tool calls at
 		// all (a plain — possibly empty — text turn always carries a text block). A
 		// tool-only turn omits it so the first tool_use takes the next free index.
-		if textOpened || len(toolCalls) == 0 {
-			openText() // no-op if already opened; opens an empty text block for an empty answer
-			_ = emitEvent("content_block_stop", map[string]any{"index": textIdx})
+		if blocks.textOpened || len(toolCalls) == 0 {
+			blocks.openText() // no-op if already opened; opens an empty text block for an empty answer
+			blocks.closeText()
 		}
 		// Each tool call as a tool_use content block: content_block_start carries the
 		// id + name + empty input:{}, then a single input_json_delta with the complete
@@ -530,8 +469,8 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		// content_block_stop. Anthropic's stream parser accumulates partial_json into
 		// the block's input object. Indices continue contiguously from nextIndex.
 		for _, tc := range toolCalls {
-			idx := nextIndex
-			nextIndex++
+			idx := *nextIndex
+			*nextIndex++
 			args := tc.Arguments
 			if strings.TrimSpace(args) == "" {
 				args = "{}"
@@ -551,6 +490,9 @@ func (s *Server) completeStreamAnthropic(w http.ResponseWriter, r *http.Request,
 		usageOut := map[string]any{"input_tokens": compat.AnthropicInputTokens(usage), "output_tokens": usage.OutputTokens}
 		if usage.CachedTokens > 0 {
 			usageOut["cache_read_input_tokens"] = usage.CachedTokens
+		}
+		if hs != nil && hs.used > 0 {
+			usageOut["server_tool_use"] = map[string]any{"web_search_requests": hs.used}
 		}
 		_ = emitEvent("message_delta", map[string]any{
 			"delta": map[string]any{"stop_reason": compat.AnthropicStopReason(finishReason, len(toolCalls) > 0), "stop_sequence": nil},
