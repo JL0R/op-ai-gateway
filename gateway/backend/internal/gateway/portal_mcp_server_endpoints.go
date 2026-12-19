@@ -46,6 +46,7 @@ func writeMcpError(w http.ResponseWriter, err error) {
 		{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 		{err: capture.ErrKeyRequired, status: http.StatusBadRequest, code: "mcp.secret_key_required", msg: "an encryption key is required to store a secret setting on a disk-backed store"},
 		{err: errMcpTestUnavailable, status: http.StatusServiceUnavailable, code: "mcp.test_unavailable", msg: "the web search test is not available"},
+		{err: portal.ErrMcpCredentialsConflict, status: http.StatusConflict, code: "mcp.credentials_conflict", msg: "the credentials were changed concurrently; retry"},
 	}, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
 }
 

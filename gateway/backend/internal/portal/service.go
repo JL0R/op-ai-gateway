@@ -263,6 +263,9 @@ var (
 	// ErrMcpCredentialsMissing is a required credential the user has not set for
 	// a per_user server (the tool error credentials_missing).
 	ErrMcpCredentialsMissing = errors.New("credentials_missing")
+	// ErrMcpCredentialsConflict is a credentials write still contended by
+	// concurrent writes of the same row after every retry (409, retryable).
+	ErrMcpCredentialsConflict = errors.New("mcp.credentials_conflict")
 
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown

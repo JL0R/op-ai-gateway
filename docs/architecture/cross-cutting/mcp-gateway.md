@@ -764,7 +764,9 @@ value, and a decode error of the request is not echoed.
   or a value over 4096 bytes or with a line break is `400 mcp.credentials_invalid`; a server that is
   not granted, not `per_user`, or has no fields is `404 mcp.server_not_found`; a service is `403`. The
   stored `version` grows by one on every change (also when the last value is cleared) and not on a
-  write that changes nothing.
+  write that changes nothing. The write is a compare-and-set on that version, redone on what is stored
+  after a concurrent write; one still contended after five retries is `409 mcp.credentials_conflict`
+  (retryable).
 - `McpInstanceEnv(user, server)` builds what the gateway sends when the router asks for an
   instance's environment: `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`, `OP_USER_GROUPS` (the
   sorted names of the user's user-tier and admin-tier groups, comma-separated) and the opened

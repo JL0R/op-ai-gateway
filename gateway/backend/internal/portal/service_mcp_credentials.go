@@ -207,8 +207,11 @@ func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token,
 		if errors.Is(err, storeerr.ErrNotFound) {
 			return McpConnectionDTO{}, ErrMcpServerNotFound
 		}
-		if !errors.Is(err, storeerr.ErrConflict) || attempt >= maxMcpCredentialWriteTries {
+		if !errors.Is(err, storeerr.ErrConflict) {
 			return McpConnectionDTO{}, err
+		}
+		if attempt >= maxMcpCredentialWriteTries {
+			return McpConnectionDTO{}, ErrMcpCredentialsConflict
 		}
 	}
 	return mcpConnectionDTO(srv, cs, next), nil

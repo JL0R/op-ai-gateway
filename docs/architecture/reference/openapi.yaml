@@ -5932,7 +5932,9 @@ paths:
         connection (set flags only). 400 mcp.credentials_invalid (a name the
         server does not declare, a value over 4096 bytes or with a line break);
         404 mcp.server_not_found (not granted, not per_user, no fields); 403 for
-        a service; 409 mcp.module_disabled. A decode error never echoes the body.
+        a service; 409 mcp.module_disabled, or 409 mcp.credentials_conflict when
+        concurrent writes of the same credentials outlast every retry (retry the
+        request). A decode error never echoes the body.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:

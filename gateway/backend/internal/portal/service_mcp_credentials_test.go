@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
 	"strings"
 	"testing"
 )
@@ -293,5 +294,34 @@ func TestSetMyMcpCredentialsKeepsConcurrentWrite(t *testing.T) {
 	_ = json.Unmarshal(row.Values, &stored)
 	if stored["api_key"] == "" || stored["region"] == "" || row.Version != 2 {
 		t.Fatalf("stored = %v version %d; want both values and version 2", stored, row.Version)
+	}
+}
+
+// alwaysConflicting refuses every compare-and-set, as a write contended on
+// every attempt would.
+type alwaysConflicting struct {
+	routing.Store
+	tries int
+}
+
+func (a *alwaysConflicting) PutMcpUserCredentialsIf(context.Context, routing.McpUserCredentials, int) (routing.McpUserCredentials, error) {
+	a.tries++
+	return routing.McpUserCredentials{}, storeerr.ErrConflict
+}
+
+// TestSetMyMcpCredentialsContendedIsConflict: a write still contended after
+// every retry is the retryable ErrMcpCredentialsConflict (409), not the raw
+// store conflict that ends as a 500.
+func TestSetMyMcpCredentialsContendedIsConflict(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	srv := x.perUserServer(t)
+	busy := &alwaysConflicting{Store: x.s.routes}
+	x.s.routes = busy
+	_, err := x.s.SetMyMcpCredentials(x.ctx, token("usr_pdirect"), srv.ID, map[string]*string{"api_key": ptr("sk-1")})
+	if !errors.Is(err, ErrMcpCredentialsConflict) {
+		t.Fatalf("err = %v, want ErrMcpCredentialsConflict", err)
+	}
+	if busy.tries != maxMcpCredentialWriteTries+1 {
+		t.Fatalf("tries = %d, want %d", busy.tries, maxMcpCredentialWriteTries+1)
 	}
 }
