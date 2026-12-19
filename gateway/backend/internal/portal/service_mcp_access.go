@@ -186,15 +186,22 @@ func (s *Service) McpGrantedServers(ctx context.Context, principal auth.Token) (
 	if err != nil {
 		return nil, err
 	}
+	if len(serverIDs) == 0 {
+		return out, nil
+	}
+	// One list read instead of one read per linked server: the set is on the
+	// hot path of every /mcp request and re-check, and the instances are few
+	// (admin-defined). A linked id without a row is skipped.
+	linked := make(map[string]bool, len(serverIDs))
 	for _, id := range serverIDs {
-		srv, err := s.routes.McpServer(ctx, id)
-		if errors.Is(err, storeerr.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if srv.Enabled {
+		linked[id] = true
+	}
+	all, err := s.routes.McpServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, srv := range all {
+		if linked[srv.ID] && srv.Enabled {
 			out = append(out, srv)
 		}
 	}

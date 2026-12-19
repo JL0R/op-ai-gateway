@@ -565,3 +565,44 @@ func TestTokenDTOSkipsMcpReadsWhileModuleOff(t *testing.T) {
 		t.Fatalf("module off: access %q ids %v effective %v hosted %v/%q", got.McpAccess, got.McpServerIDs, got.McpEffectiveServers, got.HostedWebSearchActive, got.HostedWebSearchServerID)
 	}
 }
+
+// countingMcpReads counts the per-id and the list reads of MCP servers.
+type countingMcpReads struct {
+	routing.Store
+	byID, lists int
+}
+
+func (c *countingMcpReads) McpServer(ctx context.Context, id string) (routing.McpServer, error) {
+	c.byID++
+	return c.Store.McpServer(ctx, id)
+}
+
+func (c *countingMcpReads) McpServers(ctx context.Context) ([]routing.McpServer, error) {
+	c.lists++
+	return c.Store.McpServers(ctx)
+}
+
+// TestMcpGrantedServersReadsServersOnce: the granted set (on the hot path of
+// every /mcp request and re-check) reads the server rows in one list read,
+// not one read per linked server; disabled and unlinked servers stay out.
+func TestMcpGrantedServersReadsServersOnce(t *testing.T) {
+	m := newMcpFixture(t)
+	m.grantTwo(t)
+	off := m.create(t, "srv-off", mcpconf.KindImages, nil)
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, off.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.s.UpdateMcpServer(m.ctx, m.f.system, off.ID, McpServerRequest{Enabled: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	m.create(t, "srv-unlinked", mcpconf.KindImages, nil)
+	reads := &countingMcpReads{Store: m.s.routes}
+	m.s.routes = reads
+	got, err := m.s.McpGrantedServers(m.ctx, token("usr_pdirect"))
+	if err != nil || !slices.Equal(slugsOf(got), []string{"srv-a", "srv-b"}) {
+		t.Fatalf("granted = %v, %v", slugsOf(got), err)
+	}
+	if reads.byID != 0 || reads.lists != 1 {
+		t.Fatalf("reads: %d by id, %d lists; want one list read", reads.byID, reads.lists)
+	}
+}
