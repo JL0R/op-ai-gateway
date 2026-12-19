@@ -311,6 +311,11 @@ func TestMcpContainerIDImmutable(t *testing.T) {
 
 func TestMcpServerListVisibility(t *testing.T) {
 	x := newMcpContainerFixture(t)
+	// The answer follows the right, not the data: a holder with no container
+	// server yet gets an empty list, not a 403.
+	if list, err := x.s.ListMcpServers(x.ctx, x.holder); err != nil || list == nil || len(list) != 0 {
+		t.Fatalf("holder list before any container server = %#v, %v; want an empty list", list, err)
+	}
 	builtin := x.create(t, "search", mcpconf.KindWebSearch, webSettings(""))
 	c := x.container(t, routing.WorkloadTypeMcp, nil)
 	cont, err := x.createServer(x.wlCM, c.ID, "files", "")
@@ -340,25 +345,38 @@ func TestMcpServerListVisibility(t *testing.T) {
 	if _, err := x.s.GetMcpServer(x.ctx, x.holder, cont.ID); err != nil {
 		t.Fatalf("holder get container server = %v", err)
 	}
-	if _, err := x.s.GetMcpServer(x.ctx, x.holder, builtin.ID); !errors.Is(err, ErrPrincipalForbidden) {
-		t.Fatalf("holder get built-in = %v, want ErrPrincipalForbidden", err)
+	// For a holder an invisible and an unknown id are the same 404.
+	for name, id := range map[string]string{"built-in": builtin.ID, "unknown": "mcp_ghost"} {
+		if _, err := x.s.GetMcpServer(x.ctx, x.holder, id); !errors.Is(err, ErrMcpServerNotFound) {
+			t.Fatalf("holder get %s = %v, want ErrMcpServerNotFound", name, err)
+		}
 	}
-	// A user without the right sees none.
+	// No right anywhere: 403 on the list and on get, an unknown id included.
 	for _, p := range []auth.Token{x.f.stranger, token("usr_pdirect")} {
 		if _, err := x.s.ListMcpServers(x.ctx, p); !errors.Is(err, ErrPrincipalForbidden) {
 			t.Errorf("%s list = %v, want ErrPrincipalForbidden", p.UserID, err)
 		}
-		if _, err := x.s.GetMcpServer(x.ctx, p, cont.ID); !errors.Is(err, ErrPrincipalForbidden) {
-			t.Errorf("%s get = %v, want ErrPrincipalForbidden", p.UserID, err)
-		}
-		if _, err := x.s.GetMcpServer(x.ctx, p, "mcp_ghost"); !errors.Is(err, ErrPrincipalForbidden) {
-			t.Errorf("%s get unknown = %v, want ErrPrincipalForbidden (no existence leak)", p.UserID, err)
+		for _, id := range []string{cont.ID, "mcp_ghost"} {
+			if _, err := x.s.GetMcpServer(x.ctx, p, id); !errors.Is(err, ErrPrincipalForbidden) {
+				t.Errorf("%s get %s = %v, want ErrPrincipalForbidden", p.UserID, id, err)
+			}
 		}
 	}
 	// With the workload module off a holder is just a user.
 	setWorkloadModule(t, x.s, false)
 	if _, err := x.s.ListMcpServers(x.ctx, x.holder); !errors.Is(err, ErrPrincipalForbidden) {
 		t.Errorf("holder list with the workload module off = %v", err)
+	}
+	// Writing is the module error for everyone who holds the right, a stranger stays 403.
+	name := "x"
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.holder, cont.ID, McpServerRequest{Name: &name}); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Errorf("holder write with the workload module off = %v, want ErrWorkloadModuleDisabled", err)
+	}
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, cont.ID, McpServerRequest{Name: &name}); !errors.Is(err, ErrWorkloadModuleDisabled) {
+		t.Errorf("admin holder write with the workload module off = %v, want ErrWorkloadModuleDisabled", err)
+	}
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.f.stranger, cont.ID, McpServerRequest{Name: &name}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Errorf("stranger write with the workload module off = %v, want ErrPrincipalForbidden", err)
 	}
 	if list, err := x.s.ListMcpServers(x.ctx, x.plain); err != nil || len(list) != 2 {
 		t.Errorf("admin list with the workload module off = %d, %v", len(list), err)
@@ -497,4 +515,90 @@ func mustDocEntry(t *testing.T, x *mcpContainerFixture, id string) AgentWorkload
 	}
 	t.Fatalf("container %s not in the document", id)
 	return AgentWorkloadContainerDTO{}
+}
+
+// failingMcpByContainer fails the MCP server read behind a container.
+type failingMcpByContainer struct{ routing.Store }
+
+func (failingMcpByContainer) McpServerByContainer(context.Context, string) (routing.McpServer, error) {
+	return routing.McpServer{}, errMcpStore
+}
+
+func TestDocumentFailsWhenMcpServerCannotBeRead(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	c := x.container(t, routing.WorkloadTypeMcp, nil)
+	if _, err := x.createServer(x.wlCM, c.ID, "doc-err", `{"identity":"per_user"}`); err != nil {
+		t.Fatal(err)
+	}
+	good := mustDocEntry(t, x, c.ID)
+	if !good.PerUser {
+		t.Fatalf("entry = %+v", good)
+	}
+	real := x.s.routes
+	x.s.routes = failingMcpByContainer{real}
+	if doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID); !errors.Is(err, errMcpStore) {
+		t.Fatalf("a store error behind an mcp container = %+v, %v; want the error, not a default-mode entry", doc, err)
+	}
+	x.s.routes = real
+	// A stored document that no longer parses fails too, instead of defaulting.
+	srv, err := real.McpServerByContainer(x.ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Settings = json.RawMessage(`{"transport":"carrier-pigeon"}`)
+	if _, err := real.UpdateMcpServer(x.ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	if doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID); err == nil {
+		t.Fatalf("unparseable settings gave a document %+v", doc)
+	}
+}
+
+func TestMcpDefinitionNeedsAgentSupport(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	other := mustCreateAIServer(t, x.e, routing.AIServer{ID: "srv_old", Name: "old", Roles: []string{routing.ServerRoleWorkload}})
+	if err := x.e.routes.SetServerOwners(x.ctx, other.ID, []string{"usr_owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.e.routes.SetServerAdminGroup(x.ctx, other.ID, x.f.ag.ID); err != nil {
+		t.Fatal(err)
+	}
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp}, other.ID: {AgentFeatureWorkloadDocker}}
+
+	// Creating an mcp definition on an old agent.
+	req := validContainerRequest(other.ID)
+	req.Slug, req.WorkloadType = "old-create", routing.WorkloadTypeMcp
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.wlCM, req); !errors.Is(err, ErrMcpAgentUnsupported) {
+		t.Fatalf("create on an old agent = %v, want ErrMcpAgentUnsupported", err)
+	}
+	// Switching a generic definition to mcp there.
+	req.WorkloadType = routing.WorkloadTypeGeneric
+	gen, err := x.s.CreateWorkloadContainer(x.ctx, x.wlCM, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.WorkloadType = routing.WorkloadTypeMcp
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, gen.ID, req); !errors.Is(err, ErrMcpAgentUnsupported) {
+		t.Fatalf("generic -> mcp on an old agent = %v, want ErrMcpAgentUnsupported", err)
+	}
+	// Moving an mcp definition with its running server to an old agent.
+	c := x.container(t, routing.WorkloadTypeMcp, nil)
+	if _, err := x.createServer(x.wlCM, c.ID, "mover", ""); err != nil {
+		t.Fatal(err)
+	}
+	move := validContainerRequest(other.ID)
+	move.Slug, move.WorkloadType = c.Slug, routing.WorkloadTypeMcp
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, move); !errors.Is(err, ErrMcpAgentUnsupported) {
+		t.Fatalf("move to an old agent = %v, want ErrMcpAgentUnsupported", err)
+	}
+	if got, _ := x.s.routes.WorkloadContainer(x.ctx, c.ID); got.ServerID != x.wl.ID {
+		t.Fatalf("the refused move was stored: server %s", got.ServerID)
+	}
+	// An unrelated edit while the declaration is unknown is not blocked.
+	x.s.agentFeatures = fakeAgentFeatures{}
+	same := validContainerRequest(x.wl.ID)
+	same.Slug, same.WorkloadType, same.Name = c.Slug, routing.WorkloadTypeMcp, "Renamed"
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, same); err != nil {
+		t.Fatalf("a rename with an unknown declaration = %v", err)
+	}
 }

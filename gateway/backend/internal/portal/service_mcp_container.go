@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
@@ -74,17 +75,19 @@ func validateContainerMcpSettings(cs mcpconf.ContainerSettings, c routing.Worklo
 	return nil
 }
 
-func (s *Service) containerSecretNameList(ctx context.Context, containerID string) ([]string, error) {
-	return s.containerSecretNames(ctx, containerID)
-}
-
 // checkMcpContainerUpdate guards a definition update against the MCP server in
 // it: an mcp definition cannot be switched back while a server runs in it, a
 // definition switched to mcp may not be linked for container URLs, and the new
 // definition must still fit the server's settings.
-func (s *Service) checkMcpContainerUpdate(ctx context.Context, previousType string, next routing.WorkloadContainer) error {
-	if previousType == "" {
-		previousType = routing.WorkloadTypeGeneric
+//
+// An mcp definition that becomes mcp or moves to another server needs an agent
+// that declares workload_mcp there (mcp.agent_unsupported), like creating the
+// server does; an unrelated edit is not blocked while the declaration is unknown.
+func (s *Service) checkMcpContainerUpdate(ctx context.Context, previousType, previousServerID string, next routing.WorkloadContainer) error {
+	previousType = routing.NormalizeWorkloadType(previousType)
+	if next.WorkloadType == routing.WorkloadTypeMcp && (previousType != routing.WorkloadTypeMcp || previousServerID != next.ServerID) &&
+		!s.mcpAgentSupported(next.ServerID) {
+		return ErrMcpAgentUnsupported
 	}
 	if previousType != routing.WorkloadTypeMcp && next.WorkloadType == routing.WorkloadTypeMcp {
 		linked, err := s.routes.ResourceGroupsByContainer(ctx, next.ID)
@@ -104,9 +107,12 @@ func (s *Service) checkMcpContainerUpdate(ctx context.Context, previousType stri
 	}
 	cs, err := containerSettingsOf(srv)
 	if err != nil {
-		return nil // a stored document that no longer parses is repaired through the server, not blocked here
+		// A stored document always comes from ParseSettings, so this is a damaged
+		// row: repaired through the server, not blocked here, but not silent.
+		slog.WarnContext(ctx, "mcp server settings do not parse; definition update guard skipped", "server_id", srv.ID)
+		return nil
 	}
-	names, err := s.containerSecretNameList(ctx, next.ID)
+	names, err := s.containerSecretNames(ctx, next.ID)
 	if err != nil {
 		return err
 	}
@@ -122,6 +128,7 @@ func (s *Service) checkMcpCredentialEnvClash(ctx context.Context, containerID st
 	}
 	cs, err := containerSettingsOf(srv)
 	if err != nil {
+		slog.WarnContext(ctx, "mcp server settings do not parse; secret name guard skipped", "server_id", srv.ID)
 		return nil
 	}
 	for _, n := range names {
@@ -150,10 +157,46 @@ func (s *Service) dropContainerMcpServerRefs(ctx context.Context, containerID st
 	return srv.ID, nil
 }
 
+// manageableWorkloadServers is the set of workload-role servers the caller
+// holds the workload right on, resolved once (system scope: all of them).
+func (s *Service) manageableWorkloadServers(ctx context.Context, principal auth.Token) (map[string]bool, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleWorkload) {
+			continue
+		}
+		if _, err := s.authorizeWorkloadServer(ctx, principal, srv.ID); err != nil {
+			if errors.Is(err, ErrServerNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		out[srv.ID] = true
+	}
+	return out, nil
+}
+
+// holdsAnyWorkloadRight reports whether the caller holds the workload right on
+// at least one workload server while the workload module is on: the caller who
+// may use the MCP server list for container servers.
+func (s *Service) holdsAnyWorkloadRight(ctx context.Context, principal auth.Token) (bool, error) {
+	if s.RequireWorkloadModule(ctx) != nil {
+		return false, nil
+	}
+	set, err := s.manageableWorkloadServers(ctx, principal)
+	return len(set) > 0, err
+}
+
 // mcpServerAllowed reports whether principal may act on srv: manage = write,
 // else read. A built-in needs the admin scope for either. A container server is
-// managed with the workload right on its container's server (admin alone is not
-// enough; the workload module must be on) and read by an admin or such a holder.
+// managed with the workload right on its definition's server (admin alone is not
+// enough) and read by an admin or such a holder; a holder reads only while the
+// workload module is on, while the right to write does not depend on it (the
+// caller then gets workload.module_disabled, see loadMcpServerFor).
 func (s *Service) mcpServerAllowed(ctx context.Context, principal auth.Token, srv routing.McpServer, manage bool) (bool, error) {
 	admin := isAdmin(principal)
 	if srv.Kind != mcpconf.KindContainer {
@@ -162,7 +205,7 @@ func (s *Service) mcpServerAllowed(ctx context.Context, principal auth.Token, sr
 	if !manage && admin {
 		return true, nil
 	}
-	if s.RequireWorkloadModule(ctx) != nil || srv.ContainerID == "" {
+	if srv.ContainerID == "" || (!manage && s.RequireWorkloadModule(ctx) != nil) {
 		return false, nil
 	}
 	if _, err := s.authorizeContainer(ctx, principal, srv.ContainerID); err != nil {
@@ -174,36 +217,57 @@ func (s *Service) mcpServerAllowed(ctx context.Context, principal auth.Token, sr
 	return true, nil
 }
 
+// mcpInvisible is the answer to a non-admin for a server that does not exist
+// or that they may not see, the same for both so existence does not leak: a
+// holder of the workload right somewhere (who may use the list) gets
+// ErrMcpServerNotFound, anyone else ErrPrincipalForbidden.
+func (s *Service) mcpInvisible(ctx context.Context, principal auth.Token) error {
+	held, err := s.holdsAnyWorkloadRight(ctx, principal)
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrMcpServerNotFound
+	}
+	return ErrPrincipalForbidden
+}
+
 // loadMcpServerFor loads a server for principal. The module switch is checked
-// first. A principal who may not act on the server, and a non-admin asking for
-// an unknown id, get ErrPrincipalForbidden (no existence leak); an admin asking
-// for an unknown id gets ErrMcpServerNotFound. Managing a container server also
-// needs the workload module (workload.module_disabled).
+// first. An admin asking for an unknown id gets ErrMcpServerNotFound and an
+// admin refused a write ErrPrincipalForbidden; a non-admin gets mcpInvisible for
+// both. Writing a container server the caller holds the right for needs the
+// workload module (workload.module_disabled, whoever the caller is).
 func (s *Service) loadMcpServerFor(ctx context.Context, principal auth.Token, id string, manage bool) (routing.McpServer, error) {
 	if err := s.RequireMcpModule(ctx); err != nil {
 		return routing.McpServer{}, err
+	}
+	refuse := func() (routing.McpServer, error) {
+		if isAdmin(principal) {
+			return routing.McpServer{}, ErrPrincipalForbidden
+		}
+		return routing.McpServer{}, s.mcpInvisible(ctx, principal)
 	}
 	srv, err := s.routes.McpServer(ctx, id)
 	if errors.Is(err, storeerr.ErrNotFound) {
 		if isAdmin(principal) {
 			return routing.McpServer{}, ErrMcpServerNotFound
 		}
-		return routing.McpServer{}, ErrPrincipalForbidden
+		return routing.McpServer{}, s.mcpInvisible(ctx, principal)
 	}
 	if err != nil {
 		return routing.McpServer{}, err
-	}
-	if manage && srv.Kind == mcpconf.KindContainer && isAdmin(principal) {
-		if err := s.RequireWorkloadModule(ctx); err != nil {
-			return routing.McpServer{}, err
-		}
 	}
 	ok, err := s.mcpServerAllowed(ctx, principal, srv, manage)
 	if err != nil {
 		return routing.McpServer{}, err
 	}
 	if !ok {
-		return routing.McpServer{}, ErrPrincipalForbidden
+		return refuse()
+	}
+	if manage && srv.Kind == mcpconf.KindContainer {
+		if err := s.RequireWorkloadModule(ctx); err != nil {
+			return routing.McpServer{}, err
+		}
 	}
 	return srv, nil
 }
@@ -257,7 +321,7 @@ func (s *Service) storedContainerMcpSettings(ctx context.Context, c routing.Work
 	if err != nil {
 		return nil, err
 	}
-	names, err := s.containerSecretNameList(ctx, c.ID)
+	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
 		return nil, err
 	}

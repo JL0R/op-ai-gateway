@@ -22,9 +22,7 @@ func copyWorkloadContainer(c WorkloadContainer) WorkloadContainer {
 		v := *c.CPUMillis
 		c.CPUMillis = &v
 	}
-	if c.WorkloadType == "" {
-		c.WorkloadType = WorkloadTypeGeneric
-	}
+	c.WorkloadType = NormalizeWorkloadType(c.WorkloadType)
 	// Like the SQL reader, never nil.
 	c.Args = append([]string{}, c.Args...)
 	c.Env = maps.Clone(c.Env)

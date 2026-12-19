@@ -130,6 +130,28 @@ func (m *MemoryStore) PutMcpUserCredentials(_ context.Context, c McpUserCredenti
 	return c, nil
 }
 
+// PutMcpUserCredentialsIf mirrors the SQL compare-and-set: a stored version
+// other than expectedVersion (0 = none) is ErrConflict.
+func (m *MemoryStore) PutMcpUserCredentialsIf(_ context.Context, c McpUserCredentials, expectedVersion int) (McpUserCredentials, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mcpServers[c.ServerID]; !ok {
+		return McpUserCredentials{}, storeerr.ErrNotFound
+	}
+	key := mcpCredentialKey{c.UserID, c.ServerID}
+	if m.mcpUserCredentials[key].Version != expectedVersion {
+		return McpUserCredentials{}, storeerr.ErrConflict
+	}
+	c.Version = expectedVersion + 1
+	c.UpdatedAt = c.UpdatedAt.UTC()
+	if len(c.Values) == 0 {
+		c.Values = json.RawMessage(`{}`)
+	}
+	c.Values = append(json.RawMessage(nil), c.Values...)
+	m.mcpUserCredentials[key] = c
+	return c, nil
+}
+
 // DeleteMcpUserCredentials removes the row; a no-op when none exists.
 func (m *MemoryStore) DeleteMcpUserCredentials(_ context.Context, userID, serverID string) error {
 	m.mu.Lock()

@@ -358,7 +358,7 @@ func (s *Service) workloadContainerDTO(ctx context.Context, c routing.WorkloadCo
 		SecretNames: names, RegistryAuthSet: c.RegistryAuth != "", MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis,
 		Mode: c.Mode, AdminState: c.AdminState, IdleTimeoutSeconds: c.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
-		WorkloadType: workloadTypeOrGeneric(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
+		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
 	}
 	if dto.Env == nil {
 		dto.Env = map[string]string{}
@@ -480,6 +480,9 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed, WorkloadType: req.WorkloadType,
 		CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
+	if c.WorkloadType == routing.WorkloadTypeMcp && !s.mcpAgentSupported(server.ID) {
+		return WorkloadContainerDTO{}, ErrMcpAgentUnsupported
+	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, map[string]string{}); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
@@ -541,7 +544,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	previousType := cur.WorkloadType
 	cur.WorkloadType = req.WorkloadType
 	cur.UpdatedAt = s.clock().UTC()
-	if err := s.checkMcpContainerUpdate(ctx, previousType, cur); err != nil {
+	if err := s.checkMcpContainerUpdate(ctx, previousType, previousServer, cur); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, cur, nil); err != nil {

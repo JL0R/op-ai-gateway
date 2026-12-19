@@ -1576,6 +1576,18 @@ func (_d *RoutingStoreWithTracing) PutMcpUserCredentials(ctx context.Context, c 
 	return _d.Store.PutMcpUserCredentials(ctx, c)
 }
 
+func (_d *RoutingStoreWithTracing) PutMcpUserCredentialsIf(ctx context.Context, c _sourceRouting.McpUserCredentials, expectedVersion int) (m1 _sourceRouting.McpUserCredentials, err error) {
+	ctx, span := Start(ctx, "routing.Store.PutMcpUserCredentialsIf")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutMcpUserCredentialsIf(ctx, c, expectedVersion)
+}
+
 func (_d *RoutingStoreWithTracing) PutMirrorIdentity(ctx context.Context, id _sourceRouting.MirrorIdentity) (err error) {
 	ctx, span := Start(ctx, "routing.Store.PutMirrorIdentity")
 	defer span.End()

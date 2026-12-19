@@ -379,34 +379,38 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 	}
 	entry := workloadContainerEntry(c, secrets, registry)
 	if c.WorkloadType == routing.WorkloadTypeMcp {
-		s.applyMcpFields(ctx, c, &entry)
+		if err := s.applyMcpFields(ctx, c, &entry); err != nil {
+			return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: mcp settings: %w", c.ID, err)
+		}
 	}
 	return entry, nil
 }
 
 // applyMcpFields fills the MCP fields of an mcp container's entry from the MCP
-// server running in it (transport http, no per-user instances while none
-// exists yet) and recomputes the spec hash.
-func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContainer, entry *AgentWorkloadContainerDTO) {
+// server running in it and recomputes the spec hash. Only "no server yet" falls
+// back to transport http and no per-user instances (a port-less http entry is
+// answered no_port by the agent's router and runs nothing, so it is harmless);
+// a read or parse error is returned, because a default the stored server does
+// not have would change the hash and make the agent recreate the container in
+// the wrong mode.
+func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContainer, entry *AgentWorkloadContainerDTO) error {
 	entry.WorkloadType, entry.Transport = routing.WorkloadTypeMcp, mcpconf.TransportHTTP
-	if srv, err := s.routes.McpServerByContainer(ctx, c.ID); err == nil {
-		if parsed, perr := mcpconf.ParseSettings(mcpconf.KindContainer, srv.Settings); perr == nil {
-			if cs, ok := parsed.(mcpconf.ContainerSettings); ok {
-				entry.Transport = cs.Transport
-				if cs.Identity == mcpconf.IdentityPerUser {
-					entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
-				}
-			}
+	srv, found, err := s.mcpServerForContainer(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	if found {
+		cs, err := containerSettingsOf(srv)
+		if err != nil {
+			return err
+		}
+		entry.Transport = cs.Transport
+		if cs.Identity == mcpconf.IdentityPerUser {
+			entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
 		}
 	}
 	entry.SpecHash = workloadSpecHash(*entry)
-}
-
-func workloadTypeOrGeneric(t string) string {
-	if t == "" {
-		return routing.WorkloadTypeGeneric
-	}
-	return t
+	return nil
 }
 
 // workloadContainerEntry is c's document entry with the given plaintext
@@ -417,7 +421,7 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 		Args: append([]string{}, c.Args...), Env: map[string]string{}, Secrets: secrets, RegistryAuth: registry,
 		MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis, Mode: c.Mode, AdminState: c.AdminState,
 		IdleTimeoutSeconds: c.IdleTimeoutSeconds, StartupTimeoutSeconds: c.StartupTimeoutSeconds,
-		WorkloadType: workloadTypeOrGeneric(c.WorkloadType),
+		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType),
 	}
 	maps.Copy(dto.Env, c.Env)
 	dto.SpecHash = workloadSpecHash(dto)

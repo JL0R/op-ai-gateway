@@ -127,7 +127,9 @@ type MemoryStore struct {
 	resourceGroupMcpServers map[string]map[string]time.Time
 	mcpToolCalls            []McpToolCall
 	mcpImages               map[string]McpImage
-	// mcpUserCredentials mirrors mcp_user_credentials (migration 149).
+	// mcpUserCredentials mirrors mcp_user_credentials (migration 149). Unlike the
+	// table it has no user foreign key: a put does not check that the user exists
+	// and a user delete does not cascade (users live in portal.MemoryDirectory).
 	mcpUserCredentials map[mcpCredentialKey]McpUserCredentials
 	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
 	// by container id and the bucket's UTC minute. No cascade: the history

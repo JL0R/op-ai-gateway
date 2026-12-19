@@ -33,6 +33,14 @@ const (
 	WorkloadTypeMcp     = "mcp"
 )
 
+// NormalizeWorkloadType is the stored workload type: an unset one is generic.
+func NormalizeWorkloadType(t string) string {
+	if t == "" {
+		return WorkloadTypeGeneric
+	}
+	return t
+}
+
 // WorkloadContainer is one Docker container definition on a workload server.
 // Image carries a sha256 digest. Port is nil for a container without a URL.
 // RegistryAuth is sealed (enc:); the plaintext never reaches the store.

@@ -167,11 +167,23 @@ func providerOf(settings json.RawMessage) string {
 
 // ListMcpServers lists the instances the caller may see, ordered by name then
 // id: an admin sees every one (built-ins and container servers); a holder of the
-// workload right on a container's server sees that container's server only. A
-// caller who sees none of them is ErrPrincipalForbidden.
+// workload right sees the container servers on the servers they manage (an empty
+// list when there are none yet). A caller who is neither admin nor holds the
+// workload right on any server is ErrPrincipalForbidden, whatever the data.
 func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]McpServerDTO, error) {
 	if err := s.RequireMcpModule(ctx); err != nil {
 		return nil, err
+	}
+	admin := isAdmin(principal)
+	var managed map[string]bool
+	if s.RequireWorkloadModule(ctx) == nil {
+		var err error
+		if managed, err = s.manageableWorkloadServers(ctx, principal); err != nil {
+			return nil, err
+		}
+	}
+	if !admin && len(managed) == 0 {
+		return nil, ErrPrincipalForbidden
 	}
 	list, err := s.routes.McpServers(ctx)
 	if err != nil {
@@ -180,11 +192,15 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 	sortMcpServers(list)
 	out := make([]McpServerDTO, 0, len(list))
 	for _, srv := range list {
-		ok, err := s.mcpServerAllowed(ctx, principal, srv, false)
-		if err != nil {
-			return nil, err
+		visible := admin
+		if !visible && srv.Kind == mcpconf.KindContainer && srv.ContainerID != "" {
+			c, cerr := s.routes.WorkloadContainer(ctx, srv.ContainerID)
+			if cerr != nil && !errors.Is(cerr, storeerr.ErrNotFound) {
+				return nil, cerr
+			}
+			visible = cerr == nil && managed[c.ServerID]
 		}
-		if !ok {
+		if !visible {
 			continue
 		}
 		dto, err := s.mcpServerDTO(ctx, srv)
@@ -192,9 +208,6 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 			return nil, err
 		}
 		out = append(out, dto)
-	}
-	if len(out) == 0 && !isAdmin(principal) {
-		return nil, ErrPrincipalForbidden
 	}
 	return out, nil
 }

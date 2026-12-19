@@ -711,9 +711,18 @@ write that changes them pushes the document.
   module on. The admin scope alone is not enough, and a holder needs no admin scope. Built-in
   servers keep the admin scope.
 - **Reading** (`GET`, the list, the calls) is open to an admin (every server) and to a holder of the
-  workload right (the container servers they manage). Anyone else, an unknown id included, gets
-  `403 portal.principal_forbidden`, so existence does not leak. With the workload module off a holder
-  has no read right.
+  workload right (the container servers they manage). The answer follows the **right**, not the
+  data: an admin or a holder of the workload right on at least one workload server gets `200` from
+  the list (an empty list while they have no container server); anyone else gets
+  `403 portal.principal_forbidden`. For a single server, a non-admin who holds the right somewhere
+  gets `404 mcp.server_not_found` for an unknown and for an invisible id alike, and a caller with no
+  right anywhere `403`, so existence does not leak. With the workload module off a holder has no
+  read right. Writing a container server needs the workload module on
+  (`409 workload.module_disabled` for everyone who holds the right; a caller without it stays `403`).
+- **Moving or switching a definition.** A definition that becomes `mcp`, or an `mcp` definition that
+  moves to another server, needs an agent that declares `workload_mcp` there
+  (`400 mcp.agent_unsupported`), as creating the server does. An unrelated edit is not blocked
+  while the declaration is unknown.
 - **Calling** is unchanged: resource-group links of the server (admin scope on the server side,
   [§5](#5-rights-the-effective-set)). The definition's own container-URL grant is not used: a
   definition of type `mcp` is refused by the link routes (`400 container.mcp_not_linkable`), left

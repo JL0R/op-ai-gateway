@@ -19,7 +19,10 @@ import (
 	"strings"
 )
 
-const maxMcpCredentialValueLen = 4096
+const (
+	maxMcpCredentialValueLen   = 4096
+	maxMcpCredentialWriteTries = 5
+)
 
 // McpCredentialFieldDTO is one credential field a per_user server declares and
 // whether the caller has a value stored for it. Values are write-only.
@@ -157,44 +160,54 @@ func (s *Service) SetMyMcpCredentials(ctx context.Context, principal auth.Token,
 			return McpConnectionDTO{}, ErrMcpCredentialsInvalid
 		}
 	}
-	current, _, err := s.storedCredentialValues(ctx, principal.UserID, srv.ID)
-	if err != nil {
-		return McpConnectionDTO{}, err
-	}
-	next := make(map[string]string, len(current))
-	for name, sealed := range current {
-		if declared[name] { // a field dropped from the declaration loses its value
-			next[name] = sealed
+	// Read, merge and compare-and-set the version; a concurrent write of the same
+	// row makes the set conflict and the merge is redone on what is stored now.
+	var next map[string]string
+	for attempt := 0; ; attempt++ {
+		current, version, err := s.storedCredentialValues(ctx, principal.UserID, srv.ID)
+		if err != nil {
+			return McpConnectionDTO{}, err
 		}
-	}
-	changed := len(next) != len(current)
-	for name, v := range values {
-		switch {
-		case v == nil:
-		case *v == "":
-			if _, had := next[name]; had {
-				delete(next, name)
-				changed = true
+		next = make(map[string]string, len(current))
+		for name, sealed := range current {
+			if declared[name] { // a field dropped from the declaration loses its value
+				next[name] = sealed
 			}
-		default:
-			sealed, err := capture.SealSecret(s.cipher, s.settingsVolatile, *v)
-			if err != nil {
-				return McpConnectionDTO{}, err
-			}
-			next[name], changed = sealed, true
 		}
-	}
-	if changed {
+		changed := len(next) != len(current)
+		for name, v := range values {
+			switch {
+			case v == nil:
+			case *v == "":
+				if _, had := next[name]; had {
+					delete(next, name)
+					changed = true
+				}
+			default:
+				sealed, err := capture.SealSecret(s.cipher, s.settingsVolatile, *v)
+				if err != nil {
+					return McpConnectionDTO{}, err
+				}
+				next[name], changed = sealed, true
+			}
+		}
+		if !changed {
+			break
+		}
 		raw, err := json.Marshal(next)
 		if err != nil {
 			return McpConnectionDTO{}, err
 		}
-		if _, err := s.routes.PutMcpUserCredentials(ctx, routing.McpUserCredentials{
+		_, err = s.routes.PutMcpUserCredentialsIf(ctx, routing.McpUserCredentials{
 			UserID: principal.UserID, ServerID: srv.ID, Values: raw, UpdatedAt: s.clock().UTC(),
-		}); err != nil {
-			if errors.Is(err, storeerr.ErrNotFound) {
-				return McpConnectionDTO{}, ErrMcpServerNotFound
-			}
+		}, version)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return McpConnectionDTO{}, ErrMcpServerNotFound
+		}
+		if !errors.Is(err, storeerr.ErrConflict) || attempt >= maxMcpCredentialWriteTries {
 			return McpConnectionDTO{}, err
 		}
 	}

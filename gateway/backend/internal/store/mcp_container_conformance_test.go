@@ -102,6 +102,34 @@ func TestMcpContainerServerStoreConformance(t *testing.T) {
 		if _, err := s.PutMcpUserCredentials(ctx, routing.McpUserCredentials{UserID: "u_1", ServerID: "mcp_missing", Values: json.RawMessage(`{}`), UpdatedAt: now}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("put for an unknown server = %v, want ErrNotFound", err)
 		}
+		// Compare-and-set: only the stored version may be replaced.
+		cas := func(values string, expected int) (routing.McpUserCredentials, error) {
+			return s.PutMcpUserCredentialsIf(ctx, routing.McpUserCredentials{UserID: "u_1", ServerID: "mcp_c", Values: json.RawMessage(values), UpdatedAt: now}, expected)
+		}
+		if _, err := cas(`{"token":"enc:x"}`, 0); !errors.Is(err, ErrConflict) {
+			t.Fatalf("cas expecting no row over version 2 = %v, want ErrConflict", err)
+		}
+		if _, err := cas(`{"token":"enc:x"}`, 1); !errors.Is(err, ErrConflict) {
+			t.Fatalf("cas with a stale version = %v, want ErrConflict", err)
+		}
+		if got, _ := s.McpUserCredentials(ctx, "u_1", "mcp_c"); got.Version != 2 || string(got.Values) != `{"token":"enc:b"}` {
+			t.Fatalf("a refused cas wrote: %+v", got)
+		}
+		if got, err := cas(`{"token":"enc:z"}`, 2); err != nil || got.Version != 3 || string(got.Values) != `{"token":"enc:z"}` {
+			t.Fatalf("cas on the current version = %+v, %v", got, err)
+		}
+		if _, err := s.PutMcpUserCredentialsIf(ctx, routing.McpUserCredentials{UserID: "u_1", ServerID: "mcp_missing", Values: json.RawMessage(`{}`), UpdatedAt: now}, 0); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("cas for an unknown server = %v, want ErrNotFound", err)
+		}
+		if err := s.DeleteMcpUserCredentials(ctx, "u_1", "mcp_c"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := cas(`{"token":"enc:n"}`, 0); err != nil || got.Version != 1 {
+			t.Fatalf("cas creating the row = %+v, %v", got, err)
+		}
+		if _, err := cas(`{"token":"enc:m"}`, 0); !errors.Is(err, ErrConflict) {
+			t.Fatalf("cas creating over an existing row = %v, want ErrConflict", err)
+		}
 		if err := s.DeleteMcpUserCredentials(ctx, "u_1", "mcp_c"); err != nil {
 			t.Fatal(err)
 		}

@@ -18,14 +18,6 @@ const workloadContainerColumns = `id, slug, name, server_id, image, port, health
 	mode, idle_timeout_seconds, startup_timeout_seconds, admin_state, registry_auth, created_by, created_at, updated_at,
 	workload_type`
 
-// workloadTypeOrGeneric stores an unset type as the default.
-func workloadTypeOrGeneric(t string) string {
-	if t == "" {
-		return routing.WorkloadTypeGeneric
-	}
-	return t
-}
-
 func nullInt(v *int) any {
 	if v == nil {
 		return nil
@@ -73,7 +65,7 @@ func (s *SQLStore) CreateWorkloadContainer(ctx context.Context, c routing.Worklo
 		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Slug, c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env,
 		c.MemoryMB, nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, workloadTypeOrGeneric(c.WorkloadType))
+		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType))
 	if err != nil {
 		// Foreign key first: SQLite words an FK failure as "constraint failed".
 		if s.dl.isForeignKeyViolation(err) {
@@ -101,7 +93,7 @@ func (s *SQLStore) UpdateWorkloadContainer(ctx context.Context, c routing.Worklo
 		where id = ?`,
 		c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env, c.MemoryMB,
 		nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.UpdatedAt, workloadTypeOrGeneric(c.WorkloadType), c.ID)
+		nullString(c.RegistryAuth), c.UpdatedAt, routing.NormalizeWorkloadType(c.WorkloadType), c.ID)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound

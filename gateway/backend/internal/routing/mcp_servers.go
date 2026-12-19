@@ -117,6 +117,11 @@ type McpServerStore interface {
 	// its version incremented (1 on first write). An unknown user or server is
 	// ErrNotFound.
 	PutMcpUserCredentials(ctx context.Context, c McpUserCredentials) (McpUserCredentials, error)
+	// PutMcpUserCredentialsIf is the compare-and-set write: it stores the values
+	// only when the stored version is expectedVersion (0 = no row yet) and returns
+	// the row with its version incremented; otherwise it is ErrConflict and
+	// nothing is written. An unknown user or server is ErrNotFound.
+	PutMcpUserCredentialsIf(ctx context.Context, c McpUserCredentials, expectedVersion int) (McpUserCredentials, error)
 	// DeleteMcpUserCredentials removes the row; a no-op when none exists.
 	DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error
 	// InsertMcpToolCall appends one call record.

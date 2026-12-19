@@ -273,6 +273,38 @@ func (s *SQLStore) PutMcpUserCredentials(ctx context.Context, c routing.McpUserC
 	return s.McpUserCredentials(ctx, c.UserID, c.ServerID)
 }
 
+// PutMcpUserCredentialsIf writes only when the stored version is
+// expectedVersion (0 = no row): an insert that does nothing on a conflict, or an
+// update guarded by the version. No affected row is ErrConflict.
+func (s *SQLStore) PutMcpUserCredentialsIf(ctx context.Context, c routing.McpUserCredentials, expectedVersion int) (routing.McpUserCredentials, error) {
+	values := string(c.Values)
+	if values == "" {
+		values = `{}`
+	}
+	var res sql.Result
+	var err error
+	if expectedVersion == 0 {
+		res, err = s.exec(ctx, `insert into mcp_user_credentials (user_id, server_id, credential_values, version, updated_at)
+			values (?, ?, ?, 1, ?) on conflict (user_id, server_id) do nothing`, c.UserID, c.ServerID, values, c.UpdatedAt)
+	} else {
+		res, err = s.exec(ctx, `update mcp_user_credentials set credential_values = ?, version = version + 1, updated_at = ?
+			where user_id = ? and server_id = ? and version = ?`, values, c.UpdatedAt, c.UserID, c.ServerID, expectedVersion)
+	}
+	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.McpUserCredentials{}, ErrNotFound
+		}
+		return routing.McpUserCredentials{}, fmt.Errorf("put mcp user credentials: %w", err)
+	}
+	if n, rerr := res.RowsAffected(); rerr != nil || n == 0 {
+		if rerr != nil {
+			return routing.McpUserCredentials{}, fmt.Errorf("put mcp user credentials: %w", rerr)
+		}
+		return routing.McpUserCredentials{}, ErrConflict
+	}
+	return s.McpUserCredentials(ctx, c.UserID, c.ServerID)
+}
+
 // DeleteMcpUserCredentials removes the row; a no-op when none exists.
 func (s *SQLStore) DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error {
 	if _, err := s.exec(ctx, `delete from mcp_user_credentials where user_id = ? and server_id = ?`, userID, serverID); err != nil {

@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -240,5 +241,57 @@ func TestMcpInstanceEnv(t *testing.T) {
 	}
 	if _, _, _, err := x.s.McpInstanceEnv(x.ctx, user, routing.McpServer{Kind: mcpconf.KindWebSearch}); !errors.Is(err, ErrMcpKindInvalid) {
 		t.Errorf("built-in = %v, want ErrMcpKindInvalid", err)
+	}
+}
+
+// racingCredentials makes the first compare-and-set lose: a competing write of
+// another field lands just before it, as a second request would.
+type racingCredentials struct {
+	routing.Store
+	once    bool
+	compete func()
+	casTry  int
+}
+
+func (r *racingCredentials) PutMcpUserCredentialsIf(ctx context.Context, c routing.McpUserCredentials, v int) (routing.McpUserCredentials, error) {
+	r.casTry++
+	if !r.once {
+		r.once = true
+		r.compete()
+	}
+	return r.Store.PutMcpUserCredentialsIf(ctx, c, v)
+}
+
+func TestSetMyMcpCredentialsKeepsConcurrentWrite(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	srv := x.perUserServer(t)
+	user := token("usr_pdirect")
+	real := x.s.routes
+	race := &racingCredentials{Store: real}
+	race.compete = func() {
+		// The competing request stores region between our read and our write.
+		sealed, err := capture.SealSecret(x.s.cipher, x.s.settingsVolatile, "eu")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		raw, _ := json.Marshal(map[string]string{"region": sealed})
+		if _, err := real.PutMcpUserCredentialsIf(x.ctx, routing.McpUserCredentials{UserID: "usr_pdirect", ServerID: srv.ID, Values: raw, UpdatedAt: x.e.now}, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	x.s.routes = race
+	dto, err := x.s.SetMyMcpCredentials(x.ctx, user, srv.ID, map[string]*string{"api_key": ptr("sk-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if race.casTry != 2 || !dto.Fields[0].Set || !dto.Fields[1].Set {
+		t.Fatalf("tries = %d, fields = %+v; want one retry that keeps the competing region", race.casTry, dto.Fields)
+	}
+	row, _ := real.McpUserCredentials(x.ctx, "usr_pdirect", srv.ID)
+	var stored map[string]string
+	_ = json.Unmarshal(row.Values, &stored)
+	if stored["api_key"] == "" || stored["region"] == "" || row.Version != 2 {
+		t.Fatalf("stored = %v version %d; want both values and version 2", stored, row.Version)
 	}
 }
