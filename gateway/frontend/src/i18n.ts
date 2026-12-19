@@ -6313,7 +6313,7 @@ const de = {
     'Container, Pfad, Instanzlimit und Zugangsdatenfelder prüfen (Schlüssel a-z, Umgebungsvariable A-Z, keine OP_-Namen).',
   mcpSigningKeysTitle: 'Signaturschlüssel',
   mcpSigningKeysIntro:
-    'Das Gateway signiert die JWTs der Container-Server mit ES256. Der aktive Schlüssel wird alle 90 Tage ersetzt; ein neuer wird einen Tag vorher veröffentlicht, der alte bleibt 7 Tage im JWKS.',
+    'Das Gateway signiert die JWTs der Container-Server mit ES256. Der aktive Schlüssel wird alle 90 Tage ersetzt; ein neuer wird einen Tag vorher veröffentlicht, der alte bleibt 7 Tage im JWKS (eine manuelle Rotation entfernt ihn sofort).',
   mcpSigningKeysEmpty: 'Noch kein Schlüssel erzeugt (er entsteht beim ersten JWT-Server).',
   mcpSigningKeyKid: 'Schlüssel-ID',
   mcpSigningKeyCreated: 'Erzeugt',
@@ -6325,7 +6325,7 @@ const de = {
   mcpSigningKeyRotateNow: 'Jetzt rotieren',
   mcpSigningKeyRotateConfirmTitle: 'Signaturschlüssel jetzt rotieren?',
   mcpSigningKeyRotateConfirmBody:
-    'Das ist der Notfallweg: Ein neuer Schlüssel signiert sofort, ohne Vorveröffentlichung. Container, die das JWKS nur beim Start lesen, werden neu erzeugt; bis dahin können ihre Prüfungen scheitern.',
+    'Das ist der Notfallweg für einen möglicherweise kompromittierten Schlüssel: Ein neuer Schlüssel signiert sofort, und jeder ersetzte Schlüssel verschwindet sofort aus dem JWKS, damit von ihm signierte Tokens nicht mehr gelten; laufende Aufrufe können dabei einmal scheitern. Container, die das JWKS nur beim Start aus ihrer Umgebung lesen, übernehmen die Änderung, wenn sie neu erzeugt werden; bis dahin können ihre Prüfungen scheitern.',
   mcpSigningKeyRotated: 'Signaturschlüssel rotiert.',
   mcpConnections: 'Meine MCP-Verbindungen',
   mcpConnectionsIntro:
@@ -12285,7 +12285,7 @@ const en: PortalMessages = {
     'Check the container, path, instance limit and credential fields (key a-z, environment variable A-Z, no OP_ names).',
   mcpSigningKeysTitle: 'Signing keys',
   mcpSigningKeysIntro:
-    'The gateway signs the JWTs of container servers with ES256. The active key is replaced every 90 days; the next one is published a day ahead and the old one stays in the JWKS for 7 days.',
+    'The gateway signs the JWTs of container servers with ES256. The active key is replaced every 90 days; the next one is published a day ahead and the old one stays in the JWKS for 7 days (a manual rotation removes it at once).',
   mcpSigningKeysEmpty: 'No key yet (one is created with the first JWT server).',
   mcpSigningKeyKid: 'Key ID',
   mcpSigningKeyCreated: 'Created',
@@ -12297,7 +12297,7 @@ const en: PortalMessages = {
   mcpSigningKeyRotateNow: 'Rotate now',
   mcpSigningKeyRotateConfirmTitle: 'Rotate the signing key now?',
   mcpSigningKeyRotateConfirmBody:
-    'This is the emergency path: a new key signs at once, without being published ahead. Containers that read the JWKS only at start are recreated; until then their checks may fail.',
+    'This is the emergency path for a key that may be compromised: a new key signs at once, and every replaced key is removed from the JWKS immediately, so tokens it signed stop verifying; calls in flight may fail once. Containers that read the JWKS only at start, from their environment, pick up the change when they are recreated; until then their checks may fail.',
   mcpSigningKeyRotated: 'Signing key rotated.',
   mcpConnections: 'My MCP connections',
   mcpConnectionsIntro:
