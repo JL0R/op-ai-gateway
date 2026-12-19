@@ -234,8 +234,8 @@ imports the MCP SDK). It serves two tools: `web_search` ([§8.2](#82-web_search-
 
 - **Plain client, 15 s timeout.** Provider requests go through a plain `http.Client`, not the
   public-address client of ADR-164: the provider URL is operator-set, so a SearXNG on the mesh is
-  reachable. The client keeps no cookies and follows a redirect only within the host it was sent to,
-  so the key or auth header never reaches another host.
+  reachable. The client keeps no cookies and follows a redirect only within the host it was sent to
+  and never from `https` to `http`, so the key or auth header never reaches another host and is never resent in clear.
 - **Freshness** (`day`, `week`, `month`, `year`) maps to SearXNG `time_range` (`day`, `week`,
   `month`, `year`), Brave `freshness` (`pd`, `pw`, `pm`, `py`) and DuckDuckGo `df` (`d`, `w`, `m`,
   `y`). Titles and snippets are stripped of markup.

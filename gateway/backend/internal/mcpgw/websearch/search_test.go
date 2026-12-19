@@ -441,3 +441,29 @@ func TestToolSchemasAdmitUnknownFields(t *testing.T) {
 		t.Errorf("an unknown field failed the search: %+v", res)
 	}
 }
+
+// A redirect on the provider's own host may not downgrade https to http: the
+// Brave key or the SearXNG auth header would be resent in clear.
+func TestProviderRedirectKeepsTheScheme(t *testing.T) {
+	check := providerClient(nil).CheckRedirect
+	req := func(u string) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	first := []*http.Request{req("https://search.example/res?q=1")}
+	if err := check(req("http://search.example/res?q=1"), first); err != http.ErrUseLastResponse {
+		t.Errorf("an https to http redirect on the same host was followed (%v)", err)
+	}
+	if err := check(req("https://search.example/other"), first); err != nil {
+		t.Errorf("a same-host https redirect was refused: %v", err)
+	}
+	if err := check(req("https://search.example/"), []*http.Request{req("http://search.example/")}); err != nil {
+		t.Errorf("an http to https upgrade on the same host was refused: %v", err)
+	}
+	if err := check(req("https://other.example/"), first); err != http.ErrUseLastResponse {
+		t.Errorf("a redirect to another host was followed (%v)", err)
+	}
+}
