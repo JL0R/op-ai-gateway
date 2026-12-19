@@ -18,6 +18,7 @@ func TestCheckAddrRefusesEveryNonPublicClass(t *testing.T) {
 		"64:ff9b::a00:1" /* NAT64 -> 10.0.0.1 */, "64:ff9b::7f00:1", "2001:2::1", "3fff::1",
 		"64:ff9b:1:0:0:a:0:100" /* local NAT64 /48 -> 10.0.0.1 */, "2002:0a00:0001::1", /* 6to4 -> 10.0.0.1 */
 		"240.0.0.1", "192.0.0.1",
+		"::a00:1" /* IPv4-compatible -> 10.0.0.1 */, "::808:808",
 	} {
 		if !errors.Is(CheckAddr(netip.MustParseAddr(s), nil), ErrAddressNotPublic) {
 			t.Errorf("%s allowed", s)
