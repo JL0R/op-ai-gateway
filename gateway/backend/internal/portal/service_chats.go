@@ -1544,7 +1544,7 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 		return nil, err
 	}
 	// Tool results are the first thing to give when the document nears its cap
-	// (see the chat tool calling chapter): the answer must not fail with portal.chat_too_large because of
+	// (mcp-gateway.md §15, compaction): the answer must not fail with portal.chat_too_large because of
 	// them. A document without tool messages is not touched.
 	capBytes := float64(MaxChatContentBytes)
 	budget := int(ToolResultCompactAt*capBytes) - len(doc.Settings) - 64

@@ -17,7 +17,7 @@ import (
 )
 
 // The public OAuth discovery and registration endpoints of the MCP authorization
-// server (spec 18.1 and 18.2). They are unauthenticated by design and CORS-open,
+// server (mcp-gateway.md §17.1 and §17.2). They are unauthenticated by design and CORS-open,
 // because browser-based MCP clients read them cross-origin.
 const (
 	pathOAuthProtectedResource     = "/.well-known/oauth-protected-resource"

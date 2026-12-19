@@ -167,7 +167,7 @@ data:
         try_files $uri $uri/ /portal/index.html;
     }
 
-    # The OAuth consent page (MCP OAuth login, spec 18.3): the user approves here which of
+    # The OAuth consent page (MCP OAuth login, mcp-gateway.md §17.4): the user approves here which of
     # their tokens a client inherits from, so a page that frames it could trick a click
     # (clickjacking). It refuses every frame, by CSP and by the older header for browsers
     # that predate it. An exact-match location, and try_files names the file itself rather

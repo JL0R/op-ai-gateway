@@ -23,7 +23,7 @@ import (
 	"unicode/utf8"
 )
 
-// OAuth client handling of the MCP authorization server (spec 18.1 and 18.2):
+// OAuth client handling of the MCP authorization server (mcp-gateway.md §17.1 and §17.2):
 // the discovery documents, dynamic client registration (RFC 7591) and client ID
 // metadata documents.
 const (
@@ -42,7 +42,7 @@ const (
 	oauthRegisterIPCap = 10000
 	// oauthClientDocTTL is how long a fetched client metadata document is reused.
 	oauthClientDocTTL = time.Hour
-	// oauthClientDocTimeout and oauthClientDocMaxBytes bound the fetch (spec 18.2).
+	// oauthClientDocTimeout and oauthClientDocMaxBytes bound the fetch (mcp-gateway.md §17.2).
 	oauthClientDocTimeout  = 5 * time.Second
 	oauthClientDocMaxBytes = 64 << 10
 	// oauthMaxRedirectURIs and oauthMaxRedirectURILen bound what a client may register.

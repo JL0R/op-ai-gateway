@@ -25,8 +25,8 @@ import (
 	"time"
 )
 
-// The OAuth 2.1 authorization flow of the MCP authorization server (spec 18.3
-// to 18.5): the authorization request and consent, the token endpoint with
+// The OAuth 2.1 authorization flow of the MCP authorization server (mcp-gateway.md §17.4
+// to §17.7): the authorization request and consent, the token endpoint with
 // PKCE and refresh rotation, revocation, and the resolution of an access token
 // on /mcp*. A grant inherits live from the API token the user picked at
 // consent (the parent token); its access token is valid only on /mcp*, and only

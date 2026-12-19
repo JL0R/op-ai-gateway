@@ -15,7 +15,7 @@ import (
 )
 
 // The OAuth authorization, token and revocation endpoints of the MCP
-// authorization server (spec 18.3 and 18.4). They are unauthenticated: the
+// authorization server (mcp-gateway.md §17.4 and §17.5). They are unauthenticated: the
 // authorization request hands the browser on to the portal's consent page
 // (which shows the login first when there is no session), and the token
 // endpoint authenticates by the code and its PKCE verifier or by the refresh
