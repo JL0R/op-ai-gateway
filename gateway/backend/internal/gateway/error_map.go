@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"op-ai-gateway/internal/account"
 	"op-ai-gateway/internal/apierror"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/portal"
 )
 
@@ -67,6 +68,14 @@ type errRow struct {
 var sharedErrorMap = []errRow{
 	{err: portal.ErrStorageModuleDisabled, status: http.StatusConflict, code: codeStorageModuleDisabled, msg: msgStorageModuleDisabled},
 	{err: portal.ErrWorkloadModuleDisabled, status: http.StatusConflict, code: codeWorkloadModuleDisabled, msg: msgWorkloadModuleDisabled},
+	{err: portal.ErrMcpModuleDisabled, status: http.StatusConflict, code: codeMcpModuleDisabled, msg: msgMcpModuleDisabled},
+	{err: portal.ErrMcpServerNotFound, status: http.StatusNotFound, code: "mcp.server_not_found", msg: "MCP server not found"},
+	{err: portal.ErrMcpSlugInvalid, status: http.StatusBadRequest, code: "mcp.slug_invalid", msg: "the slug must be 2 to 32 lowercase letters, digits or hyphens"},
+	{err: portal.ErrMcpSlugTaken, status: http.StatusConflict, code: "mcp.slug_taken", msg: "an MCP server with this slug already exists"},
+	{err: portal.ErrMcpSlugImmutable, status: http.StatusBadRequest, code: "mcp.slug_immutable", msg: "the slug of an MCP server cannot be changed"},
+	{err: portal.ErrMcpKindInvalid, status: http.StatusBadRequest, code: "mcp.kind_invalid", msg: "kind must be builtin_web_search or builtin_images and cannot be changed"},
+	{err: mcpconf.ErrDomainInvalid, status: http.StatusBadRequest, code: "mcp.domain_invalid", msg: "a domain must be a bare host with an optional path prefix (no scheme, port, wildcard or credentials)"},
+	{err: mcpconf.ErrSettingsInvalid, status: http.StatusBadRequest, code: "mcp.settings_invalid", msg: "the settings are malformed or a value is out of range"},
 	{err: portal.ErrMirrorModuleDisabled, status: http.StatusConflict, code: codeMirrorModuleDisabled, msg: msgMirrorModuleDisabled},
 	{err: portal.ErrApplicationNotFound, status: http.StatusNotFound, code: portal.CodeApplicationNotFound, msg: msgApplicationNotFound},
 	{err: portal.ErrServerNotFound, status: http.StatusNotFound, code: portal.CodeServerNotFound, msg: msgServerNotFound},

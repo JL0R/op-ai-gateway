@@ -724,6 +724,18 @@ func (_d *APIWithTracing) CreateMapping(ctx context.Context, t1 auth.Token, s1 s
 	return _d.API.CreateMapping(ctx, t1, s1, c2)
 }
 
+func (_d *APIWithTracing) CreateMcpServer(ctx context.Context, t1 auth.Token, m1 McpServerRequest) (m2 McpServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CreateMcpServer(ctx, t1, m1)
+}
+
 func (_d *APIWithTracing) CreateMirrorProfile(ctx context.Context, t1 auth.Token, m1 MirrorProfileRequest) (m2 MirrorProfileDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CreateMirrorProfile")
 	defer span.End()
@@ -990,6 +1002,18 @@ func (_d *APIWithTracing) DeleteMapping(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.DeleteMapping(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DeleteMcpServer(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DeleteMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DeleteMcpServer(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DeleteMessageAudio(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
@@ -1392,6 +1416,18 @@ func (_d *APIWithTracing) GetCoResidency(ctx context.Context, t1 auth.Token, s1 
 	return _d.API.GetCoResidency(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) GetMcpServer(ctx context.Context, t1 auth.Token, s1 string) (m1 McpServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GetMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.GetMcpServer(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) GetModelGroup(ctx context.Context, t1 auth.Token, s1 string) (m1 ModelGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GetModelGroup")
 	defer span.End()
@@ -1644,6 +1680,18 @@ func (_d *APIWithTracing) ListMappings(ctx context.Context, t1 auth.Token, s1 st
 	return _d.API.ListMappings(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ListMcpServers(ctx context.Context, t1 auth.Token) (ma1 []McpServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListMcpServers(ctx, t1)
+}
+
 func (_d *APIWithTracing) ListModelGroups(ctx context.Context, t1 auth.Token) (m1 ModelGroupsResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListModelGroups")
 	defer span.End()
@@ -1842,6 +1890,42 @@ func (_d *APIWithTracing) MappingBenchmarks(ctx context.Context, t1 auth.Token, 
 	return _d.API.MappingBenchmarks(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) McpGrantedServers(ctx context.Context, t1 auth.Token) (ma1 []routing.McpServer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpGrantedServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpGrantedServers(ctx, t1)
+}
+
+func (_d *APIWithTracing) McpModuleEnabled(ctx context.Context) (b1 bool, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpModuleEnabled")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpModuleEnabled(ctx)
+}
+
+func (_d *APIWithTracing) McpServerCalls(ctx context.Context, t1 auth.Token, s1 string, i1 int) (ma1 []McpToolCallDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpServerCalls")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpServerCalls(ctx, t1, s1, i1)
+}
+
 func (_d *APIWithTracing) MeshTLSPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MeshTLSPendingServers")
 	defer span.End()
@@ -1972,6 +2056,18 @@ func (_d *APIWithTracing) ModelsForFlavor(ctx context.Context, t1 auth.Token, s1
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ModelsForFlavor")
 	defer span.End()
 	return _d.API.ModelsForFlavor(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) MyMcpServers(ctx context.Context, t1 auth.Token) (ma1 []McpServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyMcpServers(ctx, t1)
 }
 
 func (_d *APIWithTracing) MyProjects(ctx context.Context, t1 auth.Token) (pa1 []ProjectRefDTO, err error) {
@@ -2642,6 +2738,18 @@ func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {
 	return
 }
 
+func (_d *APIWithTracing) RequireMcpModule(ctx context.Context) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireMcpModule")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequireMcpModule(ctx)
+}
+
 func (_d *APIWithTracing) RequireMirrorModule(ctx context.Context) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequireMirrorModule")
 	defer span.End()
@@ -2748,6 +2856,18 @@ func (_d *APIWithTracing) ResourceGroupContainerCandidates(ctx context.Context, 
 		}
 	}()
 	return _d.API.ResourceGroupContainerCandidates(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ResourceGroupMcpServerCandidates(ctx context.Context, t1 auth.Token, s1 string) (ma1 []McpServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResourceGroupMcpServerCandidates")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ResourceGroupMcpServerCandidates(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) ResourceGroupProvisionCandidates(ctx context.Context, t1 auth.Token, s1 string) (r1 ResourceGroupProvisionCandidatesDTO, err error) {
@@ -3186,6 +3306,28 @@ func (_d *APIWithTracing) SetManagerPermissions(ctx context.Context, t1 auth.Tok
 	return _d.API.SetManagerPermissions(ctx, t1, s1, s2, m1)
 }
 
+func (_d *APIWithTracing) SetMcpChangedHook(f1 func(McpChange)) {
+	_d.API.SetMcpChangedHook(f1)
+	return
+}
+
+func (_d *APIWithTracing) SetMcpProviderBlockedAt(f1 func() time.Time) {
+	_d.API.SetMcpProviderBlockedAt(f1)
+	return
+}
+
+func (_d *APIWithTracing) SetMcpServerResourceGroups(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetMcpServerResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetMcpServerResourceGroups(ctx, t1, s1, sa1)
+}
+
 func (_d *APIWithTracing) SetModelVisibility(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetModelVisibility")
 	defer span.End()
@@ -3232,6 +3374,18 @@ func (_d *APIWithTracing) SetResourceGroupContainers(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.SetResourceGroupContainers(ctx, t1, s1, sa1)
+}
+
+func (_d *APIWithTracing) SetResourceGroupMcpServers(ctx context.Context, t1 auth.Token, s1 string, sa1 []string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetResourceGroupMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetResourceGroupMcpServers(ctx, t1, s1, sa1)
 }
 
 func (_d *APIWithTracing) SetResourceGroupProvisions(ctx context.Context, t1 auth.Token, s1 string, ra1 []routing.ResourceGroupProvision) (err error) {
@@ -3797,6 +3951,18 @@ func (_d *APIWithTracing) UpdateMapping(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.UpdateMapping(ctx, t1, s1, u1)
+}
+
+func (_d *APIWithTracing) UpdateMcpServer(ctx context.Context, t1 auth.Token, s1 string, m1 McpServerRequest) (m2 McpServerDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.UpdateMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.UpdateMcpServer(ctx, t1, s1, m1)
 }
 
 func (_d *APIWithTracing) UpdateMirrorProfile(ctx context.Context, t1 auth.Token, s1 string, m1 MirrorProfileRequest) (m2 MirrorProfileDTO, err error) {

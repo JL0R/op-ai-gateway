@@ -1935,6 +1935,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/servers", s.handlePortalServers)
 	s.mux.HandleFunc("/api/portal/storage/enabled", s.handlePortalStorageModuleEnabled)
 	s.mux.HandleFunc("/api/portal/workload/enabled", s.handlePortalWorkloadModuleEnabled)
+	s.mux.HandleFunc("/api/portal/mcp/enabled", s.handlePortalMcpModuleEnabled)
+	s.mux.HandleFunc("/api/portal/mcp-servers", s.handlePortalMcpServers)
+	s.mux.HandleFunc("/api/portal/mcp-servers/", s.handlePortalMcpServerItem)
+	s.mux.HandleFunc("/api/portal/me/mcp-servers", s.handlePortalMyMcpServers)
 	// Public requests reach the container proxy straight from serveWith,
 	// before ServeMux would clean (301) a path with "//", "." or "..".
 	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)

@@ -126,6 +126,14 @@ func (s *Server) handlePortalResourceGroupItem(w http.ResponseWriter, r *http.Re
 		s.handlePortalResourceGroupContainers(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "container-candidates":
 		s.handlePortalResourceGroupContainerCandidates(w, r, token, id)
+	case len(parts) == 2 && parts[1] == "mcp-servers":
+		if s.requireMcpModule(w, r) {
+			s.handlePortalResourceGroupMcpServers(w, r, token, id)
+		}
+	case len(parts) == 2 && parts[1] == "mcp-server-candidates":
+		if s.requireMcpModule(w, r) {
+			s.handlePortalResourceGroupMcpServerCandidates(w, r, token, id)
+		}
 	case len(parts) == 2 && parts[1] == "vendor-account-candidates":
 		s.handlePortalResourceGroupVendorAccountCandidates(w, r, token, id)
 	default:

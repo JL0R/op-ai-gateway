@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/storeerr"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// mcpSlugPattern is the slug rule: 2 to 32 characters of [a-z0-9-]. There is no
+// underscore, so a prefixed tool name <slug>_<tool> splits at the first "_".
+var mcpSlugPattern = regexp.MustCompile(`^[a-z0-9-]{2,32}$`)
+
+const (
+	mcpNameMaxLen        = 120
+	mcpDescriptionMaxLen = 2000
+	mcpCallsDefaultLimit = 50
+	mcpCallsMaxLimit     = 200
+)
+
+// McpServerDTO is the API shape of an MCP server instance. Settings is the
+// stored document with every secret removed and replaced by <key>_set.
+type McpServerDTO struct {
+	ID                string          `json:"id"`
+	Slug              string          `json:"slug"`
+	Name              string          `json:"name"`
+	Description       string          `json:"description"`
+	Kind              string          `json:"kind"`
+	Enabled           bool            `json:"enabled"`
+	Settings          json.RawMessage `json:"settings"`
+	ResourceGroupIDs  []string        `json:"resource_group_ids"`
+	ProviderBlockedAt *time.Time      `json:"provider_blocked_at,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+}
+
+// McpServerRequest is the create/update body. On update a nil pointer keeps the
+// field, a Kind is only accepted when it equals the current one, and a non-empty
+// Settings replaces the whole document (its secret keys excepted: an absent one
+// keeps its value, "" clears it).
+type McpServerRequest struct {
+	Slug        *string         `json:"slug"`
+	Name        *string         `json:"name"`
+	Description *string         `json:"description"`
+	Kind        string          `json:"kind"`
+	Enabled     *bool           `json:"enabled"`
+	Settings    json.RawMessage `json:"settings"`
+}
+
+// McpServerRefDTO is the short reference of a server (pickers, grants).
+type McpServerRefDTO struct {
+	ID       string `json:"id"`
+	Slug     string `json:"slug"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Approval string `json:"approval"`
+}
+
+// McpToolCallDTO is one call record; it mirrors routing.McpToolCall.
+type McpToolCallDTO struct {
+	ID            string    `json:"id"`
+	At            time.Time `json:"at"`
+	ServerID      string    `json:"server_id"`
+	ServerSlug    string    `json:"server_slug"`
+	Tool          string    `json:"tool"`
+	UserID        string    `json:"user_id"`
+	ServiceID     string    `json:"service_id"`
+	TokenID       string    `json:"token_id"`
+	ProjectID     string    `json:"project_id"`
+	Endpoint      string    `json:"endpoint"`
+	DurationMs    int64     `json:"duration_ms"`
+	Outcome       string    `json:"outcome"`
+	ErrorCode     string    `json:"error_code"`
+	ClientName    string    `json:"client_name"`
+	ClientVersion string    `json:"client_version"`
+	OAuthClientID string    `json:"oauth_client_id"`
+}
+
+// McpChange says which sessions' tool sets may have changed: the sessions using
+// ServerIDs or authenticated by TokenIDs, or every session when All is set.
+type McpChange struct {
+	ServerIDs []string
+	TokenIDs  []string
+	All       bool
+}
+
+// SetMcpChangedHook sets (or replaces) the callback run after a change that
+// alters which servers a session may use. It must be fast and non-blocking.
+func (s *Service) SetMcpChangedHook(fn func(McpChange)) { s.mcpChanged = fn }
+
+// mcpChange runs the hook; nil-safe.
+func (s *Service) mcpChange(c McpChange) {
+	if s.mcpChanged != nil {
+		s.mcpChanged(c)
+	}
+}
+
+// SetMcpProviderBlockedAt injects the reader of the DuckDuckGo block time (the
+// web search provider owns the state); the zero time means not blocked.
+func (s *Service) SetMcpProviderBlockedAt(fn func() time.Time) { s.mcpProviderBlockedAt = fn }
+
+// requireMcpAdmin is the gate of every management call: the module must be on,
+// then the principal needs the admin scope.
+func (s *Service) requireMcpAdmin(ctx context.Context, principal auth.Token) error {
+	if err := s.RequireMcpModule(ctx); err != nil {
+		return err
+	}
+	if !isAdmin(principal) {
+		return ErrPrincipalForbidden
+	}
+	return nil
+}
+
+func (s *Service) sealMcpSecret(plain string) (string, error) {
+	return capture.SealSecret(s.cipher, s.settingsVolatile, plain)
+}
+
+// mcpServerByID loads a server; an unknown id is ErrMcpServerNotFound.
+func (s *Service) mcpServerByID(ctx context.Context, id string) (routing.McpServer, error) {
+	srv, err := s.routes.McpServer(ctx, id)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.McpServer{}, ErrMcpServerNotFound
+	}
+	return srv, err
+}
+
+func (s *Service) mcpServerDTO(ctx context.Context, srv routing.McpServer) (McpServerDTO, error) {
+	rgIDs, err := s.routes.ResourceGroupsByMcpServer(ctx, srv.ID)
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	dto := McpServerDTO{
+		ID: srv.ID, Slug: srv.Slug, Name: srv.Name, Description: srv.Description, Kind: srv.Kind,
+		Enabled: srv.Enabled, Settings: mcpconf.MaskSecrets(srv.Kind, srv.Settings), ResourceGroupIDs: rgIDs,
+		CreatedAt: srv.CreatedAt, UpdatedAt: srv.UpdatedAt,
+	}
+	if srv.Kind == mcpconf.KindWebSearch && s.mcpProviderBlockedAt != nil && providerOf(srv.Settings) == mcpconf.ProviderDuckDuckGo {
+		if at := s.mcpProviderBlockedAt(); !at.IsZero() {
+			dto.ProviderBlockedAt = &at
+		}
+	}
+	return dto, nil
+}
+
+func providerOf(settings json.RawMessage) string {
+	var probe struct {
+		Provider string `json:"provider"`
+	}
+	_ = json.Unmarshal(settings, &probe)
+	return probe.Provider
+}
+
+// ListMcpServers lists every instance, ordered by name then id (admin).
+func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]McpServerDTO, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return nil, err
+	}
+	list, err := s.routes.McpServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sortMcpServers(list)
+	out := make([]McpServerDTO, 0, len(list))
+	for _, srv := range list {
+		dto, err := s.mcpServerDTO(ctx, srv)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+// GetMcpServer returns one instance (admin).
+func (s *Service) GetMcpServer(ctx context.Context, principal auth.Token, id string) (McpServerDTO, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return McpServerDTO{}, err
+	}
+	srv, err := s.mcpServerByID(ctx, id)
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	return s.mcpServerDTO(ctx, srv)
+}
+
+// storedMcpSettings turns the settings of a request into the document to store:
+// secrets merged (kept, cleared or sealed), then validated and normalised, so
+// the stored form is canonical (defaults applied, domains normalised).
+func (s *Service) storedMcpSettings(kind string, current, req json.RawMessage) (json.RawMessage, error) {
+	merged, err := mcpconf.MergeSecrets(kind, current, req, s.sealMcpSecret)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := mcpconf.ParseSettings(kind, merged)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(parsed)
+}
+
+func validateMcpText(name, description string) error {
+	if len(name) > mcpNameMaxLen || len(description) > mcpDescriptionMaxLen {
+		return mcpconf.ErrSettingsInvalid
+	}
+	return nil
+}
+
+// CreateMcpServer creates an instance (admin). Only the built-in kinds can be
+// created here; the slug is validated and immutable afterwards.
+func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req McpServerRequest) (McpServerDTO, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return McpServerDTO{}, err
+	}
+	if !mcpconf.BuiltinKind(req.Kind) {
+		return McpServerDTO{}, ErrMcpKindInvalid
+	}
+	slug := ""
+	if req.Slug != nil {
+		slug = strings.TrimSpace(*req.Slug)
+	}
+	if !mcpSlugPattern.MatchString(slug) {
+		return McpServerDTO{}, ErrMcpSlugInvalid
+	}
+	name, description := slug, ""
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		name = strings.TrimSpace(*req.Name)
+	}
+	if req.Description != nil {
+		description = strings.TrimSpace(*req.Description)
+	}
+	if err := validateMcpText(name, description); err != nil {
+		return McpServerDTO{}, err
+	}
+	settings, err := s.storedMcpSettings(req.Kind, nil, req.Settings)
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	now := s.clock().UTC()
+	srv := routing.McpServer{
+		ID: "mcp_" + compactRandomHex(16), Slug: slug, Name: name, Description: description, Kind: req.Kind,
+		Enabled: req.Enabled == nil || *req.Enabled, Settings: settings, CreatedAt: now, UpdatedAt: now,
+	}
+	created, err := s.routes.CreateMcpServer(ctx, srv)
+	if errors.Is(err, storeerr.ErrConflict) {
+		return McpServerDTO{}, ErrMcpSlugTaken
+	}
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	return s.mcpServerDTO(ctx, created)
+}
+
+// UpdateMcpServer applies a PATCH (admin). The slug and the kind cannot change.
+// Enabling or disabling fires the change hook.
+func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id string, req McpServerRequest) (McpServerDTO, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return McpServerDTO{}, err
+	}
+	cur, err := s.mcpServerByID(ctx, id)
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	if req.Slug != nil && strings.TrimSpace(*req.Slug) != cur.Slug {
+		return McpServerDTO{}, ErrMcpSlugImmutable
+	}
+	if req.Kind != "" && req.Kind != cur.Kind {
+		return McpServerDTO{}, ErrMcpKindInvalid
+	}
+	wasEnabled := cur.Enabled
+	if req.Name != nil {
+		if cur.Name = strings.TrimSpace(*req.Name); cur.Name == "" {
+			cur.Name = cur.Slug
+		}
+	}
+	if req.Description != nil {
+		cur.Description = strings.TrimSpace(*req.Description)
+	}
+	if err := validateMcpText(cur.Name, cur.Description); err != nil {
+		return McpServerDTO{}, err
+	}
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+	if len(strings.TrimSpace(string(req.Settings))) > 0 {
+		if cur.Settings, err = s.storedMcpSettings(cur.Kind, cur.Settings, req.Settings); err != nil {
+			return McpServerDTO{}, err
+		}
+	}
+	cur.UpdatedAt = s.clock().UTC()
+	updated, err := s.routes.UpdateMcpServer(ctx, cur)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return McpServerDTO{}, ErrMcpServerNotFound
+	}
+	if err != nil {
+		return McpServerDTO{}, err
+	}
+	if updated.Enabled != wasEnabled {
+		s.mcpChange(McpChange{ServerIDs: []string{id}})
+	}
+	return s.mcpServerDTO(ctx, updated)
+}
+
+// DeleteMcpServer removes an instance (admin). The store cascade drops its
+// links and image ids; the token selections are dropped first through the token
+// repository (the memory driver has no foreign keys to do it), so a failure
+// leaves the server in place and the call can be retried. The call records keep
+// the slug.
+func (s *Service) DeleteMcpServer(ctx context.Context, principal auth.Token, id string) error {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return err
+	}
+	if _, err := s.mcpServerByID(ctx, id); err != nil {
+		return err
+	}
+	if s.tokens != nil {
+		if err := s.tokens.RemoveMcpServerFromTokens(ctx, id); err != nil {
+			return err
+		}
+	}
+	if err := s.routes.DeleteMcpServer(ctx, id); err != nil {
+		if errors.Is(err, storeerr.ErrNotFound) {
+			return ErrMcpServerNotFound
+		}
+		return err
+	}
+	s.mcpChange(McpChange{ServerIDs: []string{id}})
+	return nil
+}
+
+// McpServerCalls lists the newest calls of one server (admin). limit defaults to
+// 50 and is capped at 200.
+func (s *Service) McpServerCalls(ctx context.Context, principal auth.Token, id string, limit int) ([]McpToolCallDTO, error) {
+	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+		return nil, err
+	}
+	if _, err := s.mcpServerByID(ctx, id); err != nil {
+		return nil, err
+	}
+	switch {
+	case limit <= 0:
+		limit = mcpCallsDefaultLimit
+	case limit > mcpCallsMaxLimit:
+		limit = mcpCallsMaxLimit
+	}
+	calls, err := s.routes.McpToolCallsByServer(ctx, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]McpToolCallDTO, 0, len(calls))
+	for _, c := range calls {
+		out = append(out, McpToolCallDTO(c))
+	}
+	return out, nil
+}

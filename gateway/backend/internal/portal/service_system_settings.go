@@ -1907,6 +1907,7 @@ func (s *Service) persistSystemSettings(ctx context.Context, writes []settingWri
 	defer s.invalidateVendorSharingFlags()
 	defer s.invalidateStorageModuleFlags()
 	defer s.invalidateWorkloadModule()
+	defer s.invalidateMcpModule()
 	now := s.clock()
 	if batch, ok := s.settings.(atomicSystemSettingsStore); ok {
 		values := make(map[string]string, len(writes))

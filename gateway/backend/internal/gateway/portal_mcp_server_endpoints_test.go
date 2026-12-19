@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"testing"
+	"time"
+)
+
+func setMcpSwitch(t *testing.T, settings portal.SystemSettingsStore, on bool) {
+	t.Helper()
+	val := "false"
+	if on {
+		val = "true"
+	}
+	if err := settings.SetSystemSetting(context.Background(), "mcp_enabled", val, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newMcpEndpointEnv(t *testing.T) moduleOffEnv {
+	t.Helper()
+	settings := portal.NewMemorySystemSettings()
+	srv, dir := newAuthTestServerWithDeps(t, nil, func(d *portal.ServiceDeps) {
+		d.SystemSettings = settings
+		d.SettingsVolatile = true
+	})
+	env := moduleOffEnv{rolesEndpointEnv: newRolesEndpointEnvOn(t, srv, dir), settings: settings}
+	setMcpSwitch(t, settings, true)
+	return env
+}
+
+func TestMcpModuleProbe(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		env := newMcpEndpointEnv(t) // a fresh service: the switch read is cached for 5 s
+		setMcpSwitch(t, env.settings, on)
+		var got struct {
+			Enabled bool `json:"enabled"`
+		}
+		doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/mcp/enabled", nil, http.StatusOK, &got)
+		if got.Enabled != on {
+			t.Fatalf("probe enabled = %v, want %v", got.Enabled, on)
+		}
+	}
+	env := newMcpEndpointEnv(t)
+	doGroupReq(t, env.srv, env.stranger, http.MethodPost, "/api/portal/mcp/enabled", nil, http.StatusMethodNotAllowed, nil)
+}
+
+func TestPortalMcpServerRoutes(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	do := func(cookie *http.Cookie, method, path, body string) (int, string, []byte) {
+		rec := doJSON(t, env.srv, cookie, method, path, body)
+		code := ""
+		if rec.Code >= 400 {
+			code = errorCode(t, rec)
+		}
+		return rec.Code, code, rec.Body.Bytes()
+	}
+	const list = "/api/portal/mcp-servers"
+
+	// Status codes per sentinel on create.
+	for body, want := range map[string]struct {
+		status int
+		code   string
+	}{
+		`{"slug":"a","kind":"builtin_images"}`:                                                                    {400, "mcp.slug_invalid"},
+		`{"slug":"has_underscore","kind":"builtin_images"}`:                                                       {400, "mcp.slug_invalid"},
+		`{"slug":"good","kind":"nope"}`:                                                                           {400, "mcp.kind_invalid"},
+		`{"slug":"good","kind":"container"}`:                                                                      {400, "mcp.kind_invalid"},
+		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","max_results":99}}`:            {400, "mcp.settings_invalid"},
+		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","domains":["https://x.com"]}}`: {400, "mcp.domain_invalid"},
+	} {
+		if code, ec, _ := do(env.owner, http.MethodPost, list, body); code != want.status || ec != want.code {
+			t.Fatalf("%s = %d %q, want %d %s", body, code, ec, want.status, want.code)
+		}
+	}
+
+	// A decode error does not echo the body (it may hold a secret).
+	code, ec, raw := do(env.owner, http.MethodPost, list, `{"slug":"good","kind":"builtin_web_search","settings":"sk-leak-me",`)
+	if code != http.StatusBadRequest || strings.Contains(string(raw), "sk-leak-me") || ec == "" {
+		t.Fatalf("bad json = %d %q %s", code, ec, raw)
+	}
+	code, _, raw = do(env.owner, http.MethodPost, list, `{"slug":123}`)
+	if code != http.StatusBadRequest || strings.Contains(string(raw), "123") {
+		t.Fatalf("type error = %d %s, want 400 without echoing the value", code, raw)
+	}
+
+	code, _, raw = do(env.owner, http.MethodPost, list, `{"slug":"web-one","name":"Web","kind":"builtin_web_search","settings":{"provider":"brave","brave_api_key":"sk-top-secret","domains":["Example.com"]}}`)
+	if code != http.StatusCreated || strings.Contains(string(raw), "sk-top-secret") || strings.Contains(string(raw), "enc:") {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	var dto portal.McpServerDTO
+	if err := json.Unmarshal(raw, &dto); err != nil || dto.ID == "" || !strings.Contains(string(dto.Settings), `"brave_api_key_set":true`) {
+		t.Fatalf("dto = %+v %v", dto, err)
+	}
+	if code, ec, _ := do(env.owner, http.MethodPost, list, `{"slug":"web-one","kind":"builtin_images"}`); code != http.StatusConflict || ec != "mcp.slug_taken" {
+		t.Fatalf("dup = %d %q, want 409 mcp.slug_taken", code, ec)
+	}
+
+	item := list + "/" + dto.ID
+	if code, _, raw := do(env.owner, http.MethodGet, list, ""); code != http.StatusOK || !strings.Contains(string(raw), dto.ID) || strings.Contains(string(raw), "sk-top-secret") {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	if code, _, _ := do(env.owner, http.MethodGet, item, ""); code != http.StatusOK {
+		t.Fatalf("get = %d", code)
+	}
+	if code, ec, _ := do(env.owner, http.MethodGet, list+"/mcp_missing", ""); code != http.StatusNotFound || ec != "mcp.server_not_found" {
+		t.Fatalf("unknown id = %d %q", code, ec)
+	}
+	if code, ec, _ := do(env.owner, http.MethodPatch, item, `{"slug":"renamed"}`); code != http.StatusBadRequest || ec != "mcp.slug_immutable" {
+		t.Fatalf("patch slug = %d %q", code, ec)
+	}
+	if code, _, raw := do(env.owner, http.MethodPatch, item, `{"enabled":false}`); code != http.StatusOK || !strings.Contains(string(raw), `"enabled":false`) {
+		t.Fatalf("patch = %d %s", code, raw)
+	}
+	if code, _, _ := do(env.owner, http.MethodPut, item, `{}`); code != http.StatusMethodNotAllowed {
+		t.Fatalf("put on the item = %d, want 405", code)
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, item+"/nope", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown sub-route = %d, want 404", rec.Code)
+	}
+
+	// Admin scope: a plain user is refused on every method.
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, list, ""},
+		{http.MethodPost, list, `{"slug":"zz","kind":"builtin_images"}`},
+		{http.MethodGet, item, ""},
+		{http.MethodPatch, item, `{}`},
+		{http.MethodDelete, item, ""},
+		{http.MethodGet, item + "/calls", ""},
+		{http.MethodPut, item + "/resource-groups", `{"resource_group_ids":[]}`},
+	} {
+		if code, ec, _ := do(env.stranger, c.method, c.path, c.body); code != http.StatusForbidden || ec != portal.CodePrincipalForbidden {
+			t.Fatalf("stranger %s %s = %d %q, want 403", c.method, c.path, code, ec)
+		}
+	}
+
+	// Calls listing (GET /mcp-servers/{id}/calls?limit=).
+	base := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	for i, id := range []string{"call_1", "call_2", "call_3"} {
+		if err := env.srv.Routes.InsertMcpToolCall(context.Background(), routing.McpToolCall{
+			ID: id, At: base.Add(time.Duration(i) * time.Minute), ServerID: dto.ID, ServerSlug: "web-one", Tool: "web_search", Outcome: "ok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls struct {
+		Data []portal.McpToolCallDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, item+"/calls", nil, http.StatusOK, &calls)
+	if len(calls.Data) != 3 || calls.Data[0].ID != "call_3" || calls.Data[0].ServerSlug != "web-one" {
+		t.Fatalf("calls = %+v, want 3 newest first", calls.Data)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, item+"/calls?limit=2", nil, http.StatusOK, &calls)
+	if len(calls.Data) != 2 {
+		t.Fatalf("limit=2 returned %d", len(calls.Data))
+	}
+	for _, bad := range []string{"0", "-1", "abc"} {
+		if code, ec, _ := do(env.owner, http.MethodGet, item+"/calls?limit="+bad, ""); code != http.StatusBadRequest || ec != "mcp.limit_invalid" {
+			t.Fatalf("limit=%s = %d %q", bad, code, ec)
+		}
+	}
+	if code, ec, _ := do(env.owner, http.MethodGet, list+"/mcp_missing/calls", ""); code != http.StatusNotFound || ec != "mcp.server_not_found" {
+		t.Fatalf("calls of an unknown server = %d %q", code, ec)
+	}
+	if code, _, _ := do(env.owner, http.MethodPost, item+"/calls", `{}`); code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST calls = %d, want 405", code)
+	}
+
+	// Resource-group links, server side: an unknown group is a 404.
+	if code, ec, _ := do(env.owner, http.MethodPut, item+"/resource-groups", `{"resource_group_ids":["rgrp_missing"]}`); code != http.StatusNotFound || ec != portal.CodeResourceGroupNotFound {
+		t.Fatalf("link unknown group = %d %q", code, ec)
+	}
+	if code, _, _ := do(env.owner, http.MethodPut, item+"/resource-groups", `{"resource_group_ids":[]}`); code != http.StatusOK {
+		t.Fatalf("empty replace = %d", code)
+	}
+	// Group side and candidates: the group does not exist for this owner.
+	if code, ec, _ := do(env.owner, http.MethodGet, "/api/portal/resource-groups/rgrp_missing/mcp-server-candidates", ""); code != http.StatusNotFound || ec != portal.CodeResourceGroupNotFound {
+		t.Fatalf("candidates of an unknown group = %d %q", code, ec)
+	}
+	if code, ec, _ := do(env.owner, http.MethodPut, "/api/portal/resource-groups/rgrp_missing/mcp-servers", `{"mcp_server_ids":[]}`); code != http.StatusNotFound || ec != portal.CodeResourceGroupNotFound {
+		t.Fatalf("group-side link of an unknown group = %d %q", code, ec)
+	}
+
+	// My granted servers: none provisioned yet.
+	var mine struct {
+		Data []portal.McpServerRefDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.stranger, http.MethodGet, "/api/portal/me/mcp-servers", nil, http.StatusOK, &mine)
+	if mine.Data == nil || len(mine.Data) != 0 {
+		t.Fatalf("my servers = %#v, want an empty list", mine.Data)
+	}
+
+	if code, _, _ := do(env.owner, http.MethodDelete, item, ""); code != http.StatusNoContent {
+		t.Fatalf("delete = %d", code)
+	}
+	if code, ec, _ := do(env.owner, http.MethodDelete, item, ""); code != http.StatusNotFound || ec != "mcp.server_not_found" {
+		t.Fatalf("second delete = %d %q", code, ec)
+	}
+
+	// Module off: every route answers 409 before any lookup.
+	setMcpSwitch(t, env.settings, false)
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, list},
+		{http.MethodPost, list},
+		{http.MethodGet, item},
+		{http.MethodGet, item + "/calls"},
+		{http.MethodGet, "/api/portal/me/mcp-servers"},
+		{http.MethodGet, "/api/portal/resource-groups/rgrp_x/mcp-server-candidates"},
+		{http.MethodPut, "/api/portal/resource-groups/rgrp_x/mcp-servers"},
+	} {
+		if code, ec, _ := do(env.owner, c.method, c.path, `{}`); code != http.StatusConflict || ec != "mcp.module_disabled" {
+			t.Fatalf("module off %s %s = %d %q, want 409 mcp.module_disabled", c.method, c.path, code, ec)
+		}
+	}
+}

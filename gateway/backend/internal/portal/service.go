@@ -226,6 +226,17 @@ var (
 	// service_workload_module.go.
 	ErrWorkloadModuleDisabled = errors.New("workload.module_disabled")
 
+	// MCP gateway (service_mcp_*.go). ErrMcpModuleDisabled is the 409 guard while
+	// the system setting mcp_enabled (off by default) is off; ErrMcpServerNotFound
+	// is the 404 for an unknown server id; the slug and kind sentinels are the
+	// create/update validation (400, the slug being taken is a 409).
+	ErrMcpModuleDisabled = errors.New("mcp.module_disabled")
+	ErrMcpServerNotFound = errors.New("mcp.server_not_found")
+	ErrMcpSlugInvalid    = errors.New("mcp.slug_invalid")
+	ErrMcpSlugTaken      = errors.New("mcp.slug_taken")
+	ErrMcpSlugImmutable  = errors.New("mcp.slug_immutable")
+	ErrMcpKindInvalid    = errors.New("mcp.kind_invalid")
+
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
 	// id and for a definition the caller does not manage (no existence leak).
@@ -1143,6 +1154,14 @@ type Service struct {
 	// workloadModule is the 5 s, invalidatable cache of the workload module switch
 	// (see service_workload_module.go). Zero value ready.
 	workloadModule ttlcache.Cache[workloadModuleResult]
+	// mcpModule is the 5 s, invalidatable cache of the MCP module switch (see
+	// service_mcp_module.go). Zero value ready.
+	mcpModule ttlcache.Cache[mcpModuleResult]
+	// mcpChanged is the hook run after a change that alters which servers a
+	// session may use (service_mcp_servers.go); mcpProviderBlockedAt reports when
+	// the DuckDuckGo provider was last blocked. Both are set after construction.
+	mcpChanged           func(McpChange)
+	mcpProviderBlockedAt func() time.Time
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).
