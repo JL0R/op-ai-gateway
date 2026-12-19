@@ -615,6 +615,15 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
   because the vendor is the native class. This was already broken before (a schema-less function). Native
   passthrough is the working path for that target: it forwards the server tool to the vendor unchanged and the vendor
   searches ([§13](#13-hosted-web-search-native-passthrough-rounds) applies only to targets that are not the vendor).
+- **Known limitation: switching a session to a vendor after a hosted search.** The history then holds
+  gateway-minted search items: Messages `server_tool_use` blocks (`srvtoolu_<request>_<n>`) with
+  `web_search_tool_result` blocks whose `encrypted_content` the gateway sealed, and Responses `web_search_call` items
+  with gateway ids. The provider-switch sanitizing leaves them unchanged for the vendor classes. Anthropic documents
+  that it decrypts `encrypted_content` on replay and refuses a missing or modified value with a 400, so a
+  gateway-sealed value is expected to be refused on every later turn of that session; how OpenAI treats a foreign
+  `web_search_call` item is not known. Neither was verified against the vendor. Converting gateway-minted items to
+  text for vendor targets would remove the risk; until then, a session that used hosted search should be continued
+  on a non-vendor target or started afresh.
 
 ## 13. Hosted web search: native passthrough rounds
 
