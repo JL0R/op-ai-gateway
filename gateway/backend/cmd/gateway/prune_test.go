@@ -472,6 +472,28 @@ func TestMcpPruneErrorsAreLoggedAndSwallowed(t *testing.T) {
 	}
 }
 
+func TestStartMcpPruneLoopsRunsTheOAuthSweeps(t *testing.T) {
+	if oauthTokenPruneInterval != time.Hour || oauthClientPruneInterval != 24*time.Hour {
+		t.Fatalf("intervals = %v, %v", oauthTokenPruneInterval, oauthClientPruneInterval)
+	}
+	p := &fakeMcpPruner{}
+	cancel := startMcpPruneLoops(p)
+	defer cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.Lock()
+		done := len(p.oauthNows) > 0 && len(p.clientCuts) > 0
+		p.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the immediate OAuth sweeps did not run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestStartMcpPruneLoopsStops(t *testing.T) {
 	if mcpCallPruneInterval != 24*time.Hour || mcpImagePruneInterval != time.Hour {
 		t.Fatalf("intervals = %v, %v", mcpCallPruneInterval, mcpImagePruneInterval)

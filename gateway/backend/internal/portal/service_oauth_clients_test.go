@@ -14,6 +14,7 @@ import (
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,11 +90,11 @@ func TestDCR(t *testing.T) {
 	if dto.TokenEndpointAuthMethod != "none" || dto.ClientName != "My Client" || dto.ClientID == "" || dto.ClientIDIssuedAt == 0 {
 		t.Fatalf("dto = %+v", dto)
 	}
-	got, err := s.ResolveOAuthClient(ctx, dto.ClientID)
+	got, err := s.ResolveOAuthClient(ctx, dto.ClientID, "203.0.113.1")
 	if err != nil || got.Kind != routing.OAuthClientDCR || got.RedirectURIs[0] != "http://127.0.0.1:8080/cb" {
 		t.Fatalf("resolve = %+v, %v", got, err)
 	}
-	if _, err := s.ResolveOAuthClient(ctx, "oc_unknown"); !errors.Is(err, ErrOAuthInvalidClient) {
+	if _, err := s.ResolveOAuthClient(ctx, "oc_unknown", "203.0.113.1"); !errors.Is(err, ErrOAuthInvalidClient) {
 		t.Fatalf("unknown client = %v", err)
 	}
 
@@ -206,7 +207,7 @@ func TestCIMD(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	e.s.clock = func() time.Time { return now }
 
-	c, err := e.s.ResolveOAuthClient(ctx, e.clients)
+	c, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,15 +220,19 @@ func TestCIMD(t *testing.T) {
 	}
 	// Cached for one hour: no second fetch.
 	now = now.Add(59 * time.Minute)
-	if _, err := e.s.ResolveOAuthClient(ctx, e.clients); err != nil || e.hits.Load() != 1 {
+	if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); err != nil || e.hits.Load() != 1 {
 		t.Fatalf("second resolve = %v, hits %d; want cached", err, e.hits.Load())
+	}
+	// Nothing was written to the store for an unconsented document.
+	if _, err := e.s.routes.OAuthClient(ctx, e.clients); err == nil {
+		t.Fatal("a fetched document was persisted without a consent")
 	}
 	// After the hour it is fetched again and a changed name is taken.
 	e.body.Store(func(id string) string {
 		return fmt.Sprintf(`{"client_id":%q,"client_name":"Renamed","redirect_uris":["https://app.example/cb"]}`, id)
 	})
 	now = now.Add(2 * time.Minute)
-	c, err = e.s.ResolveOAuthClient(ctx, e.clients)
+	c, err = e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2")
 	if err != nil || e.hits.Load() != 2 || c.ClientName != "Renamed" || c.RedirectURIs[0] != "https://app.example/cb" {
 		t.Fatalf("refetch = %+v, %v, hits %d", c, err, e.hits.Load())
 	}
@@ -240,14 +245,14 @@ func TestCIMDRefusals(t *testing.T) {
 		e.body.Store(func(string) string {
 			return `{"client_id":"https://evil.example/x","client_name":"X","redirect_uris":["https://a.example/cb"]}`
 		})
-		if _, err := e.s.ResolveOAuthClient(ctx, e.clients); !errors.Is(err, ErrOAuthInvalidClient) {
+		if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); !errors.Is(err, ErrOAuthInvalidClient) {
 			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("no redirect_uris", func(t *testing.T) {
 		e := newCIMDEnv(t)
 		e.body.Store(func(id string) string { return fmt.Sprintf(`{"client_id":%q,"client_name":"X"}`, id) })
-		if _, err := e.s.ResolveOAuthClient(ctx, e.clients); !errors.Is(err, ErrOAuthInvalidClient) {
+		if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); !errors.Is(err, ErrOAuthInvalidClient) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -256,14 +261,14 @@ func TestCIMDRefusals(t *testing.T) {
 		e.body.Store(func(id string) string {
 			return fmt.Sprintf(`{"client_id":%q,"redirect_uris":["http://example.com/cb"]}`, id)
 		})
-		if _, err := e.s.ResolveOAuthClient(ctx, e.clients); !errors.Is(err, ErrOAuthInvalidClient) {
+		if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); !errors.Is(err, ErrOAuthInvalidClient) {
 			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("not a 200", func(t *testing.T) {
 		e := newCIMDEnv(t)
 		e.status.Store(http.StatusNotFound)
-		if _, err := e.s.ResolveOAuthClient(ctx, e.clients); !errors.Is(err, ErrOAuthInvalidClient) {
+		if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); !errors.Is(err, ErrOAuthInvalidClient) {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -272,7 +277,7 @@ func TestCIMDRefusals(t *testing.T) {
 		e.body.Store(func(id string) string {
 			return fmt.Sprintf(`{"client_id":%q,"client_name":%q,"redirect_uris":["https://a.example/cb"]}`, id, strings.Repeat("x", 70<<10))
 		})
-		_, err := e.s.ResolveOAuthClient(ctx, e.clients)
+		_, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2")
 		if !errors.Is(err, safefetch.ErrTooLarge) || !errors.Is(err, ErrOAuthInvalidClient) {
 			t.Fatalf("err = %v, want ErrTooLarge and ErrOAuthInvalidClient", err)
 		}
@@ -283,7 +288,7 @@ func TestCIMDRefusals(t *testing.T) {
 	t.Run("private address", func(t *testing.T) {
 		e := newCIMDEnv(t)
 		hits := e.hits.Load()
-		_, err := e.s.ResolveOAuthClient(ctx, "https://10.0.0.5/client.json")
+		_, err := e.s.ResolveOAuthClient(ctx, "https://10.0.0.5/client.json", "203.0.113.2")
 		if !errors.Is(err, ErrOAuthInvalidClient) || !errors.Is(err, safefetch.ErrAddressNotPublic) || e.hits.Load() != hits {
 			t.Fatalf("err = %v", err)
 		}
@@ -291,16 +296,151 @@ func TestCIMDRefusals(t *testing.T) {
 	t.Run("loopback without the test seam", func(t *testing.T) {
 		e := newCIMDEnv(t)
 		e.s.SetOAuthFetchOptions(nil)
-		if _, err := e.s.ResolveOAuthClient(ctx, e.clients); !errors.Is(err, safefetch.ErrAddressNotPublic) || e.hits.Load() != 0 {
+		if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); !errors.Is(err, safefetch.ErrAddressNotPublic) || e.hits.Load() != 0 {
 			t.Fatalf("err = %v, hits %d", err, e.hits.Load())
 		}
 	})
 	t.Run("not an https document URL", func(t *testing.T) {
 		e := newCIMDEnv(t)
 		for _, id := range []string{"http://app.example/client.json", "https://app.example/", "https://app.example", "https://u:p@app.example/c.json", "app"} {
-			if _, err := e.s.ResolveOAuthClient(ctx, id); !errors.Is(err, ErrOAuthInvalidClient) {
+			if _, err := e.s.ResolveOAuthClient(ctx, id, "203.0.113.2"); !errors.Is(err, ErrOAuthInvalidClient) {
 				t.Errorf("%q: err = %v", id, err)
 			}
 		}
 	})
+}
+
+func TestCIMDPersistAndRefresh(t *testing.T) {
+	ctx := context.Background()
+	e := newCIMDEnv(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	e.s.clock = func() time.Time { return now }
+	c, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.PersistOAuthClient(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := e.s.routes.OAuthClient(ctx, e.clients)
+	if err != nil || stored.Kind != routing.OAuthClientCIMD || stored.ClientName != "Doc Client" || !stored.LastUsedAt.Equal(now) {
+		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+	// A persisted client is served from its row for an hour, then refreshed in place.
+	now = now.Add(30 * time.Minute)
+	if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); err != nil || e.hits.Load() != 1 {
+		t.Fatalf("within the hour: %v, hits %d", err, e.hits.Load())
+	}
+	e.body.Store(func(id string) string {
+		return fmt.Sprintf(`{"client_id":%q,"client_name":"Renamed","redirect_uris":["https://app.example/cb"]}`, id)
+	})
+	now = now.Add(45 * time.Minute)
+	got, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2")
+	if err != nil || e.hits.Load() != 2 || got.ClientName != "Renamed" || got.ID != stored.ID {
+		t.Fatalf("refresh = %+v, %v, hits %d", got, err, e.hits.Load())
+	}
+	if again, _ := e.s.routes.OAuthClient(ctx, e.clients); again.ClientName != "Renamed" {
+		t.Fatalf("the refreshed row = %+v", again)
+	}
+}
+
+func TestCIMDSingleFlightAndFetchLimit(t *testing.T) {
+	ctx := context.Background()
+	e := newCIMDEnv(t)
+	release := make(chan struct{})
+	e.body.Store(func(id string) string {
+		<-release
+		return fmt.Sprintf(`{"client_id":%q,"client_name":"Slow","redirect_uris":["https://a.example/cb"]}`, id)
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := e.s.ResolveOAuthClient(ctx, e.clients, "203.0.113.2"); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	for e.hits.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if e.hits.Load() != 1 {
+		t.Fatalf("5 concurrent resolves fetched %d times, want 1", e.hits.Load())
+	}
+
+	// 30 real fetches per IP per hour; cache hits do not count.
+	e.body.Store(func(id string) string {
+		return fmt.Sprintf(`{"client_id":%q,"redirect_uris":["https://a.example/cb"]}`, id)
+	})
+	for i := 1; i < 30; i++ { // one fetch is already counted
+		if _, err := e.s.ResolveOAuthClient(ctx, fmt.Sprintf("%s/c%d.json", e.srv.URL, i), "198.51.100.9"); err != nil {
+			t.Fatalf("fetch %d: %v", i, err)
+		}
+	}
+	if _, err := e.s.ResolveOAuthClient(ctx, e.srv.URL+"/c1.json", "198.51.100.9"); err != nil {
+		t.Fatalf("a cached document counted against the limit: %v", err)
+	}
+	if _, err := e.s.ResolveOAuthClient(ctx, e.srv.URL+"/c30.json", "198.51.100.9"); err != nil {
+		t.Fatalf("30th fetch: %v", err)
+	}
+	if _, err := e.s.ResolveOAuthClient(ctx, e.srv.URL+"/c31.json", "198.51.100.9"); !errors.Is(err, ErrOAuthRateLimited) {
+		t.Fatalf("31st fetch = %v, want ErrOAuthRateLimited", err)
+	}
+	if _, err := e.s.ResolveOAuthClient(ctx, e.srv.URL+"/c31.json", "198.51.100.10"); err != nil {
+		t.Fatalf("another IP: %v", err)
+	}
+}
+
+func TestCIMDStricterChecks(t *testing.T) {
+	ctx := context.Background()
+	e := newCIMDEnv(t)
+	for _, id := range []string{e.srv.URL + "/a/../b.json", e.srv.URL + "/./b.json", e.srv.URL + "/b.json?x=1", e.srv.URL + "/b.json?"} {
+		hits := e.hits.Load()
+		if _, err := e.s.ResolveOAuthClient(ctx, id, "203.0.113.3"); !errors.Is(err, ErrOAuthInvalidClient) || e.hits.Load() != hits {
+			t.Errorf("%q: err = %v", id, err)
+		}
+	}
+	e2 := newCIMDEnv(t)
+	e2.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `{"client_id":"https://%s%s","redirect_uris":["https://a.example/cb"]}`, r.Host, r.URL.Path)
+	})
+	if _, err := e2.s.ResolveOAuthClient(ctx, e2.clients, "203.0.113.3"); !errors.Is(err, ErrOAuthInvalidClient) {
+		t.Fatalf("text/html document = %v", err)
+	}
+}
+
+func TestOAuthRateKeyAndBounds(t *testing.T) {
+	for in, want := range map[string]string{
+		"203.0.113.9":                "203.0.113.9",
+		"::ffff:203.0.113.9":         "203.0.113.9",
+		"2001:db8:1:2:aaaa:bbbb:1:2": "2001:db8:1:2::/64",
+		"2001:db8:1:2:cccc::9":       "2001:db8:1:2::/64",
+		"not-an-ip":                  "not-an-ip",
+	} {
+		if got := oauthRateKey(in); got != want {
+			t.Errorf("oauthRateKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+	s := newOAuthService(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 20; i++ {
+		if !s.allowOAuthRate("register", fmt.Sprintf("2001:db8:1:2:%x::1", i+1), 20, now) {
+			t.Fatalf("attempt %d refused", i)
+		}
+	}
+	if s.allowOAuthRate("register", "2001:db8:1:2:ffff::1", 20, now) {
+		t.Fatal("a 21st attempt from one /64 was allowed")
+	}
+	// The table stays bounded.
+	for i := 0; i < oauthRegisterIPCap+50; i++ {
+		s.allowOAuthRate("register", fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255), 20, now)
+	}
+	if n := len(s.oauthRegs); n > oauthRegisterIPCap {
+		t.Fatalf("rate table has %d entries, cap %d", n, oauthRegisterIPCap)
+	}
 }

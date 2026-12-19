@@ -2421,6 +2421,18 @@ func (_d *APIWithTracing) OpenMcpBlob(i1 int, ba1 []byte) (ba2 []byte, err error
 	return _d.API.OpenMcpBlob(i1, ba1)
 }
 
+func (_d *APIWithTracing) PersistOAuthClient(ctx context.Context, o1 routing.OAuthClient) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PersistOAuthClient")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PersistOAuthClient(ctx, o1)
+}
+
 func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PollVendorAccountDeviceConnect")
 	defer span.End()
@@ -3050,7 +3062,7 @@ func (_d *APIWithTracing) ResolveInviteAdminGroup(ctx context.Context, t1 auth.T
 	return _d.API.ResolveInviteAdminGroup(ctx, t1, s1)
 }
 
-func (_d *APIWithTracing) ResolveOAuthClient(ctx context.Context, s1 string) (o1 routing.OAuthClient, err error) {
+func (_d *APIWithTracing) ResolveOAuthClient(ctx context.Context, s1 string, s2 string) (o1 routing.OAuthClient, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ResolveOAuthClient")
 	defer span.End()
 	defer func() {
@@ -3059,7 +3071,7 @@ func (_d *APIWithTracing) ResolveOAuthClient(ctx context.Context, s1 string) (o1
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.ResolveOAuthClient(ctx, s1)
+	return _d.API.ResolveOAuthClient(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) ResourceGroupAdminGroupCandidates(ctx context.Context, t1 auth.Token) (aa1 []AdminGroupCandidateDTO, err error) {

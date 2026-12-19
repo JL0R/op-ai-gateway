@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
@@ -41,6 +43,11 @@ const (
 	oauthMaxRedirectURIs   = 20
 	oauthMaxRedirectURILen = 2048
 	oauthClientNameMax     = 120
+	// oauthFetchPerHour is the client metadata document fetches one IP may cause
+	// per hour (cache hits do not count); oauthDocCacheMax bounds the in-memory
+	// cache of fetched documents.
+	oauthFetchPerHour      = 30
+	oauthDocCacheMax       = 256
 	oauthDefaultClientName = "MCP client"
 )
 
@@ -157,33 +164,62 @@ func (s *Service) OAuthAuthorizationServer(context.Context) (OAuthServerMetadata
 	}, nil
 }
 
-// allowOAuthRegistration counts one registration attempt of ip and reports
-// whether it is within the per-hour rate.
-func (s *Service) allowOAuthRegistration(ip string, now time.Time) bool {
+// oauthRateKey is the bucket of a client address: an IPv4 address (4-in-6
+// unmapped) as is, an IPv6 address by its /64, since one subscriber holds a
+// whole /64. An unparsable value is its own bucket.
+func oauthRateKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return addr.String()
+}
+
+// allowOAuthRate counts one attempt of bucket (registration or document fetch)
+// by ip and reports whether it is within limit per hour. The table is bounded:
+// expired entries are swept at most once a minute, and a new key at the cap
+// evicts an arbitrary one instead of growing the table.
+func (s *Service) allowOAuthRate(bucket, ip string, limit int, now time.Time) bool {
+	key := bucket + "|" + oauthRateKey(ip)
 	s.oauthRegMu.Lock()
 	defer s.oauthRegMu.Unlock()
 	if s.oauthRegs == nil {
 		s.oauthRegs = map[string][]time.Time{}
 	}
 	cutoff := now.Add(-oauthRegisterWindow)
-	if _, known := s.oauthRegs[ip]; !known && len(s.oauthRegs) >= oauthRegisterIPCap {
-		for k, stamps := range s.oauthRegs {
-			if len(stamps) == 0 || !stamps[len(stamps)-1].After(cutoff) {
-				delete(s.oauthRegs, k)
+	if _, known := s.oauthRegs[key]; !known && len(s.oauthRegs) >= oauthRegisterIPCap {
+		if now.Sub(s.oauthRegSwept) >= time.Minute {
+			s.oauthRegSwept = now
+			for k, stamps := range s.oauthRegs {
+				if len(stamps) == 0 || !stamps[len(stamps)-1].After(cutoff) {
+					delete(s.oauthRegs, k)
+				}
 			}
 		}
+		for k := range s.oauthRegs {
+			if len(s.oauthRegs) < oauthRegisterIPCap {
+				break
+			}
+			delete(s.oauthRegs, k)
+		}
 	}
-	kept := s.oauthRegs[ip][:0]
-	for _, at := range s.oauthRegs[ip] {
+	kept := s.oauthRegs[key][:0]
+	for _, at := range s.oauthRegs[key] {
 		if at.After(cutoff) {
 			kept = append(kept, at)
 		}
 	}
-	if len(kept) >= oauthRegisterPerHour {
-		s.oauthRegs[ip] = kept
+	if len(kept) >= limit {
+		s.oauthRegs[key] = kept
 		return false
 	}
-	s.oauthRegs[ip] = append(kept, now)
+	s.oauthRegs[key] = append(kept, now)
 	return true
 }
 
@@ -196,7 +232,7 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 		return OAuthClientDTO{}, err
 	}
 	now := s.clock()
-	if !s.allowOAuthRegistration(ip, now) {
+	if !s.allowOAuthRate("register", ip, oauthRegisterPerHour, now) {
 		return OAuthClientDTO{}, ErrOAuthRateLimited
 	}
 	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > oauthMaxRedirectURIs {
@@ -279,47 +315,144 @@ func cleanOAuthClientName(raw string) string {
 }
 
 // ResolveOAuthClient returns the client for a client_id. An https client_id is a
-// client ID metadata document: fetched through safefetch and reused for an hour.
-// Any other client_id must be a registered client. An unknown client, a document
-// that cannot be fetched or fails validation is ErrOAuthInvalidClient (an
-// oversize document also matches safefetch.ErrTooLarge).
-func (s *Service) ResolveOAuthClient(ctx context.Context, clientID string) (routing.OAuthClient, error) {
-	cached, err := s.routes.OAuthClient(ctx, clientID)
+// client ID metadata document: reused for an hour (from the client's stored row
+// when it was persisted, else from a bounded in-memory cache) and otherwise
+// fetched through safefetch, one fetch per URL at a time and at most 30 per ip
+// per hour (ErrOAuthRateLimited). A fetched document is NOT written to the
+// store: the caller persists the client with PersistOAuthClient when it issues
+// a code for it, so an unconsented URL costs no row. Any other client_id must be
+// a registered client. An unknown client, a document that cannot be fetched or
+// fails validation is ErrOAuthInvalidClient (an oversize document also matches
+// safefetch.ErrTooLarge).
+func (s *Service) ResolveOAuthClient(ctx context.Context, clientID, ip string) (routing.OAuthClient, error) {
+	stored, err := s.routes.OAuthClient(ctx, clientID)
 	if err != nil && !errors.Is(err, storeerr.ErrNotFound) {
 		return routing.OAuthClient{}, err
 	}
 	known := err == nil
 	now := s.clock()
 	if !strings.HasPrefix(clientID, "https://") {
-		if !known || cached.Kind != routing.OAuthClientDCR {
+		if !known || stored.Kind != routing.OAuthClientDCR {
 			return routing.OAuthClient{}, ErrOAuthInvalidClient
 		}
-		return cached, nil
+		return stored, nil
 	}
-	if known && cached.Kind == routing.OAuthClientCIMD && now.Sub(cached.FetchedAt) < oauthClientDocTTL {
-		return cached, nil
+	if known && stored.Kind == routing.OAuthClientCIMD && now.Sub(stored.FetchedAt) < oauthClientDocTTL {
+		return stored, nil
 	}
-	doc, err := s.fetchOAuthClientDocument(ctx, clientID)
+	c, err := s.fetchOAuthClientOnce(ctx, clientID, ip)
 	if err != nil {
 		return routing.OAuthClient{}, err
 	}
-	c := routing.OAuthClient{
-		ID:           "oac_" + compactRandomHex(16),
-		ClientID:     clientID,
-		Kind:         routing.OAuthClientCIMD,
-		ClientName:   doc.name,
-		RedirectURIs: doc.redirectURIs,
-		CreatedAt:    now,
-		LastUsedAt:   now,
-		FetchedAt:    now,
-	}
-	if known {
-		c.ID, c.CreatedAt, c.LastUsedAt = cached.ID, cached.CreatedAt, cached.LastUsedAt
-	}
-	if err := s.routes.UpsertOAuthClient(ctx, c); err != nil {
-		return routing.OAuthClient{}, err
+	if known && stored.Kind == routing.OAuthClientCIMD {
+		// A persisted client (it has had a consent) is refreshed in place.
+		c.ID, c.CreatedAt, c.LastUsedAt = stored.ID, stored.CreatedAt, stored.LastUsedAt
+		if err := s.routes.UpsertOAuthClient(ctx, c); err != nil {
+			return routing.OAuthClient{}, err
+		}
 	}
 	return c, nil
+}
+
+// PersistOAuthClient stores the client (a resolved CIMD client, or a DCR one)
+// and marks it used now. The authorization endpoint calls it when it issues a
+// code for the client, so only clients somebody consented to are kept.
+func (s *Service) PersistOAuthClient(ctx context.Context, c routing.OAuthClient) error {
+	now := s.clock()
+	c.LastUsedAt = now
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = now
+	}
+	if c.FetchedAt.IsZero() {
+		c.FetchedAt = now
+	}
+	if c.ID == "" {
+		c.ID = "oac_" + compactRandomHex(16)
+	}
+	return s.routes.UpsertOAuthClient(ctx, c)
+}
+
+type oauthDocEntry struct {
+	client routing.OAuthClient
+	at     time.Time
+}
+
+type oauthFlight struct {
+	done   chan struct{}
+	client routing.OAuthClient
+	err    error
+}
+
+// fetchOAuthClientOnce serves a document from the in-memory cache or fetches it,
+// with one fetch per URL in flight and the per-IP fetch limit on real fetches.
+func (s *Service) fetchOAuthClientOnce(ctx context.Context, clientID, ip string) (routing.OAuthClient, error) {
+	now := s.clock()
+	s.oauthDocMu.Lock()
+	if e, ok := s.oauthDocs[clientID]; ok && now.Sub(e.at) < oauthClientDocTTL {
+		s.oauthDocMu.Unlock()
+		return e.client, nil
+	}
+	if f, ok := s.oauthFlights[clientID]; ok {
+		s.oauthDocMu.Unlock()
+		select {
+		case <-f.done:
+			return f.client, f.err
+		case <-ctx.Done():
+			return routing.OAuthClient{}, ctx.Err()
+		}
+	}
+	if !s.allowOAuthRate("fetch", ip, oauthFetchPerHour, now) {
+		s.oauthDocMu.Unlock()
+		return routing.OAuthClient{}, ErrOAuthRateLimited
+	}
+	f := &oauthFlight{done: make(chan struct{})}
+	if s.oauthFlights == nil {
+		s.oauthFlights = map[string]*oauthFlight{}
+	}
+	s.oauthFlights[clientID] = f
+	s.oauthDocMu.Unlock()
+
+	// The fetch outlives a cancelled caller: other callers may be waiting on it,
+	// and it is bounded by its own timeout.
+	doc, err := s.fetchOAuthClientDocument(context.WithoutCancel(ctx), clientID)
+	if err == nil {
+		f.client = routing.OAuthClient{
+			ID:           "oac_" + compactRandomHex(16),
+			ClientID:     clientID,
+			Kind:         routing.OAuthClientCIMD,
+			ClientName:   doc.name,
+			RedirectURIs: doc.redirectURIs,
+			CreatedAt:    now,
+			LastUsedAt:   now,
+			FetchedAt:    now,
+		}
+	}
+	f.err = err
+
+	s.oauthDocMu.Lock()
+	delete(s.oauthFlights, clientID)
+	if err == nil {
+		if s.oauthDocs == nil {
+			s.oauthDocs = map[string]oauthDocEntry{}
+		}
+		if _, present := s.oauthDocs[clientID]; !present && len(s.oauthDocs) >= oauthDocCacheMax {
+			for k, e := range s.oauthDocs {
+				if now.Sub(e.at) >= oauthClientDocTTL {
+					delete(s.oauthDocs, k)
+				}
+			}
+			for k := range s.oauthDocs {
+				if len(s.oauthDocs) < oauthDocCacheMax {
+					break
+				}
+				delete(s.oauthDocs, k)
+			}
+		}
+		s.oauthDocs[clientID] = oauthDocEntry{client: f.client, at: now}
+	}
+	s.oauthDocMu.Unlock()
+	close(f.done)
+	return f.client, f.err
 }
 
 type oauthClientDocument struct {
@@ -337,7 +470,8 @@ func invalidOAuthClient(reason string, cause error) error {
 // fetchOAuthClientDocument reads and validates the metadata document at rawURL.
 func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (oauthClientDocument, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" ||
+		strings.Contains(rawURL, "#") || strings.Contains(rawURL, "?") || hasDotSegment(u.Path) ||
 		u.Path == "" || u.Path == "/" || len(rawURL) > oauthMaxRedirectURILen {
 		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
 	}
@@ -357,6 +491,9 @@ func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return oauthClientDocument{}, invalidOAuthClient(fmt.Sprintf("the client metadata document answered %d", resp.StatusCode), nil)
+	}
+	if mt, _, merr := mime.ParseMediaType(resp.Header.Get("Content-Type")); merr != nil || mt != "application/json" {
+		return oauthClientDocument{}, invalidOAuthClient("the client metadata document is not application/json", nil)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -391,6 +528,16 @@ func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (
 		name = u.Hostname()
 	}
 	return oauthClientDocument{name: name, redirectURIs: doc.RedirectURIs}, nil
+}
+
+// hasDotSegment reports a "." or ".." path segment.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 var oauthLoopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}

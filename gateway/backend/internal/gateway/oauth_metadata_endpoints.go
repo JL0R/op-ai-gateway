@@ -29,29 +29,54 @@ const (
 	messageOAuthInvalidRegisterReq = "the registration request is not valid JSON client metadata"
 )
 
-// clientIP is the address a request came from for rate limiting. Behind the
-// edge proxy (loopback or private peer) it is the last X-Forwarded-For entry,
-// the one the proxy itself appended (nginx $proxy_add_x_forwarded_for); earlier
-// entries are client-controlled and are never read. A public peer is the client.
-func clientIP(r *http.Request) string {
+// defaultTrustedProxyHops is OP_AI_GATEWAY_TRUSTED_PROXY_HOPS' default: the
+// bundled nginx only.
+const defaultTrustedProxyHops = 1
+
+// clientIP is the address a request came from, for rate limiting. A peer that
+// is not loopback, private or link-local is the client itself (the header is
+// then only a claim). Behind the bundled nginx (a private peer) the client is the
+// X-Forwarded-For entry hops positions from the right: every trusted proxy
+// appended the address it saw, so the entries to the right of that one are the
+// trusted hops and the ones to its left are client-controlled. With fewer
+// entries than hops it is the leftmost entry; an unparsable entry or no header
+// falls back to the peer. hops is 1 for the bundled nginx alone and 2 when the
+// Certificates-page edge proxy sits in front of it.
+func clientIP(r *http.Request, hops int) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	peer, perr := netip.ParseAddr(host)
-	if perr != nil || !(peer.IsLoopback() || peer.IsPrivate() || peer.IsLinkLocalUnicast()) {
+	if perr != nil {
 		return host
 	}
-	xff := r.Header.Values("X-Forwarded-For")
-	if len(xff) == 0 {
-		return host
+	peer = peer.Unmap()
+	if !(peer.IsLoopback() || peer.IsPrivate() || peer.IsLinkLocalUnicast()) {
+		return peer.String()
 	}
-	parts := strings.Split(xff[len(xff)-1], ",")
-	last := strings.TrimSpace(parts[len(parts)-1])
-	if ip, err := netip.ParseAddr(last); err == nil {
+	if hops < 1 {
+		hops = defaultTrustedProxyHops
+	}
+	var entries []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for _, e := range strings.Split(v, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				entries = append(entries, e)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return peer.String()
+	}
+	idx := len(entries) - hops
+	if idx < 0 {
+		idx = 0
+	}
+	if ip, err := netip.ParseAddr(entries[idx]); err == nil {
 		return ip.Unmap().String()
 	}
-	return host
+	return peer.String()
 }
 
 func writeOAuthCORS(w http.ResponseWriter) {
@@ -94,7 +119,9 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 		return
 	}
 	slug := ""
-	if r.URL.Path != pathOAuthProtectedResource {
+	// RFC 9728 inserts the resource's path after the well-known prefix, so the
+	// metadata of <base>/mcp is also served at .../oauth-protected-resource/mcp.
+	if r.URL.Path != pathOAuthProtectedResource && r.URL.Path != pathOAuthProtectedResourceMcp[:len(pathOAuthProtectedResourceMcp)-1] {
 		slug = strings.TrimPrefix(r.URL.Path, pathOAuthProtectedResourceMcp)
 		if slug == "" || strings.Contains(slug, "/") || !strings.HasPrefix(r.URL.Path, pathOAuthProtectedResourceMcp) {
 			writeOAuthMetadataError(w, portal.ErrMcpServerNotFound)
@@ -160,7 +187,7 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", messageOAuthInvalidRegisterReq)
 		return
 	}
-	dto, err := s.Portal.RegisterOAuthClient(r.Context(), req, clientIP(r))
+	dto, err := s.Portal.RegisterOAuthClient(r.Context(), req, clientIP(r, s.trustedProxyHops))
 	switch {
 	case err == nil:
 		writeOAuthCORS(w)
@@ -170,9 +197,10 @@ func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "a redirect URI must be https, a loopback http address or a private-use scheme, at most 20 of them")
 	case errors.Is(err, portal.ErrOAuthInvalidClientMetadata):
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "only public clients with the authorization_code and refresh_token grants and the mcp scope are supported")
-	case errors.Is(err, portal.ErrOAuthRateLimited), errors.Is(err, portal.ErrMcpPublicURLRequired):
-		writeOAuthCORS(w)
-		writeMappedError(w, err, nil, http.StatusInternalServerError, codeMcpRequestFailed, msgMcpRequestFailed)
+	case errors.Is(err, portal.ErrOAuthRateLimited):
+		writeOAuthError(w, http.StatusTooManyRequests, "oauth.rate_limited", "too many client registrations from this address; try again later")
+	case errors.Is(err, portal.ErrMcpPublicURLRequired):
+		writeOAuthError(w, http.StatusConflict, "mcp.public_url_required", "set OP_AI_GATEWAY_PUBLIC_URL to the gateway's public address before using OAuth")
 	default:
 		slog.ErrorContext(r.Context(), "oauth: client registration failed", "error", err)
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "the client could not be registered")

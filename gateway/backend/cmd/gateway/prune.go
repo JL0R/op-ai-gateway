@@ -151,6 +151,13 @@ type mcpPruner interface {
 // before the daily sweep deletes it (spec 18.2).
 const oauthClientUnusedFor = 30 * 24 * time.Hour
 
+// The OAuth sweeper cadences: expired codes and tokens hourly (their lifetimes
+// are minutes to days), unused clients daily.
+const (
+	oauthTokenPruneInterval  = time.Hour
+	oauthClientPruneInterval = 24 * time.Hour
+)
+
 // startMcpPruneLoops launches the tool-call retention loop and the expired
 // image-id loop and returns one cancel stopping both. A package var so a test can
 // observe the wiring.
@@ -174,14 +181,14 @@ var startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
 	cancelOAuth := startCancellable(func(ctx context.Context) {
 		runLoop(ctx, loopOpts{
 			Immediate: true,
-			Interval:  func() time.Duration { return mcpImagePruneInterval },
+			Interval:  func() time.Duration { return oauthTokenPruneInterval },
 			Pass:      func(ctx context.Context) { pruneOAuthOnce(ctx, p, time.Now().UTC()) },
 		})
 	})
 	cancelOAuthClients := startCancellable(func(ctx context.Context) {
 		runLoop(ctx, loopOpts{
 			Immediate: true,
-			Interval:  func() time.Duration { return mcpCallPruneInterval },
+			Interval:  func() time.Duration { return oauthClientPruneInterval },
 			Pass:      func(ctx context.Context) { pruneOAuthClientsOnce(ctx, p, time.Now().UTC()) },
 		})
 	})

@@ -88,7 +88,8 @@ type OAuthStore interface {
 	OAuthClient(ctx context.Context, clientID string) (OAuthClient, error)
 	// TouchOAuthClient sets last_used_at; a no-op for an unknown client.
 	TouchOAuthClient(ctx context.Context, clientID string, at time.Time) error
-	// PruneOAuthClients deletes the clients last used before t and returns how many.
+	// PruneOAuthClients deletes the clients (either kind) last used before t,
+	// except those that still have a grant, and returns how many.
 	PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (int64, error)
 
 	// CreateOAuthGrant stores the grant. A duplicate id is ErrConflict; an
@@ -122,7 +123,10 @@ type OAuthStore interface {
 	// RotateOAuthToken sets rotated_at once, atomically. An unknown hash is
 	// ErrNotFound; an already rotated token is ErrConflict (reuse).
 	RotateOAuthToken(ctx context.Context, hash string, at time.Time) error
-	// RevokeOAuthFamily marks every token of the family revoked.
+	// RevokeOAuthFamily marks every token of the family revoked. The token
+	// endpoint uses the code hash as the FamilyID of the tokens it issues from a
+	// code, so a code that is presented twice (ConsumeOAuthCode is ErrConflict)
+	// revokes what its first use issued (RFC 6749 4.1.2).
 	RevokeOAuthFamily(ctx context.Context, familyID string) error
 	// PruneOAuth deletes the codes and tokens expired before now and returns how many.
 	PruneOAuth(ctx context.Context, now time.Time) (int64, error)

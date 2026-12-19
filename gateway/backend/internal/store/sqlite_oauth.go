@@ -70,9 +70,11 @@ func (s *SQLStore) TouchOAuthClient(ctx context.Context, clientID string, at tim
 	return nil
 }
 
-// PruneOAuthClients deletes the clients last used before unusedBefore.
+// PruneOAuthClients deletes the clients (either kind) last used before
+// unusedBefore, except those that still have a grant.
 func (s *SQLStore) PruneOAuthClients(ctx context.Context, unusedBefore time.Time) (int64, error) {
-	res, err := s.exec(ctx, `delete from oauth_clients where last_used_at < ?`, unusedBefore.UTC())
+	res, err := s.exec(ctx, `delete from oauth_clients where last_used_at < ?
+		and not exists (select 1 from oauth_grants g where g.client_id = oauth_clients.client_id)`, unusedBefore.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("prune oauth clients: %w", err)
 	}

@@ -1379,3 +1379,12 @@ func TestLoadRealtimeMaxSession(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedProxyHops(t *testing.T) {
+	for raw, want := range map[string]int{"": 1, "1": 1, "2": 2, "0": 1, "-3": 1, "junk": 1} {
+		t.Setenv("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS", raw)
+		if got := mustLoad(t).TrustedProxyHops; got != want {
+			t.Errorf("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS=%q: TrustedProxyHops = %d, want %d", raw, got, want)
+		}
+	}
+}

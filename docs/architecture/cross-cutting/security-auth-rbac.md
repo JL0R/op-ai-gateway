@@ -1840,8 +1840,11 @@ It is not an identity provider and not a general login method.
   `409 mcp.public_url_required` while it is unset.
 - **Clients are public.** No client secret exists. PKCE `S256` is the only method. A client is a
   client ID metadata document (fetched only through `safefetch`: public addresses, 5 s, 64 KiB, no
-  redirects) or a dynamic registration (20 per hour per client IP; the IP is the peer address, or,
-  behind the edge proxy, the last `X-Forwarded-For` entry the proxy appended).
+  redirects; at most 30 fetches per client IP per hour, one at a time per URL, and a fetched
+  document costs no row until a consent persists the client) or a dynamic registration (20 per hour
+  per client IP; IPv6 is limited per /64). The client IP is the peer address, or, behind the bundled
+  nginx, the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions from the right
+  (default 1; 2 when the Certificates-page edge proxy is in front of the bundled nginx).
 - **Redirect URIs** are https, loopback `http` (127.0.0.1, `[::1]`, `localhost`; the port is ignored
   when matching, the host literal, path and query are not), or a private-use scheme (`vscode`,
   `cursor`, or reverse-domain). Everything else matches exactly.

@@ -57,8 +57,11 @@ type Config struct {
 	// definitions (theme.Load reads one subdirectory per theme id). Empty or
 	// missing is not an error -- external themes are optional. Default
 	// "/themes", matching the bundled-deployment convention of AgentBinaryDir.
-	ThemesDir              string
-	PublicURL              string
+	ThemesDir string
+	PublicURL string
+	// TrustedProxyHops is how many trusted reverse proxies in front of the
+	// gateway append to X-Forwarded-For (default 1: the bundled nginx).
+	TrustedProxyHops       int
 	DefaultLanguage        string
 	DBDriver               string
 	SQLitePath             string
@@ -278,6 +281,7 @@ func Load() (Config, error) {
 		// See the ThemesDir field doc. Default "/themes".
 		ThemesDir:              l.str("OP_AI_GATEWAY_THEMES_DIR", "/themes"),
 		PublicURL:              l.str("OP_AI_GATEWAY_PUBLIC_URL", "http://localhost:8080"),
+		TrustedProxyHops:       l.integer("OP_AI_GATEWAY_TRUSTED_PROXY_HOPS", 1),
 		DefaultLanguage:        l.str("OP_AI_GATEWAY_DEFAULT_LANGUAGE", "de"),
 		DBDriver:               l.str("OP_AI_GATEWAY_DB_DRIVER", "memory"),
 		SQLitePath:             l.str("OP_AI_GATEWAY_SQLITE_PATH", "./data/op-ai-gateway.db"),

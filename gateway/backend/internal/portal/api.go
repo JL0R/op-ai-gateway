@@ -428,9 +428,10 @@ type API interface {
 	OAuthAuthorizationServer(context.Context) (OAuthServerMetadataDTO, error)
 	OAuthProtectedResource(context.Context, string) (OAuthProtectedResourceDTO, error)
 	OpenMcpBlob(int, []byte) ([]byte, error)
+	PersistOAuthClient(context.Context, routing.OAuthClient) error
 	RegisterOAuthClient(context.Context, OAuthRegisterRequest, string) (OAuthClientDTO, error)
 	RequireMcpModule(context.Context) error
-	ResolveOAuthClient(context.Context, string) (routing.OAuthClient, error)
+	ResolveOAuthClient(context.Context, string, string) (routing.OAuthClient, error)
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	RotateMcpSigningKey(context.Context, auth.Token) error
 	SealMcpBlob([]byte) (int, []byte)

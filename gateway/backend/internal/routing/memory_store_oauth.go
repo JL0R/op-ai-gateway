@@ -73,8 +73,12 @@ func (m *MemoryStore) PruneOAuthClients(_ context.Context, unusedBefore time.Tim
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var n int64
+	granted := map[string]bool{}
+	for _, g := range m.oauthGrants {
+		granted[g.ClientID] = true
+	}
 	for id, c := range m.oauthClients {
-		if c.LastUsedAt.Before(unusedBefore) {
+		if c.LastUsedAt.Before(unusedBefore) && !granted[c.ClientID] {
 			delete(m.oauthClients, id)
 			n++
 		}

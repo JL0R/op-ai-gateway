@@ -1201,6 +1201,10 @@ type Service struct {
 	// (service_oauth_clients.go).
 	oauthRegMu        sync.Mutex
 	oauthRegs         map[string][]time.Time
+	oauthRegSwept     time.Time
+	oauthDocMu        sync.Mutex
+	oauthDocs         map[string]oauthDocEntry
+	oauthFlights      map[string]*oauthFlight
 	oauthFetchOptions func(safefetch.Options) safefetch.Options
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo

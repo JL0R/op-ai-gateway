@@ -98,6 +98,15 @@ func TestOAuthStoreConformance(t *testing.T) {
 			t.Fatalf("touch = %+v", got)
 		}
 
+		// A client that still has a grant survives the unused-client sweep.
+		held := routing.OAuthClient{ID: "oc_held", ClientID: "cid", Kind: routing.OAuthClientCIMD, ClientName: "C", RedirectURIs: []string{"https://a/cb"}, CreatedAt: now, LastUsedAt: now, FetchedAt: now}
+		if err := s.UpsertOAuthClient(ctx, held); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.PruneOAuthClients(ctx, now.Add(24*time.Hour)); err != nil || n != 0 {
+			t.Fatalf("prune of a client with grants = %d, %v; want 0", n, err)
+		}
+
 		// Codes.
 		code := routing.OAuthCode{
 			CodeHash: "ch1", UserID: "u_o", ParentTokenID: "tok_o", ClientID: "cid", ClientName: "C",
@@ -196,6 +205,12 @@ func TestOAuthStoreConformance(t *testing.T) {
 		}
 		if _, err := s.OAuthGrant(ctx, "g2"); err != nil {
 			t.Fatalf("other grant lost: %v", err)
+		}
+		if err := s.DeleteOAuthGrant(ctx, "g2"); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.PruneOAuthClients(ctx, now.Add(24*time.Hour)); err != nil || n != 1 {
+			t.Fatalf("prune after the grants are gone = %d, %v; want 1", n, err)
 		}
 	})
 }

@@ -1195,6 +1195,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		CookieSecure:                    resolveCookieSecure(cfg),
 		SessionMaxAge:                   cfg.SessionMaxTTL,
 		PublicURL:                       cfg.PublicURL,
+		TrustedProxyHops:                cfg.TrustedProxyHops,
 		StreamIdleTimeout:               cfg.StreamIdleTimeout,
 		VoiceCoLoadTimeout:              cfg.VoiceCoLoadTimeout,
 		VoiceTiming:                     voiceTimingFromConfig(cfg),

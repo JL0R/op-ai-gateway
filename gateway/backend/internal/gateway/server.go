@@ -99,7 +99,11 @@ type ServerDeps struct {
 	CookieSecure        bool
 	SessionMaxAge       time.Duration
 	PublicURL           string
-	StreamIdleTimeout   time.Duration
+	// TrustedProxyHops is the number of trusted reverse proxies in front of the
+	// gateway that append to X-Forwarded-For (OP_AI_GATEWAY_TRUSTED_PROXY_HOPS);
+	// 0 reads as 1, the bundled nginx.
+	TrustedProxyHops  int
+	StreamIdleTimeout time.Duration
 	// VoiceCoLoadTimeout bounds the Voice Chat co-load gate of POST
 	// /api/portal/voice-chat-ticket, which can cold-start three models (config
 	// OP_AI_GATEWAY_VOICE_COLOAD_TIMEOUT). <= 0 defaults in New to
@@ -487,6 +491,7 @@ type Server struct {
 	CookieSecure        bool
 	SessionMaxAge       time.Duration
 	PublicURL           string
+	trustedProxyHops    int
 	streamIdleTimeout   time.Duration
 	// pushRuntimeConfigTimeout bounds the store read of each push pass
 	// (pushRuntimeConfigPass). A per-instance field, not a package var, so a
@@ -1340,6 +1345,7 @@ func New(deps ServerDeps) *Server {
 		CookieSecure:                deps.CookieSecure,
 		SessionMaxAge:               deps.SessionMaxAge,
 		PublicURL:                   deps.PublicURL,
+		trustedProxyHops:            deps.TrustedProxyHops,
 		streamIdleTimeout:           deps.StreamIdleTimeout,
 		realtimeMaxSession:          realtimeMaxSession,
 		pushRuntimeConfigTimeout:    defaultPushRuntimeConfigTimeout,
@@ -2001,6 +2007,7 @@ func (s *Server) routes() {
 	// authorization server: public and unauthenticated by design.
 	s.mux.HandleFunc(pathOAuthProtectedResource, s.handleOAuthProtectedResource)
 	s.mux.HandleFunc(pathOAuthProtectedResourceMcp, s.handleOAuthProtectedResource)
+	s.mux.HandleFunc(strings.TrimSuffix(pathOAuthProtectedResourceMcp, "/"), s.handleOAuthProtectedResource)
 	s.mux.HandleFunc(pathOAuthAuthorizationServer, s.handleOAuthAuthorizationServer)
 	s.mux.HandleFunc(pathOAuthRegister, s.handleOAuthRegister)
 	s.mux.HandleFunc(pathPortalMcpSigningKeys, s.handlePortalMcpSigningKeys)
