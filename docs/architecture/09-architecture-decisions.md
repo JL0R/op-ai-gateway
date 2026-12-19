@@ -18163,6 +18163,10 @@ login meant for MCP into a general credential.
 - **Login is the portal's.** `/oauth/authorize` holds the validated request for 10 minutes and sends the browser
   to the portal's consent route, where the normal portal login (password plus TOTP) appears first when there is
   no session. The decision is a session request with the CSRF header.
+- **Part of the MCP module.** With the module off the authorization server answers like `/mcp` (`404`; the
+  consent routes `409 mcp.module_disabled`): no discovery, registration, client document fetch, consent or
+  token issuance, refresh included. Revocation and the portal's Disconnect stay, so a user can still cut a
+  connection; nothing is revoked by the switch, and the grants work again when the module is back on.
 
 **Consequence:** OAuth adds no authorization settings of its own: an admin or user changes what a connected
 client may do by changing its parent token, and disabling the token cuts the client off within one request (an

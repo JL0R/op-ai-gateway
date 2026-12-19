@@ -1127,6 +1127,17 @@ locks the connection). It covers the discovery documents, the two ways a client 
 (migration 152), the authorization request and consent, the tokens, their resolution on `/mcp*` and
 the portal view ([ADR-173](../09-architecture-decisions.md)).
 
+**The module switch.** The authorization server belongs to the MCP module and reads the same cached
+switch as `/mcp` (`Server.oauthModuleOn` in `internal/gateway/oauth_metadata_endpoints.go`). While
+the module is off, or its switch cannot be read (`500`, fail closed), the discovery documents,
+`POST /oauth/register`, `GET /oauth/authorize` (a static `404` page), `POST /oauth/token` (both
+grants) and the consent routes `/api/portal/oauth/requests/*` (`409 mcp.module_disabled`, as every
+portal MCP route) refuse before anything is read, counted, fetched or stored; the others answer
+`404` (`mcp.not_found`, in the RFC error body for register and token). Nothing is revoked:
+`POST /oauth/revoke`, the connected applications and Disconnect keep working so a user can still cut a
+connection, and the grants work again (refresh included) once the module is back on. Their access
+tokens are useless meanwhile, since `/mcp*` answers `404`.
+
 ### 17.1 Metadata
 
 All of these answer `409 mcp.public_url_required` while `OP_AI_GATEWAY_PUBLIC_URL` is unset or the

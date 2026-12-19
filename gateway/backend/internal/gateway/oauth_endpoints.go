@@ -79,6 +79,9 @@ func duplicateParam(v url.Values, names []string) bool {
 // state and iss, which the user follows by clicking (no automatic redirect
 // before consent, RFC 9700 4.11.2). Without a public base URL it answers 409.
 func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGatePage) {
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
@@ -172,6 +175,9 @@ func writeOAuthTokenError(w http.ResponseWriter, r *http.Request, err error) {
 // refresh_token grants. It answers the RFC 6749 token response or error JSON,
 // never cached.
 func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGateRFC) {
+		return
+	}
 	form, ok := readOAuthForm(w, r)
 	if !ok {
 		return

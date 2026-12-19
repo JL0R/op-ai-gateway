@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"net/http"
@@ -614,4 +615,120 @@ func TestMCPOAuthStreamEndsOnParentDisable(t *testing.T) {
 	st.assertOpen(t, "after a re-check, before the parent was disabled")
 	e.setParentStatus(t, store.TokenStatusDisabled)
 	st.awaitEnd(t, 2*time.Second, "after the parent was disabled")
+}
+
+func (e *oauthGWEnv) setModule(on bool, err error) {
+	e.mcpDir.mu.Lock()
+	defer e.mcpDir.mu.Unlock()
+	e.mcpDir.off, e.mcpDir.err = !on, err
+}
+
+// With the MCP module off the authorization server is gone like /mcp itself:
+// discovery, registration, the authorization request, the consent routes and
+// both token grants answer 404 (the consent routes 409 mcp.module_disabled,
+// as every portal MCP route), while revocation, the connected applications
+// and Disconnect keep working so a user can still cut a connection. The
+// grants survive and work again once the module is back on.
+func TestOAuthModuleOff(t *testing.T) {
+	e := newOAuthGWEnv(t, oauthGWBase)
+	tr := e.connect(t, oauthGWBase+"/mcp")
+	cookie := e.login(t, "u1@example.test", "pw-1")
+	pending := e.requestID(t, oauthGWBase+"/mcp/ws")
+	authorize := e.authorizeURL(t, oauthGWBase+"/mcp", nil)
+	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	refresh := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tr.RefreshToken}, "client_id": {e.clientID}}.Encode()
+	code := url.Values{"grant_type": {"authorization_code"}, "code": {"x"}, "redirect_uri": {oauthGWRedirect}, "client_id": {e.clientID}, "code_verifier": {oauthGWVerifier}}.Encode()
+
+	e.setModule(false, nil)
+	gone := []struct {
+		name, method, target, body string
+		hdr                        map[string]string
+		cookie                     *http.Cookie
+		status                     int
+	}{
+		{"protected resource", http.MethodGet, "/.well-known/oauth-protected-resource", "", nil, nil, http.StatusNotFound},
+		{"protected resource path-inserted", http.MethodGet, "/.well-known/oauth-protected-resource/mcp", "", nil, nil, http.StatusNotFound},
+		{"protected resource of a server", http.MethodGet, "/.well-known/oauth-protected-resource/mcp/ws", "", nil, nil, http.StatusNotFound},
+		{"protected resource preflight", http.MethodOptions, "/.well-known/oauth-protected-resource", "", nil, nil, http.StatusNotFound},
+		{"authorization server", http.MethodGet, "/.well-known/oauth-authorization-server", "", nil, nil, http.StatusNotFound},
+		{"register", http.MethodPost, "/oauth/register", `{"client_name":"Cli","redirect_uris":["` + oauthGWRedirect + `"]}`, jsonHdr, nil, http.StatusNotFound},
+		{"authorize", http.MethodGet, authorize, "", nil, nil, http.StatusNotFound},
+		{"authorize with a metadata document", http.MethodGet, "/oauth/authorize?client_id=" + url.QueryEscape("https://client.example/cimd.json"), "", nil, nil, http.StatusNotFound},
+		{"token: authorization_code", http.MethodPost, "/oauth/token", code, form, nil, http.StatusNotFound},
+		{"token: refresh_token", http.MethodPost, "/oauth/token", refresh, form, nil, http.StatusNotFound},
+		{"consent request", http.MethodGet, "/api/portal/oauth/requests/" + pending, "", nil, cookie, http.StatusConflict},
+		{"consent decision", http.MethodPost, "/api/portal/oauth/requests/" + pending + "/decision", `{"allow":true,"parent_token_id":"tok_p"}`, map[string]string{csrfHeaderName: "1", "Content-Type": "application/json"}, cookie, http.StatusConflict},
+	}
+	for _, tc := range gone {
+		rec := e.serve(t, tc.method, tc.target, tc.body, tc.hdr, tc.cookie)
+		if rec.Code != tc.status {
+			t.Errorf("%s with the module off = %d %s, want %d", tc.name, rec.Code, rec.Body.String(), tc.status)
+		}
+		if tc.status == http.StatusConflict && !strings.Contains(rec.Body.String(), "mcp.module_disabled") {
+			t.Errorf("%s with the module off = %s, want mcp.module_disabled", tc.name, rec.Body.String())
+		}
+	}
+
+	// A failed read of the switch fails closed.
+	e.setModule(false, errors.New("settings down"))
+	if rec := e.serve(t, http.MethodGet, "/.well-known/oauth-authorization-server", "", nil, nil); rec.Code != http.StatusInternalServerError {
+		t.Errorf("metadata with an unreadable switch = %d", rec.Code)
+	}
+	if rec := e.serve(t, http.MethodPost, "/oauth/token", refresh, form, nil); rec.Code != http.StatusInternalServerError {
+		t.Errorf("token with an unreadable switch = %d", rec.Code)
+	}
+	e.setModule(false, nil)
+
+	// The user still sees and can cut the connection.
+	rec := e.serve(t, http.MethodGet, "/api/portal/me/oauth-grants", "", nil, cookie)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"client_name":"Cli"`) {
+		t.Fatalf("my grants with the module off = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.serve(t, http.MethodGet, "/api/portal/tokens/tok_p/oauth-grants", "", nil, cookie); rec.Code != http.StatusOK {
+		t.Fatalf("token grants with the module off = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Back on, the grant still refreshes: switching off revoked nothing.
+	e.setModule(true, nil)
+	rec = e.serve(t, http.MethodPost, "/oauth/token", refresh, form, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh with the module back on = %d %s", rec.Code, rec.Body.String())
+	}
+	var rotated oauthGWTokens
+	_ = json.Unmarshal(rec.Body.Bytes(), &rotated)
+
+	// Revocation works with the module off.
+	e.setModule(false, nil)
+	if rec := e.serve(t, http.MethodPost, "/oauth/revoke", url.Values{"token": {rotated.RefreshToken}, "client_id": {e.clientID}}.Encode(), form, nil); rec.Code != http.StatusOK {
+		t.Fatalf("revoke with the module off = %d %s", rec.Code, rec.Body.String())
+	}
+	e.setModule(true, nil)
+	if got := e.mcpStatus(t, "/mcp", rotated.AccessToken); got != http.StatusUnauthorized {
+		t.Fatalf("after a revoke with the module off = %d", got)
+	}
+}
+
+// Disconnect works with the module off.
+func TestOAuthDisconnectWithModuleOff(t *testing.T) {
+	e := newOAuthGWEnv(t, oauthGWBase)
+	tr := e.connect(t, oauthGWBase+"/mcp")
+	cookie := e.login(t, "u1@example.test", "pw-1")
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	rec := e.serve(t, http.MethodGet, "/api/portal/me/oauth-grants", "", nil, cookie)
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Data) != 1 {
+		t.Fatalf("my grants = %d %s", rec.Code, rec.Body.String())
+	}
+	e.setModule(false, nil)
+	if rec := e.serve(t, http.MethodDelete, "/api/portal/me/oauth-grants/"+list.Data[0].ID, "", map[string]string{csrfHeaderName: "1"}, cookie); rec.Code != http.StatusNoContent {
+		t.Fatalf("disconnect with the module off = %d %s", rec.Code, rec.Body.String())
+	}
+	e.setModule(true, nil)
+	if got := e.mcpStatus(t, "/mcp", tr.AccessToken); got != http.StatusUnauthorized {
+		t.Fatalf("after a disconnect with the module off = %d", got)
+	}
 }

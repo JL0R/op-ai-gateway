@@ -48,6 +48,9 @@ func (s *Server) handlePortalOAuthRequest(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if !s.oauthModuleOn(w, r, oauthGatePortal) {
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, pathPortalOAuthRequests), "/")
 	id := parts[0]
 	switch {

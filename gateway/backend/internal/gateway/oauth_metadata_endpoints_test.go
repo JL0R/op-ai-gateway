@@ -25,9 +25,20 @@ func newOAuthEndpointServer(t *testing.T, publicURL string) *Server {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	svc := portal.NewService(portal.ServiceDeps{Routes: routes})
+	svc := portal.NewService(portal.ServiceDeps{Routes: routes, SystemSettings: mcpOnSettings(t)})
 	svc.SetMcpPublicURL(publicURL)
 	return New(ServerDeps{Routes: routes, Portal: svc, PublicURL: publicURL})
+}
+
+// mcpOnSettings are system settings with the MCP module switched on (the
+// authorization server answers 404 while it is off).
+func mcpOnSettings(t *testing.T) *portal.MemorySystemSettings {
+	t.Helper()
+	settings := portal.NewMemorySystemSettings()
+	if err := settings.SetSystemSetting(context.Background(), "mcp_enabled", "true", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	return settings
 }
 
 func oauthGet(t *testing.T, s *Server, method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -224,7 +235,7 @@ func TestTrustedProxyHopsWiring(t *testing.T) {
 	// Behind two proxies (hops 2) clients are told apart by the second entry
 	// from the right; with the default of 1 they would all share the edge proxy.
 	routes := routing.NewMemoryStore()
-	svc := portal.NewService(portal.ServiceDeps{Routes: routes})
+	svc := portal.NewService(portal.ServiceDeps{Routes: routes, SystemSettings: mcpOnSettings(t)})
 	svc.SetMcpPublicURL("https://gw.example")
 	s := New(ServerDeps{Routes: routes, Portal: svc, PublicURL: "https://gw.example", TrustedProxyHops: 2})
 	ok := `{"redirect_uris":["https://a.example/cb"]}`
