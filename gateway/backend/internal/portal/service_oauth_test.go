@@ -939,3 +939,47 @@ func TestPendingRequestEviction(t *testing.T) {
 		t.Fatalf("full table: new request held=%v, %d entries", ok, len(e.s.oauthFlow.pending))
 	}
 }
+
+// Each parent-token candidate says whether it can use the requested resource:
+// a token whose effective MCP set lacks /mcp/<slug>'s server would connect and
+// then meet 404 on every request, so the consent page can say so.
+func TestConsentCandidatesCoverResource(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	all := m.newUserToken(t, CreateTokenRequest{Name: "all", McpAccess: sp("all")})
+	sel := m.newUserToken(t, CreateTokenRequest{Name: "sel", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)})
+	m.s.SetMcpPublicURL(oauthTestBase)
+	c, err := m.s.RegisterOAuthClient(m.ctx, OAuthRegisterRequest{RedirectURIs: []string{oauthTestRedirect}}, "203.0.113.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := auth.Token{UserID: "usr_pdirect", Scopes: []string{"gateway:use"}}
+	covers := func(resource string) map[string]bool {
+		t.Helper()
+		id, err := m.s.BeginOAuthAuthorization(m.ctx, OAuthAuthorizeQuery{
+			ClientID: c.ClientID, RedirectURI: oauthTestRedirect, ResponseType: "code", Scope: "mcp", State: "st",
+			CodeChallenge: oauthChallenge(oauthTestVerifier), CodeChallengeMethod: "S256", Resource: resource, IP: "203.0.113.9",
+		})
+		if err != nil {
+			t.Fatalf("authorize %s: %v", resource, err)
+		}
+		dto, err := m.s.OAuthConsentRequest(m.ctx, user, id)
+		if err != nil {
+			t.Fatalf("consent %s: %v", resource, err)
+		}
+		out := map[string]bool{}
+		for _, p := range dto.ParentTokens {
+			out[p.ID] = p.CoversResource
+		}
+		return out
+	}
+	if got := covers(oauthTestBase + "/mcp/" + b.Slug); !got[all.ID] || got[sel.ID] {
+		t.Fatalf("/mcp/%s covers = %v, want %s only", b.Slug, got, all.ID)
+	}
+	if got := covers(oauthTestBase + "/mcp/" + a.Slug); !got[all.ID] || !got[sel.ID] {
+		t.Fatalf("/mcp/%s covers = %v, want both", a.Slug, got)
+	}
+	if got := covers(oauthTestBase + "/mcp"); !got[all.ID] || !got[sel.ID] {
+		t.Fatalf("/mcp covers = %v, want both", got)
+	}
+}

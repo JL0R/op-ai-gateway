@@ -18,6 +18,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -150,6 +151,11 @@ type OAuthParentTokenDTO struct {
 	McpAccess   string     `json:"mcp_access"`
 	ProjectName string     `json:"project_name,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	// CoversResource reports whether the token's effective MCP set holds the
+	// requested resource: the server of /mcp/<slug>, or any server for /mcp. A
+	// token without it may still be chosen (its selection can change later),
+	// but the connection meets 404 until it does.
+	CoversResource bool `json:"covers_resource"`
 }
 
 // OAuthConsentDTO is what the consent page shows: the client, where it
@@ -514,6 +520,19 @@ func oauthCandidate(record store.TokenRecord, userID string, now time.Time) bool
 	return auth.Token{McpAccess: record.McpAccess}.EffectiveMcpAccess() != auth.McpAccessNone
 }
 
+// oauthTokenCovers reports whether record's effective MCP set holds the
+// server slug, or any server for the aggregate (empty slug).
+func (s *Service) oauthTokenCovers(ctx context.Context, record store.TokenRecord, slug string) (bool, error) {
+	servers, err := s.McpEffectiveServers(ctx, tokenMcpPrincipal(record), false)
+	if err != nil {
+		return false, err
+	}
+	if slug == "" {
+		return len(servers) > 0, nil
+	}
+	return slices.ContainsFunc(servers, func(srv routing.McpServer) bool { return srv.Slug == slug }), nil
+}
+
 // OAuthConsentRequest returns the pending request for the consent page. Only a
 // portal session of a user may read it (ErrPrincipalForbidden otherwise); the
 // first user who reads it owns it, and an unknown, expired or foreign request
@@ -536,8 +555,13 @@ func (s *Service) OAuthConsentRequest(ctx context.Context, user auth.Token, requ
 		if !oauthCandidate(r, user.UserID, now) {
 			continue
 		}
+		covers, err := s.oauthTokenCovers(ctx, r, p.serverSlug)
+		if err != nil {
+			return OAuthConsentDTO{}, err
+		}
 		candidates = append(candidates, OAuthParentTokenDTO{
 			ID: r.ID, Name: r.Name, McpAccess: r.McpAccess, ProjectName: s.resolveProjectName(ctx, r.ProjectID), ExpiresAt: r.ExpiresAt,
+			CoversResource: covers,
 		})
 	}
 	return OAuthConsentDTO{

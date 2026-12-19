@@ -1251,7 +1251,10 @@ the admin users' `oauth_grant_count` column are the frontend of the routes below
 
 The consent page reads `GET /api/portal/oauth/requests/{id}`: client id and name, the redirect host,
 the resource (with the server's slug and name), the expiry and the **parent-token candidates**: the
-user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`. Only a
+user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`, each
+with `covers_resource`: whether its effective MCP set holds the requested server (any server for
+`/mcp`). A token without it may still be chosen, but the connection meets `404` until its selection
+changes. Only a
 portal session of a user may read or decide (an API token or a service principal is `403
 portal.principal_forbidden`); the first user who opens a request owns it, and for anyone else, as
 for an unknown, expired or decided one, it is `404 oauth.request_not_found`.
