@@ -894,8 +894,9 @@ set, naming, rate limit, approval and the call record.
   server (`tools/call`, `prompts/get`, `resources/read`, `completion/complete`) wait for such first lists, once for all of them with one overall 10 s
   deadline while their refreshes run concurrently. `initialize`, `ping` and calls to other servers
   never wait for a list, in-process callers neither. A refresh that never reached the router (missing
-  credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`, e.g. enabling it) makes
-  one refresh due regardless of the throttle; for a server with `identity = none` the gateway lists it
+  credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`: enabling it, or changing a
+  container server's settings such as `identity`, `transport` or `mcp_path`) makes one refresh due
+  regardless of the throttle; for a server with `identity = none` the gateway lists it
   at once, one that needs a principal is listed by the next request. A `per_user` server lists from the
   instance of the first user whose request finds the list due (the template instance) and every user
   sees that tool list; a service never starts it. Only the tool list is shared that way (see

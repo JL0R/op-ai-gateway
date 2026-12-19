@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -348,7 +349,8 @@ func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req
 }
 
 // UpdateMcpServer applies a PATCH (admin). The slug and the kind cannot change.
-// Enabling or disabling fires the change hook.
+// Enabling or disabling, and changing a container server's settings, fire the
+// change hook.
 func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id string, req McpServerRequest) (McpServerDTO, error) {
 	cur, err := s.loadMcpServerFor(ctx, principal, id, true)
 	if err != nil {
@@ -379,6 +381,7 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 		cur.Enabled = *req.Enabled
 	}
 	settingsChanged := false
+	previousSettings := cur.Settings
 	if raw := strings.TrimSpace(string(req.Settings)); raw != "" && raw != "null" {
 		if cur.Kind == mcpconf.KindContainer {
 			c, cerr := s.routes.WorkloadContainer(ctx, cur.ContainerID)
@@ -402,7 +405,11 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	if err != nil {
 		return McpServerDTO{}, err
 	}
-	if updated.Enabled != wasEnabled {
+	// Enabling or disabling, and a changed container definition (identity,
+	// transport, mcp_path: the list cached under the old one is stale), fire
+	// the change hook, so the gateway lists the server again and notifies
+	// listen streams.
+	if updated.Enabled != wasEnabled || (settingsChanged && !bytes.Equal(previousSettings, updated.Settings)) {
 		s.mcpChange(McpChange{ServerIDs: []string{id}})
 	}
 	if settingsChanged {

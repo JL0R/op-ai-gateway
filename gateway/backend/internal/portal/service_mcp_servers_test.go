@@ -787,3 +787,34 @@ func TestMcpWebSearchSettingsForTest(t *testing.T) {
 		t.Errorf("module off: %v", err)
 	}
 }
+
+// TestContainerSettingsChangeFiresChangeHook: changing a container server's
+// settings (identity, transport, mcp_path) makes the list cached under the old
+// ones stale, so it fires the change hook for the server like enabling does
+// (the gateway then marks its list due and notifies listen streams). A
+// write-back of the same settings and a rename fire nothing.
+func TestContainerSettingsChangeFiresChangeHook(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	a := x.container(t, routing.WorkloadTypeMcp, nil)
+	dto, err := x.createServer(x.wlCM, a.ID, "files", `{"identity":"none"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.changes.take()
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, dto.ID, McpServerRequest{Settings: json.RawMessage(`{"identity":"jwt"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if ch := x.changes.take(); len(ch) != 1 || !slices.Equal(ch[0].ServerIDs, []string{dto.ID}) {
+		t.Fatalf("settings change fired %+v; want one change of %s", ch, dto.ID)
+	}
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, dto.ID, McpServerRequest{Settings: json.RawMessage(`{"identity":"jwt"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	name := "Files"
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, dto.ID, McpServerRequest{Name: &name}); err != nil {
+		t.Fatal(err)
+	}
+	if ch := x.changes.take(); len(ch) != 0 {
+		t.Fatalf("an unchanged write-back or a rename fired %+v", ch)
+	}
+}
