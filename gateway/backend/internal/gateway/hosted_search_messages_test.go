@@ -439,3 +439,22 @@ func TestAnthropicForcedHostedToolChoiceDropped(t *testing.T) {
 		}
 	}
 }
+
+// TestMessagesStopReasonAfterWithdrawal: a loop that ends on calls of the
+// withdrawn tool alone answers end_turn, not tool_use (no tool_use block is
+// left), streamed and buffered, as the native path does.
+func TestMessagesStopReasonAfterWithdrawal(t *testing.T) {
+	stubborn := func(n int, _ inference.Request) provider.Response {
+		return provider.Response{ToolCalls: []inference.ToolCall{searchCall("c"+string(rune('a'+n)), "q")}, FinishReason: "tool_calls", Usage: usageOf(1)}
+	}
+	for _, stream := range []bool{false, true} {
+		e := newHostedEnv(t, &hostedStub{script: stubborn}, nil, messagesHits...)
+		body := e.postMessages(t, hostedSecret, messagesBody(stream, "1"), nil).Body.String()
+		if len(e.stub.requests()) != 3 {
+			t.Fatalf("stream=%v: %d rounds; want 3", stream, len(e.stub.requests()))
+		}
+		if !strings.Contains(body, `"stop_reason":"end_turn"`) || strings.Contains(body, `"stop_reason":"tool_use"`) {
+			t.Fatalf("stream=%v: body %s; want stop_reason end_turn", stream, body)
+		}
+	}
+}

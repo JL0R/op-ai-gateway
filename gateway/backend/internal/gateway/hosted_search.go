@@ -468,6 +468,10 @@ func (h *hostedSearch) run(ctx context.Context, s *Server, req inference.Request
 					resp.Text = hostedLimitAnswer
 					sink.answerText(hostedLimitAnswer)
 				}
+				if len(client) == 0 && resp.FinishReason == "tool_calls" {
+					// no tool call is left for the client: not tool_use
+					resp.FinishReason = "stop"
+				}
 			}
 			resp.ToolCalls = client
 			return resp, nil

@@ -591,7 +591,8 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
   a `web_search_tool_result` block of `web_search_result` entries (`url`, `title`, `page_age` when known,
   `encrypted_content`). A failed search is a `web_search_tool_result_error` (`unavailable`). A searching round closes its
   thinking and text blocks first; block indexes rise strictly across rounds; the final `message_delta` carries
-  `usage.server_tool_use.web_search_requests`. A non-streaming body has the same blocks in `content`, ahead of the
+  `usage.server_tool_use.web_search_requests`, and its `stop_reason` is `end_turn` when the loop ended on calls of the
+  withdrawn tool alone (no `tool_use` block is left). A non-streaming body has the same blocks in `content`, ahead of the
   final round's own.
 - **Sealed results.** `encrypted_content` is per result: base64url of `{"v": key version, "s": base64(sealed)}`, where
   the sealed bytes are the JSON of the principal key and the hit, sealed like chat blobs (`SealMcpBlob`). The result
