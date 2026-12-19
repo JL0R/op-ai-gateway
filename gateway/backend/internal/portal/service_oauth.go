@@ -12,19 +12,21 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// The OAuth 2.1 authorization flow of the MCP authorization server (spec 18.3
-// to 18.5): the authorization request and consent, the token endpoint with
+// The OAuth 2.1 authorization flow of the MCP authorization server (mcp-gateway.md §17.4
+// to §17.7): the authorization request and consent, the token endpoint with
 // PKCE and refresh rotation, revocation, and the resolution of an access token
 // on /mcp*. A grant inherits live from the API token the user picked at
 // consent (the parent token); its access token is valid only on /mcp*, and only
@@ -149,6 +151,11 @@ type OAuthParentTokenDTO struct {
 	McpAccess   string     `json:"mcp_access"`
 	ProjectName string     `json:"project_name,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	// CoversResource reports whether the token's effective MCP set holds the
+	// requested resource: the server of /mcp/<slug>, or any server for /mcp. A
+	// token without it may still be chosen (its selection can change later),
+	// but the connection meets 404 until it does.
+	CoversResource bool `json:"covers_resource"`
 }
 
 // OAuthConsentDTO is what the consent page shows: the client, where it
@@ -231,6 +238,12 @@ type oauthFlowState struct {
 	mu      sync.Mutex
 	pending map[string]*oauthPending
 	touched map[string]time.Time
+	// denyAddrs are the gateway's own listen addresses, which the client
+	// metadata document fetch refuses (SetOAuthDenyAddrs); set before serving.
+	denyAddrs []netip.Addr
+	// registered are the times of the dynamic registrations of the last hour,
+	// from all addresses (oauthRegisterGlobalPerHour); at most that many.
+	registered []time.Time
 }
 
 func (s *Service) oauthAccessTTL() time.Duration {
@@ -416,7 +429,9 @@ func (s *Service) BeginOAuthAuthorization(ctx context.Context, q OAuthAuthorizeQ
 }
 
 // evictOAuthPending makes room for one request: the expired ones go first,
-// then the ones expiring soonest.
+// then the ones expiring soonest, those no user has opened yet before any a
+// user has opened (it sits on the consent page), so a flood of requests nobody
+// opens cannot push a real login out.
 func evictOAuthPending(pending map[string]*oauthPending, now time.Time) {
 	for id, p := range pending {
 		if !now.Before(p.expires) {
@@ -430,7 +445,13 @@ func evictOAuthPending(pending map[string]*oauthPending, now time.Time) {
 	for id := range pending {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return pending[ids[i]].expires.Before(pending[ids[j]].expires) })
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := pending[ids[i]], pending[ids[j]]
+		if (a.userID == "") != (b.userID == "") {
+			return a.userID == ""
+		}
+		return a.expires.Before(b.expires)
+	})
 	for _, id := range ids[:len(pending)-oauthPendingMax+1] {
 		delete(pending, id)
 	}
@@ -499,6 +520,19 @@ func oauthCandidate(record store.TokenRecord, userID string, now time.Time) bool
 	return auth.Token{McpAccess: record.McpAccess}.EffectiveMcpAccess() != auth.McpAccessNone
 }
 
+// oauthTokenCovers reports whether record's effective MCP set holds the
+// server slug, or any server for the aggregate (empty slug).
+func (s *Service) oauthTokenCovers(ctx context.Context, record store.TokenRecord, slug string) (bool, error) {
+	servers, err := s.McpEffectiveServers(ctx, tokenMcpPrincipal(record), false)
+	if err != nil {
+		return false, err
+	}
+	if slug == "" {
+		return len(servers) > 0, nil
+	}
+	return slices.ContainsFunc(servers, func(srv routing.McpServer) bool { return srv.Slug == slug }), nil
+}
+
 // OAuthConsentRequest returns the pending request for the consent page. Only a
 // portal session of a user may read it (ErrPrincipalForbidden otherwise); the
 // first user who reads it owns it, and an unknown, expired or foreign request
@@ -521,8 +555,13 @@ func (s *Service) OAuthConsentRequest(ctx context.Context, user auth.Token, requ
 		if !oauthCandidate(r, user.UserID, now) {
 			continue
 		}
+		covers, err := s.oauthTokenCovers(ctx, r, p.serverSlug)
+		if err != nil {
+			return OAuthConsentDTO{}, err
+		}
 		candidates = append(candidates, OAuthParentTokenDTO{
 			ID: r.ID, Name: r.Name, McpAccess: r.McpAccess, ProjectName: s.resolveProjectName(ctx, r.ProjectID), ExpiresAt: r.ExpiresAt,
+			CoversResource: covers,
 		})
 	}
 	return OAuthConsentDTO{
@@ -670,7 +709,8 @@ func (s *Service) revokeOAuthGrant(ctx context.Context, family, grantID string) 
 // token that is still a valid candidate. It creates the grant and answers an
 // access token (1 h) and a refresh token (30 days). A code presented twice
 // revokes what its first use issued and deletes that grant. Every failure is
-// an *OAuthError (invalid_request or invalid_grant) or a server error.
+// an *OAuthError (invalid_request, invalid_grant, or invalid_target for another
+// resource, RFC 8707 2.2) or a server error.
 func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
 		return OAuthTokenResponse{}, err
@@ -694,9 +734,11 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) 
 		return OAuthTokenResponse{}, err
 	}
 	now := s.clock()
-	if !now.Before(code.ExpiresAt) || code.ClientID != req.ClientID || code.RedirectURI != req.RedirectURI ||
-		(req.Resource != "" && req.Resource != code.Resource) {
+	if !now.Before(code.ExpiresAt) || code.ClientID != req.ClientID || code.RedirectURI != req.RedirectURI {
 		return OAuthTokenResponse{}, invalid
+	}
+	if req.Resource != "" && req.Resource != code.Resource {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidTarget, "resource is not the one the code was issued for")
 	}
 	if subtle.ConstantTimeCompare([]byte(oauthChallengeOf(req.CodeVerifier)), []byte(code.CodeChallenge)) != 1 {
 		return OAuthTokenResponse{}, invalid
@@ -760,8 +802,8 @@ func oauthChallengeOf(verifier string) string {
 // presented one is spent, so a failure to issue leaves the client its refresh
 // token. Presenting a spent refresh token again, or losing a concurrent
 // refresh of the same token, revokes every token of the grant and deletes it
-// (reuse detection). Failures are *OAuthError invalid_request or
-// invalid_grant, or a server error.
+// (reuse detection). Failures are *OAuthError invalid_request, invalid_grant
+// or invalid_target (another resource), or a server error.
 func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
 		return OAuthTokenResponse{}, err
@@ -794,8 +836,11 @@ func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) 
 		s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
 		return OAuthTokenResponse{}, invalid
 	}
-	if !now.Before(tok.ExpiresAt) || (req.Resource != "" && req.Resource != tok.Resource) {
+	if !now.Before(tok.ExpiresAt) {
 		return OAuthTokenResponse{}, invalid
+	}
+	if req.Resource != "" && req.Resource != tok.Resource {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidTarget, "resource is not the one the refresh token was issued for")
 	}
 	grant, err := s.routes.OAuthGrant(ctx, tok.GrantID)
 	if errors.Is(err, storeerr.ErrNotFound) {

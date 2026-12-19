@@ -4,6 +4,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"op-ai-gateway/internal/auth"
@@ -73,12 +74,14 @@ type chatToolCallRec struct {
 }
 
 // chatToolBuiltin serves "web_search" on ws and "run" on every other server.
-// With image set, the first call answers that PNG next to its text.
+// With image set, the first call answers that image (imageMime, PNG when
+// empty) next to its text.
 type chatToolBuiltin struct {
-	mu     sync.Mutex
-	calls  []chatToolCallRec
-	onCall func(ctx context.Context, slug, tool string)
-	image  []byte
+	mu        sync.Mutex
+	calls     []chatToolCallRec
+	onCall    func(ctx context.Context, slug, tool string)
+	image     []byte
+	imageMime string
 }
 
 func (b *chatToolBuiltin) Tools(_ context.Context, _ mcpgw.Principal, srv routing.McpServer) ([]mcpgw.Tool, error) {
@@ -93,6 +96,7 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	b.calls = append(b.calls, chatToolCallRec{slug: srv.Slug, tool: tool, args: string(args), principal: p})
 	onCall := b.onCall
 	var image []byte
+	mimeType := cmp.Or(b.imageMime, "image/png")
 	if len(b.calls) == 1 {
 		image = b.image
 	}
@@ -105,7 +109,7 @@ func (b *chatToolBuiltin) Call(ctx context.Context, p mcpgw.Principal, srv routi
 	}
 	content := []mcpgw.Content{{Type: "text", Text: srv.Slug + "/" + tool + " result"}}
 	if image != nil {
-		content = append(content, mcpgw.Content{Type: "image", MimeType: "image/png", Data: image})
+		content = append(content, mcpgw.Content{Type: "image", MimeType: mimeType, Data: image})
 	}
 	return mcpgw.Result{Content: content}, nil
 }
@@ -616,6 +620,84 @@ func TestChatToolImageResultStoredOnce(t *testing.T) {
 	_, msgs := e.doc(t, e.chatID)
 	if len(msgs) < 3 || !strings.Contains(string(msgs[2]["content"]), "/api/portal/chat-blobs/"+ids[0]) {
 		t.Fatalf("stored result = %s, want a reference to %s", msgs[2]["content"], ids[0])
+	}
+}
+
+// markChatModelVision gives qwen-coder (the run tests' model) a vision "yes",
+// so ChatModelSupport reports image input for it.
+func markChatModelVision(t *testing.T, e *chatToolEnv) {
+	t.Helper()
+	routes, ok := e.srv.Routes.(*routing.MemoryStore)
+	if !ok {
+		t.Fatalf("routes = %T", e.srv.Routes)
+	}
+	if err := routes.UpsertMappingCapabilities(context.Background(), "route_mock_qwen", []routing.CapabilityRow{{
+		Capability: routing.CapabilityVision, Verdict: routing.CapabilityYes,
+		Source: routing.CapabilitySourceVisionBenchmark, CheckedAt: time.Now().UTC(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An image the chat blob store refuses (here SVG) is a text note in the live
+// round as well as in the stored document: a vision model never receives it
+// as an image part, so the run completes instead of failing upstream.
+func TestChatToolRefusedImageNotSentLive(t *testing.T) {
+	e := newChatToolEnv(t, func(n int, _ inference.Request) provider.Response {
+		if n == 0 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	})
+	markChatModelVision(t, e)
+	e.builtin.image = []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)
+	e.builtin.imageMime = "image/svg+xml"
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(reqs))
+	}
+	live, err := json.Marshal(reqs[1].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(live), "image/svg") || !strings.Contains(string(live), "[image omitted: unsupported image type]") {
+		t.Fatalf("live round = %s, want the note and no SVG image", live)
+	}
+	_, msgs := e.doc(t, e.chatID)
+	if len(msgs) < 3 || !strings.Contains(string(msgs[2]["content"]), "[image omitted: unsupported image type]") {
+		t.Fatalf("stored result = %s, want the note", msgs[2]["content"])
+	}
+}
+
+// A vision model gets an accepted tool image in the live round: the tool
+// message points at the next message, which carries the image part.
+func TestChatToolImageSentLiveToVisionModel(t *testing.T) {
+	e := newChatToolEnv(t, func(n int, _ inference.Request) provider.Response {
+		if n == 0 {
+			return provider.Response{ToolCalls: toolCallsOf("ws_web_search")}
+		}
+		return provider.Response{Text: "done"}
+	})
+	markChatModelVision(t, e)
+	e.builtin.image = append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...)
+	run, _ := e.runCollecting(t, toolRunPrep(e.ws.ID))
+	if run.statusValue() != "completed" {
+		t.Fatalf("status = %q (%q)", run.statusValue(), runError(t, run))
+	}
+	reqs := e.stub.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(reqs))
+	}
+	live, err := json.Marshal(reqs[1].Messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(live), "data:image/png;base64,") || !strings.Contains(string(live), "[images returned by ws_web_search]") {
+		t.Fatalf("live round = %s, want the PNG image part", live)
 	}
 }
 

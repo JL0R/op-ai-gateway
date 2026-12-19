@@ -17,7 +17,7 @@ import (
 )
 
 // The public OAuth discovery and registration endpoints of the MCP authorization
-// server (spec 18.1 and 18.2). They are unauthenticated by design and CORS-open,
+// server (mcp-gateway.md §17.1 and §17.2). They are unauthenticated by design and CORS-open,
 // because browser-based MCP clients read them cross-origin.
 const (
 	pathOAuthProtectedResource     = "/.well-known/oauth-protected-resource"
@@ -40,8 +40,10 @@ const defaultTrustedProxyHops = 1
 // appended the address it saw, so the entries to the right of that one are the
 // trusted hops and the ones to its left are client-controlled. With fewer
 // entries than hops it is the leftmost entry; an unparsable entry or no header
-// falls back to the peer. hops is 1 for the bundled nginx alone and 2 when the
-// Certificates-page edge proxy sits in front of it.
+// falls back to the peer. hops counts every reverse proxy that appends to the
+// header, the bundled nginx included: 1 for it alone (docker-compose), one more
+// per proxy in front of it (the Certificates-page edge proxy, an operator's own
+// proxy), 2 in the shipped Kubernetes manifests (Ingress, then op-gateway-web).
 func clientIP(r *http.Request, hops int) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -83,6 +85,68 @@ func writeOAuthCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 }
 
+// oauthGateStyle is how a route of the authorization server answers while the
+// MCP module is off: the body each route uses for its own errors.
+type oauthGateStyle int
+
+const (
+	oauthGateMetadata oauthGateStyle = iota // discovery: the /mcp 404 body
+	oauthGateRFC                            // register and token: the RFC error body
+	oauthGatePage                           // authorize: the static page
+	oauthGatePortal                         // the consent routes: 409 mcp.module_disabled
+)
+
+// oauthModuleOn gates the authorization server on the MCP module switch, the
+// read /mcp itself uses: while the module is off discovery, registration, the
+// authorization request, consent and token issuance (both grants) answer as
+// /mcp does (404; the portal consent routes 409 mcp.module_disabled, as every
+// portal MCP route), before anything is read, counted, fetched or stored. A
+// failed read fails closed (500). Revocation, the connected applications and
+// Disconnect are not gated, so a user can still cut a connection; the grants
+// survive and work again once the module is back on. It answers itself and
+// reports false when the request must stop.
+func (s *Server) oauthModuleOn(w http.ResponseWriter, r *http.Request, style oauthGateStyle) bool {
+	var on bool
+	var err error
+	if s.mcpDirectory != nil {
+		on, err = s.mcpDirectory.McpModuleEnabled(r.Context())
+	}
+	if err == nil && on {
+		return true
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "oauth: reading the MCP module switch failed", "error", err)
+	}
+	switch style {
+	case oauthGatePage:
+		if err != nil {
+			writeOAuthPage(w, http.StatusInternalServerError, "The authorization request could not be handled.", "")
+		} else {
+			writeOAuthPage(w, http.StatusNotFound, "OAuth is not available.", "")
+		}
+	case oauthGateRFC:
+		if err != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "the request could not be handled")
+		} else {
+			writeOAuthError(w, http.StatusNotFound, "mcp.not_found", "not found")
+		}
+	case oauthGatePortal:
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
+		} else {
+			writeJSON(w, http.StatusConflict, apierror.Response(codeMcpModuleDisabled, msgMcpModuleDisabled, ""))
+		}
+	default:
+		writeOAuthCORS(w)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, apierror.Response("mcp.internal_error", "internal error", ""))
+		} else {
+			writeMCPNotFound(w)
+		}
+	}
+	return false
+}
+
 // oauthPreflight answers a CORS preflight; it reports whether it did.
 func oauthPreflight(w http.ResponseWriter, r *http.Request, methods string) bool {
 	if r.Method != http.MethodOptions {
@@ -110,6 +174,9 @@ func (s *Server) writeOAuthMetadata(w http.ResponseWriter, doc any) {
 // handleOAuthProtectedResource backs GET /.well-known/oauth-protected-resource
 // (the /mcp endpoint) and GET /.well-known/oauth-protected-resource/mcp/<slug>.
 func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGateMetadata) {
+		return
+	}
 	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
 		return
 	}
@@ -138,6 +205,9 @@ func (s *Server) handleOAuthProtectedResource(w http.ResponseWriter, r *http.Req
 
 // handleOAuthAuthorizationServer backs GET /.well-known/oauth-authorization-server.
 func (s *Server) handleOAuthAuthorizationServer(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGateMetadata) {
+		return
+	}
 	if oauthPreflight(w, r, "GET, HEAD, OPTIONS") {
 		return
 	}
@@ -164,6 +234,9 @@ func writeOAuthError(w http.ResponseWriter, status int, code, description string
 // handleOAuthRegister backs POST /oauth/register: dynamic client registration
 // (RFC 7591) for public clients. It answers 201 with the client metadata.
 func (s *Server) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGateRFC) {
+		return
+	}
 	if oauthPreflight(w, r, "POST, OPTIONS") {
 		return
 	}

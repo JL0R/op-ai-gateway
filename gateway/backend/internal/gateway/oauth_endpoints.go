@@ -15,7 +15,7 @@ import (
 )
 
 // The OAuth authorization, token and revocation endpoints of the MCP
-// authorization server (spec 18.3 and 18.4). They are unauthenticated: the
+// authorization server (mcp-gateway.md §17.4 and §17.5). They are unauthenticated: the
 // authorization request hands the browser on to the portal's consent page
 // (which shows the login first when there is no session), and the token
 // endpoint authenticates by the code and its PKCE verifier or by the refresh
@@ -72,15 +72,21 @@ func duplicateParam(v url.Values, names []string) bool {
 	return false
 }
 
-// handleOAuthAuthorize backs GET /oauth/authorize. A valid request is held by
+// handleOAuthAuthorize backs GET /oauth/authorize (no HEAD). A valid request is held by
 // the portal and the browser goes to the consent page (302). A refused one is
 // a 400 page; once the client and redirect_uri are known to match, the page
 // carries a "Return to the application" link to the redirect URI with error,
 // state and iss, which the user follows by clicking (no automatic redirect
 // before consent, RFC 9700 4.11.2). Without a public base URL it answers 409.
 func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
+	if !s.oauthModuleOn(w, r, oauthGatePage) {
+		return
+	}
+	// HEAD is refused too: the request has side effects (it holds a pending
+	// request, counts the limit and may fetch a client document), which a HEAD
+	// must not have.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
 		writeJSON(w, http.StatusMethodNotAllowed, apierror.Response(codeRequestMethodNotAllowed, msgMethodNotAllowed, ""))
 		return
 	}
@@ -172,6 +178,9 @@ func writeOAuthTokenError(w http.ResponseWriter, r *http.Request, err error) {
 // refresh_token grants. It answers the RFC 6749 token response or error JSON,
 // never cached.
 func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	if !s.oauthModuleOn(w, r, oauthGateRFC) {
+		return
+	}
 	form, ok := readOAuthForm(w, r)
 	if !ok {
 		return

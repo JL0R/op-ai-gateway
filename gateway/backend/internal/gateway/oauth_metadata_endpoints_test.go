@@ -25,9 +25,20 @@ func newOAuthEndpointServer(t *testing.T, publicURL string) *Server {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	svc := portal.NewService(portal.ServiceDeps{Routes: routes})
+	svc := portal.NewService(portal.ServiceDeps{Routes: routes, SystemSettings: mcpOnSettings(t)})
 	svc.SetMcpPublicURL(publicURL)
 	return New(ServerDeps{Routes: routes, Portal: svc, PublicURL: publicURL})
+}
+
+// mcpOnSettings are system settings with the MCP module switched on (the
+// authorization server answers 404 while it is off).
+func mcpOnSettings(t *testing.T) *portal.MemorySystemSettings {
+	t.Helper()
+	settings := portal.NewMemorySystemSettings()
+	if err := settings.SetSystemSetting(context.Background(), "mcp_enabled", "true", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	return settings
 }
 
 func oauthGet(t *testing.T, s *Server, method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -75,7 +86,13 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	if got := decodeMap(t, rec); rec.Code != http.StatusOK || got["resource"] != "https://gw.example/mcp/files" {
 		t.Fatalf("per-slug = %d %v", rec.Code, got)
 	}
-	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp/nope", "/.well-known/oauth-protected-resource/mcp/", "/.well-known/oauth-protected-resource/mcp/files/x", "/.well-known/oauth-protected-resource/other"} {
+	// An unknown slug answers like a known one: the metadata must not tell
+	// which servers exist (an unknown /mcp/<slug> is a uniform 404 too).
+	rec = oauthGet(t, s, http.MethodGet, "/.well-known/oauth-protected-resource/mcp/nope", "", nil)
+	if got := decodeMap(t, rec); rec.Code != http.StatusOK || got["resource"] != "https://gw.example/mcp/nope" {
+		t.Fatalf("unknown slug = %d %v", rec.Code, got)
+	}
+	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp/", "/.well-known/oauth-protected-resource/mcp/a%3Fb", "/.well-known/oauth-protected-resource/mcp/" + strings.Repeat("s", 2100), "/.well-known/oauth-protected-resource/mcp/files/x", "/.well-known/oauth-protected-resource/other"} {
 		if rec := oauthGet(t, s, http.MethodGet, p, "", nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s = %d, want 404", p, rec.Code)
 		}
@@ -193,6 +210,10 @@ func TestClientIP(t *testing.T) {
 		{"hops 1 ignores forged leading entries", "172.18.0.2:1", "6.6.6.6, 7.7.7.7, 198.51.100.4", 1, "198.51.100.4"},
 		{"hops 2: edge proxy in front", "172.18.0.2:1", "198.51.100.4, 192.0.2.50", 2, "198.51.100.4"},
 		{"hops 2 ignores a forged first entry", "172.18.0.2:1", "6.6.6.6, 198.51.100.4, 192.0.2.50", 2, "198.51.100.4"},
+		// The shipped k8s chain: Ingress controller, then op-gateway-web's nginx
+		// (which appends the Ingress pod), then the backend; it needs hops 2.
+		{"hops 2: k8s Ingress in front", "10.244.1.7:1", "198.51.100.4, 10.244.0.12", 2, "198.51.100.4"},
+		{"hops 1 behind the k8s Ingress collapses to the Ingress pod", "10.244.1.7:1", "198.51.100.4, 10.244.0.12", 1, "10.244.0.12"},
 		{"fewer entries than hops: the leftmost", "172.18.0.2:1", "198.51.100.4", 2, "198.51.100.4"},
 		{"hops 0 reads as 1", "172.18.0.2:1", "6.6.6.6, 198.51.100.4", 0, "198.51.100.4"},
 		{"several header lines", "10.0.0.2:1", "1.1.1.1, 2.2.2.2", 1, "2.2.2.2"},
@@ -220,7 +241,7 @@ func TestTrustedProxyHopsWiring(t *testing.T) {
 	// Behind two proxies (hops 2) clients are told apart by the second entry
 	// from the right; with the default of 1 they would all share the edge proxy.
 	routes := routing.NewMemoryStore()
-	svc := portal.NewService(portal.ServiceDeps{Routes: routes})
+	svc := portal.NewService(portal.ServiceDeps{Routes: routes, SystemSettings: mcpOnSettings(t)})
 	svc.SetMcpPublicURL("https://gw.example")
 	s := New(ServerDeps{Routes: routes, Portal: svc, PublicURL: "https://gw.example", TrustedProxyHops: 2})
 	ok := `{"redirect_uris":["https://a.example/cb"]}`

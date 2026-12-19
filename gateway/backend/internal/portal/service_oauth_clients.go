@@ -16,13 +16,14 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/storeerr"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
-// OAuth client handling of the MCP authorization server (spec 18.1 and 18.2):
+// OAuth client handling of the MCP authorization server (mcp-gateway.md §17.1 and §17.2):
 // the discovery documents, dynamic client registration (RFC 7591) and client ID
 // metadata documents.
 const (
@@ -30,13 +31,18 @@ const (
 	oauthScope = "mcp"
 	// oauthRegisterPerHour is the dynamic registrations one IP may make per hour.
 	oauthRegisterPerHour = 20
+	// oauthRegisterGlobalPerHour is the dynamic registrations all addresses
+	// together may make per hour: the per-IP limit alone does not bound the
+	// table against many networks. Clients identified by a metadata document
+	// do not register and are not affected.
+	oauthRegisterGlobalPerHour = 200
 	// oauthRegisterWindow is the registration rate window.
 	oauthRegisterWindow = time.Hour
 	// oauthRegisterIPCap bounds the rate table; expired entries go first.
 	oauthRegisterIPCap = 10000
 	// oauthClientDocTTL is how long a fetched client metadata document is reused.
 	oauthClientDocTTL = time.Hour
-	// oauthClientDocTimeout and oauthClientDocMaxBytes bound the fetch (spec 18.2).
+	// oauthClientDocTimeout and oauthClientDocMaxBytes bound the fetch (mcp-gateway.md §17.2).
 	oauthClientDocTimeout  = 5 * time.Second
 	oauthClientDocMaxBytes = 64 << 10
 	// oauthMaxRedirectURIs and oauthMaxRedirectURILen bound what a client may register.
@@ -117,22 +123,30 @@ func (s *Service) SetOAuthFetchOptions(f func(safefetch.Options) safefetch.Optio
 	s.oauthFetchOptions = f
 }
 
+// SetOAuthDenyAddrs sets the addresses the client metadata document fetch
+// refuses even though they are public: the gateway's own listeners
+// (safefetch.OwnAddrs), the list web_fetch refuses too. Call it before serving.
+func (s *Service) SetOAuthDenyAddrs(addrs []netip.Addr) {
+	s.oauthFlow.denyAddrs = slices.Clone(addrs)
+}
+
 // OAuthProtectedResource answers the protected-resource metadata of /mcp (empty
-// slug) or of /mcp/<slug>. An unknown slug is ErrMcpServerNotFound.
-func (s *Service) OAuthProtectedResource(ctx context.Context, slug string) (OAuthProtectedResourceDTO, error) {
+// slug) or of /mcp/<slug>. Any well-formed slug is answered without a lookup,
+// so the public metadata cannot tell which servers exist (/mcp/<slug> answers
+// one 404 for an unknown, disabled and ungranted slug alike); a malformed one
+// (a slash, '?', '#' or '%', or a resource over 2048 bytes) is
+// ErrMcpServerNotFound.
+func (s *Service) OAuthProtectedResource(_ context.Context, slug string) (OAuthProtectedResourceDTO, error) {
 	base, err := s.mcpPublicBase()
 	if err != nil {
 		return OAuthProtectedResourceDTO{}, err
 	}
 	resource := base + "/mcp"
 	if slug != "" {
-		if _, err := s.routes.McpServerBySlug(ctx, slug); err != nil {
-			if errors.Is(err, storeerr.ErrNotFound) {
-				return OAuthProtectedResourceDTO{}, ErrMcpServerNotFound
-			}
-			return OAuthProtectedResourceDTO{}, err
-		}
 		resource += "/" + slug
+		if strings.ContainsAny(slug, "/?#%") || len(resource) > oauthResourceMax {
+			return OAuthProtectedResourceDTO{}, ErrMcpServerNotFound
+		}
 	}
 	return OAuthProtectedResourceDTO{
 		Resource:               resource,
@@ -225,7 +239,8 @@ func (s *Service) allowOAuthRate(bucket, ip string, limit int, now time.Time) bo
 
 // RegisterOAuthClient is dynamic client registration (RFC 7591): it creates a
 // public client (token_endpoint_auth_method none). At most 20 attempts per hour
-// per ip are accepted (ErrOAuthRateLimited). Without a public base URL it is
+// per ip, and 200 valid registrations per hour from all addresses together,
+// are accepted (ErrOAuthRateLimited). Without a public base URL it is
 // ErrMcpPublicURLRequired.
 func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequest, ip string) (OAuthClientDTO, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
@@ -265,6 +280,9 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 	if name == "" {
 		name = oauthDefaultClientName
 	}
+	if !s.allowOAuthRegistration(now) {
+		return OAuthClientDTO{}, ErrOAuthRateLimited
+	}
 	c := routing.OAuthClient{
 		ID:           "oac_" + compactRandomHex(16),
 		ClientID:     "oc_" + compactRandomHex(24),
@@ -288,6 +306,21 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 		TokenEndpointAuthMethod: "none",
 		Scope:                   oauthScope,
 	}, nil
+}
+
+// allowOAuthRegistration counts one valid registration against the hourly
+// budget of all addresses together and reports whether it is within it.
+func (s *Service) allowOAuthRegistration(now time.Time) bool {
+	f := &s.oauthFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cutoff := now.Add(-oauthRegisterWindow)
+	f.registered = slices.DeleteFunc(f.registered, func(at time.Time) bool { return !at.After(cutoff) })
+	if len(f.registered) >= oauthRegisterGlobalPerHour {
+		return false
+	}
+	f.registered = append(f.registered, now)
+	return true
 }
 
 // cleanOAuthClientName makes a client-supplied name safe to display: control
@@ -475,7 +508,7 @@ func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (
 		u.Path == "" || u.Path == "/" || len(rawURL) > oauthMaxRedirectURILen {
 		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
 	}
-	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes}
+	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes, DenyAddrs: s.oauthFlow.denyAddrs}
 	if s.oauthFetchOptions != nil {
 		opts = s.oauthFetchOptions(opts)
 	}

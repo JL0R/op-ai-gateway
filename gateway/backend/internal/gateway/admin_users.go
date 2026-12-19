@@ -31,7 +31,7 @@ type adminUserDTO struct {
 	CreatedAt         time.Time `json:"created_at"`
 	TOTPEnabled       bool      `json:"totp_enabled"`
 	// OAuthGrantCount is how many MCP OAuth connections (grants) the user has;
-	// admins see the count only (spec 18.5).
+	// admins see the count only (mcp-gateway.md §17.7).
 	OAuthGrantCount int `json:"oauth_grant_count"`
 }
 

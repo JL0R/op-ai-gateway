@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
@@ -127,6 +128,35 @@ func manyRedirects(n int) []string {
 	return out
 }
 
+// Registrations from all addresses together are bounded too, so many /64s or
+// /48s cannot grow oauth_clients without limit; a refused or invalid attempt
+// does not use the shared budget, and it refills with the window.
+func TestDCRGlobalCeiling(t *testing.T) {
+	s := newOAuthService(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.clock = func() time.Time { return now }
+	ctx := context.Background()
+	req := OAuthRegisterRequest{RedirectURIs: []string{"http://127.0.0.1:1/cb"}}
+	ip := func(i int) string { return fmt.Sprintf("2001:db8:%x::1", i) } // a /64 each
+	for i := range oauthRegisterGlobalPerHour {
+		if i == 7 {
+			if _, err := s.RegisterOAuthClient(ctx, OAuthRegisterRequest{}, ip(100000)); !errors.Is(err, ErrOAuthInvalidRedirectURI) {
+				t.Fatalf("invalid registration = %v", err)
+			}
+		}
+		if _, err := s.RegisterOAuthClient(ctx, req, ip(i)); err != nil {
+			t.Fatalf("registration %d: %v", i, err)
+		}
+	}
+	if _, err := s.RegisterOAuthClient(ctx, req, ip(oauthRegisterGlobalPerHour)); !errors.Is(err, ErrOAuthRateLimited) {
+		t.Fatalf("over the global ceiling = %v, want ErrOAuthRateLimited", err)
+	}
+	now = now.Add(time.Hour + time.Second)
+	if _, err := s.RegisterOAuthClient(ctx, req, ip(oauthRegisterGlobalPerHour)); err != nil {
+		t.Fatalf("after the window = %v", err)
+	}
+}
+
 func TestDCRRateLimitPerIP(t *testing.T) {
 	s := newOAuthService(t)
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -199,6 +229,21 @@ func newCIMDEnv(t *testing.T) *cimdEnv {
 	})
 	e.clients = e.srv.URL + "/client.json"
 	return e
+}
+
+// The document fetch refuses the gateway's own listen addresses, as
+// web_fetch does: SetOAuthDenyAddrs reaches safefetch.
+func TestCIMDDenyAddrs(t *testing.T) {
+	e := newCIMDEnv(t)
+	own := []netip.Addr{netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("2001:db8::7")}
+	e.s.SetOAuthDenyAddrs(own)
+	if _, err := e.s.ResolveOAuthClient(context.Background(), e.clients, "203.0.113.2"); err != nil {
+		t.Fatal(err)
+	}
+	o := e.opts.Load().(safefetch.Options)
+	if len(o.DenyAddrs) != len(own) || o.DenyAddrs[0] != own[0] || o.DenyAddrs[1] != own[1] {
+		t.Fatalf("DenyAddrs = %v, want %v", o.DenyAddrs, own)
+	}
 }
 
 func TestCIMD(t *testing.T) {

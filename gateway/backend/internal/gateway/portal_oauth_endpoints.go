@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// The portal side of the MCP OAuth flow (spec 18.3 and 18.5): the consent page's
+// The portal side of the MCP OAuth flow (mcp-gateway.md §17.4 and §17.7): the consent page's
 // request and decision, the user's connected applications and the connections
 // of one token. The consent routes need a portal session (an API token is
 // refused by the service); every state change needs the X-OP-CSRF header, as
@@ -46,6 +46,9 @@ type oauthDecisionRequest struct {
 func (s *Server) handlePortalOAuthRequest(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
+		return
+	}
+	if !s.oauthModuleOn(w, r, oauthGatePortal) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, pathPortalOAuthRequests), "/")

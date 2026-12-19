@@ -1020,7 +1020,8 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   turned into an `image_url` part first). An image the blob store would refuse (a type outside the
   allow-list such as SVG, an empty media type, bad base64, over the per-blob cap, a foreign blob
   reference, any other url) is replaced by a text note before storing, so a tool result can never fail
-  a checkpoint or the final commit. A textual embedded resource becomes text, a binary one a note.
+  a checkpoint or the final commit. The live round applies the same rule (`ToolRoundsHistory`), so such
+  an image never reaches the model either. A textual embedded resource becomes text, a binary one a note.
 - **Compaction.** When the stored messages exceed 80 % of `MaxChatContentBytes` (settings included),
   the oldest tool results are cut to 2 000 characters each, oldest first, until the document fits, in
   the commit that writes the answer. If that is not enough they are cut further, oldest first, to the
@@ -1040,7 +1041,8 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   text `[images returned by <server_slug>_<tool>]` and the `image_url` parts), and a result that is
   only images reads `[image returned: see the next message]`. The same rule applies live and on replay.
   `PrepareChatRun` takes the flag from the model listing (`ModelDTO.Vision`, through the run-as token
-  when one is set; a model not listed counts as without vision). Stored image references are inlined by
+  when one is set; a model not listed counts as without vision), read only when the history holds a
+  tool result. Stored image references are inlined by
   the existing blob resolution step.
 - **UI.** `ChatUiMessage` reads the snake_case keys as `toolCalls` (`serverSlug`), `pendingApproval`
   and `toolCallId` and writes them back at the document boundary (`toUiMessage`, `toStoredMessage`,
@@ -1117,7 +1119,9 @@ model.
   the loop ends `canceled`. Every call of the last round still without a result (the one in flight,
   the ones not reached, or calls a continuation claimed and did not run yet) is answered with the tool
   error `canceled` (outcome `canceled`), so nothing is silently lost and the answer replays as it
-  reads. A deleted chat is not written back.
+  reads. A deleted chat is not written back. A gateway restart answers nothing: calls a continuation
+  claimed and had not run then have neither a result nor `pending_approval`, replay drops them
+  (a call without a result is left out) and the turn shows as interrupted.
 
 ### 16.3 Approval
 
@@ -1184,6 +1188,17 @@ locks the connection). It covers the discovery documents, the two ways a client 
 (migration 152), the authorization request and consent, the tokens, their resolution on `/mcp*` and
 the portal view ([ADR-173](../09-architecture-decisions.md)).
 
+**The module switch.** The authorization server belongs to the MCP module and reads the same cached
+switch as `/mcp` (`Server.oauthModuleOn` in `internal/gateway/oauth_metadata_endpoints.go`). While
+the module is off, or its switch cannot be read (`500`, fail closed), the discovery documents,
+`POST /oauth/register`, `GET /oauth/authorize` (a static `404` page), `POST /oauth/token` (both
+grants) and the consent routes `/api/portal/oauth/requests/*` (`409 mcp.module_disabled`, as every
+portal MCP route) refuse before anything is read, counted, fetched or stored; the others answer
+`404` (`mcp.not_found`, in the RFC error body for register and token). Nothing is revoked:
+`POST /oauth/revoke`, the connected applications and Disconnect keep working so a user can still cut a
+connection, and the grants work again (refresh included) once the module is back on. Their access
+tokens are useless meanwhile, since `/mcp*` answers `404`.
+
 ### 17.1 Metadata
 
 All of these answer `409 mcp.public_url_required` while `OP_AI_GATEWAY_PUBLIC_URL` is unset or the
@@ -1192,8 +1207,10 @@ They are public, CORS-open (`Access-Control-Allow-Origin: *`, preflight answered
 
 - `GET /.well-known/oauth-protected-resource` (RFC 9728) for `/mcp` (also served path-inserted, at
   `/.well-known/oauth-protected-resource/mcp`), and
-  `GET /.well-known/oauth-protected-resource/mcp/<slug>` for one server (`404 mcp.server_not_found`
-  for an unknown slug): `resource` (`<base>/mcp` or `<base>/mcp/<slug>`), `authorization_servers:
+  `GET /.well-known/oauth-protected-resource/mcp/<slug>` for one server, answered for any
+  well-formed slug without a lookup so the public metadata does not tell which servers exist (`404
+  mcp.server_not_found` only for a malformed one: a slash, `?`, `#`, `%`, or a resource over 2048
+  bytes): `resource` (`<base>/mcp` or `<base>/mcp/<slug>`), `authorization_servers:
   [<base>]`, `scopes_supported: ["mcp"]`, `bearer_methods_supported: ["header"]`.
 - `GET /.well-known/oauth-authorization-server` (RFC 8414): `issuer`, `authorization_endpoint`
   (`/oauth/authorize`), `token_endpoint` (`/oauth/token`), `registration_endpoint`
@@ -1213,7 +1230,8 @@ registration remains for clients that still use it.
 
 - **Client ID metadata document (CIMD).** A `client_id` that is an https URL (with a path and no
   dot segments, query, credentials or fragment) is fetched through `safefetch` (public addresses only,
-  5 s timeout, 64 KiB cap, no redirects): a document over the cap is refused with
+  5 s timeout, 64 KiB cap, no redirects, and the gateway's own listen addresses refused as for
+  `web_fetch`, `Service.SetOAuthDenyAddrs`): a document over the cap is refused with
   `safefetch.ErrTooLarge`, never truncated. The response must be `application/json`, a JSON object
   whose `client_id` equals the URL, with `redirect_uris` (1 to 20, each valid) and, if present,
   `token_endpoint_auth_method` `none` and no `client_secret`. `client_name` is cleaned (control
@@ -1231,12 +1249,17 @@ registration remains for clients that still use it.
   are `invalid_client_metadata`. Every error of this endpoint has the RFC 7591 body
   `{"error","error_description"}`, including `429` (`error: oauth.rate_limited`) and `409`
   (`error: mcp.public_url_required`). Every attempt counts toward **20 per hour per client IP**
-  (IPv6 per /64). Clients unused for 30 days are swept daily unless they still have a grant.
+  (IPv6 per /64), and valid registrations from all addresses together toward **200 per hour**, so
+  many networks cannot grow the table without bound; metadata-document clients do not register and
+  are unaffected. Clients unused for 30 days are swept daily unless they still have a grant.
 - **Client IP.** A public peer is the client. When the peer is loopback or private (the bundled
   nginx), the client is the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions
-  from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). The
-  Certificates-page **edge proxy** in front of the bundled nginx adds a hop, so that topology needs
-  `2`; with the default every client behind it would share one rate bucket.
+  from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). Count
+  one per reverse proxy that appends to the header, the bundled nginx included: docker-compose as
+  shipped is `1`; every proxy in front of the bundled nginx (the Certificates-page **edge proxy**, an
+  operator's Traefik, Caddy or load balancer) adds one; the shipped Kubernetes manifests set `2`
+  (Ingress controller, then the `op-gateway-web` nginx). Too low, every client behind the extra
+  proxy shares one rate bucket.
 - **Redirect URIs.** Allowed: `https`; loopback `http://127.0.0.1:<port>`, `http://[::1]:<port>`
   and, since some clients send it, `http://localhost:<port>`; private-use schemes `vscode`, `cursor`
   and reverse-domain schemes (`com.example.app`). No fragment, no credentials. Matching is exact,
@@ -1254,8 +1277,11 @@ token once (a second rotation reports reuse). Expired codes and tokens are swept
 ### 17.4 Authorization and consent
 
 `GET /oauth/authorize` (`internal/gateway/oauth_endpoints.go`, `Service.BeginOAuthAuthorization` in
-`internal/portal/service_oauth.go`) is unauthenticated. Each parameter may appear once (a repeat is a
-`400` page). Each client IP may start 120 requests per hour (`429` page). It validates, in this order:
+`internal/portal/service_oauth.go`) is unauthenticated and GET only (`HEAD` is `405`: the request
+holds state, counts the limit and may fetch a client document, which a HEAD must not do). Each
+parameter may appear once (a repeat is a `400` page). Each client IP may start 120 requests per hour
+(`429` page); with the hop count right ([§17.2](#172-clients)) that bucket is the client's own. It
+validates, in this order:
 
 1. the client (`ResolveOAuthClient`, with the request's client IP for the document fetch limit) and the
    `redirect_uri` against its registered URIs ([§17.2](#172-clients)). Either failing is answered
@@ -1267,11 +1293,13 @@ token once (a second rotation reports reuse). Expired codes and tokens are swept
    `response_type=code` (`unsupported_response_type`), a non-empty `state` of at most 1024 bytes,
    `code_challenge_method=S256` with a 43-character base64url `code_challenge` (plain or missing PKCE:
    `invalid_request`), `scope` only `mcp` (absent means `mcp`; anything else `invalid_scope`), and
-   `resource` exactly `<base>/mcp` or `<base>/mcp/<slug>` of an existing server (anything else,
+   `resource` exactly `<base>/mcp` or `<base>/mcp/<slug>` of an existing server (an unknown slug
+   is told apart here, but only after a matching client and within the per-IP limit; anything else,
    absent included: `invalid_target`).
 
-A valid request is held in memory for **10 minutes** (at most 10 000; the oldest go first) under a
-random id, and the browser is sent (`302`) to the portal's consent route
+A valid request is held in memory for **10 minutes** (at most 10 000; when full, the expired go
+first, then those expiring soonest, a request no user has opened yet before one a user has opened, so
+a flood of unopened requests cannot push out a real login) under a random id, and the browser is sent (`302`) to the portal's consent route
 `/portal/oauth/consent?request=<id>`. The portal shows its normal login (password plus TOTP when
 enrolled) in place on any route while there is no session and stays on the route afterwards, so this
 one redirect is the login with return.
@@ -1287,7 +1315,10 @@ the admin users' `oauth_grant_count` column are the frontend of the routes below
 
 The consent page reads `GET /api/portal/oauth/requests/{id}`: client id and name, the redirect host,
 the resource (with the server's slug and name), the expiry and the **parent-token candidates**: the
-user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`. Only a
+user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`, each
+with `covers_resource`: whether its effective MCP set holds the requested server (any server for
+`/mcp`). A token without it may still be chosen, but the connection meets `404` until its selection
+changes. Only a
 portal session of a user may read or decide (an API token or a service principal is `403
 portal.principal_forbidden`); the first user who opens a request owns it, and for anyone else, as
 for an unknown, expired or decided one, it is `404 oauth.request_not_found`.
@@ -1314,7 +1345,8 @@ field once) and answers the RFC 6749 token response or `{"error","error_descript
   unreserved characters (`invalid_request` otherwise). The code is consumed atomically first; then an
   expired code (60 s), another `client_id`, `redirect_uri` or `resource` (an absent `resource` is the
   code's), a verifier whose S256 hash is not the challenge, or a parent token that is no longer a
-  candidate (read live) is `invalid_grant`. The exchange creates the grant (its id derived from the
+  candidate (read live) is `invalid_grant`, except that another `resource` is `invalid_target` (RFC
+  8707 2.2). The exchange creates the grant (its id derived from the
   code's hash) and issues an **access token** (`opmcp_at_` plus 43 base64url characters, 1 hour) and a
   **refresh token** (`opmcp_rt_` plus 43, 30 days), both stored as SHA-256 hashes, bound to the
   client, the grant and the resource, with the code's hash as their family. A code presented a
@@ -1325,7 +1357,8 @@ field once) and answers the RFC 6749 token response or `{"error","error_descript
 - **`refresh_token`** needs `refresh_token` and `client_id`. An unknown, revoked or expired token,
   another client's, one for another `resource`, a grant that is gone or a parent that is no longer a
   candidate (the exchange's rule, read live: disabled, expired, without `gateway:use` or with
-  `mcp_access: none`) is `invalid_grant` (a deleted parent also deletes the grant). The token is
+  `mcp_access: none`) is `invalid_grant` (a deleted parent also deletes the grant); one for another
+  `resource` is `invalid_target`. The token is
   **rotated**: a new access token and refresh token (30 days from now, so the lifetime slides) are
   stored first, then the presented one is spent, so a failure in between leaves the client its
   refresh token. Presenting a **spent refresh token** again, or losing the rotation to a concurrent

@@ -333,11 +333,15 @@ func withSettingsKey(settings json.RawMessage, key string, on bool) (json.RawMes
 // its answered calls (named "<slug>_<tool>"), one text-only tool message per
 // result, and for a model with image input one user message carrying the
 // round's images (otherwise each image is a text note). Calls without a result
-// are left out, and a round left with no call and no text is skipped. Stored
-// image references are resolved to their bytes for chatID.
+// are left out, and a round left with no call and no text is skipped. Every
+// image the chat blob store would refuse becomes its text note first
+// (vetToolImages, the rule the stored document follows), so the live rounds
+// read exactly as their replay will: an image the store refuses never reaches
+// the model. Stored image references are resolved to their bytes for chatID.
 func (s *Service) ToolRoundsHistory(ctx context.Context, chatID string, rounds []ToolRound, modelHasVision bool) ([]ChatAPIMessage, error) {
 	var out []ChatAPIMessage
 	for _, r := range rounds {
+		r.ToolResults = s.vettedToolResults(ctx, chatID, r.ToolResults)
 		answered := map[string]bool{}
 		for _, res := range r.ToolResults {
 			answered[res.ToolCallID] = true
@@ -367,6 +371,24 @@ func (s *Service) ToolRoundsHistory(ctx context.Context, chatID string, rounds [
 		}
 	}
 	return s.resolveChatBlobRefs(ctx, chatID, out)
+}
+
+// vettedToolResults returns results with every image the chat blob store would
+// refuse replaced by its note; a result without images is passed through, and
+// the input is never modified.
+func (s *Service) vettedToolResults(ctx context.Context, chatID string, results []StoredToolResult) []StoredToolResult {
+	out, copied := results, false
+	for i, res := range results {
+		parts := normalizedToolParts(res.Content)
+		if !slices.ContainsFunc(parts, func(p toolContentPart) bool { return p.ImageURL != "" }) {
+			continue
+		}
+		if !copied {
+			out, copied = slices.Clone(results), true
+		}
+		out[i].Content = toolPartsJSON(s.vetToolImages(ctx, chatID, parts))
+	}
+	return out
 }
 
 // ChatModelSupport reports whether the model a chat run is for accepts image

@@ -18125,7 +18125,9 @@ is that the token says which servers a client may use, for external harnesses an
 
 **Consequence:** Waiting costs nothing and survives restarts, and the chat stays editable while it waits. A
 token never reaches more through the chat than through `/mcp`. A continuation interrupted after the claim does
-not wait again: its unrun calls read `canceled`, and the user asks again with a new message.
+not wait again: on Stop or a chat delete its unrun calls read `canceled`; after a gateway restart they have
+neither a result nor `pending_approval`, so replay drops them and the turn shows as interrupted. Either way
+the user asks again with a new message.
 
 **Rejected:** holding the run open while waiting (slots and caps tied up for an unbounded time, and lost on
 restart), approval per tool (a long, changing list for the operator), approval per call only with no chat
@@ -18172,6 +18174,10 @@ login meant for MCP into a general credential.
 - **Login is the portal's.** `/oauth/authorize` holds the validated request for 10 minutes and sends the browser
   to the portal's consent route, where the normal portal login (password plus TOTP) appears first when there is
   no session. The decision is a session request with the CSRF header.
+- **Part of the MCP module.** With the module off the authorization server answers like `/mcp` (`404`; the
+  consent routes `409 mcp.module_disabled`): no discovery, registration, client document fetch, consent or
+  token issuance, refresh included. Revocation and the portal's Disconnect stay, so a user can still cut a
+  connection; nothing is revoked by the switch, and the grants work again when the module is back on.
 
 **Consequence:** OAuth adds no authorization settings of its own: an admin or user changes what a connected
 client may do by changing its parent token, and disabling the token cuts the client off within one request (an

@@ -356,12 +356,15 @@ func TestPKCEAndCodeRules(t *testing.T) {
 		"wrong verifier":     func(r *OAuthTokenRequest) { r.CodeVerifier = oauthTestVerifier + "x" },
 		"other redirect_uri": func(r *OAuthTokenRequest) { r.RedirectURI = "http://127.0.0.1:1234/other" },
 		"other client_id":    func(r *OAuthTokenRequest) { r.ClientID = "oc_other" },
-		"other resource":     func(r *OAuthTokenRequest) { r.Resource = oauthTestBase + "/mcp/ws" },
 	}
 	for name, mutate := range bad {
 		if _, err := e.exchange(e.code(t, resource, "tok_p"), mutate); oauthCode(err) != "invalid_grant" {
 			t.Errorf("%s = %v; want invalid_grant", name, err)
 		}
+	}
+	// Another resource is invalid_target (RFC 8707 2.2).
+	if _, err := e.exchange(e.code(t, resource, "tok_p"), func(r *OAuthTokenRequest) { r.Resource = oauthTestBase + "/mcp/ws" }); oauthCode(err) != "invalid_target" {
+		t.Errorf("other resource = %v; want invalid_target", err)
 	}
 	if _, err := e.exchange(e.code(t, resource, "tok_p"), func(r *OAuthTokenRequest) { r.CodeVerifier = "" }); oauthCode(err) != "invalid_request" {
 		t.Errorf("no verifier = %v; want invalid_request", err)
@@ -451,8 +454,8 @@ func TestRefreshRotationAndReuseDetection(t *testing.T) {
 	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: "oc_other"}); oauthCode(err) != "invalid_grant" {
 		t.Fatalf("refresh by another client = %v", err)
 	}
-	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: e.clientID, Resource: oauthTestBase + "/mcp/ws"}); oauthCode(err) != "invalid_grant" {
-		t.Fatalf("refresh for another resource = %v", err)
+	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: e.clientID, Resource: oauthTestBase + "/mcp/ws"}); oauthCode(err) != "invalid_target" {
+		t.Fatalf("refresh for another resource = %v, want invalid_target", err)
 	}
 	if _, err := e.refresh(first.AccessToken); oauthCode(err) != "invalid_grant" {
 		t.Fatalf("refresh with an access token = %v", err)
@@ -904,6 +907,27 @@ func TestPendingRequestEviction(t *testing.T) {
 		t.Fatalf("after evicting the soonest = %d entries, r00000 kept=%v", len(m), ok)
 	}
 
+	// A request a user has opened on the consent page goes after every
+	// unopened one, so a flood of requests nobody opens cannot evict it.
+	m = fill(0)
+	m["r00000"].userID = "usr_1"
+	evictOAuthPending(m, now)
+	if _, ok := m["r00000"]; !ok || len(m) != oauthPendingMax-1 {
+		t.Fatalf("opened request evicted (%d entries)", len(m))
+	}
+	if _, ok := m["r00001"]; ok {
+		t.Fatal("the soonest unopened request r00001 kept")
+	}
+	// Only when every request is opened does the soonest of them go.
+	m = fill(0)
+	for _, p := range m {
+		p.userID = "usr_1"
+	}
+	evictOAuthPending(m, now)
+	if _, ok := m["r00000"]; ok || len(m) != oauthPendingMax-1 {
+		t.Fatalf("all opened: %d entries, r00000 kept=%v", len(m), ok)
+	}
+
 	// Through the authorization request: a full table still takes a new one.
 	e := newOAuthFlowEnv(t)
 	e.s.oauthFlow.pending = fill(0)
@@ -913,5 +937,49 @@ func TestPendingRequestEviction(t *testing.T) {
 	}
 	if _, ok := e.s.oauthFlow.pending[id]; !ok || len(e.s.oauthFlow.pending) != oauthPendingMax {
 		t.Fatalf("full table: new request held=%v, %d entries", ok, len(e.s.oauthFlow.pending))
+	}
+}
+
+// Each parent-token candidate says whether it can use the requested resource:
+// a token whose effective MCP set lacks /mcp/<slug>'s server would connect and
+// then meet 404 on every request, so the consent page can say so.
+func TestConsentCandidatesCoverResource(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	all := m.newUserToken(t, CreateTokenRequest{Name: "all", McpAccess: sp("all")})
+	sel := m.newUserToken(t, CreateTokenRequest{Name: "sel", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)})
+	m.s.SetMcpPublicURL(oauthTestBase)
+	c, err := m.s.RegisterOAuthClient(m.ctx, OAuthRegisterRequest{RedirectURIs: []string{oauthTestRedirect}}, "203.0.113.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := auth.Token{UserID: "usr_pdirect", Scopes: []string{"gateway:use"}}
+	covers := func(resource string) map[string]bool {
+		t.Helper()
+		id, err := m.s.BeginOAuthAuthorization(m.ctx, OAuthAuthorizeQuery{
+			ClientID: c.ClientID, RedirectURI: oauthTestRedirect, ResponseType: "code", Scope: "mcp", State: "st",
+			CodeChallenge: oauthChallenge(oauthTestVerifier), CodeChallengeMethod: "S256", Resource: resource, IP: "203.0.113.9",
+		})
+		if err != nil {
+			t.Fatalf("authorize %s: %v", resource, err)
+		}
+		dto, err := m.s.OAuthConsentRequest(m.ctx, user, id)
+		if err != nil {
+			t.Fatalf("consent %s: %v", resource, err)
+		}
+		out := map[string]bool{}
+		for _, p := range dto.ParentTokens {
+			out[p.ID] = p.CoversResource
+		}
+		return out
+	}
+	if got := covers(oauthTestBase + "/mcp/" + b.Slug); !got[all.ID] || got[sel.ID] {
+		t.Fatalf("/mcp/%s covers = %v, want %s only", b.Slug, got, all.ID)
+	}
+	if got := covers(oauthTestBase + "/mcp/" + a.Slug); !got[all.ID] || !got[sel.ID] {
+		t.Fatalf("/mcp/%s covers = %v, want both", a.Slug, got)
+	}
+	if got := covers(oauthTestBase + "/mcp"); !got[all.ID] || !got[sel.ID] {
+		t.Fatalf("/mcp covers = %v, want both", got)
 	}
 }

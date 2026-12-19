@@ -926,7 +926,10 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		return nil, ChatRunSettings{}, err
 	}
 
-	history := buildAPIHistory(req.Settings.SystemPrompt, runMessages, s.modelHasVision(ctx, owner, req.Settings))
+	// The vision flag only shapes replayed tool results, so the model listing
+	// behind it is read only when the history holds one.
+	vision := hasToolMessage(runMessages) && s.modelHasVision(ctx, owner, req.Settings)
+	history := buildAPIHistory(req.Settings.SystemPrompt, runMessages, vision)
 	// The stored messages reference their images by url; the run's upstream gets
 	// the images themselves (see resolveChatBlobRefs). The turn being sent is in
 	// runMessages with its bytes inline already, so only the older references are
@@ -1039,6 +1042,19 @@ func emptyContent(content json.RawMessage) bool {
 		return true
 	case json.Unmarshal(content, &s) == nil:
 		return strings.TrimSpace(s) == ""
+	}
+	return false
+}
+
+// hasToolMessage reports whether any of messages is a tool result.
+func hasToolMessage(messages []json.RawMessage) bool {
+	for _, m := range messages {
+		var pm struct {
+			Role string `json:"role"`
+		}
+		if json.Unmarshal(m, &pm) == nil && pm.Role == "tool" {
+			return true
+		}
 	}
 	return false
 }
@@ -1528,7 +1544,7 @@ func (s *Service) commitTurnWithRetention(ctx context.Context, chatID string, ro
 		return nil, err
 	}
 	// Tool results are the first thing to give when the document nears its cap
-	// (see the chat tool calling chapter): the answer must not fail with portal.chat_too_large because of
+	// (mcp-gateway.md §15, compaction): the answer must not fail with portal.chat_too_large because of
 	// them. A document without tool messages is not touched.
 	capBytes := float64(MaxChatContentBytes)
 	budget := int(ToolResultCompactAt*capBytes) - len(doc.Settings) - 64
