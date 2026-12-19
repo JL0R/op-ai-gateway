@@ -393,10 +393,15 @@ Kind `builtin_images`. Tools are `generate_image` and `edit_image`.
 The tool call becomes an ordinary gateway image request **as the calling token's principal**
 (designer's call):
 - The image built-in sends a loopback request to the gateway's own `/v1/images/generations` or
-  `/v1/images/edits` carrying **the caller's original bearer**. That is the same credential,
-  presented to the same gateway, never to a third party.
-- This works for user and service tokens alike. The chat's trusted loopback pair
-  (`X-OP-Internal-User`) names only users, and widening it would touch the auth boundary.
+  `/v1/images/edits`, authenticated by principal kind:
+  - **User principals** (an API token on `/mcp`, an OAuth grant, a portal chat run) use the
+    existing trusted loopback pair naming the user (`X-OP-Internal-User`, as chat runs do).
+    They also send the run-as header naming the effective token: the API token itself, the OAuth
+    grant's parent token, or the chat's run-as token when one is set. `AuthorizeRunAsToken`
+    already accepts any active token of that user, so the token's settings apply. This needs no
+    widening of the loopback auth, because the pair still names only users.
+  - **Service principals** (only via an API token on `/mcp`) forward the caller's original
+    bearer: the same credential, presented to the same gateway, never to a third party.
 - The stateless helpers of `chat_runs_images.go` (`imagePartsFrom`, `imageMediaType`,
   `upstreamErrorCode`) are unexported in package `gateway`. They move to a small shared package
   (for example `internal/imagewire`) that both `gateway` and `mcpgw` import.
@@ -737,7 +742,7 @@ Operator decisions:
 |---|---|
 | `transport` | `http` (the image serves Streamable HTTP on the definition's `port`) or `stdio` (the image speaks MCP over stdin/stdout; the definition has no port) |
 | `mcp_path` | for `http`: the path of the MCP endpoint in the container, default `/mcp` |
-| `identity` | `jwt` (one shared instance; each request carries a gateway JWT) or `per_user` (one instance per user; identity and credentials as environment) |
+| `identity` | `jwt` (one shared instance; each request carries a gateway JWT; **`http` only**), `per_user` (one instance per user; identity and credentials as environment) or `none` (one shared instance without user identity, for servers that need none) (`400 mcp.identity_transport_invalid` for `jwt` with `stdio`) |
 | `user_credentials` | for `per_user`: up to 10 declared credential fields `{name, label, env, required}`; `env` must match `^[A-Z][A-Z0-9_]{0,63}$` and must not collide with the definition's env or the `OP_*` names below |
 | `max_instances` | for `per_user`: default 20, range 1 to 200; at the limit, the least recently used idle instance is stopped, or the call fails with `instance_limit` when none is idle |
 | `approval` | `auto` or `required` (§17.3); default `required` for container servers and `auto` for the built-ins |
@@ -756,11 +761,14 @@ Operator decisions:
   router moves it into `Authorization` for the container and deletes `X-OP-MCP-Authorization`
   for every other container.
 - **Per-user instances** are addressed as `/c/<container id>/u/<instance key>/…`.
-  - The instance key is `hex(sha256(container id | user id | credentials version))[:24]`, so
-    changing credentials yields a new instance and the old one idles out.
-  - On the request that creates an instance, the gateway sends the instance environment in
-    `X-OP-Instance-Env`: base64 JSON of `{name: value}`, the identity variables plus the
-    decrypted user credentials.
+  - The instance key is `hex(sha256(container id | user id | credentials version | identity
+    hash))[:24]`. The identity hash covers email, name and groups, so changing credentials or
+    identity yields a new instance and the old one idles out.
+  - The gateway sends the instance environment **only when the agent asks for it**. A request to
+    an instance that does not exist and carries no `X-OP-Instance-Env` header is answered
+    `409 instance_env_required` by the router. The gateway then retries once with the header:
+    base64 JSON of `{name: value}`, the identity variables plus the decrypted user credentials.
+    So credentials travel only when an instance is created.
   - The agent uses the header **only to create** the instance. It never logs or caches the
     header, never writes it to its disk cache, and deletes it before forwarding.
   - The header travels only on the router's existing transport: TLS with the agent's leaf, or
@@ -768,8 +776,8 @@ Operator decisions:
   - An existing instance ignores the header.
 - **Identity variables** for `per_user`:
   - `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`;
-  - `OP_USER_GROUPS` (comma-separated group names);
-  - `OP_PROJECT_ID` (the token's project, possibly empty).
+  - `OP_USER_GROUPS` (comma-separated group names).
+  - No project variable: the project belongs to a token, while an instance belongs to a user.
 - The workload document carries, per MCP container: `workload_type`, `transport`,
   `per_user`, `max_instances`. Per-user instances are **not** listed in the document; the agent
   creates them on demand from the definition plus the header, and reports them in its status
@@ -785,22 +793,34 @@ For `transport = stdio`:
   `StdinOnce = false`, and no published port.
 - The Docker client gains `Attach` (hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1`,
   demultiplexing the stdout stream; stderr goes to the log hub as today).
-- The agent's router offers the container as **Streamable HTTP**, using the SDK's server-side
-  transport in the agent: requests are written as newline-delimited JSON-RPC to stdin, and
-  responses and notifications are read from stdout.
-- One stdio process serves one client stream at a time, so the bridge serialises requests per
-  instance. It handles both protocol eras by forwarding messages unchanged; stdio servers
-  negotiate their own revision.
+- The bridge is a **raw message relay, not an MCP server** (designer's call). The SDK's server
+  transport cannot serve both protocol eras on one connection, and a stdio process accepts only
+  one `initialize`.
+- **Opening the relay:** the gateway opens `GET /c/<id>[/u/<key>]/stdio` on the router with
+  `Connection: Upgrade` and `Upgrade: op-mcp-stdio`. After `101 Switching Protocols` both
+  directions carry newline-delimited JSON-RPC: what the gateway writes goes to stdin, and what
+  stdout produces comes back. The agent uses no MCP library.
+- **One relay per instance at a time.** A new relay to the same instance closes the old one
+  and **restarts the process**, so a fresh `initialize` always meets a fresh process.
+- **The gateway's side:** one long-lived SDK client session per stdio instance, over a custom
+  `mcp.Transport` on that relay. It negotiates whatever initialize-era revision the stdio server
+  speaks. Calls for that instance are multiplexed over the session by JSON-RPC ids. The session
+  is reopened (and the process restarted) after a relay break or a gateway restart.
 - A stdio server that exits ends its instance; the next request starts a new one (on_demand).
-- The agent module (`op-ai-server-agent`) gains the go-sdk dependency for this bridge only,
-  confined by its archtest to `internal/wlrt/mcpbridge`.
 - The agent declares the feature flag `workload_mcp` and bumps its minor version. The gateway
-  hides `transport = stdio` and `per_user` for agents without the flag.
+  refuses **every** container MCP server on agents without the flag
+  (`400 mcp.agent_unsupported`), because even `http` + `jwt` needs the router's header move.
 
 ### 16.4 The per-server JWT
 
 The gateway is the authorization server for its container MCP servers.
 
+- **Base URL:** JWTs (and OAuth, §18) need a fixed public base URL: `OP_AI_GATEWAY_PUBLIC_URL`.
+  While it is unset or still the default `http://localhost:8080` (the existing code treats that
+  as "not configured"), creating a `jwt` container server and the OAuth endpoints are refused
+  with `409 mcp.public_url_required`, and the portal shows the hint. One host name only; a
+  gateway reachable under several names uses its configured one for `iss`, `aud` and the
+  resource.
 - **Keys:** ES256. One active signing key, stored sealed (`enc:`). It is rotated every 90 days;
   the old key stays in the JWKS for 7 days after rotation. Rotation is automatic, and there is a
   manual "rotate now" admin action.
@@ -873,8 +893,12 @@ Operator decisions:
 - New chats start from a per-user default selection (user preference `mcp_default_server_ids`,
   empty by default).
 - The chat toolbar shows a server picker. Ungranted servers drop out silently, as for tokens.
-- The model must support tools. The model list already knows which models do; for one that does
-  not, the picker is disabled with a hint.
+- **Tool support of the model:** today only llama.cpp and Ollama probes report it, per server
+  mapping; vendor models report nothing. The user-facing model DTO gains `tools`:
+  - `false` only when every known mapping of the model reports no tool support;
+  - otherwise `true`, so unknown counts as capable.
+  For a `false` model the picker is disabled with a hint. A model that turns out not to handle
+  tools simply answers without calling them.
 
 ### 17.2 The loop
 
@@ -887,10 +911,26 @@ Operator decisions:
 - **Limits:** at most 20 tool rounds and 50 tool calls per assistant answer (designer's call).
   At the limit the tools are withdrawn for a final round.
 - Each round's model usage is an ordinary usage row of the chat run, as today.
-- **Persistence:** every round is checkpointed to the chat history as it happens: the assistant
-  turn's tool calls, each tool result, and the run state. A gateway restart resumes nothing
-  mid-tool. The run ends `failed` with reason `interrupted`, as text runs do today, and the user
-  can retry.
+- **Persistence:** every round is checkpointed to the chat document as it happens: the
+  assistant turn's tool calls and each tool result. Runs themselves stay in memory, as today, and
+  nothing resumes mid-tool after a restart. The frontend's existing rule then applies: a pending
+  last turn with no active run shows as interrupted, and the user can retry.
+- **Chat document format:**
+  - an assistant message gains `tool_calls` (`id`, `server_slug`, `tool`, `arguments`);
+  - a new message role `tool` (`tool_call_id`, `content` parts, `outcome`);
+  - an assistant message may also carry `pending_approval: [call ids]` (§17.3).
+  - The writer (`writeAssistant`) writes the assistant message **and** the tool messages that
+    follow it. `ChatAPIMessage` and `buildAPIHistory` carry tool calls and tool results to the
+    model. The UI document (`chatDoc.ts`) learns the `tool` role.
+- **Storage and replay of results** (designer's call):
+  - a result is given to the model in the live round up to 100 000 characters;
+  - it is **stored** cut to 20 000 characters, with the cut marked;
+  - image parts are stored as chat blobs, never inline;
+  - later user turns replay earlier tool calls and their stored results, so the model keeps its
+    context.
+  - When storing a round would push the document over 80 % of `MaxChatContentBytes`, the oldest
+    stored results of the chat are cut to 2 000 characters first. The answer is never lost to
+    `portal.chat_too_large` because of tool results.
 - **Tool results to the model:**
   - text as text;
   - `image` content as image parts when the model accepts images, otherwise a text note
@@ -905,15 +945,21 @@ Operator decisions:
 - A tool call needs approval when its server's `approval` is `required` **and** the chat's
   `tools_always_allow` is off. The chat setting defaults to off and the user toggles it in the
   chat.
-- A call needing approval puts the run into the new state `awaiting_approval`, with the pending
-  calls stored on the run (tool, server, arguments). The run holds no upstream connection while
-  waiting.
-- `POST /api/portal/chats/{id}/runs/{run_id}/approvals` takes `{decisions: [{call_id, allow:
-  bool}], always_allow_chat?: bool}`. Allowed calls run, and denied ones return the tool error
-  `denied_by_user` to the model. Then the loop continues.
-- A run waits up to 24 hours. After that it ends `failed`, reason `approval_timeout`.
-- Calls of servers set to `auto` in the same round run without waiting. Only the calls needing
-  approval wait.
+- **Waiting is not a run** (designer's call). When a round contains calls needing approval:
+  1. the executor first runs that round's `auto` calls;
+  2. it stores the assistant message with its tool calls, the finished results and
+     `pending_approval: [call ids]` in the chat document;
+  3. it **ends the run** with the new terminal status `awaiting_approval`.
+  So no run slot is held, the per-user run limit is not touched, the chat stays editable, and a
+  gateway restart loses nothing.
+- `POST /api/portal/chats/{id}/approvals` takes `{decisions: [{call_id, allow: bool}],
+  always_allow_chat?: bool}`.
+  - It starts a **continuation run** with the normal run limits: allowed calls execute, denied
+    ones get the tool error `denied_by_user`, and the loop continues.
+  - Answering is allowed only while the chat's last assistant message has those pending ids
+    (`409 chat.no_pending_approval` otherwise).
+- Pending approvals do not expire. A new user message in the chat answers every pending call
+  `denied_by_user` (stored as such) before the new turn.
 - The frontend shows pending approvals in the chat, in the chat list (badge), and as a
   notification when the browser is open.
 
@@ -922,7 +968,8 @@ Operator decisions:
 - Tool calls appear in the assistant turn as collapsible blocks: server, tool and arguments; the
   result collapsed by default; images inline.
 - While the run is active, the existing run stream (SSE or poll, whichever chat runs use today)
-  carries tool-call and approval events. Reloading the page renders the stored history.
+  carries tool-call events. A run ending `awaiting_approval` shows the approval controls.
+  Reloading the page renders the stored history, pending approvals included.
 
 ## 18. Step 4: OAuth browser login for MCP clients
 
