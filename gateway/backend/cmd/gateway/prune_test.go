@@ -563,3 +563,37 @@ func TestRotateMcpKeyOnceSwallowsErrors(t *testing.T) {
 		t.Fatalf("calls = %d", len(r.nows))
 	}
 }
+
+// The memory (dev) driver keeps MCP tool calls, image ids and OAuth codes and
+// tokens in RAM as well, so it starts the same sweepers (the retention read
+// from its in-memory system settings), and its cleanup stops them.
+func TestMemoryDepsStartsTheMcpPruneLoops(t *testing.T) {
+	t.Setenv("OP_AI_GATEWAY_DEV_TOKEN", "")
+	orig := startMcpPruneLoops
+	t.Cleanup(func() { startMcpPruneLoops = orig })
+	var got mcpPruner
+	stopped := false
+	startMcpPruneLoops = func(p mcpPruner) context.CancelFunc {
+		got = p
+		return func() { stopped = true }
+	}
+	_, cleanup, err := memoryDeps(config.Config{Addr: "127.0.0.1:8080", DBDriver: "memory"})
+	if err != nil {
+		t.Fatalf("memoryDeps: %v", err)
+	}
+	if got == nil {
+		t.Fatal("memoryDeps started no MCP prune loops")
+	}
+	if _, err := got.SystemSettings(context.Background()); err != nil {
+		t.Fatalf("the pruner's settings read: %v", err)
+	}
+	if n, err := got.PruneMcpToolCalls(context.Background(), time.Now()); err != nil || n != 0 {
+		t.Fatalf("PruneMcpToolCalls = %d, %v", n, err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if !stopped {
+		t.Fatal("cleanup did not stop the MCP prune loops")
+	}
+}

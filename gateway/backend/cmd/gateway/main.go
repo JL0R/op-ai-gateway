@@ -807,6 +807,11 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 	// persistent-vs-fallback branch to resolve, unlike sqlDeps.
 	captures := store.NewMemoryCaptureStore(cfg.CaptureMemoryMaxBytes)
 	chats := store.NewMemoryChatStore(cfg.CaptureMemoryMaxBytes)
+	// The MCP sweepers run here too: the memory store keeps tool calls, image
+	// ids and OAuth codes and tokens in RAM, which would otherwise grow for the
+	// life of the process. The retention setting comes from the in-memory
+	// system settings.
+	cancelMcpPrune := startMcpPruneLoops(memoryMcpPruner{MemoryStore: routeStore, settings: systemSettings})
 
 	return buildRuntime(cfg, depsBackend{
 		Users:                 directory,
@@ -823,8 +828,22 @@ func memoryDeps(cfg config.Config) (gateway.ServerDeps, func() error, error) {
 		Chats:                 chats,
 		SettingsVolatile:      true,
 		Account:               account.NewAPIWithTracing(acct),
-		Cleanup:               func() error { return nil },
+		Cleanup: func() error {
+			cancelMcpPrune()
+			return nil
+		},
 	})
+}
+
+// memoryMcpPruner is the memory driver's mcpPruner: the route store's prune
+// methods and the in-memory system settings.
+type memoryMcpPruner struct {
+	*routing.MemoryStore
+	settings *portal.MemorySystemSettings
+}
+
+func (p memoryMcpPruner) SystemSettings(ctx context.Context) (map[string]string, error) {
+	return p.settings.SystemSettings(ctx)
 }
 
 // captureBackend is any store usable as both the write side (gateway) and the
@@ -1337,9 +1356,10 @@ func sqlDeps(cfg config.Config, sqlStore *store.SQLStore, driverCleanup func() e
 			return baseCleanup()
 		}
 	}
-	// MCP sweepers (tool-call retention daily, expired image ids hourly): SQL
-	// only, run regardless of the module switch so rows from an earlier enabled
-	// period still age out.
+	// MCP sweepers (tool-call retention daily, expired image ids hourly, OAuth
+	// codes, tokens and clients): run regardless of the module switch so rows
+	// from an earlier enabled period still age out (memoryDeps starts the same
+	// loops over the memory store).
 	cancelMcpPrune := startMcpPruneLoops(sqlStore)
 	baseCleanupForMcp := cleanup
 	cleanup = func() error {

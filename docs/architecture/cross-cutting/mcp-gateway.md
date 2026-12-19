@@ -243,7 +243,7 @@ These are deliberate design decisions; keep them when simplifying.
 - Each call also produces an OTel span `mcp.tools/call` (attributes `mcp.server_slug`, `mcp.tool`,
   `mcp.outcome`) and the structured log line `mcp tool call`, both without arguments.
 - A failure to store the record is logged and never fails the call.
-- **Retention.** A sweeper in the gateway process (SQL stores only) deletes `mcp_tool_calls` rows
+- **Retention.** A sweeper in the gateway process (every store driver, the RAM dev store included) deletes `mcp_tool_calls` rows
   older than the system setting `mcp_call_retention_days` (default 90, range 1 to 3650; a write
   outside the range is `400 system.mcp_call_retention_days_invalid`, an unset or invalid stored value
   reads the default). It runs once a day, re-reads the setting on every pass, so a change applies at
@@ -488,7 +488,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
   Another principal's id, an expired id and an unknown or malformed `img_…` all give the same tool
   error `image_not_found`.
 - At most **200** live ids per principal; storing one more evicts the oldest (done by the store). A
-  sweeper (hourly, SQL stores only) deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
+  sweeper (hourly, every store driver) deletes expired rows (`PruneExpiredMcpImages`); expiry is also checked on every read.
 - If keeping an id fails after the image was made (and billed), the images are still returned. The
   ids stored before the failure are all listed, so no stored row goes unreported; the text then says
   `(N of M images could not be kept)`, or `image ids: none (the images could not be kept)`; the cause
