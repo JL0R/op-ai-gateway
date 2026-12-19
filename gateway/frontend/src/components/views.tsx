@@ -44,6 +44,7 @@ import { Dashboard } from './Dashboard';
 import { Chat } from './Chat';
 import { TokenList } from './TokenList';
 import { ConnectAppsSection } from './ConnectAppsSection';
+import { ConnectedAppsSection } from './ConnectedAppsSection';
 import { Activity } from './Activity';
 import { ModelList } from './ModelList';
 import { ModelGroupSection } from './ModelGroupSection';
@@ -196,6 +197,7 @@ export const viewRegistry: Record<View, ViewEntry> = {
           loading={ctx.loading}
         />
         <ConnectAppsSection t={ctx.t} api={ctx.api} />
+        {ctx.mcpEnabled && <ConnectedAppsSection t={ctx.t} api={ctx.api} />}
       </>
     ),
   },

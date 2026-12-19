@@ -33,6 +33,7 @@ import { PreferencesProvider } from './components/shared/preferences';
 import { ConnectionProvider } from './components/shared/connection';
 import { Login } from './components/Login';
 import { SetPassword } from './components/SetPassword';
+import { OAuthConsent } from './components/OAuthConsent';
 import { navItems, viewRegistry, type ViewGateCtx, type ViewRenderCtx } from './components/views';
 import { NavSidebar } from './components/NavSidebar';
 import { SystemAdminModeControl } from './components/SystemAdminModeControl';
@@ -133,6 +134,16 @@ export default function App() {
     window.location.pathname === `${import.meta.env.BASE_URL}set-password`
       ? new URLSearchParams(window.location.search).get('token')
       : null;
+
+  // The OAuth consent page (spec 18.3): /oauth/authorize always sends the
+  // browser to <base>oauth/consent?request=<id>. The login shows in place and
+  // the consent renders on this same path once the user is signed in.
+  const onConsentPath =
+    typeof window !== 'undefined' &&
+    window.location.pathname === `${import.meta.env.BASE_URL}oauth/consent`;
+  const consentRequestId = onConsentPath
+    ? (new URLSearchParams(window.location.search).get('request') ?? '')
+    : null;
 
   const loadPortalData = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -486,6 +497,18 @@ export default function App() {
           setAuthState('loading');
           void loadPortalData();
         }}
+      />
+    );
+  }
+
+  if (consentRequestId !== null) {
+    return (
+      <OAuthConsent
+        t={t}
+        api={api}
+        requestId={consentRequestId}
+        locale={locale}
+        onSelectLocale={selectLocale}
       />
     );
   }

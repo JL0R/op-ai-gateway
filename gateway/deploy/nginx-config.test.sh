@@ -231,6 +231,28 @@ for f in nginx/locations.conf "$work/k8s-locations.conf"; do
     || bad "$f: the OAuth discovery location is gone -- MCP clients that know only the /mcp URL cannot log in"
   grep -q '^[[:space:]]*location /oauth/ { proxy_pass ' "$f" \
     || bad "$f: the /oauth/ location is gone -- MCP client registration and login depend on it"
+  # The OAuth consent page must refuse to be framed (clickjacking: the user picks the
+  # token a client inherits from there). The location sets both headers with `always`
+  # and serves the file itself (try_files /portal/index.html =404): a URI fallback is an
+  # internal redirect into `location /portal/`, which would drop the headers.
+  awk '
+       { line = $0; sub(/#.*/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line) }
+       line == "location = /portal/oauth/consent {" { inb = 1; next }
+       inb && line == "add_header Content-Security-Policy \"frame-ancestors '"'"'none'"'"'\" always;" { csp = 1 }
+       inb && line == "add_header X-Frame-Options \"DENY\" always;" { xfo = 1 }
+       inb && line == "try_files /portal/index.html =404;" { tf = 1 }
+       inb && line == "}" { inb = 0 }
+       END {
+         if (!csp) print "Content-Security-Policy frame-ancestors none missing"
+         if (!xfo) print "X-Frame-Options DENY missing"
+         if (!tf) print "try_files /portal/index.html =404 missing (a URI fallback drops the headers)"
+       }' "$f" > "$work/consent.txt"
+  grep -q '^[[:space:]]*location = /portal/oauth/consent {' "$f" \
+    || bad "$f: the OAuth consent location is gone -- the consent page would be frameable"
+  if [ -s "$work/consent.txt" ]; then
+    bad "$f: the OAuth consent location is incomplete:"
+    sed 's/^/      /' "$work/consent.txt"
+  fi
   grep -q 'location = /api/agent/v1/stream' "$f" \
     || bad "$f: the agent WebSocket location is gone -- the agent transport depends on it"
   grep -q 'location = /api/portal/transcription-live ' "$f" \

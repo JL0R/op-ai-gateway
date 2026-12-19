@@ -5112,6 +5112,11 @@ describe('MCP i18n keys', () => {
       'service.mcp_servers_failed',
       'resource_group.mcp_server_candidates_failed',
       'system.mcp_call_retention_days_invalid',
+      'oauth.request_not_found',
+      'oauth.parent_token_invalid',
+      'oauth.grant_not_found',
+      'oauth.rate_limited',
+      'oauth.request_failed',
     ]) {
       const err = new PortalApiError(400, code, 'raw backend text');
       for (const locale of ['de', 'en'] as const) {

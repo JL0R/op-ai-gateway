@@ -1217,6 +1217,15 @@ random id, and the browser is sent (`302`) to the portal's consent route
 enrolled) in place on any route while there is no session and stays on the route afterwards, so this
 one redirect is the login with return.
 
+The consent page (`OAuthConsent` in the portal frontend) refuses to be framed: the nginx location
+`= /portal/oauth/consent` (the shared `locations.conf` and the k8s ConfigMap) sends
+`Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, and serves
+`index.html` itself because a `try_files` URI fallback would redirect internally into `/portal/`
+and lose the headers. The SPA is served by nginx, never by the gateway process, and an edge proxy
+passes the upstream headers through. `nginx-config.test.sh` pins both headers in all three
+configurations. The portal's connected-applications list, the connections on a token's detail and
+the admin users' `oauth_grant_count` column are the frontend of the routes below.
+
 The consent page reads `GET /api/portal/oauth/requests/{id}`: client id and name, the redirect host,
 the resource (with the server's slug and name), the expiry and the **parent-token candidates**: the
 user's own active, unexpired user tokens with `gateway:use` and `mcp_access` other than `none`. Only a

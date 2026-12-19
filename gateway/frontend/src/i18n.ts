@@ -6343,6 +6343,50 @@ const de = {
     'Die Zugangsdatenfelder sind ungültig: höchstens 10, Schlüssel a-z, Umgebungsvariable A-Z, eindeutig, keine OP_-Namen, keine Kollision mit der Umgebung der Definition, und nur mit Identität „Pro Benutzer“.',
   errorMcpPublicUrlRequired:
     'Setze OP_AI_GATEWAY_PUBLIC_URL auf die öffentliche Adresse des Gateways, bevor du JWT-Identität oder OAuth nutzt.',
+  oauthConsentTitle: 'Anwendung verbinden',
+  oauthConsentIntro: (client: string) =>
+    `${client} möchte über OAuth auf deine MCP-Werkzeuge zugreifen.`,
+  oauthConsentClientLabel: 'Anwendung',
+  oauthConsentRedirectHostLabel: 'Kehrt zurück zu',
+  oauthConsentResourceLabel: 'Zugriff auf',
+  oauthConsentResourceAggregate: 'Alle MCP-Server deines Tokens',
+  oauthConsentParentLabel: 'Token, von dem die Verbindung erbt',
+  oauthConsentParentNote:
+    'Die Verbindung übernimmt live die Rechte und Limits dieses Tokens. Wird das Token gelöscht, deaktiviert oder läuft es ab, endet die Verbindung.',
+  oauthConsentNoToken:
+    'Du hast kein passendes Token. Es muss aktiv sein, den Scope gateway:use und MCP-Zugriff haben.',
+  oauthConsentCreateToken: 'Token anlegen',
+  oauthConsentReload: 'Neu laden',
+  oauthConsentAllow: 'Zulassen',
+  oauthConsentDeny: 'Ablehnen',
+  oauthConsentRedirecting: 'Du wirst zur Anwendung zurückgeleitet…',
+  oauthConsentLoading: 'Anfrage wird geladen…',
+  oauthConsentRequestGone:
+    'Diese Anfrage ist unbekannt, abgelaufen oder bereits entschieden. Starte die Verbindung in deiner Anwendung neu.',
+  oauthAppsHeading: 'Verbundene Anwendungen',
+  oauthAppsIntro:
+    'Anwendungen, die du per OAuth mit dem MCP-Endpunkt verbunden hast. Sie erben die Rechte des jeweiligen Tokens.',
+  oauthAppsEmpty: 'Noch keine Anwendung verbunden.',
+  oauthAppsColApp: 'Anwendung',
+  oauthAppsColResource: 'Ressource',
+  oauthAppsColParent: 'Token',
+  oauthAppsColConnected: 'Verbunden',
+  oauthAppsColLastUsed: 'Zuletzt genutzt',
+  oauthAppsDisconnect: 'Trennen',
+  oauthAppsDisconnectTitle: (client: string) => `${client} trennen?`,
+  oauthAppsDisconnectBody: 'Die Anwendung verliert den Zugriff sofort und muss sich neu anmelden.',
+  oauthTokenConnectionsHeading: 'Verbundene Anwendungen',
+  oauthTokenConnectionsNote:
+    'Diese OAuth-Verbindungen erben live von diesem Token. Löschst oder deaktivierst du das Token, enden sie.',
+  oauthTokenConnectionsEmpty: 'Keine Anwendung erbt von diesem Token.',
+  tableOAuthGrants: 'MCP-Verbindungen',
+  errorOauthRequestNotFound: 'Die Anfrage ist unbekannt, abgelaufen oder bereits entschieden.',
+  errorOauthParentTokenInvalid:
+    'Wähle eines deiner aktiven Tokens mit gateway:use und MCP-Zugriff.',
+  errorOauthGrantNotFound: 'Die verbundene Anwendung wurde nicht gefunden.',
+  errorOauthRateLimited:
+    'Zu viele Client-Registrierungen von dieser Adresse. Versuche es später erneut.',
+  errorOauthRequestFailed: 'Die OAuth-Anfrage ist fehlgeschlagen.',
   errorMcpContainerInUse: 'Ein MCP-Server nutzt diese Container-Definition noch.',
   errorMcpContainerImmutable:
     'Die Container-Definition eines MCP-Servers kann nicht geändert werden.',
@@ -12262,6 +12306,47 @@ const en: PortalMessages = {
     'The credential fields are invalid: at most 10, key a-z, environment variable A-Z, unique, no OP_ names, no clash with the definition environment, and only with the "Per user" identity.',
   errorMcpPublicUrlRequired:
     'Set OP_AI_GATEWAY_PUBLIC_URL to the gateway public address before using JWT identity or OAuth.',
+  oauthConsentTitle: 'Connect application',
+  oauthConsentIntro: (client: string) => `${client} wants to use your MCP tools through OAuth.`,
+  oauthConsentClientLabel: 'Application',
+  oauthConsentRedirectHostLabel: 'Returns to',
+  oauthConsentResourceLabel: 'Access to',
+  oauthConsentResourceAggregate: 'All MCP servers of your token',
+  oauthConsentParentLabel: 'Token the connection inherits from',
+  oauthConsentParentNote:
+    'The connection takes this token rights and limits live. If the token is deleted, disabled or expires, the connection ends.',
+  oauthConsentNoToken:
+    'You have no suitable token. It must be active, have the gateway:use scope and MCP access.',
+  oauthConsentCreateToken: 'Create a token',
+  oauthConsentReload: 'Reload',
+  oauthConsentAllow: 'Allow',
+  oauthConsentDeny: 'Deny',
+  oauthConsentRedirecting: 'Taking you back to the application…',
+  oauthConsentLoading: 'Loading the request…',
+  oauthConsentRequestGone:
+    'This request is unknown, expired or already decided. Start the connection again in your application.',
+  oauthAppsHeading: 'Connected applications',
+  oauthAppsIntro:
+    'Applications you connected to the MCP endpoint through OAuth. They inherit the rights of their token.',
+  oauthAppsEmpty: 'No application connected yet.',
+  oauthAppsColApp: 'Application',
+  oauthAppsColResource: 'Resource',
+  oauthAppsColParent: 'Token',
+  oauthAppsColConnected: 'Connected',
+  oauthAppsColLastUsed: 'Last used',
+  oauthAppsDisconnect: 'Disconnect',
+  oauthAppsDisconnectTitle: (client: string) => `Disconnect ${client}?`,
+  oauthAppsDisconnectBody: 'The application loses access immediately and has to sign in again.',
+  oauthTokenConnectionsHeading: 'Connected applications',
+  oauthTokenConnectionsNote:
+    'These OAuth connections inherit live from this token. If you delete or disable the token, they end.',
+  oauthTokenConnectionsEmpty: 'No application inherits from this token.',
+  tableOAuthGrants: 'MCP connections',
+  errorOauthRequestNotFound: 'The request is unknown, expired or already decided.',
+  errorOauthParentTokenInvalid: 'Choose one of your active tokens with gateway:use and MCP access.',
+  errorOauthGrantNotFound: 'The connected application was not found.',
+  errorOauthRateLimited: 'Too many client registrations from this address. Try again later.',
+  errorOauthRequestFailed: 'The OAuth request failed.',
   errorMcpContainerInUse: 'An MCP server still uses this container definition.',
   errorMcpContainerImmutable: 'The container definition of an MCP server cannot be changed.',
   errorContainerMcpNotLinkable:

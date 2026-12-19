@@ -49,6 +49,7 @@ import { Field } from './shared/Field';
 import { CheckboxGroup } from './shared/CheckboxGroup';
 import { SearchableSelect } from './shared/SearchableSelect';
 import { Breadcrumbs } from './shared/Breadcrumbs';
+import { TokenOAuthConnections } from './TokenOAuthConnections';
 import {
   TokenMcpAccessField,
   emptyMcpAccessDraft,
@@ -121,7 +122,9 @@ export function TokenList({
     | 'usableVendorAccounts'
     | 'vendorAccountGroups'
   > &
-    Partial<Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls' | 'connectBinaries'>>;
+    Partial<
+      Pick<PortalApi, 'myMcpServers' | 'tokenMcpCalls' | 'connectBinaries' | 'tokenOAuthGrants'>
+    >;
   tokens: PortalToken[];
   setTokens: Dispatch<SetStateAction<PortalToken[]>>;
   role: string;
@@ -958,6 +961,13 @@ export function TokenList({
                 connectApi={
                   api.connectBinaries ? { connectBinaries: api.connectBinaries } : undefined
                 }
+              />
+            )}
+            {mcpEnabled && editing && api.tokenOAuthGrants && (
+              <TokenOAuthConnections
+                t={t}
+                tokenId={mode.edit.id}
+                load={api.tokenOAuthGrants.bind(api)}
               />
             )}
             {mcpEnabled && api.myMcpServers && (

@@ -167,6 +167,19 @@ data:
         try_files $uri $uri/ /portal/index.html;
     }
 
+    # The OAuth consent page (MCP OAuth login, spec 18.3): the user approves here which of
+    # their tokens a client inherits from, so a page that frames it could trick a click
+    # (clickjacking). It refuses every frame, by CSP and by the older header for browsers
+    # that predate it. An exact-match location, and try_files names the file itself rather
+    # than falling back to a URI: a URI fallback is an internal redirect that lands in
+    # `location /portal/` and loses these headers. add_header here replaces any inherited
+    # add_header, so both are set in this block.
+    location = /portal/oauth/consent {
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options "DENY" always;
+        try_files /portal/index.html =404;
+    }
+
     location ~* ^/portal/assets/ {
         expires 1y;
         add_header Cache-Control "public, immutable";

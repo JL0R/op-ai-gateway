@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PortalApiError, type OAuthConsentRequest } from '../api';
+import { messages, type Locale } from '../i18n';
+import { ThemeControlsContext, type ThemeControls } from '../theme/useThemeControls';
+import { OAuthConsent } from './OAuthConsent';
+
+afterEach(cleanup);
+
+const themeControls = {
+  brand: { mark: { type: 'text', text: 'OP' }, title: 'AI Gateway' },
+  productName: 'OP',
+} as unknown as ThemeControls;
+
+const request = (over: Partial<OAuthConsentRequest> = {}): OAuthConsentRequest => ({
+  request_id: 'req1',
+  client_id: 'c1',
+  client_name: 'Acme Client',
+  redirect_host: 'client.example',
+  resource: 'https://gw.example/mcp',
+  parent_tokens: [
+    { id: 'tok1', name: 'Laptop', mcp_access: 'all' },
+    { id: 'tok2', name: 'CI', mcp_access: 'all', project_name: 'Build' },
+  ],
+  expires_at: '2026-12-19T12:00:00Z',
+  ...over,
+});
+
+for (const locale of ['de', 'en'] as readonly Locale[]) {
+  const t = messages[locale];
+
+  function setup(
+    data: OAuthConsentRequest | Error,
+    decide = vi.fn(async () => ({ redirect_url: 'https://client.example/cb?code=abc' })),
+  ) {
+    const api = {
+      oauthConsentRequest: vi.fn(async () => {
+        if (data instanceof Error) throw data;
+        return data;
+      }),
+      decideOAuthConsent: decide,
+    };
+    const navigate = vi.fn();
+    render(
+      <ThemeControlsContext.Provider value={themeControls}>
+        <OAuthConsent
+          t={t}
+          api={api}
+          requestId="req1"
+          locale={locale}
+          onSelectLocale={vi.fn()}
+          navigate={navigate}
+        />
+      </ThemeControlsContext.Provider>,
+    );
+    return { api, navigate };
+  }
+
+  describe(`OAuthConsent [${locale}]`, () => {
+    it('shows the client, redirect host, resource and the token picker', async () => {
+      setup(request());
+      expect(await screen.findByText(t.oauthConsentIntro('Acme Client'))).toBeInTheDocument();
+      expect(screen.getByText('client.example')).toBeInTheDocument();
+      expect(screen.getByText('https://gw.example/mcp')).toBeInTheDocument();
+      expect(screen.getByText(t.oauthConsentResourceAggregate)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: t.oauthConsentAllow })).toBeDisabled();
+      fireEvent.mouseDown(screen.getByLabelText(t.oauthConsentParentLabel));
+      const list = within(await screen.findByRole('listbox'));
+      expect(list.getByRole('option', { name: 'Laptop' })).toBeInTheDocument();
+      expect(list.getByRole('option', { name: 'CI (Build)' })).toBeInTheDocument();
+    });
+
+    it('names the server of a single-server resource', async () => {
+      setup(request({ server_slug: 'web', server_name: 'Web Search' }));
+      expect(await screen.findByText('Web Search')).toBeInTheDocument();
+    });
+
+    it('links to token creation when there is no candidate', async () => {
+      setup(request({ parent_tokens: [] }));
+      expect(await screen.findByText(t.oauthConsentNoToken, { exact: false })).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: t.oauthConsentCreateToken })).toHaveAttribute(
+        'href',
+        import.meta.env.BASE_URL,
+      );
+      expect(screen.getByRole('button', { name: t.oauthConsentAllow })).toBeDisabled();
+    });
+
+    it('allows with the chosen parent token and navigates to the redirect', async () => {
+      const { api, navigate } = setup(request());
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.mouseDown(screen.getByLabelText(t.oauthConsentParentLabel));
+      fireEvent.click(await screen.findByRole('option', { name: 'CI (Build)' }));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      await waitFor(() =>
+        expect(navigate).toHaveBeenCalledWith('https://client.example/cb?code=abc'),
+      );
+      expect(api.decideOAuthConsent).toHaveBeenCalledWith('req1', {
+        allow: true,
+        parent_token_id: 'tok2',
+      });
+    });
+
+    it('preselects a single candidate', async () => {
+      const { api, navigate } = setup(
+        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+      );
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      await waitFor(() => expect(navigate).toHaveBeenCalled());
+      expect(api.decideOAuthConsent).toHaveBeenCalledWith('req1', {
+        allow: true,
+        parent_token_id: 'only',
+      });
+    });
+
+    it('denies without a token and navigates to the redirect', async () => {
+      const { api, navigate } = setup(request());
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentDeny }));
+      await waitFor(() =>
+        expect(navigate).toHaveBeenCalledWith('https://client.example/cb?code=abc'),
+      );
+      expect(api.decideOAuthConsent).toHaveBeenCalledWith('req1', {
+        allow: false,
+        parent_token_id: '',
+      });
+    });
+
+    it('shows a decision error and stays on the page', async () => {
+      const decide = vi.fn(async () => {
+        throw new PortalApiError(400, 'oauth.parent_token_invalid', 'raw');
+      });
+      const { navigate } = setup(
+        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+        decide,
+      );
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(t.errorOauthParentTokenInvalid);
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('explains an expired or unknown request', async () => {
+      setup(new PortalApiError(404, 'oauth.request_not_found', 'gone'));
+      expect(await screen.findByText(t.oauthConsentRequestGone)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: t.oauthConsentAllow })).not.toBeInTheDocument();
+    });
+  });
+}

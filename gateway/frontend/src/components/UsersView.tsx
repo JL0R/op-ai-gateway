@@ -281,6 +281,13 @@ export function UsersView({
         />
       ),
     },
+    {
+      id: 'oauthGrants',
+      label: t.tableOAuthGrants,
+      value: (u) => String(u.oauth_grant_count ?? 0),
+      numeric: true,
+      searchable: false,
+    },
   ];
 
   const rowActions = (user: AdminUser): RowAction[] => {
