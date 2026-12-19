@@ -514,11 +514,8 @@ type Server struct {
 	mcpDirectory mcpgw.Directory
 	// mcpMinter mints the per-server JWTs of identity jwt container servers
 	// (built with ServerDeps.PublicURL, the value main also hands the portal's
-	// SetMcpPublicURL). mcpRouterClients holds one client per container router
-	// transport for the MCP core's pooled sessions (mcpRouterClient).
-	mcpMinter          *mcpMinter
-	mcpRouterClientsMu sync.Mutex
-	mcpRouterClients   map[*http.Transport]*http.Client
+	// SetMcpPublicURL).
+	mcpMinter *mcpMinter
 	// mcpSealer seals and opens the encrypted_content of hosted web search
 	// results (the portal, like the MCP image ids; a test swaps a fake).
 	mcpSealer mcpBlobSealer

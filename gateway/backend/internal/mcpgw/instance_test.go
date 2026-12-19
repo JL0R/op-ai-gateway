@@ -4,6 +4,7 @@
 package mcpgw
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
@@ -88,8 +89,8 @@ func TestPerUserRetryOnceOnEnvRequired(t *testing.T) {
 	})
 	before := e.router.count("tools/call")
 	res := e.callInProcess(t, "tokA", "files_echo")
-	if !res.IsError || resultText(res) != "container_unavailable: instance_env_required" {
-		t.Fatalf("result = %v %q", res.IsError, resultText(res))
+	if !res.IsError || resultTextOf(res) != "container_unavailable: instance_env_required" {
+		t.Fatalf("result = %v %q", res.IsError, resultTextOf(res))
 	}
 	if n := e.router.count("tools/call") - before; n != 2 {
 		t.Fatalf("tools/call sent %d times after the 409s, want 2", n)
@@ -99,26 +100,30 @@ func TestPerUserRetryOnceOnEnvRequired(t *testing.T) {
 	}
 }
 
-// TestServicePrincipalRefusedOnPerUser: a service has no credential store and
-// is refused on a per-user server without the router being asked.
+// TestServicePrincipalRefusedOnPerUser: a service has no credential store, so
+// a per-user server shows it no tools (tools/list lists exactly what the
+// caller may use) and a call is refused without the router being asked.
 func TestServicePrincipalRefusedOnPerUser(t *testing.T) {
 	e := newRemoteEnv(t, perUserSettings, nil, "echo")
 	if got := e.listInProcess(t, "tokA"); !slices.Equal(got, []string{"files_echo"}) {
 		t.Fatalf("list = %v", got)
 	}
-	if got := e.listInProcess(t, "tokS"); !slices.Equal(got, []string{"files_echo"}) {
-		t.Fatalf("service list = %v", got)
+	if got := e.listInProcess(t, "tokS"); len(got) != 0 {
+		t.Fatalf("service list = %v, want none", got)
 	}
 	before := len(e.router.requests())
-	res := e.callInProcess(t, "tokS", "files_echo")
-	if !res.IsError || res.ErrorCode != codeRefused || !strings.HasPrefix(resultText(res), "refused") {
+	if res := e.callInProcess(t, "tokS", "files_echo"); !res.IsError {
+		t.Fatalf("service call through the catalog = %+v", res)
+	}
+	res, err := e.g.remote.Call(context.Background(), e.principals["tokS"], e.srv, "echo", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if !res.IsError || !res.refused || res.ErrorCode != codeRefused || !strings.HasPrefix(resultTextOf(res), "refused") {
 		t.Fatalf("result = %+v", res)
 	}
 	if n := len(e.router.requests()); n != before {
 		t.Fatalf("the router was asked for a refused call (%d -> %d)", before, n)
-	}
-	if rec := e.lastRecord(t); rec.Outcome != OutcomeRefused || rec.ErrorCode != codeRefused || rec.ServiceID != "svc1" {
-		t.Fatalf("record = %+v", rec)
 	}
 }
 
@@ -130,8 +135,8 @@ func TestCredentialsMissingToolError(t *testing.T) {
 	e.ienv.setMissing(true)
 	before := len(e.router.requests())
 	res := e.callInProcess(t, "tokA", "files_echo")
-	if !res.IsError || res.ErrorCode != codeCredentialsMissing || !strings.Contains(resultText(res), "My MCP connections") ||
-		!strings.HasPrefix(resultText(res), "credentials_missing") {
+	if !res.IsError || res.ErrorCode != codeCredentialsMissing || !strings.Contains(resultTextOf(res), "My MCP connections") ||
+		!strings.HasPrefix(resultTextOf(res), "credentials_missing") {
 		t.Fatalf("result = %+v", res)
 	}
 	if n := len(e.router.requests()); n != before {
@@ -163,7 +168,8 @@ func TestPerUserTemplateInstanceList(t *testing.T) {
 	if n := len(e.router.requests()); n != len(reqs) {
 		t.Fatalf("the second user's list asked the router (%d -> %d)", len(reqs), n)
 	}
-	// A service sees the cached list but never triggers a template list.
+	// A service sees no tools of a per-user server and never triggers a
+	// template list.
 	e.clock.advance(11 * time.Minute)
 	if got := e.listInProcess(t, "tokS"); len(got) != 0 {
 		t.Fatalf("service list after expiry = %v", got)

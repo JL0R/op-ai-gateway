@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -17,13 +16,12 @@ import (
 // The stdio relay (spec §16.3): GET <base>[/u/<key>]/stdio with the
 // op-mcp-stdio upgrade; after 101 the connection carries newline-delimited
 // JSON-RPC both ways. A new relay to an instance restarts its process, so a
-// reopened session always meets a fresh process and initializes again.
+// reopened session always meets a fresh process and initializes again. The
+// router answers only once the instance runs; the router transport's header
+// budget (the definition's startup timeout plus grace) bounds that wait.
 const (
 	stdioPath         = "/stdio"
 	stdioUpgradeToken = "op-mcp-stdio"
-	// relayOpenTimeout bounds opening a relay: the router answers only once
-	// the instance runs, a cold start included.
-	relayOpenTimeout = 5 * time.Minute
 )
 
 // stdioTransport is the SDK Transport over one relay. Connect dials the
@@ -37,9 +35,7 @@ type stdioTransport struct {
 }
 
 func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, relayOpenTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dialCtx, http.MethodGet, t.endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -66,8 +62,8 @@ func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 		_ = res.Body.Close()
 		return nil, errors.New("mcpgw: the stdio relay is not a connection")
 	}
-	// The upgraded connection belongs to the caller once the 101 arrived:
-	// cancelling dialCtx no longer touches it.
+	// The upgraded connection belongs to the caller once the 101 arrived: the
+	// end of the opening call's context no longer touches it.
 	return (&mcp.IOTransport{Reader: conn, Writer: writeOnly{conn}}).Connect(ctx)
 }
 

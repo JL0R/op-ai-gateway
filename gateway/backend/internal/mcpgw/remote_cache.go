@@ -21,11 +21,16 @@ import (
 //   - A successful list is shown for ListTTL (10 min) and is not refreshed
 //     while it is that fresh.
 //   - A stale or missing list is refreshed by the next request, at most once
-//     per ColdListEvery (10 min) per server, since a list can cold-start the
-//     container. The request waits up to remoteListWait for it; meanwhile and
-//     while it runs the last known list stays visible. A failed refresh leaves
-//     the server without tools until a later one succeeds.
-//   - A server never reached contributes no tools.
+//     per ColdListEvery (10 min) per on_demand server, since a list can
+//     cold-start the container (an always-on, pinned container only keeps a
+//     30 s floor between attempts). A request never waits for the refresh of a
+//     server that has a last known list: that list is served, also while the
+//     refresh runs. A failed refresh leaves the server without tools until a
+//     later one succeeds.
+//   - A server never reached contributes no tools. Only a tools/list (and a
+//     call to that very server) waits for first lists, once for all of them
+//     with one overall deadline of remoteListWait, the refreshes running
+//     concurrently; initialize, ping and calls to other servers never wait.
 //   - A change of the server (NotifyChanged, e.g. enabling it) makes one
 //     refresh due regardless of the throttle; for a server without identity
 //     the gateway runs it at once.
@@ -34,12 +39,14 @@ import (
 //     A service never starts it.
 
 // listEntry is one server's cached list. running is non-nil while a refresh
-// runs and is closed when it ends.
+// runs and is closed when it ends. alwaysOn is what the last route said about
+// the container (pinned: listing cannot cold-start it).
 type listEntry struct {
 	tools     []Tool
 	fetched   time.Time
 	attempted time.Time
 	due       bool
+	alwaysOn  bool
 	running   chan struct{}
 }
 
@@ -75,6 +82,22 @@ func (c *listCache) tools(serverID string, now time.Time, ttl time.Duration) []T
 	return nil
 }
 
+// known reports whether serverID was ever listed.
+func (c *listCache) known(serverID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[serverID]
+	return e != nil && !e.fetched.IsZero()
+}
+
+// setAlwaysOn records whether serverID's container runs regardless of
+// requests.
+func (c *listCache) setAlwaysOn(serverID string, on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entryLocked(serverID).alwaysOn = on
+}
+
 // markDue makes one refresh of serverID due regardless of the throttle.
 func (c *listCache) markDue(serverID string) {
 	c.mu.Lock()
@@ -98,23 +121,34 @@ func (r *remote) maybeRefresh(ctx context.Context, p Principal, srv routing.McpS
 		if !e.fetched.IsZero() && now.Sub(e.fetched) < r.o.ListTTL {
 			return nil
 		}
-		if !e.attempted.IsZero() && now.Sub(e.attempted) < r.o.ColdListEvery {
+		every := r.o.ColdListEvery
+		if e.alwaysOn {
+			every = pinnedListRetry
+		}
+		if !e.attempted.IsZero() && now.Sub(e.attempted) < every {
 			return nil
 		}
 	}
 	if !canList(p, cs) {
 		return nil
 	}
-	previous := e.attempted
+	previous := listAttempt{at: e.attempted, due: e.due}
 	e.attempted, e.due, e.running = now, false, make(chan struct{})
 	go r.refresh(context.WithoutCancel(ctx), p, srv, cs, e, previous)
 	return e.running
 }
 
+// listAttempt is the throttle state a refresh replaced, given back when the
+// refresh never reached the router.
+type listAttempt struct {
+	at  time.Time
+	due bool
+}
+
 // refresh lists srv as p and stores the result. A list that never reached the
-// router (a refusal, missing credentials) gives the throttle back. A changed
-// list is announced to the open listen streams.
-func (r *remote) refresh(ctx context.Context, p Principal, srv routing.McpServer, cs mcpconf.ContainerSettings, e *listEntry, previous time.Time) {
+// router (a refusal, missing credentials) gives the throttle and a due mark
+// back. A changed list is announced to the open listen streams.
+func (r *remote) refresh(ctx context.Context, p Principal, srv routing.McpServer, cs mcpconf.ContainerSettings, e *listEntry, previous listAttempt) {
 	ctx, cancel := context.WithTimeout(ctx, remoteListTimeout)
 	defer cancel()
 	tools, contacted, err := r.list(ctx, p, srv, cs)
@@ -126,7 +160,8 @@ func (r *remote) refresh(ctx context.Context, p Principal, srv routing.McpServer
 		changed = e.fetched.IsZero() || !reflect.DeepEqual(e.tools, tools)
 		e.tools, e.fetched = tools, r.g.now()
 	case !contacted:
-		e.attempted = previous
+		e.attempted = previous.at
+		e.due = e.due || previous.due
 	}
 	close(e.running)
 	e.running = nil

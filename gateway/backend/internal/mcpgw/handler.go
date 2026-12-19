@@ -4,8 +4,10 @@
 package mcpgw
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -23,6 +25,7 @@ type requestScope struct {
 	endpoint  string
 	slug      string
 	servers   []routing.McpServer
+	wait      listWait
 }
 
 type scopeKey struct{}
@@ -83,8 +86,64 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Han
 		}
 		servers = servers[i : i+1]
 	}
-	scope := &requestScope{ctx: ctx, principal: p, endpoint: endpoint, slug: slug, servers: servers}
+	scope := &requestScope{ctx: ctx, principal: p, endpoint: endpoint, slug: slug, servers: servers, wait: peekListWait(r, endpoint, slug)}
 	sdk.ServeHTTP(w, r.WithContext(context.WithValue(ctx, scopeKey{}, scope)))
+}
+
+// maxPeekBytes bounds how much of a request body peekListWait reads; a larger
+// body is passed on untouched and waits for nothing.
+const maxPeekBytes = 64 << 10
+
+// peekListWait reads the JSON-RPC method of a POST (and the tool name of a
+// tools/call) without consuming the body, to decide which first lists of
+// container servers the request waits for: all for tools/list, the called
+// server for tools/call, none for anything else (initialize, ping,
+// notifications, other calls). A batch waits for the union of its members.
+func peekListWait(r *http.Request, endpoint, slug string) listWait {
+	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
+		return listWait{}
+	}
+	head, err := io.ReadAll(io.LimitReader(r.Body, maxPeekBytes+1))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
+	if err != nil || len(head) > maxPeekBytes {
+		return listWait{}
+	}
+	type message struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	var msgs []message
+	trimmed := bytes.TrimSpace(head)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		_ = json.Unmarshal(trimmed, &msgs)
+	} else {
+		var m message
+		if json.Unmarshal(trimmed, &m) == nil {
+			msgs = []message{m}
+		}
+	}
+	var w listWait
+	for _, m := range msgs {
+		switch m.Method {
+		case "tools/list":
+			w.all = true
+		case "tools/call":
+			switch {
+			case endpoint == EndpointServer:
+				w.slug = slug
+			default:
+				if s, _, ok := SplitName(m.Params.Name); ok {
+					w.slug = s
+				}
+			}
+		}
+	}
+	return w
 }
 
 // parseMCPPath maps /mcp to the aggregate endpoint and /mcp/<slug> to a single
@@ -126,7 +185,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: ServerName, Version: g.o.Version}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
 	})
-	entries := g.catalog(r.Context(), scope.principal, scope.servers, scope.endpoint == EndpointAggregate)
+	entries := g.catalog(r.Context(), scope.principal, scope.servers, scope.endpoint == EndpointAggregate, scope.wait)
 	byName := make(map[string]entry, len(entries))
 	for _, e := range entries {
 		byName[e.name] = e

@@ -66,7 +66,7 @@ func newMcpRouterAccessEnv(t *testing.T) (*Server, *fakeContainerPortal, *httpte
 	s := &Server{
 		Portal: fake,
 		Routes: fakeMcpRoutes{containers: map[string]routing.WorkloadContainer{
-			"ctr_mcp":     {ID: "ctr_mcp", Slug: "mcp-one", ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp},
+			"ctr_mcp":     {ID: "ctr_mcp", Slug: "mcp-one", ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp, StartupTimeoutSeconds: 30, Mode: routing.WorkloadModeOnDemand},
 			"ctr_generic": {ID: "ctr_generic", Slug: "app-two", ServerID: "srv_wl", Port: &port, WorkloadType: routing.WorkloadTypeGeneric},
 		}},
 		containerRouter: newContainerRouterClient(func(context.Context) (string, error) { return ca, nil }),
@@ -77,8 +77,9 @@ func newMcpRouterAccessEnv(t *testing.T) (*Server, *fakeContainerPortal, *httpte
 // TestMcpRouterAccessResolvesTheContainerRouter: a container MCP server is
 // reached at <router>/c/<container id> with the router token, over the
 // container router transport (the agent's leaf verified, HTTP/1.1 even when
-// the router offers HTTP/2, since the stdio relay is an upgrade), with one
-// client per transport so pooled sessions stay valid.
+// the router offers HTTP/2, since the stdio relay is an upgrade), the same
+// transport on every route so pooled sessions stay valid, the container URL's
+// header budget, and always-on for a pinned container.
 func TestMcpRouterAccessResolvesTheContainerRouter(t *testing.T) {
 	s, _, upstream, protos := newMcpRouterAccessEnv(t)
 	access := mcpRouterAccess{s: s}
@@ -98,8 +99,15 @@ func TestMcpRouterAccessResolvesTheContainerRouter(t *testing.T) {
 		t.Fatalf("the router client spoke HTTP/%d, want HTTP/1.1", p)
 	}
 	again, err := access.Route(context.Background(), "ctr_mcp")
-	if err != nil || again.Client != target.Client {
-		t.Fatalf("second Route: client %p vs %p, err %v", again.Client, target.Client, err)
+	if err != nil || again.Client.Transport != target.Client.Transport {
+		t.Fatalf("second Route: transport %p vs %p, err %v", again.Client.Transport, target.Client.Transport, err)
+	}
+	if target.StartBudget != s.containerHeaderBudget(routing.WorkloadContainer{StartupTimeoutSeconds: 30}) || target.AlwaysOn {
+		t.Fatalf("budget %v, always on %v", target.StartBudget, target.AlwaysOn)
+	}
+	s.Routes.(fakeMcpRoutes).containers["ctr_pinned"] = routing.WorkloadContainer{ID: "ctr_pinned", ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp, Mode: routing.WorkloadModePinned}
+	if pinned, err := access.Route(context.Background(), "ctr_pinned"); err != nil || !pinned.AlwaysOn {
+		t.Fatalf("pinned route: %+v %v", pinned, err)
 	}
 }
 

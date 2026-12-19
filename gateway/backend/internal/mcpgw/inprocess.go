@@ -27,7 +27,7 @@ func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string
 	if !slices.Contains(serverIDs, AllServers) {
 		servers = slices.DeleteFunc(servers, func(s routing.McpServer) bool { return !slices.Contains(serverIDs, s.ID) })
 	}
-	entries := g.catalog(ctx, p, servers, true)
+	entries := g.catalog(ctx, p, servers, true, waitAll)
 	out := make([]NamedTool, 0, len(entries))
 	for _, e := range entries {
 		_, approval := g.settings(e.srv)
@@ -60,7 +60,7 @@ func (g *Gateway) CallTool(ctx context.Context, p Principal, endpoint, name stri
 	if i < 0 {
 		return g.refuse(ctx, c, name), nil
 	}
-	entries := g.catalog(ctx, p, servers[i:i+1], true)
+	entries := g.catalog(ctx, p, servers[i:i+1], true, waitAll)
 	j := slices.IndexFunc(entries, func(e entry) bool { return e.name == name })
 	if j < 0 {
 		return g.refuse(ctx, c, name), nil
@@ -98,7 +98,7 @@ func (g *Gateway) CallServerTool(ctx context.Context, p Principal, endpoint, ser
 		return g.refuse(ctx, c, tool), nil
 	}
 	c.slug = granted[i].Slug
-	entries := g.catalog(ctx, p, granted[i:i+1], false)
+	entries := g.catalog(ctx, p, granted[i:i+1], false, waitAll)
 	j := slices.IndexFunc(entries, func(e entry) bool { return e.tool.Name == tool })
 	if j < 0 {
 		return g.refuse(ctx, c, tool), nil

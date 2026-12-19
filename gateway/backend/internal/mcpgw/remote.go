@@ -13,6 +13,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/routing"
+	"reflect"
 	"strings"
 	"time"
 
@@ -64,11 +65,17 @@ const (
 	defaultSessionIdle   = 5 * time.Minute
 	// remoteListTimeout bounds one tools/list refresh, a cold start included.
 	remoteListTimeout = 5 * time.Minute
-	// remoteListWait is how long a request that needs a refresh waits for it
-	// before it answers with what the cache holds; the refresh goes on, and its
-	// result reaches the open listen streams as a list change.
+	// remoteListWait is how long a tools/list request (or a call to a server
+	// never listed) waits, overall, for the first lists of servers that have
+	// none; the refreshes go on, and their result reaches the open listen
+	// streams as a list change.
 	remoteListWait = 10 * time.Second
-	// instanceStoppingPause is the pause before the one retry of a request the
+	// pinnedListRetry is the floor between two list attempts of an always-on
+	// container, which the cold-list throttle does not cover.
+	pinnedListRetry = 30 * time.Second
+	// defaultStartBudget is the header budget when the target names none.
+	defaultStartBudget = 10 * time.Minute
+	// instanceStoppingPause is the first pause before retrying a request the
 	// router refused with instance_stopping (an LRU eviction in progress).
 	instanceStoppingPause = time.Second
 	// maxRemoteTools caps the tools taken from one server's list.
@@ -95,14 +102,19 @@ func (e *UnavailableError) Error() string { return "container unavailable: " + e
 
 // RouterTarget is where a container is reached: BaseURL is
 // https://<agent>:<port>/c/<container id> (plaintext only where the portal
-// allows it), Token the router's bearer token, and Client the client that
-// verifies the agent's leaf. Client must speak HTTP/1.1 (the stdio relay is an
-// upgrade) and should be the same value for the same transport, since a
-// pooled session is reused only while its target is unchanged.
+// allows it), Token the router's bearer token, and Client the client whose
+// transport verifies the agent's leaf (the relay upgrade is forced to
+// HTTP/1.1). A pooled session is reused while the base URL, token, transport
+// and budget are unchanged. StartBudget bounds the wait for each answer's
+// headers, a cold start included (0: defaultStartBudget). AlwaysOn says the
+// container runs regardless of requests (pinned), so listing it cannot
+// cold-start it and the cold-list throttle does not apply.
 type RouterTarget struct {
-	BaseURL string
-	Token   string
-	Client  *http.Client
+	BaseURL     string
+	Token       string
+	Client      *http.Client
+	StartBudget time.Duration
+	AlwaysOn    bool
 }
 
 // RouterAccess resolves a container to its router target. A container that
@@ -315,12 +327,33 @@ func (r *remote) newClient() *mcp.Client {
 }
 
 // sessionSpec is what a pooled session was opened for; a session is reused
-// only for an equal spec.
+// only for an equal spec. The transport, not the client wrapping it, is the
+// stable identity of the connection.
 type sessionSpec struct {
-	endpoint string
-	token    string
-	client   *http.Client
-	stdio    bool
+	endpoint  string
+	token     string
+	transport http.RoundTripper
+	budget    time.Duration
+	stdio     bool
+}
+
+func (a sessionSpec) equal(b sessionSpec) bool {
+	return a.endpoint == b.endpoint && a.token == b.token && a.budget == b.budget && a.stdio == b.stdio &&
+		sameRoundTripper(a.transport, b.transport)
+}
+
+// sameRoundTripper compares two transports by identity; a transport of an
+// incomparable type never equals another (the session is reopened rather than
+// the comparison panicking).
+func sameRoundTripper(a, b http.RoundTripper) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // specFor is the session spec of inst on target.
@@ -329,15 +362,22 @@ func specFor(target RouterTarget, cs mcpconf.ContainerSettings, inst instance) s
 	if inst.key != "" {
 		base += "/u/" + inst.key
 	}
-	if cs.Transport == mcpconf.TransportStdio {
-		return sessionSpec{endpoint: base + stdioPath, token: target.Token, client: target.Client, stdio: true}
+	budget := target.StartBudget
+	if budget <= 0 {
+		budget = defaultStartBudget
 	}
-	return sessionSpec{endpoint: base + cs.McpPath, token: target.Token, client: target.Client}
+	spec := sessionSpec{token: target.Token, transport: baseTransport(target.Client), budget: budget}
+	if cs.Transport == mcpconf.TransportStdio {
+		spec.endpoint, spec.stdio = base+stdioPath, true
+		return spec
+	}
+	spec.endpoint = base + cs.McpPath
+	return spec
 }
 
 // open connects a new client session for spec.
 func (r *remote) open(ctx context.Context, spec sessionSpec) (*mcp.ClientSession, error) {
-	rt := &routerTransport{base: baseTransport(spec.client), token: spec.token, pause: r.stoppingPause}
+	rt := &routerTransport{base: spec.transport, token: spec.token, pause: r.stoppingPause, headerBudget: spec.budget}
 	if spec.stdio {
 		return r.newClient().Connect(ctx, &stdioTransport{endpoint: spec.endpoint, rt: rt},
 			&mcp.ClientSessionOptions{ProtocolVersion: stdioProtocolVersion})
@@ -362,6 +402,7 @@ func (r *remote) withSession(ctx context.Context, srv routing.McpServer, cs mcpc
 	if target.BaseURL == "" {
 		return &UnavailableError{Reason: reasonAgentOffline}
 	}
+	r.lists.setAlwaysOn(srv.ID, target.AlwaysOn)
 	ctx = withRequestAuth(ctx, inst.auth)
 	spec := specFor(target, cs, inst)
 	open := func(ctx context.Context) (*mcp.ClientSession, error) { return r.open(ctx, spec) }
@@ -371,36 +412,75 @@ func (r *remote) withSession(ctx context.Context, srv routing.McpServer, cs mcpc
 			return err
 		}
 		err = fn(ctx, s.cs)
+		retry := false
 		switch {
 		case err == nil:
-			return nil
 		case errors.Is(err, mcp.ErrSessionMissing) && attempt == 0:
 			r.pool.drop(inst.poolKey, s)
-			continue
+			retry = true
 		case errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing) || !s.alive():
 			r.pool.drop(inst.poolKey, s)
 		}
-		return err
+		r.pool.release(s)
+		if !retry {
+			return err
+		}
 	}
 }
 
-// Tools answers srv's tools from the list cache (remote_cache.go); it never
-// lists the server on the request's behalf beyond the throttled refresh.
+// close ends the container client: the idle sweep stops and every session is
+// closed.
+func (r *remote) close() { r.pool.close() }
+
+// Tools answers srv's tools from the list cache (remote_cache.go) and never
+// waits: a due refresh starts in the background (awaitFirstLists does the one
+// bounded wait a tools/list makes for servers without any list). A per-user
+// server shows nothing to a principal that can never use it (a service).
 func (r *remote) Tools(ctx context.Context, p Principal, srv routing.McpServer) ([]Tool, error) {
 	cs, err := containerSettings(srv)
 	if err != nil {
 		return nil, err
 	}
-	if wait := r.maybeRefresh(ctx, p, srv, cs); wait != nil {
-		t := time.NewTimer(r.listWait)
-		defer t.Stop()
-		select {
-		case <-wait:
-		case <-t.C:
-		case <-ctx.Done():
+	if !usableBy(p, cs) {
+		return nil, nil
+	}
+	r.maybeRefresh(ctx, p, srv, cs)
+	return r.lists.tools(srv.ID, r.g.now(), r.o.ListTTL), nil
+}
+
+// awaitFirstLists starts the due refreshes of every container server among
+// servers at once and then waits, with one overall deadline (listWait), for
+// those that want selects and that have no list yet. A server with a last
+// known list is never waited for: its list is served and refreshed in the
+// background.
+func (r *remote) awaitFirstLists(ctx context.Context, p Principal, servers []routing.McpServer, want func(routing.McpServer) bool) {
+	var waits []chan struct{}
+	for _, srv := range servers {
+		if srv.Kind != mcpconf.KindContainer {
+			continue
+		}
+		cs, err := containerSettings(srv)
+		if err != nil || !usableBy(p, cs) {
+			continue
+		}
+		if ch := r.maybeRefresh(ctx, p, srv, cs); ch != nil && want(srv) && !r.lists.known(srv.ID) {
+			waits = append(waits, ch)
 		}
 	}
-	return r.lists.tools(srv.ID, r.g.now(), r.o.ListTTL), nil
+	if len(waits) == 0 {
+		return
+	}
+	t := time.NewTimer(r.listWait)
+	defer t.Stop()
+	for _, ch := range waits {
+		select {
+		case <-ch:
+		case <-t.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // list asks the container for its tools as p. contacted is false when the

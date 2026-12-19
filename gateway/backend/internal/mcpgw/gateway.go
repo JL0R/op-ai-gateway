@@ -38,6 +38,14 @@ type Gateway struct {
 	log *slog.Logger
 }
 
+// Close ends the container client (its idle sweep and open sessions); the
+// built-in servers hold nothing to close.
+func (g *Gateway) Close() {
+	if g.remote != nil {
+		g.remote.close()
+	}
+}
+
 // New validates o and builds a Gateway.
 func New(o Options) (*Gateway, error) {
 	if o.Directory == nil {
@@ -122,11 +130,15 @@ type entry struct {
 
 // catalog lists the tools of servers, named "<slug>_<tool>" when prefixed and
 // unprefixed otherwise, sorted by slug and then tool name. A container server's
-// tools come from the list cache (remote_cache.go). A server without an
+// tools come from the list cache (remote_cache.go); wait selects the servers
+// without a list whose first list the request waits for. A server without an
 // implementation, or whose implementation fails to list, offers nothing; a tool whose name
 // breaks the spec's rule or whose input schema is not an object schema is left
 // out. Each omission is logged.
-func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool) []entry {
+func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool, wait listWait) []entry {
+	if g.remote != nil {
+		g.remote.awaitFirstLists(ctx, p, servers, wait.wants)
+	}
 	var out []entry
 	for _, srv := range servers {
 		b := g.implementation(srv.Kind)
@@ -164,6 +176,21 @@ func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.Mc
 		return out[i].tool.Name < out[j].tool.Name
 	})
 	return out
+}
+
+// listWait says for which container servers without any list yet a request
+// waits (once, bounded) before its catalog is built: every server for a
+// tools/list, the called server for a tools/call (slug), none otherwise.
+type listWait struct {
+	all  bool
+	slug string
+}
+
+// waitAll is the wait of a tools/list.
+var waitAll = listWait{all: true}
+
+func (w listWait) wants(srv routing.McpServer) bool {
+	return w.all || (w.slug != "" && srv.Slug == w.slug)
 }
 
 // objectSchema checks that raw is a JSON object with "type":"object" (the SDK

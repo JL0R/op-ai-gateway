@@ -206,6 +206,7 @@ func newTestEnv(t *testing.T, mutate func(*Options)) *testEnv {
 	}
 	g.log = slog.New(slog.NewTextHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	e.g = g
+	t.Cleanup(g.Close)
 	h := g.Handler()
 	e.http = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := e.principals[r.Header.Get(tokenHeader)]; ok {

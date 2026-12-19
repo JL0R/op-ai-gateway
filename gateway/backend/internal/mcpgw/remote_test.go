@@ -31,6 +31,7 @@ const (
 
 // routerReq is one request the fake router saw, as the gateway sent it.
 type routerReq struct {
+	method string
 	path   string
 	rpc    string
 	header http.Header
@@ -42,29 +43,127 @@ type routerReq struct {
 // router's own errors (marked with X-OP-Router-Error) and creates a per-user
 // instance only from a request that carries the environment header.
 type fakeRouter struct {
-	srv    *httptest.Server
-	mcp    http.Handler
-	mu     sync.Mutex
-	reqs   []routerReq
-	envs   map[string]map[string]string
-	inject func(r *http.Request, rpc string) (status int, code, reason string)
+	srv      *httptest.Server
+	server   *mcp.Server
+	stateful bool
+	mu       sync.Mutex
+	mcp      http.Handler
+	reqs     []routerReq
+	envs     map[string]map[string]string
+	inject   func(r *http.Request, rpc string) (status int, code, reason string)
+	// The tool "slow" signals slowStarted and answers once slowGate closes.
+	slowStarted chan struct{}
+	slowGate    chan struct{}
 }
 
 func newFakeRouter(t *testing.T, tools ...string) *fakeRouter {
+	return newFakeRouterMode(t, false, tools...)
+}
+
+// newFakeRouterMode is newFakeRouter with a stateful (session-id) SDK
+// handler when stateful is set; restart then forgets every session.
+func newFakeRouterMode(t *testing.T, stateful bool, tools ...string) *fakeRouter {
 	t.Helper()
-	server := mcp.NewServer(&mcp.Implementation{Name: "fake-container", Version: "1"}, nil)
+	f := &fakeRouter{envs: map[string]map[string]string{}, stateful: stateful, slowStarted: make(chan struct{}, 8), slowGate: make(chan struct{})}
+	f.server = mcp.NewServer(&mcp.Implementation{Name: "fake-container", Version: "1"}, nil)
 	for _, name := range tools {
-		server.AddTool(&mcp.Tool{Name: name, Description: "remote " + name, InputSchema: json.RawMessage(`{"type":"object"}`)},
-			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		f.server.AddTool(&mcp.Tool{Name: name, Description: "remote " + name, InputSchema: json.RawMessage(`{"type":"object"}`)},
+			func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if name == "slow" {
+					f.slowStarted <- struct{}{}
+					select {
+					case <-f.slowGate:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: name + ":ok"}}}, nil
 			})
 	}
-	f := &fakeRouter{envs: map[string]map[string]string{}}
-	f.mcp = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true})
+	f.restart()
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(f.srv.Close)
+	t.Cleanup(f.releaseSlow)
 	return f
+}
+
+// restart replaces the SDK handler, as a restarted container would: a
+// stateful handler forgets its sessions.
+func (f *fakeRouter) restart() {
+	f.mu.Lock()
+	stateless := !f.stateful
+	f.mu.Unlock()
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.server },
+		&mcp.StreamableHTTPOptions{Stateless: stateless, DisableLocalhostProtection: true})
+	f.mu.Lock()
+	f.mcp = h
+	f.mu.Unlock()
+}
+
+// makeStateful turns f into a stateful server whose clients hold
+// initialize-era sessions (a session id): server/discover is refused, so the
+// client falls back to initialize.
+func (f *fakeRouter) makeStateful() {
+	f.mu.Lock()
+	f.stateful = true
+	f.mu.Unlock()
+	f.restart()
+	f.setInject(func(_ *http.Request, rpc string) (int, string, string) {
+		if rpc == "server/discover" {
+			return http.StatusNotFound, "container.not_found", ""
+		}
+		return 0, "", ""
+	})
+}
+
+// countMethod is the number of requests with HTTP method m.
+func (f *fakeRouter) countMethod(m string) int {
+	n := 0
+	for _, r := range f.requests() {
+		if r.method == m {
+			n++
+		}
+	}
+	return n
+}
+
+// releaseSlow lets every "slow" call answer (idempotent).
+func (f *fakeRouter) releaseSlow() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	select {
+	case <-f.slowGate:
+	default:
+		close(f.slowGate)
+	}
+}
+
+// waitSlowStarted waits until a "slow" call runs in the container.
+func (f *fakeRouter) waitSlowStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the slow call never reached the container")
+	}
+}
+
+// blockAll makes every request wait until the returned release runs (also
+// at cleanup).
+func (f *fakeRouter) blockAll(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	f.setInject(func(r *http.Request, _ string) (int, string, string) {
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+		}
+		return 0, "", ""
+	})
+	return release
 }
 
 // routerAnswer writes one of the router's own answers.
@@ -86,9 +185,15 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Method string `json:"method"`
 	}
 	_ = json.Unmarshal(body, &probe)
+	// Recorded on arrival, so a count taken once the client has its answer
+	// (or while the request blocks) includes it.
+	f.mu.Lock()
+	i := len(f.reqs)
+	f.reqs = append(f.reqs, routerReq{method: r.Method, path: r.URL.Path, rpc: probe.Method, header: r.Header.Clone()})
+	f.mu.Unlock()
 	status := f.serve(w, r, probe.Method)
 	f.mu.Lock()
-	f.reqs = append(f.reqs, routerReq{path: r.URL.Path, rpc: probe.Method, header: r.Header.Clone(), status: status})
+	f.reqs[i].status = status
 	f.mu.Unlock()
 }
 
@@ -137,7 +242,10 @@ func (f *fakeRouter) serve(w http.ResponseWriter, r *http.Request, rpc string) i
 		routerAnswer(w, http.StatusNotFound, "container.not_found", "")
 		return http.StatusNotFound
 	}
-	f.mcp.ServeHTTP(w, r)
+	f.mu.Lock()
+	h := f.mcp
+	f.mu.Unlock()
+	h.ServeHTTP(w, r)
 	return 0
 }
 
@@ -292,14 +400,6 @@ func (e *remoteEnv) callInProcess(t *testing.T, token, name string) Result {
 	return res
 }
 
-func resultText(r Result) string {
-	var b strings.Builder
-	for _, c := range r.Content {
-		b.WriteString(c.Text)
-	}
-	return b.String()
-}
-
 func (e *remoteEnv) lastRecord(t *testing.T) routing.McpToolCall {
 	t.Helper()
 	rows := e.calls.all()
@@ -388,12 +488,17 @@ func TestListCacheKeepsLastKnownTools(t *testing.T) {
 			t.Fatalf("a fresh list asked the router (%d -> %d requests)", before, n)
 		}
 		e.clock.advance(5*time.Minute + time.Second)
-		if got := e.listInProcess(t, "tokA"); len(got) != 0 {
-			t.Fatalf("list after 10 min of failures = %v, want none", got)
-		}
+		// The stale list starts a refresh in the background (and is served
+		// while it runs, see TestKnownListServedWithoutWaiting); the failed
+		// refresh leaves the server without tools.
+		_ = e.listInProcess(t, "tokA")
+		waitIdle(t, e.g)
 		attempted := len(e.router.requests())
 		if attempted == before {
 			t.Fatal("no list attempt after the cache expired")
+		}
+		if got := e.listInProcess(t, "tokA"); len(got) != 0 {
+			t.Fatalf("list after 10 min of failures = %v, want none", got)
 		}
 		e.clock.advance(time.Minute)
 		if got := e.listInProcess(t, "tokA"); len(got) != 0 {
@@ -452,7 +557,7 @@ func TestContainerUnavailableReasons(t *testing.T) {
 	}{
 		{name: "start timeout", inject: answer(http.StatusServiceUnavailable, "container.unavailable", "start_timeout"), wantText: "container_unavailable: start_timeout", wantCalls: 1, outcome: OutcomeToolError},
 		{name: "instance limit", inject: answer(http.StatusServiceUnavailable, "container.unavailable", "instance_limit"), wantText: "container_unavailable: instance_limit", wantCalls: 1, outcome: OutcomeToolError},
-		{name: "instance stopping twice", inject: answer(http.StatusServiceUnavailable, "container.unavailable", "instance_stopping"), wantText: "container_unavailable: instance_stopping", wantCalls: 2, outcome: OutcomeToolError},
+		{name: "instance stopping throughout", inject: answer(http.StatusServiceUnavailable, "container.unavailable", "instance_stopping"), wantText: "container_unavailable: instance_stopping", wantCalls: 1 + stoppingRetries, outcome: OutcomeToolError},
 		{name: "unsafe reason", inject: answer(http.StatusServiceUnavailable, "container.unavailable", "Bad Reason!"), wantText: "container_unavailable", wantCalls: 1, outcome: OutcomeToolError},
 		{name: "router token mismatch", inject: answer(http.StatusUnauthorized, "router.unauthorized", ""), wantText: "container_unavailable: agent_offline", wantCalls: 1, outcome: OutcomeToolError},
 		{name: "container not found", inject: answer(http.StatusNotFound, "container.not_found", ""), wantText: "container_unavailable: not_found", wantCalls: 1, outcome: OutcomeToolError},
@@ -469,8 +574,8 @@ func TestContainerUnavailableReasons(t *testing.T) {
 			e.router.setInject(row.inject)
 			e.access.setErr(row.routeErr)
 			res := e.callInProcess(t, "tokA", "files_echo")
-			if !res.IsError || resultText(res) != row.wantText {
-				t.Fatalf("result = %v %q, want %q", res.IsError, resultText(res), row.wantText)
+			if !res.IsError || resultTextOf(res) != row.wantText {
+				t.Fatalf("result = %v %q, want %q", res.IsError, resultTextOf(res), row.wantText)
 			}
 			if n := e.router.count("tools/call"); n != row.wantCalls {
 				t.Fatalf("tools/call sent %d times, want %d", n, row.wantCalls)
@@ -490,8 +595,8 @@ func TestContainerUnavailableReasons(t *testing.T) {
 			return http.StatusServiceUnavailable, "container.unavailable", "start_timeout"
 		})
 		res := e.callInProcess(t, "tokA", "files_echo")
-		if !res.IsError || resultText(res) != "container_unavailable: start_timeout" {
-			t.Fatalf("result = %v %q", res.IsError, resultText(res))
+		if !res.IsError || resultTextOf(res) != "container_unavailable: start_timeout" {
+			t.Fatalf("result = %v %q", res.IsError, resultTextOf(res))
 		}
 		if e.router.count("tools/call") != 0 {
 			t.Fatal("tools/call sent although the session could not be opened")
@@ -512,8 +617,8 @@ func TestContainerUnavailableReasons(t *testing.T) {
 			return 0, "", ""
 		})
 		res := e.callInProcess(t, "tokA", "files_echo")
-		if res.IsError || resultText(res) != "echo:ok" {
-			t.Fatalf("result = %v %q", res.IsError, resultText(res))
+		if res.IsError || resultTextOf(res) != "echo:ok" {
+			t.Fatalf("result = %v %q", res.IsError, resultTextOf(res))
 		}
 	})
 }
@@ -548,12 +653,11 @@ func TestEnableTriggersOneList(t *testing.T) {
 	disabled.ID, disabled.Enabled = "srv_off", false
 	lookups.Store("srv_off", disabled)
 
-	e.g.NotifyChanged(Change{ServerIDs: []string{"srv_c", "srv_off", "srv_unknown"}})
-	deadline := time.Now().Add(5 * time.Second)
-	for e.router.count("tools/list") == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
+	e.g.NotifyChanged(Change{ServerIDs: []string{"srv_off", "srv_unknown", "srv_c"}})
+	// The lookups run in order: once srv_c's list is stored and no refresh
+	// runs, the lookups of srv_off and srv_unknown before it are over too.
+	waitListed(t, e.g, "srv_c")
+	waitIdle(t, e.g)
 	if n := e.router.count("tools/list"); n != 1 {
 		t.Fatalf("tools/list sent %d times, want 1", n)
 	}

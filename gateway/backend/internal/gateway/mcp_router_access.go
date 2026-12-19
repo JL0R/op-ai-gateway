@@ -16,18 +16,16 @@ import (
 	"strings"
 )
 
-// mcpRouterClientsMax bounds the cache of router clients; the transports
-// behind them are bounded by the container router client already, so the
-// cache is only reset when rotated transports pile up.
-const mcpRouterClientsMax = 64
-
 // mcpRouterAccess is the MCP core's mcpgw.RouterAccess: it resolves a
 // container MCP server's definition to its agent's workload router exactly as
 // the container URL does (portal.ContainerRoute: the runnable checks, the
 // router address and the opened router token) and over the same transport
 // (containerRouterClient: the agent's leaf verified, plaintext only where the
 // portal allows it, HTTP/1.1 only, which the stdio relay's upgrade needs).
-// The workload module must be on, and the definition must be of type mcp.
+// The workload module must be on, and the definition must be of type mcp. The
+// header budget is the container URL's (startup timeout + 600 s), and a
+// pinned or force-running container is always on, so listing it cannot
+// cold-start it.
 type mcpRouterAccess struct{ s *Server }
 
 func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.RouterTarget, error) {
@@ -68,26 +66,12 @@ func (a mcpRouterAccess) Route(ctx context.Context, containerID string) (mcpgw.R
 		return mcpgw.RouterTarget{}, &mcpgw.UnavailableError{Reason: portal.ContainerUnavailableAgentOffline}
 	}
 	return mcpgw.RouterTarget{
-		BaseURL: strings.TrimSuffix(route.BaseURL, "/") + "/c/" + c.ID,
-		Token:   route.Token,
-		Client:  s.mcpRouterClient(tr),
+		BaseURL:     strings.TrimSuffix(route.BaseURL, "/") + "/c/" + c.ID,
+		Token:       route.Token,
+		Client:      &http.Client{Transport: tr},
+		StartBudget: s.containerHeaderBudget(c),
+		AlwaysOn:    c.Mode == routing.WorkloadModePinned || c.AdminState == routing.WorkloadAdminForceRunning,
 	}, nil
-}
-
-// mcpRouterClient is the one client over tr, so the MCP core's pooled
-// sessions see an unchanged target while the transport stays the same.
-func (s *Server) mcpRouterClient(tr *http.Transport) *http.Client {
-	s.mcpRouterClientsMu.Lock()
-	defer s.mcpRouterClientsMu.Unlock()
-	if c, ok := s.mcpRouterClients[tr]; ok {
-		return c
-	}
-	if s.mcpRouterClients == nil || len(s.mcpRouterClients) >= mcpRouterClientsMax {
-		s.mcpRouterClients = map[*http.Transport]*http.Client{}
-	}
-	c := &http.Client{Transport: tr}
-	s.mcpRouterClients[tr] = c
-	return c
 }
 
 // mcpInstanceEnv is the MCP core's mcpgw.InstanceEnv over the portal: the

@@ -104,6 +104,12 @@ func (r *remote) instance(ctx context.Context, p Principal, srv routing.McpServe
 	}
 }
 
+// usableBy reports whether p may use a server with settings cs at all: a
+// per-user server serves users only, so a service is shown none of its tools.
+func usableBy(p Principal, cs mcpconf.ContainerSettings) bool {
+	return cs.Identity != mcpconf.IdentityPerUser || (!p.Token.IsService() && p.Token.UserID != "")
+}
+
 // canList reports whether p can make srv's list: a per-user server lists from
 // a user's instance (the template instance), a jwt server needs a principal to
 // mint for, and a server without identity needs nobody.

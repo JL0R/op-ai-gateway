@@ -838,10 +838,16 @@ set, naming, rate limit, approval and the call record.
   two relays at once (each would restart the process). A session whose relay or connection broke is
   replaced by the next call, which reopens the relay and initializes again (the agent restarts the
   process); an initialize-era HTTP session the server no longer knows (`404`) is replaced and the call
-  retried once. Sessions unused for 5 minutes are closed.
+  retried once. Every session counts the calls running on it: one unused for 5 minutes with no call in
+  flight is closed, and one that is replaced (a changed route: another agent, transport, token or
+  budget) or broken takes no new call and is closed when its last call ends, so neither the idle
+  sweep nor a route change cuts a call short. Opening and reaching the router are bounded by the
+  definition's start budget (startup timeout plus 600 s, the same budget as the container URL's
+  header timeout); an answer that misses it is `container_unavailable: start_timeout`.
 - **Per-user instances.** The instance key is
   `hex(sha256(container id "|" user id "|" credentials version "|" identity hash))[:24]` (`mcpgw.InstanceKey`).
-  A service principal is refused (`refused`, recorded as outcome `refused`, the router is not asked);
+  A service principal sees no tools of a `per_user` server and a call is refused (`refused`, recorded
+  as outcome `refused`, the router is not asked);
   a missing required credential is the tool error `credentials_missing`, which names "My MCP
   connections". The environment is computed per call but sent only when the router answers `409
   instance_env_required`: the request is retried once with `X-OP-Instance-Env` (base64 JSON) and a
@@ -852,7 +858,7 @@ set, naming, rate limit, approval and the call record.
 
 | Answer | Tool result |
 |---|---|
-| `503 container.unavailable` / `instance_stopping` | retried once after 1 s, then `container_unavailable: instance_stopping` |
+| `503 container.unavailable` / `instance_stopping` | retried three times after 1, 2 and 4 s (a stop outlasts a single pause), then `container_unavailable: instance_stopping` |
 | `503 container.unavailable` / any other reason | `container_unavailable: <reason>` (a reason that is not a plain identifier is dropped) |
 | `404 container.not_found` | `container_unavailable: not_found` |
 | `401 router.unauthorized` | `container_unavailable: agent_offline`, and a Warn (the agent has not applied the current router token) |
@@ -862,10 +868,15 @@ set, naming, rate limit, approval and the call record.
 - **The list cache** ([§7](#7-failure-behaviour)). A container server's tools come from a per-server
   cache, never from a `tools/list` on every request. A successful list is shown for 10 minutes and not
   refreshed meanwhile, so a router that fails in that time does not empty it. A stale or missing list is
-  refreshed by the next request at most once per 10 minutes per server (a list can cold-start an
-  `on_demand` container); the request waits up to 10 s for it, the last known list stays visible while
-  it runs, and a failed refresh leaves the server without tools until a later one succeeds. A server
-  never reached contributes nothing. A change of the server (`NotifyChanged`, e.g. enabling it) makes
+  refreshed by the next request at most once per 10 minutes per `on_demand` server (a list can
+  cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts. A
+  request never waits for the refresh of a server that has a last known list: that list is served,
+  also while the refresh runs in the background, and a failed refresh leaves the server without tools
+  until a later one succeeds. A server never reached contributes nothing; only a `tools/list` (and a
+  call to that very server) waits for such first lists, once for all of them with one overall 10 s
+  deadline while their refreshes run concurrently. `initialize`, `ping` and calls to other servers
+  never wait for a list, in-process callers neither. A refresh that never reached the router (missing
+  credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`, e.g. enabling it) makes
   one refresh due regardless of the throttle; for a server with `identity = none` the gateway lists it
   at once, one that needs a principal is listed by the next request. A `per_user` server lists from the
   instance of the first user whose request finds the list due (the template instance) and every user

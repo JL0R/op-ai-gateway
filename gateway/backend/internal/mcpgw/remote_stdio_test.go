@@ -188,8 +188,8 @@ func TestStdioRelayTransportSession(t *testing.T) {
 	}
 	wg.Wait()
 	for i, res := range results {
-		if res.IsError || resultText(res) != "slow:ok" {
-			t.Fatalf("call %d = %v %q", i, res.IsError, resultText(res))
+		if res.IsError || resultTextOf(res) != "slow:ok" {
+			t.Fatalf("call %d = %v %q", i, res.IsError, resultTextOf(res))
 		}
 	}
 	if opens, inits := f.counts(); opens != 1 || inits != 1 {
@@ -200,13 +200,20 @@ func TestStdioRelayTransportSession(t *testing.T) {
 		if h.Get("Authorization") != "Bearer "+routerToken || h.Get(instanceEnvHeader) != "" || h.Get(mcpAuthHeader) != "" {
 			t.Errorf("relay headers = %v", h)
 		}
+		for name, values := range h {
+			for _, v := range values {
+				if strings.Contains(v, "secret-a") {
+					t.Errorf("client bearer forwarded to the relay in %s", name)
+				}
+			}
+		}
 	}
 	_ = f.conns[0].Close()
 	f.mu.Unlock()
 
 	waitSessionsDead(t, e.g)
-	if res := e.callInProcess(t, "tokA", "files_echo"); res.IsError || resultText(res) != "echo:ok" {
-		t.Fatalf("call after the break = %v %q", res.IsError, resultText(res))
+	if res := e.callInProcess(t, "tokA", "files_echo"); res.IsError || resultTextOf(res) != "echo:ok" {
+		t.Fatalf("call after the break = %v %q", res.IsError, resultTextOf(res))
 	}
 	if opens, inits := f.counts(); opens != 2 || inits != 2 {
 		t.Fatalf("after the break: relays %d, initializes %d; want 2 and 2", opens, inits)
