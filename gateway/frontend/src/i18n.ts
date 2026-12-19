@@ -12319,7 +12319,7 @@ const en: PortalMessages = {
     'The connection takes this token rights and limits live. If the token is deleted, disabled or expires, the connection ends.',
   oauthConsentNoToken:
     'You have no suitable token. It must be active, have the gateway:use scope and MCP access.',
-  oauthConsentCreateToken: 'Create a token on the "API tokens" page',
+  oauthConsentCreateToken: 'Create a token on the "API Tokens" page',
   oauthConsentClientHint:
     'The application name is supplied by the application itself and is not verified. Allow only what you started yourself.',
   oauthConsentReload: 'Reload',
