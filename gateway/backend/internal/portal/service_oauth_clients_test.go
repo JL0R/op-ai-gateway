@@ -128,6 +128,35 @@ func manyRedirects(n int) []string {
 	return out
 }
 
+// Registrations from all addresses together are bounded too, so many /64s or
+// /48s cannot grow oauth_clients without limit; a refused or invalid attempt
+// does not use the shared budget, and it refills with the window.
+func TestDCRGlobalCeiling(t *testing.T) {
+	s := newOAuthService(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.clock = func() time.Time { return now }
+	ctx := context.Background()
+	req := OAuthRegisterRequest{RedirectURIs: []string{"http://127.0.0.1:1/cb"}}
+	ip := func(i int) string { return fmt.Sprintf("2001:db8:%x::1", i) } // a /64 each
+	for i := range oauthRegisterGlobalPerHour {
+		if i == 7 {
+			if _, err := s.RegisterOAuthClient(ctx, OAuthRegisterRequest{}, ip(100000)); !errors.Is(err, ErrOAuthInvalidRedirectURI) {
+				t.Fatalf("invalid registration = %v", err)
+			}
+		}
+		if _, err := s.RegisterOAuthClient(ctx, req, ip(i)); err != nil {
+			t.Fatalf("registration %d: %v", i, err)
+		}
+	}
+	if _, err := s.RegisterOAuthClient(ctx, req, ip(oauthRegisterGlobalPerHour)); !errors.Is(err, ErrOAuthRateLimited) {
+		t.Fatalf("over the global ceiling = %v, want ErrOAuthRateLimited", err)
+	}
+	now = now.Add(time.Hour + time.Second)
+	if _, err := s.RegisterOAuthClient(ctx, req, ip(oauthRegisterGlobalPerHour)); err != nil {
+		t.Fatalf("after the window = %v", err)
+	}
+}
+
 func TestDCRRateLimitPerIP(t *testing.T) {
 	s := newOAuthService(t)
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)

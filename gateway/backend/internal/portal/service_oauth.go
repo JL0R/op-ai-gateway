@@ -235,6 +235,9 @@ type oauthFlowState struct {
 	// denyAddrs are the gateway's own listen addresses, which the client
 	// metadata document fetch refuses (SetOAuthDenyAddrs); set before serving.
 	denyAddrs []netip.Addr
+	// registered are the times of the dynamic registrations of the last hour,
+	// from all addresses (oauthRegisterGlobalPerHour); at most that many.
+	registered []time.Time
 }
 
 func (s *Service) oauthAccessTTL() time.Duration {

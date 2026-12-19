@@ -1188,7 +1188,9 @@ registration remains for clients that still use it.
   are `invalid_client_metadata`. Every error of this endpoint has the RFC 7591 body
   `{"error","error_description"}`, including `429` (`error: oauth.rate_limited`) and `409`
   (`error: mcp.public_url_required`). Every attempt counts toward **20 per hour per client IP**
-  (IPv6 per /64). Clients unused for 30 days are swept daily unless they still have a grant.
+  (IPv6 per /64), and valid registrations from all addresses together toward **200 per hour**, so
+  many networks cannot grow the table without bound; metadata-document clients do not register and
+  are unaffected. Clients unused for 30 days are swept daily unless they still have a grant.
 - **Client IP.** A public peer is the client. When the peer is loopback or private (the bundled
   nginx), the client is the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions
   from the right (default 1; fewer entries than hops: the leftmost; no usable entry: the peer). Count

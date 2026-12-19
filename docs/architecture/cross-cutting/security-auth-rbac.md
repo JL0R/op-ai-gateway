@@ -1843,8 +1843,9 @@ It is not an identity provider and not a general login method.
 - **Clients are public.** No client secret exists. PKCE `S256` is the only method. A client is a
   client ID metadata document (fetched only through `safefetch`: public addresses, 5 s, 64 KiB, no
   redirects; at most 30 fetches per client IP per hour, one at a time per URL, and a fetched
-  document costs no row until a consent persists the client) or a dynamic registration (20 per hour
-  per client IP; IPv6 is limited per /64). The client IP is the peer address, or, behind the bundled
+  document costs no row until a consent persists the client; the gateway's own listen addresses are
+  refused as for `web_fetch`) or a dynamic registration (20 per hour per client IP, IPv6 limited per
+  /64, and 200 valid registrations per hour from all addresses together). The client IP is the peer address, or, behind the bundled
   nginx, the `X-Forwarded-For` entry `OP_AI_GATEWAY_TRUSTED_PROXY_HOPS` positions from the right
   (default 1, one per reverse proxy that appends to the header: 2 behind the Certificates-page edge
   proxy or any other proxy in front of the bundled nginx, and 2 in the shipped Kubernetes manifests,

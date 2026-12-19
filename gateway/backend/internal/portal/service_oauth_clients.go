@@ -31,6 +31,11 @@ const (
 	oauthScope = "mcp"
 	// oauthRegisterPerHour is the dynamic registrations one IP may make per hour.
 	oauthRegisterPerHour = 20
+	// oauthRegisterGlobalPerHour is the dynamic registrations all addresses
+	// together may make per hour: the per-IP limit alone does not bound the
+	// table against many networks. Clients identified by a metadata document
+	// do not register and are not affected.
+	oauthRegisterGlobalPerHour = 200
 	// oauthRegisterWindow is the registration rate window.
 	oauthRegisterWindow = time.Hour
 	// oauthRegisterIPCap bounds the rate table; expired entries go first.
@@ -234,7 +239,8 @@ func (s *Service) allowOAuthRate(bucket, ip string, limit int, now time.Time) bo
 
 // RegisterOAuthClient is dynamic client registration (RFC 7591): it creates a
 // public client (token_endpoint_auth_method none). At most 20 attempts per hour
-// per ip are accepted (ErrOAuthRateLimited). Without a public base URL it is
+// per ip, and 200 valid registrations per hour from all addresses together,
+// are accepted (ErrOAuthRateLimited). Without a public base URL it is
 // ErrMcpPublicURLRequired.
 func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequest, ip string) (OAuthClientDTO, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
@@ -274,6 +280,9 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 	if name == "" {
 		name = oauthDefaultClientName
 	}
+	if !s.allowOAuthRegistration(now) {
+		return OAuthClientDTO{}, ErrOAuthRateLimited
+	}
 	c := routing.OAuthClient{
 		ID:           "oac_" + compactRandomHex(16),
 		ClientID:     "oc_" + compactRandomHex(24),
@@ -297,6 +306,21 @@ func (s *Service) RegisterOAuthClient(ctx context.Context, req OAuthRegisterRequ
 		TokenEndpointAuthMethod: "none",
 		Scope:                   oauthScope,
 	}, nil
+}
+
+// allowOAuthRegistration counts one valid registration against the hourly
+// budget of all addresses together and reports whether it is within it.
+func (s *Service) allowOAuthRegistration(now time.Time) bool {
+	f := &s.oauthFlow
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cutoff := now.Add(-oauthRegisterWindow)
+	f.registered = slices.DeleteFunc(f.registered, func(at time.Time) bool { return !at.After(cutoff) })
+	if len(f.registered) >= oauthRegisterGlobalPerHour {
+		return false
+	}
+	f.registered = append(f.registered, now)
+	return true
 }
 
 // cleanOAuthClientName makes a client-supplied name safe to display: control
