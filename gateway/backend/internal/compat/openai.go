@@ -378,7 +378,7 @@ func parseOpenAIResponsesInputArray(items []any, o responsesParseOptions) ([]inf
 			// An earlier hosted search. It carries no results; with the hosted
 			// search emulation on it becomes a short assistant note, otherwise it
 			// is skipped like any other unmodeled item.
-			if note, ok := webSearchCallNote(part); ok && o.webSearchNotes {
+			if note, ok := WebSearchCallNote(part); ok && o.webSearchNotes {
 				appendFlatParts()
 				appendMessage(inference.RoleAssistant, note, takeReasoning())
 			}

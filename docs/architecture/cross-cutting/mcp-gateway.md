@@ -458,7 +458,9 @@ Codex asks its provider to search with the hosted tool `{"type":"web_search"}` i
 has no such tool, and the translate path drops every non-function tool, so a local model cannot search. With the
 token setting of §10 in force, the gateway runs the search itself
 ([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
-This section covers Codex on the **translate path**; Claude Code's `web_search_20250305` is [§12](#12-hosted-web-search-claude-code-messages), the native passthrough follows.
+This section covers Codex on the **translate path**; Claude Code's `web_search_20250305` is [§12](#12-hosted-web-search-claude-code-messages), and the
+same loop on **native passthrough** targets (where Codex and Claude Code reach most local applications) is
+[§13](#13-hosted-web-search-native-passthrough-rounds).
 
 ### 11.1 When it runs
 
@@ -476,7 +478,9 @@ resolved its target, `hostedSearchFor` decides; it runs only when **all** hold:
 A setting that is set but not in force (module off or unreadable, grant lapsed, instance disabled or gone, wrong
 kind, grant unreadable) logs `hosted_web_search.inactive` with the reason. In every case where it does not run the
 request is exactly today's: the client body, the upstream request and the answer are byte-identical (a golden test
-pins this). On a target served by native passthrough the request is passed through as before.
+pins this). On a target served by native passthrough the same decision is taken on the target `tryProxyNative`
+resolved ([§13](#13-hosted-web-search-native-passthrough-rounds)); when it does not run, the body is passed through
+exactly as before.
 
 ### 11.2 The loop
 
@@ -582,5 +586,64 @@ with the Anthropic vendor as the native class. The call record endpoint is `host
   (also after the injected tool is withdrawn at the cap).
 - **Known gap.** On an Anthropic vendor target served in translate mode nobody runs the search: the neutral tool model
   has no server-tool form, so `web_search_20250305` cannot be carried to the vendor, and the gateway does not run it
-  because the vendor is the native class. This was already broken before (a schema-less function); native passthrough
-  is the working path for that target and is Task 15.
+  because the vendor is the native class. This was already broken before (a schema-less function). Native
+  passthrough is the working path for that target: it forwards the server tool to the vendor unchanged and the vendor
+  searches ([§13](#13-hosted-web-search-native-passthrough-rounds) applies only to targets that are not the vendor).
+
+## 13. Hosted web search: native passthrough rounds
+
+Codex and Claude Code reach most local applications through native passthrough (`tryProxyNative`), where the body is
+relayed without the neutral parse (the translate path cannot represent a rich Codex body). The loop of §11/§12 runs
+there too, with **raw rounds in the client's own flavor** (`hosted_search_native.go`,
+`hosted_search_native_stream.go`); the activation rules of §11.1 are unchanged and decided on the target
+`tryProxyNative` resolved. With the setting off, or the loop inactive, the relay is exactly today's (the upstream body
+and the answer are byte-identical; a test pins both flavors).
+
+- **Hand-over.** `relayPassthroughTarget`, for a target that passes the endpoint through, hands an active search to
+  `relayHostedNative`. Round one is an ordinary `proxyNative` relay, so everything a passthrough does before the first
+  byte (re-selection off a gone instance, vendor group failover, the one retry without foreign reasoning, rate limit
+  headers) applies to it, and only to it; later rounds stay on the resolved target. A 2xx answer is handed to the
+  round loop (`hostedNativeRun`) in the copier's place. Should the body's tools not be rewritable, nothing is written
+  and the request is relayed as without the search.
+- **Body edits.** Before round one, `rewriteHostedTools` replaces the hosted tool in the raw `tools` array with the
+  injected function tools (Responses `{"type":"function"}` tools `web_search` and `open_page`; Messages custom tools
+  with an `input_schema`, `web_search` only); every other field keeps its value (the body is re-encoded like
+  `rewriteModelField`'s edit, so key order may change). A `tool_choice` forcing the hosted or an injected tool is
+  removed, and so is a `tools` array left empty. `stream` is set to `true`: every round streams upstream, also for a
+  buffered client request. The usual passthrough edits (model name, effort, provider-switch sanitizing) follow.
+- **History.** The provider-switch sanitizing (`sanitizeSwitchHistoryFor`) carries the hosted edits while the loop is
+  active, before every round: a replayed Codex `web_search_call` becomes the assistant note `searched for: <query>` /
+  `opened page: <url>` (`compat.WebSearchCallNote`, the translate path's text) instead of being dropped; Claude Code's
+  earlier `server_tool_use` / `web_search_tool_result` blocks become a `web_search` `tool_use` in the assistant turn
+  and a user `tool_result` with the unsealed hits (same principal only; another principal's, forged or tampered
+  results and a missing result block give an empty result), the turn's remaining blocks continuing in a new assistant
+  turn and the result merged into the following user turn. Unsealing happens only once the search is known to run.
+- **Rounds.** `appendHostedTurn` appends an executed round in the flavor's shape: for Responses the round's own
+  `reasoning` and `message` items as the upstream produced them, a `function_call` item per injected call and a
+  `function_call_output` per result to `input` (a string `input` first becomes a user message item); for Messages an
+  assistant message (the round's thinking and text blocks, then a `tool_use` block per call) and a user message with
+  a `tool_result` per result. The tools are rewritten again before each round, which withdraws the injected ones at
+  the cap. The loop itself (cap, the one post-withdrawal round, the limit answer, cancellation, client-call mixing) is
+  `hostedSearch.run`, driven by this round primitive.
+- **What the client sees.** Text and reasoning deltas are forwarded live. An injected `function_call` item /
+  `tool_use` block is held back (a client call is held only until it is complete, then forwarded). The round's
+  terminal event (`response.completed`, or `message_delta` + `message_stop`) is held until the loop decides; a later
+  round's `response.created` / `response.in_progress` / `message_start` is dropped. `output_index` (Responses) and the
+  content block index (Messages) are renumbered so they rise strictly across rounds and the search items, and
+  Responses `sequence_number`s run consecutively. The search items are those of §11.3 and §12 (`web_search_call`
+  items; `server_tool_use` + `web_search_tool_result` blocks); a message whose text cites a result URL gets its
+  `url_citation` (`response.output_text.annotation.added`, the annotated text part and item). The client gets exactly
+  **one** created and **one** terminal event: the last round's, with every round's items as `output` and round one's
+  response id (Responses), or with the last round's `stop_reason` (`end_turn` when the loop ended on injected calls
+  only) and `usage.server_tool_use.web_search_requests` (Messages); its usage is the rounds' usage objects summed
+  member by member. A buffered request gets that response object, or round one's message with every round's blocks,
+  as one JSON body.
+- **Usage.** Each round has its own usage scanner (and an agent-managed or Copilot target's own stream filters) on the
+  upstream bytes; the rounds' usage is summed into the relay's **one** usage row.
+- **Deadlines.** Every upstream chunk re-arms the idle watchdog; it is held while the gateway runs the calls (the
+  progress events then re-arm only the write deadline) and armed afresh when the next round is sent, so each round
+  gets the whole first-byte budget. A buffered request's rounds run within the relay's total timeout. A later round
+  the upstream refuses, or whose stream ends without its terminal event, ends a streaming answer with
+  `response.failed` / an `error` event (an upstream failure event is relayed as it came) and a buffered one with the
+  gateway's error; the row is an error with the tokens of the rounds so far. A client that goes away cancels the
+  loop.

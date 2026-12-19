@@ -114,12 +114,13 @@ func trimmedNonEmpty(in []string) []string {
 	return out
 }
 
-// webSearchCallNote is the short note a replayed Responses web_search_call item
+// WebSearchCallNote is the short note a replayed Responses web_search_call item
 // becomes for a local model while the gateway runs the client's hosted web
 // search: "searched for: <query>" or "opened page: <url>". The old results are
 // not part of the item and are not re-run. ok is false for an item with
-// neither (it stays dropped).
-func webSearchCallNote(item map[string]any) (string, bool) {
+// neither (it stays dropped). The translate parse and the native passthrough's
+// history edit both use it, so the two paths give the model the same note.
+func WebSearchCallNote(item map[string]any) (string, bool) {
 	action, _ := item["action"].(map[string]any)
 	if q, _ := action["query"].(string); strings.TrimSpace(q) != "" {
 		return "searched for: " + strings.TrimSpace(q), true

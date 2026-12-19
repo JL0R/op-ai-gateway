@@ -52,12 +52,24 @@ func (s *Server) messagesHostedRequest(token auth.Token, raw []byte) *hostedRequ
 // web_search call and its result, the results unsealed for the token's
 // principal (nil when the history does not parse).
 func (s *Server) replayedMessages(token auth.Token, raw []byte, replays []compat.ReplayedSearch) []inference.Message {
+	req, err := compat.ParseAnthropicMessagesReplaying(raw, s.replayedSearchTexts(token, replays))
+	if err != nil {
+		return nil
+	}
+	return req.Messages
+}
+
+// replayedSearchTexts maps each earlier search's server_tool_use id to the
+// formatted hits of its results, unsealed for the token's principal. A result
+// of another principal, or one that does not open, is left out; a search left
+// without hits has no entry (an empty result). The translate path and the
+// native passthrough's history edit (hostedHistory) both read it.
+func (s *Server) replayedSearchTexts(token auth.Token, replays []compat.ReplayedSearch) map[string]string {
 	p := mcpgw.Principal{Token: token}
 	texts := make(map[string]string, len(replays))
 	for _, rs := range replays {
 		var hits []websearch.Hit
 		for _, sealed := range rs.Sealed {
-			// A result of another principal, or one that does not open, is empty.
 			if hit, ok := s.openSearchResult(p, sealed); ok {
 				hits = append(hits, hit)
 			}
@@ -66,11 +78,7 @@ func (s *Server) replayedMessages(token auth.Token, raw []byte, replays []compat
 			texts[rs.ToolUseID] = websearch.FormatHits(hits)
 		}
 	}
-	req, err := compat.ParseAnthropicMessagesReplaying(raw, texts)
-	if err != nil {
-		return nil
-	}
-	return req.Messages
+	return texts
 }
 
 // searchResultBlocks is the server_tool_use block and the web_search_tool_result

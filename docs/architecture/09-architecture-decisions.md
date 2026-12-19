@@ -17934,7 +17934,10 @@ natively. Otherwise the request is exactly today's (byte-identical, pinned by a 
 **Consequence:** A Codex user on a local model gets working search, governed by the same instance, rights and
 accounting as an MCP client's, without the client changing anything. The price is a loop in the translate path
 (rounds, a held idle watchdog between them, one summed usage row) and a compat contract that now depends on a token
-setting. The native passthrough is a separate step.
+setting. On native passthrough targets the same loop runs with raw rounds in the client's own flavor (the hosted tool
+replaced in the raw body, the injected calls and terminal events held back, indexes renumbered, one created and one
+terminal event, one summed usage row), so passthrough is no longer a relay of the client's bytes alone while the
+search runs.
 
 Claude Code's `web_search_20250305` runs on the same loop (Messages sink, endpoint `hosted_messages`, `server_tool_use` and
 `web_search_tool_result` blocks with per-result `encrypted_content` sealed to the principal). With the setting off the
@@ -17944,5 +17947,5 @@ before: the model's call produced a `tool_use` the client did not own).
 built-in search stays dead for local models), executing with `websearch.Server.Search` directly (it would bypass the
 rate limit and the call record), switching it per model or system-wide (the instance and the grant are per
 principal, and the cost lands on the token), and letting the client's domain list replace the instance's filter.
-→ [MCP Gateway §11](cross-cutting/mcp-gateway.md#11-hosted-web-search-the-loop-codex), [§12](cross-cutting/mcp-gateway.md#12-hosted-web-search-claude-code-messages).
+→ [MCP Gateway §11](cross-cutting/mcp-gateway.md#11-hosted-web-search-the-loop-codex), [§12](cross-cutting/mcp-gateway.md#12-hosted-web-search-claude-code-messages), [§13](cross-cutting/mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds).
 

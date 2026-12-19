@@ -285,7 +285,10 @@ search emulated instead: the gateway injects the function tools `web_search` and
 instance between upstream rounds, and streams `web_search_call` items, the answer
 with `url_citation` annotations and one summed usage row; replayed
 `web_search_call` items become short notes for the model. With the setting off
-the request is unchanged. Details in
+the request is unchanged. A native passthrough target runs the same loop with raw
+rounds in the client's flavor
+([MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds)).
+Details in
 [MCP Gateway §11](mcp-gateway.md#11-hosted-web-search-the-loop-codex)
 ([ADR-168](../09-architecture-decisions.md#adr-168--the-gateway-executes-clients-hosted-web-search-for-non-vendor-targets-switched-per-token)).
 
@@ -3028,7 +3031,9 @@ dispatch-time decision:
      value-lossless but not byte-identical JSON — and, for the two coding-agent
      flavors, the replayed reasoning the target cannot read removed, see
      *Provider-switch history sanitizing* below) and `tryProxyNative` returns
-     `true` (handled).
+     `true` (handled). With the token's hosted web search in force on the
+     target, `relayHostedNative` relays it with the search loop instead
+     ([MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds)).
    - `disabled` → reject immediately: a stable error code + HTTP 404
      (`responses.endpoint_disabled` / `messages.endpoint_disabled`, written
      inline like `model.not_allowed` — see §13) and return `true`. This never
@@ -3123,7 +3128,13 @@ unparsed and unchanged, because every parse is gated by a byte scan.
    record of its tool use, whereas foreign reasoning is unusable. The local class
    is every non-vendor provider, so a LiteLLM or vLLM-SR target that fronts a
    vendor gets the same edits. The translate path maps the two freeform items
-   the same way (it skipped them before).
+   the same way (it skipped them before). While the gateway runs the client's
+   hosted web search on the target, a `web_search_call` is converted to a short
+   assistant note instead of dropped, and Claude Code's earlier
+   `server_tool_use` / `web_search_tool_result` blocks become a `tool_use` and
+   its `tool_result` (`sanitizeSwitchHistoryFor`,
+   [MCP Gateway §13](mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds));
+   with the search off the edits are exactly the above.
 2. **One optimistic retry on a recognised refusal.** What step 1 cannot see (a
    well-formed `encrypted_content` or `signature` that belongs to another
    account) is sent unchanged. If the upstream answers **before any byte reached

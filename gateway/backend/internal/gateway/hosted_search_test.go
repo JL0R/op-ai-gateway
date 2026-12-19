@@ -179,6 +179,13 @@ type hostedEnv struct {
 // a SearXNG stand-in; plain-secret (tok_plain) has no setting.
 func newHostedEnv(t *testing.T, stub *hostedStub, settings map[string]any, hits ...websearch.Hit) *hostedEnv {
 	t.Helper()
+	return newHostedEnvOn(t, newStreamTestServerWithProvider(stub), stub, settings, hits...)
+}
+
+// newHostedEnvOn is newHostedEnv on a server the caller built (a native
+// passthrough test server; stub may then be nil).
+func newHostedEnvOn(t *testing.T, srv *Server, stub *hostedStub, settings map[string]any, hits ...websearch.Hit) *hostedEnv {
+	t.Helper()
 	e := &hostedEnv{stub: stub, dir: &fakeMCPDirectory{servers: map[string][]routing.McpServer{}}, calls: &hostedCalls{}}
 	e.searx = newHostedSearx(t, hits...)
 	set := map[string]any{"provider": "searxng", "searxng_url": e.searx.srv.URL, "filter_mode": "blocklist", "domains": []string{}}
@@ -192,7 +199,7 @@ func newHostedEnv(t *testing.T, stub *hostedStub, settings map[string]any, hits 
 	e.wsServer = routing.McpServer{ID: hostedSrvID, Slug: "web", Name: "web", Kind: mcpconf.KindWebSearch, Enabled: true, Settings: raw}
 	e.dir.setGranted("tok_hosted", e.wsServer)
 
-	e.srv = newStreamTestServerWithProvider(stub)
+	e.srv = srv
 	e.recorder = e.srv.Usage.(*usage.Recorder)
 	tokens := auth.NewTokenStore()
 	tokens.AddPlainToken(auth.Token{ID: "tok_hosted", UserID: "usr_dev", Name: "Hosted", Active: true, Scopes: []string{scopeGatewayUse}, HostedWebSearchServerID: hostedSrvID}, hostedSecret)

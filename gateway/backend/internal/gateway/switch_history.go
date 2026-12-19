@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"op-ai-gateway/internal/compat"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -65,6 +67,29 @@ func switchTargetClassOf(t routing.Target) switchTargetClass {
 // returned as the SAME slice; raw is never written to. Edited bodies keep every
 // untouched value as json.RawMessage, so numbers and unknown fields survive.
 func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (out []byte, dropped, stripped, converted int) {
+	return sanitizeSwitchHistoryFor(raw, flavor, class, hostedHistory{})
+}
+
+// hostedHistory is what a native passthrough body's replayed history becomes
+// while the gateway runs the client's hosted web search on the target (spec
+// §15.5, hosted_search_native.go). The zero value is inactive and changes
+// nothing, so a request without the search is edited exactly as before.
+type hostedHistory struct {
+	active bool
+	// replay maps the id of an earlier Messages server_tool_use block to the
+	// result text the model gets for it: the hits unsealed for the token's
+	// principal. An absent id (a result of another principal, a forged or
+	// tampered one, or no result block) gets an empty result.
+	replay map[string]string
+}
+
+// sanitizeSwitchHistoryFor is sanitizeSwitchHistory with the hosted web search
+// edits of hh: while it is active, a Responses web_search_call item becomes the
+// assistant note the translate path gives the model ("searched for: <query>",
+// compat.WebSearchCallNote) instead of being dropped, and earlier Messages
+// server_tool_use / web_search_tool_result blocks become a web_search tool_use
+// and its tool_result (convertReplayedSearches). Both count as converted.
+func sanitizeSwitchHistoryFor(raw []byte, flavor string, class switchTargetClass, hh hostedHistory) (out []byte, dropped, stripped, converted int) {
 	switch {
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassOpenAIVendor:
 		// Ungated gap, accepted: a reasoning item that lacks encrypted_content
@@ -74,7 +99,7 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 			return raw, 0, 0, 0
 		}
 		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
-			return sanitizeResponsesItems(items, class)
+			return sanitizeResponsesItems(items, class, hh)
 		})
 	case flavor == inference.APIFlavorOpenAIResponses && class == switchClassLocal:
 		// Only a non-empty encrypted_content blob is a trigger: llama.cpp emits
@@ -91,7 +116,7 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 			return raw, 0, 0, 0
 		}
 		return rewriteHistory(raw, "input", func(items []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
-			return sanitizeResponsesItems(items, class)
+			return sanitizeResponsesItems(items, class, hh)
 		})
 	case flavor == inference.APIFlavorAnthropicMessages && class == switchClassAnthropicVendor:
 		// Ungated gap, accepted: a thinking block with no signature key at all.
@@ -99,6 +124,13 @@ func sanitizeSwitchHistory(raw []byte, flavor string, class switchTargetClass) (
 			return raw, 0, 0, 0
 		}
 		return rewriteHistory(raw, "messages", noConversions(sanitizeAnthropicThinking))
+	case flavor == inference.APIFlavorAnthropicMessages && hh.active:
+		if !bytes.Contains(raw, []byte(`"server_tool_use"`)) && !bytes.Contains(raw, []byte(`"web_search_tool_result"`)) {
+			return raw, 0, 0, 0
+		}
+		return rewriteHistory(raw, "messages", func(msgs []json.RawMessage) ([]json.RawMessage, int, int, int, bool) {
+			return convertReplayedSearches(msgs, hh.replay)
+		})
 	}
 	return raw, 0, 0, 0
 }
@@ -267,6 +299,180 @@ func codexOnlyItemEdit(typ string) (drop bool, convertTo string, ok bool) {
 	return false, "", false
 }
 
+// webSearchCallNoteItem is the assistant message a replayed web_search_call
+// item becomes while the hosted search runs: its compat.WebSearchCallNote as
+// output text. ok is false for an item with neither a query nor a URL.
+func webSearchCallNoteItem(it json.RawMessage) (json.RawMessage, bool) {
+	var item map[string]any
+	if json.Unmarshal(it, &item) != nil {
+		return nil, false
+	}
+	note, ok := compat.WebSearchCallNote(item)
+	if !ok {
+		return nil, false
+	}
+	nb, err := marshalNoEscape(map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": note}}})
+	return nb, err == nil
+}
+
+// convertReplayedSearches turns the earlier hosted searches of a Messages
+// history into what the local model reads while the hosted search runs, as the
+// translate path does (compat.ParseAnthropicMessagesReplaying): in an assistant
+// turn, a server_tool_use block named web_search becomes a web_search tool_use
+// block with its query, and its web_search_tool_result block ends the turn
+// there: a user turn with the tool_result (replay[id], empty when absent)
+// follows, and the turn's remaining blocks continue in a new assistant turn. A
+// call without a result block still gets an empty result after its turn; a
+// result block without its call, and a server_tool_use of another tool, are
+// dropped. A result turn that meets the following user turn is merged into it
+// (tool_result first), so the roles keep alternating. Nothing to convert
+// returns msgs unchanged.
+func convertReplayedSearches(msgs []json.RawMessage, replay map[string]string) ([]json.RawMessage, int, int, int, bool) {
+	out := make([]json.RawMessage, 0, len(msgs))
+	generated := make([]bool, 0, len(msgs))
+	var dropped, converted int
+	for _, msg := range msgs {
+		parts, gen, d, c, ok := splitReplayedSearchTurn(msg, replay)
+		if !ok {
+			out = append(out, msg)
+			generated = append(generated, false)
+			continue
+		}
+		dropped += d
+		converted += c
+		out = append(out, parts...)
+		generated = append(generated, gen...)
+	}
+	if dropped+converted == 0 {
+		return msgs, 0, 0, 0, false
+	}
+	return mergeResultTurns(out, generated), dropped, 0, converted, true
+}
+
+// splitReplayedSearchTurn converts one assistant turn for
+// convertReplayedSearches: parts are the turns it becomes, gen marks the
+// generated tool_result turns among them. ok is false for any other message,
+// and for an assistant turn without a hosted search block.
+func splitReplayedSearchTurn(msg json.RawMessage, replay map[string]string) (parts []json.RawMessage, gen []bool, dropped, converted int, ok bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(msg, &m) != nil || string(m["role"]) != `"assistant"` {
+		return nil, nil, 0, 0, false
+	}
+	var blocks []json.RawMessage
+	if json.Unmarshal(m["content"], &blocks) != nil {
+		return nil, nil, 0, 0, false
+	}
+	var cur []json.RawMessage
+	var pending []string
+	found := false
+	flush := func() bool {
+		if len(cur) == 0 {
+			return true
+		}
+		nc, err := marshalNoEscape(cur)
+		if err != nil {
+			return false
+		}
+		turn := make(map[string]json.RawMessage, len(m))
+		for k, v := range m {
+			turn[k] = v
+		}
+		turn["content"] = nc
+		nb, err := marshalNoEscape(turn)
+		if err != nil {
+			return false
+		}
+		parts, gen, cur = append(parts, nb), append(gen, false), nil
+		return true
+	}
+	result := func(id string) bool {
+		nb, err := marshalNoEscape(map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": replay[id]}}})
+		if err != nil {
+			return false
+		}
+		parts, gen = append(parts, nb), append(gen, true)
+		return true
+	}
+	for _, b := range blocks {
+		var blk struct {
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			ToolUseID string          `json:"tool_use_id"`
+			Input     json.RawMessage `json:"input"`
+		}
+		if json.Unmarshal(b, &blk) != nil {
+			cur = append(cur, b)
+			continue
+		}
+		switch blk.Type {
+		case "server_tool_use":
+			found = true
+			if blk.Name != hostedToolSearch || blk.ID == "" {
+				dropped++
+				continue
+			}
+			var in struct {
+				Query string `json:"query"`
+			}
+			_ = json.Unmarshal(blk.Input, &in)
+			use, err := marshalNoEscape(map[string]any{"type": "tool_use", "id": blk.ID, "name": hostedToolSearch, "input": map[string]string{"query": in.Query}})
+			if err != nil {
+				return nil, nil, 0, 0, false
+			}
+			cur = append(cur, use)
+			pending = append(pending, blk.ID)
+			converted++
+		case "web_search_tool_result":
+			found = true
+			if !slices.Contains(pending, blk.ToolUseID) {
+				dropped++
+				continue
+			}
+			if !flush() || !result(blk.ToolUseID) {
+				return nil, nil, 0, 0, false
+			}
+			pending = slices.DeleteFunc(pending, func(p string) bool { return p == blk.ToolUseID })
+		default:
+			cur = append(cur, b)
+		}
+	}
+	if !found || !flush() {
+		return nil, nil, 0, 0, false
+	}
+	for _, id := range pending {
+		if !result(id) {
+			return nil, nil, 0, 0, false
+		}
+	}
+	return parts, gen, dropped, converted, true
+}
+
+// mergeResultTurns merges each generated tool_result turn with the user turns
+// that directly follow it (another generated result of the same assistant
+// turn, then the client's own next user turn; the results first), so a
+// converted history keeps strict role alternation. Turns that were already
+// adjacent users are left alone.
+func mergeResultTurns(msgs []json.RawMessage, generated []bool) []json.RawMessage {
+	out := make([]json.RawMessage, 0, len(msgs))
+	lastGenerated := false
+	for i, msg := range msgs {
+		if lastGenerated && len(out) > 0 {
+			var m map[string]json.RawMessage
+			if json.Unmarshal(msg, &m) == nil && string(m["role"]) == `"user"` {
+				if merged, ok := mergeUserTurns(out[len(out)-1], m); ok {
+					out[len(out)-1] = merged
+					lastGenerated = generated[i]
+					continue
+				}
+			}
+		}
+		out = append(out, msg)
+		lastGenerated = generated[i]
+	}
+	return out
+}
+
 // convertCustomToolItem rewrites a custom_tool_call into a function_call (the
 // freeform input string moves into arguments as {"input": <input>}, because
 // chat templates parse arguments as an object) or a custom_tool_call_output
@@ -309,13 +515,22 @@ const (
 // editResponsesItem decides and applies the edit for one top-level input item:
 // the replacement bytes (it itself when kept or when re-marshalling fails, which
 // then counts as kept) and what happened to it.
-func editResponsesItem(it json.RawMessage, class switchTargetClass) (json.RawMessage, itemEditKind) {
+func editResponsesItem(it json.RawMessage, class switchTargetClass, hh hostedHistory) (json.RawMessage, itemEditKind) {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(it, &m) != nil {
 		return it, itemKeep
 	}
 	typ := string(m["type"])
 	if class == switchClassLocal {
+		if typ == `"web_search_call"` && hh.active {
+			// The hosted search runs: the earlier search becomes the note the
+			// translate path gives the model (spec §15.5); without a query or URL
+			// it is dropped as before.
+			if nb, ok := webSearchCallNoteItem(it); ok {
+				return nb, itemConvert
+			}
+			return nil, itemDrop
+		}
 		if drop, convertTo, ok := codexOnlyItemEdit(typ); ok {
 			if drop {
 				return nil, itemDrop
@@ -347,11 +562,13 @@ func editResponsesItem(it json.RawMessage, class switchTargetClass) (json.RawMes
 // items follow reasoningEdit. For the local class the Codex-only item types are
 // also dropped (additional_tools, web_search_call, item_reference, compaction)
 // or converted (custom_tool_call, custom_tool_call_output); see codexOnlyItemEdit.
-func sanitizeResponsesItems(items []json.RawMessage, class switchTargetClass) ([]json.RawMessage, int, int, int, bool) {
+// While hh is active a web_search_call becomes its note instead
+// (webSearchCallNoteItem).
+func sanitizeResponsesItems(items []json.RawMessage, class switchTargetClass, hh hostedHistory) ([]json.RawMessage, int, int, int, bool) {
 	var dropped, stripped, converted int
 	out := make([]json.RawMessage, 0, len(items))
 	for _, it := range items {
-		nb, kind := editResponsesItem(it, class)
+		nb, kind := editResponsesItem(it, class, hh)
 		switch kind {
 		case itemDrop:
 			dropped++
