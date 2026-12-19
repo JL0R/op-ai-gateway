@@ -28,6 +28,16 @@ const modulePath = "op-ai-gateway"
 // freeze the PRODUCTION dependency graph.
 func loadInternalGraph(t *testing.T) map[string][]string {
 	t.Helper()
+	graph, _ := loadModuleImports(t)
+	return graph
+}
+
+// loadModuleImports does the single packages.Load of the module and returns both the
+// internal graph (see loadInternalGraph) and, per package, the sorted FULL import list
+// of its production files -- standard library and third-party included -- for the rules
+// that constrain more than the internal graph.
+func loadModuleImports(t *testing.T) (graph, full map[string][]string) {
+	t.Helper()
 
 	cfg := &packages.Config{
 		Mode:  packages.NeedName | packages.NeedImports | packages.NeedFiles,
@@ -41,23 +51,27 @@ func loadInternalGraph(t *testing.T) map[string][]string {
 		t.Fatalf("packages.Load(%s/...) reported %d error(s); see stderr above", modulePath, n)
 	}
 
-	graph := make(map[string][]string)
+	graph = make(map[string][]string)
+	full = make(map[string][]string)
 	for _, pkg := range pkgs {
 		if !isModulePkg(pkg.PkgPath) {
 			continue
 		}
 		key := relPath(pkg.PkgPath)
-		var edges []string
+		var edges, all []string
 		for imp := range pkg.Imports {
+			all = append(all, imp)
 			if !isModulePkg(imp) {
 				continue
 			}
 			edges = append(edges, relPath(imp))
 		}
 		sort.Strings(edges)
+		sort.Strings(all)
 		graph[key] = edges
+		full[key] = all
 	}
-	return graph
+	return graph, full
 }
 
 // loadProductionImports returns the sorted import paths of one op-ai-gateway package's

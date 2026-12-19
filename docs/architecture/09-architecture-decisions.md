@@ -17777,3 +17777,31 @@ priced a minute or two later. Only CPU energy is attributed: memory, network and
 (no GPU devices are passed). **Rejected:** no container energy (the host's power would be charged to AI requests that
 did not use it).
 → [Workload Containers §7](cross-cutting/workload-containers.md#7-energy).
+
+## ADR-164 — Web fetch and image URL inputs reach only public addresses, pinned against rebinding
+
+**Context:** The MCP `web_fetch` tool and `edit_image` URL inputs fetch URLs an end user (or a model acting on
+untrusted page content) chooses, and the OAuth client-metadata documents are fetched from a URL a remote client
+names. Left unchecked, each is a server-side request forgery path into the gateway's own listeners, the mesh and the
+cloud metadata address.
+
+**Decision:** One package, `internal/safefetch`, builds every such client:
+
+- **Every address must be public.** The dialer resolves the host once per hop, refuses the hop if *any* answer is
+  loopback, unspecified, link-local, multicast, broadcast, private (RFC 1918, ULA), CGNAT (which covers the
+  NetBird mesh), reserved, documentation or benchmark space, an IPv4-mapped or NAT64 or 6to4 form of any of
+  these, or one of the gateway's own listener addresses; it then dials exactly the first checked IP, keeping the
+  original host for SNI and the Host header. A second check in `net.Dialer.Control` re-checks the connected IP.
+- **Every hop is checked**, redirects included: scheme (http/https), no userinfo, and a caller-supplied `CheckURL`
+  run in a `RoundTripper` wrapper that also covers the first request. No cookie jar, no proxy, no keep-alive
+  (each hop dials), a redirect cap, an optional body cap.
+- **No production relaxation.** The only way to reach loopback is `safefetchtest.LoopbackOptions`, which archtest
+  forbids any production package to import.
+
+**Consequence:** DNS rebinding between check and connect cannot redirect a request; a refused hop reports a
+reason (`address_not_public`, `too_many_redirects`, `invalid_url`, `too_large`), never the resolved address. Any
+port on a public address is allowed. A destination that is meant to be private (an operator's SearXNG on the
+mesh) is configured through its own operator-set client, not through this one.
+**Rejected:** checking the name before the connection with the stock dialer (rebinding), and a global
+"allow private" switch (a production code path that would defeat the rule).
+→ [Architecture tests](cross-cutting/architecture-tests.md).
