@@ -16,6 +16,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/storeerr"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -115,6 +116,13 @@ type OAuthClientDTO struct {
 // It is nil in production.
 func (s *Service) SetOAuthFetchOptions(f func(safefetch.Options) safefetch.Options) {
 	s.oauthFetchOptions = f
+}
+
+// SetOAuthDenyAddrs sets the addresses the client metadata document fetch
+// refuses even though they are public: the gateway's own listeners
+// (safefetch.OwnAddrs), the list web_fetch refuses too. Call it before serving.
+func (s *Service) SetOAuthDenyAddrs(addrs []netip.Addr) {
+	s.oauthFlow.denyAddrs = slices.Clone(addrs)
 }
 
 // OAuthProtectedResource answers the protected-resource metadata of /mcp (empty
@@ -476,7 +484,7 @@ func (s *Service) fetchOAuthClientDocument(ctx context.Context, rawURL string) (
 		u.Path == "" || u.Path == "/" || len(rawURL) > oauthMaxRedirectURILen {
 		return oauthClientDocument{}, invalidOAuthClient("client_id is not a client metadata document URL", nil)
 	}
-	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes}
+	opts := safefetch.Options{Timeout: oauthClientDocTimeout, MaxBytes: oauthClientDocMaxBytes, DenyAddrs: s.oauthFlow.denyAddrs}
 	if s.oauthFetchOptions != nil {
 		opts = s.oauthFetchOptions(opts)
 	}

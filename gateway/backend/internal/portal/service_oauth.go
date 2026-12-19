@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
@@ -231,6 +232,9 @@ type oauthFlowState struct {
 	mu      sync.Mutex
 	pending map[string]*oauthPending
 	touched map[string]time.Time
+	// denyAddrs are the gateway's own listen addresses, which the client
+	// metadata document fetch refuses (SetOAuthDenyAddrs); set before serving.
+	denyAddrs []netip.Addr
 }
 
 func (s *Service) oauthAccessTTL() time.Duration {

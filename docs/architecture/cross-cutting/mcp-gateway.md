@@ -1169,7 +1169,8 @@ registration remains for clients that still use it.
 
 - **Client ID metadata document (CIMD).** A `client_id` that is an https URL (with a path and no
   dot segments, query, credentials or fragment) is fetched through `safefetch` (public addresses only,
-  5 s timeout, 64 KiB cap, no redirects): a document over the cap is refused with
+  5 s timeout, 64 KiB cap, no redirects, and the gateway's own listen addresses refused as for
+  `web_fetch`, `Service.SetOAuthDenyAddrs`): a document over the cap is refused with
   `safefetch.ErrTooLarge`, never truncated. The response must be `application/json`, a JSON object
   whose `client_id` equals the URL, with `redirect_uris` (1 to 20, each valid) and, if present,
   `token_endpoint_auth_method` `none` and no `client_secret`. `client_name` is cleaned (control

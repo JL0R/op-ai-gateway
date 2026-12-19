@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/safefetch"
 	"op-ai-gateway/internal/safefetch/safefetchtest"
@@ -199,6 +200,21 @@ func newCIMDEnv(t *testing.T) *cimdEnv {
 	})
 	e.clients = e.srv.URL + "/client.json"
 	return e
+}
+
+// The document fetch refuses the gateway's own listen addresses, as
+// web_fetch does: SetOAuthDenyAddrs reaches safefetch.
+func TestCIMDDenyAddrs(t *testing.T) {
+	e := newCIMDEnv(t)
+	own := []netip.Addr{netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("2001:db8::7")}
+	e.s.SetOAuthDenyAddrs(own)
+	if _, err := e.s.ResolveOAuthClient(context.Background(), e.clients, "203.0.113.2"); err != nil {
+		t.Fatal(err)
+	}
+	o := e.opts.Load().(safefetch.Options)
+	if len(o.DenyAddrs) != len(own) || o.DenyAddrs[0] != own[0] || o.DenyAddrs[1] != own[1] {
+		t.Fatalf("DenyAddrs = %v, want %v", o.DenyAddrs, own)
+	}
 }
 
 func TestCIMD(t *testing.T) {
