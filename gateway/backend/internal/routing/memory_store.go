@@ -127,6 +127,8 @@ type MemoryStore struct {
 	resourceGroupMcpServers map[string]map[string]time.Time
 	mcpToolCalls            []McpToolCall
 	mcpImages               map[string]McpImage
+	// mcpUserCredentials mirrors mcp_user_credentials (migration 149).
+	mcpUserCredentials map[mcpCredentialKey]McpUserCredentials
 	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
 	// by container id and the bucket's UTC minute. No cascade: the history
 	// outlives the container and the server, like the table without an FK.
@@ -308,6 +310,7 @@ func NewMemoryStore() *MemoryStore {
 		mcpServers:                     map[string]McpServer{},
 		resourceGroupMcpServers:        map[string]map[string]time.Time{},
 		mcpImages:                      map[string]McpImage{},
+		mcpUserCredentials:             map[mcpCredentialKey]McpUserCredentials{},
 		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},

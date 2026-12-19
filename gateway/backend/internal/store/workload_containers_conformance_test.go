@@ -19,7 +19,7 @@ func workloadContainerFixture(id, slug, serverID string, now time.Time) routing.
 		Port: &port, HealthPath: "/healthz", Args: []string{"--serve", "--verbose"}, Env: map[string]string{"A": "1", "B": "two"},
 		MemoryMB: 512, CPUMillis: &cpu, Mode: routing.WorkloadModeOnDemand, AdminState: routing.WorkloadAdminForceStopped,
 		IdleTimeoutSeconds: 600, StartupTimeoutSeconds: 90, RegistryAuth: "enc:registry",
-		CreatedBy: "usr_a", CreatedAt: now, UpdatedAt: now,
+		CreatedBy: "usr_a", CreatedAt: now, UpdatedAt: now, WorkloadType: routing.WorkloadTypeMcp,
 	}
 }
 

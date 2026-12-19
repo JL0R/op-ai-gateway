@@ -210,7 +210,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{
 				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
 				"idle_timeout_seconds", "image", "memory_mb", "mode", "name", "port", "registry_auth",
-				"server_id", "slug", "startup_timeout_seconds", "updated_at",
+				"server_id", "slug", "startup_timeout_seconds", "updated_at", "workload_type",
 			},
 		},
 		"workload_container_secrets": {
@@ -238,12 +238,15 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 // tables, mcp_tool_calls and mcp_images round-trip every column through
 // TestMcpServerStoreConformance (distinct non-zero values, DeepEqual on the
 // read-back); token_mcp_servers and api_tokens.mcp_access through
-// TestSQLTokenMcpAccessAndServers. container_id of routing.McpServer is not a
-// column yet.
+// TestSQLTokenMcpAccessAndServers. container_id and mcp_user_credentials
+// (migration 149) round-trip through TestMcpContainerServerStoreConformance.
 func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"mcp_servers": {
-			seeded: []string{"created_at", "description", "enabled", "id", "kind", "name", "settings", "slug", "updated_at"},
+			seeded: []string{"container_id", "created_at", "description", "enabled", "id", "kind", "name", "settings", "slug", "updated_at"},
+		},
+		"mcp_user_credentials": {
+			seeded: []string{"credential_values", "server_id", "updated_at", "user_id", "version"},
 		},
 		"resource_group_mcp_servers": {
 			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},

@@ -11,8 +11,8 @@ import (
 
 // McpServer is one MCP server instance the gateway offers (migration 147).
 // Settings is a JSON object whose secret values are sealed (enc:); the store
-// keeps it verbatim. ContainerID stays empty until container-backed servers
-// exist.
+// keeps it verbatim. ContainerID is set for kind container (the workload
+// definition the server runs in), immutable after creation, and unique.
 type McpServer struct {
 	ID          string
 	Slug        string
@@ -24,6 +24,18 @@ type McpServer struct {
 	ContainerID string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+}
+
+// McpUserCredentials are one user's credential values for one per_user server.
+// Values is a JSON object name -> value where every value is sealed (enc:); the
+// store keeps it verbatim. Version starts at 1 and the store increments it on
+// every write (it feeds the instance key).
+type McpUserCredentials struct {
+	UserID    string
+	ServerID  string
+	Values    json.RawMessage
+	Version   int
+	UpdatedAt time.Time
 }
 
 // McpToolCall is one tools/call record: who called which tool on which server
@@ -65,9 +77,10 @@ type McpImage struct {
 // the call record and the image ids.
 type McpServerStore interface {
 	// CreateMcpServer stores a new instance and returns it as stored. A
-	// duplicate slug or id is ErrConflict.
+	// duplicate slug, id or container_id is ErrConflict; an unknown
+	// container_id is ErrNotFound.
 	CreateMcpServer(ctx context.Context, s McpServer) (McpServer, error)
-	// UpdateMcpServer writes every column except id, slug and created_at and
+	// UpdateMcpServer writes every column except id, slug, container_id and created_at and
 	// returns the stored row. An unknown id is ErrNotFound.
 	UpdateMcpServer(ctx context.Context, s McpServer) (McpServer, error)
 	// DeleteMcpServer removes the instance; its resource-group links, token
@@ -78,6 +91,9 @@ type McpServerStore interface {
 	McpServer(ctx context.Context, id string) (McpServer, error)
 	// McpServerBySlug returns the instance by slug, or ErrNotFound.
 	McpServerBySlug(ctx context.Context, slug string) (McpServer, error)
+	// McpServerByContainer returns the instance running in the container
+	// definition, or ErrNotFound.
+	McpServerByContainer(ctx context.Context, containerID string) (McpServer, error)
 	// McpServers lists every instance ordered by id; never nil.
 	McpServers(ctx context.Context) ([]McpServer, error)
 	// SetResourceGroupMcpServer links the server into the group, idempotent. An
@@ -94,6 +110,15 @@ type McpServerStore interface {
 	// McpServerIDsInResourceGroups returns the distinct server ids linked into
 	// any of rgIDs, sorted; never nil.
 	McpServerIDsInResourceGroups(ctx context.Context, rgIDs []string) ([]string, error)
+	// McpUserCredentials returns the user's credentials for the server, or
+	// ErrNotFound.
+	McpUserCredentials(ctx context.Context, userID, serverID string) (McpUserCredentials, error)
+	// PutMcpUserCredentials upserts the values and returns the stored row with
+	// its version incremented (1 on first write). An unknown user or server is
+	// ErrNotFound.
+	PutMcpUserCredentials(ctx context.Context, c McpUserCredentials) (McpUserCredentials, error)
+	// DeleteMcpUserCredentials removes the row; a no-op when none exists.
+	DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error
 	// InsertMcpToolCall appends one call record.
 	InsertMcpToolCall(ctx context.Context, c McpToolCall) error
 	// McpToolCallsByServer lists the server's newest calls first, at most

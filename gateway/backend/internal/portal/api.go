@@ -407,9 +407,11 @@ type API interface {
 	McpEffectiveServers(context.Context, auth.Token, bool) ([]routing.McpServer, error)
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpGrantedServer(context.Context, auth.Token, string) (routing.McpServer, error)
+	McpInstanceEnv(context.Context, auth.Token, routing.McpServer) (map[string]string, int, string, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
+	MyMcpConnections(context.Context, auth.Token) ([]McpConnectionDTO, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
 	OpenMcpBlob(int, []byte) ([]byte, error)
 	RequireMcpModule(context.Context) error
@@ -419,6 +421,7 @@ type API interface {
 	SetMcpChangedHook(func(McpChange))
 	SetMcpProviderBlockedAt(func() time.Time)
 	SetMcpServerResourceGroups(context.Context, auth.Token, string, []string) error
+	SetMyMcpCredentials(context.Context, auth.Token, string, map[string]*string) (McpConnectionDTO, error)
 	SetResourceGroupMcpServers(context.Context, auth.Token, string, []string) error
 	TokenMcpCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	UpdateMcpServer(context.Context, auth.Token, string, McpServerRequest) (McpServerDTO, error)

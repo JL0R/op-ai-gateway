@@ -22,6 +22,9 @@ func copyWorkloadContainer(c WorkloadContainer) WorkloadContainer {
 		v := *c.CPUMillis
 		c.CPUMillis = &v
 	}
+	if c.WorkloadType == "" {
+		c.WorkloadType = WorkloadTypeGeneric
+	}
 	// Like the SQL reader, never nil.
 	c.Args = append([]string{}, c.Args...)
 	c.Env = maps.Clone(c.Env)
@@ -85,6 +88,11 @@ func (m *MemoryStore) DeleteWorkloadContainer(_ context.Context, id string) erro
 func (m *MemoryStore) deleteWorkloadContainerLocked(id string) {
 	delete(m.workloadContainers, id)
 	delete(m.workloadContainerSecrets, id)
+	for sid, srv := range m.mcpServers {
+		if srv.ContainerID == id {
+			m.deleteMcpServerLocked(sid)
+		}
+	}
 	for _, containers := range m.resourceGroupContainers {
 		delete(containers, id)
 	}

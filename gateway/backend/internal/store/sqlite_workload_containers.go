@@ -15,7 +15,16 @@ import (
 )
 
 const workloadContainerColumns = `id, slug, name, server_id, image, port, health_path, args, env, memory_mb, cpu_millis,
-	mode, idle_timeout_seconds, startup_timeout_seconds, admin_state, registry_auth, created_by, created_at, updated_at`
+	mode, idle_timeout_seconds, startup_timeout_seconds, admin_state, registry_auth, created_by, created_at, updated_at,
+	workload_type`
+
+// workloadTypeOrGeneric stores an unset type as the default.
+func workloadTypeOrGeneric(t string) string {
+	if t == "" {
+		return routing.WorkloadTypeGeneric
+	}
+	return t
+}
 
 func nullInt(v *int) any {
 	if v == nil {
@@ -61,10 +70,10 @@ func (s *SQLStore) CreateWorkloadContainer(ctx context.Context, c routing.Worklo
 		return err
 	}
 	_, err = s.exec(ctx, `insert into workload_containers (`+workloadContainerColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Slug, c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env,
 		c.MemoryMB, nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt)
+		nullString(c.RegistryAuth), c.CreatedBy, c.CreatedAt, c.UpdatedAt, workloadTypeOrGeneric(c.WorkloadType))
 	if err != nil {
 		// Foreign key first: SQLite words an FK failure as "constraint failed".
 		if s.dl.isForeignKeyViolation(err) {
@@ -88,11 +97,11 @@ func (s *SQLStore) UpdateWorkloadContainer(ctx context.Context, c routing.Worklo
 	res, err := s.exec(ctx, `update workload_containers set
 			name = ?, server_id = ?, image = ?, port = ?, health_path = ?, args = ?, env = ?, memory_mb = ?,
 			cpu_millis = ?, mode = ?, idle_timeout_seconds = ?, startup_timeout_seconds = ?, admin_state = ?,
-			registry_auth = ?, updated_at = ?
+			registry_auth = ?, updated_at = ?, workload_type = ?
 		where id = ?`,
 		c.Name, c.ServerID, c.Image, nullInt(c.Port), nullString(c.HealthPath), args, env, c.MemoryMB,
 		nullInt(c.CPUMillis), c.Mode, c.IdleTimeoutSeconds, c.StartupTimeoutSeconds, c.AdminState,
-		nullString(c.RegistryAuth), c.UpdatedAt, c.ID)
+		nullString(c.RegistryAuth), c.UpdatedAt, workloadTypeOrGeneric(c.WorkloadType), c.ID)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return ErrNotFound
@@ -159,7 +168,7 @@ func scanWorkloadContainer(row rowScanner) (routing.WorkloadContainer, error) {
 	var args, env string
 	err := row.Scan(&c.ID, &c.Slug, &c.Name, &c.ServerID, &c.Image, &port, &health, &args, &env, &c.MemoryMB, &cpu,
 		&c.Mode, &c.IdleTimeoutSeconds, &c.StartupTimeoutSeconds, &c.AdminState, &registry, &c.CreatedBy,
-		&c.CreatedAt, &c.UpdatedAt)
+		&c.CreatedAt, &c.UpdatedAt, &c.WorkloadType)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.WorkloadContainer{}, ErrNotFound
 	}

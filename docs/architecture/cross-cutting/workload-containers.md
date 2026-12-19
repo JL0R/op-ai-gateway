@@ -86,6 +86,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `startup_timeout_seconds` | How long a start may take to become ready; `0` in a request is stored as the default 120; at most 3600 (`container.timeout_invalid`) |
 | `admin_state` | `""` (follow the mode), `force_running` or `force_stopped`; written only by the start, stop and reset actions ([§1.4](#14-the-admin-actions)) |
 | `registry_auth` | Write-only pull credential ([§1.3](#13-secrets-and-the-registry-credential)) |
+| `workload_type` | `generic` (the default; every earlier definition) or `mcp` (`container.workload_type_invalid`); an update that leaves it out keeps the stored one. An `mcp` definition runs an MCP server and is reached only through `/mcp` ([MCP Gateway §14](mcp-gateway.md#14-container-servers)); it needs no port for `on_demand` (a stdio server has none). It cannot be switched back to `generic` while an MCP server runs in it (`400 mcp.container_in_use`), cannot be switched to `mcp` while it is linked into a resource group (`400 container.mcp_not_linkable`), and a write that would break its MCP server's settings (a pinned `per_user` server, a port that does not fit the transport, an env or secret name that collides with a credential env) is refused with that server's code |
 
 Every validation refusal is a `400` with the code named above; an unknown id, and a definition the
 caller may not manage, are both `404 container.not_found`; any other failure is
@@ -144,6 +145,11 @@ It is edited from both sides, each a full replace:
 | `PUT /api/portal/workload-containers/{id}/resource-groups` `{"resource_group_ids": […]}` | The container right, and the manage right on **every group added or removed** (`404 resource_group.not_found` otherwise). A group already linked is not re-checked when sent again |
 | `PUT /api/portal/resource-groups/{id}/containers` `{"container_ids": […]}` | The group right for the whole call; **adding** a container also needs the workload right on its server (an unknown id and one the caller may not manage are both `404 container.not_found`); dropping a link needs only the group |
 | `GET /api/portal/resource-groups/{id}/container-candidates` | The group right; lists the definitions the caller manages (those whose server still carries the role), sorted by name then id, so the picker never offers one the write would refuse |
+
+A definition of `workload_type = mcp` is **not linkable**: adding it from either side is
+`400 container.mcp_not_linkable` (after the rights checks, so the refusal does not tell a stranger the type),
+the candidates list leaves it out, and the container URL answers `404 container.not_found` for it
+([MCP Gateway §14](mcp-gateway.md#14-container-servers)). Dropping links is always allowed.
 
 Every check runs before the first write, so a refused call changes nothing. The resource-group DTO
 carries `container_ids` (empty, and the store not read, while the module is off). The

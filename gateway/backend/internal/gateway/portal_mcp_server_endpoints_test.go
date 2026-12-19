@@ -75,7 +75,7 @@ func TestPortalMcpServerRoutes(t *testing.T) {
 		`{"slug":"a","kind":"builtin_images"}`:                                                                    {400, "mcp.slug_invalid"},
 		`{"slug":"has_underscore","kind":"builtin_images"}`:                                                       {400, "mcp.slug_invalid"},
 		`{"slug":"good","kind":"nope"}`:                                                                           {400, "mcp.kind_invalid"},
-		`{"slug":"good","kind":"container"}`:                                                                      {400, "mcp.kind_invalid"},
+		`{"slug":"good","kind":"container"}`:                                                                      {409, "workload.module_disabled"},
 		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","max_results":99}}`:            {400, "mcp.settings_invalid"},
 		`{"slug":"good","kind":"builtin_web_search","settings":{"provider":"brave","domains":["https://x.com"]}}`: {400, "mcp.domain_invalid"},
 		`{"slug":"good","kind":"builtin_images","name":"` + strings.Repeat("n", 121) + `"}`:                       {400, "mcp.name_invalid"},

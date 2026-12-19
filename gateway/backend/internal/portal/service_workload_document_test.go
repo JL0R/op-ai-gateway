@@ -95,12 +95,12 @@ func TestAgentWorkloadDocumentContent(t *testing.T) {
 	var list []json.RawMessage
 	_ = json.Unmarshal(wire["containers"], &list)
 	_ = json.Unmarshal(list[0], &cw)
-	for _, k := range []string{"id", "slug", "name", "image", "port", "health_path", "args", "env", "secrets", "registry_auth", "memory_mb", "cpu_millis", "mode", "admin_state", "idle_timeout_seconds", "startup_timeout_seconds", "spec_hash"} {
+	for _, k := range []string{"id", "slug", "name", "image", "port", "health_path", "args", "env", "secrets", "registry_auth", "memory_mb", "cpu_millis", "mode", "admin_state", "idle_timeout_seconds", "startup_timeout_seconds", "spec_hash", "workload_type", "transport", "per_user", "max_instances"} {
 		if _, ok := cw[k]; !ok {
 			t.Fatalf("container lacks %q: %s", k, list[0])
 		}
 	}
-	if len(cw) != 17 {
+	if len(cw) != 21 {
 		t.Fatalf("container has extra keys: %s", list[0])
 	}
 

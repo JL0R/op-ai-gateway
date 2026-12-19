@@ -26,6 +26,13 @@ const (
 	WorkloadAdminForceStopped = "force_stopped"
 )
 
+// Workload types of a container definition: generic is the default, mcp marks
+// a container that runs an MCP server (reached only through /mcp).
+const (
+	WorkloadTypeGeneric = "generic"
+	WorkloadTypeMcp     = "mcp"
+)
+
 // WorkloadContainer is one Docker container definition on a workload server.
 // Image carries a sha256 digest. Port is nil for a container without a URL.
 // RegistryAuth is sealed (enc:); the plaintext never reaches the store.
@@ -46,6 +53,7 @@ type WorkloadContainer struct {
 	IdleTimeoutSeconds    int
 	StartupTimeoutSeconds int
 	RegistryAuth          string
+	WorkloadType          string
 	CreatedBy             string
 	CreatedAt             time.Time
 	UpdatedAt             time.Time

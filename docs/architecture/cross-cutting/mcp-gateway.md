@@ -442,7 +442,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-148-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-149-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -657,3 +657,87 @@ and the answer are byte-identical; a test pins both flavors).
   round's refusal is `upstream.<status>`, the total timeout `provider.timeout`, and an upstream failure event, a cut
   stream or a failed send the gateway's code for it (`provider.unavailable` and the like); only a failed client write
   is `provider.stream_copy_error`. A client that goes away cancels the loop (`provider.client_disconnected`).
+
+## 14. Container servers
+
+An MCP server can run in a container on a workload server ([Workload
+Containers](workload-containers.md)). This chapter is the gateway's side of it: the definition, who
+manages and sees it, and the users' credentials. How the agent's router forwards to the container
+(the moved JWT header, per-user instances, the stdio relay) is
+[Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)
+and [§4.6](workload-containers.md#46-stdio-mcp-containers-the-relay).
+
+### 14.1 The definition
+
+A container server is an `mcp_servers` row with `kind = container` and a `container_id` that names a
+definition of `workload_type = mcp`. The `container_id` is given on create and never changes
+(`400 mcp.container_immutable`); it is unique, so one definition is one server
+(`400 mcp.container_in_use`), and deleting the definition deletes the server (its token selections
+are removed first, and the change hook tells the open sessions). Deleting the server leaves the
+definition.
+
+Create refuses in this order: the MCP module, the workload module (`409 workload.module_disabled`),
+the definition (`404 container.not_found`, for an unknown id and for one the caller does not manage
+alike), its type (`400 mcp.container_not_mcp`), the agent (`400 mcp.agent_unsupported` unless the
+server's agent declares the feature `workload_mcp`; an unknown declaration counts as unsupported),
+the one-server rule, then the settings.
+
+Settings (`mcpconf.ContainerSettings`, defaults applied by `ParseSettings`, so the stored form is
+canonical; there are no secret settings):
+
+| Setting | Rule |
+|---|---|
+| `transport` | `http` (default; needs a definition with a port) or `stdio` (needs one without), else `400 mcp.settings_invalid` |
+| `mcp_path` | Default `/mcp`; must start with `/`, at most 256 bytes, no `?`, `#`, `..`, blank or line break |
+| `identity` | `none` (default: one shared instance, no user identity), `jwt` (one shared instance, a per-server JWT per request; `http` only, else `400 mcp.identity_transport_invalid`) or `per_user` (one instance per user; identity and the user's credentials as environment) |
+| `user_credentials` | `per_user` only; at most 10 fields `{name, label, env, required}`. `name` matches `[a-z][a-z0-9_]{0,31}`, `env` matches `^[A-Z][A-Z0-9_]{0,63}$`, is not `OP_*`, is unique among the fields and collides with no env or secret name of the definition (`400 mcp.credentials_invalid`). The definition's own writes are held to the same rule |
+| `max_instances` | `per_user` only; default 20, 1 to 200 |
+| `approval` | `auto` or `required`; default `required` |
+| `calls_per_minute` | As [§6](#6-rate-limit-and-call-record) |
+
+A `per_user` server cannot run on a `pinned` definition (`400 mcp.per_user_not_pinnable`), and a
+definition edit that would break its server's settings is refused with the same codes. The workload
+document ([Workload Containers §2](workload-containers.md#2-the-workload-document-and-its-delivery))
+carries, per `mcp` container, `workload_type`, `transport`, `per_user` and `max_instances` (from the
+server's settings; a definition without a server reads transport `http`, not per-user). They are part
+of `spec_hash` for an `mcp` container, so a transport or per-user change recreates the container;
+for a `generic` container they are not, so no existing container is recreated by the upgrade. Every
+write that changes them pushes the document.
+
+### 14.2 Who manages and who sees
+
+- **Managing** (create, edit, delete) a container server needs the workload right on the definition's
+  server (`authorizeContainer`: owners and linked admin groups, and system scope), and the workload
+  module on. The admin scope alone is not enough, and a holder needs no admin scope. Built-in
+  servers keep the admin scope.
+- **Reading** (`GET`, the list, the calls) is open to an admin (every server) and to a holder of the
+  workload right (the container servers they manage). Anyone else, an unknown id included, gets
+  `403 portal.principal_forbidden`, so existence does not leak. With the workload module off a holder
+  has no read right.
+- **Calling** is unchanged: resource-group links of the server (admin scope on the server side,
+  [§5](#5-rights-the-effective-set)). The definition's own container-URL grant is not used: a
+  definition of type `mcp` is refused by the link routes (`400 container.mcp_not_linkable`), left
+  out of the candidates and `404` on the container URL.
+
+### 14.3 Users' credentials
+
+A `per_user` server declares credential fields; each user stores their own values in
+`mcp_user_credentials`. Every value is sealed (`enc:`); the API exposes `set` flags only, never a
+value, and a decode error of the request is not echoed.
+
+- `GET /api/portal/me/mcp-connections` lists the caller's granted `per_user` servers that declare
+  fields (`McpConnectionDTO`: `server_id`, `slug`, `name`, `fields[{name, label, required, set}]`). A
+  service principal has no credential store and gets an empty list.
+- `PUT /api/portal/me/mcp-connections/{server_id}` with `{"values": {name: string|null}}`: `null`
+  keeps the stored value, `""` clears it, anything else is sealed. A name the server does not declare
+  or a value over 4096 bytes or with a line break is `400 mcp.credentials_invalid`; a server that is
+  not granted, not `per_user`, or has no fields is `404 mcp.server_not_found`; a service is `403`. The
+  stored `version` grows by one on every change (also when the last value is cleared) and not on a
+  write that changes nothing.
+- `McpInstanceEnv(user, server)` builds what the gateway sends when the router asks for an
+  instance's environment: `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`, `OP_USER_GROUPS` (the
+  sorted names of the user's user-tier and admin-tier groups, comma-separated) and the opened
+  credentials under their `env` names, plus the credentials `version` and the identity hash
+  `hex(sha256(email "\n" name "\n" groups))`; both feed the instance key. A required field without a
+  value is `ErrMcpCredentialsMissing` (`credentials_missing`, the tool error that names the "My MCP
+  connections" page). The result holds secrets and never reaches a log or a response.

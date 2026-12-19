@@ -31,17 +31,19 @@ const (
 // McpServerDTO is the API shape of an MCP server instance. Settings is the
 // stored document with every secret removed and replaced by <key>_set.
 type McpServerDTO struct {
-	ID                string          `json:"id"`
-	Slug              string          `json:"slug"`
-	Name              string          `json:"name"`
-	Description       string          `json:"description"`
-	Kind              string          `json:"kind"`
-	Enabled           bool            `json:"enabled"`
-	Settings          json.RawMessage `json:"settings"`
-	ResourceGroupIDs  []string        `json:"resource_group_ids"`
-	ProviderBlockedAt *time.Time      `json:"provider_blocked_at,omitempty"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	ID               string          `json:"id"`
+	Slug             string          `json:"slug"`
+	Name             string          `json:"name"`
+	Description      string          `json:"description"`
+	Kind             string          `json:"kind"`
+	Enabled          bool            `json:"enabled"`
+	Settings         json.RawMessage `json:"settings"`
+	ResourceGroupIDs []string        `json:"resource_group_ids"`
+	// ContainerID is the workload definition a container server runs in.
+	ContainerID       string     `json:"container_id,omitempty"`
+	ProviderBlockedAt *time.Time `json:"provider_blocked_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // McpServerRequest is the create/update body. On update a nil pointer keeps the
@@ -55,6 +57,9 @@ type McpServerRequest struct {
 	Kind        string          `json:"kind"`
 	Enabled     *bool           `json:"enabled"`
 	Settings    json.RawMessage `json:"settings"`
+	// ContainerID names the workload definition of a container server; set on
+	// create, immutable afterwards.
+	ContainerID *string `json:"container_id"`
 }
 
 // McpServerRefDTO is the short reference of a server (pickers, grants).
@@ -142,7 +147,7 @@ func (s *Service) mcpServerDTO(ctx context.Context, srv routing.McpServer) (McpS
 	dto := McpServerDTO{
 		ID: srv.ID, Slug: srv.Slug, Name: srv.Name, Description: srv.Description, Kind: srv.Kind,
 		Enabled: srv.Enabled, Settings: mcpconf.MaskSecrets(srv.Kind, srv.Settings), ResourceGroupIDs: rgIDs,
-		CreatedAt: srv.CreatedAt, UpdatedAt: srv.UpdatedAt,
+		CreatedAt: srv.CreatedAt, UpdatedAt: srv.UpdatedAt, ContainerID: srv.ContainerID,
 	}
 	if srv.Kind == mcpconf.KindWebSearch && s.mcpProviderBlockedAt != nil && providerOf(srv.Settings) == mcpconf.ProviderDuckDuckGo {
 		if at := s.mcpProviderBlockedAt(); !at.IsZero() {
@@ -160,9 +165,12 @@ func providerOf(settings json.RawMessage) string {
 	return probe.Provider
 }
 
-// ListMcpServers lists every instance, ordered by name then id (admin).
+// ListMcpServers lists the instances the caller may see, ordered by name then
+// id: an admin sees every one (built-ins and container servers); a holder of the
+// workload right on a container's server sees that container's server only. A
+// caller who sees none of them is ErrPrincipalForbidden.
 func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]McpServerDTO, error) {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
+	if err := s.RequireMcpModule(ctx); err != nil {
 		return nil, err
 	}
 	list, err := s.routes.McpServers(ctx)
@@ -172,21 +180,28 @@ func (s *Service) ListMcpServers(ctx context.Context, principal auth.Token) ([]M
 	sortMcpServers(list)
 	out := make([]McpServerDTO, 0, len(list))
 	for _, srv := range list {
+		ok, err := s.mcpServerAllowed(ctx, principal, srv, false)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
 		dto, err := s.mcpServerDTO(ctx, srv)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, dto)
 	}
+	if len(out) == 0 && !isAdmin(principal) {
+		return nil, ErrPrincipalForbidden
+	}
 	return out, nil
 }
 
-// GetMcpServer returns one instance (admin).
+// GetMcpServer returns one instance the caller may see (ListMcpServers).
 func (s *Service) GetMcpServer(ctx context.Context, principal auth.Token, id string) (McpServerDTO, error) {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
-		return McpServerDTO{}, err
-	}
-	srv, err := s.mcpServerByID(ctx, id)
+	srv, err := s.loadMcpServerFor(ctx, principal, id, false)
 	if err != nil {
 		return McpServerDTO{}, err
 	}
@@ -218,14 +233,25 @@ func validateMcpText(name, description string) error {
 	return nil
 }
 
-// CreateMcpServer creates an instance (admin). Only the built-in kinds can be
-// created here; the slug is validated and immutable afterwards.
+// CreateMcpServer creates an instance. A built-in kind needs the admin scope; a
+// container server needs the workload right on its definition's server (admin
+// alone is not enough). The slug is validated and immutable afterwards, as is
+// the container.
 func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req McpServerRequest) (McpServerDTO, error) {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
-		return McpServerDTO{}, err
-	}
-	if !mcpconf.BuiltinKind(req.Kind) {
-		return McpServerDTO{}, ErrMcpKindInvalid
+	var container routing.WorkloadContainer
+	var settings json.RawMessage
+	isContainer := req.Kind == mcpconf.KindContainer
+	if isContainer {
+		if err := s.RequireMcpModule(ctx); err != nil {
+			return McpServerDTO{}, err
+		}
+	} else {
+		if err := s.requireMcpAdmin(ctx, principal); err != nil {
+			return McpServerDTO{}, err
+		}
+		if !mcpconf.BuiltinKind(req.Kind) || (req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != "") {
+			return McpServerDTO{}, ErrMcpKindInvalid
+		}
 	}
 	slug := ""
 	if req.Slug != nil {
@@ -244,21 +270,41 @@ func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req
 	if err := validateMcpText(name, description); err != nil {
 		return McpServerDTO{}, err
 	}
-	settings, err := s.storedMcpSettings(req.Kind, nil, req.Settings)
-	if err != nil {
-		return McpServerDTO{}, err
+	if isContainer {
+		c, stored, err := s.createContainerMcpServer(ctx, principal, req)
+		if err != nil {
+			return McpServerDTO{}, err
+		}
+		container, settings = c, json.RawMessage(stored)
+	} else {
+		var err error
+		if settings, err = s.storedMcpSettings(req.Kind, nil, req.Settings); err != nil {
+			return McpServerDTO{}, err
+		}
 	}
 	now := s.clock().UTC()
 	srv := routing.McpServer{
-		ID: "mcp_" + compactRandomHex(16), Slug: slug, Name: name, Description: description, Kind: req.Kind,
+		ContainerID: container.ID,
+		ID:          "mcp_" + compactRandomHex(16), Slug: slug, Name: name, Description: description, Kind: req.Kind,
 		Enabled: req.Enabled == nil || *req.Enabled, Settings: settings, CreatedAt: now, UpdatedAt: now,
 	}
 	created, err := s.routes.CreateMcpServer(ctx, srv)
 	if errors.Is(err, storeerr.ErrConflict) {
+		if isContainer {
+			if _, found, ferr := s.mcpServerForContainer(ctx, container.ID); ferr == nil && found {
+				return McpServerDTO{}, ErrMcpContainerInUse
+			}
+		}
 		return McpServerDTO{}, ErrMcpSlugTaken
+	}
+	if errors.Is(err, storeerr.ErrNotFound) && isContainer {
+		return McpServerDTO{}, ErrContainerNotFound
 	}
 	if err != nil {
 		return McpServerDTO{}, err
+	}
+	if isContainer {
+		s.workloadDocumentChanged(container.ServerID)
 	}
 	return s.mcpServerDTO(ctx, created)
 }
@@ -266,12 +312,12 @@ func (s *Service) CreateMcpServer(ctx context.Context, principal auth.Token, req
 // UpdateMcpServer applies a PATCH (admin). The slug and the kind cannot change.
 // Enabling or disabling fires the change hook.
 func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id string, req McpServerRequest) (McpServerDTO, error) {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
-		return McpServerDTO{}, err
-	}
-	cur, err := s.mcpServerByID(ctx, id)
+	cur, err := s.loadMcpServerFor(ctx, principal, id, true)
 	if err != nil {
 		return McpServerDTO{}, err
+	}
+	if req.ContainerID != nil && strings.TrimSpace(*req.ContainerID) != cur.ContainerID {
+		return McpServerDTO{}, ErrMcpContainerImmutable
 	}
 	if req.Slug != nil && strings.TrimSpace(*req.Slug) != cur.Slug {
 		return McpServerDTO{}, ErrMcpSlugImmutable
@@ -294,8 +340,19 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	if req.Enabled != nil {
 		cur.Enabled = *req.Enabled
 	}
+	settingsChanged := false
 	if raw := strings.TrimSpace(string(req.Settings)); raw != "" && raw != "null" {
-		if cur.Settings, err = s.storedMcpSettings(cur.Kind, cur.Settings, req.Settings); err != nil {
+		if cur.Kind == mcpconf.KindContainer {
+			c, cerr := s.routes.WorkloadContainer(ctx, cur.ContainerID)
+			if cerr != nil {
+				return McpServerDTO{}, cerr
+			}
+			stored, serr := s.storedContainerMcpSettings(ctx, c, cur.Settings, req.Settings)
+			if serr != nil {
+				return McpServerDTO{}, serr
+			}
+			cur.Settings, settingsChanged = stored, true
+		} else if cur.Settings, err = s.storedMcpSettings(cur.Kind, cur.Settings, req.Settings); err != nil {
 			return McpServerDTO{}, err
 		}
 	}
@@ -310,6 +367,12 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 	if updated.Enabled != wasEnabled {
 		s.mcpChange(McpChange{ServerIDs: []string{id}})
 	}
+	if settingsChanged {
+		// transport, per_user and max_instances are part of the workload document.
+		if c, cerr := s.routes.WorkloadContainer(ctx, updated.ContainerID); cerr == nil {
+			s.workloadDocumentChanged(c.ServerID)
+		}
+	}
 	return s.mcpServerDTO(ctx, updated)
 }
 
@@ -319,10 +382,8 @@ func (s *Service) UpdateMcpServer(ctx context.Context, principal auth.Token, id 
 // leaves the server in place and the call can be retried. The call records keep
 // the slug.
 func (s *Service) DeleteMcpServer(ctx context.Context, principal auth.Token, id string) error {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
-		return err
-	}
-	if _, err := s.mcpServerByID(ctx, id); err != nil {
+	srv, err := s.loadMcpServerFor(ctx, principal, id, true)
+	if err != nil {
 		return err
 	}
 	if s.tokens != nil {
@@ -337,16 +398,18 @@ func (s *Service) DeleteMcpServer(ctx context.Context, principal auth.Token, id 
 		return err
 	}
 	s.mcpChange(McpChange{ServerIDs: []string{id}})
+	if srv.Kind == mcpconf.KindContainer {
+		if c, cerr := s.routes.WorkloadContainer(ctx, srv.ContainerID); cerr == nil {
+			s.workloadDocumentChanged(c.ServerID)
+		}
+	}
 	return nil
 }
 
 // McpServerCalls lists the newest calls of one server (admin). limit defaults to
 // 50 and is capped at 200.
 func (s *Service) McpServerCalls(ctx context.Context, principal auth.Token, id string, limit int) ([]McpToolCallDTO, error) {
-	if err := s.requireMcpAdmin(ctx, principal); err != nil {
-		return nil, err
-	}
-	if _, err := s.mcpServerByID(ctx, id); err != nil {
+	if _, err := s.loadMcpServerFor(ctx, principal, id, false); err != nil {
 		return nil, err
 	}
 	switch {

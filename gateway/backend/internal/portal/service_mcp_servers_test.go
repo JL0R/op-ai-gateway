@@ -259,7 +259,7 @@ func TestMcpServerKindAndSettingsValidation(t *testing.T) {
 		want     error
 	}{
 		{"unknown kind", "nope", "", ErrMcpKindInvalid},
-		{"container kind is not creatable here", mcpconf.KindContainer, "", ErrMcpKindInvalid},
+		{"container kind needs a container", mcpconf.KindContainer, "", ErrContainerNotFound},
 		{"empty kind", "", "", ErrMcpKindInvalid},
 		{"settings out of range", mcpconf.KindWebSearch, `{"provider":"brave","max_results":99}`, mcpconf.ErrSettingsInvalid},
 		{"settings malformed", mcpconf.KindWebSearch, `{"provider":`, mcpconf.ErrSettingsInvalid},

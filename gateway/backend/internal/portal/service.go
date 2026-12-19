@@ -16,6 +16,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/certissue"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/pricing"
 	"op-ai-gateway/internal/provider"
@@ -240,6 +241,27 @@ var (
 	// description over 2000 bytes (400).
 	ErrMcpNameInvalid        = errors.New("mcp.name_invalid")
 	ErrMcpDescriptionInvalid = errors.New("mcp.description_invalid")
+
+	// Container-backed MCP servers (service_mcp_servers.go, step 2). All 400.
+	// ErrContainerMcpNotLinkable refuses the container-URL grant of a
+	// workload_type mcp definition; ErrMcpAgentUnsupported is an agent without
+	// workload_mcp; ErrMcpContainerNotMcp a definition that is not of type mcp;
+	// ErrMcpContainerInUse a definition already behind another MCP server;
+	// ErrMcpContainerImmutable a changed container_id; ErrMcpPerUserNotPinnable
+	// a per_user server on a pinned definition. The identity/transport and
+	// credential-declaration errors are the mcpconf ones.
+	ErrContainerMcpNotLinkable      = errors.New("container.mcp_not_linkable")
+	ErrContainerWorkloadTypeInvalid = errors.New("container.workload_type_invalid")
+	ErrMcpAgentUnsupported          = errors.New("mcp.agent_unsupported")
+	ErrMcpContainerNotMcp           = errors.New("mcp.container_not_mcp")
+	ErrMcpContainerInUse            = errors.New("mcp.container_in_use")
+	ErrMcpContainerImmutable        = errors.New("mcp.container_immutable")
+	ErrMcpPerUserNotPinnable        = errors.New("mcp.per_user_not_pinnable")
+	ErrMcpIdentityTransportInvalid  = mcpconf.ErrIdentityTransportInvalid
+	ErrMcpCredentialsInvalid        = mcpconf.ErrCredentialsInvalid
+	// ErrMcpCredentialsMissing is a required credential the user has not set for
+	// a per_user server (the tool error credentials_missing).
+	ErrMcpCredentialsMissing = errors.New("credentials_missing")
 
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown

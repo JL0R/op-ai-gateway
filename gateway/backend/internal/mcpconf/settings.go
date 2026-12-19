@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -68,11 +69,132 @@ type ImagesSettings struct {
 	Approval       string   `json:"approval"`
 }
 
-// ContainerSettings are the settings every container server has; the transport,
-// identity and credential settings of container servers are added with them.
+// Transports and identity modes of a container server.
+const (
+	TransportHTTP  = "http"
+	TransportStdio = "stdio"
+
+	IdentityJWT     = "jwt"
+	IdentityPerUser = "per_user"
+	IdentityNone    = "none"
+)
+
+// Defaults and ranges of the container settings.
+const (
+	DefaultMcpPath      = "/mcp"
+	DefaultMaxInstances = 20
+	MinMaxInstances     = 1
+	MaxMaxInstances     = 200
+	MaxCredentialFields = 10
+	maxCredentialLabel  = 120
+	maxMcpPathLen       = 256
+)
+
+var (
+	credentialEnvPattern  = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+	credentialNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+)
+
+// CredentialField is one credential a per_user server asks each user for: Name
+// is the API key of the value, Env the environment variable the instance gets.
+type CredentialField struct {
+	Name     string `json:"name"`
+	Label    string `json:"label"`
+	Env      string `json:"env"`
+	Required bool   `json:"required"`
+}
+
+// ContainerSettings are the settings of a container server. The defaults are
+// applied by ParseSettings: transport http, mcp_path /mcp, identity none,
+// max_instances 20, approval required.
 type ContainerSettings struct {
-	CallsPerMinute int    `json:"calls_per_minute"`
-	Approval       string `json:"approval"`
+	Transport       string            `json:"transport"`
+	McpPath         string            `json:"mcp_path"`
+	Identity        string            `json:"identity"`
+	UserCredentials []CredentialField `json:"user_credentials"`
+	MaxInstances    int               `json:"max_instances"`
+	CallsPerMinute  int               `json:"calls_per_minute"`
+	Approval        string            `json:"approval"`
+}
+
+// ValidateContainerEnv checks the credential envs against the definition's env
+// names: none may collide with one of them.
+func ValidateContainerEnv(s ContainerSettings, definitionEnv map[string]string) error {
+	for _, f := range s.UserCredentials {
+		if _, taken := definitionEnv[f.Env]; taken {
+			return ErrCredentialsInvalid
+		}
+	}
+	return nil
+}
+
+func normalizeContainer(s ContainerSettings) (ContainerSettings, error) {
+	var err error
+	switch s.Transport {
+	case "":
+		s.Transport = TransportHTTP
+	case TransportHTTP, TransportStdio:
+	default:
+		return ContainerSettings{}, ErrSettingsInvalid
+	}
+	s.McpPath = strings.TrimSpace(s.McpPath)
+	if s.McpPath == "" {
+		s.McpPath = DefaultMcpPath
+	}
+	if !strings.HasPrefix(s.McpPath, "/") || len(s.McpPath) > maxMcpPathLen || strings.ContainsAny(s.McpPath, "?#\r\n \t") || strings.Contains(s.McpPath, "..") {
+		return ContainerSettings{}, ErrSettingsInvalid
+	}
+	switch s.Identity {
+	case "":
+		s.Identity = IdentityNone
+	case IdentityJWT, IdentityPerUser, IdentityNone:
+	default:
+		return ContainerSettings{}, ErrSettingsInvalid
+	}
+	if s.Identity == IdentityJWT && s.Transport == TransportStdio {
+		return ContainerSettings{}, ErrIdentityTransportInvalid
+	}
+	if s.MaxInstances, err = rangeOrDefault(s.MaxInstances, DefaultMaxInstances, MinMaxInstances, MaxMaxInstances); err != nil {
+		return ContainerSettings{}, err
+	}
+	if s.CallsPerMinute, err = rangeOrDefault(s.CallsPerMinute, DefaultCallsPerMinute, MinCallsPerMinute, MaxCallsPerMinute); err != nil {
+		return ContainerSettings{}, err
+	}
+	if s.Approval, err = approvalOrDefault(s.Approval, ApprovalRequired); err != nil {
+		return ContainerSettings{}, err
+	}
+	fields, err := normalizeCredentialFields(s.UserCredentials)
+	if err != nil {
+		return ContainerSettings{}, err
+	}
+	if s.Identity != IdentityPerUser && len(fields) > 0 {
+		return ContainerSettings{}, ErrCredentialsInvalid
+	}
+	s.UserCredentials = fields
+	return s, nil
+}
+
+func normalizeCredentialFields(in []CredentialField) ([]CredentialField, error) {
+	if len(in) > MaxCredentialFields {
+		return nil, ErrCredentialsInvalid
+	}
+	out := make([]CredentialField, 0, len(in))
+	names := make(map[string]bool, len(in))
+	envs := make(map[string]bool, len(in))
+	for _, f := range in {
+		f.Name, f.Label = strings.TrimSpace(f.Name), strings.TrimSpace(f.Label)
+		if f.Label == "" {
+			f.Label = f.Name
+		}
+		if !credentialNamePattern.MatchString(f.Name) || len(f.Label) > maxCredentialLabel ||
+			!credentialEnvPattern.MatchString(f.Env) || strings.HasPrefix(f.Env, "OP_") ||
+			names[f.Name] || envs[f.Env] {
+			return nil, ErrCredentialsInvalid
+		}
+		names[f.Name], envs[f.Env] = true, true
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // ParseSettings decodes raw for kind, applies the defaults and validates the
@@ -104,14 +226,7 @@ func ParseSettings(kind string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return nil, ErrSettingsInvalid
 		}
-		var err error
-		if s.CallsPerMinute, err = rangeOrDefault(s.CallsPerMinute, DefaultCallsPerMinute, MinCallsPerMinute, MaxCallsPerMinute); err != nil {
-			return nil, err
-		}
-		if s.Approval, err = approvalOrDefault(s.Approval, ApprovalRequired); err != nil {
-			return nil, err
-		}
-		return s, nil
+		return normalizeContainer(s)
 	default:
 		return nil, ErrSettingsInvalid
 	}

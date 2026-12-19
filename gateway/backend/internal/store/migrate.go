@@ -182,6 +182,7 @@ var migrations = []migration{
 	{version: 146, name: "workload_docker_runtime", up: migration146Up},
 	{version: 147, name: "mcp_gateway_core", up: migration147Up},
 	{version: 148, name: "token_hosted_web_search", up: migration148Up},
+	{version: 149, name: "mcp_container_servers", up: migration149Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6465,4 +6466,41 @@ func migration147Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // selection. addColumnIfMissing keeps the migration re-runnable.
 func migration148Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "api_tokens", "hosted_web_search_server_id text not null default ''")
+}
+
+// migration149Up adds container-backed MCP servers. workload_containers gets
+// workload_type (generic or mcp; every existing row is generic).
+// mcp_servers.container_id is nullable and unique (one container definition is
+// at most one MCP server) and cascades with the definition.
+// mcp_user_credentials keeps each user's sealed credential values for a
+// per_user server (credential_values, because values is an SQL keyword), with
+// a version that changes the instance key. Every step is re-runnable.
+func migration149Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := addColumnIfMissing(ctx, tx, dl, "workload_containers", "workload_type text not null default 'generic'"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "mcp_servers", "container_id text references workload_containers(id) on delete cascade"); err != nil {
+		return err
+	}
+	stmts := []string{
+		`create unique index if not exists idx_mcp_servers_container on mcp_servers(container_id)`,
+		`create table if not exists mcp_user_credentials (
+			user_id text not null,
+			server_id text not null,
+			credential_values text not null default '{}',
+			version integer not null default 1,
+			updated_at ` + ts + ` not null,
+			primary key(user_id, server_id),
+			foreign key(user_id) references users(id) on delete cascade,
+			foreign key(server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_mcp_user_credentials_server on mcp_user_credentials(server_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

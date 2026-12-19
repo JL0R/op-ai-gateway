@@ -15,13 +15,12 @@ import (
 // --- McpServerStore: MCP server instances, grants, calls, images (migration 147) ---
 
 // copyMcpServer normalizes a row like the SQL round trip does: settings are
-// never empty (default {}), the container id is not stored yet, times are UTC.
+// never empty (default {}), times are UTC.
 func copyMcpServer(s McpServer) McpServer {
 	s.Settings = json.RawMessage(append([]byte(nil), s.Settings...))
 	if len(s.Settings) == 0 {
 		s.Settings = json.RawMessage(`{}`)
 	}
-	s.ContainerID = ""
 	s.CreatedAt, s.UpdatedAt = s.CreatedAt.UTC(), s.UpdatedAt.UTC()
 	return s
 }
@@ -38,11 +37,21 @@ func (m *MemoryStore) CreateMcpServer(_ context.Context, s McpServer) (McpServer
 			return McpServer{}, storeerr.ErrConflict
 		}
 	}
+	if s.ContainerID != "" {
+		if _, ok := m.workloadContainers[s.ContainerID]; !ok {
+			return McpServer{}, storeerr.ErrNotFound
+		}
+		for _, other := range m.mcpServers {
+			if other.ContainerID == s.ContainerID {
+				return McpServer{}, storeerr.ErrConflict
+			}
+		}
+	}
 	m.mcpServers[s.ID] = copyMcpServer(s)
 	return copyMcpServer(s), nil
 }
 
-// UpdateMcpServer keeps id, slug and created_at, like the SQL update.
+// UpdateMcpServer keeps id, slug, container_id and created_at, like the SQL update.
 func (m *MemoryStore) UpdateMcpServer(_ context.Context, s McpServer) (McpServer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -50,7 +59,7 @@ func (m *MemoryStore) UpdateMcpServer(_ context.Context, s McpServer) (McpServer
 	if !ok {
 		return McpServer{}, storeerr.ErrNotFound
 	}
-	s.Slug, s.CreatedAt = cur.Slug, cur.CreatedAt
+	s.Slug, s.ContainerID, s.CreatedAt = cur.Slug, cur.ContainerID, cur.CreatedAt
 	m.mcpServers[s.ID] = copyMcpServer(s)
 	return copyMcpServer(s), nil
 }
@@ -64,6 +73,13 @@ func (m *MemoryStore) DeleteMcpServer(_ context.Context, id string) error {
 	if _, ok := m.mcpServers[id]; !ok {
 		return storeerr.ErrNotFound
 	}
+	m.deleteMcpServerLocked(id)
+	return nil
+}
+
+// deleteMcpServerLocked drops the instance and what cascades from it (links,
+// image ids, user credentials). Callers must hold m.mu for writing.
+func (m *MemoryStore) deleteMcpServerLocked(id string) {
 	delete(m.mcpServers, id)
 	for _, servers := range m.resourceGroupMcpServers {
 		delete(servers, id)
@@ -73,6 +89,52 @@ func (m *MemoryStore) DeleteMcpServer(_ context.Context, id string) error {
 			delete(m.mcpImages, imgID)
 		}
 	}
+	for k := range m.mcpUserCredentials {
+		if k.serverID == id {
+			delete(m.mcpUserCredentials, k)
+		}
+	}
+}
+
+type mcpCredentialKey struct{ userID, serverID string }
+
+// McpUserCredentials returns the user's stored credentials for the server or
+// ErrNotFound.
+func (m *MemoryStore) McpUserCredentials(_ context.Context, userID, serverID string) (McpUserCredentials, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.mcpUserCredentials[mcpCredentialKey{userID, serverID}]
+	if !ok {
+		return McpUserCredentials{}, storeerr.ErrNotFound
+	}
+	c.Values = append(json.RawMessage(nil), c.Values...)
+	return c, nil
+}
+
+// PutMcpUserCredentials upserts the values; the version starts at 1 and grows
+// by one on every write. An unknown server is ErrNotFound (the FK).
+func (m *MemoryStore) PutMcpUserCredentials(_ context.Context, c McpUserCredentials) (McpUserCredentials, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mcpServers[c.ServerID]; !ok {
+		return McpUserCredentials{}, storeerr.ErrNotFound
+	}
+	key := mcpCredentialKey{c.UserID, c.ServerID}
+	c.Version = m.mcpUserCredentials[key].Version + 1
+	c.UpdatedAt = c.UpdatedAt.UTC()
+	if len(c.Values) == 0 {
+		c.Values = json.RawMessage(`{}`)
+	}
+	c.Values = append(json.RawMessage(nil), c.Values...)
+	m.mcpUserCredentials[key] = c
+	return c, nil
+}
+
+// DeleteMcpUserCredentials removes the row; a no-op when none exists.
+func (m *MemoryStore) DeleteMcpUserCredentials(_ context.Context, userID, serverID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.mcpUserCredentials, mcpCredentialKey{userID, serverID})
 	return nil
 }
 
@@ -93,6 +155,19 @@ func (m *MemoryStore) McpServerBySlug(_ context.Context, slug string) (McpServer
 	defer m.mu.RUnlock()
 	for _, s := range m.mcpServers {
 		if s.Slug == slug {
+			return copyMcpServer(s), nil
+		}
+	}
+	return McpServer{}, storeerr.ErrNotFound
+}
+
+// McpServerByContainer returns a copy of the instance in the container or
+// ErrNotFound.
+func (m *MemoryStore) McpServerByContainer(_ context.Context, containerID string) (McpServer, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.mcpServers {
+		if containerID != "" && s.ContainerID == containerID {
 			return copyMcpServer(s), nil
 		}
 	}

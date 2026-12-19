@@ -15,6 +15,7 @@ import (
 	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/capture"
+	"op-ai-gateway/internal/mcpconf"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
@@ -52,6 +53,14 @@ type AgentWorkloadContainerDTO struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	SpecHash              string            `json:"spec_hash"`
+	// The MCP fields (spec section 16.2): WorkloadType is generic or mcp; for
+	// an mcp container Transport is http or stdio, PerUser says the agent
+	// creates one instance per user on demand, and MaxInstances (per_user only,
+	// else 0) bounds them. All four are part of SpecHash for an mcp container.
+	WorkloadType string `json:"workload_type"`
+	Transport    string `json:"transport"`
+	PerUser      bool   `json:"per_user"`
+	MaxInstances int    `json:"max_instances"`
 }
 
 // AgentWorkloadDocumentDTO is the desired state of one server's workload
@@ -310,6 +319,20 @@ func (s *Service) storeNewWorkloadRouterToken(ctx context.Context, srv routing.A
 	return tok, nil
 }
 
+func mcpOnly(workloadType, v string) string {
+	if workloadType == routing.WorkloadTypeMcp {
+		return v
+	}
+	return ""
+}
+
+func intIfMcp(workloadType string, v int) int {
+	if workloadType == routing.WorkloadTypeMcp {
+		return v
+	}
+	return 0
+}
+
 // workloadSpecHash hashes the fields a container's Docker config is built
 // from, secret values included. Mode, admin state, timeouts, names and the
 // registry credential do not recreate a container.
@@ -323,7 +346,13 @@ func workloadSpecHash(c AgentWorkloadContainerDTO) string {
 		Secrets   map[string]string `json:"secrets"`
 		MemoryMB  int               `json:"memory_mb"`
 		CPUMillis *int              `json:"cpu_millis"`
-	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis})
+		// The MCP fields count only for an mcp container, so every generic
+		// container keeps the hash it had before they existed.
+		WorkloadType string `json:"workload_type,omitempty"`
+		Transport    string `json:"transport,omitempty"`
+		PerUser      bool   `json:"per_user,omitempty"`
+		MaxInstances int    `json:"max_instances,omitempty"`
+	}{c.ID, c.Image, c.Port, c.Args, c.Env, c.Secrets, c.MemoryMB, c.CPUMillis, mcpOnly(c.WorkloadType, c.WorkloadType), mcpOnly(c.WorkloadType, c.Transport), c.PerUser && c.WorkloadType == routing.WorkloadTypeMcp, intIfMcp(c.WorkloadType, c.MaxInstances)})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -348,7 +377,36 @@ func (s *Service) agentWorkloadContainer(ctx context.Context, c routing.Workload
 	if err != nil {
 		return AgentWorkloadContainerDTO{}, fmt.Errorf("workload container %s: open registry credential: %w", c.ID, err)
 	}
-	return workloadContainerEntry(c, secrets, registry), nil
+	entry := workloadContainerEntry(c, secrets, registry)
+	if c.WorkloadType == routing.WorkloadTypeMcp {
+		s.applyMcpFields(ctx, c, &entry)
+	}
+	return entry, nil
+}
+
+// applyMcpFields fills the MCP fields of an mcp container's entry from the MCP
+// server running in it (transport http, no per-user instances while none
+// exists yet) and recomputes the spec hash.
+func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContainer, entry *AgentWorkloadContainerDTO) {
+	entry.WorkloadType, entry.Transport = routing.WorkloadTypeMcp, mcpconf.TransportHTTP
+	if srv, err := s.routes.McpServerByContainer(ctx, c.ID); err == nil {
+		if parsed, perr := mcpconf.ParseSettings(mcpconf.KindContainer, srv.Settings); perr == nil {
+			if cs, ok := parsed.(mcpconf.ContainerSettings); ok {
+				entry.Transport = cs.Transport
+				if cs.Identity == mcpconf.IdentityPerUser {
+					entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
+				}
+			}
+		}
+	}
+	entry.SpecHash = workloadSpecHash(*entry)
+}
+
+func workloadTypeOrGeneric(t string) string {
+	if t == "" {
+		return routing.WorkloadTypeGeneric
+	}
+	return t
 }
 
 // workloadContainerEntry is c's document entry with the given plaintext
@@ -359,6 +417,7 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 		Args: append([]string{}, c.Args...), Env: map[string]string{}, Secrets: secrets, RegistryAuth: registry,
 		MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis, Mode: c.Mode, AdminState: c.AdminState,
 		IdleTimeoutSeconds: c.IdleTimeoutSeconds, StartupTimeoutSeconds: c.StartupTimeoutSeconds,
+		WorkloadType: workloadTypeOrGeneric(c.WorkloadType),
 	}
 	maps.Copy(dto.Env, c.Env)
 	dto.SpecHash = workloadSpecHash(dto)

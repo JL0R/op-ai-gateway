@@ -30,6 +30,11 @@ var (
 	ErrDomainInvalid = errors.New("mcp.domain_invalid")
 	// ErrSettingsInvalid is a settings document that is malformed or out of range.
 	ErrSettingsInvalid = errors.New("mcp.settings_invalid")
+	// ErrIdentityTransportInvalid is identity jwt on the stdio transport.
+	ErrIdentityTransportInvalid = errors.New("mcp.identity_transport_invalid")
+	// ErrCredentialsInvalid is a declared credential field that breaks a rule
+	// (count, name, env pattern, OP_ prefix, duplicate or collision).
+	ErrCredentialsInvalid = errors.New("mcp.credentials_invalid")
 )
 
 // BuiltinKind reports whether kind is one of the built-in kinds.

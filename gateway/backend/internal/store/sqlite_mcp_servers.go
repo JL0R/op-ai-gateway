@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const mcpServerColumns = `id, slug, name, description, kind, enabled, settings, created_at, updated_at`
+const mcpServerColumns = `id, slug, name, description, kind, enabled, settings, created_at, updated_at, container_id`
 
 // mcpSettingsText is the stored settings text: an empty value is the default
 // empty object.
@@ -28,9 +28,12 @@ func mcpSettingsText(s routing.McpServer) string {
 // CreateMcpServer inserts an instance and returns it as stored. A duplicate id
 // or slug is ErrConflict.
 func (s *SQLStore) CreateMcpServer(ctx context.Context, srv routing.McpServer) (routing.McpServer, error) {
-	_, err := s.exec(ctx, `insert into mcp_servers (`+mcpServerColumns+`) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		srv.ID, srv.Slug, srv.Name, srv.Description, srv.Kind, srv.Enabled, mcpSettingsText(srv), srv.CreatedAt, srv.UpdatedAt)
+	_, err := s.exec(ctx, `insert into mcp_servers (`+mcpServerColumns+`) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		srv.ID, srv.Slug, srv.Name, srv.Description, srv.Kind, srv.Enabled, mcpSettingsText(srv), srv.CreatedAt, srv.UpdatedAt, nullString(srv.ContainerID))
 	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.McpServer{}, ErrNotFound
+		}
 		if s.dl.isUniqueViolation(err) {
 			return routing.McpServer{}, ErrConflict
 		}
@@ -39,7 +42,7 @@ func (s *SQLStore) CreateMcpServer(ctx context.Context, srv routing.McpServer) (
 	return s.McpServer(ctx, srv.ID)
 }
 
-// UpdateMcpServer writes every column except id, slug and created_at and
+// UpdateMcpServer writes every column except id, slug, container_id and created_at and
 // returns the stored row. An unknown id is ErrNotFound.
 func (s *SQLStore) UpdateMcpServer(ctx context.Context, srv routing.McpServer) (routing.McpServer, error) {
 	res, err := s.exec(ctx, `update mcp_servers set name = ?, description = ?, kind = ?, enabled = ?, settings = ?, updated_at = ?
@@ -75,6 +78,12 @@ func (s *SQLStore) McpServerBySlug(ctx context.Context, slug string) (routing.Mc
 	return scanMcpServer(s.queryRow(ctx, `select `+mcpServerColumns+` from mcp_servers where slug = ?`, slug))
 }
 
+// McpServerByContainer returns the instance running in the container
+// definition, or ErrNotFound.
+func (s *SQLStore) McpServerByContainer(ctx context.Context, containerID string) (routing.McpServer, error) {
+	return scanMcpServer(s.queryRow(ctx, `select `+mcpServerColumns+` from mcp_servers where container_id = ?`, containerID))
+}
+
 // McpServers lists every instance ordered by id.
 func (s *SQLStore) McpServers(ctx context.Context) ([]routing.McpServer, error) {
 	rows, err := s.query(ctx, `select `+mcpServerColumns+` from mcp_servers order by id`)
@@ -100,7 +109,8 @@ func scanMcpServer(row rowScanner) (routing.McpServer, error) {
 	var srv routing.McpServer
 	var enabled int64
 	var settings string
-	err := row.Scan(&srv.ID, &srv.Slug, &srv.Name, &srv.Description, &srv.Kind, &enabled, &settings, &srv.CreatedAt, &srv.UpdatedAt)
+	var containerID sql.NullString
+	err := row.Scan(&srv.ID, &srv.Slug, &srv.Name, &srv.Description, &srv.Kind, &enabled, &settings, &srv.CreatedAt, &srv.UpdatedAt, &containerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.McpServer{}, ErrNotFound
 	}
@@ -108,6 +118,7 @@ func scanMcpServer(row rowScanner) (routing.McpServer, error) {
 		return routing.McpServer{}, fmt.Errorf("scan mcp server: %w", err)
 	}
 	srv.Enabled = enabled != 0
+	srv.ContainerID = containerID.String
 	srv.Settings = json.RawMessage(settings)
 	srv.CreatedAt, srv.UpdatedAt = srv.CreatedAt.UTC(), srv.UpdatedAt.UTC()
 	return srv, nil
@@ -216,5 +227,56 @@ func (s *SQLStore) ReplaceTokenMcpServers(ctx context.Context, tokenID string, s
 // cascades when the server row is deleted. It exists for the in-memory
 // directory, which has no cascade.
 func (s *SQLStore) RemoveMcpServerFromTokens(context.Context, string) error {
+	return nil
+}
+
+// McpUserCredentials returns the user's credentials for the server, or
+// ErrNotFound.
+func (s *SQLStore) McpUserCredentials(ctx context.Context, userID, serverID string) (routing.McpUserCredentials, error) {
+	var c routing.McpUserCredentials
+	var values string
+	err := s.queryRow(ctx, `select user_id, server_id, credential_values, version, updated_at
+		from mcp_user_credentials where user_id = ? and server_id = ?`, userID, serverID).
+		Scan(&c.UserID, &c.ServerID, &values, &c.Version, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return routing.McpUserCredentials{}, ErrNotFound
+	}
+	if err != nil {
+		return routing.McpUserCredentials{}, fmt.Errorf("read mcp user credentials: %w", err)
+	}
+	c.Values = json.RawMessage(values)
+	c.UpdatedAt = c.UpdatedAt.UTC()
+	return c, nil
+}
+
+// PutMcpUserCredentials upserts the values, incrementing the version in the
+// same statement, and returns the stored row. An unknown user or server is
+// ErrNotFound (the foreign keys).
+func (s *SQLStore) PutMcpUserCredentials(ctx context.Context, c routing.McpUserCredentials) (routing.McpUserCredentials, error) {
+	values := string(c.Values)
+	if values == "" {
+		values = `{}`
+	}
+	_, err := s.exec(ctx, `insert into mcp_user_credentials (user_id, server_id, credential_values, version, updated_at)
+		values (?, ?, ?, 1, ?)
+		on conflict (user_id, server_id) do update set
+			credential_values = excluded.credential_values,
+			version = mcp_user_credentials.version + 1,
+			updated_at = excluded.updated_at`,
+		c.UserID, c.ServerID, values, c.UpdatedAt)
+	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return routing.McpUserCredentials{}, ErrNotFound
+		}
+		return routing.McpUserCredentials{}, fmt.Errorf("put mcp user credentials: %w", err)
+	}
+	return s.McpUserCredentials(ctx, c.UserID, c.ServerID)
+}
+
+// DeleteMcpUserCredentials removes the row; a no-op when none exists.
+func (s *SQLStore) DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error {
+	if _, err := s.exec(ctx, `delete from mcp_user_credentials where user_id = ? and server_id = ?`, userID, serverID); err != nil {
+		return fmt.Errorf("delete mcp user credentials: %w", err)
+	}
 	return nil
 }

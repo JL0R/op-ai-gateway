@@ -154,3 +154,56 @@ func TestMergeAndMaskSecrets(t *testing.T) {
 		t.Fatalf("images has no secrets: %v", got)
 	}
 }
+
+func TestContainerSettingsDefaultsAndRules(t *testing.T) {
+	v, err := ParseSettings(KindContainer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := v.(ContainerSettings)
+	if c.Transport != TransportHTTP || c.McpPath != "/mcp" || c.Identity != IdentityNone || c.MaxInstances != 20 ||
+		c.CallsPerMinute != 30 || c.Approval != ApprovalRequired || len(c.UserCredentials) != 0 {
+		t.Fatalf("defaults = %+v", c)
+	}
+	field := func(name, env string) string {
+		return `{"name":"` + name + `","label":"L","env":"` + env + `","required":true}`
+	}
+	tooMany := ""
+	for i := 0; i < 11; i++ {
+		tooMany += "," + field("f"+string(rune('a'+i)), "E"+string(rune('A'+i)))
+	}
+	rows := []struct {
+		name string
+		doc  string
+		want error
+	}{
+		{"jwt with stdio", `{"transport":"stdio","identity":"jwt"}`, ErrIdentityTransportInvalid},
+		{"unknown transport", `{"transport":"ws"}`, ErrSettingsInvalid},
+		{"unknown identity", `{"identity":"x"}`, ErrSettingsInvalid},
+		{"relative path", `{"mcp_path":"mcp"}`, ErrSettingsInvalid},
+		{"max_instances 201", `{"identity":"per_user","max_instances":201}`, ErrSettingsInvalid},
+		{"max_instances negative", `{"identity":"per_user","max_instances":-1}`, ErrSettingsInvalid},
+		{"credentials without per_user", `{"identity":"jwt","user_credentials":[` + field("a", "A") + `]}`, ErrCredentialsInvalid},
+		{"lowercase env", `{"identity":"per_user","user_credentials":[` + field("a", "token") + `]}`, ErrCredentialsInvalid},
+		{"OP_ env", `{"identity":"per_user","user_credentials":[` + field("a", "OP_USER_ID") + `]}`, ErrCredentialsInvalid},
+		{"duplicate env", `{"identity":"per_user","user_credentials":[` + field("a", "A") + `,` + field("b", "A") + `]}`, ErrCredentialsInvalid},
+		{"duplicate name", `{"identity":"per_user","user_credentials":[` + field("a", "A") + `,` + field("a", "B") + `]}`, ErrCredentialsInvalid},
+		{"eleven fields", `{"identity":"per_user","user_credentials":[` + field("fz", "EZ") + tooMany + `]}`, ErrCredentialsInvalid},
+	}
+	for _, r := range rows {
+		if _, err := ParseSettings(KindContainer, json.RawMessage(r.doc)); !errors.Is(err, r.want) {
+			t.Errorf("%s: err = %v, want %v", r.name, err, r.want)
+		}
+	}
+	ok := `{"identity":"per_user","max_instances":200,"user_credentials":[` + field("api_key", "API_KEY") + `]}`
+	v, err = ParseSettings(KindContainer, json.RawMessage(ok))
+	if err != nil || len(v.(ContainerSettings).UserCredentials) != 1 {
+		t.Fatalf("valid per_user = %+v, %v", v, err)
+	}
+	if err := ValidateContainerEnv(v.(ContainerSettings), map[string]string{"API_KEY": "x"}); !errors.Is(err, ErrCredentialsInvalid) {
+		t.Errorf("env collision = %v", err)
+	}
+	if err := ValidateContainerEnv(v.(ContainerSettings), map[string]string{"OTHER": "x"}); err != nil {
+		t.Errorf("no collision = %v", err)
+	}
+}

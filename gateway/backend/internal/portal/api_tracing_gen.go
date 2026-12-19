@@ -1927,6 +1927,18 @@ func (_d *APIWithTracing) McpGrantedServers(ctx context.Context, t1 auth.Token) 
 	return _d.API.McpGrantedServers(ctx, t1)
 }
 
+func (_d *APIWithTracing) McpInstanceEnv(ctx context.Context, t1 auth.Token, m1 routing.McpServer) (m2 map[string]string, i1 int, s1 string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpInstanceEnv")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpInstanceEnv(ctx, t1, m1)
+}
+
 func (_d *APIWithTracing) McpModuleEnabled(ctx context.Context) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpModuleEnabled")
 	defer span.End()
@@ -2093,6 +2105,18 @@ func (_d *APIWithTracing) ModelsForFlavor(ctx context.Context, t1 auth.Token, s1
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ModelsForFlavor")
 	defer span.End()
 	return _d.API.ModelsForFlavor(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) MyMcpConnections(ctx context.Context, t1 auth.Token) (ma1 []McpConnectionDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MyMcpConnections")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MyMcpConnections(ctx, t1)
 }
 
 func (_d *APIWithTracing) MyMcpServers(ctx context.Context, t1 auth.Token) (ma1 []McpServerRefDTO, err error) {
@@ -3395,6 +3419,18 @@ func (_d *APIWithTracing) SetModelVisibility(ctx context.Context, t1 auth.Token,
 		}
 	}()
 	return _d.API.SetModelVisibility(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) SetMyMcpCredentials(ctx context.Context, t1 auth.Token, s1 string, m1 map[string]*string) (m2 McpConnectionDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetMyMcpCredentials")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetMyMcpCredentials(ctx, t1, s1, m1)
 }
 
 func (_d *APIWithTracing) SetNetbirdNetwork(ctx context.Context, t1 auth.Token, n1 NetbirdNetworkDTO) (n2 NetbirdNetworkDTO, err error) {

@@ -712,6 +712,18 @@ func (_d *RoutingStoreWithTracing) DeleteMcpServer(ctx context.Context, id strin
 	return _d.Store.DeleteMcpServer(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteMcpUserCredentials(ctx context.Context, userID string, serverID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMcpUserCredentials")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMcpUserCredentials(ctx, userID, serverID)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, serverID string, kind string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteMirrorIdentity")
 	defer span.End()
@@ -1192,6 +1204,18 @@ func (_d *RoutingStoreWithTracing) McpServer(ctx context.Context, id string) (m1
 	return _d.Store.McpServer(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) McpServerByContainer(ctx context.Context, containerID string) (m1 _sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpServerByContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpServerByContainer(ctx, containerID)
+}
+
 func (_d *RoutingStoreWithTracing) McpServerBySlug(ctx context.Context, slug string) (m1 _sourceRouting.McpServer, err error) {
 	ctx, span := Start(ctx, "routing.Store.McpServerBySlug")
 	defer span.End()
@@ -1250,6 +1274,18 @@ func (_d *RoutingStoreWithTracing) McpToolCallsByToken(ctx context.Context, toke
 		}
 	}()
 	return _d.Store.McpToolCallsByToken(ctx, tokenID, limit)
+}
+
+func (_d *RoutingStoreWithTracing) McpUserCredentials(ctx context.Context, userID string, serverID string) (m1 _sourceRouting.McpUserCredentials, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpUserCredentials")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpUserCredentials(ctx, userID, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) MirrorIdentities(ctx context.Context) (ma1 []_sourceRouting.MirrorIdentity, err error) {
@@ -1526,6 +1562,18 @@ func (_d *RoutingStoreWithTracing) PruneVendorCreditReadings(ctx context.Context
 		}
 	}()
 	return _d.Store.PruneVendorCreditReadings(ctx, before)
+}
+
+func (_d *RoutingStoreWithTracing) PutMcpUserCredentials(ctx context.Context, c _sourceRouting.McpUserCredentials) (m1 _sourceRouting.McpUserCredentials, err error) {
+	ctx, span := Start(ctx, "routing.Store.PutMcpUserCredentials")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PutMcpUserCredentials(ctx, c)
 }
 
 func (_d *RoutingStoreWithTracing) PutMirrorIdentity(ctx context.Context, id _sourceRouting.MirrorIdentity) (err error) {

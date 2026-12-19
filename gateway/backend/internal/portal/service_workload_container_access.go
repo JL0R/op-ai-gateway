@@ -28,7 +28,8 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	if _, err := s.authorizeContainer(ctx, principal, id); err != nil {
+	c, err := s.authorizeContainer(ctx, principal, id)
+	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	linked, err := s.routes.ResourceGroupsByContainer(ctx, id)
@@ -40,6 +41,10 @@ func (s *Service) SetWorkloadContainerResourceGroups(ctx context.Context, princi
 		current = append(current, g.ID)
 	}
 	add, remove := idSetDelta(current, trimmedUniqueIDs(rgIDs))
+	// An MCP container is reached only through /mcp: no container-URL grant.
+	if c.WorkloadType == routing.WorkloadTypeMcp && len(add) > 0 {
+		return WorkloadContainerDTO{}, ErrContainerMcpNotLinkable
+	}
 	for _, rgID := range slices.Concat(add, remove) {
 		if _, err := s.authorizeResourceGroup(ctx, principal, rgID); err != nil {
 			return WorkloadContainerDTO{}, err
@@ -83,6 +88,9 @@ func (s *Service) SetResourceGroupContainers(ctx context.Context, principal auth
 				return ResourceGroupDTO{}, ErrContainerNotFound
 			}
 			return ResourceGroupDTO{}, err
+		}
+		if c.WorkloadType == routing.WorkloadTypeMcp {
+			return ResourceGroupDTO{}, ErrContainerMcpNotLinkable
 		}
 	}
 	if err := s.writeResourceGroupContainerLinks(ctx, add, remove, func(cid string) (string, string) { return rgID, cid }); err != nil {
@@ -135,7 +143,7 @@ func (s *Service) ResourceGroupContainerCandidates(ctx context.Context, principa
 	}
 	out := make([]WorkloadContainerDTO, 0, len(list))
 	for _, dto := range list {
-		if dto.State != containerStateServerMissingRole {
+		if dto.State != containerStateServerMissingRole && dto.WorkloadType != routing.WorkloadTypeMcp {
 			out = append(out, dto)
 		}
 	}
@@ -186,6 +194,9 @@ func (s *Service) ContainerAccess(ctx context.Context, principal auth.Token, slu
 	}
 	if err != nil {
 		return routing.WorkloadContainer{}, err
+	}
+	if c.WorkloadType == routing.WorkloadTypeMcp {
+		return routing.WorkloadContainer{}, ErrContainerNotFound // reached only through /mcp
 	}
 	managed := principal
 	managed.Scopes = slices.DeleteFunc(slices.Clone(principal.Scopes), func(scope string) bool { return scope == "system" })
