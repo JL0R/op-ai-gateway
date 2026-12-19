@@ -464,3 +464,88 @@ func TestInstanceEnvIsNotWrittenToTheDocumentCache(t *testing.T) {
 		t.Error("the instance did not get its environment")
 	}
 }
+
+// asyncInstance asks for an instance off the test goroutine.
+func (h *harness) asyncInstance(id, key string, env map[string]string) chan instRes {
+	ch := make(chan instRes, 1)
+	go func() {
+		addr, rel, err := h.r.EnsureInstance(context.Background(), id, key, env)
+		ch <- instRes{addr, rel, err}
+	}()
+	return ch
+}
+
+// wantStoppingNow asserts that ch answers instance_stopping while the stop
+// is still held (gate open): a waiter queued on the stopping instance would
+// only be answered once the stop ends, with not_found.
+func wantStoppingNow(t *testing.T, ch chan instRes, gate chan struct{}) {
+	t.Helper()
+	var r instRes
+	select {
+	case r = <-ch:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		r = <-ch
+		t.Fatalf("request during the stop was queued, then answered %v; want instance_stopping at once", r.err)
+	}
+	var u ErrUnavailable
+	if !errors.As(r.err, &u) || u.Reason != ReasonInstanceStopping {
+		t.Fatalf("request during the stop: %v, want instance_stopping", r.err)
+	}
+}
+
+func TestInstanceBeingStoppedAnswersInstanceStopping(t *testing.T) {
+	env := map[string]string{"KEY": "v"}
+	t.Run("idle stop", func(t *testing.T) {
+		fd := newFakeDocker()
+		h := newHarness(t, fd, nil)
+		h.r.Apply(docOf(mcpSpec("m", 0)))
+		k := ikey(1)
+		h.mustInstance("m", k, env).release()
+		gate := make(chan struct{})
+		fd.mu.Lock()
+		fd.stopGate = gate
+		fd.mu.Unlock()
+		for range 10 {
+			h.adv(15 * time.Second)
+		}
+		h.waitFor("idle stop under way", func() bool { return len(fd.callsWith("stop ")) > 0 })
+		wantStoppingNow(t, h.asyncInstance("m", k, env), gate)
+		close(gate)
+		h.waitFor("instance gone", func() bool { return fd.byName("op-wl-m-u-"+k) == nil })
+		h.mustInstance("m", k, env).release() // the gateway's retry recreates it
+	})
+	t.Run("crash stop", func(t *testing.T) {
+		fd := newFakeDocker()
+		h := newHarness(t, fd, nil)
+		h.r.Apply(docOf(mcpSpec("m", 0)))
+		k := ikey(1)
+		rel := h.mustInstance("m", k, env).release
+		gate := make(chan struct{})
+		fd.mu.Lock()
+		fd.stopGate = gate
+		fd.mu.Unlock()
+		fd.crash(fd.byName("op-wl-m-u-"+k).id, 1)
+		h.adv(5 * time.Second)
+		h.waitFor("crash stop under way", func() bool { return len(fd.callsWith("stop ")) > 0 })
+		wantStoppingNow(t, h.asyncInstance("m", k, env), gate)
+		rel()
+		close(gate)
+	})
+	t.Run("spec change with a waiter", func(t *testing.T) {
+		fd := newFakeDocker()
+		h := newHarness(t, fd, nil)
+		s := mcpSpec("m", 0)
+		h.r.Apply(docOf(s))
+		gate := make(chan struct{})
+		fd.mu.Lock()
+		fd.startGate = gate
+		fd.mu.Unlock()
+		ch := h.asyncInstance("m", ikey(1), env)
+		h.waitFor("instance starting", func() bool { return fd.byName("op-wl-m-u-"+ikey(1)) != nil })
+		s.SpecHash = "h2"
+		h.r.Apply(docOf(s))
+		wantStoppingNow(t, ch, gate)
+		close(gate)
+	})
+}

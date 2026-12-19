@@ -567,7 +567,9 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
   (running, no in-flight request, no open connection, nobody waiting) is stopped to make room; with
   none idle the request is `503 container.unavailable` / `instance_limit`. An evicted instance counts
   toward `max_instances` until its container is removed, so the request that evicted it is answered
-  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped. A
+  `503` / `instance_stopping` too (retry), as is any request for an instance that is being stopped
+  (an idle stop, an exit or crash, a failed start: answered at once, never queued behind the stop) and
+  any request waiting on an instance whose definition's `spec_hash` changed. A
   definition under `force_stopped` (or `manual` without `force_running`) stops its running instances
   and refuses new ones with that reason; a document container whose id is shaped like an instance
   name (`<x>-u-<24 hex>`) is ignored. An instance that idles out, crashes or fails to
