@@ -17,7 +17,6 @@ import (
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -66,6 +65,26 @@ const (
 type hostedNative struct {
 	h      *hostedSearch
 	replay map[string]string
+	// tools and toolChoice are the client's own tools and tool_choice as they
+	// came (nil when absent): a Responses upstream echoes the request it was
+	// sent, injected tools included, and the client gets its own back
+	// (echoClientTools).
+	tools, toolChoice json.RawMessage
+}
+
+// echoClientTools gives a Responses response object that echoes the request's
+// tools and tool_choice the client's own back: the injected function tools
+// never reach the client.
+func (hn *hostedNative) echoClientTools(resp map[string]json.RawMessage) {
+	if _, ok := resp["tools"]; ok {
+		resp["tools"] = hn.tools
+		if hn.tools == nil {
+			resp["tools"] = json.RawMessage("[]")
+		}
+	}
+	if _, ok := resp["tool_choice"]; ok && hn.toolChoice != nil {
+		resp["tool_choice"] = hn.toolChoice
+	}
 }
 
 // history is the hosted edit of the relay's replayed history: inactive
@@ -78,9 +97,10 @@ func (hn *hostedNative) history() hostedHistory {
 }
 
 // hostedSpecOf reads the hosted web search tool of a passthrough body, only
-// for a token whose setting is set (every other request is not examined).
+// for a token whose setting is set and a body that names the tool at all
+// (every other request is not decoded).
 func hostedSpecOf(token auth.Token, flavor string, raw []byte) compat.HostedWebSearch {
-	if token.HostedWebSearchServerID == "" {
+	if token.HostedWebSearchServerID == "" || !bytes.Contains(raw, []byte("web_search")) {
 		return compat.HostedWebSearch{}
 	}
 	switch flavor {
@@ -104,16 +124,12 @@ func hostedSpecOf(token auth.Token, flavor string, raw []byte) compat.HostedWebS
 func (s *Server) relayHostedNative(w http.ResponseWriter, r *http.Request, pr passthroughRequest, target routing.Target, h *hostedSearch) bool {
 	si := extractClientSession(r.Header, pr.raw, pr.endpoint)
 	h.principal.ClientName, h.principal.ClientVersion = hostedClientInfo(r, si.Source)
-	h.injectTools(r.Context(), &inference.Request{Tools: rawClientTools(pr.raw, pr.apiFlavor)})
-	body, err := rewriteHostedTools(pr.raw, pr.apiFlavor, h)
-	if err == nil {
-		body, err = forceStream(body)
-	}
+	body, tools, toolChoice, err := prepareHostedBody(r.Context(), pr.raw, pr.apiFlavor, h)
 	if err != nil {
 		slog.WarnContext(r.Context(), "hosted web search: the passthrough body could not be prepared; relaying it without the search", "api_flavor", pr.apiFlavor, "token_id", pr.token.ID, "error", err)
 		return false
 	}
-	hn := &hostedNative{h: h}
+	hn := &hostedNative{h: h, tools: tools, toolChoice: toolChoice}
 	if pr.apiFlavor == inference.APIFlavorAnthropicMessages && (bytes.Contains(pr.raw, []byte(`"server_tool_use"`)) || bytes.Contains(pr.raw, []byte(`"web_search_tool_result"`))) {
 		// Unsealed only now: the search is known to run on this target.
 		hn.replay = s.replayedSearchTexts(*pr.token, compat.AnthropicReplayedSearches(pr.raw))
@@ -126,18 +142,50 @@ func (s *Server) relayHostedNative(w http.ResponseWriter, r *http.Request, pr pa
 	return true
 }
 
-// rawClientTools is the named tools of a passthrough body other than the
-// hosted search tool, as names only: what injectTools checks a collision
+// prepareHostedBody prepares round one's body from the client's raw body in
+// one decode: the client's named tools are what h's injected tools check a
+// collision against (injectTools), the tools are rewritten (rewriteHostedTools)
+// and the body is set to stream (every hosted round streams upstream, a
+// buffered client request too: its answer is assembled from the rounds). It
+// also answers the client's own tools and tool_choice as they came (nil when
+// absent), which the upstream's echo of the request is given back in.
+func prepareHostedBody(ctx context.Context, raw []byte, flavor string, h *hostedSearch) (body, tools, toolChoice json.RawMessage, err error) {
+	top, err := decodeTopLevel(raw)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	entries, err := toolEntries(top)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	h.injectTools(ctx, &inference.Request{Tools: clientToolNames(entries, flavor)})
+	tools, toolChoice = top["tools"], top["tool_choice"]
+	if err := rewriteToolsTop(top, entries, flavor, h); err != nil {
+		return nil, nil, nil, err
+	}
+	top["stream"] = json.RawMessage("true")
+	body, err = marshalNoEscape(top)
+	return body, tools, toolChoice, err
+}
+
+// toolEntries is the tools array of a decoded body, each entry as its raw
+// bytes (none when absent or null).
+func toolEntries(top map[string]json.RawMessage) ([]json.RawMessage, error) {
+	var tools []json.RawMessage
+	if t, ok := top["tools"]; ok && string(t) != "null" {
+		if err := json.Unmarshal(t, &tools); err != nil {
+			return nil, fmt.Errorf("tools: %w", err)
+		}
+	}
+	return tools, nil
+}
+
+// clientToolNames is the named tools among a body's tools entries other than
+// the hosted search tool, as names only: what injectTools checks a collision
 // against.
-func rawClientTools(raw []byte, flavor string) []inference.Tool {
-	var body struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if json.Unmarshal(raw, &body) != nil {
-		return nil
-	}
+func clientToolNames(entries []json.RawMessage, flavor string) []inference.Tool {
 	var out []inference.Tool
-	for _, t := range body.Tools {
+	for _, t := range entries {
 		var tool struct {
 			Type string `json:"type"`
 			Name string `json:"name"`
@@ -178,14 +226,21 @@ func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	var tools []json.RawMessage
-	if t, ok := top["tools"]; ok && string(t) != "null" {
-		if err := json.Unmarshal(t, &tools); err != nil {
-			return nil, fmt.Errorf("tools: %w", err)
-		}
+	entries, err := toolEntries(top)
+	if err != nil {
+		return nil, err
 	}
-	kept := make([]json.RawMessage, 0, len(tools)+2)
-	for _, t := range tools {
+	if err := rewriteToolsTop(top, entries, flavor, h); err != nil {
+		return nil, err
+	}
+	return marshalNoEscape(top)
+}
+
+// rewriteToolsTop is rewriteHostedTools on a decoded body whose tools entries
+// are entries.
+func rewriteToolsTop(top map[string]json.RawMessage, entries []json.RawMessage, flavor string, h *hostedSearch) error {
+	kept := make([]json.RawMessage, 0, len(entries)+2)
+	for _, t := range entries {
 		var tool struct {
 			Type string `json:"type"`
 			Name string `json:"name"`
@@ -202,7 +257,7 @@ func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, err
 			}
 			def, err := marshalNoEscape(hostedToolDef(flavor, name))
 			if err != nil {
-				return nil, err
+				return err
 			}
 			kept = append(kept, def)
 		}
@@ -213,14 +268,14 @@ func rewriteHostedTools(raw []byte, flavor string, h *hostedSearch) ([]byte, err
 	} else {
 		arr, err := marshalNoEscape(kept)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		top["tools"] = arr
 	}
 	if tc, ok := top["tool_choice"]; ok && forcesHostedTool(flavor, tc, h) {
 		delete(top, "tool_choice")
 	}
-	return marshalNoEscape(top)
+	return nil
 }
 
 // isInjectedToolEntry reports whether a tools[] entry is an injected function
@@ -269,21 +324,6 @@ func forcesHostedTool(flavor string, raw json.RawMessage, h *hostedSearch) bool 
 	return false
 }
 
-// forceStream sets the body's "stream" to true: every hosted round streams
-// upstream, a buffered client request too (its answer is assembled from the
-// rounds). A body that already streams is returned as it is.
-func forceStream(raw []byte) ([]byte, error) {
-	top, err := decodeTopLevel(raw)
-	if err != nil {
-		return nil, err
-	}
-	if string(top["stream"]) == "true" {
-		return raw, nil
-	}
-	top["stream"] = json.RawMessage("true")
-	return marshalNoEscape(top)
-}
-
 // decodeTopLevel decodes a JSON object body into its members, each kept as the
 // raw bytes it had.
 func decodeTopLevel(raw []byte) (map[string]json.RawMessage, error) {
@@ -297,7 +337,7 @@ func decodeTopLevel(raw []byte) (map[string]json.RawMessage, error) {
 	return top, nil
 }
 
-// appendHostedTurn appends one executed round to raw's conversation, in the
+// appendHostedTurn appends one executed round to a decoded body's conversation, in the
 // flavor's own shape, so the model is asked again. said is the round's own
 // reasoning and text as the upstream produced them (Responses output items,
 // Messages content blocks); calls are the injected calls the loop executed and
@@ -307,11 +347,8 @@ func decodeTopLevel(raw []byte) (map[string]json.RawMessage, error) {
 // one user message item). For Messages it appends an assistant message (said,
 // then a tool_use block per call) and a user message with a tool_result block
 // per result. Every other field keeps its value.
-func appendHostedTurn(raw []byte, flavor string, said []json.RawMessage, calls []inference.ToolCall, outs []hostedOutcome) ([]byte, error) {
-	top, err := decodeTopLevel(raw)
-	if err != nil {
-		return nil, err
-	}
+func appendHostedTurn(top map[string]json.RawMessage, flavor string, said []json.RawMessage, calls []inference.ToolCall, outs []hostedOutcome) error {
+	var err error
 	result := func(i int) string {
 		if i < len(outs) {
 			return outs[i].Text
@@ -322,7 +359,7 @@ func appendHostedTurn(raw []byte, flavor string, said []json.RawMessage, calls [
 	case inference.APIFlavorOpenAIResponses:
 		items, err := responsesInputItems(top["input"])
 		if err != nil {
-			return nil, err
+			return err
 		}
 		items = append(items, said...)
 		for _, c := range calls {
@@ -331,45 +368,45 @@ func appendHostedTurn(raw []byte, flavor string, said []json.RawMessage, calls [
 				args = "{}"
 			}
 			if items, err = appendJSON(items, map[string]any{"type": "function_call", "call_id": c.ID, "name": c.Name, "arguments": args}); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		for i, c := range calls {
 			if items, err = appendJSON(items, map[string]any{"type": "function_call_output", "call_id": c.ID, "output": result(i)}); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if top["input"], err = marshalNoEscape(items); err != nil {
-			return nil, err
+			return err
 		}
 	case inference.APIFlavorAnthropicMessages:
 		var msgs []json.RawMessage
 		if err := json.Unmarshal(top["messages"], &msgs); err != nil {
-			return nil, fmt.Errorf("messages: %w", err)
+			return fmt.Errorf("messages: %w", err)
 		}
 		content := append([]json.RawMessage{}, said...)
 		results := make([]json.RawMessage, 0, len(calls))
 		for i, c := range calls {
 			if content, err = appendJSON(content, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": toolInput(c.Arguments)}); err != nil {
-				return nil, err
+				return err
 			}
 			if results, err = appendJSON(results, map[string]any{"type": "tool_result", "tool_use_id": c.ID, "content": result(i)}); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if msgs, err = appendJSON(msgs, map[string]any{"role": "assistant", "content": content}); err != nil {
-			return nil, err
+			return err
 		}
 		if msgs, err = appendJSON(msgs, map[string]any{"role": "user", "content": results}); err != nil {
-			return nil, err
+			return err
 		}
 		if top["messages"], err = marshalNoEscape(msgs); err != nil {
-			return nil, err
+			return err
 		}
 	default:
-		return nil, fmt.Errorf("hosted web search: no passthrough rounds for flavor %q", flavor)
+		return fmt.Errorf("hosted web search: no passthrough rounds for flavor %q", flavor)
 	}
-	return marshalNoEscape(top)
+	return nil
 }
 
 // responsesInputItems is a Responses input as its items: a string input is one
@@ -578,13 +615,12 @@ func (run *hostedNativeRun) relay(first *provider.ProxyResponse, firstBody io.Re
 		// The client went away: nothing more is written.
 	case !run.live:
 		// A buffered request gets the gateway's error (an upstream failure
-		// event of a round, a refusal, the total timeout) instead of a body.
-		slog.WarnContext(run.clientCtx, "hosted web search: the passthrough loop failed", "api_flavor", run.rel.pfReq.APIFlavor, "rounds", run.rounds, "error", err)
+		// event of a round, a refusal, the total timeout) instead of a body;
+		// outcome logs the failure.
 		run.writeError(err)
 	case errors.Is(err, errHostedRoundFailed):
 		// The upstream's own failure event already ended the stream.
 	default:
-		slog.WarnContext(run.clientCtx, "hosted web search: the passthrough loop failed", "api_flavor", run.rel.pfReq.APIFlavor, "rounds", run.rounds, "error", err)
 		message := msgProviderError
 		if run.ctx.Err() != nil {
 			message = msgStreamIdleTimeout
@@ -597,17 +633,60 @@ func (run *hostedNativeRun) relay(first *provider.ProxyResponse, firstBody io.Re
 	return final.Usage, err
 }
 
+// outcome classifies the loop's end for proxyNative's usage row. It answers
+// the error code of a round that failed and the error nativeTerminalStatus is
+// to see -- only a failed client write, a copy error as on every relay. A
+// later round's refusal is upstream.<status>, the total timeout
+// provider.timeout, and an upstream failure event, a cut stream or a send
+// error the gateway's code for it (completionErrorCode). A round an agent-managed
+// target ended with its terminal error frame has no code here: proxyNative
+// records the agent's own runtime.* code (run.failure) for it.
+func (run *hostedNativeRun) outcome(err error) (string, error) {
+	switch {
+	case err == nil:
+		return "", nil
+	case run.writeErr != nil && errors.Is(err, run.writeErr),
+		run.clientCtx.Err() != nil, errors.Is(run.ctx.Err(), context.Canceled):
+		// A failed client write, a client gone or the idle watchdog:
+		// nativeTerminalStatus records each as on every relay.
+		return "", err
+	case run.failure != nil && (errors.Is(err, errHostedRoundFailed) || errors.Is(err, errHostedRoundCut)):
+		return "", nil
+	}
+	var refused *hostedRoundStatusError
+	code := completionErrorCode(err)
+	switch {
+	case errors.As(err, &refused):
+		code = fmt.Sprintf("upstream.%d", refused.status)
+	case errors.Is(err, context.DeadlineExceeded):
+		code = provider.ErrTimeout.Error()
+	}
+	slog.WarnContext(run.clientCtx, "inference native passthrough hosted web search round failed", "path", run.rel.path, "api_flavor", run.rel.pfReq.APIFlavor, "model", run.rel.pfReq.Model, "rounds", run.rounds, "code", code, "err", err)
+	return code, nil
+}
+
 // nextBody builds the next round's body: the turn the loop appended, the
 // tools again (withdrawn once the cap is reached), and the replayed history
 // edited for the target as before every round.
 func (run *hostedNativeRun) nextBody(rq *inference.Request) ([]byte, error) {
 	flavor := run.rel.pfReq.APIFlavor
 	calls, outs := hostedTurnOf(rq.Messages[min(run.seen, len(rq.Messages)):])
-	body, err := appendHostedTurn(run.body, flavor, run.said, calls, outs)
+	top, err := decodeTopLevel(run.body)
 	if err != nil {
 		return nil, err
 	}
-	if body, err = rewriteHostedTools(body, flavor, run.hn.h); err != nil {
+	if err := appendHostedTurn(top, flavor, run.said, calls, outs); err != nil {
+		return nil, err
+	}
+	entries, err := toolEntries(top)
+	if err != nil {
+		return nil, err
+	}
+	if err := rewriteToolsTop(top, entries, flavor, run.hn.h); err != nil {
+		return nil, err
+	}
+	body, err := marshalNoEscape(top)
+	if err != nil {
 		return nil, err
 	}
 	body, _, _, _ = sanitizeSwitchHistoryFor(body, flavor, run.class, run.hn.history())
@@ -810,205 +889,3 @@ func (k hostedNativeSink) roundEnd(provider.Response)      { k.run.hold() }
 func (k hostedNativeSink) searchStarted(out hostedOutcome) { k.run.f.searchStarted(out) }
 func (k hostedNativeSink) searchDone(out hostedOutcome)    { k.run.f.searchDone(out) }
 func (k hostedNativeSink) answerText(text string)          { k.run.f.answerText(text) }
-
-// sseFrame is one server-sent event: its event name (empty without an event
-// line) and its data lines joined.
-type sseFrame struct {
-	event string
-	data  []byte
-}
-
-// sseParser splits a byte stream into server-sent events (a blank line ends
-// one; CRLF line ends are accepted; comment lines and events without data are
-// skipped).
-type sseParser struct{ buf []byte }
-
-func (p *sseParser) push(chunk []byte) ([]sseFrame, error) {
-	p.buf = append(p.buf, chunk...)
-	var out []sseFrame
-	for {
-		i, n := sseFrameEnd(p.buf)
-		if i < 0 {
-			break
-		}
-		if f, ok := parseSSEFrame(p.buf[:i]); ok {
-			out = append(out, f)
-		}
-		p.buf = p.buf[i+n:]
-	}
-	if len(p.buf) > hostedFrameMaxBytes {
-		return out, errors.New("hosted web search: an upstream event exceeds the frame limit")
-	}
-	if len(p.buf) == 0 {
-		p.buf = nil
-	}
-	return out, nil
-}
-
-// flush parses what is left when the stream ends (an event without its
-// closing blank line).
-func (p *sseParser) flush() []sseFrame {
-	rest := p.buf
-	p.buf = nil
-	if f, ok := parseSSEFrame(rest); ok {
-		return []sseFrame{f}
-	}
-	return nil
-}
-
-func sseFrameEnd(b []byte) (int, int) {
-	i := bytes.Index(b, []byte("\n\n"))
-	j := bytes.Index(b, []byte("\r\n\r\n"))
-	switch {
-	case j >= 0 && (i < 0 || j < i):
-		return j, 4
-	case i >= 0:
-		return i, 2
-	}
-	return -1, 0
-}
-
-func parseSSEFrame(b []byte) (sseFrame, bool) {
-	var f sseFrame
-	var data [][]byte
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		if len(line) == 0 || line[0] == ':' {
-			continue
-		}
-		field, value, _ := bytes.Cut(line, []byte(":"))
-		value = bytes.TrimPrefix(value, []byte(" "))
-		switch string(field) {
-		case "event":
-			f.event = string(value)
-		case "data":
-			data = append(data, value)
-		}
-	}
-	if data == nil {
-		return f, false
-	}
-	f.data = bytes.Join(data, []byte("\n"))
-	return f, true
-}
-
-// sseBytes is one event on the wire.
-func sseBytes(event string, data []byte) []byte {
-	var b bytes.Buffer
-	if event != "" {
-		b.WriteString("event: ")
-		b.WriteString(event)
-		b.WriteByte('\n')
-	}
-	b.WriteString("data: ")
-	b.Write(data)
-	b.WriteString("\n\n")
-	return b.Bytes()
-}
-
-// memberString reads a JSON string member ("" when absent or not a string).
-func memberString(raw json.RawMessage) string {
-	var s string
-	_ = json.Unmarshal(raw, &s)
-	return s
-}
-
-// memberInt reads a JSON integer member.
-func memberInt(raw json.RawMessage) (int, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	var n int
-	if json.Unmarshal(raw, &n) != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-// memberObject decodes an object member, numbers kept as json.Number (nil when
-// absent or not an object).
-func memberObject(raw json.RawMessage) map[string]any {
-	if len(raw) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil {
-		return nil
-	}
-	return m
-}
-
-// rawMembers decodes an object member into its members (nil when absent or not
-// an object).
-func rawMembers(raw json.RawMessage) map[string]json.RawMessage {
-	var m map[string]json.RawMessage
-	if len(raw) == 0 || json.Unmarshal(raw, &m) != nil {
-		return nil
-	}
-	return m
-}
-
-func mustRaw(v any) json.RawMessage {
-	b, err := marshalNoEscape(v)
-	if err != nil {
-		return json.RawMessage("null")
-	}
-	return b
-}
-
-// sumUsageObjects adds two rounds' usage objects as the client sees them: a
-// number both carry is summed, a nested object both carry is summed member by
-// member, anything else is b's (the later round's). Either may be nil.
-func sumUsageObjects(a, b map[string]any) map[string]any {
-	out := make(map[string]any, len(a)+len(b))
-	for k, v := range a {
-		out[k] = v
-	}
-	for k, bv := range b {
-		av, ok := out[k]
-		if !ok {
-			out[k] = bv
-			continue
-		}
-		switch bt := bv.(type) {
-		case json.Number:
-			if at, ok := av.(json.Number); ok {
-				out[k] = addJSONNumbers(at, bt)
-				continue
-			}
-		case map[string]any:
-			if at, ok := av.(map[string]any); ok {
-				out[k] = sumUsageObjects(at, bt)
-				continue
-			}
-		}
-		out[k] = bv
-	}
-	return out
-}
-
-func addJSONNumbers(a, b json.Number) json.Number {
-	if x, err := a.Int64(); err == nil {
-		if y, err := b.Int64(); err == nil {
-			return json.Number(strconv.FormatInt(x+y, 10))
-		}
-	}
-	x, _ := a.Float64()
-	y, _ := b.Float64()
-	return json.Number(strconv.FormatFloat(x+y, 'f', -1, 64))
-}
-
-// overlayObject is a with b's members laid over it (the Messages round usage:
-// message_start's, then message_delta's cumulative figures).
-func overlayObject(a, b map[string]any) map[string]any {
-	out := make(map[string]any, len(a)+len(b))
-	for k, v := range a {
-		out[k] = v
-	}
-	for k, v := range b {
-		out[k] = v
-	}
-	return out
-}

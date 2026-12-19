@@ -17,6 +17,7 @@ import (
 	"op-ai-gateway/internal/mcpgw/websearch"
 	"op-ai-gateway/internal/provider"
 	"op-ai-gateway/internal/routing"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,8 @@ type nativeHostedProxy struct {
 	script func(n int, body []byte) string
 	// status, when set, gives round n's HTTP status (200 otherwise).
 	status func(n int) int
+	// reader, when set, gives round n's body reader for its script's answer.
+	reader func(n int, sse string) io.Reader
 }
 
 func (p *nativeHostedProxy) Complete(context.Context, routing.Target, inference.Request) (provider.Response, error) {
@@ -54,10 +57,14 @@ func (p *nativeHostedProxy) ProxyNative(_ context.Context, _ routing.Target, _ s
 	if status != http.StatusOK {
 		return &provider.ProxyResponse{StatusCode: status, Header: http.Header{"Content-Type": []string{jsonContentType}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"boom"}}`))}, nil
 	}
+	var answer io.Reader = strings.NewReader(p.script(n, body))
+	if p.reader != nil {
+		answer = p.reader(n, p.script(n, body))
+	}
 	return &provider.ProxyResponse{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(strings.NewReader(p.script(n, body))),
+		Body:       io.NopCloser(answer),
 	}, nil
 }
 
@@ -413,6 +420,10 @@ func TestNativeHostedResponsesBuffered(t *testing.T) {
 	if u := resp["usage"].(map[string]any); u["total_tokens"] != float64(42) {
 		t.Fatalf("usage %v; want the sum", u)
 	}
+	rows := e.recorder.All()
+	if len(rows) != 1 || rows[0].Status != "success" || rows[0].TotalTokens != 42 || rows[0].HTTPStatus != http.StatusOK || rows[0].ContentType != jsonContentType {
+		t.Fatalf("usage rows %+v; want one success row with the summed tokens", rows)
+	}
 	for i, r := range prov.requests() {
 		if upstreamJSON(t, r)["stream"] != true {
 			t.Fatalf("round %d was not sent streaming: %s", i+1, r)
@@ -648,10 +659,10 @@ func TestRewriteHostedTools(t *testing.T) {
 	if err != nil || strings.Contains(string(capped), hostedToolSearch) || !strings.Contains(string(capped), "shell") {
 		t.Fatalf("capped %s (%v); want only the client tool", capped, err)
 	}
-	// Messages: a collision keeps the client's tool, a forced choice of it stays.
-	hm := &hostedSearch{maxSearches: 5, injected: map[string]bool{}}
+	// Messages: the hosted tool becomes the injected custom tool, and a
+	// tool_choice forcing it by name is removed.
+	hm := &hostedSearch{maxSearches: 5, injected: map[string]bool{hostedToolSearch: true}}
 	rawM := []byte(`{"tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"web_search"}}`)
-	hm.injected[hostedToolSearch] = true
 	outM, err := rewriteHostedTools(rawM, inference.APIFlavorAnthropicMessages, hm)
 	if err != nil || strings.Contains(string(outM), "web_search_20250305") || strings.Contains(string(outM), "tool_choice") || !strings.Contains(string(outM), `"input_schema"`) {
 		t.Fatalf("messages rewrite %s (%v)", outM, err)
@@ -660,6 +671,29 @@ func TestRewriteHostedTools(t *testing.T) {
 	outM, err = rewriteHostedTools(outM, inference.APIFlavorAnthropicMessages, hm)
 	if err != nil || strings.Contains(string(outM), "tools") {
 		t.Fatalf("messages at the cap %s (%v); want no tools left", outM, err)
+	}
+	// A collision: the client's own function tool named web_search is the
+	// client's (injectTools left the name uninjected), so it stays, with a
+	// tool_choice forcing it; only open_page is added.
+	hc := &hostedSearch{maxSearches: 5, injected: map[string]bool{hostedToolOpenPage: true}}
+	rawC := []byte(`{"tools":[{"type":"function","name":"web_search","parameters":{"type":"object","x":1}},{"type":"web_search"}],"tool_choice":{"type":"function","name":"web_search"}}`)
+	outC, err := rewriteHostedTools(rawC, inference.APIFlavorOpenAIResponses, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotC struct {
+		Tools []struct {
+			Type, Name string
+			Parameters map[string]any
+		}
+		ToolChoice map[string]any `json:"tool_choice"`
+	}
+	if err := json.Unmarshal(outC, &gotC); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotC.Tools) != 2 || gotC.Tools[0].Name != hostedToolSearch || gotC.Tools[0].Parameters["x"] != float64(1) ||
+		gotC.Tools[1].Name != hostedToolOpenPage || gotC.ToolChoice["name"] != hostedToolSearch {
+		t.Fatalf("collision rewrite %s; want the client's web_search kept with its tool_choice, open_page added", outC)
 	}
 }
 
@@ -760,7 +794,8 @@ func TestNativeHostedWatchdogSpansRounds(t *testing.T) {
 
 // TestNativeHostedLaterRoundFailure: a later round the upstream refuses ends
 // the started stream with response.failed (never a second created or a
-// completed), and the one usage row is an error with round one's tokens.
+// completed), and the one usage row is an error upstream.500 with round one's
+// tokens, logged as the round's refusal, not as a copy error.
 func TestNativeHostedLaterRoundFailure(t *testing.T) {
 	prov := &nativeHostedProxy{
 		script: scriptedUpstream(responsesUpstream, upRound{text: "Searching.", calls: []inference.ToolCall{searchCall("c1", "q")}, in: 4, out: 2}),
@@ -772,6 +807,7 @@ func TestNativeHostedLaterRoundFailure(t *testing.T) {
 		},
 	}
 	e := nativeHostedEnv(t, prov, nil, searchHits...)
+	logs := captureContainerLogs(t)
 	events := responsesSSEEvents(t, e.post(t, hostedSecret, nativeResponses(true)).Body.String())
 	count := map[string]int{}
 	for _, ev := range events {
@@ -781,8 +817,11 @@ func TestNativeHostedLaterRoundFailure(t *testing.T) {
 		t.Fatalf("events %v; want one created and a final response.failed", count)
 	}
 	rows := e.recorder.All()
-	if len(rows) != 1 || rows[0].Status != "error" || rows[0].InputTokens != 4 {
-		t.Fatalf("usage rows %+v; want one error row with round one's tokens", rows)
+	if len(rows) != 1 || rows[0].Status != "error" || rows[0].ErrorCode != "upstream.500" || rows[0].InputTokens != 4 {
+		t.Fatalf("usage rows %+v; want one error row upstream.500 with round one's tokens", rows)
+	}
+	if out := logs.String(); strings.Contains(out, "copy error") || !strings.Contains(out, "hosted web search round failed") {
+		t.Fatalf("logs %s; want the refused round logged as such, never as a copy error", out)
 	}
 }
 
@@ -807,5 +846,335 @@ func TestNativeHostedMessagesBuffered(t *testing.T) {
 	if strings.Join(types, ",") != "text,server_tool_use,web_search_tool_result,text" || msg["stop_reason"] != "end_turn" || msg["id"] != "msg_up0" ||
 		usage["input_tokens"] != float64(30) || usage["server_tool_use"].(map[string]any)["web_search_requests"] != float64(1) {
 		t.Fatalf("buffered message %s", rec.Body.String())
+	}
+}
+
+// nativeAgentErrorFrame is an agent-managed target's terminal error frame.
+const nativeAgentErrorFrame = "data: {\"error\":{\"code\":\"runtime.model_unloaded\",\"message\":\"gone\"}}\n\n"
+
+// TestNativeHostedAgentErrorFrame: an agent-managed target that ends a round
+// with its terminal error frame -- the first round or a later one -- ends the
+// client's stream with the flavor's failure (one response.created, no
+// completed), and the one usage row carries the agent's runtime.* code, never
+// the loop's own round failure.
+func TestNativeHostedAgentErrorFrame(t *testing.T) {
+	flavors := []struct {
+		name, path, terminal, failure string
+		render                        func(string, upRound) string
+		body                          string
+		hits                          []websearch.Hit
+	}{
+		{"responses", "/v1/responses", "event: response.completed", "response.failed", responsesUpstream, nativeResponses(true), searchHits},
+		{"messages", "/v1/messages", "event: message_delta", "error", messagesUpstream, fmt.Sprintf(nativeMessagesBody, "opaque"), messagesHits},
+	}
+	for _, fl := range flavors {
+		for _, failing := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s round %d", fl.name, failing+1), func(t *testing.T) {
+				full := scriptedUpstream(fl.render,
+					upRound{text: "Searching.", calls: []inference.ToolCall{searchCall("c1", "q")}, in: 4, out: 2},
+					upRound{text: "Partial", in: 3, out: 1},
+				)
+				prov := &nativeHostedProxy{script: func(n int, body []byte) string {
+					sse := full(n, body)
+					if n == failing {
+						// The round's events up to its terminal event, then the agent's frame.
+						sse = sse[:strings.Index(sse, fl.terminal)] + nativeAgentErrorFrame
+					}
+					return sse
+				}}
+				e := nativeHostedEnv(t, prov, nil, fl.hits...)
+				req := httptest.NewRequest(http.MethodPost, fl.path, strings.NewReader(fl.body))
+				req.Header.Set("Authorization", "Bearer "+hostedSecret)
+				rec := httptest.NewRecorder()
+				e.srv.ServeHTTP(rec, req)
+				events := responsesSSEEvents(t, rec.Body.String())
+				count := map[string]int{}
+				for _, ev := range events {
+					count[ev.Type]++
+				}
+				last := events[len(events)-1]
+				if last.Type != fl.failure || count["response.completed"] != 0 || count["message_stop"] != 0 || count["response.created"]+count["message_start"] != 1 {
+					t.Fatalf("events %v, last %s; want one start and a final %s", count, last.Type, fl.failure)
+				}
+				if !strings.Contains(rec.Body.String(), "runtime.model_unloaded") {
+					t.Fatalf("stream %s; want the agent's failure relayed", rec.Body.String())
+				}
+				if fl.name == "responses" {
+					if id := last.Data["response"].(map[string]any)["id"]; id != "resp_up0" {
+						t.Fatalf("response.failed id %v; want round one's resp_up0", id)
+					}
+				}
+				if n := len(prov.requests()); n != failing+1 {
+					t.Fatalf("upstream rounds %d; want %d", n, failing+1)
+				}
+				// A Responses round states its tokens only in its response.completed,
+				// a Messages round its input tokens already in message_start.
+				wantIn := 4 * failing
+				if fl.name == "messages" {
+					wantIn = 4 + 3*failing
+				}
+				rows := e.recorder.All()
+				if len(rows) != 1 || rows[0].Status != "error" || rows[0].ErrorCode != "runtime.model_unloaded" || rows[0].InputTokens != wantIn {
+					t.Fatalf("usage rows %+v; want one error row runtime.model_unloaded with the rounds' tokens", rows)
+				}
+			})
+		}
+	}
+}
+
+// upEvents builds a Responses upstream stream event by event.
+type upEvents struct {
+	b   strings.Builder
+	seq int
+}
+
+func (u *upEvents) ev(typ string, m map[string]any) *upEvents {
+	m["type"] = typ
+	m["sequence_number"] = u.seq
+	u.seq++
+	data, _ := json.Marshal(m)
+	fmt.Fprintf(&u.b, "event: %s\ndata: %s\n\n", typ, data)
+	return u
+}
+
+func (u *upEvents) created(id string) *upEvents {
+	resp := map[string]any{"id": id, "object": "response", "status": "in_progress", "output": []any{}}
+	return u.ev("response.created", map[string]any{"response": resp})
+}
+
+func (u *upEvents) completed(id string, in, out int) *upEvents {
+	resp := map[string]any{"id": id, "object": "response", "status": "completed", "output": []any{}, "usage": map[string]any{"input_tokens": in, "output_tokens": out, "total_tokens": in + out}}
+	return u.ev("response.completed", map[string]any{"response": resp})
+}
+
+// injectedCall streams an injected search call at output index oi whose
+// argument events name the item by item_id only, as an upstream may.
+func (u *upEvents) injectedCall(oi int, id, query string) *upEvents {
+	args := fmt.Sprintf(`{"query":%q}`, query)
+	item := map[string]any{"id": "fc_" + id, "type": "function_call", "call_id": id, "name": hostedToolSearch, "arguments": "", "status": "in_progress"}
+	u.ev(eventResponseOutputItemAdded, map[string]any{"output_index": oi, "item": item})
+	u.ev("response.function_call_arguments.delta", map[string]any{"item_id": "fc_" + id, "delta": args})
+	u.ev("response.function_call_arguments.done", map[string]any{"item_id": "fc_" + id, "arguments": args})
+	done := map[string]any{"id": "fc_" + id, "type": "function_call", "call_id": id, "name": hostedToolSearch, "arguments": args, "status": "completed"}
+	return u.ev(eventResponseOutputItemDone, map[string]any{"output_index": oi, "item": done})
+}
+
+// TestNativeHostedResponsesItemEdges: the output is assembled in output_index
+// order though the upstream completes a later item first; an injected call's
+// events that name it by item_id only never reach the client; a
+// custom_tool_call is the client's call and ends the loop.
+func TestNativeHostedResponsesItemEdges(t *testing.T) {
+	msg := map[string]any{"id": "msg_1", "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}
+	msgDone := map[string]any{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Hi.", "annotations": []any{}}}}
+	rsn := map[string]any{"id": "rs_1", "type": "reasoning", "summary": []any{}}
+	custom := map[string]any{"id": "ctc_1", "type": "custom_tool_call", "call_id": "k1", "name": "apply_patch", "input": "*** Begin Patch"}
+	round1 := new(upEvents).created("resp_up0").
+		ev(eventResponseOutputItemAdded, map[string]any{"output_index": 0, "item": msg}).
+		ev(eventResponseOutputItemAdded, map[string]any{"output_index": 1, "item": rsn}).
+		ev(eventResponseOutputItemDone, map[string]any{"output_index": 1, "item": rsn}).
+		ev("response.output_text.delta", map[string]any{"item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Hi."}).
+		ev(eventResponseOutputItemDone, map[string]any{"output_index": 0, "item": msgDone}).
+		injectedCall(2, "c1", "go news").
+		completed("resp_up0", 3, 2).b.String()
+	round2 := new(upEvents).created("resp_up1").
+		ev(eventResponseOutputItemAdded, map[string]any{"output_index": 0, "item": custom}).
+		ev(eventResponseOutputItemDone, map[string]any{"output_index": 0, "item": custom}).
+		completed("resp_up1", 5, 1).b.String()
+	prov := &nativeHostedProxy{script: func(n int, _ []byte) string {
+		if n == 0 {
+			return round1
+		}
+		return round2
+	}}
+	e := nativeHostedEnv(t, prov, nil, searchHits...)
+	body := e.post(t, hostedSecret, nativeResponses(true)).Body.String()
+	if strings.Contains(body, "function_call") || strings.Contains(body, `"fc_c1"`) {
+		t.Fatalf("an injected call's events reached the client:\n%s", body)
+	}
+	if n := len(prov.requests()); n != 2 {
+		t.Fatalf("upstream rounds %d; want 2 (the custom tool call ends the loop)", n)
+	}
+	events := responsesSSEEvents(t, body)
+	last := events[len(events)-1]
+	if last.Type != "response.completed" {
+		t.Fatalf("last event %s; want response.completed", last.Type)
+	}
+	var types []string
+	for _, it := range last.Data["response"].(map[string]any)["output"].([]any) {
+		types = append(types, it.(map[string]any)["type"].(string))
+	}
+	if strings.Join(types, ",") != "message,reasoning,web_search_call,custom_tool_call" {
+		t.Fatalf("completed output %v; want output_index order with the custom tool call", types)
+	}
+}
+
+// TestNativeHostedResponsesEchoesClientTools: the upstream's echo of the
+// request it was sent (the injected function tools) is replaced by the
+// client's own tools and tool_choice in every response object the client
+// gets.
+func TestNativeHostedResponsesEchoesClientTools(t *testing.T) {
+	echo := func(n int, body []byte) string {
+		sse := scriptedUpstream(responsesUpstream, nativeSearchRounds...)(n, body)
+		var sent struct {
+			Tools json.RawMessage `json:"tools"`
+		}
+		_ = json.Unmarshal(body, &sent)
+		return strings.ReplaceAll(sse, `"object":"response"`, `"object":"response","tool_choice":"auto","tools":`+string(sent.Tools))
+	}
+	for _, stream := range []bool{true, false} {
+		prov := &nativeHostedProxy{script: echo}
+		e := nativeHostedEnv(t, prov, map[string]any{"domains": []string{"blocked.test"}}, searchHits...)
+		body := strings.Replace(nativeResponses(stream), `"instructions"`, `"tool_choice":"required","instructions"`, 1)
+		out := e.post(t, hostedSecret, body).Body.String()
+		var resps []map[string]any
+		if stream {
+			for _, ev := range responsesSSEEvents(t, out) {
+				if r, ok := ev.Data["response"].(map[string]any); ok {
+					resps = append(resps, r)
+				}
+			}
+		} else {
+			var r map[string]any
+			if err := json.Unmarshal([]byte(out), &r); err != nil {
+				t.Fatalf("body %s: %v", out, err)
+			}
+			resps = append(resps, r)
+		}
+		if len(resps) == 0 {
+			t.Fatalf("stream %v: no response objects in %s", stream, out)
+		}
+		for _, r := range resps {
+			tools, _ := r["tools"].([]any)
+			if len(tools) != 2 || tools[0].(map[string]any)["name"] != "shell" || tools[1].(map[string]any)["type"] != "web_search" || r["tool_choice"] != "required" {
+				t.Fatalf("stream %v: response tools %v / %v; want the client's own", stream, r["tools"], r["tool_choice"])
+			}
+		}
+	}
+}
+
+// TestNativeHostedDoneSentinel: an upstream that ends every round with
+// [DONE] gives the client exactly one, after the one response.completed.
+func TestNativeHostedDoneSentinel(t *testing.T) {
+	prov := &nativeHostedProxy{script: func(n int, body []byte) string {
+		return scriptedUpstream(responsesUpstream, nativeSearchRounds...)(n, body) + "data: [DONE]\n\n"
+	}}
+	e := nativeHostedEnv(t, prov, map[string]any{"domains": []string{"blocked.test"}}, searchHits...)
+	body := e.post(t, hostedSecret, nativeResponses(true)).Body.String()
+	if strings.Count(body, "[DONE]") != 1 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("stream %s; want exactly one trailing [DONE]", body)
+	}
+	events := responsesSSEEvents(t, strings.TrimSuffix(body, "data: [DONE]\n\n"))
+	if n := len(prov.requests()); n != 2 || events[len(events)-1].Type != "response.completed" {
+		t.Fatalf("%d rounds, last event %s; want 2 rounds ending with response.completed", n, events[len(events)-1].Type)
+	}
+}
+
+// cancellingReader yields part of a round's stream, then cancels the client
+// request and fails as a transport whose request was cancelled does.
+type cancellingReader struct {
+	part   io.Reader
+	cancel context.CancelFunc
+}
+
+func (c *cancellingReader) Read(p []byte) (int, error) {
+	n, err := c.part.Read(p)
+	if err == io.EOF {
+		c.cancel()
+		return n, context.Canceled
+	}
+	return n, err
+}
+
+// TestNativeHostedClientCancel: a client that goes away during a search or
+// during a later round ends the loop -- no further search, no further round
+// -- and the one usage row is a client disconnect with what was used.
+func TestNativeHostedClientCancel(t *testing.T) {
+	post := func(e *hostedEnv, ctx context.Context) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(nativeResponses(true))).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+hostedSecret)
+		e.srv.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	t.Run("mid search", func(t *testing.T) {
+		prov := &nativeHostedProxy{script: scriptedUpstream(responsesUpstream,
+			upRound{calls: []inference.ToolCall{searchCall("c1", "a"), searchCall("c2", "b"), searchCall("c3", "c")}, in: 4, out: 2})}
+		e := nativeHostedEnv(t, prov, nil, searchHits...)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		e.searx.onQuery = cancel
+		post(e, ctx)
+		if e.searx.count() != 1 || len(e.calls.all()) != 1 || len(prov.requests()) != 1 {
+			t.Fatalf("%d searches, %d records, %d rounds; want the first call only and no further round", e.searx.count(), len(e.calls.all()), len(prov.requests()))
+		}
+		if rows := e.recorder.All(); len(rows) != 1 || rows[0].ErrorCode != errCodeClientDisconnected || rows[0].InputTokens != 4 {
+			t.Fatalf("usage rows %+v; want one client_disconnected row with round one's tokens", rows)
+		}
+	})
+	t.Run("mid round", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		prov := &nativeHostedProxy{
+			script: scriptedUpstream(responsesUpstream,
+				upRound{calls: []inference.ToolCall{searchCall("c1", "a")}, in: 4, out: 2},
+				upRound{text: "never finished", calls: []inference.ToolCall{searchCall("c2", "b")}, in: 6, out: 3}),
+			reader: func(n int, sse string) io.Reader {
+				if n != 1 {
+					return strings.NewReader(sse)
+				}
+				return &cancellingReader{part: strings.NewReader(sse[:strings.Index(sse, "event: response.completed")]), cancel: cancel}
+			},
+		}
+		e := nativeHostedEnv(t, prov, nil, searchHits...)
+		post(e, ctx)
+		if e.searx.count() != 1 || len(prov.requests()) != 2 {
+			t.Fatalf("%d searches, %d rounds; want round two's call never run", e.searx.count(), len(prov.requests()))
+		}
+		if rows := e.recorder.All(); len(rows) != 1 || rows[0].Status != "error" || rows[0].ErrorCode != errCodeClientDisconnected || rows[0].InputTokens != 4 {
+			t.Fatalf("usage rows %+v; want one client_disconnected row with round one's tokens", rows)
+		}
+	})
+}
+
+// TestNativeHostedReselectsFirstRound: round one sent to an instance the agent
+// refuses as gone is re-selected like any passthrough, the search set up
+// afresh for the instance it lands on, and every later round stays on that
+// instance; the client gets one stream and the one usage row is the served
+// instance's, with both rounds' tokens.
+func TestNativeHostedReselectsFirstRound(t *testing.T) {
+	agent := newInstanceAgentRouter(t)
+	srv := newInstanceRouterServer(t, agent, true)
+	publishChatInstances(srv, 2)
+	gone := routing.InstanceAddress(liveInstChatUp, 2)
+	agent.setRefusal(gone, http.StatusConflict, "runtime.instance_no_capacity")
+	var mu sync.Mutex
+	rounds := 0
+	script := scriptedUpstream(responsesUpstream,
+		upRound{text: "Searching.", calls: []inference.ToolCall{searchCall("c1", "go news")}, in: 4, out: 2},
+		upRound{text: "Done.", in: 5, out: 1})
+	agent.responsesStream = func(_ string, body []byte) string {
+		mu.Lock()
+		n := rounds
+		rounds++
+		mu.Unlock()
+		return script(n, body)
+	}
+	e := newHostedEnvOn(t, srv, nil, nil, searchHits...)
+	out := e.post(t, hostedSecret, `{"model":"chat-inst","stream":true,"tools":[{"type":"web_search"}],"input":"find x"}`).Body.String()
+	if served := agent.servedModels(); !slices.Equal(served, []string{gone, liveInstChatUp, liveInstChatUp}) {
+		t.Fatalf("addresses served = %v; want the gone instance once, then both rounds on instance 0", served)
+	}
+	events := responsesSSEEvents(t, out)
+	count := map[string]int{}
+	for _, ev := range events {
+		count[ev.Type]++
+	}
+	if count["response.created"] != 1 || count["response.completed"] != 1 || events[len(events)-1].Type != "response.completed" || strings.Contains(out, "runtime.") {
+		t.Fatalf("events %v; want one created and a final completed, never the agent's refusal", count)
+	}
+	if e.searx.count() != 1 {
+		t.Fatalf("searches %d; want 1", e.searx.count())
+	}
+	rows := srv.Usage.All()
+	if len(rows) != 1 || rows[0].Status != "success" || rows[0].RouteID != liveInstChatMap || rows[0].InputTokens != 9 {
+		t.Fatalf("usage rows %+v; want one success row for %s with both rounds' tokens", rows, liveInstChatMap)
 	}
 }

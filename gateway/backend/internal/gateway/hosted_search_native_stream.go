@@ -4,9 +4,11 @@
 package gateway
 
 import (
+	"cmp"
 	"encoding/json"
 	"op-ai-gateway/internal/inference"
 	"op-ai-gateway/internal/provider"
+	"slices"
 	"strings"
 )
 
@@ -48,8 +50,9 @@ type responsesNativeFlavor struct {
 	cur *nativeRound
 	// seq and next are the client's sequence number and output index.
 	seq, next int
-	// output is every client-visible completed item, in output_index order.
-	output []any
+	// output is every client-visible completed item with its client
+	// output_index (outputItems orders them).
+	output []outputEntry
 	respID string
 	// terminal is the latest round's held terminal event (response.completed
 	// or response.incomplete) and terminalEvent its event name.
@@ -63,12 +66,59 @@ type responsesNativeFlavor struct {
 	openID  string
 	idx     map[int]int
 	held    map[int]*heldCall
+	// callItems maps the item ids of the round's function calls to their
+	// upstream output index, and dropped marks those of the injected calls
+	// already dropped: an event that names its item only by item_id follows
+	// its call.
+	callItems map[string]int
+	dropped   map[string]bool
+}
+
+// outputEntry is a completed item of the client's response and its client
+// output_index.
+type outputEntry struct {
+	idx  int
+	item any
 }
 
 func (t *responsesNativeFlavor) beginRound(r *nativeRound) {
 	t.cur = r
 	t.idx = map[int]int{}
 	t.held = map[int]*heldCall{}
+	t.callItems = map[string]int{}
+	t.dropped = map[string]bool{}
+}
+
+func (t *responsesNativeFlavor) addOutput(idx int, item any) {
+	t.output = append(t.output, outputEntry{idx: idx, item: item})
+}
+
+// outputItems is the response's output: every completed item in output_index
+// order (an item completes after a later-started one when the upstream
+// interleaves them).
+func (t *responsesNativeFlavor) outputItems() []any {
+	entries := slices.Clone(t.output)
+	slices.SortStableFunc(entries, func(a, b outputEntry) int { return cmp.Compare(a.idx, b.idx) })
+	out := make([]any, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.item)
+	}
+	return out
+}
+
+// clientResponse gives the response object of a forwarded created,
+// in_progress or failed event the client's own tools back and round one's
+// response id (a later round's failure names its own upstream response).
+func (t *responsesNativeFlavor) clientResponse(m map[string]json.RawMessage) {
+	resp := rawMembers(m["response"])
+	if resp == nil {
+		return
+	}
+	t.run.hn.echoClientTools(resp)
+	if t.respID != "" {
+		resp["id"] = mustRaw(t.respID)
+	}
+	m["response"] = mustRaw(resp)
 }
 
 // forward writes an upstream event with the client's sequence number.
@@ -109,6 +159,7 @@ func (t *responsesNativeFlavor) frame(f sseFrame) error {
 			if typ == "response.created" {
 				t.respID = memberString(rawMembers(m["response"])["id"])
 			}
+			t.clientResponse(m)
 			t.forward(event, m)
 		}
 		return nil
@@ -122,11 +173,27 @@ func (t *responsesNativeFlavor) frame(f sseFrame) error {
 		return nil
 	case "response.failed", "error":
 		t.cur.failed = true
+		if typ == "response.failed" {
+			t.clientResponse(m)
+		}
 		t.forward(event, m)
 		return nil
 	}
 	oi, ok := memberInt(m["output_index"])
 	if !ok {
+		// An event that names its item only by item_id: a held call's is held
+		// with it, a dropped injected call's dropped.
+		if id := memberString(m["item_id"]); id != "" {
+			if coi, isCall := t.callItems[id]; isCall {
+				if c, held := t.held[coi]; held {
+					t.holdCall(coi, c, event, typ, m)
+					return nil
+				}
+				if t.dropped[id] {
+					return nil
+				}
+			}
+		}
 		t.forward(event, m)
 		return nil
 	}
@@ -149,7 +216,7 @@ func (t *responsesNativeFlavor) frame(f sseFrame) error {
 }
 
 // isResponsesCallStart reports whether the first event of an output index
-// opens a function_call item.
+// opens a function_call item (the one item type an injected call can be).
 func isResponsesCallStart(typ string, m map[string]json.RawMessage) bool {
 	if strings.HasPrefix(typ, "response.function_call_arguments.") {
 		return true
@@ -181,21 +248,35 @@ func (t *responsesNativeFlavor) forwardItemEvent(oi int, event, typ string, m ma
 		}
 	case eventResponseOutputItemDone:
 		item := m["item"]
-		switch memberString(rawMembers(item)["type"]) {
-		case "reasoning", "message":
+		switch itemType := memberString(rawMembers(item)["type"]); {
+		case itemType == "reasoning" || itemType == "message":
 			t.cur.said = append(t.cur.said, append(json.RawMessage{}, item...))
+		case strings.HasSuffix(itemType, "_call"):
+			// Any other tool call item (a custom_tool_call, a local_shell_call
+			// ...) is the client's to run: it ends the loop like a client
+			// function call.
+			t.cur.calls = append(t.cur.calls, t.clientItemCall(itemType, rawMembers(item)))
 		}
 		item = t.annotateItem(item)
 		m["item"] = item
-		t.output = append(t.output, item)
+		t.addOutput(idx, item)
 	}
 	t.forward(event, m)
 }
 
-// memberIntOr0 is an integer member, 0 when absent.
-func memberIntOr0(raw json.RawMessage) int {
-	n, _ := memberInt(raw)
-	return n
+// clientItemCall is a tool call item other than a function call as the loop's
+// client call: its call id and name (its type when it has none, or when the
+// name is one of the injected tools, which only a function call can call).
+func (t *responsesNativeFlavor) clientItemCall(itemType string, item map[string]json.RawMessage) inference.ToolCall {
+	id := memberString(item["call_id"])
+	if id == "" {
+		id = memberString(item["id"])
+	}
+	name := memberString(item["name"])
+	if name == "" || t.run.hn.h.injected[name] {
+		name = itemType
+	}
+	return inference.ToolCall{ID: id, Name: name, Arguments: memberString(item["input"])}
 }
 
 // annotations is the url_citation annotations of text for the request's hits
@@ -241,8 +322,14 @@ func (t *responsesNativeFlavor) annotateItem(item json.RawMessage) json.RawMessa
 // at the next output index.
 func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string, m map[string]json.RawMessage) {
 	c.frames = append(c.frames, heldFrame{event: event, m: m})
+	if id := memberString(m["item_id"]); id != "" {
+		t.callItems[id] = oi
+	}
 	readItem := func() {
 		item := rawMembers(m["item"])
+		if v := memberString(item["id"]); v != "" {
+			t.callItems[v] = oi
+		}
 		if v := memberString(item["call_id"]); v != "" {
 			c.id = v
 		}
@@ -274,6 +361,11 @@ func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string,
 	call := c.call()
 	t.cur.calls = append(t.cur.calls, call)
 	if t.run.hn.h.injected[call.Name] {
+		for id, o := range t.callItems {
+			if o == oi {
+				t.dropped[id] = true
+			}
+		}
 		return
 	}
 	idx := t.next
@@ -283,7 +375,7 @@ func (t *responsesNativeFlavor) holdCall(oi int, c *heldCall, event, typ string,
 		fr.m["output_index"] = mustRaw(idx)
 		t.forward(fr.event, fr.m)
 	}
-	t.output = append(t.output, m["item"])
+	t.addOutput(idx, m["item"])
 }
 
 func (t *responsesNativeFlavor) searchStarted(out hostedOutcome) {
@@ -300,7 +392,7 @@ func (t *responsesNativeFlavor) searchDone(out hostedOutcome) {
 	t.emit("response.web_search_call.completed", map[string]any{"output_index": t.openIdx, "item_id": t.openID})
 	done := webSearchCallItem(t.openID, "completed", out)
 	t.emit(eventResponseOutputItemDone, map[string]any{"output_index": t.openIdx, "item": done})
-	t.output = append(t.output, done)
+	t.addOutput(t.openIdx, done)
 }
 
 // answerText adds a whole message item with text (the limit answer of a round
@@ -317,7 +409,7 @@ func (t *responsesNativeFlavor) answerText(text string) {
 	t.emit("response.content_part.done", map[string]any{"item_id": id, "output_index": idx, "content_index": 0, "part": part})
 	item := map[string]any{"id": id, "type": "message", "status": "completed", "role": "assistant", "content": []any{part}}
 	t.emit(eventResponseOutputItemDone, map[string]any{"output_index": idx, "item": item})
-	t.output = append(t.output, item)
+	t.addOutput(idx, item)
 }
 
 // finish writes the one terminal event: the last round's, with every round's
@@ -328,17 +420,14 @@ func (t *responsesNativeFlavor) finish(provider.Response) error {
 	if resp == nil {
 		resp = map[string]json.RawMessage{"object": mustRaw("response"), "status": mustRaw("completed")}
 	}
-	output := t.output
-	if output == nil {
-		output = []any{}
-	}
-	resp["output"] = mustRaw(output)
+	resp["output"] = mustRaw(t.outputItems())
 	if t.usage != nil {
 		resp["usage"] = mustRaw(t.usage)
 	}
 	if t.respID != "" {
 		resp["id"] = mustRaw(t.respID)
 	}
+	t.run.hn.echoClientTools(resp)
 	if !t.run.live {
 		return t.run.writeBody(resp)
 	}
@@ -352,11 +441,7 @@ func (t *responsesNativeFlavor) finish(provider.Response) error {
 
 // fail ends the stream with response.failed.
 func (t *responsesNativeFlavor) fail(message string) {
-	output := t.output
-	if output == nil {
-		output = []any{}
-	}
-	t.emit("response.failed", map[string]any{"response": map[string]any{"id": t.respID, "object": "response", "status": "failed", "output": output, "error": map[string]any{"code": "provider.error", "message": message}}})
+	t.emit("response.failed", map[string]any{"response": map[string]any{"id": t.respID, "object": "response", "status": "failed", "output": t.outputItems(), "error": map[string]any{"code": "provider.error", "message": message}}})
 }
 
 // messagesNativeFlavor turns Messages rounds into one Messages stream (or one

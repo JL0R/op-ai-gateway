@@ -605,7 +605,9 @@ and the answer are byte-identical; a test pins both flavors).
   headers) applies to it, and only to it; later rounds stay on the resolved target. A 2xx answer is handed to the
   round loop (`hostedNativeRun`) in the copier's place. Should the body's tools not be rewritable, nothing is written
   and the request is relayed as without the search.
-- **Body edits.** Before round one, `rewriteHostedTools` replaces the hosted tool in the raw `tools` array with the
+- **Body edits.** Only a body of a token whose setting is set and that names `web_search` at all is examined. Before
+  round one, `prepareHostedBody` (one decode) checks the injected names against the client's tools and
+  `rewriteHostedTools` replaces the hosted tool in the raw `tools` array with the
   injected function tools (Responses `{"type":"function"}` tools `web_search` and `open_page`; Messages custom tools
   with an `input_schema`, `web_search` only); every other field keeps its value (the body is re-encoded like
   `rewriteModelField`'s edit, so key order may change). A `tool_choice` forcing the hosted or an injected tool is
@@ -626,15 +628,20 @@ and the answer are byte-identical; a test pins both flavors).
   the cap. The loop itself (cap, the one post-withdrawal round, the limit answer, cancellation, client-call mixing) is
   `hostedSearch.run`, driven by this round primitive.
 - **What the client sees.** Text and reasoning deltas are forwarded live. An injected `function_call` item /
-  `tool_use` block is held back (a client call is held only until it is complete, then forwarded). The round's
+  `tool_use` block is held back, together with any of its events that name it by `item_id` only (a client call is
+  held only until it is complete, then forwarded). Any other Responses tool call item (`custom_tool_call`, ...) is
+  the client's call and ends the loop like a client function call. A Responses upstream's echo of the request it was
+  sent carries the client's own `tools` and `tool_choice` again in every response object the client gets, never the
+  injected tools. The round's
   terminal event (`response.completed`, or `message_delta` + `message_stop`) is held until the loop decides; a later
-  round's `response.created` / `response.in_progress` / `message_start` is dropped. `output_index` (Responses) and the
+  round's `response.created` / `response.in_progress` / `message_start` is dropped, and an upstream `[DONE]` is sent
+  once, after the terminal event. `output_index` (Responses) and the
   content block index (Messages) are renumbered so they rise strictly across rounds and the search items, and
   Responses `sequence_number`s run consecutively. The search items are those of §11.3 and §12 (`web_search_call`
   items; `server_tool_use` + `web_search_tool_result` blocks); a message whose text cites a result URL gets its
   `url_citation` (`response.output_text.annotation.added`, the annotated text part and item). The client gets exactly
-  **one** created and **one** terminal event: the last round's, with every round's items as `output` and round one's
-  response id (Responses), or with the last round's `stop_reason` (`end_turn` when the loop ended on injected calls
+  **one** created and **one** terminal event: the last round's, with every round's items as `output` in
+  `output_index` order and round one's response id (Responses; a later round's `response.failed` carries it too), or with the last round's `stop_reason` (`end_turn` when the loop ended on injected calls
   only) and `usage.server_tool_use.web_search_requests` (Messages); its usage is the rounds' usage objects summed
   member by member. A buffered request gets that response object, or round one's message with every round's blocks,
   as one JSON body.
@@ -645,5 +652,8 @@ and the answer are byte-identical; a test pins both flavors).
   gets the whole first-byte budget. A buffered request's rounds run within the relay's total timeout. A later round
   the upstream refuses, or whose stream ends without its terminal event, ends a streaming answer with
   `response.failed` / an `error` event (an upstream failure event is relayed as it came) and a buffered one with the
-  gateway's error; the row is an error with the tokens of the rounds so far. A client that goes away cancels the
-  loop.
+  gateway's error; the row is an error with the tokens of the rounds so far. Its code is the round's, never a copy
+  error: an agent-managed target's terminal error frame keeps the agent's `runtime.*` code (in any round), a later
+  round's refusal is `upstream.<status>`, the total timeout `provider.timeout`, and an upstream failure event, a cut
+  stream or a failed send the gateway's code for it (`provider.unavailable` and the like); only a failed client write
+  is `provider.stream_copy_error`. A client that goes away cancels the loop (`provider.client_disconnected`).

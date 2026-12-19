@@ -1438,11 +1438,15 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	var copyErr error
 	var hosted *hostedNativeRun
 	var hostedUsage inference.Usage
+	// hostedCode is the error code of a hosted round that failed (a later round's
+	// refusal, an upstream failure event, a cut stream): not a copy error.
+	var hostedCode string
 	if hostedRun {
 		// Every round has its own usage scanner and filters (hostedNativeRun.readRound);
 		// the copier only writes the client's bytes.
 		hosted = newHostedNativeRun(ctx, s, r, rel, proxyClient, upstreamBody, id, copier, watchdog, idle, progress)
 		hostedUsage, copyErr = hosted.relay(resp, relayBody, upstreamSentAt)
+		hostedCode, copyErr = hosted.outcome(copyErr)
 	} else {
 		copyErr = copier.run(relayBody)
 	}
@@ -1455,9 +1459,12 @@ func (s *Server) proxyNative(w http.ResponseWriter, r *http.Request, rel nativeR
 	if hosted != nil {
 		failure = hosted.failure
 	}
-	if failure != nil && status == "success" {
+	switch {
+	case failure != nil && status == "success":
 		status, errorCode = "error", failure.code
 		slog.Warn("inference native passthrough agent stream failure", "path", r.URL.Path, "api_flavor", rel.pfReq.APIFlavor, "model", rel.pfReq.Model, "server", serverName, "code", failure.code, "message", failure.message)
+	case hostedCode != "" && status == "success":
+		status, errorCode = "error", hostedCode
 	}
 
 	usg := scanner.usage()
