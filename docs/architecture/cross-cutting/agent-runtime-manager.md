@@ -6611,8 +6611,10 @@ document (`503 workload_config.agent_features_pending`) while the declaration is
 [ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)).
 
 The **agent's** `workload_mcp` says its workload router moves `X-OP-MCP-Authorization` into
-`Authorization` for `mcp` containers and serves per-user instances at `/c/<id>/u/<key>/` (created on
-demand from `X-OP-Instance-Env`, reported in the sample's container `instances`). It is declared
+`Authorization` for `mcp` containers, serves per-user instances at `/c/<id>/u/<key>/` (created on
+demand from `X-OP-Instance-Env`, reported in the sample's container `instances`) and relays a `stdio`
+MCP container's stdin and stdout at `/c/<id>[/u/<key>]/stdio` (`Upgrade: op-mcp-stdio`,
+[ADR-170](../09-architecture-decisions.md#adr-170--the-agent-bridges-stdio-mcp-servers-as-a-raw-message-relay-one-relay-per-instance)). It is declared
 **unconditionally**, like `workload_docker`; the gateway refuses every container MCP server on an agent
 without it (`mcp.agent_unsupported`), because even a shared `jwt` server needs the header move
 ([ADR-169](../09-architecture-decisions.md#adr-169--container-mcp-servers-are-reached-through-the-router-with-a-moved-jwt-header-per-user-instances-are-keyed-by-credentials-version)).

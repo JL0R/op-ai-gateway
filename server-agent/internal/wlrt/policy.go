@@ -99,7 +99,8 @@ func ImagePermitted(image string, allowed []string, allowGateway bool) (bool, st
 // namespaces or bind mounts; always no-new-privileges, a memory limit with
 // swap equal to it, a PIDs limit (pidsLimit, default 512), NanoCPUs when
 // cpu_millis is set, and the port published on 127.0.0.1 on an ephemeral
-// host port.
+// host port; a stdio container instead gets an open stdin to attach to and
+// no port.
 func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) docker.CreateConfig {
 	if pidsLimit <= 0 {
 		pidsLimit = DefaultPidsLimit
@@ -124,6 +125,14 @@ func BuildCreateConfig(spec ContainerSpec, network string, pidsLimit int64) dock
 	}
 	if spec.CPUMillis != nil && *spec.CPUMillis > 0 {
 		cfg.HostConfig.NanoCPUs = int64(*spec.CPUMillis) * 1_000_000
+	}
+	if isStdio(spec) {
+		// A stdio MCP container is reached through Attach only: stdin kept
+		// open across attaches, no TTY (the streams stay multiplexed), and
+		// no published port even if the spec carries one.
+		cfg.OpenStdin, cfg.AttachStdin, cfg.AttachStdout = true, true, true
+		cfg.AttachStderr, cfg.StdinOnce, cfg.Tty = false, false, false
+		return cfg
 	}
 	if spec.Port != nil && *spec.Port > 0 {
 		key := fmt.Sprintf("%d/tcp", *spec.Port)

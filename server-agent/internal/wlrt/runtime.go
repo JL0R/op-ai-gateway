@@ -116,7 +116,9 @@ type dockerAPI interface {
 	Remove(ctx context.Context, id string) error
 	Inspect(ctx context.Context, id string) (docker.ContainerInfo, error)
 	ListLabelled(ctx context.Context, label string) ([]docker.ContainerSummary, error)
-	Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error)
+	Logs(ctx context.Context, id string, since time.Time, stdout bool) (io.ReadCloser, error)
+	Attach(ctx context.Context, id string) (*docker.AttachedStream, error)
+	Restart(ctx context.Context, id string, grace time.Duration) error
 	Stats(ctx context.Context, id string) (docker.Stats, error)
 	RemoveImage(ctx context.Context, ref string) error
 }
@@ -587,7 +589,9 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: b.unavailable}}
 		return
 	}
-	if c.spec.Port == nil || *c.spec.Port <= 0 {
+	stdio := isStdio(c.spec)
+	if !stdio && (c.spec.Port == nil || *c.spec.Port <= 0) {
+		// A stdio container serves no port: the router relays its stdio.
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}
@@ -595,7 +599,7 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
 		return
 	}
-	if c.state == StateRunning && c.hostPort > 0 && !c.busy {
+	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
 		w.reply <- ensureResult{addr: c.addr(), release: r.pin(c)}
 		return
 	}

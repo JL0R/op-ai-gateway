@@ -32,6 +32,9 @@ type ctr struct {
 	runningImage string
 	imageDigest  string
 	hostPort     int
+	// runningStdio: the Docker container was created as a stdio container
+	// (its stdout is the JSON-RPC stream, never log output).
+	runningStdio bool
 	// leftover: a container or network may remain from a failed cleanup;
 	// the next stop pipeline sweeps by label.
 	leftover bool
@@ -80,6 +83,13 @@ type ctr struct {
 	// parent and key mark a per-user instance (instances.go): parent is the
 	// definition's id, key the instance key. Both "" for a document container.
 	parent, key string
+
+	// The stdio relay (stdio_relay.go): the open relay, whether the current
+	// process has been attached before (the next relay restarts it), and
+	// relay restarts in flight (an exit seen meanwhile is the restart's).
+	relay           *stdioRelay
+	stdioUsed       bool
+	stdioRestarting int
 
 	pins     int
 	lastUsed time.Time
@@ -306,7 +316,7 @@ func (r *Runtime) beginStart(c *ctr) {
 	// refuses any network mode that is not op-wl-<id>.
 	network := docker.NetworkPrefix + c.id
 	cfg := BuildCreateConfig(spec, network, 0)
-	c.runningHash, c.runningImage = spec.SpecHash, spec.Image
+	c.runningHash, c.runningImage, c.runningStdio = spec.SpecHash, spec.Image, isStdio(spec)
 	d := r.o.Docker
 	id := c.id
 	progress := func(pulling bool) {
@@ -417,7 +427,7 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 		return
 	}
 	c.dockerID, c.hostPort, c.imageDigest, c.leftover = res.dockerID, res.info.HostPort, res.info.ImageDigest, false
-	c.attemptStarted = true
+	c.attemptStarted, c.stdioUsed = true, false
 	r.followLogs(c)
 	if c.removed || r.block(c) != nil || c.runningHash != c.spec.SpecHash {
 		r.reconcile(c)
@@ -429,8 +439,9 @@ func (r *Runtime) startDone(c *ctr, gen uint64, res startResult) {
 		r.exited(c, res.info, StateStartFailed)
 		return
 	}
-	if c.spec.Port == nil || *c.spec.Port <= 0 {
-		// Nothing to probe: running once Docker says so.
+	if c.runningStdio || c.spec.Port == nil || *c.spec.Port <= 0 {
+		// Nothing to probe (no port, or a stdio process): running once
+		// Docker says so.
 		r.markRunning(c)
 		return
 	}
@@ -497,6 +508,7 @@ func (r *Runtime) beginStop(c *ctr, why stopWhy) {
 	r.cancel(&c.healthT)
 	r.cancel(&c.stableT)
 	c.admitWait = false
+	r.shutRelay(c)
 	c.busy = true
 	c.gen++
 	gen := c.gen
@@ -540,6 +552,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 	}
 	image := c.runningImage
 	c.dockerID, c.runningHash, c.runningImage, c.hostPort = "", "", "", 0
+	c.runningStdio, c.stdioUsed = false, false
 	c.leftover = err != nil
 	why := c.stopWhy
 	c.stopWhy = stopWhy{}
@@ -611,17 +624,22 @@ func (r *Runtime) backoffFire(c *ctr) {
 // monitor inspects the containers that should be up and handles an exit.
 func (r *Runtime) monitor() {
 	for _, id := range r.sortedIDs() {
-		c := r.ctrs[id]
-		if c.dockerID == "" || c.busy || c.inspectBusy || (c.state != StateRunning && c.state != StateStarting) {
-			continue
-		}
-		c.inspectBusy = true
-		gen, d, dockerID := c.gen, r.o.Docker, c.dockerID
-		r.goDocker(func(ctx context.Context) func() {
-			info, err := d.Inspect(ctx, dockerID)
-			return func() { r.inspected(c, gen, info, err) }
-		})
+		r.inspect(r.ctrs[id])
 	}
+}
+
+// inspect looks at c's Docker container once, off the owner, when it should
+// be up and no other look or pipeline is in flight.
+func (r *Runtime) inspect(c *ctr) {
+	if c.dockerID == "" || c.busy || c.inspectBusy || (c.state != StateRunning && c.state != StateStarting) {
+		return
+	}
+	c.inspectBusy = true
+	gen, d, dockerID := c.gen, r.o.Docker, c.dockerID
+	r.goDocker(func(ctx context.Context) func() {
+		info, err := d.Inspect(ctx, dockerID)
+		return func() { r.inspected(c, gen, info, err) }
+	})
 }
 
 func (r *Runtime) inspected(c *ctr, gen uint64, info docker.ContainerInfo, err error) {
@@ -629,8 +647,8 @@ func (r *Runtime) inspected(c *ctr, gen uint64, info docker.ContainerInfo, err e
 		return
 	}
 	c.inspectBusy = false
-	if c.busy || (c.state != StateRunning && c.state != StateStarting) {
-		return
+	if c.busy || c.stdioRestarting > 0 || (c.state != StateRunning && c.state != StateStarting) {
+		return // (a relay restart briefly stops the process: not an exit)
 	}
 	if err != nil && docker.ReasonOf(err) != docker.ReasonNotFound {
 		return // Docker hiccup: look again next time

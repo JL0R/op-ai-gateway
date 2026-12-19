@@ -25,6 +25,8 @@ type ensurer interface {
 	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
 	WorkloadType(id string) string
 	PerUser(id string) bool
+	Transport(id string) string
+	OpenStdio(ctx context.Context, target string) (*stdioRelay, error)
 }
 
 // Request headers the router handles itself: the JWT the gateway sends for an
@@ -68,7 +70,8 @@ var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Hos
 // compare). The router never writes a status before the container answers: no
 // heartbeats, no synthetic 200, no deadline of its own (Ensure bounds the
 // start wait); the response streams unbuffered and Upgrade requests are
-// passed through. The token is never logged.
+// passed through. The token is never logged. A stdio MCP container serves
+// no HTTP: its only path is the stdio relay (stdio_relay.go).
 func NewRouter(rt *Runtime, token func() string) http.Handler {
 	return newRouter(rt, token, rt.upgraded.track)
 }
@@ -148,45 +151,27 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		writeCode(w, http.StatusUnauthorized, "router.unauthorized", "")
 		return
 	}
-	id, rest, ok := splitPath(req.URL.EscapedPath())
+	rq, ok := rt.resolve(w, req)
 	if !ok {
-		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
 		return
 	}
-	path, ok := unescapePath(rest)
-	if !ok {
-		writeCode(w, http.StatusBadRequest, "router.bad_path", "")
-		return
+	if rq.stdio {
+		// A stdio container serves no HTTP: only the relay request.
+		if code := stdioRefusal(req, rq.path); code != "" {
+			writeCode(w, http.StatusBadRequest, code, "")
+			return
+		}
 	}
-	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
-	// with escapes simply is not found.
-	mcp := rt.rt.WorkloadType(id) == WorkloadTypeMCP
-	target := id
 	var addr string
 	var release func()
 	var err error
-	badEnv := false
-	if key, instRest, isInst := splitInstance(rest); isInst && mcp && rt.rt.PerUser(id) {
-		if !ValidInstanceKey(key) {
-			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
-			return
-		}
-		// A malformed header matters only when it is needed: an existing
-		// instance ignores the header, so it is refused only if the runtime
-		// finds the instance missing.
-		env, envOK := parseInstanceEnv(req.Header.Get(HeaderInstanceEnv))
-		badEnv = !envOK
-		if path, ok = unescapePath(instRest); !ok {
-			writeCode(w, http.StatusBadRequest, "router.bad_path", "")
-			return
-		}
-		rest, target = instRest, InstanceID(id, key)
-		addr, release, err = rt.rt.EnsureInstance(req.Context(), id, key, env)
+	if rq.instance {
+		addr, release, err = rt.rt.EnsureInstance(req.Context(), rq.id, rq.key, rq.env)
 	} else {
-		addr, release, err = rt.rt.Ensure(req.Context(), id)
+		addr, release, err = rt.rt.Ensure(req.Context(), rq.id)
 	}
 	if err != nil {
-		if badEnv && errors.Is(err, ErrInstanceEnvRequired) {
+		if rq.badEnv && errors.Is(err, ErrInstanceEnvRequired) {
 			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
 			return
 		}
@@ -194,21 +179,80 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer release()
+	if rq.stdio {
+		rt.serveStdio(w, req, rq.target)
+		return
+	}
 	if isUpgrade(req) {
 		// Held for the whole upgraded connection: ServeHTTP returns only once
 		// the proxy has copied both ways to the end.
-		defer rt.rt.Open(target)()
+		defer rt.rt.Open(rq.target)()
 	}
+	rt.proxy(w, req, rq, addr)
+}
+
+// routed is what a request addresses: the container id, the runtime target
+// (the id, or the instance id for /u/<key>), the remaining path (escaped
+// and unescaped), and for an instance its key and the environment header.
+type routed struct {
+	id, target string
+	rest, path string
+	mcp, stdio bool
+	instance   bool
+	key        string
+	env        map[string]string
+	badEnv     bool
+}
+
+// resolve parses the request path into what it addresses; false when it
+// has answered the request itself (not found, bad path).
+func (rt *router) resolve(w http.ResponseWriter, req *http.Request) (routed, bool) {
+	id, rest, ok := splitPath(req.URL.EscapedPath())
+	if !ok {
+		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+		return routed{}, false
+	}
+	path, ok := unescapePath(rest)
+	if !ok {
+		writeCode(w, http.StatusBadRequest, "router.bad_path", "")
+		return routed{}, false
+	}
+	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
+	// with escapes simply is not found.
+	rq := routed{id: id, target: id, rest: rest, path: path}
+	rq.mcp = rt.rt.WorkloadType(id) == WorkloadTypeMCP
+	rq.stdio = rq.mcp && rt.rt.Transport(id) == TransportStdio
+	if key, instRest, isInst := splitInstance(rest); isInst && rq.mcp && rt.rt.PerUser(id) {
+		if !ValidInstanceKey(key) {
+			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+			return routed{}, false
+		}
+		// A malformed header matters only when it is needed: an existing
+		// instance ignores the header, so it is refused only if the runtime
+		// finds the instance missing.
+		env, envOK := parseInstanceEnv(req.Header.Get(HeaderInstanceEnv))
+		if rq.path, ok = unescapePath(instRest); !ok {
+			writeCode(w, http.StatusBadRequest, "router.bad_path", "")
+			return routed{}, false
+		}
+		rq.instance, rq.key, rq.env, rq.badEnv = true, key, env, !envOK
+		rq.rest, rq.target = instRest, InstanceID(id, key)
+	}
+	return rq, true
+}
+
+// proxy reverse-proxies the request to the container at addr.
+func (rt *router) proxy(w http.ResponseWriter, req *http.Request, rq routed, addr string) {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
-			pr.Out.URL.Path, pr.Out.URL.RawPath = path, rest
+			pr.Out.URL.Path, pr.Out.URL.RawPath = rq.path, rq.rest
 			// ReverseProxy rewrites ";" queries before Rewrite: restore the
 			// exact one.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Header.Del("Authorization")
-			if mcp {
+			if rq.mcp {
 				if v := pr.In.Header.Get(HeaderMCPAuthorization); v != "" {
 					pr.Out.Header.Set("Authorization", v)
 				}

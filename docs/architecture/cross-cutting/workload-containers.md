@@ -321,6 +321,11 @@ ever fills: `Image`, `Cmd` (the args), `Env` (env and secrets, secrets winning),
 - when a port is set, that port exposed and published **only on `127.0.0.1` with an ephemeral host
   port**.
 
+For a `stdio` MCP container ([§4.6](#46-stdio-mcp-containers-the-relay)) it also sets `OpenStdin`,
+`AttachStdin` and `AttachStdout`, with `StdinOnce` and `Tty` false (stdin stays open across attaches,
+and without a TTY every stream stays multiplexed), and it publishes **no port**, even when the spec
+carries one.
+
 It **never** sets `Privileged`, `CapAdd`, `Devices`, `DeviceRequests`, host network, PID, IPC or UTS
 namespaces, a `SecurityOpt` relaxation or any bind mount; the struct has no field for them. The client
 refuses a create without a memory and a PIDs limit (`limits_unsupported`) and any network mode that is
@@ -430,7 +435,9 @@ document). It routes
   reason?}`: `404 container.not_found`, `503 container.unavailable` with `start_timeout`,
   `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `agent_offline` or
   `upstream_unreachable`, `400 router.bad_path`, and for per-user instances `409 instance_env_required`,
-  `503 container.unavailable` with `instance_limit` or `instance_stopping`, `400 router.bad_instance_env`. It drops **every `X-OP-*` header** of a container
+  `503 container.unavailable` with `instance_limit` or `instance_stopping`, `400 router.bad_instance_env`,
+  and for a `stdio` MCP container `400 router.upgrade_required` and `400 router.stdio_only`
+  ([§4.6](#46-stdio-mcp-containers-the-relay)). It drops **every `X-OP-*` header** of a container
   response, so a container cannot forge the marker.
 - `ReadHeaderTimeout` 10 s, `IdleTimeout` 60 s between kept-alive requests, 64 KiB of headers, no
   read or write timeout.
@@ -560,6 +567,48 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
 - **Status.** The sample's container entry gains `instances`, `[{key, state, last_used}]` in key
   order, for a `per_user` container; a last-used time alone does not ring an immediate sample.
 
+### 4.6 Stdio MCP containers: the relay
+
+An `mcp` container with `transport` **`stdio`** speaks MCP over its process's stdin and stdout and
+serves no port ([MCP Gateway §16](mcp-gateway.md),
+[ADR-170](../09-architecture-decisions.md#adr-170--the-agent-bridges-stdio-mcp-servers-as-a-raw-message-relay-one-relay-per-instance)).
+The agent bridges it as a **raw message relay, not an MCP server**: it uses no MCP library and
+parses nothing.
+
+- **Opening.** The gateway sends `GET /c/<id>/stdio` (or `/c/<id>/u/<key>/stdio` for a per-user
+  instance, created as in [§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances)) with
+  `Connection: Upgrade` and `Upgrade: op-mcp-stdio`. The router ensures the container (it starts
+  without a port and is `running` as soon as Docker runs it: there is nothing to probe), attaches to
+  it and answers **`101 Switching Protocols`**; from then on the connection carries bytes both ways,
+  newline-delimited JSON-RPC by the endpoints' convention: what the gateway writes goes to stdin,
+  what stdout produces comes back. A failed attach is still an ordinary answer (`503
+  container.unavailable` / `upstream_unreachable`).
+- **Refusals.** The relay path without that upgrade (another method, another or a missing
+  `Upgrade` token, no `upgrade` in `Connection`) is `400 router.upgrade_required`; any other path of
+  a stdio container is `400 router.stdio_only`. Both are answered before the container is started.
+  For every other container `/stdio` is an ordinary path.
+- **Docker.** The agent attaches with a hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=0`
+  and demultiplexes the stdout frames. Closing an attach leaves the process's stdin open
+  (`StdinOnce` false), so a later attach reaches the same process.
+- **One relay per instance.** A new relay to the same container or instance closes the previous
+  relay's connection and, when the process has been attached before (by an earlier relay, or
+  because it was adopted after an agent restart), **restarts the container** (`POST
+  /containers/{id}/restart`, 2 s grace) before it attaches, so a fresh `initialize` always meets a
+  fresh process. The first relay to a freshly started container attaches without a restart. A relay
+  restart is not a crash: it does not count as a restart in the status, and the exit monitor ignores
+  the process's brief stop.
+- **Lifetime.** A relay pins its container against the idle stop for its whole life, like any
+  upgraded connection, and is closed when the router stops, the router token rotates or the
+  container is stopped (force stop, spec change, removal). When the process's stdout ends on its
+  own, the agent inspects the container at once: a process that **exited ends its instance** (a
+  per-user instance disappears, and the next request brings the environment again and gets a new
+  process; a shared stdio container takes the crash path, so the next request starts it after the
+  backoff).
+- **Logs.** The log follower of a stdio container asks Docker for **stderr only** (`stdout=0`) and
+  drops any stdout frame that arrives anyway: stdout is the JSON-RPC stream, with tool arguments,
+  results and a per-user instance's credentials, and never reaches the log hub. Stderr is logged and
+  masked as for any container ([§6](#6-logs)).
+
 ## 5. The container URL
 
 ### 5.1 Authentication and the grant
@@ -683,7 +732,8 @@ stream (`workload_log_config` `{"container_ids": […], "epochs": {id: n}}`, alw
 the last viewer leaving stops it, and at most 64 containers of one server can be watched at once
 (`503 container.logs_too_many`).
 
-The agent follows each running container's log and keeps a byte-bounded ring of 256 KiB per container
+The agent follows each running container's log (stderr only for a `stdio` MCP container, whose stdout
+is the relayed JSON-RPC stream, [§4.6](#46-stdio-mcp-containers-the-relay)) and keeps a byte-bounded ring of 256 KiB per container
 (whether or not anyone watches) and a 64 KiB live queue per watched container, and sends
 `workload_log` frames `{container_id, scrollback, more, entries: [{at, stream, text, event?,
 exit_code?}]}`. `stream` is `stdout`, `stderr` or `event`; events are the closed set `started`,

@@ -594,8 +594,8 @@ const maxLastLine = 4 << 10
 // but delivered after it is missed, and a line straddling it may repeat. The
 // last complete line of each stream is remembered and dropped from the start
 // of the replay when it repeats exactly, which covers the common case.
-func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time, sm *streamMask) {
-	f := &logFollowState{h: h, d: d, id: id, dockerID: dockerID, now: now, sm: sm}
+func (h *logHub) follow(ctx context.Context, d dockerAPI, id, dockerID string, now func() time.Time, sm *streamMask, stdout bool) {
+	f := &logFollowState{h: h, d: d, id: id, dockerID: dockerID, now: now, sm: sm, stdout: stdout}
 	backoff := logBackoffFloor
 	for ctx.Err() == nil {
 		got, err := f.attach(ctx)
@@ -625,6 +625,10 @@ type logFollowState struct {
 	dockerID string
 	now      func() time.Time
 	sm       *streamMask
+	// stdout: the container's stdout is log output. It is false for a stdio
+	// container, whose stdout is the JSON-RPC stream (tool arguments,
+	// results, per-user credentials): it is neither requested nor recorded.
+	stdout bool
 
 	since  time.Time
 	last   [2][]byte // last complete line per stream
@@ -635,7 +639,7 @@ type logFollowState struct {
 // stream ends, breaks or ctx ends, then releases what the masker holds back.
 // got reports whether any output arrived; err is the open or read error.
 func (f *logFollowState) attach(ctx context.Context) (got bool, err error) {
-	rc, err := f.d.Logs(ctx, f.dockerID, f.since)
+	rc, err := f.d.Logs(ctx, f.dockerID, f.since, f.stdout)
 	if err != nil {
 		return false, err
 	}
@@ -658,6 +662,9 @@ func (f *logFollowState) attach(ctx context.Context) (got bool, err error) {
 // the start of a re-attach is dropped, and the chunk's last complete line is
 // remembered. It reports whether anything was left to write.
 func (f *logFollowState) chunk(stream string, b []byte) bool {
+	if stream == streamStdout && !f.stdout {
+		return false // requested without stdout: a daemon sending it anyway is ignored
+	}
 	i := streamIdx(stream)
 	if f.dedupe[i] {
 		f.dedupe[i] = false
@@ -699,7 +706,7 @@ func (r *Runtime) followLogs(c *ctr) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	f := &logFollower{cancel: cancel, done: make(chan struct{})}
 	c.follower = f
-	id, dockerID, d, now := c.id, c.dockerID, r.o.Docker, r.o.Now
+	id, dockerID, d, now, stdout := c.id, c.dockerID, r.o.Docker, r.o.Now, !c.runningStdio
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -714,7 +721,7 @@ func (r *Runtime) followLogs(c *ctr) {
 			}
 		}
 		r.logs.event(id, eventStarted, nil)
-		r.logs.follow(ctx, d, id, dockerID, now, sm)
+		r.logs.follow(ctx, d, id, dockerID, now, sm, stdout)
 	}()
 }
 

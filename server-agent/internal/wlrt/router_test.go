@@ -39,6 +39,14 @@ type fakeEnsurer struct {
 	instMu   sync.Mutex
 	instKeys []string
 	instEnvs []map[string]string // one per EnsureInstance call (nil = no header)
+
+	transport string // Transport answer
+}
+
+func (f *fakeEnsurer) Transport(string) string { return f.transport }
+
+func (f *fakeEnsurer) OpenStdio(context.Context, string) (*stdioRelay, error) {
+	return nil, ErrUnavailable{Reason: ReasonUpstreamUnreachable}
 }
 
 func (f *fakeEnsurer) Ensure(_ context.Context, id string) (string, func(), error) {

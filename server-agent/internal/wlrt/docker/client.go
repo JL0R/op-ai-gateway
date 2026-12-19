@@ -112,12 +112,21 @@ func New(socket string, dial func(ctx context.Context, network, addr string) (ne
 }
 
 // CreateConfig is the Engine create body subset the policy builder fills.
+// The stdin and attach fields are set only for a stdio container (its
+// process is reached through Attach); Tty stays false so that every stream
+// is multiplexed and Demux applies.
 type CreateConfig struct {
 	Image        string              `json:"Image"`
 	Cmd          []string            `json:"Cmd,omitempty"`
 	Env          []string            `json:"Env,omitempty"`
 	Labels       map[string]string   `json:"Labels,omitempty"`
 	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	OpenStdin    bool                `json:"OpenStdin,omitempty"`
+	AttachStdin  bool                `json:"AttachStdin,omitempty"`
+	AttachStdout bool                `json:"AttachStdout,omitempty"`
+	AttachStderr bool                `json:"AttachStderr,omitempty"`
+	StdinOnce    bool                `json:"StdinOnce,omitempty"`
+	Tty          bool                `json:"Tty,omitempty"`
 	HostConfig   HostConfig          `json:"HostConfig"`
 }
 
@@ -605,6 +614,13 @@ func (c *Client) Stop(ctx context.Context, id string, grace time.Duration) error
 	return c.call(ctx, grace+stopSlack, http.MethodPost, containerPath(id, "/stop"), q, false, http.StatusNoContent, http.StatusNotModified)
 }
 
+// Restart restarts a container, waiting up to grace for its process to stop
+// before the daemon kills it.
+func (c *Client) Restart(ctx context.Context, id string, grace time.Duration) error {
+	q := url.Values{"t": {strconv.Itoa(int(grace.Seconds()))}}
+	return c.call(ctx, grace+stopSlack, http.MethodPost, containerPath(id, "/restart"), q, false, http.StatusNoContent)
+}
+
 // Remove force-removes a container with its anonymous volumes.
 func (c *Client) Remove(ctx context.Context, id string) error {
 	q := url.Values{"force": {"true"}, "v": {"true"}}
@@ -688,11 +704,15 @@ func (c *Client) ListLabelled(ctx context.Context, label string) ([]ContainerSum
 	return out, nil
 }
 
-// Logs follows the container's stdout and stderr from since. The stream is
-// multiplexed (no TTY is allocated): read it with Demux. There is no
-// deadline; cancel ctx or close the reader to stop.
-func (c *Client) Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error) {
-	q := url.Values{"stdout": {"1"}, "stderr": {"1"}, "follow": {"1"}}
+// Logs follows the container's stderr, and its stdout when stdout is set,
+// from since. The stream is multiplexed (no TTY is allocated): read it with
+// Demux. There is no deadline; cancel ctx or close the reader to stop.
+func (c *Client) Logs(ctx context.Context, id string, since time.Time, stdout bool) (io.ReadCloser, error) {
+	out := "0"
+	if stdout {
+		out = "1"
+	}
+	q := url.Values{"stdout": {out}, "stderr": {"1"}, "follow": {"1"}}
 	if !since.IsZero() {
 		q.Set("since", fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond()))
 	}
@@ -705,6 +725,73 @@ func (c *Client) Logs(ctx context.Context, id string, since time.Time) (io.ReadC
 		return nil, statusErr(resp, false)
 	}
 	return resp.Body, nil
+}
+
+// AttachedStream is an attached container's stdin and its demultiplexed
+// stdout. Close ends both (idempotent); Stdout then reads an error, and it
+// reads io.EOF once the container side ends the stream (the process exited).
+type AttachedStream struct {
+	Stdin  io.WriteCloser
+	Stdout io.Reader
+	Close  func() error
+}
+
+// stdinWriter writes to the hijacked connection; closing it closes the
+// whole stream (the attach connection has no separate stdin half).
+type stdinWriter struct {
+	io.Writer
+	close func() error
+}
+
+func (w stdinWriter) Close() error { return w.close() }
+
+// Attach attaches to a running container's stdin and stdout (never stderr,
+// which only the log follower reads): a hijacked POST
+// /containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=0 upgraded to a
+// raw stream. Only the handshake is bounded (apiTimeout or ctx); the stream
+// itself lives until Close or until the daemon ends it. Closing it does not
+// close the container's stdin (the container is created with StdinOnce
+// false), so a later Attach reaches the same process.
+func (c *Client) Attach(ctx context.Context, id string) (*AttachedStream, error) {
+	hctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	q := url.Values{"stream": {"1"}, "stdin": {"1"}, "stdout": {"1"}, "stderr": {"0"}}
+	hdr := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"tcp"}}
+	resp, err := c.do(hctx, http.MethodPost, containerPath(id, "/attach"), q, hdr, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		defer func() { _ = resp.Body.Close() }()
+		return nil, statusErr(resp, false)
+	}
+	rwc, isRW := resp.Body.(io.ReadWriteCloser)
+	if !isRW {
+		_ = resp.Body.Close()
+		return nil, fail(ReasonDaemonError)
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		err := Demux(rwc, func(stream string, b []byte) {
+			if stream != "stdout" {
+				return
+			}
+			if _, werr := pw.Write(b); werr != nil {
+				_ = rwc.Close() // the reader is gone: end the attach
+			}
+		})
+		_ = pw.CloseWithError(err) // nil: io.EOF for the reader
+	}()
+	var once sync.Once
+	closeFn := func() error {
+		var err error
+		once.Do(func() {
+			err = rwc.Close()
+			_ = pr.Close()
+		})
+		return err
+	}
+	return &AttachedStream{Stdin: stdinWriter{Writer: rwc, close: closeFn}, Stdout: pr, Close: closeFn}, nil
 }
 
 // Demux splits a multiplexed Docker log stream into stdout/stderr chunks. It

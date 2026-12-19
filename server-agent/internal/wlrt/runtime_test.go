@@ -119,6 +119,8 @@ type fakeDocker struct {
 	stats       docker.Stats
 	logQueue    []io.ReadCloser // handed out first, one per Logs call
 	logCalls    int
+	logStdout   []bool        // the stdout flag of every Logs call
+	attached    []*fakeAttach // every Attach (stdio_relay_test.go)
 	statsCalls  []string
 	createErr   error
 	listErr     error
@@ -331,10 +333,11 @@ func (f *fakeDocker) ListLabelled(ctx context.Context, label string) ([]docker.C
 	return out, nil
 }
 
-func (f *fakeDocker) Logs(context.Context, string, time.Time) (io.ReadCloser, error) {
+func (f *fakeDocker) Logs(_ context.Context, _ string, _ time.Time, stdout bool) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.logCalls++
+	f.logStdout = append(f.logStdout, stdout)
 	if len(f.logQueue) > 0 {
 		rc := f.logQueue[0]
 		f.logQueue = f.logQueue[1:]
@@ -359,6 +362,12 @@ func (f *fakeDocker) logAttaches() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.logCalls
+}
+
+func (f *fakeDocker) logFlags() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]bool(nil), f.logStdout...)
 }
 
 func (f *fakeDocker) statsFor() []string {

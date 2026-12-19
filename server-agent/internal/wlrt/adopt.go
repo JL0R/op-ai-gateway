@@ -122,6 +122,12 @@ func (r *Runtime) adoptDone(res adoptResult) {
 		if c.runningHash == c.spec.SpecHash && !c.removed {
 			c.runningImage = c.spec.Image
 		}
+		// The spec it was created from is known only when the hashes match;
+		// otherwise its stdout is treated as a stdio stream (never logged)
+		// until it is replaced. Its process may have met an initialize
+		// already, so the first relay restarts it.
+		c.runningStdio = c.runningHash != c.spec.SpecHash || c.removed || isStdio(c.spec)
+		c.stdioUsed = true
 		r.followLogs(c)
 		r.markRunning(c)
 	}

@@ -123,7 +123,7 @@ func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waite
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: b.unavailable}}
 		return
 	}
-	if p.spec.Port == nil || *p.spec.Port <= 0 {
+	if !isStdio(p.spec) && (p.spec.Port == nil || *p.spec.Port <= 0) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
 		return
 	}

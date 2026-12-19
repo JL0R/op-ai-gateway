@@ -75,7 +75,8 @@ const sinceWorkloadServers = "0.35.0"
 const sinceWorkloadDocker = "0.36.0"
 
 // sinceWorkloadMCP is the release that shipped the router's MCP support (the
-// moved JWT header and per-user instances): the branch's single MINOR bump.
+// moved JWT header, per-user instances and the stdio relay): the branch's
+// single MINOR bump.
 const sinceWorkloadMCP = "0.37.0"
 
 // Features is the append-only registry of every named capability this agent
@@ -688,8 +689,9 @@ var Features = []Feature{
 	{Name: FeatureWorkloadDocker, Since: sinceWorkloadDocker},
 	// workload_mcp: the agent's workload router moves X-OP-MCP-Authorization
 	// into Authorization for MCP containers and serves per-user instances at
-	// /c/<id>/u/<key>/ (created on demand from X-OP-Instance-Env). Declared
-	// unconditionally, like workload_docker.
+	// /c/<id>/u/<key>/ (created on demand from X-OP-Instance-Env), and relays
+	// a stdio MCP container's stdin/stdout at /c/<id>[/u/<key>]/stdio
+	// (Upgrade: op-mcp-stdio). Declared unconditionally, like workload_docker.
 	//
 	// Since is 0.37.0 (the MCP containers bump).
 	{Name: FeatureWorkloadMCP, Since: sinceWorkloadMCP},
