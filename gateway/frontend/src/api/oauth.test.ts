@@ -13,15 +13,18 @@ function jsonResponse(body: unknown, status = 200) {
 
 describe('oauthApi', () => {
   it('reads the consent request and posts the decision with the CSRF header', async () => {
-    const fetcher = vi
-      .fn()
-      .mockImplementation(async (_path: string, init?: RequestInit) =>
-        init?.method === 'POST'
-          ? jsonResponse({ redirect_url: 'https://client.example/cb?code=c' })
-          : jsonResponse({ request_id: 'r/1', parent_tokens: [] }),
-      );
+    const fetcher = vi.fn().mockImplementation(async (_path: string, init?: RequestInit) =>
+      init?.method === 'POST'
+        ? jsonResponse({ redirect_url: 'https://client.example/cb?code=c' })
+        : jsonResponse({
+            request_id: 'r/1',
+            parent_tokens: [{ id: 't1', name: 'T', mcp_access: 'all', covers_resource: false }],
+          }),
+    );
     const api = createPortalApi(fetcher);
-    await api.oauthConsentRequest('r/1');
+    const req = await api.oauthConsentRequest('r/1');
+    const covers: boolean = req.parent_tokens[0].covers_resource;
+    expect(covers).toBe(false);
     expect(fetcher.mock.calls[0][0]).toBe('/api/portal/oauth/requests/r%2F1');
     const res = await api.decideOAuthConsent('r/1', { allow: true, parent_token_id: 'tok1' });
     expect(res).toEqual({ redirect_url: 'https://client.example/cb?code=c' });

@@ -50,7 +50,11 @@ export function OAuthConsent({
   const [decidedGone, setDecidedGone] = useState(false);
 
   const data = request.data;
-  const candidates = data?.parent_tokens ?? [];
+  // The tokens that can use the requested server come first (a stable sort keeps the backend's
+  // order within each half).
+  const candidates = [...(data?.parent_tokens ?? [])].sort(
+    (a, b) => Number(b.covers_resource) - Number(a.covers_resource),
+  );
   // A single candidate is preselected; with several the user chooses. A choice the (re)fetched
   // request no longer offers does not count.
   const chosenOffered = candidates.some((c) => c.id === chosen) ? chosen : '';
@@ -69,6 +73,8 @@ export function OAuthConsent({
     } catch (err) {
       if (err instanceof PortalApiError && err.code === 'oauth.request_not_found') {
         setDecidedGone(true);
+      } else if (err instanceof PortalApiError && err.code === 'mcp.module_disabled') {
+        setError(t.oauthConsentModuleDisabled);
       } else {
         setError(formatPortalError(err, t));
       }
@@ -77,6 +83,10 @@ export function OAuthConsent({
   }
 
   const gone = request.error instanceof PortalApiError && request.error.status === 404;
+  // The consent routes answer 409 mcp.module_disabled while MCP is off; the shared label speaks
+  // to an administrator, this page to the user connecting an application.
+  const moduleOff =
+    request.error instanceof PortalApiError && request.error.code === 'mcp.module_disabled';
   let body;
   if (redirecting) {
     // A private-use redirect (vscode://…) leaves this page open: say that it can be closed.
@@ -99,7 +109,9 @@ export function OAuthConsent({
   } else if (request.status === 'error') {
     body = (
       <Alert severity="error" role="alert">
-        {gone ? t.oauthConsentRequestGone : formatPortalError(request.error, t)}
+        {gone && t.oauthConsentRequestGone}
+        {moduleOff && t.oauthConsentModuleDisabled}
+        {!gone && !moduleOff && formatPortalError(request.error, t)}
       </Alert>
     );
   } else if (!data) {
@@ -110,6 +122,13 @@ export function OAuthConsent({
     );
   } else {
     const resourceLabel = data.server_name || t.oauthConsentResourceAggregate;
+    const parent = candidates.find((c) => c.id === parentId);
+    let coverageHint = '';
+    if (parent && !parent.covers_resource) {
+      coverageHint = data.server_slug
+        ? t.oauthConsentNotCovering(data.server_name || data.server_slug)
+        : t.oauthConsentNoServers;
+    }
     body = (
       <Box sx={{ display: 'grid', gap: 2 }}>
         <Typography variant="body1">{t.oauthConsentIntro(data.client_name)}</Typography>
@@ -169,13 +188,17 @@ export function OAuthConsent({
             <option value="" disabled>
               —
             </option>
-            {candidates.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.project_name ? `${c.name} (${c.project_name})` : c.name}
-              </option>
-            ))}
+            {candidates.map((c) => {
+              const name = c.project_name ? `${c.name} (${c.project_name})` : c.name;
+              return (
+                <option key={c.id} value={c.id}>
+                  {c.covers_resource ? name : `${name} · ${t.oauthConsentNotCoveringMark}`}
+                </option>
+              );
+            })}
           </SelectField>
         )}
+        {coverageHint && <Alert severity="warning">{coverageHint}</Alert>}
         {error && (
           <Alert severity="error" role="alert">
             {error}

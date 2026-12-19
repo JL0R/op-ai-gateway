@@ -11,6 +11,11 @@ export type OAuthParentToken = {
   mcp_access: string;
   project_name?: string;
   expires_at?: string;
+  // Whether the token's effective MCP set holds the requested server (any server
+  // for the aggregate /mcp). A candidate that does not is still valid (its
+  // selection can change later, and the parent is read live), but the
+  // connection would answer 404 until it does.
+  covers_resource: boolean;
 };
 
 // What the consent page shows (GET /api/portal/oauth/requests/{id}): the
