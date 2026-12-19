@@ -1000,6 +1000,8 @@ const de = {
   workloadContainerResourceGroupsHelp:
     'Wer in einer verknüpften Ressourcengruppe berechtigt ist, darf den Container aufrufen.',
   workloadContainerResourceGroupsSave: 'Ressourcengruppen speichern',
+  workloadContainerResourceGroupsMcpNote:
+    'Eine Container-Definition vom Typ „MCP“ ist nur über ihren MCP-Server erreichbar; wer sie aufrufen darf, regeln die Ressourcengruppen des MCP-Servers.',
   workloadContainerLogsTitle: 'Container-Logs',
   workloadContainerLogsEmpty: 'Noch keine Logzeilen.',
   workloadContainerLogsStreaming: 'Live',
@@ -7192,6 +7194,8 @@ const en: PortalMessages = {
   workloadContainerResourceGroupsHelp:
     'Whoever is provisioned in a linked resource group may call the container.',
   workloadContainerResourceGroupsSave: 'Save resource groups',
+  workloadContainerResourceGroupsMcpNote:
+    'A container definition of type "MCP" is reached only through its MCP server; the resource groups of the MCP server decide who may call it.',
   workloadContainerLogsTitle: 'Container logs',
   workloadContainerLogsEmpty: 'No log lines yet.',
   workloadContainerLogsStreaming: 'Live',

@@ -211,6 +211,7 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
           listWorkloadContainers: vi.fn(async () => [
             { id: 'c1', name: 'Web', slug: 'web' },
             { id: 'c2', name: 'Api', slug: 'api' },
+            { id: 'c3', name: 'Files', slug: 'files', workload_type: 'mcp' },
           ]) as unknown as PortalApi['listWorkloadContainers'],
         },
       });
@@ -221,10 +222,12 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // A linked container the viewer cannot list stays, by id.
       expect(within(panel).getByText('c9')).toBeInTheDocument();
 
-      // Link another visible container.
+      // Link another visible container; an MCP-type container is not offered (it cannot be
+      // linked: the MCP endpoint is its only way in).
       fireEvent.mouseDown(
         within(panel).getByRole('combobox', { name: t.resourceGroupContainersLabel }),
       );
+      expect(screen.queryByRole('option', { name: 'Files (files)' })).not.toBeInTheDocument();
       fireEvent.click(await screen.findByRole('option', { name: 'Api (api)' }));
       fireEvent.click(within(panel).getByRole('button', { name: t.resourceGroupContainersSave }));
       await waitFor(() =>
