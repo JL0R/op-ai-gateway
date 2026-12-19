@@ -1,7 +1,16 @@
-# MCP Gateway, Step 1: Gateway Core, Token Access and Two Built-in Servers
+# MCP Gateway: Core, Built-in Servers, Container Servers, Portal Chat Tools and OAuth
 
 Issue #507 (MCP gateway), part of epic #504 (workload servers). Branch
-`feat/workload-mcp-gateway`. This document designs **step 1 of four** (see §12).
+`feat/workload-mcp-gateway`. This document designs **all steps of the MCP gateway, delivered in
+one pull request** (operator decision):
+
+- step 1, core and built-ins (§1–§11);
+- step 1b, hosted web search for local models (§15);
+- step 2, MCP servers in containers (§16);
+- step 3, portal chat tool calling (§17);
+- step 4, OAuth browser login (§18).
+
+The steps remain the order of construction inside the branch.
 
 Marking: decisions the operator made in the design conversation are stated plainly.
 Calls the designer made are marked **(designer's call)** and can be corrected.
@@ -45,13 +54,10 @@ build on it without changing it.
   billed like any image request of the caller.
 - Every tool call recorded: who, which token, which server and tool, duration, outcome.
 
-**Non-goals (later steps or later issues)**
-- MCP servers in containers, the stdio adapter, per-user instances, the per-server JWT and JWKS
-  (step 2).
-- Tool calling in the portal chat (step 3).
-- OAuth 2.1 browser login, protected-resource metadata, client registration (step 4).
-- Aggregating `resources/*` and `prompts/*`. The built-ins offer only tools; aggregating
-  resources and prompts comes with step 2, where third-party servers bring them.
+**Non-goals (later issues)**
+- MCP servers defined by users themselves (only operators define container MCP servers; user-owned
+  servers belong with #508's question of users' own software).
+- OAuth for the model APIs (`/v1/*`): the OAuth login of §18 is for the MCP endpoint only.
 - An own search index (for example of allowlisted intranet domains), and web search through a
   vendor account's built-in search tool. Both are possible later providers.
 - Publishing the server list in MCP Registry or Server Card format. No harness consumes these
@@ -144,6 +150,9 @@ API tokens (user and service) get an **MCP access** setting:
   With the switch off, `/mcp*` answers `404` and the portal hides MCP.
 - `/mcp/<slug>` with an unknown, disabled or ungranted slug answers `404` (the same answer for
   all three, as with container slugs).
+- nginx gets a `/mcp` location (and for §18 the `/.well-known/oauth-*` and `/oauth/` locations):
+  `deploy` `locations.conf`, the k8s configmap and the nginx test. It must blank the new internal
+  MCP marker header from outside requests, as it does for the other `X-OP-*` internal headers.
 - The routes are on the public listener. The main listener's 30 s write deadline is lifted for
   them, since SSE responses and `subscriptions/listen` streams last long; an idle timeout applies
   instead. Each long-lived stream re-checks the token and grant every 60 s (as container URLs do)
@@ -388,8 +397,10 @@ The tool call becomes an ordinary gateway image request **as the calling token's
   presented to the same gateway, never to a third party.
 - This works for user and service tokens alike. The chat's trusted loopback pair
   (`X-OP-Internal-User`) names only users, and widening it would touch the auth boundary.
-- Only stateless helpers of `chat_runs_images.go` are reused (`imagePartsFrom`,
-  `imageMediaType`, `upstreamErrorCode`). `generateImageTurn` is bound to chat runs. RBAC on the model, routing, provisioning, usage
+- The stateless helpers of `chat_runs_images.go` (`imagePartsFrom`, `imageMediaType`,
+  `upstreamErrorCode`) are unexported in package `gateway`. They move to a small shared package
+  (for example `internal/imagewire`) that both `gateway` and `mcpgw` import.
+  `generateImageTurn` stays bound to chat runs. RBAC on the model, routing, provisioning, usage
 (`billing_unit = image`), budgets, limits and energy apply unchanged. The usage row is
 marked through the existing session attribution: `session_source = "mcp"` and session id
 `mcp:<slug>`. The loopback request carries an internal marker the gateway accepts only from
@@ -416,7 +427,9 @@ models the caller may not use.
 ### 6.4 `edit_image`
 
 - **Arguments:** `prompt`; `image`; `mask` (optional, same forms as `image`); `model`; `size`;
-  `output_format`. `image` is one of:
+  `output_format` (`png` or `jpeg` only; the edit endpoint offers no `webp`). The loopback request
+  to `/v1/images/edits` is built as **multipart**, the only form that endpoint accepts. `image` is
+  one of:
   - an **image id** from an earlier `generate_image`/`edit_image` result (`img_…`);
   - a `data:` URL (png, jpeg or webp);
   - an `https` URL, fetched under the public-address rule (§5.4), with a size cap equal to the
@@ -540,12 +553,12 @@ verification.
 - **Gateway restart:** no MCP session state exists (§4.2), so clients of every revision continue;
   only open `subscriptions/listen` streams drop and are reopened by the client.
 
-## 12. The later steps (for orientation, not designed here)
+## 12. The steps (all in this pull request)
 
 1. **This document.**
    - **1b. Hosted web search for local models** (§15): Codex and Claude Code get the web search
      they already ask for, executed by the gateway, switchable per token.
-2. **MCP servers in containers:**
+2. **MCP servers in containers (§16):**
    - `kind = container`, backed by #506's container definitions with a workload type `mcp`;
    - the stdio adapter;
    - one instance per user for servers that know no users, with identity and per-user
@@ -555,10 +568,10 @@ verification.
      token through;
    - aggregation of resources and prompts;
    - the SDK's client side towards the containers through the workload router.
-3. **Portal chat tool calling:** the tool loop runs entirely in the backend run executor and keeps
-   running with no browser connected; the frontend only displays.
-4. **OAuth 2.1 browser login** for MCP clients: protected-resource metadata, authorization-server
-   metadata, Client ID Metadata Documents, PKCE, refresh tokens.
+3. **Portal chat tool calling (§17):** the tool loop runs entirely in the backend run executor and
+   keeps running with no browser connected; the frontend only displays.
+4. **OAuth 2.1 browser login (§18)** for MCP clients: protected-resource metadata,
+   authorization-server metadata, Client ID Metadata Documents, PKCE, refresh tokens.
 
 ## 13. Approaches considered
 
@@ -699,3 +712,341 @@ applies **only** when the resolved target is not the vendor that natively serves
   - round limit, client-call mixing, narrowing of client domain lists, sealed-result ownership,
     vendor targets untouched, usage summation.
 
+## 16. Step 2: MCP servers in containers
+
+Operator decisions:
+- MCP servers in containers are defined **only by operators**.
+- They start on demand, stop when idle, or are pinned.
+- Identity-aware servers get a per-server JWT. Servers that know no users run **one instance per
+  user**, with identity and the user's own credentials injected as environment.
+- No gateway token is ever passed through.
+
+### 16.1 Definition
+
+- A container MCP server is an `mcp_servers` row with `kind = container` and a
+  `container_id` pointing at a #506 container definition. The definition gets a new field
+  `workload_type`: `generic` is the default, and every existing row becomes `generic`.
+- Creating a container MCP server needs the workload right on the container's server, as
+  editing its definition does. Grants still go through `resource_group_mcp_servers`. The
+  definition's own container-URL grant (`resource_group_containers`) is **not** used for MCP and
+  is refused for `workload_type = mcp` (`400 container.mcp_not_linkable`): MCP is reached only
+  through `/mcp`.
+- Settings on the `mcp_servers` row:
+
+| Setting | Values |
+|---|---|
+| `transport` | `http` (the image serves Streamable HTTP on the definition's `port`) or `stdio` (the image speaks MCP over stdin/stdout; the definition has no port) |
+| `mcp_path` | for `http`: the path of the MCP endpoint in the container, default `/mcp` |
+| `identity` | `jwt` (one shared instance; each request carries a gateway JWT) or `per_user` (one instance per user; identity and credentials as environment) |
+| `user_credentials` | for `per_user`: up to 10 declared credential fields `{name, label, env, required}`; `env` must match `^[A-Z][A-Z0-9_]{0,63}$` and must not collide with the definition's env or the `OP_*` names below |
+| `max_instances` | for `per_user`: default 20, range 1 to 200; at the limit, the least recently used idle instance is stopped, or the call fails with `instance_limit` when none is idle |
+| `approval` | `auto` or `required` (§17.3); default `required` for container servers and `auto` for the built-ins |
+| `calls_per_minute` | as §4.4 |
+
+- `on_demand` and `pinned` behave as in #506. A `per_user` server cannot be `pinned`
+  (`400 mcp.per_user_not_pinnable`): instances start on first use and stop when idle.
+
+### 16.2 How the gateway reaches the container
+
+- The gateway is the MCP **client** (the SDK's client side) towards the container, through the
+  agent's workload router: `https://<agent>:<router_port>/c/<container id>/…`, authenticated with
+  the router token, as in #506.
+- The router deletes `Authorization` before forwarding (it carries the router token). For
+  `workload_type = mcp` the gateway sends the per-server JWT in `X-OP-MCP-Authorization`. The
+  router moves it into `Authorization` for the container and deletes `X-OP-MCP-Authorization`
+  for every other container.
+- **Per-user instances** are addressed as `/c/<container id>/u/<instance key>/…`.
+  - The instance key is `hex(sha256(container id | user id | credentials version))[:24]`, so
+    changing credentials yields a new instance and the old one idles out.
+  - On the request that creates an instance, the gateway sends the instance environment in
+    `X-OP-Instance-Env`: base64 JSON of `{name: value}`, the identity variables plus the
+    decrypted user credentials.
+  - The agent uses the header **only to create** the instance. It never logs or caches the
+    header, never writes it to its disk cache, and deletes it before forwarding.
+  - The header travels only on the router's existing transport: TLS with the agent's leaf, or
+    plaintext on loopback or the WireGuard-encrypted mesh, as #506 allows.
+  - An existing instance ignores the header.
+- **Identity variables** for `per_user`:
+  - `OP_USER_ID`, `OP_USER_EMAIL`, `OP_USER_NAME`;
+  - `OP_USER_GROUPS` (comma-separated group names);
+  - `OP_PROJECT_ID` (the token's project, possibly empty).
+- The workload document carries, per MCP container: `workload_type`, `transport`,
+  `per_user`, `max_instances`. Per-user instances are **not** listed in the document; the agent
+  creates them on demand from the definition plus the header, and reports them in its status
+  sample (instance key, state, last used).
+- Admission (#506 §3.5) counts every instance against the server's limits.
+- The definition's limits apply per instance.
+
+### 16.3 The stdio bridge in the agent
+
+For `transport = stdio`:
+
+- The agent creates the container with `OpenStdin`, `AttachStdin`, `AttachStdout` and
+  `StdinOnce = false`, and no published port.
+- The Docker client gains `Attach` (hijacked `POST /containers/{id}/attach?stream=1&stdin=1&stdout=1`,
+  demultiplexing the stdout stream; stderr goes to the log hub as today).
+- The agent's router offers the container as **Streamable HTTP**, using the SDK's server-side
+  transport in the agent: requests are written as newline-delimited JSON-RPC to stdin, and
+  responses and notifications are read from stdout.
+- One stdio process serves one client stream at a time, so the bridge serialises requests per
+  instance. It handles both protocol eras by forwarding messages unchanged; stdio servers
+  negotiate their own revision.
+- A stdio server that exits ends its instance; the next request starts a new one (on_demand).
+- The agent module (`op-ai-server-agent`) gains the go-sdk dependency for this bridge only,
+  confined by its archtest to `internal/wlrt/mcpbridge`.
+- The agent declares the feature flag `workload_mcp` and bumps its minor version. The gateway
+  hides `transport = stdio` and `per_user` for agents without the flag.
+
+### 16.4 The per-server JWT
+
+The gateway is the authorization server for its container MCP servers.
+
+- **Keys:** ES256. One active signing key, stored sealed (`enc:`). It is rotated every 90 days;
+  the old key stays in the JWKS for 7 days after rotation. Rotation is automatic, and there is a
+  manual "rotate now" admin action.
+- **JWKS:** published at `GET /.well-known/jwks.json` on the public listener, unauthenticated.
+- **Claims:**
+  - `iss` = the gateway's public base URL;
+  - `aud` = the server's canonical URI `<base>/mcp/<slug>`;
+  - `sub` = the gateway user id, or `service:<id>`;
+  - `email`, `name` and `groups` (names) for users;
+  - `project`;
+  - `token_id`;
+  - `client_id` when the call came through OAuth (§18);
+  - `iat`, `exp` = `iat` + 300 s, `jti`.
+- **Minting:** per (principal, server), cached until 60 s before expiry.
+- **Injected into every `jwt` container** as environment:
+  - `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`, `OP_GATEWAY_JWKS_URL` (the public JWKS URL);
+  - `OP_GATEWAY_JWKS`: the JWKS JSON itself, for containers that cannot reach the gateway. A
+    rotation re-renders the document, so these containers are recreated. Rotation is rare, and
+    the 7-day overlap keeps tokens valid across it.
+- The client's credential (API token or OAuth token) **never** reaches the container (anti-goal).
+
+### 16.5 Aggregating resources and prompts
+
+- `prompts/list` is aggregated like tools, with names `<slug>_<prompt>`.
+- `resources/list` and `resources/templates/list` are aggregated with URIs rewritten to
+  `mcp+gw://<slug>/<url-escaped original URI>`. `resources/read` maps them back. The
+  single-server endpoints leave URIs unchanged.
+- Resource subscriptions are not offered in this pull request.
+- Completions (`completion/complete`) route by the prefixed prompt or resource reference.
+- Sampling and elicitation requests from servers (older revisions) are not forwarded. The
+  gateway's client side does not advertise those capabilities.
+
+### 16.6 Users' credentials
+
+- Per user and per `per_user` server, a new table `mcp_user_credentials` (`user_id`,
+  `server_id`, `values` JSON with every value `enc:`, `version`, `updated_at`).
+- Users enter them in the portal under "My MCP connections". The page lists servers granted to
+  them that declare credential fields. Values are write-only in the API, which reports
+  `*_set` only.
+- A call to a server with a missing required credential is a tool error
+  `credentials_missing`, which names the portal page.
+- Service principals cannot use `per_user` servers (`refused`), because they have no credential
+  store.
+
+### 16.7 Failure behaviour
+
+- Agent unreachable, container failed or start timeout: `tools/call` returns a tool error with
+  #506's unavailable reasons (`container_unavailable: <reason>`).
+- On `/mcp`, the list keeps the server's last known tool list, cached per server for 10 minutes,
+  so a cold start does not empty the list.
+- A server never reached yet contributes no tools until its first successful `tools/list`. The
+  gateway triggers that list once on enable. Cold-starting on a list request is avoided:
+  `on_demand` servers are started for listing at most once per 10 minutes.
+- `per_user` servers list their tools from a **template instance** call made with the first
+  user who uses them. Their tool list is assumed identical across users, as for an off-the-shelf
+  server, and cached as above.
+
+## 17. Step 3: tool calling in the portal chat
+
+Operator decisions:
+- The tool loop runs **entirely in the backend** and keeps running with no browser connected; the
+  frontend only displays.
+- Approval is set **per server** (operator) and can be overridden **per chat** with "always
+  allow", which also covers servers that require approval.
+
+### 17.1 Which servers a chat uses
+
+- A chat has `mcp_server_ids`, chosen from the user's effective servers. The user's effective set
+  is their full grant, or a run-as token's MCP setting when a run-as token is set.
+- New chats start from a per-user default selection (user preference `mcp_default_server_ids`,
+  empty by default).
+- The chat toolbar shows a server picker. Ungranted servers drop out silently, as for tokens.
+- The model must support tools. The model list already knows which models do; for one that does
+  not, the picker is disabled with a hint.
+
+### 17.2 The loop
+
+- The chat run executor (`chat_runs.go`) gets a tool loop. It sends the selected servers' tools as
+  function tools (prefixed names as on `/mcp`) with the request.
+- When the model answers with tool calls, the executor calls the servers **in-process** through
+  `mcpgw` (no HTTP hop). The principal is the chat's user, or the run-as token, with the same
+  grant checks, rate limits and call records (endpoint `chat`) as `/mcp`. Results go back to
+  the model, and the executor asks again.
+- **Limits:** at most 20 tool rounds and 50 tool calls per assistant answer (designer's call).
+  At the limit the tools are withdrawn for a final round.
+- Each round's model usage is an ordinary usage row of the chat run, as today.
+- **Persistence:** every round is checkpointed to the chat history as it happens: the assistant
+  turn's tool calls, each tool result, and the run state. A gateway restart resumes nothing
+  mid-tool. The run ends `failed` with reason `interrupted`, as text runs do today, and the user
+  can retry.
+- **Tool results to the model:**
+  - text as text;
+  - `image` content as image parts when the model accepts images, otherwise a text note
+    `[image omitted: model has no image input]`;
+  - embedded resources as text when textual;
+  - results are capped at 100 000 characters per call, with the cut marked.
+- **Images in results** (for example from `generate_image`) are stored as chat blobs, like images
+  of image runs, and displayed inline.
+
+### 17.3 Approval
+
+- A tool call needs approval when its server's `approval` is `required` **and** the chat's
+  `tools_always_allow` is off. The chat setting defaults to off and the user toggles it in the
+  chat.
+- A call needing approval puts the run into the new state `awaiting_approval`, with the pending
+  calls stored on the run (tool, server, arguments). The run holds no upstream connection while
+  waiting.
+- `POST /api/portal/chats/{id}/runs/{run_id}/approvals` takes `{decisions: [{call_id, allow:
+  bool}], always_allow_chat?: bool}`. Allowed calls run, and denied ones return the tool error
+  `denied_by_user` to the model. Then the loop continues.
+- A run waits up to 24 hours. After that it ends `failed`, reason `approval_timeout`.
+- Calls of servers set to `auto` in the same round run without waiting. Only the calls needing
+  approval wait.
+- The frontend shows pending approvals in the chat, in the chat list (badge), and as a
+  notification when the browser is open.
+
+### 17.4 Display
+
+- Tool calls appear in the assistant turn as collapsible blocks: server, tool and arguments; the
+  result collapsed by default; images inline.
+- While the run is active, the existing run stream (SSE or poll, whichever chat runs use today)
+  carries tool-call and approval events. Reloading the page renders the stored history.
+
+## 18. Step 4: OAuth browser login for MCP clients
+
+Operator decision: a client connected through OAuth **inherits live from an API token the user
+picks at consent**: its settings, limits, budgets, project and MCP access. A disabled parent
+locks the connection. This is the same model #508 uses for agent run tokens.
+
+### 18.1 Endpoints and metadata
+
+- **Protected-resource metadata (RFC 9728):**
+  - `GET /.well-known/oauth-protected-resource` (for `/mcp`);
+  - `GET /.well-known/oauth-protected-resource/mcp/<slug>` (per server);
+  - contents: `resource`, `authorization_servers: [<base>]`, `scopes_supported: ["mcp"]`,
+    `bearer_methods_supported: ["header"]`.
+- **401 answers** on `/mcp*` now carry
+  `WWW-Authenticate: Bearer resource_metadata="<url>", scope="mcp"`.
+- **Authorization-server metadata (RFC 8414)** at `GET /.well-known/oauth-authorization-server`:
+  - `issuer`;
+  - `authorization_endpoint` (`/oauth/authorize`), `token_endpoint` (`/oauth/token`),
+    `registration_endpoint` (`/oauth/register`), `revocation_endpoint` (`/oauth/revoke`);
+  - `response_types_supported: ["code"]`;
+  - `grant_types_supported: ["authorization_code", "refresh_token"]`;
+  - `code_challenge_methods_supported: ["S256"]`;
+  - `token_endpoint_auth_methods_supported: ["none"]`;
+  - `client_id_metadata_document_supported: true`;
+  - `authorization_response_iss_parameter_supported: true`;
+  - `scopes_supported: ["mcp"]`.
+
+### 18.2 Clients
+
+- **Client ID Metadata Documents** are preferred.
+  - A `client_id` that is an https URL is fetched through `safefetch` (§5.4: public addresses
+    only, 5 s timeout, 64 KiB cap), cached for 1 hour.
+  - The document is validated: `client_id` equals the URL, `redirect_uris` present,
+    `client_name` taken for display.
+- **Dynamic Client Registration (RFC 7591)** is supported for clients that still use it. It
+  creates an `oauth_clients` row (public client, `token_endpoint_auth_method: none`). Rate
+  limit: 20 per hour per IP. Rows unused for 30 days are swept.
+- Pre-registration is not offered.
+- **Redirect URIs** allowed:
+  - `https` URIs;
+  - loopback `http://127.0.0.1:<any port>/…` and `http://[::1]:<any port>/…`, with the port
+    ignored in matching (RFC 8252);
+  - private-use schemes (`vscode://…`, `cursor://…`) with a reverse-domain or known-app scheme.
+- `localhost` by name is accepted as loopback too, since some clients send it.
+- Exact match otherwise.
+
+### 18.3 Authorization and consent
+
+- `GET /oauth/authorize` validates the client, `redirect_uri`, `response_type=code`, PKCE
+  `S256`, `scope` (only `mcp`), `state` and `resource`.
+  - `resource` must be `<base>/mcp` or `<base>/mcp/<slug>` of an existing server. Anything else
+    redirects with `invalid_target`.
+  - Without a valid portal session, it sends the user to the normal portal login (password plus
+    TOTP when enrolled) and back.
+- The **consent page** is a portal route:
+  - client name and the redirect host;
+  - the resource;
+  - a **parent token** picker: the user's own active user tokens with `gateway:use` and
+    `mcp_access ≠ none`. When none exists, the page links to creating one;
+  - Allow and Deny buttons. The form is CSRF-protected like other portal forms.
+- Allow issues a single-use authorization code (60 s). The redirect carries `code`, `state` and
+  `iss` (RFC 9207). Deny redirects with `access_denied`.
+- Only users can authorize. Service principals have no portal login.
+
+### 18.4 Tokens
+
+- `POST /oauth/token`:
+  - `authorization_code`, with `code_verifier` checked against the challenge, the same
+    `redirect_uri`, `client_id` and `resource`;
+  - `refresh_token`.
+- **Access token:** opaque, 1 hour, stored hashed in `oauth_tokens`, bound to `client_id`,
+  `resource` and the grant.
+- **Refresh token:** opaque, 30 days sliding, rotated on every use. Reuse of a rotated refresh
+  token **revokes the whole grant** (reuse detection).
+- **Resolution:** on `/mcp*` an OAuth access token resolves to the parent token's `auth.Token`,
+  read live, plus the OAuth `client_id` and grant id. Everything that applies to the parent
+  applies to it: active state, scopes, limits, budgets, project, `mcp_access` and selection.
+  - A token whose `resource` is `/mcp/<slug>` is valid only there; one for `/mcp` is valid on
+    both.
+  - The token is accepted **only** on `/mcp*`, never on `/v1/*` or the portal.
+- **Locking:** parent token disabled or deleted → its grants stop working. Deleted parent →
+  grants are deleted.
+- `POST /oauth/revoke` (RFC 7009) revokes an access or refresh token.
+
+### 18.5 Data model and portal
+
+- Tables:
+  - `oauth_clients` (DCR clients, and cached CIMD client display data);
+  - `oauth_grants` (`id`, `user_id`, `parent_token_id`, `client_id`, `client_name`, `resource`,
+    `created_at`, `last_used_at`);
+  - `oauth_codes` (hashed, short-lived);
+  - `oauth_tokens` (hashed access and refresh tokens, family id for reuse detection, expiry).
+- **Portal "Connected applications"** (per user): client name, redirect host, parent token,
+  resource, created and last used, and **Disconnect** (deletes the grant and its tokens).
+- The token detail lists the OAuth connections that inherit from it.
+- Admins see a count per user. No admin can read another user's tokens.
+- Call records (§4.4) carry the OAuth `client_id`.
+- Sweepers delete expired codes and tokens hourly.
+
+### 18.6 Quality gates (in addition to §10)
+
+- Real clients connect with **only the URL**: Claude Code (`claude mcp add --transport http`
+  without a header) and VS Code. Each goes through discovery, browser login, consent, list and
+  call, then refreshes after expiry; this is tested with a shortened lifetime in a test config.
+- Unit tests:
+  - PKCE failures, redirect-URI matching (loopback port), CIMD validation and the fetch
+    guard;
+  - `resource` binding, refresh reuse detection, parent-token locking;
+  - the token never accepted on `/v1/*`.
+
+## 19. Additional ADRs and docs for steps 2 to 4
+
+- ADRs:
+  - container MCP servers reached through the router with a moved JWT header, and per-user
+    instances keyed by credentials version;
+  - the agent's stdio bridge;
+  - ES256 per-server JWTs with a published JWKS and env-injected keys;
+  - chat tool approval per server with a per-chat override;
+  - OAuth grants inheriting live from a parent API token, valid only on `/mcp*`.
+- Docs:
+  - the `mcp-gateway.md` chapter covers all steps;
+  - `workload-containers.md` gains `workload_type` and the router's MCP header;
+  - the security chapter gains §16 OIDC readiness → an "OAuth authorization server (MCP only)"
+    section;
+  - the data model gains every new table;
+  - the agent runtime chapter gains the feature flag and version.
