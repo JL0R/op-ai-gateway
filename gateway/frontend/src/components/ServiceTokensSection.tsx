@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Box,
   Button,
@@ -30,6 +30,7 @@ import type {
 } from '../api';
 import type { MessageKey, Translation, PortalApi } from './shared/types';
 import { formatPortalError, formatDate } from './shared/format';
+import { shareInFlight } from './shared/shareInFlight';
 import { Panel } from './shared/Panel';
 import { Field } from './shared/Field';
 import { CheckboxGroup } from './shared/CheckboxGroup';
@@ -154,6 +155,12 @@ export function ServiceTokensSection({
   const { showError } = useToast();
   const serviceMcpServers = api.serviceMcpServers?.bind(api);
   const tokenMcpCalls = api.tokenMcpCalls?.bind(api);
+  // The token dialog's MCP access and hosted web search fields both list the service's granted
+  // servers on open: they share one request.
+  const loadServiceMcpServers = useMemo(() => {
+    const load = api.serviceMcpServers?.bind(api);
+    return shareInFlight(() => (load ? load(service.id) : Promise.resolve([])));
+  }, [api, service.id]);
 
   const [tokens, setTokens] = useState<ServiceTokenDTO[]>([]);
   const [tokensLoading, setTokensLoading] = useState(false);
@@ -808,7 +815,7 @@ export function ServiceTokensSection({
                 idPrefix="service-token"
                 value={tokenMcpDraft}
                 onChange={setTokenMcpDraft}
-                loadGranted={() => serviceMcpServers(service.id)}
+                loadGranted={loadServiceMcpServers}
                 grantedKey={service.id}
                 token={editingToken ?? undefined}
                 loadCalls={tokenMcpCalls}
@@ -823,7 +830,7 @@ export function ServiceTokensSection({
                 idPrefix="service-token"
                 value={tokenHostedWebSearch}
                 onChange={setTokenHostedWebSearch}
-                loadGranted={() => serviceMcpServers(service.id)}
+                loadGranted={loadServiceMcpServers}
                 grantedKey={service.id}
                 token={editingToken ?? undefined}
               />
