@@ -147,11 +147,19 @@ func TestMyMcpConnections(t *testing.T) {
 		"undeclared name": {"nope": ptr("x")},
 		"line break":      {"api_key": ptr("a\nb")},
 		"too long":        {"api_key": ptr(strings.Repeat("x", 4097))},
+		// The agent refuses every control character but tab in an instance
+		// environment value, so such a value would fail every call.
+		"NUL":    {"api_key": ptr("a\x00b")},
+		"escape": {"api_key": ptr("a\x1bb")},
+		"DEL":    {"api_key": ptr("a\x7fb")},
 	}
 	for name, vals := range bad {
 		if _, err := x.s.SetMyMcpCredentials(x.ctx, user, srv.ID, vals); !errors.Is(err, ErrMcpCredentialsInvalid) {
 			t.Errorf("%s = %v, want ErrMcpCredentialsInvalid", name, err)
 		}
+	}
+	if _, err := x.s.SetMyMcpCredentials(x.ctx, user, srv.ID, map[string]*string{"region": ptr("eu\twest")}); err != nil {
+		t.Errorf("a tab is allowed: %v", err)
 	}
 	for name, id := range map[string]string{"shared server": sharedSrv.ID, "built-in": builtin.ID, "no fields": noFieldsSrv.ID, "unknown": "mcp_ghost"} {
 		if _, err := x.s.SetMyMcpCredentials(x.ctx, user, id, map[string]*string{"api_key": ptr("x")}); !errors.Is(err, ErrMcpServerNotFound) {

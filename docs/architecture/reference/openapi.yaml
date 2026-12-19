@@ -5930,7 +5930,8 @@ paths:
         Body {"values": {name: string|null}}: null keeps the stored value, an
         empty string clears it, any other string is sealed (enc:). Answers the
         connection (set flags only). 400 mcp.credentials_invalid (a name the
-        server does not declare, a value over 4096 bytes or with a line break);
+        server does not declare, a value over 4096 bytes or with a control
+        character other than tab);
         404 mcp.server_not_found (not granted, not per_user, no fields); 403 for
         a service; 409 mcp.module_disabled, or 409 mcp.credentials_conflict when
         concurrent writes of the same credentials outlast every retry (retry the
