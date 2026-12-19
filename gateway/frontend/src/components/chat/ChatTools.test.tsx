@@ -243,6 +243,27 @@ describe('chat tools', () => {
     expect(document.querySelectorAll('article[data-role="assistant"]')).toHaveLength(1);
   });
 
+  it('shows the images of a tool result inline, outside the collapsed blocks', async () => {
+    const doc = toolDoc({}, null);
+    doc.messages[2] = {
+      id: 'tm2',
+      role: 'tool',
+      tool_call_id: 'c2',
+      content: [
+        { type: 'text', text: 'made one' },
+        { type: 'image_url', image_url: { url: '/api/portal/chats/c/blobs/cat.png' } },
+      ],
+      outcome: 'ok',
+    } as never;
+    setup([{ id: 'c', title: 'T', content: doc }]);
+    const img = await screen.findByRole('img', { name: t.chatToolCallImageAlt });
+    expect(img).toHaveAttribute('src', '/api/portal/chats/c/blobs/cat.png');
+    // Not inside a closed <details>: the image is seen without expanding anything.
+    for (let el = img.parentElement; el; el = el.parentElement) {
+      if (el instanceof HTMLDetailsElement) expect(el.open).toBe(true);
+    }
+  });
+
   it('renders approval controls from a reloaded document and posts the decisions', async () => {
     const api = setup([{ id: 'c', title: 'T', content: toolDoc() }]);
     const group = await screen.findByTestId('tool-approval');
