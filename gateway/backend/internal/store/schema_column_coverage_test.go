@@ -250,7 +250,7 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"credential_values", "server_id", "updated_at", "user_id", "version"},
 		},
 		"mcp_signing_keys": {
-			seeded: []string{"created_at", "kid", "private_key", "public_jwk", "rotated_at"},
+			seeded: []string{"activate_at", "created_at", "kid", "private_key", "public_jwk", "rotated_at"},
 		},
 		"resource_group_mcp_servers": {
 			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},

@@ -40,13 +40,16 @@ type McpUserCredentials struct {
 
 // McpSigningKey is one ES256 signing key of the per-server JWTs. PrivateKey is
 // the sealed (enc:) PKCS#8 PEM, PublicJWK the public half as JWK JSON (what the
-// JWKS publishes). RotatedAt is nil for the active key and the time it was
-// replaced otherwise.
+// JWKS publishes). ActivateAt is when the key starts signing (zero on insert =
+// CreatedAt): a key published ahead of that is pending. RotatedAt is nil for a
+// key that has not been replaced and otherwise the time it stops signing (a
+// scheduled rotation sets it in the future, to the successor's ActivateAt).
 type McpSigningKey struct {
 	KID        string
 	PrivateKey string
 	PublicJWK  string
 	CreatedAt  time.Time
+	ActivateAt time.Time
 	RotatedAt  *time.Time
 }
 
@@ -138,7 +141,8 @@ type McpServerStore interface {
 	DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error
 	// McpSigningKeys lists every signing key, oldest first (never nil).
 	McpSigningKeys(ctx context.Context) ([]McpSigningKey, error)
-	// InsertMcpSigningKey stores a key; a duplicate kid is ErrConflict.
+	// InsertMcpSigningKey stores a key (a zero ActivateAt becomes CreatedAt); a
+	// duplicate kid is ErrConflict.
 	InsertMcpSigningKey(ctx context.Context, k McpSigningKey) error
 	// MarkMcpSigningKeyRotated sets rotated_at on the key; an unknown kid is
 	// ErrNotFound. Marking a rotated key again keeps its first time.

@@ -6509,7 +6509,9 @@ func migration149Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // migration150Up adds mcp_signing_keys, the ES256 keys the gateway signs the
 // per-server JWTs of its container MCP servers with. private_key is the sealed
 // (enc:) PKCS#8 PEM, public_jwk the public half as JWK JSON; rotated_at is null
-// for the active key. The table starts empty: the first key is created when a
+// for the active key. activate_at is when the key starts signing (a scheduled
+// rotation publishes the next key a day before it signs); a key published
+// before it signs is "pending". The table starts empty: the first key is created when a
 // jwt server first needs one. Re-runnable.
 func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
@@ -6519,6 +6521,7 @@ func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			private_key text not null,
 			public_jwk text not null,
 			created_at ` + ts + ` not null,
+			activate_at ` + ts + ` not null,
 			rotated_at ` + ts + `
 		)`,
 	}

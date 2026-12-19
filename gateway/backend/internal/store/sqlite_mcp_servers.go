@@ -315,7 +315,7 @@ func (s *SQLStore) DeleteMcpUserCredentials(ctx context.Context, userID, serverI
 
 // McpSigningKeys lists every signing key, oldest first.
 func (s *SQLStore) McpSigningKeys(ctx context.Context) ([]routing.McpSigningKey, error) {
-	rows, err := s.query(ctx, `select kid, private_key, public_jwk, created_at, rotated_at
+	rows, err := s.query(ctx, `select kid, private_key, public_jwk, created_at, activate_at, rotated_at
 		from mcp_signing_keys order by created_at, kid`)
 	if err != nil {
 		return nil, fmt.Errorf("list mcp signing keys: %w", err)
@@ -325,10 +325,10 @@ func (s *SQLStore) McpSigningKeys(ctx context.Context) ([]routing.McpSigningKey,
 	for rows.Next() {
 		var k routing.McpSigningKey
 		var rotated sql.NullTime
-		if err := rows.Scan(&k.KID, &k.PrivateKey, &k.PublicJWK, &k.CreatedAt, &rotated); err != nil {
+		if err := rows.Scan(&k.KID, &k.PrivateKey, &k.PublicJWK, &k.CreatedAt, &k.ActivateAt, &rotated); err != nil {
 			return nil, fmt.Errorf("scan mcp signing key: %w", err)
 		}
-		k.CreatedAt = k.CreatedAt.UTC()
+		k.CreatedAt, k.ActivateAt = k.CreatedAt.UTC(), k.ActivateAt.UTC()
 		if rotated.Valid {
 			t := rotated.Time.UTC()
 			k.RotatedAt = &t
@@ -347,8 +347,12 @@ func (s *SQLStore) InsertMcpSigningKey(ctx context.Context, k routing.McpSigning
 	if k.RotatedAt != nil {
 		rotated = k.RotatedAt.UTC()
 	}
-	_, err := s.exec(ctx, `insert into mcp_signing_keys (kid, private_key, public_jwk, created_at, rotated_at)
-		values (?, ?, ?, ?, ?)`, k.KID, k.PrivateKey, k.PublicJWK, k.CreatedAt.UTC(), rotated)
+	activate := k.ActivateAt
+	if activate.IsZero() {
+		activate = k.CreatedAt
+	}
+	_, err := s.exec(ctx, `insert into mcp_signing_keys (kid, private_key, public_jwk, created_at, activate_at, rotated_at)
+		values (?, ?, ?, ?, ?, ?)`, k.KID, k.PrivateKey, k.PublicJWK, k.CreatedAt.UTC(), activate.UTC(), rotated)
 	if err != nil {
 		if s.dl.isUniqueViolation(err) {
 			return ErrConflict
@@ -358,7 +362,8 @@ func (s *SQLStore) InsertMcpSigningKey(ctx context.Context, k routing.McpSigning
 	return nil
 }
 
-// MarkMcpSigningKeyRotated sets rotated_at once. A kid that does not exist is
+// MarkMcpSigningKeyRotated sets rotated_at once (a time in the future is the
+// moment the key stops signing). A kid that does not exist is
 // ErrNotFound; an already rotated key keeps its first time.
 func (s *SQLStore) MarkMcpSigningKeyRotated(ctx context.Context, kid string, at time.Time) error {
 	res, err := s.exec(ctx, `update mcp_signing_keys set rotated_at = ? where kid = ? and rotated_at is null`, at.UTC(), kid)

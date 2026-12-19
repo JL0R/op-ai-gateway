@@ -33,14 +33,14 @@ func TestMigration150(t *testing.T) {
 		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"created_at", "kid", "private_key", "public_jwk", "rotated_at"}
+		want := []string{"activate_at", "created_at", "kid", "private_key", "public_jwk", "rotated_at"}
 		if got := tableColumns(ctx, t, s, "mcp_signing_keys"); !reflect.DeepEqual(got, want) {
 			t.Fatalf("columns = %v, want %v", got, want)
 		}
 		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-		ins := `insert into mcp_signing_keys (kid, private_key, public_jwk, created_at) values (?, 'enc:x', '{}', ?)`
-		mustExec(ctx, t, s, ins, "k1", now)
-		if _, err := s.db.ExecContext(ctx, s.dl.rebind(ins), "k1", now); err == nil {
+		ins := `insert into mcp_signing_keys (kid, private_key, public_jwk, created_at, activate_at) values (?, 'enc:x', '{}', ?, ?)`
+		mustExec(ctx, t, s, ins, "k1", now, now)
+		if _, err := s.db.ExecContext(ctx, s.dl.rebind(ins), "k1", now, now); err == nil {
 			t.Error("a duplicate kid was accepted")
 		}
 		var rotated *time.Time

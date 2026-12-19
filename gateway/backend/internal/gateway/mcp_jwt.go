@@ -26,8 +26,9 @@ const (
 	// mcpJWTRefreshMargin how long before exp a cached token is replaced.
 	mcpJWTLifetime      = 300 * time.Second
 	mcpJWTRefreshMargin = 60 * time.Second
-	// mcpJWTCacheSweepAt is the cache size at which expired entries are dropped.
-	mcpJWTCacheSweepAt = 1024
+	// mcpJWTCacheMax is the most entries the token cache holds: at the cap the
+	// expired entries are dropped first, then arbitrary ones.
+	mcpJWTCacheMax = 1024
 )
 
 // mcpJWTSource is what the minter reads from the portal: the active signing key
@@ -108,16 +109,28 @@ func (m *mcpMinter) MintMcpJWT(ctx context.Context, p mcpgw.Principal, srv routi
 		return "", err
 	}
 	m.mu.Lock()
-	if len(m.cache) >= mcpJWTCacheSweepAt {
-		for k, e := range m.cache {
-			if !now.Before(e.exp.Add(-mcpJWTRefreshMargin)) {
-				delete(m.cache, k)
-			}
-		}
+	if _, present := m.cache[key]; !present && len(m.cache) >= mcpJWTCacheMax {
+		m.evictLocked(now)
 	}
 	m.cache[key] = mcpJWTCacheEntry{token: token, exp: time.Unix(c.Exp, 0)}
 	m.mu.Unlock()
 	return token, nil
+}
+
+// evictLocked makes room for one entry: expired (or about to be replaced)
+// entries go first, then arbitrary ones until the cache is below its cap.
+func (m *mcpMinter) evictLocked(now time.Time) {
+	for k, e := range m.cache {
+		if !now.Before(e.exp.Add(-mcpJWTRefreshMargin)) {
+			delete(m.cache, k)
+		}
+	}
+	for k := range m.cache {
+		if len(m.cache) < mcpJWTCacheMax {
+			return
+		}
+		delete(m.cache, k)
+	}
 }
 
 // handleJWKS backs GET /.well-known/jwks.json: the public keys the container

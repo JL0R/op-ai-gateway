@@ -408,6 +408,10 @@ func (m *MemoryStore) PruneExpiredMcpImages(_ context.Context, now time.Time) (i
 // private copy of the rotation time.
 func copyMcpSigningKey(k McpSigningKey) McpSigningKey {
 	k.CreatedAt = k.CreatedAt.UTC()
+	if k.ActivateAt.IsZero() {
+		k.ActivateAt = k.CreatedAt
+	}
+	k.ActivateAt = k.ActivateAt.UTC()
 	if k.RotatedAt != nil {
 		t := k.RotatedAt.UTC()
 		k.RotatedAt = &t

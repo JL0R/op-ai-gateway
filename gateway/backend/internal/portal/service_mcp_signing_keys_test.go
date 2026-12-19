@@ -4,11 +4,16 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"op-ai-gateway/internal/capture"
 	"op-ai-gateway/internal/mcpjwt"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -30,7 +35,10 @@ func jwksKids(t *testing.T, raw []byte) []string {
 	return kids
 }
 
-func setClock(x *mcpContainerFixture, now time.Time) { x.s.clock = func() time.Time { return now } }
+func setClock(x *mcpContainerFixture, now time.Time) {
+	x.s.clock = func() time.Time { return now }
+	x.s.mcpJWKS.Invalidate()
+}
 
 func TestJwtCreateNeedsPublicURL(t *testing.T) {
 	x := newMcpContainerFixture(t)
@@ -191,7 +199,7 @@ func TestJWKSOverlapSevenDays(t *testing.T) {
 		t.Error("the active key is missing")
 	}
 	// The published document verifies a token of the old key during the overlap.
-	tok, _ := mcpjwt.Sign(old, mcpjwt.Claims{Iss: "i", Aud: "a", Sub: "s", Exp: now.Add(time.Hour).Unix(), Jti: "j"})
+	tok, _ := mcpjwt.Sign(old, mcpjwt.Claims{Iss: "i", Aud: "a", Sub: "s", Iat: now.Unix(), Exp: now.Add(time.Hour).Unix(), Jti: "j"})
 	setClock(x, now.Add(time.Hour))
 	doc, _ := x.s.McpJWKS(x.ctx)
 	if _, err := mcpjwt.Verify(tok, doc, "i", "a", now); err != nil {
@@ -213,7 +221,7 @@ func TestRotationDueAt90Days(t *testing.T) {
 	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, now.Add(90*24*time.Hour-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if cur, _ := x.s.CurrentMcpSigningKey(x.ctx); cur.KID != first.KID {
+	if rows, _ := x.s.routes.McpSigningKeys(x.ctx); len(rows) != 1 {
 		t.Fatal("rotated before 90 days")
 	}
 	c := x.container(t, routing.WorkloadTypeMcp, nil)
@@ -222,22 +230,280 @@ func TestRotationDueAt90Days(t *testing.T) {
 	}
 	changes := x.docChanges.Load()
 	due := now.Add(90 * 24 * time.Hour)
+	setClock(x, due)
 	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err != nil {
 		t.Fatal(err)
 	}
-	cur, _ := x.s.CurrentMcpSigningKey(x.ctx)
-	if cur.KID == first.KID {
-		t.Fatal("not rotated at 90 days")
-	}
 	if x.docChanges.Load() == changes {
-		t.Error("the automatic rotation announced no document change")
-	}
-	// A week later the old key is deleted.
-	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due.Add(7*24*time.Hour+time.Minute)); err != nil {
-		t.Fatal(err)
+		t.Error("the scheduled rotation announced no document change")
 	}
 	rows, _ := x.s.routes.McpSigningKeys(x.ctx)
-	if len(rows) != 1 || rows[0].KID != cur.KID {
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	// Not due again while the successor is pending.
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := x.s.routes.McpSigningKeys(x.ctx); len(rows) != 2 {
+		t.Fatal("rotated again while a successor is pending")
+	}
+	// Seven days after the switch the old key is deleted.
+	switchAt := due.Add(24 * time.Hour)
+	end := switchAt.Add(7*24*time.Hour + time.Minute)
+	setClock(x, end)
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, end); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = x.s.routes.McpSigningKeys(x.ctx)
+	if len(rows) != 1 || rows[0].KID == first.KID {
 		t.Fatalf("rows after the overlap = %+v", rows)
+	}
+}
+
+// A scheduled rotation publishes the successor at once but signs with the old
+// key for 24 hours; the JWKS does not change at the switch.
+func TestScheduledRotationPrePublishes(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	setClock(x, now)
+	old, _ := x.s.CurrentMcpSigningKey(x.ctx)
+	due := now.Add(90 * 24 * time.Hour)
+	setClock(x, due)
+	if err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due); err != nil {
+		t.Fatal(err)
+	}
+	kidsAt := func(at time.Time) []string {
+		setClock(x, at)
+		doc, err := x.s.McpJWKS(x.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jwksKids(t, doc)
+	}
+	before := kidsAt(due)
+	if len(before) != 2 {
+		t.Fatalf("jwks right after a scheduled rotation = %v, want both keys", before)
+	}
+	signs := func(at time.Time) string {
+		setClock(x, at)
+		k, err := x.s.CurrentMcpSigningKey(x.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.KID
+	}
+	if signs(due) != old.KID || signs(due.Add(24*time.Hour-time.Second)) != old.KID {
+		t.Fatal("the old key stopped signing before the 24 h pre-publish ended")
+	}
+	next := signs(due.Add(24 * time.Hour))
+	if next == old.KID {
+		t.Fatal("the new key did not take over at +24 h")
+	}
+	if after := kidsAt(due.Add(25 * time.Hour)); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Fatalf("the JWKS changed at the switch: %v -> %v", before, after)
+	}
+	// The document hash did not change at the switch either.
+	if kids := kidsAt(due.Add(24*time.Hour + 7*24*time.Hour - time.Minute)); len(kids) != 2 {
+		t.Fatalf("old key left the JWKS before 7 days after the switch: %v", kids)
+	}
+	if kids := kidsAt(due.Add(24*time.Hour + 7*24*time.Hour + time.Minute)); len(kids) != 1 || kids[0] != next {
+		t.Fatalf("jwks after the overlap = %v, want only %s", kids, next)
+	}
+	list, err := x.s.ListMcpSigningKeys(x.ctx, x.f.owner)
+	if err != nil || len(list) != 2 || !list[0].Active {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+}
+
+func TestManualRotationSwitchesAtOnce(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	setClock(x, now)
+	old, _ := x.s.CurrentMcpSigningKey(x.ctx)
+	if err := x.s.RotateMcpSigningKey(x.ctx, x.f.owner); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := x.s.CurrentMcpSigningKey(x.ctx); cur.KID == old.KID {
+		t.Fatal("a manual rotation did not switch at once")
+	}
+}
+
+// failDeleteStore fails the delete of rotated keys, the step after a committed rotation.
+type failDeleteStore struct{ routing.Store }
+
+func (failDeleteStore) DeleteMcpSigningKeysRotatedBefore(context.Context, time.Time) (int64, error) {
+	return 0, errors.New("delete down")
+}
+
+// failContainerStore fails every container read.
+type failContainerStore struct{ routing.Store }
+
+func (failContainerStore) WorkloadContainer(context.Context, string) (routing.WorkloadContainer, error) {
+	return routing.WorkloadContainer{}, errors.New("read down")
+}
+
+func TestCommittedRotationIsAnnouncedDespiteLaterFailures(t *testing.T) {
+	for name, wrap := range map[string]func(routing.Store) routing.Store{
+		"delete fails": func(s routing.Store) routing.Store { return failDeleteStore{s} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newMcpContainerFixture(t)
+			now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+			setClock(x, now)
+			c := x.container(t, routing.WorkloadTypeMcp, nil)
+			if _, err := x.createServer(x.wlCM, c.ID, "ann", `{"identity":"jwt"}`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.s.CurrentMcpSigningKey(x.ctx); err != nil {
+				t.Fatal(err)
+			}
+			real := x.s.routes
+			x.s.routes = wrap(real)
+			changes := x.docChanges.Load()
+			due := now.Add(90 * 24 * time.Hour)
+			setClock(x, due)
+			err := x.s.RotateMcpSigningKeyIfDue(x.ctx, due)
+			x.s.routes = real
+			if err == nil {
+				t.Fatal("the failure was swallowed")
+			}
+			if rows, _ := real.McpSigningKeys(x.ctx); len(rows) != 2 {
+				t.Fatalf("the rotation did not commit: %+v", rows)
+			}
+			if x.docChanges.Load() == changes {
+				t.Fatal("a committed rotation was not announced")
+			}
+		})
+	}
+	t.Run("a container read fails for one server", func(t *testing.T) {
+		x := newMcpContainerFixture(t)
+		c := x.container(t, routing.WorkloadTypeMcp, nil)
+		if _, err := x.createServer(x.wlCM, c.ID, "ann2", `{"identity":"jwt"}`); err != nil {
+			t.Fatal(err)
+		}
+		real := x.s.routes
+		x.s.routes = failContainerStore{real}
+		err := x.s.notifyJwtContainerDocuments(x.ctx)
+		x.s.routes = real
+		if err == nil {
+			t.Fatal("the read failure was swallowed")
+		}
+	})
+}
+
+func TestMcpDefinitionRefusesReservedEnvNames(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	withEnv := func(env map[string]string) func(*WorkloadContainerRequest) {
+		return func(r *WorkloadContainerRequest) { r.Env = env }
+	}
+	req := validContainerRequest(x.wl.ID)
+	req.Slug, req.WorkloadType, req.Env = "reserved-env", routing.WorkloadTypeMcp, map[string]string{"OP_GATEWAY_JWKS": "x"}
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.wlCM, req); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("create with OP_ env = %v, want ErrContainerEnvInvalid", err)
+	}
+	// A generic definition may use the name.
+	req.Slug, req.WorkloadType = "generic-env", routing.WorkloadTypeGeneric
+	if _, err := x.s.CreateWorkloadContainer(x.ctx, x.wlCM, req); err != nil {
+		t.Fatalf("generic with OP_ env = %v", err)
+	}
+	c := x.container(t, routing.WorkloadTypeMcp, nil)
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, c.ID, map[string]string{"OP_GATEWAY_ISSUER": "evil"}, nil); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("secret OP_GATEWAY_ISSUER = %v, want ErrContainerEnvInvalid", err)
+	}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, c.ID, map[string]string{"API_KEY": "ok"}, nil); err != nil {
+		t.Fatalf("ordinary secret = %v", err)
+	}
+	upd := validContainerRequest(x.wl.ID)
+	upd.Slug, upd.WorkloadType = c.Slug, routing.WorkloadTypeMcp
+	withEnv(map[string]string{"OP_USER_ID": "x"})(&upd)
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, c.ID, upd); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("update with OP_ env = %v", err)
+	}
+	// A generic definition that holds an OP_ secret cannot become mcp.
+	g := x.container(t, routing.WorkloadTypeGeneric, nil)
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.wlCM, g.ID, map[string]string{"OP_GATEWAY_JWKS": "x"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	sw := validContainerRequest(x.wl.ID)
+	sw.Slug, sw.WorkloadType = g.Slug, routing.WorkloadTypeMcp
+	if _, err := x.s.UpdateWorkloadContainer(x.ctx, x.wlCM, g.ID, sw); !errors.Is(err, ErrContainerEnvInvalid) {
+		t.Fatalf("switch to mcp with an OP_ secret = %v", err)
+	}
+}
+
+func TestMcpJWKSIsCachedAndInvalidated(t *testing.T) {
+	x := newMcpContainerFixture(t)
+	if _, err := x.s.CurrentMcpSigningKey(x.ctx); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := x.s.McpJWKS(x.ctx)
+	real := x.s.routes
+	x.s.routes = countingKeyStore{Store: real}
+	again, err := x.s.McpJWKS(x.ctx)
+	if err != nil || string(again) != string(first) {
+		t.Fatalf("cached = %s, %v", again, err)
+	}
+	if countingKeyReads.Load() != 0 {
+		t.Fatal("the cached JWKS read the store")
+	}
+	x.s.routes = real
+	if err := x.s.RotateMcpSigningKey(x.ctx, x.f.owner); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := x.s.McpJWKS(x.ctx); string(after) == string(first) {
+		t.Fatal("rotation did not invalidate the cached JWKS")
+	}
+}
+
+var countingKeyReads atomic.Int32
+
+type countingKeyStore struct{ routing.Store }
+
+func (c countingKeyStore) McpSigningKeys(ctx context.Context) ([]routing.McpSigningKey, error) {
+	countingKeyReads.Add(1)
+	return c.Store.McpSigningKeys(ctx)
+}
+
+// On a disk (non-volatile) SQL store the private key is stored sealed, and
+// without a cipher no key is created instead of writing plain: text.
+func TestSigningKeyStoredSealedOnDiskStore(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	sealed := &Service{routes: st, cipher: newTestCipher(t), settingsVolatile: false, clock: time.Now}
+	k, err := sealed.CurrentMcpSigningKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := st.McpSigningKeys(ctx)
+	if len(rows) != 1 || !strings.HasPrefix(rows[0].PrivateKey, "enc:") || strings.Contains(rows[0].PrivateKey, "PRIVATE KEY") || rows[0].KID != k.KID {
+		t.Fatalf("stored = %+v", rows)
+	}
+	// A restart reads the same key back.
+	if again, err := (&Service{routes: st, cipher: sealed.cipher, clock: time.Now}).CurrentMcpSigningKey(ctx); err != nil || again.KID != k.KID {
+		t.Fatalf("reload = %v, %v", again.KID, err)
+	}
+	// No cipher: nothing is stored.
+	st2, err := store.OpenSQLite(filepath.Join(t.TempDir(), "gateway2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if err := st2.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bare := &Service{routes: st2, settingsVolatile: false, clock: time.Now}
+	if _, err := bare.CurrentMcpSigningKey(ctx); !errors.Is(err, capture.ErrKeyRequired) {
+		t.Fatalf("no cipher = %v, want ErrKeyRequired", err)
+	}
+	if rows, _ := st2.McpSigningKeys(ctx); len(rows) != 0 {
+		t.Fatalf("a key was stored without a cipher: %+v", rows)
 	}
 }

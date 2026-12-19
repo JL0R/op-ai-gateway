@@ -210,3 +210,25 @@ func TestMcpSigningKeyRoutes(t *testing.T) {
 		t.Fatalf("jwks lists %d keys: %s", n, pub.Body.String())
 	}
 }
+
+func TestMintCacheIsBounded(t *testing.T) {
+	e := newMintEnv(t)
+	srv := routing.McpServer{ID: "mcp_1", Slug: "files"}
+	for i := 0; i < mcpJWTCacheMax+50; i++ {
+		id := "tok_" + strings.Repeat("x", i%7) + string(rune('a'+i%26)) + time.Duration(i).String()
+		if _, err := e.m.MintMcpJWT(context.Background(), userPrincipal(id, ""), srv); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(e.m.cache); n > mcpJWTCacheMax {
+			t.Fatalf("cache holds %d entries after %d mints, cap %d", n, i+1, mcpJWTCacheMax)
+		}
+	}
+	// Expired entries are the first to go.
+	e.now = e.now.Add(10 * time.Minute)
+	if _, err := e.m.MintMcpJWT(context.Background(), userPrincipal("fresh", ""), srv); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.m.cache); n != 1 {
+		t.Fatalf("expired entries stayed: %d", n)
+	}
+}

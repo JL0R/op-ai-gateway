@@ -468,6 +468,9 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := validateContainerRequest(&req, true); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	sealed, err := s.sealRegistryAuth("", req.RegistryAuth)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -533,6 +536,18 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err := s.checkEnvSecretClash(ctx, id, req.Env); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	if err := checkMcpReservedEnv(req.WorkloadType, req.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if req.WorkloadType == routing.WorkloadTypeMcp {
+		names, err := s.containerSecretNames(ctx, id)
+		if err != nil {
+			return WorkloadContainerDTO{}, err
+		}
+		if slices.ContainsFunc(names, reservedMcpEnvName) {
+			return WorkloadContainerDTO{}, ErrContainerEnvInvalid
+		}
+	}
 	registry, err := s.sealRegistryAuth(cur.RegistryAuth, req.RegistryAuth)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -570,6 +585,28 @@ func (s *Service) sealRegistryAuth(cur string, req *string) (string, error) {
 		return cur, nil
 	}
 	return capture.SealSecret(s.cipher, s.settingsVolatile, *req)
+}
+
+// mcpReservedEnvPrefix is the env namespace of an mcp container that the gateway
+// owns: OP_GATEWAY_* for a jwt server and OP_USER_* for a per_user one are
+// injected, and the agent lets a secret win over env, so a definition may not
+// declare any OP_ name (ErrContainerEnvInvalid) in either place.
+const mcpReservedEnvPrefix = "OP_"
+
+// reservedMcpEnvName reports a name of the gateway's injected namespace.
+func reservedMcpEnvName(name string) bool { return strings.HasPrefix(name, mcpReservedEnvPrefix) }
+
+// checkMcpReservedEnv refuses OP_ env names on an mcp definition.
+func checkMcpReservedEnv(workloadType string, env map[string]string) error {
+	if workloadType != routing.WorkloadTypeMcp {
+		return nil
+	}
+	for name := range env {
+		if reservedMcpEnvName(name) {
+			return ErrContainerEnvInvalid
+		}
+	}
+	return nil
 }
 
 // checkEnvSecretClash refuses plain env keys that are also a stored secret
@@ -630,6 +667,9 @@ func (s *Service) SetWorkloadContainerSecrets(ctx context.Context, principal aut
 		return WorkloadContainerDTO{}, err
 	}
 	if err := validateContainerSecrets(set, c.Env); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if err := checkMcpReservedEnv(c.WorkloadType, mapKeysSet(set)); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	if err := s.checkMcpCredentialEnvClash(ctx, c.ID, slices.Collect(maps.Keys(set))); err != nil {
@@ -828,4 +868,13 @@ func (s *Service) WorkloadContainerEnergy(ctx context.Context, principal auth.To
 		out.Last30dCostEUR += cost(d)
 	}
 	return out, nil
+}
+
+// mapKeysSet is the keys of m as a set-shaped map (for checkMcpReservedEnv).
+func mapKeysSet(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k := range m {
+		out[k] = ""
+	}
+	return out
 }

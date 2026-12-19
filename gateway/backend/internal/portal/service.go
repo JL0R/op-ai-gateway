@@ -1193,6 +1193,8 @@ type Service struct {
 	// (service_mcp_signing_keys.go).
 	mcpPublicURL string
 	mcpKeysMu    sync.Mutex
+	// mcpJWKS caches the public JWKS document for a few seconds.
+	mcpJWKS ttlcache.Cache[mcpJWKSResult]
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).

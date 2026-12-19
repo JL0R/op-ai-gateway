@@ -118,3 +118,69 @@ func TestPrivateAndPublicRoundTrip(t *testing.T) {
 		t.Fatalf("public jwk = %q, %v", kid, err)
 	}
 }
+
+func TestVerifyIatAndLifetime(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	k, _ := GenerateKey()
+	set := jwksOf(t, k)
+	sign := func(iat, exp int64) string {
+		c := testClaims(now)
+		c.Iat, c.Exp = iat, exp
+		tok, err := Sign(k, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	check := func(name string, tok string, wantOK bool) {
+		t.Helper()
+		_, err := Verify(tok, set, "https://gw.example", "https://gw.example/mcp/s", now)
+		if (err == nil) != wantOK {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, wantOK)
+		}
+	}
+	n := now.Unix()
+	check("normal", sign(n, n+300), true)
+	check("small skew", sign(n+59, n+359), true)
+	check("future iat", sign(n+120, n+420), false)
+	check("exp far out", sign(n, n+7200), false)
+	check("exp before iat", sign(n, n-10+1), false)
+	check("exp equals iat", sign(n, n), false)
+}
+
+func TestVerifyRejectsMalformedShapes(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	k, _ := GenerateKey()
+	set := jwksOf(t, k)
+	c := testClaims(now)
+	good, err := Sign(k, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(good, ".")
+	enc := func(v any) string {
+		raw, _ := json.Marshal(v)
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+	body := parts[1]
+	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+	der := append([]byte{0x30, 0x44, 0x02, 0x20}, sig[:32]...)
+	der = append(append(der, 0x02, 0x20), sig[32:]...)
+	cases := map[string]string{
+		"alg none, empty signature": enc(map[string]string{"alg": "none", "typ": "JWT", "kid": k.KID}) + "." + body + ".",
+		"alg none, real signature":  enc(map[string]string{"alg": "none", "kid": k.KID}) + "." + body + "." + parts[2],
+		"alg HS256":                 enc(map[string]string{"alg": "HS256", "typ": "JWT", "kid": k.KID}) + "." + body + "." + parts[2],
+		"65-byte signature":         parts[0] + "." + body + "." + base64.RawURLEncoding.EncodeToString(append(append([]byte{}, sig...), 0)),
+		"DER signature":             parts[0] + "." + body + "." + base64.RawURLEncoding.EncodeToString(der),
+		"63-byte signature":         parts[0] + "." + body + "." + base64.RawURLEncoding.EncodeToString(sig[:63]),
+		"two parts":                 parts[0] + "." + body,
+	}
+	if _, err := Verify(good, set, c.Iss, c.Aud, now); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	for name, tok := range cases {
+		if _, err := Verify(tok, set, c.Iss, c.Aud, now); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

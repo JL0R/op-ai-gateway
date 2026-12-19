@@ -763,16 +763,24 @@ The client's own credential (API token or OAuth token) never reaches the contain
   `jwt` and minting are refused with `409 mcp.public_url_required`; a server that already is `jwt`
   stays editable, and the workload document fails to derive rather than emit its container without
   the `OP_GATEWAY_*` environment.
-- **Keys.** One active ES256 (P-256) key in `mcp_signing_keys` ([migration
+- **Keys.** ES256 (P-256) keys in `mcp_signing_keys` ([migration
   150](../reference/data-model.md#4-migration-history-150-migrations)); the PKCS#8 PEM is sealed
   (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
-  JSON, and the key id is the RFC 7638 thumbprint. The first key is created when a `jwt` server first
-  needs one. The active key is replaced after 90 days by a daily check (`RotateMcpSigningKeyIfDue`,
-  also run at start) or at once by an admin (`POST /api/portal/mcp-signing-keys/rotate`); the new key is
-  stored before the old one is marked rotated. A rotated key stays in the JWKS for 7 days, then the
-  daily check deletes it.
+  JSON, and the key id is the RFC 7638 thumbprint. `activate_at` is when a key starts signing; the first
+  key is created when a `jwt` server first needs one. **Scheduled rotation** (a daily check,
+  `RotateMcpSigningKeyIfDue`, also run at start): once the newest key has signed for 90 days the successor
+  is stored and published at once, and the old key keeps signing for 24 hours (it is marked replaced at the
+  switch time). The JWKS therefore changes when the successor appears and not at the switch, so the
+  containers are recreated once, before any token carries the new `kid`. The old key leaves the JWKS 7 days
+  after the switch and the daily check then deletes it. **Manual rotation**
+  (`POST /api/portal/mcp-signing-keys/rotate`, admin) is the emergency path: the new key signs at once, and
+  a container that relies on `OP_GATEWAY_JWKS` rejects the new tokens until the announced document
+  recreates it. The new key is stored before the old one is marked, a signing key exists at every moment,
+  and the document change is announced whenever a key was stored, even if a later step (the delete, a
+  container read) fails; the failure is returned and the daily check retries.
 - **JWKS.** `GET /.well-known/jwks.json` on the public listener, unauthenticated, `Cache-Control:
-  max-age=300`: the active key and the keys rotated less than 7 days ago, in a fixed order. The edge
+  max-age=300` (and cached in the process for 5 s, dropped on every key change): the keys not yet replaced
+  (the signing key and a pending successor) and those replaced less than 7 days ago, in a fixed order. The edge
   configurations carry an exact `location = /.well-known/jwks.json` for it
   (`deploy/nginx/locations.conf`, the ConfigMap and the Certificates-page generator).
   `GET /api/portal/mcp-signing-keys` (admin) lists kid, created, rotated, `active` and `published`,
@@ -787,5 +795,7 @@ The client's own credential (API token or OAuth token) never reaches the contain
   `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` (the JWKS JSON, for containers that cannot reach the
   gateway) in its workload document entry. The environment is part of `spec_hash`, so a rotation (and
   the end of an overlap) changes the hash and the agent recreates the container; the 7-day overlap
-  keeps tokens valid across it. A rotation pushes the document for every server that hosts a `jwt`
-  container.
+  keeps tokens signed before the switch valid. A rotation pushes the document for every server that
+  hosts a `jwt` container. The `OP_` namespace is reserved: an `mcp` definition may declare no env or
+  secret name starting with `OP_` (`400 container.env_invalid`), because the agent lets a secret win
+  over env.

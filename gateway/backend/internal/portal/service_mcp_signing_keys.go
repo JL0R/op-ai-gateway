@@ -23,6 +23,13 @@ import (
 const (
 	mcpSigningKeyLifetime = 90 * 24 * time.Hour
 	mcpSigningKeyOverlap  = 7 * 24 * time.Hour
+	// mcpSigningKeyPrePublish is how long a scheduled rotation publishes the next
+	// key before it signs: containers that only read OP_GATEWAY_JWKS get it
+	// (recreated by the document push) before the first token carries its kid.
+	// The old key leaves the JWKS mcpSigningKeyOverlap after the switch.
+	mcpSigningKeyPrePublish = 24 * time.Hour
+	// mcpJWKSTTL bounds how stale the cached public JWKS document can be.
+	mcpJWKSTTL = 5 * time.Second
 )
 
 // ErrMcpPublicURLRequired refuses a jwt container server (and the OAuth
@@ -37,8 +44,11 @@ type McpSigningKeyDTO struct {
 	KID       string     `json:"kid"`
 	CreatedAt time.Time  `json:"created_at"`
 	RotatedAt *time.Time `json:"rotated_at,omitempty"`
-	Active    bool       `json:"active"`
-	// Published reports whether the key is in the JWKS now: the active key, and a
+	// ActivateAt is when the key starts signing; Active reports that it signs now.
+	// A key published ahead of ActivateAt is pending (not Active, Published).
+	ActivateAt time.Time `json:"activate_at"`
+	Active     bool      `json:"active"`
+	// Published reports whether the key is in the JWKS now: a key not yet replaced, and a
 	// rotated one for 7 days after its rotation.
 	Published bool `json:"published"`
 }
@@ -63,20 +73,37 @@ func (s *Service) mcpPublicBase() (string, error) {
 	return base, nil
 }
 
-// activeMcpSigningKey is the newest key that has not been rotated.
-func activeMcpSigningKey(keys []routing.McpSigningKey) (routing.McpSigningKey, bool) {
+// signingMcpKey is the key that signs at now: among the keys already active
+// and not yet replaced, the newest by activation.
+func signingMcpKey(keys []routing.McpSigningKey, now time.Time) (routing.McpSigningKey, bool) {
 	var best routing.McpSigningKey
 	found := false
 	for _, k := range keys {
-		if k.RotatedAt == nil && (!found || !k.CreatedAt.Before(best.CreatedAt)) {
+		if k.ActivateAt.After(now) || (k.RotatedAt != nil && !k.RotatedAt.After(now)) {
+			continue
+		}
+		if !found || k.ActivateAt.After(best.ActivateAt) || (k.ActivateAt.Equal(best.ActivateAt) && k.KID > best.KID) {
 			best, found = k, true
 		}
 	}
 	return best, found
 }
 
-// newMcpSigningKeyRow generates a key and its sealed row.
-func (s *Service) newMcpSigningKeyRow(now time.Time) (routing.McpSigningKey, error) {
+// newestUnreplacedMcpKey is the newest key (by activation) no rotation has
+// replaced, pending ones included: the one whose age decides the next rotation.
+func newestUnreplacedMcpKey(keys []routing.McpSigningKey) (routing.McpSigningKey, bool) {
+	var best routing.McpSigningKey
+	found := false
+	for _, k := range keys {
+		if k.RotatedAt == nil && (!found || k.ActivateAt.After(best.ActivateAt)) {
+			best, found = k, true
+		}
+	}
+	return best, found
+}
+
+// newMcpSigningKeyRow generates a key and its sealed row, signing from activate.
+func (s *Service) newMcpSigningKeyRow(now, activate time.Time) (routing.McpSigningKey, error) {
 	k, err := mcpjwt.GenerateKey()
 	if err != nil {
 		return routing.McpSigningKey{}, err
@@ -93,25 +120,27 @@ func (s *Service) newMcpSigningKeyRow(now time.Time) (routing.McpSigningKey, err
 	if err != nil {
 		return routing.McpSigningKey{}, err
 	}
-	return routing.McpSigningKey{KID: k.KID, PrivateKey: sealed, PublicJWK: jwk, CreatedAt: now.UTC()}, nil
+	return routing.McpSigningKey{KID: k.KID, PrivateKey: sealed, PublicJWK: jwk, CreatedAt: now.UTC(), ActivateAt: activate.UTC()}, nil
 }
 
-// CurrentMcpSigningKey is the active signing key, created on first use.
+// CurrentMcpSigningKey is the key that signs now, created on first use.
 func (s *Service) CurrentMcpSigningKey(ctx context.Context) (mcpjwt.Key, error) {
 	s.mcpKeysMu.Lock()
 	defer s.mcpKeysMu.Unlock()
+	now := s.clock()
 	keys, err := s.routes.McpSigningKeys(ctx)
 	if err != nil {
 		return mcpjwt.Key{}, err
 	}
-	row, ok := activeMcpSigningKey(keys)
+	row, ok := signingMcpKey(keys, now)
 	if !ok {
-		if row, err = s.newMcpSigningKeyRow(s.clock()); err != nil {
+		if row, err = s.newMcpSigningKeyRow(now, now); err != nil {
 			return mcpjwt.Key{}, err
 		}
 		if err := s.routes.InsertMcpSigningKey(ctx, row); err != nil {
 			return mcpjwt.Key{}, err
 		}
+		s.mcpJWKS.Invalidate()
 	}
 	pemText, err := capture.OpenSecret(s.cipher, row.PrivateKey)
 	if err != nil {
@@ -120,27 +149,41 @@ func (s *Service) CurrentMcpSigningKey(ctx context.Context) (mcpjwt.Key, error) 
 	return mcpjwt.ParsePrivate(row.KID, pemText)
 }
 
-// publishedMcpSigningKeys are the keys in the JWKS at now: the active one and
-// those rotated less than the overlap ago, oldest first.
+// publishedMcpSigningKeys are the keys in the JWKS at now: every key not yet
+// replaced (the signing one and a pending successor) and those replaced less
+// than the overlap ago, oldest first.
 func publishedMcpSigningKeys(keys []routing.McpSigningKey, now time.Time) []routing.McpSigningKey {
-	active, hasActive := activeMcpSigningKey(keys)
 	out := make([]routing.McpSigningKey, 0, len(keys))
 	for _, k := range keys {
-		switch {
-		case hasActive && k.KID == active.KID:
-			out = append(out, k)
-		case k.RotatedAt != nil && now.Sub(*k.RotatedAt) < mcpSigningKeyOverlap:
+		if k.RotatedAt == nil || now.Sub(*k.RotatedAt) < mcpSigningKeyOverlap {
 			out = append(out, k)
 		}
 	}
 	return out
 }
 
-// McpJWKS is the JWKS document: the active key plus the keys rotated less than
-// 7 days ago. It never creates a key; with none it is {"keys":[]}. The key
-// order is fixed, so the document (and the spec hash of a container that
-// carries it) changes only when the set does.
+type mcpJWKSResult struct {
+	doc []byte
+	err error
+}
+
+// McpJWKS is the JWKS document: the keys not yet replaced plus those replaced
+// less than 7 days ago. It never creates a key; with none it is {"keys":[]}.
+// The key order is fixed, so the document (and the spec hash of a container
+// that carries it) changes only when the set does. The answer is cached for a
+// few seconds and dropped on every key change.
 func (s *Service) McpJWKS(ctx context.Context) ([]byte, error) {
+	res := s.mcpJWKS.GetTTL(ctx, func(ctx context.Context) (mcpJWKSResult, time.Duration) {
+		doc, err := s.buildMcpJWKS(ctx)
+		if err != nil {
+			return mcpJWKSResult{err: err}, 0
+		}
+		return mcpJWKSResult{doc: doc}, mcpJWKSTTL
+	})
+	return res.doc, res.err
+}
+
+func (s *Service) buildMcpJWKS(ctx context.Context) ([]byte, error) {
 	keys, err := s.routes.McpSigningKeys(ctx)
 	if err != nil {
 		return nil, err
@@ -171,74 +214,88 @@ func (s *Service) ListMcpSigningKeys(ctx context.Context, principal auth.Token) 
 	if err != nil {
 		return nil, err
 	}
-	active, hasActive := activeMcpSigningKey(keys)
+	now := s.clock()
+	signing, hasSigning := signingMcpKey(keys, now)
 	published := map[string]bool{}
-	for _, k := range publishedMcpSigningKeys(keys, s.clock()) {
+	for _, k := range publishedMcpSigningKeys(keys, now) {
 		published[k.KID] = true
 	}
 	out := make([]McpSigningKeyDTO, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, McpSigningKeyDTO{
-			KID: k.KID, CreatedAt: k.CreatedAt, RotatedAt: k.RotatedAt,
-			Active: hasActive && k.KID == active.KID, Published: published[k.KID],
+			KID: k.KID, CreatedAt: k.CreatedAt, RotatedAt: k.RotatedAt, ActivateAt: k.ActivateAt,
+			Active: hasSigning && k.KID == signing.KID, Published: published[k.KID],
 		})
 	}
 	slices.Reverse(out)
 	return out, nil
 }
 
-// RotateMcpSigningKey replaces the active key now (admin). The new key is
-// stored before the old one is marked rotated, so a signing key exists at every
-// moment.
+// RotateMcpSigningKey replaces the signing key now (admin, the emergency path):
+// the new key signs at once, so a container that only holds OP_GATEWAY_JWKS
+// rejects the new tokens until the announced document recreates it. Scheduled
+// rotations pre-publish instead (RotateMcpSigningKeyIfDue). The new key is
+// stored before the old one is marked, so a signing key exists at every moment.
+// The document change is announced whenever a key was stored, whatever fails
+// afterwards.
 func (s *Service) RotateMcpSigningKey(ctx context.Context, principal auth.Token) error {
 	if err := s.requireMcpAdmin(ctx, principal); err != nil {
 		return err
 	}
 	s.mcpKeysMu.Lock()
-	err := s.rotateMcpSigningKeyLocked(ctx, s.clock())
+	now := s.clock()
+	stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now)
 	s.mcpKeysMu.Unlock()
-	if err != nil {
-		return err
+	if stored {
+		s.mcpJWKS.Invalidate()
+		err = errors.Join(err, s.notifyJwtContainerDocuments(ctx))
 	}
-	return s.notifyJwtContainerDocuments(ctx)
+	return err
 }
 
-func (s *Service) rotateMcpSigningKeyLocked(ctx context.Context, now time.Time) error {
+// rotateMcpSigningKeyLocked stores a successor that signs from activate and
+// marks every key not yet replaced as replaced at activate. stored reports
+// that the new key is in the store.
+func (s *Service) rotateMcpSigningKeyLocked(ctx context.Context, now, activate time.Time) (stored bool, err error) {
 	keys, err := s.routes.McpSigningKeys(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	row, err := s.newMcpSigningKeyRow(now)
+	row, err := s.newMcpSigningKeyRow(now, activate)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := s.routes.InsertMcpSigningKey(ctx, row); err != nil {
-		return err
+		return false, err
 	}
 	for _, k := range keys {
 		if k.RotatedAt == nil {
-			if err := s.routes.MarkMcpSigningKeyRotated(ctx, k.KID, now); err != nil {
-				return err
+			if err := s.routes.MarkMcpSigningKeyRotated(ctx, k.KID, activate); err != nil {
+				return true, err
 			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
-// RotateMcpSigningKeyIfDue rotates the active key once it is 90 days old and
-// deletes the keys whose overlap has ended. A document change is announced for
-// the jwt containers when either happened (the JWKS they carry changed).
+// RotateMcpSigningKeyIfDue is the scheduled rotation: once the newest key has
+// signed for 90 days its successor is stored and published at once (the JWKS
+// and the OP_GATEWAY_JWKS environment change now, and the document push
+// recreates the containers), while the old key keeps signing for 24 hours. The
+// JWKS does not change at the switch, so there is no second recreation. The old
+// key leaves the JWKS 7 days after the switch. Keys past that are deleted. The
+// document change is announced whenever the key set changed, even when a later
+// step failed (the error is still returned, and the next daily check retries
+// the delete).
 func (s *Service) RotateMcpSigningKeyIfDue(ctx context.Context, now time.Time) error {
 	s.mcpKeysMu.Lock()
 	changed, err := s.rotateIfDueLocked(ctx, now)
 	s.mcpKeysMu.Unlock()
-	if err != nil {
-		return err
-	}
 	if changed {
-		return s.notifyJwtContainerDocuments(ctx)
+		s.mcpJWKS.Invalidate()
+		err = errors.Join(err, s.notifyJwtContainerDocuments(ctx))
 	}
-	return nil
+	return err
 }
 
 func (s *Service) rotateIfDueLocked(ctx context.Context, now time.Time) (bool, error) {
@@ -247,28 +304,32 @@ func (s *Service) rotateIfDueLocked(ctx context.Context, now time.Time) (bool, e
 		return false, err
 	}
 	changed := false
-	if active, ok := activeMcpSigningKey(keys); ok && now.Sub(active.CreatedAt) >= mcpSigningKeyLifetime {
-		if err := s.rotateMcpSigningKeyLocked(ctx, now); err != nil {
-			return false, err
+	var firstErr error
+	if newest, ok := newestUnreplacedMcpKey(keys); ok && now.Sub(newest.ActivateAt) >= mcpSigningKeyLifetime {
+		stored, err := s.rotateMcpSigningKeyLocked(ctx, now, now.Add(mcpSigningKeyPrePublish))
+		changed = stored
+		if err != nil {
+			firstErr = err
 		}
-		changed = true
 	}
 	n, err := s.routes.DeleteMcpSigningKeysRotatedBefore(ctx, now.Add(-mcpSigningKeyOverlap))
-	if err != nil {
-		return changed, err
+	if err != nil && firstErr == nil {
+		firstErr = err
 	}
-	return changed || n > 0, nil
+	return changed || n > 0, firstErr
 }
 
 // notifyJwtContainerDocuments announces a workload document change for every
 // server that hosts a jwt container server, so the agent re-reads the
-// environment that carries the JWKS.
+// environment that carries the JWKS. A server that cannot be resolved does not
+// stop the others; the errors are joined.
 func (s *Service) notifyJwtContainerDocuments(ctx context.Context) error {
 	servers, err := s.routes.McpServers(ctx)
 	if err != nil {
 		return err
 	}
 	notified := map[string]bool{}
+	var errs []error
 	for _, srv := range servers {
 		if srv.Kind != mcpconf.KindContainer || srv.ContainerID == "" {
 			continue
@@ -279,14 +340,15 @@ func (s *Service) notifyJwtContainerDocuments(ctx context.Context) error {
 		}
 		c, err := s.routes.WorkloadContainer(ctx, srv.ContainerID)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if !notified[c.ServerID] {
 			notified[c.ServerID] = true
 			s.workloadDocumentChanged(c.ServerID)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // mcpJWTEnv is the environment injected into a jwt container: the issuer, the

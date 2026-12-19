@@ -28,7 +28,7 @@ var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerPortRequiredForOnDemand, status: http.StatusBadRequest, code: "container.port_required_for_on_demand", msg: "an on-demand container needs a port"},
 	{err: portal.ErrContainerMemoryRequired, status: http.StatusBadRequest, code: "container.memory_required", msg: "memory_mb must be at least 16"},
 	{err: portal.ErrContainerModeInvalid, status: http.StatusBadRequest, code: "container.mode_invalid", msg: "mode must be on_demand, pinned or manual"},
-	{err: portal.ErrContainerEnvInvalid, status: http.StatusBadRequest, code: "container.env_invalid", msg: "environment and secret names must match [A-Za-z_][A-Za-z0-9_]* and a secret name may not also be a plain environment key"},
+	{err: portal.ErrContainerEnvInvalid, status: http.StatusBadRequest, code: "container.env_invalid", msg: "environment and secret names must match [A-Za-z_][A-Za-z0-9_]* and a secret name may not also be a plain environment key; names starting with OP_ are reserved on mcp definitions"},
 	{err: portal.ErrContainerPortInvalid, status: http.StatusBadRequest, code: "container.port_invalid", msg: "the port must be between 1 and 65535"},
 	{err: portal.ErrContainerCPUInvalid, status: http.StatusBadRequest, code: "container.cpu_invalid", msg: "cpu_millis must be at least 1"},
 	{err: portal.ErrContainerTimeoutInvalid, status: http.StatusBadRequest, code: "container.timeout_invalid", msg: "timeouts must not be negative and the startup timeout is at most 3600 seconds"},

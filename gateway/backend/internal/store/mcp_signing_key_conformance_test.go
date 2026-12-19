@@ -22,8 +22,8 @@ func TestMcpSigningKeyStoreConformance(t *testing.T) {
 		if got, err := s.McpSigningKeys(ctx); err != nil || got == nil || len(got) != 0 {
 			t.Fatalf("empty list = %#v, %v; want empty non-nil", got, err)
 		}
-		a := routing.McpSigningKey{KID: "ka", PrivateKey: "enc:a", PublicJWK: `{"kid":"ka"}`, CreatedAt: now.Add(-100 * 24 * time.Hour)}
-		b := routing.McpSigningKey{KID: "kb", PrivateKey: "enc:b", PublicJWK: `{"kid":"kb"}`, CreatedAt: now}
+		a := routing.McpSigningKey{KID: "ka", PrivateKey: "enc:a", PublicJWK: `{"kid":"ka"}`, CreatedAt: now.Add(-100 * 24 * time.Hour), ActivateAt: now.Add(-100 * 24 * time.Hour)}
+		b := routing.McpSigningKey{KID: "kb", PrivateKey: "enc:b", PublicJWK: `{"kid":"kb"}`, CreatedAt: now, ActivateAt: now.Add(24 * time.Hour)}
 		for _, k := range []routing.McpSigningKey{b, a} {
 			if err := s.InsertMcpSigningKey(ctx, k); err != nil {
 				t.Fatal(err)

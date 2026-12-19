@@ -25,6 +25,14 @@ import (
 // Algorithm is the only signature algorithm: ECDSA P-256 with SHA-256.
 const Algorithm = "ES256"
 
+// Verify's bounds on iat and the lifetime: a token issued more than maxIatSkew
+// in the future, or valid for longer than maxLifetime, is refused (the gateway
+// mints 300 s tokens).
+const (
+	maxIatSkew  = 60 * time.Second
+	maxLifetime = time.Hour
+)
+
 // coordLen is the byte length of a P-256 coordinate and of r and s.
 const coordLen = 32
 
@@ -198,7 +206,8 @@ func Sign(k Key, c Claims) (string, error) {
 }
 
 // Verify checks the signature against the key of the header kid in jwks, then
-// the issuer, the audience and the expiry at now, and returns the claims.
+// the issuer, the audience, the expiry, the issue time (at most 60 s ahead)
+// and the lifetime (at most one hour) at now, and returns the claims.
 func Verify(token string, jwksDoc []byte, iss, aud string, now time.Time) (Claims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -252,6 +261,12 @@ func Verify(token string, jwksDoc []byte, iss, aud string, now time.Time) (Claim
 	}
 	if now.Unix() >= c.Exp {
 		return Claims{}, errors.New("mcpjwt: token expired")
+	}
+	if c.Iat > now.Add(maxIatSkew).Unix() {
+		return Claims{}, errors.New("mcpjwt: token issued in the future")
+	}
+	if c.Exp <= c.Iat || c.Exp-c.Iat > int64(maxLifetime/time.Second) {
+		return Claims{}, errors.New("mcpjwt: implausible token lifetime")
 	}
 	return c, nil
 }

@@ -18051,13 +18051,20 @@ container, and the container may or may not be able to reach the gateway to fetc
   users, `project`, `token_id`, `client_id` through OAuth, `iat`, `exp` = `iat` + 300 s and a `jti`. Minting is
   cached per principal, token, OAuth client and server until 60 s before `exp`, so no two principals or clients
   share a JWT.
-- **One active key, sealed, rotated.** One ES256 key lives in `mcp_signing_keys` (migration 150) with its private
-  half sealed (`enc:`). It is replaced every 90 days by a daily check, or at once by an admin; the replaced key
-  stays in the JWKS for 7 days.
+- **One signing key, sealed, rotated with a pre-publish.** ES256 keys live in `mcp_signing_keys` (migration 150)
+  with the private half sealed (`enc:`); `activate_at` is when a key starts signing. After 90 days of signing, a
+  daily check stores the successor and **publishes it at once** (the JWKS and the injected `OP_GATEWAY_JWKS`
+  change now, and the document push recreates the containers), while the minter keeps signing with the old key
+  for 24 hours and then switches. The JWKS does not change at the switch, so there is no second recreation, and a
+  container that only holds the injected JWKS already knows the new key when the first token carries its `kid`.
+  The old key leaves the JWKS 7 days after the switch, so tokens it signed still verify. An admin's "rotate now"
+  is the emergency path and switches at once: containers that rely on the injected JWKS reject the new tokens
+  until the announced document recreates them (seconds to minutes), which is accepted for a key that may be
+  compromised.
 - **Published and injected.** The JWKS is served unauthenticated at `GET /.well-known/jwks.json` (cached 300 s),
   and every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`, `OP_GATEWAY_JWKS_URL` and
   `OP_GATEWAY_JWKS` as environment. The environment is part of the container's spec hash, so a rotation recreates
-  the containers; the 7-day overlap keeps tokens valid across that.
+  the containers.
 - **A fixed public base URL.** `iss` and `aud` need one stable host name: `OP_AI_GATEWAY_PUBLIC_URL`. While it is
   unset or the default, a `jwt` server cannot be created (`409 mcp.public_url_required`) and the workload document
   refuses to derive for an existing one instead of emitting a container that cannot verify anything.
@@ -18069,6 +18076,9 @@ them, and a private key whose loss (the capture key) makes every `jwt` container
 restored or a new one is made.
 
 **Rejected:** forwarding the client's token (the anti-goal), HS256 with a shared secret (every container could
-mint tokens), a JWKS only by URL (containers without a route to the gateway), and rotating without an overlap
-(in-flight tokens and not-yet-recreated containers would fail).
+mint tokens), a JWKS only by URL (containers without a route to the gateway), switching the signing key at the
+same moment the new key is published (a container not yet recreated would reject every new token), and removing
+the old key at the switch (tokens it signed in the last five minutes would fail). The injected `OP_`-prefixed
+names are reserved: an `mcp` definition may declare no `OP_` env or secret name (`400 container.env_invalid`),
+because the agent lets a secret win over env and would otherwise replace the gateway's trust anchor.
 
