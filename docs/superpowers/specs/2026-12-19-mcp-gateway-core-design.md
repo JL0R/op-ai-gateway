@@ -631,6 +631,14 @@ Both harnesses ask the provider to search:
   function tool without a schema (`internal/compat/anthropic.go`), so a local model that calls it
   produces a `tool_use` the client does not own. This is broken today.
 
+Both harnesses reach most local apps through **native passthrough** (`tryProxyNative`), not only
+the compat translate path. The emulation covers both paths: on passthrough targets it runs its
+rounds in the target's own wire flavour.
+
+**With the setting off**, Codex behaves exactly as today. Claude Code's `web_search_20250305`
+tool is **dropped** instead of being forwarded as a schema-less function, the broken behaviour
+described above, so the model simply has no search tool.
+
 With OpenAI or Anthropic as the target, the vendor searches. That stays unchanged: the emulation
 applies **only** when the resolved target is not the vendor that natively serves the tool.
 
