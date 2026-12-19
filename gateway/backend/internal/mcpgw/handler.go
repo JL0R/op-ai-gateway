@@ -203,8 +203,10 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 
 // serverFor builds the request's own *mcp.Server (the SDK calls it once per
 // HTTP request in stateless mode). It registers only the request's effective
-// tools, so the SDK's unknown-tool error covers every name outside the set,
-// and advertises tools with listChanged and nothing else.
+// tools plus the container servers' prompts, resources and templates, so the
+// SDK's unknown-tool error covers every name outside the set. It advertises
+// tools with listChanged, and prompts, resources and completions only where a
+// container server offers them (aggregate.go).
 func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	scope, ok := r.Context().Value(scopeKey{}).(*requestScope)
 	if !ok {

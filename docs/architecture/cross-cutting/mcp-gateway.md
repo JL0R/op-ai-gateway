@@ -873,8 +873,9 @@ set, naming, rate limit, approval and the call record.
   cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts. A
   request never waits for the refresh of a server that has a last known list: that list is served,
   also while the refresh runs in the background, and a failed refresh leaves the server without tools
-  until a later one succeeds. A server never reached contributes nothing; only a `tools/list` (and a
-  call to that very server) waits for such first lists, once for all of them with one overall 10 s
+  until a later one succeeds. A server never reached contributes nothing; only the list calls
+  (`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`) and a call to that very
+  server (`tools/call`, `prompts/get`, `resources/read`, `completion/complete`) wait for such first lists, once for all of them with one overall 10 s
   deadline while their refreshes run concurrently. `initialize`, `ping` and calls to other servers
   never wait for a list, in-process callers neither. A refresh that never reached the router (missing
   credentials, a refusal) does not count against the throttle and keeps a due refresh due. A change of the server (`NotifyChanged`, e.g. enabling it) makes
@@ -902,7 +903,14 @@ offer none.
   left out and logged). A resource URI becomes `mcp+gw://<slug>/<url.PathEscape(original)>`
   (`PrefixResourceURI`, inverted by `SplitResourceURI`): `file:///a b` is
   `mcp+gw://files/file:%2F%2F%2Fa%20b`. A resource template keeps its `{expressions}` and has only its
-  literal parts escaped, so a URI a client expands from it maps back to the container's own expansion.
+  literal parts escaped. A URI a client expands from it keeps the client's own escaping of the values
+  (RFC 6570), so `resources/read` unescapes only the gateway's part: the tail after the slug is matched
+  against the server's cached resources (exactly) and templates (their literals, in order), and the
+  expanded values are forwarded exactly as sent, which is what the container's own expansion gives
+  (`x%20y`, `a%2Fb` and `100%25` stay as they are). A tail the cache does not explain (a cold cache) is
+  unescaped as a whole. Embedded resources and resource links inside prompt messages are rewritten the
+  same way, and a read result's URIs are mapped to the exposed form (the requested URI is returned as
+  asked). Tool results keep the container's URIs.
   `/mcp/<slug>` leaves names and URIs unchanged. Lists are ordered by slug, then name or URI.
 - **Get, read, complete.** A receiving middleware answers `prompts/get`, `resources/read` and
   `completion/complete` itself, before the SDK looks the name up, so a prompt or URI that the cache does
@@ -911,8 +919,10 @@ offer none.
   JWT, the per-user instance); `resources/read` maps the URIs of the contents back to the exposed form.
   `completion/complete` routes by the prefixed prompt name or resource URI of its `ref`. A slug outside
   the request's set, and a `per_user` server for a service principal, are an unknown prompt (`-32602`) or
-  a resource not found, never a hint that the server exists. These calls are not rate limited and not
-  recorded as tool calls.
+  a resource not found, never a hint that the server exists. These calls count against the same per-server `calls_per_minute`
+  limit as `tools/call` (over it: a JSON-RPC internal error `rate_limited: retry after N s`), get one
+  structured log line (`mcp feature call`) and an OTel span (`mcp.<method>`), and are **not** written to
+  the persisted call log (that records tool calls; no schema change).
 - **Failures.** A container's own JSON-RPC error (an unknown prompt, a resource not found) passes
   through with its code and message. The router's answers use the vocabulary of the table in
   [§14.5](#145-reaching-the-container) as a JSON-RPC internal error (`-32603`) with the message
@@ -922,8 +932,11 @@ offer none.
   gateway does not signal prompt or resource list changes) and `completions` are advertised when a
   usable container server in the request's scope has cached prompts or resources (completions: when the
   container advertised them). Capabilities are decided at `initialize`, which never waits for a list, so
-  a usable server that was **never listed** counts as possibly offering them: a connection made before
-  its first list advertises them, and the first `prompts/list` or `resources/list` (which waits) then
-  tells the truth. The next connection no longer advertises a feature a listed server lacks.
+  a usable server that was **never listed** counts as possibly offering them, but only until its first
+  refresh has reached the router: a connection made before that advertises them, and the first
+  `prompts/list` or `resources/list` (which waits) then tells the truth. After a failed refresh nothing is
+  advertised for it until a list succeeds, and a listed server's missing features are not advertised.
+  A prompt, resource or template that cannot be exposed (name or URI invalid, refused by the SDK) is left
+  out and logged (`mcp.prompt_name_invalid`, `mcp.resource_uri_invalid`, `mcp.resource_template_invalid`).
 - **Not offered.** Resource subscriptions. The gateway's client side advertises no sampling or
   elicitation, so a container never asks for them.

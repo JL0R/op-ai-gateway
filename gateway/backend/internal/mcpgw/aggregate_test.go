@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -163,17 +165,25 @@ func TestResourcesURIRewrite(t *testing.T) {
 			if len(read.Contents) != 1 || read.Contents[0].URI != prefixed || read.Contents[0].Text != "body of "+orig {
 				t.Fatalf("read = %+v", read.Contents[0])
 			}
-			// A URI expanded from the template reaches the container as its own.
-			expanded := "mcp+gw://files/file:%2F%2F%2Fdir%2Fx_y"
-			read, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: expanded})
-			if err != nil {
-				t.Fatalf("template read: %v", err)
+			// A URI expanded from the template reaches the container as its own
+			// expansion: the values keep the client's escaping (a space, a
+			// slash, a percent sign and non-ASCII text all stay escaped).
+			values := []string{"x%20y", "a%2Fb", "100%25", "%C3%A4%C3%B6", "plain"}
+			var want []string
+			want = append(want, "read:file:///a b")
+			for _, v := range values {
+				expanded := "mcp+gw://files/file:%2F%2F%2Fdir%2F" + v
+				read, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: expanded})
+				if err != nil {
+					t.Fatalf("template read %s: %v", v, err)
+				}
+				if read.Contents[0].URI != expanded {
+					t.Fatalf("template read URI = %q, want %q", read.Contents[0].URI, expanded)
+				}
+				want = append(want, "read:file:///dir/"+v)
 			}
-			if read.Contents[0].URI != expanded {
-				t.Fatalf("template read URI = %q", read.Contents[0].URI)
-			}
-			if got := seen.all(); !slices.Equal(got, []string{"read:file:///a b", "read:file:///dir/x_y"}) {
-				t.Fatalf("container saw %v", got)
+			if got := seen.all(); !slices.Equal(got, want) {
+				t.Fatalf("container saw %v, want %v", got, want)
 			}
 			for _, bad := range []string{orig, "mcp+gw://other/" + orig} {
 				if _, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: bad}); !isResourceNotFound(err) {
@@ -358,8 +368,8 @@ func TestPerUserFeaturesHiddenFromServices(t *testing.T) {
 	}
 	svc := e.connect(t, "tokS", "/mcp", protoOld, nil, nil)
 	res, err = svc.ListPrompts(ctx, nil)
-	if err == nil && len(res.Prompts) != 0 {
-		t.Fatalf("service sees prompts %+v", res.Prompts)
+	if err != nil || len(res.Prompts) != 0 {
+		t.Fatalf("service prompts/list = %+v, %v; want an empty list", res, err)
 	}
 	if _, err := svc.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_alpha"}); !isRPCCode(err, jsonrpc.CodeInvalidParams) {
 		t.Fatalf("service prompts/get: %v", err)
@@ -414,5 +424,178 @@ func TestPeekListWaitCoversFeatureCalls(t *testing.T) {
 		if got := post(c.endpoint, c.slug, c.body).slug; got != c.want {
 			t.Errorf("%s: slug = %q, want %q", c.body, got, c.want)
 		}
+	}
+}
+
+func TestMatchResourceTemplate(t *testing.T) {
+	cases := []struct{ tail, tmpl, want string }{
+		{"file:%2F%2F%2Fdir%2Fx%20y", "file:///dir/{name}", "file:///dir/x%20y"},
+		{"file:%2F%2F%2Fdir%2Fa%2Fb%2Fc", "file:///dir/{+path}", "file:///dir/a%2Fb%2Fc"},
+		{"db:%2F%2Fh%2F7%2Frows", "db://h/{id}/rows", "db://h/7/rows"},
+		{"db:%2F%2Fh%2Fa%252Fb%2Frows", "db://h/{id}/rows", "db://h/a%252Fb/rows"},
+		{"file:%2F%2F%2Fdir%2F{name}", "file:///dir/{name}", "file:///dir/{name}"},
+	}
+	for _, c := range cases {
+		got, ok := matchResourceTemplate(c.tail, c.tmpl)
+		if !ok || got != c.want {
+			t.Errorf("match(%q, %q) = %q, %v; want %q", c.tail, c.tmpl, got, ok, c.want)
+		}
+	}
+	for _, c := range [][2]string{{"other%2Fx", "file:///dir/{name}"}, {"db:%2F%2Fh%2F7%2Fcols", "db://h/{id}/rows"}} {
+		if got, ok := matchResourceTemplate(c[0], c[1]); ok {
+			t.Errorf("match(%q, %q) = %q, want no match", c[0], c[1], got)
+		}
+	}
+}
+
+// TestPromptMessageResourceURIsRewritten: an embedded resource and a
+// resource link inside a prompt message get the exposed URI on /mcp and keep
+// their own on the single-server endpoint.
+func TestPromptMessageResourceURIsRewritten(t *testing.T) {
+	e := newRemoteEnv(t, `{}`, nil, "echo")
+	e.router.server.AddPrompt(&mcp.Prompt{Name: "docs"}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{
+			{Role: "user", Content: &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "file:///a b", Text: "x"}}},
+			{Role: "user", Content: &mcp.ResourceLink{URI: "file:///c", Name: "c"}},
+		}}, nil
+	})
+	ctx := context.Background()
+	uris := func(res *mcp.GetPromptResult) []string {
+		var out []string
+		for _, m := range res.Messages {
+			switch c := m.Content.(type) {
+			case *mcp.EmbeddedResource:
+				out = append(out, c.Resource.URI)
+			case *mcp.ResourceLink:
+				out = append(out, c.URI)
+			}
+		}
+		return out
+	}
+	agg := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	_, _ = agg.ListPrompts(ctx, nil)
+	res, err := agg.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uris(res); !slices.Equal(got, []string{PrefixResourceURI("files", "file:///a b"), PrefixResourceURI("files", "file:///c")}) {
+		t.Fatalf("aggregate URIs = %v", got)
+	}
+	single := e.connect(t, "tokA", "/mcp/files", protoOld, nil, nil)
+	res, err = single.GetPrompt(ctx, &mcp.GetPromptParams{Name: "docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uris(res); !slices.Equal(got, []string{"file:///a b", "file:///c"}) {
+		t.Fatalf("single-server URIs = %v", got)
+	}
+}
+
+// TestUnlistableServerStopsAdvertising: a server that never lists
+// successfully advertises prompts and resources only until its first refresh
+// has reached the router.
+func TestUnlistableServerStopsAdvertising(t *testing.T) {
+	e := newRemoteEnv(t, `{}`, nil, "echo")
+	e.router.setInject(func(*http.Request, string) (int, string, string) {
+		return http.StatusServiceUnavailable, "container.unavailable", "start_timeout"
+	})
+	first := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	if c := first.InitializeResult().Capabilities; c.Prompts == nil || c.Resources == nil {
+		t.Fatalf("before any refresh: %+v", c)
+	}
+	_ = listNames(t, first) // waits for the failing first list
+	waitIdle(t, e.g)
+	if c := e.connect(t, "tokA", "/mcp", protoOld, nil, nil).InitializeResult().Capabilities; c.Prompts != nil || c.Resources != nil || c.Completions != nil {
+		t.Fatalf("after a failed refresh: %+v", c)
+	}
+}
+
+func TestFeatureCallsAreRateLimited(t *testing.T) {
+	e := newRemoteEnv(t, `{}`, nil, "echo")
+	offerFeatures(e)
+	e.g.o.Settings = func(routing.McpServer) (int, string) { return 2, "" }
+	ctx := context.Background()
+	cs := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	_, _ = cs.ListPrompts(ctx, nil)
+	for i := 0; i < 2; i++ {
+		if _, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_alpha"}); err != nil {
+			t.Fatalf("get %d: %v", i, err)
+		}
+	}
+	_, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_alpha"})
+	var je *jsonrpc.Error
+	if !errors.As(err, &je) || !strings.HasPrefix(je.Message, "rate_limited: retry after") {
+		t.Fatalf("third call: %v", err)
+	}
+	// The bucket is the server's, shared with tools/call; none of these calls
+	// was written to the call log.
+	if res, _ := callText(t, cs, "files_echo"); res == nil || !res.IsError {
+		t.Fatalf("tools/call over the shared limit: %+v", res)
+	}
+	for _, row := range e.calls.all() {
+		if row.Tool == "alpha" || row.Tool == "files_alpha" {
+			t.Fatalf("feature call recorded: %+v", row)
+		}
+	}
+	if !strings.Contains(e.logs.String(), "mcp feature call") {
+		t.Fatal("no structured log line for a feature call")
+	}
+}
+
+func TestContainerErrorsPassThroughOnFeatureCalls(t *testing.T) {
+	e := newRemoteEnv(t, `{}`, nil, "echo")
+	offerFeatures(e)
+	ctx := context.Background()
+	cs := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	_, _ = cs.ListPrompts(ctx, nil)
+	// A prompt the container does not know: its own -32602 comes back.
+	_, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_missing"})
+	var je *jsonrpc.Error
+	if !errors.As(err, &je) || je.Code != jsonrpc.CodeInvalidParams || !strings.Contains(je.Message, `unknown prompt "missing"`) {
+		t.Fatalf("container error = %v", err)
+	}
+}
+
+func TestFeatureCallsReportMissingCredentials(t *testing.T) {
+	e := newRemoteEnv(t, perUserSettings, nil, "echo")
+	offerFeatures(e)
+	ctx := context.Background()
+	cs := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	_, _ = cs.ListPrompts(ctx, nil)
+	e.ienv.setMissing(true)
+	_, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: "files_alpha"})
+	var je *jsonrpc.Error
+	if !errors.As(err, &je) || !strings.HasPrefix(je.Message, "credentials_missing") {
+		t.Fatalf("prompts/get without credentials: %v", err)
+	}
+}
+
+// TestPromptsResourcesNeverAdvertiseListChanged: the gateway does not signal
+// prompt or resource list changes, so the capabilities say so; a failing
+// sub-list keeps the previous list.
+func TestFeatureCapabilitiesAndStaleSubLists(t *testing.T) {
+	e := newRemoteEnv(t, `{}`, nil, "echo")
+	offerFeatures(e)
+	ctx := context.Background()
+	cs := e.connect(t, "tokA", "/mcp", protoOld, nil, nil)
+	if res, err := cs.ListPrompts(ctx, nil); err != nil || len(res.Prompts) != 2 {
+		t.Fatalf("prompts = %+v, %v", res, err)
+	}
+	caps := e.connect(t, "tokA", "/mcp", protoOld, nil, nil).InitializeResult().Capabilities
+	if caps.Prompts == nil || caps.Prompts.ListChanged || caps.Resources == nil || caps.Resources.ListChanged || caps.Resources.Subscribe {
+		t.Fatalf("capabilities = %+v %+v", caps.Prompts, caps.Resources)
+	}
+	// The prompt list fails on the next refresh; tools succeed.
+	e.router.setInject(func(_ *http.Request, rpc string) (int, string, string) {
+		if rpc == "prompts/list" {
+			return http.StatusServiceUnavailable, "container.unavailable", "start_timeout"
+		}
+		return 0, "", ""
+	})
+	e.clock.advance(11 * time.Minute)
+	_, _ = cs.ListPrompts(ctx, nil) // starts the refresh in the background
+	waitIdle(t, e.g)
+	if res, err := cs.ListPrompts(ctx, nil); err != nil || len(res.Prompts) != 2 {
+		t.Fatalf("prompts after a failed sub-list = %+v, %v", res, err)
 	}
 }

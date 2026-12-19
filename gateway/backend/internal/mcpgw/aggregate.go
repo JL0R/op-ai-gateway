@@ -13,6 +13,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Prompts, resources and completions of container servers (spec §16.5). They
@@ -30,7 +32,7 @@ type featureItem[T any] struct {
 // remoteFeatures is what the container servers of one request offer.
 //
 // A usable container server that was never listed may still offer prompts or
-// resources: maybe says so, so that the capabilities of an initialize that
+// resources and no refresh has reached the router yet: maybe says so, so that the capabilities of an initialize that
 // ran before the first list do not rule them out for the whole session. The
 // list that follows (it waits for the first lists) then tells the truth.
 type remoteFeatures struct {
@@ -57,7 +59,11 @@ func (g *Gateway) features(p Principal, servers []routing.McpServer) remoteFeatu
 			continue
 		}
 		if !g.remote.lists.known(srv.ID) {
-			f.maybe, f.completions = true, true
+			// Never listed: it may offer them until a refresh has reached the
+			// router; after a failed one it offers nothing until a list works.
+			if !g.remote.lists.settled(srv.ID) {
+				f.maybe, f.completions = true, true
+			}
 			continue
 		}
 		l := g.remote.lists.lists(srv.ID, g.now(), g.remote.o.ListTTL)
@@ -107,24 +113,25 @@ func (s *requestScope) register(g *Gateway, srv *mcp.Server, f remoteFeatures) {
 		return strings.Compare(a.slug+"\x00"+a.item.URITemplate, b.slug+"\x00"+b.item.URITemplate)
 	})
 	s.addPrompts(g, srv, f)
-	s.addResources(srv, f)
+	s.addResources(g, srv, f)
 }
 
 // containerServer finds the container server slug in the request's set that
 // the principal can use (a per-user server is closed to a service). The
 // answer never says whether a server of that name exists.
-func (s *requestScope) containerServer(g *Gateway, slug string) (routing.McpServer, bool) {
+func (s *requestScope) containerServer(g *Gateway, slug string) (routing.McpServer, mcpconf.ContainerSettings, bool) {
 	if g.remote == nil || slug == "" {
-		return routing.McpServer{}, false
+		return routing.McpServer{}, mcpconf.ContainerSettings{}, false
 	}
 	i := slices.IndexFunc(s.servers, func(srv routing.McpServer) bool { return srv.Slug == slug })
 	if i < 0 {
-		return routing.McpServer{}, false
+		return routing.McpServer{}, mcpconf.ContainerSettings{}, false
 	}
-	if _, ok := g.remote.usable(s.principal, s.servers[i]); !ok {
-		return routing.McpServer{}, false
+	cs, ok := g.remote.usable(s.principal, s.servers[i])
+	if !ok {
+		return routing.McpServer{}, mcpconf.ContainerSettings{}, false
 	}
-	return s.servers[i], true
+	return s.servers[i], cs, true
 }
 
 // aggregateMiddleware answers prompts/get, resources/read and
@@ -163,24 +170,24 @@ func (g *Gateway) complete(ctx context.Context, scope *requestScope, req *mcp.Co
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing required 'ref' field"}
 	}
 	cp := *ref
-	var slug string
+	var srv routing.McpServer
+	var cs mcpconf.ContainerSettings
 	var ok bool
 	switch ref.Type {
 	case "ref/prompt":
-		slug, cp.Name, ok = scope.resolvePrompt(ref.Name)
+		var slug string
+		if slug, cp.Name, ok = scope.resolvePrompt(ref.Name); ok {
+			srv, cs, ok = scope.containerServer(g, slug)
+		}
 	case "ref/resource":
-		slug, cp.URI, ok = scope.resolveResource(ref.URI)
+		srv, cs, cp.URI, ok = g.resolveResource(scope, ref.URI)
 	}
-	if !ok {
-		return nil, bad
-	}
-	srv, ok := scope.containerServer(g, slug)
 	if !ok {
 		return nil, bad
 	}
 	params := &mcp.CompleteParams{Argument: req.Params.Argument, Context: req.Params.Context, Ref: &cp}
 	var out *mcp.CompleteResult
-	err := g.remote.passthrough(ctx, scope.principal, srv, func(ctx context.Context, s *mcp.ClientSession) error {
+	err := g.featureCall(ctx, scope, "completion/complete", srv, cs, func(ctx context.Context, s *mcp.ClientSession) error {
 		var err error
 		out, err = s.Complete(ctx, params)
 		return err
@@ -207,17 +214,49 @@ func (r *remote) usable(p Principal, srv routing.McpServer) (mcpconf.ContainerSe
 	return cs, true
 }
 
+// featureCall runs fn on srv's pooled session for a prompts/get,
+// resources/read or completion/complete. It counts against the same
+// per-server calls_per_minute limit as tools/call (over it: the internal
+// error "rate_limited: retry after N s"), opens a span and writes one
+// structured log line. It is not written to the persisted call log, which is
+// a record of tool calls.
+func (g *Gateway) featureCall(ctx context.Context, scope *requestScope, method string, srv routing.McpServer, cs mcpconf.ContainerSettings, fn func(context.Context, *mcp.ClientSession) error) error {
+	if !trace.SpanContextFromContext(ctx).IsValid() && scope.ctx != nil {
+		if sc := trace.SpanContextFromContext(scope.ctx); sc.IsValid() {
+			ctx = trace.ContextWithSpanContext(ctx, sc)
+		}
+	}
+	ctx, span := callTracer.Start(ctx, "mcp."+method)
+	defer span.End()
+	start := g.now()
+	outcome, code := OutcomeOK, ""
+	var err error
+	if limited, ok := g.admit(entry{srv: srv}, scope.principal); !ok {
+		outcome, code = OutcomeRateLimited, codeRateLimited
+		err = internalRPCError(resultTextOf(limited))
+	} else if err = g.remote.passthrough(ctx, scope.principal, srv, cs, fn); err != nil {
+		outcome = OutcomeToolError
+		var je *jsonrpc.Error
+		if errors.As(err, &je) {
+			code, _, _ = strings.Cut(je.Message, ":")
+		}
+		code = truncateUTF8(code, maxRecordedNameBytes)
+	}
+	span.SetAttributes(attribute.String("mcp.server_slug", srv.Slug), attribute.String("mcp.outcome", outcome))
+	g.logger().InfoContext(ctx, "mcp feature call",
+		"principal", scope.principal, "endpoint", scope.endpoint, "method", method,
+		"server_id", srv.ID, "server_slug", srv.Slug, "outcome", outcome, "error_code", code,
+		"duration_ms", g.now().Sub(start).Milliseconds())
+	return err
+}
+
 // passthrough runs fn on srv's pooled session as p and maps a failure to the
 // JSON-RPC error the client gets: a container error stays as it is (code,
 // message), the router's unavailable reasons become an internal error
 // "container_unavailable: <reason>" (the tool-error vocabulary), missing
 // credentials "credentials_missing: ...", and anything else a generic
-// internal error (logged).
-func (r *remote) passthrough(ctx context.Context, p Principal, srv routing.McpServer, fn func(context.Context, *mcp.ClientSession) error) error {
-	cs, ok := r.usable(p, srv)
-	if !ok {
-		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "unknown server"}
-	}
+// internal error (logged). The caller has checked that p may use srv.
+func (r *remote) passthrough(ctx context.Context, p Principal, srv routing.McpServer, cs mcpconf.ContainerSettings, fn func(context.Context, *mcp.ClientSession) error) error {
 	inst, refusal, err := r.instance(ctx, p, srv, cs)
 	if err != nil {
 		r.g.logger().WarnContext(ctx, "mcp: preparing a container request failed", "server_id", srv.ID, "error", err)

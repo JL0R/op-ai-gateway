@@ -51,19 +51,20 @@ func (s *requestScope) resolvePrompt(name string) (slug, orig string, ok bool) {
 	return SplitName(name)
 }
 
-// getPrompt answers prompts/get from the container, with the bare name.
+// getPrompt answers prompts/get from the container, with the bare name. The
+// resource URIs inside the messages are mapped to their exposed form.
 func (g *Gateway) getPrompt(ctx context.Context, scope *requestScope, req *mcp.GetPromptRequest) (mcp.Result, error) {
 	unknown := &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown prompt %q", truncateUTF8(req.Params.Name, maxRecordedNameBytes))}
 	slug, orig, ok := scope.resolvePrompt(req.Params.Name)
 	if !ok {
 		return nil, unknown
 	}
-	srv, ok := scope.containerServer(g, slug)
+	srv, cs, ok := scope.containerServer(g, slug)
 	if !ok {
 		return nil, unknown
 	}
 	var out *mcp.GetPromptResult
-	err := g.remote.passthrough(ctx, scope.principal, srv, func(ctx context.Context, s *mcp.ClientSession) error {
+	err := g.featureCall(ctx, scope, "prompts/get", srv, cs, func(ctx context.Context, s *mcp.ClientSession) error {
 		var err error
 		out, err = s.GetPrompt(ctx, &mcp.GetPromptParams{Name: orig, Arguments: req.Params.Arguments})
 		return err
@@ -74,5 +75,14 @@ func (g *Gateway) getPrompt(ctx context.Context, scope *requestScope, req *mcp.G
 	if out == nil {
 		return nil, unknown
 	}
-	return &mcp.GetPromptResult{Meta: out.Meta, Description: out.Description, Messages: out.Messages}, nil
+	res := &mcp.GetPromptResult{Meta: out.Meta, Description: out.Description, Messages: make([]*mcp.PromptMessage, 0, len(out.Messages))}
+	for _, m := range out.Messages {
+		if m == nil {
+			continue
+		}
+		cp := *m
+		cp.Content = scope.rewriteContent(srv.Slug, m.Content)
+		res.Messages = append(res.Messages, &cp)
+	}
+	return res, nil
 }

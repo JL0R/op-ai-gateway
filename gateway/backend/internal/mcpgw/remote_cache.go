@@ -33,8 +33,10 @@ import (
 //   - A prompt, resource or template list that cannot be made (the container
 //     does not offer the feature, or the call fails) keeps the previous one
 //     and never fails the refresh; only the tool list decides success.
-//   - A server never reached contributes no tools. Only a tools/list (and a
-//     call to that very server) waits for first lists, once for all of them
+//   - A server never reached contributes no tools. Only the list calls
+//     (tools, prompts, resources, resource templates) and a call to that very
+//     server (tools/call, prompts/get, resources/read, completion/complete)
+//     wait for first lists, once for all of them
 //     with one overall deadline of remoteListWait, the refreshes running
 //     concurrently; initialize, ping and calls to other servers never wait.
 //   - A change of the server (NotifyChanged, e.g. enabling it) makes one
@@ -73,8 +75,10 @@ type listEntry struct {
 	fetched   time.Time
 	attempted time.Time
 	due       bool
-	alwaysOn  bool
-	running   chan struct{}
+	// tried: a refresh reached the router once (whatever its result).
+	tried    bool
+	alwaysOn bool
+	running  chan struct{}
 }
 
 type listCache struct {
@@ -120,6 +124,15 @@ func (c *listCache) known(serverID string) bool {
 	defer c.mu.Unlock()
 	e := c.entries[serverID]
 	return e != nil && !e.fetched.IsZero()
+}
+
+// settled reports whether a refresh of serverID ever reached the router, so
+// that its capabilities are no longer a guess.
+func (c *listCache) settled(serverID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[serverID]
+	return e != nil && (e.tried || !e.fetched.IsZero())
 }
 
 // setAlwaysOn records whether serverID's container runs regardless of
@@ -187,6 +200,7 @@ func (r *remote) refresh(ctx context.Context, p Principal, srv routing.McpServer
 	c := r.lists
 	c.mu.Lock()
 	changed := false
+	e.tried = e.tried || contacted
 	switch {
 	case err == nil:
 		changed = e.fetched.IsZero() || !reflect.DeepEqual(e.lists.tools, lists.tools)
