@@ -654,8 +654,10 @@ applies **only** when the resolved target is not the vendor that natively serves
 5. **Usage:** every upstream round is an ordinary upstream call. Its tokens count on the one
    client request (one usage row, tokens summed), so budgets and limits see the real cost. Energy
    likewise.
-6. The 30 s write deadline does not apply to streaming responses today; the loop keeps the
-   stream alive by emitting the progress events below while it searches.
+6. While it searches, the loop keeps a streaming response alive by emitting the progress events
+   of §15.4. The builder checks how the existing deadlines and idle watchdogs of the two
+   streaming paths treat the extra rounds. For non-streaming requests the rounds run within
+   those paths' existing total deadline.
 
 ### 15.4 What the client sees
 
