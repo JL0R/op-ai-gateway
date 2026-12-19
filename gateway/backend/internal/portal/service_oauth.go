@@ -685,7 +685,8 @@ func (s *Service) revokeOAuthGrant(ctx context.Context, family, grantID string) 
 // token that is still a valid candidate. It creates the grant and answers an
 // access token (1 h) and a refresh token (30 days). A code presented twice
 // revokes what its first use issued and deletes that grant. Every failure is
-// an *OAuthError (invalid_request or invalid_grant) or a server error.
+// an *OAuthError (invalid_request, invalid_grant, or invalid_target for another
+// resource, RFC 8707 2.2) or a server error.
 func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
 		return OAuthTokenResponse{}, err
@@ -709,9 +710,11 @@ func (s *Service) ExchangeOAuthCode(ctx context.Context, req OAuthTokenRequest) 
 		return OAuthTokenResponse{}, err
 	}
 	now := s.clock()
-	if !now.Before(code.ExpiresAt) || code.ClientID != req.ClientID || code.RedirectURI != req.RedirectURI ||
-		(req.Resource != "" && req.Resource != code.Resource) {
+	if !now.Before(code.ExpiresAt) || code.ClientID != req.ClientID || code.RedirectURI != req.RedirectURI {
 		return OAuthTokenResponse{}, invalid
+	}
+	if req.Resource != "" && req.Resource != code.Resource {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidTarget, "resource is not the one the code was issued for")
 	}
 	if subtle.ConstantTimeCompare([]byte(oauthChallengeOf(req.CodeVerifier)), []byte(code.CodeChallenge)) != 1 {
 		return OAuthTokenResponse{}, invalid
@@ -775,8 +778,8 @@ func oauthChallengeOf(verifier string) string {
 // presented one is spent, so a failure to issue leaves the client its refresh
 // token. Presenting a spent refresh token again, or losing a concurrent
 // refresh of the same token, revokes every token of the grant and deletes it
-// (reuse detection). Failures are *OAuthError invalid_request or
-// invalid_grant, or a server error.
+// (reuse detection). Failures are *OAuthError invalid_request, invalid_grant
+// or invalid_target (another resource), or a server error.
 func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) (OAuthTokenResponse, error) {
 	if _, err := s.mcpPublicBase(); err != nil {
 		return OAuthTokenResponse{}, err
@@ -809,8 +812,11 @@ func (s *Service) RefreshOAuthToken(ctx context.Context, req OAuthTokenRequest) 
 		s.revokeOAuthGrant(ctx, tok.FamilyID, tok.GrantID)
 		return OAuthTokenResponse{}, invalid
 	}
-	if !now.Before(tok.ExpiresAt) || (req.Resource != "" && req.Resource != tok.Resource) {
+	if !now.Before(tok.ExpiresAt) {
 		return OAuthTokenResponse{}, invalid
+	}
+	if req.Resource != "" && req.Resource != tok.Resource {
+		return OAuthTokenResponse{}, oauthErr(OAuthErrInvalidTarget, "resource is not the one the refresh token was issued for")
 	}
 	grant, err := s.routes.OAuthGrant(ctx, tok.GrantID)
 	if errors.Is(err, storeerr.ErrNotFound) {

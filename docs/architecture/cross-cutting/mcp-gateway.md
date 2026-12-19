@@ -1278,7 +1278,8 @@ field once) and answers the RFC 6749 token response or `{"error","error_descript
   unreserved characters (`invalid_request` otherwise). The code is consumed atomically first; then an
   expired code (60 s), another `client_id`, `redirect_uri` or `resource` (an absent `resource` is the
   code's), a verifier whose S256 hash is not the challenge, or a parent token that is no longer a
-  candidate (read live) is `invalid_grant`. The exchange creates the grant (its id derived from the
+  candidate (read live) is `invalid_grant`, except that another `resource` is `invalid_target` (RFC
+  8707 2.2). The exchange creates the grant (its id derived from the
   code's hash) and issues an **access token** (`opmcp_at_` plus 43 base64url characters, 1 hour) and a
   **refresh token** (`opmcp_rt_` plus 43, 30 days), both stored as SHA-256 hashes, bound to the
   client, the grant and the resource, with the code's hash as their family. A code presented a
@@ -1289,7 +1290,8 @@ field once) and answers the RFC 6749 token response or `{"error","error_descript
 - **`refresh_token`** needs `refresh_token` and `client_id`. An unknown, revoked or expired token,
   another client's, one for another `resource`, a grant that is gone or a parent that is no longer a
   candidate (the exchange's rule, read live: disabled, expired, without `gateway:use` or with
-  `mcp_access: none`) is `invalid_grant` (a deleted parent also deletes the grant). The token is
+  `mcp_access: none`) is `invalid_grant` (a deleted parent also deletes the grant); one for another
+  `resource` is `invalid_target`. The token is
   **rotated**: a new access token and refresh token (30 days from now, so the lifetime slides) are
   stored first, then the presented one is spent, so a failure in between leaves the client its
   refresh token. Presenting a **spent refresh token** again, or losing the rotation to a concurrent

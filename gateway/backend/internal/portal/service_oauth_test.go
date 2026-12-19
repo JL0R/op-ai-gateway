@@ -356,12 +356,15 @@ func TestPKCEAndCodeRules(t *testing.T) {
 		"wrong verifier":     func(r *OAuthTokenRequest) { r.CodeVerifier = oauthTestVerifier + "x" },
 		"other redirect_uri": func(r *OAuthTokenRequest) { r.RedirectURI = "http://127.0.0.1:1234/other" },
 		"other client_id":    func(r *OAuthTokenRequest) { r.ClientID = "oc_other" },
-		"other resource":     func(r *OAuthTokenRequest) { r.Resource = oauthTestBase + "/mcp/ws" },
 	}
 	for name, mutate := range bad {
 		if _, err := e.exchange(e.code(t, resource, "tok_p"), mutate); oauthCode(err) != "invalid_grant" {
 			t.Errorf("%s = %v; want invalid_grant", name, err)
 		}
+	}
+	// Another resource is invalid_target (RFC 8707 2.2).
+	if _, err := e.exchange(e.code(t, resource, "tok_p"), func(r *OAuthTokenRequest) { r.Resource = oauthTestBase + "/mcp/ws" }); oauthCode(err) != "invalid_target" {
+		t.Errorf("other resource = %v; want invalid_target", err)
 	}
 	if _, err := e.exchange(e.code(t, resource, "tok_p"), func(r *OAuthTokenRequest) { r.CodeVerifier = "" }); oauthCode(err) != "invalid_request" {
 		t.Errorf("no verifier = %v; want invalid_request", err)
@@ -451,8 +454,8 @@ func TestRefreshRotationAndReuseDetection(t *testing.T) {
 	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: "oc_other"}); oauthCode(err) != "invalid_grant" {
 		t.Fatalf("refresh by another client = %v", err)
 	}
-	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: e.clientID, Resource: oauthTestBase + "/mcp/ws"}); oauthCode(err) != "invalid_grant" {
-		t.Fatalf("refresh for another resource = %v", err)
+	if _, err := e.s.RefreshOAuthToken(context.Background(), OAuthTokenRequest{RefreshToken: first.RefreshToken, ClientID: e.clientID, Resource: oauthTestBase + "/mcp/ws"}); oauthCode(err) != "invalid_target" {
+		t.Fatalf("refresh for another resource = %v, want invalid_target", err)
 	}
 	if _, err := e.refresh(first.AccessToken); oauthCode(err) != "invalid_grant" {
 		t.Fatalf("refresh with an access token = %v", err)
