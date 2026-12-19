@@ -180,6 +180,7 @@ var migrations = []migration{
 	{version: 144, name: "storage_github", up: migration144Up},
 	{version: 145, name: "workload_servers_foundation", up: migration145Up},
 	{version: 146, name: "workload_docker_runtime", up: migration146Up},
+	{version: 147, name: "mcp_gateway_core", up: migration147Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6359,6 +6360,93 @@ func migration146Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		// container_id) order; the partial index holds only those, so the walk
 		// never scans the priced history.
 		`create index if not exists idx_workload_container_energy_unpriced on workload_container_energy(bucket_start, container_id) where energy_source = ''`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration147Up lays the MCP gateway core. mcp_servers holds every MCP server
+// instance (kind, enabled flag, JSON settings with sealed secrets).
+// resource_group_mcp_servers and token_mcp_servers are link tables with real
+// foreign keys on both sides, all on delete cascade; api_tokens.mcp_access
+// (none, all or selected) defaults to none, existing tokens included.
+// mcp_images keeps the sealed result blobs of the image tools and cascades with
+// its server. mcp_tool_calls has NO foreign keys, so the call record outlives a
+// deleted server or token; the server slug is copied into each row. The system
+// settings mcp_enabled and mcp_call_retention_days need no rows: absent means
+// off and 90 days.
+func migration147Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	if err := addColumnIfMissing(ctx, tx, dl, "api_tokens", "mcp_access text not null default 'none'"); err != nil {
+		return err
+	}
+	stmts := []string{
+		`create table if not exists mcp_servers (
+			id text primary key,
+			slug text not null unique,
+			name text not null,
+			description text not null default '',
+			kind text not null,
+			enabled integer not null default 0,
+			settings text not null default '{}',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null
+		)`,
+		`create table if not exists resource_group_mcp_servers (
+			resource_group_id text not null,
+			mcp_server_id text not null,
+			created_at ` + ts + ` not null,
+			unique(resource_group_id, mcp_server_id),
+			foreign key(resource_group_id) references resource_groups(id) on delete cascade,
+			foreign key(mcp_server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_resource_group_mcp_servers_server on resource_group_mcp_servers(mcp_server_id)`,
+		`create table if not exists token_mcp_servers (
+			token_id text not null,
+			mcp_server_id text not null,
+			unique(token_id, mcp_server_id),
+			foreign key(token_id) references api_tokens(id) on delete cascade,
+			foreign key(mcp_server_id) references mcp_servers(id) on delete cascade
+		)`,
+		`create index if not exists idx_token_mcp_servers_server on token_mcp_servers(mcp_server_id)`,
+		`create table if not exists mcp_tool_calls (
+			id text primary key,
+			at ` + ts + ` not null,
+			server_id text not null default '',
+			server_slug text not null default '',
+			tool text not null default '',
+			user_id text not null default '',
+			service_id text not null default '',
+			token_id text not null default '',
+			project_id text not null default '',
+			endpoint text not null default '',
+			duration_ms integer not null default 0,
+			outcome text not null default '',
+			error_code text not null default '',
+			client_name text not null default '',
+			client_version text not null default '',
+			oauth_client_id text not null default ''
+		)`,
+		`create index if not exists idx_mcp_tool_calls_server on mcp_tool_calls(server_id, at)`,
+		`create index if not exists idx_mcp_tool_calls_token on mcp_tool_calls(token_id, at)`,
+		`create index if not exists idx_mcp_tool_calls_at on mcp_tool_calls(at)`,
+		`create table if not exists mcp_images (
+			id text primary key,
+			server_id text not null references mcp_servers(id) on delete cascade,
+			principal text not null,
+			token_id text not null default '',
+			created_at ` + ts + ` not null,
+			expires_at ` + ts + ` not null,
+			mime_type text not null,
+			key_version integer not null default 0,
+			blob ` + dl.blobType() + ` not null
+		)`,
+		`create index if not exists idx_mcp_images_principal on mcp_images(principal, created_at)`,
+		`create index if not exists idx_mcp_images_expires on mcp_images(expires_at)`,
 	}
 	for _, stmt := range stmts {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/store"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,10 +16,14 @@ import (
 )
 
 type MemoryDirectory struct {
-	mu                sync.RWMutex
-	auth              *auth.TokenStore
-	users             map[string]store.User
-	tokens            map[string]store.TokenRecord
+	mu     sync.RWMutex
+	auth   *auth.TokenStore
+	users  map[string]store.User
+	tokens map[string]store.TokenRecord
+	// tokenMcpServers mirrors token_mcp_servers: tokenID -> selected server
+	// ids, sorted. It cascades with the token here; the server side is
+	// RemoveMcpServerFromTokens (the directory cannot see the MCP server store).
+	tokenMcpServers   map[string][]string
 	sessions          map[string]store.Session
 	setPasswordTokens map[string]store.SetPasswordToken
 	// groups/members/managers back the GroupStore interface (see
@@ -47,6 +52,7 @@ func NewMemoryDirectory(authStore *auth.TokenStore) *MemoryDirectory {
 		auth:              authStore,
 		users:             map[string]store.User{},
 		tokens:            map[string]store.TokenRecord{},
+		tokenMcpServers:   map[string][]string{},
 		sessions:          map[string]store.Session{},
 		setPasswordTokens: map[string]store.SetPasswordToken{},
 		groups:            map[string]store.UserGroup{},
@@ -161,6 +167,7 @@ func (m *MemoryDirectory) CreatePlainToken(ctx context.Context, token store.Toke
 		SendUsageLimits:                token.SendUsageLimits,
 		CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 		DecisionsEmulation:             token.DecisionsEmulation,
+		McpAccess:                      token.McpAccess,
 	}, secret)
 	return nil
 }
@@ -224,6 +231,7 @@ func (m *MemoryDirectory) SetServiceTokensState(ctx context.Context, serviceID s
 			SendUsageLimits:                token.SendUsageLimits,
 			CodexModelSwitchPrompt:         token.CodexModelSwitchPrompt,
 			DecisionsEmulation:             token.DecisionsEmulation,
+			McpAccess:                      token.McpAccess,
 		})
 	}
 	return nil
@@ -241,6 +249,7 @@ func (m *MemoryDirectory) DeleteTokensByService(ctx context.Context, serviceID s
 			continue
 		}
 		delete(m.tokens, id)
+		delete(m.tokenMcpServers, id)
 		m.auth.RemoveToken(id)
 	}
 	return nil
@@ -317,6 +326,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 	existing.SendUsageLimits = token.SendUsageLimits
 	existing.CodexModelSwitchPrompt = token.CodexModelSwitchPrompt
 	existing.DecisionsEmulation = token.DecisionsEmulation
+	existing.McpAccess = token.McpAccess
 	m.tokens[token.ID] = existing
 	bearer := auth.Token{
 		ID:                 existing.ID,
@@ -351,6 +361,7 @@ func (m *MemoryDirectory) UpdateTokenMetadata(ctx context.Context, token store.T
 		SendUsageLimits:                existing.SendUsageLimits,
 		CodexModelSwitchPrompt:         existing.CodexModelSwitchPrompt,
 		DecisionsEmulation:             existing.DecisionsEmulation,
+		McpAccess:                      existing.McpAccess,
 	}
 	// A service token's bearer also carries its service's disabled state and
 	// allowlist (SetServiceTokensState); an edit must not reset them, so it goes
@@ -429,6 +440,7 @@ func (m *MemoryDirectory) DeleteToken(ctx context.Context, id string) error {
 		return store.ErrNotFound
 	}
 	delete(m.tokens, id)
+	delete(m.tokenMcpServers, id)
 	m.auth.RemoveToken(id)
 	return nil
 }
@@ -1166,4 +1178,56 @@ func (m *MemoryDirectory) CoupledProjectsByGroup(ctx context.Context, groupID st
 	}
 	sortProjects(out)
 	return out, nil
+}
+
+// TokenMcpServers lists the server ids the token selected, sorted; never nil.
+// An unknown token is ErrNotFound.
+func (m *MemoryDirectory) TokenMcpServers(_ context.Context, tokenID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.tokens[tokenID]; !ok {
+		return nil, store.ErrNotFound
+	}
+	return append([]string{}, m.tokenMcpServers[tokenID]...), nil
+}
+
+// ReplaceTokenMcpServers makes serverIDs the token's whole selection
+// (duplicates collapse). An unknown token is ErrNotFound. The directory holds
+// no MCP servers, so unlike the SQL foreign key it cannot reject an unknown
+// server id; the portal service checks the grant first.
+func (m *MemoryDirectory) ReplaceTokenMcpServers(_ context.Context, tokenID string, serverIDs []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tokens[tokenID]; !ok {
+		return store.ErrNotFound
+	}
+	set := make([]string, 0, len(serverIDs))
+	for _, id := range serverIDs {
+		if !slices.Contains(set, id) {
+			set = append(set, id)
+		}
+	}
+	sort.Strings(set)
+	if len(set) == 0 {
+		delete(m.tokenMcpServers, tokenID)
+		return nil
+	}
+	m.tokenMcpServers[tokenID] = set
+	return nil
+}
+
+// RemoveMcpServerFromTokens drops serverID from every token's selection: the
+// memory twin of the token_mcp_servers cascade on mcp_servers.
+func (m *MemoryDirectory) RemoveMcpServerFromTokens(_ context.Context, serverID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for tokenID, ids := range m.tokenMcpServers {
+		kept := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == serverID })
+		if len(kept) == 0 {
+			delete(m.tokenMcpServers, tokenID)
+			continue
+		}
+		m.tokenMcpServers[tokenID] = kept
+	}
+	return nil
 }

@@ -424,6 +424,18 @@ func (_d *RoutingStoreWithTracing) CreateMapping(ctx context.Context, mapping _s
 	return _d.Store.CreateMapping(ctx, mapping)
 }
 
+func (_d *RoutingStoreWithTracing) CreateMcpServer(ctx context.Context, s _sourceRouting.McpServer) (m1 _sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateMcpServer(ctx, s)
+}
+
 func (_d *RoutingStoreWithTracing) CreateMirrorCacheDelete(ctx context.Context, d _sourceRouting.MirrorCacheDelete) (err error) {
 	ctx, span := Start(ctx, "routing.Store.CreateMirrorCacheDelete")
 	defer span.End()
@@ -686,6 +698,18 @@ func (_d *RoutingStoreWithTracing) DeleteMappingReasoning(ctx context.Context, m
 		}
 	}()
 	return _d.Store.DeleteMappingReasoning(ctx, mappingID)
+}
+
+func (_d *RoutingStoreWithTracing) DeleteMcpServer(ctx context.Context, id string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMcpServer(ctx, id)
 }
 
 func (_d *RoutingStoreWithTracing) DeleteMirrorIdentity(ctx context.Context, serverID string, kind string) (err error) {
@@ -976,6 +1000,30 @@ func (_d *RoutingStoreWithTracing) InsertBenchmarkRun(ctx context.Context, run _
 	return _d.Store.InsertBenchmarkRun(ctx, run)
 }
 
+func (_d *RoutingStoreWithTracing) InsertMcpImage(ctx context.Context, img _sourceRouting.McpImage, maxPerPrincipal int) (err error) {
+	ctx, span := Start(ctx, "routing.Store.InsertMcpImage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InsertMcpImage(ctx, img, maxPerPrincipal)
+}
+
+func (_d *RoutingStoreWithTracing) InsertMcpToolCall(ctx context.Context, c _sourceRouting.McpToolCall) (err error) {
+	ctx, span := Start(ctx, "routing.Store.InsertMcpToolCall")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InsertMcpToolCall(ctx, c)
+}
+
 func (_d *RoutingStoreWithTracing) InsertServerAvailabilitySample(ctx context.Context, sample _sourceRouting.ServerAvailabilitySample) (err error) {
 	ctx, span := Start(ctx, "routing.Store.InsertServerAvailabilitySample")
 	defer span.End()
@@ -1118,6 +1166,90 @@ func (_d *RoutingStoreWithTracing) MarkMirrorCacheDeleteProgress(ctx context.Con
 		}
 	}()
 	return _d.Store.MarkMirrorCacheDeleteProgress(ctx, id, at)
+}
+
+func (_d *RoutingStoreWithTracing) McpImage(ctx context.Context, id string) (m1 _sourceRouting.McpImage, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpImage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpImage(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) McpServer(ctx context.Context, id string) (m1 _sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpServer(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) McpServerBySlug(ctx context.Context, slug string) (m1 _sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpServerBySlug")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpServerBySlug(ctx, slug)
+}
+
+func (_d *RoutingStoreWithTracing) McpServerIDsInResourceGroups(ctx context.Context, rgIDs []string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpServerIDsInResourceGroups")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpServerIDsInResourceGroups(ctx, rgIDs)
+}
+
+func (_d *RoutingStoreWithTracing) McpServers(ctx context.Context) (ma1 []_sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpServers(ctx)
+}
+
+func (_d *RoutingStoreWithTracing) McpToolCallsByServer(ctx context.Context, serverID string, limit int) (ma1 []_sourceRouting.McpToolCall, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpToolCallsByServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpToolCallsByServer(ctx, serverID, limit)
+}
+
+func (_d *RoutingStoreWithTracing) McpToolCallsByToken(ctx context.Context, tokenID string, limit int) (ma1 []_sourceRouting.McpToolCall, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpToolCallsByToken")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpToolCallsByToken(ctx, tokenID, limit)
 }
 
 func (_d *RoutingStoreWithTracing) MirrorIdentities(ctx context.Context) (ma1 []_sourceRouting.MirrorIdentity, err error) {
@@ -1324,6 +1456,30 @@ func (_d *RoutingStoreWithTracing) PruneBenchmarkRuns(ctx context.Context, befor
 	return _d.Store.PruneBenchmarkRuns(ctx, before)
 }
 
+func (_d *RoutingStoreWithTracing) PruneExpiredMcpImages(ctx context.Context, now time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneExpiredMcpImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneExpiredMcpImages(ctx, now)
+}
+
+func (_d *RoutingStoreWithTracing) PruneMcpToolCalls(ctx context.Context, before time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.PruneMcpToolCalls")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.PruneMcpToolCalls(ctx, before)
+}
+
 func (_d *RoutingStoreWithTracing) PruneRPCSessions(ctx context.Context, before time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.PruneRPCSessions")
 	defer span.End()
@@ -1490,6 +1646,18 @@ func (_d *RoutingStoreWithTracing) RemoveResourceGroupContainer(ctx context.Cont
 		}
 	}()
 	return _d.Store.RemoveResourceGroupContainer(ctx, rgID, containerID)
+}
+
+func (_d *RoutingStoreWithTracing) RemoveResourceGroupMcpServer(ctx context.Context, rgID string, serverID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.RemoveResourceGroupMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.RemoveResourceGroupMcpServer(ctx, rgID, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) RemoveResourceGroupProvision(ctx context.Context, rgID string, kind string, targetID string) (err error) {
@@ -1684,6 +1852,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupIDsByStorageProvisionTargets(ctx
 	return _d.Store.ResourceGroupIDsByStorageProvisionTargets(ctx, kind, targetIDs)
 }
 
+func (_d *RoutingStoreWithTracing) ResourceGroupMcpServers(ctx context.Context, rgID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupMcpServers(ctx, rgID)
+}
+
 func (_d *RoutingStoreWithTracing) ResourceGroupProvisions(ctx context.Context, rgID string) (ra1 []_sourceRouting.ResourceGroupProvision, err error) {
 	ctx, span := Start(ctx, "routing.Store.ResourceGroupProvisions")
 	defer span.End()
@@ -1766,6 +1946,18 @@ func (_d *RoutingStoreWithTracing) ResourceGroupsByContainer(ctx context.Context
 		}
 	}()
 	return _d.Store.ResourceGroupsByContainer(ctx, containerID)
+}
+
+func (_d *RoutingStoreWithTracing) ResourceGroupsByMcpServer(ctx context.Context, serverID string) (sa1 []string, err error) {
+	ctx, span := Start(ctx, "routing.Store.ResourceGroupsByMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.ResourceGroupsByMcpServer(ctx, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) ResourceGroupsByServer(ctx context.Context, serverID string) (ra1 []_sourceRouting.ResourceGroup, err error) {
@@ -2138,6 +2330,18 @@ func (_d *RoutingStoreWithTracing) SetResourceGroupContainer(ctx context.Context
 		}
 	}()
 	return _d.Store.SetResourceGroupContainer(ctx, rgID, containerID)
+}
+
+func (_d *RoutingStoreWithTracing) SetResourceGroupMcpServer(ctx context.Context, rgID string, serverID string) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetResourceGroupMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetResourceGroupMcpServer(ctx, rgID, serverID)
 }
 
 func (_d *RoutingStoreWithTracing) SetResourceGroupProvision(ctx context.Context, rgID string, kind string, targetID string) (err error) {
@@ -2810,6 +3014,18 @@ func (_d *RoutingStoreWithTracing) UpdateMappingOpportunisticMetrics(ctx context
 		}
 	}()
 	return _d.Store.UpdateMappingOpportunisticMetrics(ctx, id, genSample, promptSample, alpha, at)
+}
+
+func (_d *RoutingStoreWithTracing) UpdateMcpServer(ctx context.Context, s _sourceRouting.McpServer) (m1 _sourceRouting.McpServer, err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateMcpServer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateMcpServer(ctx, s)
 }
 
 func (_d *RoutingStoreWithTracing) UpdateMirrorPrefillRun(ctx context.Context, run _sourceRouting.MirrorPrefillRun) (err error) {

@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
 
@@ -228,6 +229,45 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, s *SQLStore) {
 		for table, cov := range tables {
 			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+	})
+}
+
+// TestMcpSchemaColumnsAllCovered is the #84 guard applied to the MCP gateway
+// tables (migration 147) and api_tokens.mcp_access. mcp_servers, the two link
+// tables, mcp_tool_calls and mcp_images round-trip every column through
+// TestMcpServerStoreConformance (distinct non-zero values, DeepEqual on the
+// read-back); token_mcp_servers and api_tokens.mcp_access through
+// TestSQLTokenMcpAccessAndServers. container_id of routing.McpServer is not a
+// column yet.
+func TestMcpSchemaColumnsAllCovered(t *testing.T) {
+	tables := map[string]columnCoverage{
+		"mcp_servers": {
+			seeded: []string{"created_at", "description", "enabled", "id", "kind", "name", "settings", "slug", "updated_at"},
+		},
+		"resource_group_mcp_servers": {
+			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},
+		},
+		"token_mcp_servers": {
+			seeded: []string{"mcp_server_id", "token_id"},
+		},
+		"mcp_tool_calls": {
+			seeded: []string{
+				"at", "client_name", "client_version", "duration_ms", "endpoint", "error_code", "id", "oauth_client_id",
+				"outcome", "project_id", "server_id", "server_slug", "service_id", "token_id", "tool", "user_id",
+			},
+		},
+		"mcp_images": {
+			seeded: []string{"blob", "created_at", "expires_at", "id", "key_version", "mime_type", "principal", "server_id", "token_id"},
+		},
+	}
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		for table, cov := range tables {
+			assertColumnCoverage(context.Background(), t, s, table, cov)
+		}
+		// api_tokens is shared with other features; only the new column is pinned here.
+		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "mcp_access") {
+			t.Error("api_tokens.mcp_access missing")
 		}
 	})
 }

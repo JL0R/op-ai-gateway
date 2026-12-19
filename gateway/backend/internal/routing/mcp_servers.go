@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package routing
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// McpServer is one MCP server instance the gateway offers (migration 147).
+// Settings is a JSON object whose secret values are sealed (enc:); the store
+// keeps it verbatim. ContainerID stays empty until container-backed servers
+// exist.
+type McpServer struct {
+	ID          string
+	Slug        string
+	Name        string
+	Description string
+	Kind        string
+	Enabled     bool
+	Settings    json.RawMessage
+	ContainerID string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// McpToolCall is one tools/call record: who called which tool on which server
+// and how it ended. It carries no arguments and no results.
+type McpToolCall struct {
+	ID            string
+	At            time.Time
+	ServerID      string
+	ServerSlug    string
+	Tool          string
+	UserID        string
+	ServiceID     string
+	TokenID       string
+	ProjectID     string
+	Endpoint      string
+	DurationMs    int64
+	Outcome       string
+	ErrorCode     string
+	ClientName    string
+	ClientVersion string
+	OAuthClientID string
+}
+
+// McpImage is one stored image result of an image tool. Blob is sealed by the
+// caller (KeyVersion names the key); the store never opens it.
+type McpImage struct {
+	ID         string
+	ServerID   string
+	Principal  string
+	TokenID    string
+	MimeType   string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	KeyVersion int
+	Blob       []byte
+}
+
+// McpServerStore persists MCP server instances, their resource-group grants,
+// the call record and the image ids.
+type McpServerStore interface {
+	// CreateMcpServer stores a new instance and returns it as stored. A
+	// duplicate slug or id is ErrConflict.
+	CreateMcpServer(ctx context.Context, s McpServer) (McpServer, error)
+	// UpdateMcpServer writes every column except id, slug and created_at and
+	// returns the stored row. An unknown id is ErrNotFound.
+	UpdateMcpServer(ctx context.Context, s McpServer) (McpServer, error)
+	// DeleteMcpServer removes the instance; its resource-group links, token
+	// selections and image ids go with it, the call records stay. An unknown id
+	// is ErrNotFound.
+	DeleteMcpServer(ctx context.Context, id string) error
+	// McpServer returns the instance by id, or ErrNotFound.
+	McpServer(ctx context.Context, id string) (McpServer, error)
+	// McpServerBySlug returns the instance by slug, or ErrNotFound.
+	McpServerBySlug(ctx context.Context, slug string) (McpServer, error)
+	// McpServers lists every instance ordered by id; never nil.
+	McpServers(ctx context.Context) ([]McpServer, error)
+	// SetResourceGroupMcpServer links the server into the group, idempotent. An
+	// unknown group or server is ErrNotFound.
+	SetResourceGroupMcpServer(ctx context.Context, rgID, serverID string) error
+	// RemoveResourceGroupMcpServer unlinks; a no-op when not linked.
+	RemoveResourceGroupMcpServer(ctx context.Context, rgID, serverID string) error
+	// ResourceGroupMcpServers lists the server ids linked into rgID in link
+	// order; never nil.
+	ResourceGroupMcpServers(ctx context.Context, rgID string) ([]string, error)
+	// ResourceGroupsByMcpServer lists the ids of the groups the server is linked
+	// into, sorted; never nil.
+	ResourceGroupsByMcpServer(ctx context.Context, serverID string) ([]string, error)
+	// McpServerIDsInResourceGroups returns the distinct server ids linked into
+	// any of rgIDs, sorted; never nil.
+	McpServerIDsInResourceGroups(ctx context.Context, rgIDs []string) ([]string, error)
+	// InsertMcpToolCall appends one call record.
+	InsertMcpToolCall(ctx context.Context, c McpToolCall) error
+	// McpToolCallsByServer lists the server's newest calls first, at most
+	// limit; never nil.
+	McpToolCallsByServer(ctx context.Context, serverID string, limit int) ([]McpToolCall, error)
+	// McpToolCallsByToken lists the token's newest calls first, at most limit;
+	// never nil.
+	McpToolCallsByToken(ctx context.Context, tokenID string, limit int) ([]McpToolCall, error)
+	// PruneMcpToolCalls deletes the records older than before and returns how
+	// many.
+	PruneMcpToolCalls(ctx context.Context, before time.Time) (int64, error)
+	// InsertMcpImage stores the image and, in the same transaction, evicts the
+	// principal's oldest images beyond maxPerPrincipal (a value below 1 keeps
+	// no limit). An unknown server is ErrNotFound, a duplicate id ErrConflict.
+	InsertMcpImage(ctx context.Context, img McpImage, maxPerPrincipal int) error
+	// McpImage returns the image by id, or ErrNotFound. The caller checks the
+	// principal and the expiry.
+	McpImage(ctx context.Context, id string) (McpImage, error)
+	// PruneExpiredMcpImages deletes the images whose expires_at is before now
+	// and returns how many.
+	PruneExpiredMcpImages(ctx context.Context, now time.Time) (int64, error)
+}

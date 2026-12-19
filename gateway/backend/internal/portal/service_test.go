@@ -1283,6 +1283,14 @@ func (f *fakeTokens) DeleteToken(ctx context.Context, id string) error {
 	return store.ErrNotFound
 }
 
+func (f *fakeTokens) TokenMcpServers(context.Context, string) ([]string, error) {
+	return []string{}, nil
+}
+
+func (f *fakeTokens) ReplaceTokenMcpServers(context.Context, string, []string) error { return nil }
+
+func (f *fakeTokens) RemoveMcpServerFromTokens(context.Context, string) error { return nil }
+
 func (f *fakeTokens) SetTokenLastUsedModel(ctx context.Context, tokenID, model string) error {
 	for i, record := range f.records {
 		if record.ID == tokenID {

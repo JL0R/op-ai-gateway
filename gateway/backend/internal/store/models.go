@@ -223,6 +223,10 @@ type TokenRecord struct {
 	// (#380). Stored as api_tokens.decisions_emulation; ungated and editable
 	// through UpdateTokenMetadata.
 	DecisionsEmulation bool
+	// McpAccess is the token's MCP access setting (none, all or selected),
+	// stored as api_tokens.mcp_access; an empty value is read as none. The
+	// selected servers live in token_mcp_servers, not on this record.
+	McpAccess string
 }
 
 // UserUIPreference is one per-user UI preference: an opaque JSON value stored

@@ -204,7 +204,7 @@ Rules that keep this safe over time:
 
 - **Forward-only, append-only.** New entries are appended with the next
   version number; an already-shipped migration is never edited or reordered.
-- **Only-pending.** A fresh install runs all 146 migrations in order, same as
+- **Only-pending.** A fresh install runs all 147 migrations in order, same as
   an upgrade from any earlier version — there is no separate "fresh schema"
   path that could drift from the migration history. `baselineUp` (version 1)
   is a frozen v1 snapshot; every table introduced later (`user_groups`,
@@ -697,6 +697,22 @@ on the target), and `model_settings` and `model_group_members` (both keyed on th
 gateway model **name**, not a mapping id). The consequence worth knowing:
 **principal limits do not cascade with their principal**, in either driver.
 "Completing" the memory cascade here would be a divergence *from* SQL.
+
+**The MCP gateway tables cascade as follows, on all three drivers** (migration 147,
+[Data Model](../reference/data-model.md#mcp-gateway)). Deleting an `mcp_servers` row
+removes its `resource_group_mcp_servers` links, its `token_mcp_servers`
+selections and its `mcp_images`; deleting a resource group removes its links;
+deleting an `api_tokens` row removes its selection. `mcp_tool_calls` has **no**
+foreign keys, so the call record survives all of these (the same reason as
+`usage_events` and `workload_container_energy`). The selections are the one
+place the memory driver splits: `routing.MemoryStore` cannot see them, because
+in memory mode they live in `portal.MemoryDirectory` (`token_mcp_servers` is
+reached through `portal.TokenRepository`). The server-delete cascade therefore
+runs through `RemoveMcpServerFromTokens`, a no-op on the SQL repository and a
+sweep of every selection on the directory, which `portal.DeleteMcpServer` calls;
+a token delete clears its own selection in the directory. `MemoryDirectory`
+cannot reject an unknown server id the way the SQL foreign key does, so the
+portal service checks the grant first.
 
 **The per-mapping cache (`model_mapping_cache`, migration 94, issue #251) is
 implemented on all three drivers and holds the same three guarantees by hand in

@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"time"
+)
+
+const mcpServerColumns = `id, slug, name, description, kind, enabled, settings, created_at, updated_at`
+
+// mcpSettingsText is the stored settings text: an empty value is the default
+// empty object.
+func mcpSettingsText(s routing.McpServer) string {
+	if len(s.Settings) == 0 {
+		return `{}`
+	}
+	return string(s.Settings)
+}
+
+// CreateMcpServer inserts an instance and returns it as stored. A duplicate id
+// or slug is ErrConflict.
+func (s *SQLStore) CreateMcpServer(ctx context.Context, srv routing.McpServer) (routing.McpServer, error) {
+	_, err := s.exec(ctx, `insert into mcp_servers (`+mcpServerColumns+`) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		srv.ID, srv.Slug, srv.Name, srv.Description, srv.Kind, srv.Enabled, mcpSettingsText(srv), srv.CreatedAt, srv.UpdatedAt)
+	if err != nil {
+		if s.dl.isUniqueViolation(err) {
+			return routing.McpServer{}, ErrConflict
+		}
+		return routing.McpServer{}, fmt.Errorf("create mcp server: %w", err)
+	}
+	return s.McpServer(ctx, srv.ID)
+}
+
+// UpdateMcpServer writes every column except id, slug and created_at and
+// returns the stored row. An unknown id is ErrNotFound.
+func (s *SQLStore) UpdateMcpServer(ctx context.Context, srv routing.McpServer) (routing.McpServer, error) {
+	res, err := s.exec(ctx, `update mcp_servers set name = ?, description = ?, kind = ?, enabled = ?, settings = ?, updated_at = ?
+		where id = ?`,
+		srv.Name, srv.Description, srv.Kind, srv.Enabled, mcpSettingsText(srv), srv.UpdatedAt, srv.ID)
+	if err != nil {
+		return routing.McpServer{}, fmt.Errorf("update mcp server: %w", err)
+	}
+	if err := requireAffected(res); err != nil {
+		return routing.McpServer{}, err
+	}
+	return s.McpServer(ctx, srv.ID)
+}
+
+// DeleteMcpServer removes the instance; the foreign keys cascade its links,
+// token selections and image ids. The call records stay. An unknown id is
+// ErrNotFound.
+func (s *SQLStore) DeleteMcpServer(ctx context.Context, id string) error {
+	res, err := s.exec(ctx, `delete from mcp_servers where id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete mcp server: %w", err)
+	}
+	return requireAffected(res)
+}
+
+// McpServer returns the instance by id, or ErrNotFound.
+func (s *SQLStore) McpServer(ctx context.Context, id string) (routing.McpServer, error) {
+	return scanMcpServer(s.queryRow(ctx, `select `+mcpServerColumns+` from mcp_servers where id = ?`, id))
+}
+
+// McpServerBySlug returns the instance by slug, or ErrNotFound.
+func (s *SQLStore) McpServerBySlug(ctx context.Context, slug string) (routing.McpServer, error) {
+	return scanMcpServer(s.queryRow(ctx, `select `+mcpServerColumns+` from mcp_servers where slug = ?`, slug))
+}
+
+// McpServers lists every instance ordered by id.
+func (s *SQLStore) McpServers(ctx context.Context) ([]routing.McpServer, error) {
+	rows, err := s.query(ctx, `select `+mcpServerColumns+` from mcp_servers order by id`)
+	if err != nil {
+		return nil, fmt.Errorf("list mcp servers: %w", err)
+	}
+	defer rows.Close()
+	out := make([]routing.McpServer, 0)
+	for rows.Next() {
+		srv, err := scanMcpServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, srv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list mcp servers: %w", err)
+	}
+	return out, nil
+}
+
+func scanMcpServer(row rowScanner) (routing.McpServer, error) {
+	var srv routing.McpServer
+	var enabled int64
+	var settings string
+	err := row.Scan(&srv.ID, &srv.Slug, &srv.Name, &srv.Description, &srv.Kind, &enabled, &settings, &srv.CreatedAt, &srv.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return routing.McpServer{}, ErrNotFound
+	}
+	if err != nil {
+		return routing.McpServer{}, fmt.Errorf("scan mcp server: %w", err)
+	}
+	srv.Enabled = enabled != 0
+	srv.Settings = json.RawMessage(settings)
+	srv.CreatedAt, srv.UpdatedAt = srv.CreatedAt.UTC(), srv.UpdatedAt.UTC()
+	return srv, nil
+}
+
+// SetResourceGroupMcpServer links the server into the group, idempotent on the
+// unique pair. An unknown group or server is ErrNotFound (FK).
+func (s *SQLStore) SetResourceGroupMcpServer(ctx context.Context, rgID, serverID string) error {
+	_, err := s.exec(ctx, `insert into resource_group_mcp_servers (resource_group_id, mcp_server_id, created_at)
+		values (?, ?, ?) on conflict (resource_group_id, mcp_server_id) do nothing`,
+		rgID, serverID, time.Now().UTC())
+	if err != nil {
+		if s.dl.isForeignKeyViolation(err) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("set resource group mcp server: %w", err)
+	}
+	return nil
+}
+
+// RemoveResourceGroupMcpServer unlinks; a no-op when not linked.
+func (s *SQLStore) RemoveResourceGroupMcpServer(ctx context.Context, rgID, serverID string) error {
+	if _, err := s.exec(ctx, `delete from resource_group_mcp_servers where resource_group_id = ? and mcp_server_id = ?`, rgID, serverID); err != nil {
+		return fmt.Errorf("remove resource group mcp server: %w", err)
+	}
+	return nil
+}
+
+// ResourceGroupMcpServers lists the linked server ids ordered by link time then
+// id. Always non-nil.
+func (s *SQLStore) ResourceGroupMcpServers(ctx context.Context, rgID string) ([]string, error) {
+	return s.queryStrings(ctx, `select mcp_server_id from resource_group_mcp_servers where resource_group_id = ? order by created_at, mcp_server_id`, "list resource group mcp servers", rgID)
+}
+
+// ResourceGroupsByMcpServer lists the ids of the groups the server is linked
+// into, sorted. Always non-nil.
+func (s *SQLStore) ResourceGroupsByMcpServer(ctx context.Context, serverID string) ([]string, error) {
+	return s.queryStrings(ctx, `select resource_group_id from resource_group_mcp_servers where mcp_server_id = ? order by resource_group_id`, "list resource groups by mcp server", serverID)
+}
+
+// McpServerIDsInResourceGroups returns the distinct server ids linked into any
+// of rgIDs, sorted. Always non-nil.
+func (s *SQLStore) McpServerIDsInResourceGroups(ctx context.Context, rgIDs []string) ([]string, error) {
+	if len(rgIDs) == 0 {
+		return []string{}, nil
+	}
+	args := make([]any, len(rgIDs))
+	for i, id := range rgIDs {
+		args[i] = id
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(rgIDs)), ",")
+	return s.queryStrings(ctx, `select distinct mcp_server_id from resource_group_mcp_servers where resource_group_id in (`+placeholders+`) order by mcp_server_id`, "list mcp server ids in resource groups", args...)
+}
+
+// TokenMcpServers lists the server ids the token selected (token_mcp_servers),
+// sorted. Always non-nil. An unknown token is ErrNotFound.
+func (s *SQLStore) TokenMcpServers(ctx context.Context, tokenID string) ([]string, error) {
+	var found string
+	err := s.queryRow(ctx, `select id from api_tokens where id = ?`, tokenID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("check token: %w", err)
+	}
+	return s.queryStrings(ctx, `select mcp_server_id from token_mcp_servers where token_id = ? order by mcp_server_id`, "list token mcp servers", tokenID)
+}
+
+// ReplaceTokenMcpServers makes serverIDs the token's whole selection in one
+// transaction (duplicates collapse). An unknown token or server is ErrNotFound
+// (FK) and leaves the old selection untouched.
+func (s *SQLStore) ReplaceTokenMcpServers(ctx context.Context, tokenID string, serverIDs []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("replace token mcp servers tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var found string
+	err = tx.QueryRowContext(ctx, s.dl.rebind(`select id from api_tokens where id = ?`), tokenID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check token: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, s.dl.rebind(`delete from token_mcp_servers where token_id = ?`), tokenID); err != nil {
+		return fmt.Errorf("clear token mcp servers: %w", err)
+	}
+	for _, id := range serverIDs {
+		if _, err := tx.ExecContext(ctx, s.dl.rebind(`insert into token_mcp_servers (token_id, mcp_server_id)
+			values (?, ?) on conflict (token_id, mcp_server_id) do nothing`), tokenID, id); err != nil {
+			if s.dl.isForeignKeyViolation(err) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("set token mcp server: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit token mcp servers: %w", err)
+	}
+	return nil
+}
+
+// RemoveMcpServerFromTokens is a no-op here: the token_mcp_servers foreign key
+// cascades when the server row is deleted. It exists for the in-memory
+// directory, which has no cascade.
+func (s *SQLStore) RemoveMcpServerFromTokens(context.Context, string) error {
+	return nil
+}

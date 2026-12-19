@@ -452,6 +452,17 @@ type TokenRepository interface {
 	// conformance suite exercises it across drivers, not only at the two live
 	// call sites (issue #97).
 	SetTokenLastUsedModel(ctx context.Context, tokenID, model string) error
+	// TokenMcpServers lists the MCP server ids the token selected (the
+	// token_mcp_servers rows), sorted; never nil. An unknown token is
+	// store.ErrNotFound.
+	TokenMcpServers(ctx context.Context, tokenID string) ([]string, error)
+	// ReplaceTokenMcpServers makes serverIDs the token's whole selection in one
+	// transaction. An unknown token or server is store.ErrNotFound.
+	ReplaceTokenMcpServers(ctx context.Context, tokenID string, serverIDs []string) error
+	// RemoveMcpServerFromTokens drops a deleted MCP server from every token's
+	// selection. A no-op on the SQL repository, where the foreign key
+	// cascades; MemoryDirectory removes the id from every selection.
+	RemoveMcpServerFromTokens(ctx context.Context, serverID string) error
 }
 
 // SystemSettingsStore persists portal-wide system settings as key/value pairs.
@@ -6590,6 +6601,7 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 		SendUsageLimits:                record.SendUsageLimits,
 		CodexModelSwitchPrompt:         record.CodexModelSwitchPrompt,
 		DecisionsEmulation:             record.DecisionsEmulation,
+		McpAccess:                      record.McpAccess,
 	}
 	if !hasGatewayUse(runAs) {
 		return auth.Token{}, ErrTokenForbidden

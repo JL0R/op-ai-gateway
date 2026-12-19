@@ -140,7 +140,7 @@ A **kind** says how a workload server is meant to run workloads. The vocabulary 
 `native`, `docker` and `vm`. A `vm` carries a **hypervisor**, whose vocabulary is exactly
 `qemu`; the hypervisor is empty for `native` and `docker` and required for `vm`.
 
-`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-146-migrations))
+`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-147-migrations))
 has one row per enabled kind: `server_id` (cascading with `ai_servers`), `kind`,
 `hypervisor` (`''` when none) and `created_at`, primary key `(server_id, kind, hypervisor)`. A
 table rather than a comma-joined column, so later sub-projects can add per-kind settings as

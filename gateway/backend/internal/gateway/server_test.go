@@ -4862,6 +4862,16 @@ func (f failingTokens) RotateUserTokenSecret(ctx context.Context, id, secretHash
 	return f.err
 }
 
+func (f failingTokens) TokenMcpServers(context.Context, string) ([]string, error) {
+	return nil, f.err
+}
+
+func (f failingTokens) ReplaceTokenMcpServers(context.Context, string, []string) error {
+	return f.err
+}
+
+func (f failingTokens) RemoveMcpServerFromTokens(context.Context, string) error { return f.err }
+
 func (f failingTokens) SetTokenLastUsedModel(ctx context.Context, tokenID, model string) error {
 	return f.err
 }

@@ -119,6 +119,14 @@ type MemoryStore struct {
 	workloadContainers       map[string]WorkloadContainer
 	workloadContainerSecrets map[string]map[string]string
 	resourceGroupContainers  map[string]map[string]time.Time
+	// mcpServers, resourceGroupMcpServers (resourceGroupID -> serverID -> link
+	// time), mcpToolCalls and mcpImages mirror mcp_servers,
+	// resource_group_mcp_servers, mcp_tool_calls and mcp_images (migration 147).
+	// Token selections (token_mcp_servers) live in portal.MemoryDirectory.
+	mcpServers              map[string]McpServer
+	resourceGroupMcpServers map[string]map[string]time.Time
+	mcpToolCalls            []McpToolCall
+	mcpImages               map[string]McpImage
 	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
 	// by container id and the bucket's UTC minute. No cascade: the history
 	// outlives the container and the server, like the table without an FK.
@@ -297,6 +305,9 @@ func NewMemoryStore() *MemoryStore {
 		workloadContainers:             map[string]WorkloadContainer{},
 		workloadContainerSecrets:       map[string]map[string]string{},
 		resourceGroupContainers:        map[string]map[string]time.Time{},
+		mcpServers:                     map[string]McpServer{},
+		resourceGroupMcpServers:        map[string]map[string]time.Time{},
+		mcpImages:                      map[string]McpImage{},
 		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},
@@ -2331,6 +2342,7 @@ func (m *MemoryStore) DeleteResourceGroup(_ context.Context, id string) error {
 	// loop in DeleteVendorAccount).
 	delete(m.resourceGroupVendorAccounts, id) // cascade (FK on delete cascade)
 	delete(m.resourceGroupContainers, id)     // cascade (FK on delete cascade)
+	delete(m.resourceGroupMcpServers, id)     // cascade (FK on delete cascade)
 	return nil
 }
 
