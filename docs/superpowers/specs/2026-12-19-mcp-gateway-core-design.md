@@ -1,0 +1,595 @@
+# MCP Gateway, Step 1: Gateway Core, Token Access and Two Built-in Servers
+
+Issue #507 (MCP gateway), part of epic #504 (workload servers). Branch
+`feat/workload-mcp-gateway`. This document designs **step 1 of four** (see §12).
+
+Marking: decisions the operator made in the design conversation are stated plainly.
+Calls the designer made are marked **(designer's call)** and can be corrected.
+
+## 1. Intent
+
+The gateway already owns models, identities, rights and accounting. It should also become
+the single place through which tools reach AI: an **MCP gateway**. MCP servers are offered to:
+
+- external harnesses (Claude Code, Codex, VS Code, Cursor);
+- later the gateway's own workload agents (#508);
+- and the portal chat (step 3).
+
+They are offered under the gateway's identities, rights and analytics. The operator wants the
+caller's token to decide which MCP servers may be used. A caller must be able to find out which
+servers it has. Two **built-in** servers must work as a fallback **without any workload server**:
+
+- **web search**, filtering sites by an allowlist or a blocklist;
+- **image generation and editing** on the gateway's image models, so that text models can make
+  and edit images.
+
+Step 1 delivers the core that every later step builds on: the MCP endpoint, the aggregation, the
+grants and the token setting, plus the two built-ins as the first real servers. MCP servers in
+containers (step 2), tool calling in the portal chat (step 3) and an OAuth browser login (step 4)
+build on it without changing it.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+- An MCP endpoint on the gateway that speaks **both the current spec (2026-07-28, stateless) and
+  the older initialize/session revisions** (2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25) to
+  clients.
+- One **aggregating endpoint** that offers every MCP server the token may use, with server-
+  prefixed tool names, plus **one endpoint per server**.
+- **Per-token selection** of MCP servers on top of the resource-group grant.
+- **Discovery:** the endpoint's own `tools/list` shows exactly what the token may use, and the
+  portal shows ready-made client configurations per token.
+- A built-in **web search** server: `web_search` + `web_fetch`, with a configurable search
+  provider and an allowlist or blocklist that is also enforced on fetch.
+- A built-in **image** server: `generate_image` + `edit_image` on the gateway's image models,
+  billed like any image request of the caller.
+- Every tool call recorded: who, which token, which server and tool, duration, outcome.
+
+**Non-goals (later steps or later issues)**
+- MCP servers in containers, the stdio adapter, per-user instances, the per-server JWT and JWKS
+  (step 2).
+- Tool calling in the portal chat (step 3).
+- OAuth 2.1 browser login, protected-resource metadata, client registration (step 4).
+- Aggregating `resources/*` and `prompts/*`. The built-ins offer only tools; aggregating
+  resources and prompts comes with step 2, where third-party servers bring them.
+- An own search index (for example of allowlisted intranet domains), and web search through a
+  vendor account's built-in search tool. Both are possible later providers.
+- Publishing the server list in MCP Registry or Server Card format. No harness consumes these
+  today (see §4.6).
+- Cost prices for web-search provider calls, and budgets per MCP server.
+- Executing the Responses API's hosted `web_search` tool in the gateway for local models.
+  Codex sends that tool type, and today the gateway drops it for local targets
+  (`internal/compat/openai.go`). Step 1 gives local models web search through MCP instead,
+  because MCP tools reach the model as ordinary function tools. Emulating the hosted tool on top
+  of the built-in web search is a possible later issue.
+
+**Anti-goals: the design treats these as failures**
+- A token that has never been given MCP access suddenly offering tools (§3.3, default `none`).
+- A portal session cookie reaching the MCP endpoint (it is bearer-only, like container URLs).
+- `web_fetch`, or an `edit_image` input URL, reaching a non-public address. That includes the
+  NetBird mesh, loopback, private ranges and the gateway itself, directly or by a redirect or
+  DNS rebinding.
+- A blocklisted or non-allowlisted site reachable through `web_fetch`, a redirect, or a search
+  result passed on.
+- The model widening the web-search filter: tool arguments cannot override the instance's lists.
+- An image produced through MCP that bypasses the caller's image RBAC, routing, usage, budget or
+  energy accounting.
+- A provider secret (Brave key, SearXNG auth header) in plaintext in the store, a log or the
+  portal API.
+- Any gateway credential forwarded to a third party. The built-ins run in-process; step 2 adds
+  the JWT exchange for remote servers.
+
+## 3. Rights, grants and the token setting
+
+### 3.1 MCP server entries
+
+A new table `mcp_servers` holds every MCP server the gateway offers:
+
+- `id`, `slug`, `name`, `description`, `kind`, `enabled`, `settings` (JSON; secret values in the
+  `enc:` scheme), timestamps.
+- `kind` in step 1 is `builtin_web_search` or `builtin_images`. Step 2 adds `container`.
+- **Several instances per kind** are allowed **(designer's call)**. For example, "Web search
+  (intranet)" in allowlist mode for one group and "Web search (open)" in blocklist mode for
+  another. Each instance has its own settings and grants.
+- **Slug:** 2 to 32 characters of `[a-z0-9-]`, unique, immutable after creation. The slug has no
+  underscore, so a prefixed tool name `<slug>_<tool>` splits unambiguously at the first `_`
+  (the Cloudflare rule).
+
+### 3.2 Who manages, who may call
+
+- **Managing** built-in instances (create, edit, delete, enable, link into resource groups) needs
+  the **`admin` scope** **(designer's call)**. Step 2's container-backed servers will be managed
+  with the workload right on their server, as container definitions are.
+- **Calling** is granted only through **resource-group links**: a new table
+  `resource_group_mcp_servers`, the twin of `resource_group_containers`. A principal provisioned
+  into a linked group may use the server: a user directly or through a group, a service only
+  directly. This is the same rule as `provisionedRGsForPrincipal` for containers.
+  - System scope gets **no bypass**, as with containers. An admin who wants to test links a
+    group they belong to. **(designer's call.)**
+  - `resource_provisioning_enforce` is not read: a link always grants (as for containers).
+- RG links are edited from both sides, each a full replace, with the same gates as container
+  links: the admin scope for the server side; the group right plus the admin scope to add a
+  server on the group side.
+
+### 3.3 The token setting
+
+API tokens (user and service) get an **MCP access** setting:
+
+| `mcp_access` | Effective servers |
+|---|---|
+| `none` (**default**, also for every existing token) | none; the MCP endpoint answers 403 |
+| `all` | every server the token's principal is granted, now and in future |
+| `selected` | the intersection of the grant and the token's list (`token_mcp_servers`) |
+
+- The effective set is evaluated **live on every request**. It is never cached in the client
+  session, so revoking a grant, a selection or an instance takes effect on the next request.
+- A selected server that is later un-granted silently drops out. The portal marks it as
+  "no longer granted".
+- Editing the setting follows the token's normal edit rights. Selecting a server needs the
+  token's principal to be granted it; otherwise `400 token.mcp_server_not_granted`.
+- Step 3's portal chat runs as the user. It uses the run-as token mechanism where one is set, and
+  otherwise the user's full grant (decided in step 3).
+
+## 4. The MCP endpoint
+
+### 4.1 Routes and authentication
+
+- `POST|GET|DELETE /mcp`: the aggregating endpoint.
+- `POST|GET|DELETE /mcp/<slug>`: one server, tool names unprefixed.
+- **Bearer only:** an API token in `Authorization: Bearer`, with `gateway:use` (users) or
+  `llm:invoke` (services). No session cookie and no `x-api-key`.
+  - Missing or invalid token: `401`, `WWW-Authenticate: Bearer realm="op-ai-gateway"`. No
+    `resource_metadata` until step 4 provides an authorization server.
+  - Insufficient scope or `mcp_access = none`: `403`.
+- **Module switch:** a new system setting `mcp_enabled` (default **off**), independent of
+  `workload_enabled` **(designer's call)**, because the built-ins work without workload servers.
+  With the switch off, `/mcp*` answers `404` and the portal hides MCP.
+- `/mcp/<slug>` with an unknown, disabled or ungranted slug answers `404` (the same answer for
+  all three, as with container slugs).
+- The routes are on the public listener. The main listener's 30 s write deadline is lifted for
+  them, since SSE responses and `subscriptions/listen` streams last long; an idle timeout applies
+  instead. Each long-lived stream re-checks the token and grant every 60 s (as container URLs do)
+  and ends on failure.
+
+### 4.2 Protocol handling with the official Go SDK
+
+- The gateway uses **`github.com/modelcontextprotocol/go-sdk` (v1.9.x)**. Its license is MIT
+  moving to Apache-2.0, and its dependencies are permissive. Its server side terminates the
+  client connection; step 2 uses its client side towards remote MCP servers.
+- **One stateless SDK handler serves every revision (designer's call).** The SDK's
+  `StreamableHTTPOptions.Stateless` is a per-handler switch, and the SDK accepts 2026-07-28 only
+  in stateless mode (`docs/protocol.md`, "Stateless Mode"). So:
+  - A 2026-07-28 client gets the native stateless protocol, including `subscriptions/listen`.
+  - An initialize-era client (2025-03-26, 2025-06-18, 2025-11-25, and the version string
+    2024-11-05 over Streamable HTTP) gets `initialize` answered **without** an `Mcp-Session-Id`,
+    and `405` on GET and DELETE. The older spec makes sessions and the GET stream optional for a
+    server, so this is compliant. Listing and calling tools work fully.
+  - The cost is that initialize-era clients get **no live `tools/list_changed`**. They see changes
+    on their next `tools/list`. Two handlers plus a dispatcher would buy live list changes for
+    them, but the dispatcher would have to parse bodies ahead of the SDK. The SDK can also only
+    broadcast list changes to all old sessions of a `Server`, so targeted changes would need one
+    `Server` per session. Rejected as not worth it.
+  - The old two-endpoint **HTTP+SSE transport** of 2024-11-05 (the SDK's separate `SSEHandler`)
+    is **not** offered (designer's call). It was superseded in March 2025, and current harnesses
+    speak Streamable HTTP.
+  - Client name and version are taken from each request's `_meta` (2026-07-28). For
+    initialize-era clients they come from the `initialize` request only, so their later call
+    records carry them as empty.
+- The gateway rejects revisions the SDK does not know.
+- SDK options the gateway must set: `DisableLocalhostProtection` (the gateway runs behind a
+  loopback reverse proxy; the SDK would otherwise answer 403), and `MaxRequestBodyBytes` raised
+  to the image-edit upload limit (`maxImageEditBodyBytes`), since `edit_image` `data:` inputs
+  exceed the 4 MiB default. Authentication composes through the SDK's `auth.RequireBearerToken`
+  with the gateway's own verifier, or through the gateway's wrapper. That is the builder's
+  choice.
+- The gateway wraps the SDK's HTTP handler. Authentication, the module switch, the effective
+  server set, rate limits and the call record happen in the gateway, before and around the SDK.
+  The SDK only speaks the protocol.
+- For the 2026-07-28 revision the SDK checks the mirrored headers (`Mcp-Method`, `Mcp-Name`)
+  against the body; the gateway authorizes on the body's values.
+- The import of the SDK is confined to the new package (§10, archtest).
+
+### 4.3 Aggregation and naming
+
+- On `/mcp` each tool is named `<slug>_<tool>`. Example: `websearch_web_search`,
+  `images_generate_image`.
+  - Tool names keep to the spec's set `[A-Za-z0-9_.-]`, at most 128 characters.
+  - A tool whose prefixed name would exceed 128 characters is left out and logged
+    (`mcp.tool_name_too_long`). For the built-ins this cannot happen.
+- `tools/list` returns the effective servers' tools in a **deterministic order**: by slug, then
+  by tool name. The spec allows the list to vary with the authorization presented.
+- `tools/call` splits the name at the first `_`, checks the slug against the **current**
+  effective set, and dispatches. An unknown name or a slug outside the set gives the spec's
+  unknown-tool error; it never reveals whether the server exists.
+- `/mcp/<slug>` offers only that server's tools, unprefixed.
+- **List changes:** when an instance is enabled, disabled, linked or unlinked, or a token's
+  selection changes, the gateway signals `tools/list_changed` to affected open streams
+  through `ServerSession.NotifyToolListChanged` on 2026-07-28 `subscriptions/listen` streams.
+  Initialize-era clients get none (§4.2). The list is correct on the next `tools/list` either way.
+- `initialize` (old revisions) and the server-info metadata advertise `tools` with
+  `listChanged: true` and no resources or prompts in step 1. The server info names the gateway
+  (`op-ai-gateway-mcp`) and its version.
+
+### 4.4 Rate limits and the call record
+
+- Each `tools/call` is rate-limited per instance and per principal. The setting is
+  `calls_per_minute`, default 30, range 1 to 600. Over the limit the call returns a tool error
+  `rate_limited` with a retry hint.
+- Every `tools/call` writes one row to a new table `mcp_tool_calls` **(designer's call)**:
+  - columns: `id`, `at`, `server_id`, `server_slug`, `tool`, `user_id`, `service_id`,
+    `token_id`, `project_id`, `endpoint` (`aggregate`, or a single server), `duration_ms`,
+    `outcome` (`ok`, `tool_error`, `refused`, `rate_limited`, `upstream_error`),
+    `error_code`, `client_name` and `client_version` from the request metadata (truncated to
+    64 bytes);
+  - **no arguments and no results** (privacy; queries can be sensitive);
+  - retention: a new system setting `mcp_call_retention_days` (default 90, range 1 to 3650),
+    enforced by a daily sweeper (designer's call). The access log has no stored table to borrow
+    a retention from.
+- The portal shows the most recent calls in the token detail, and per instance in the MCP admin
+  page. Aggregated analytics come later.
+- An OTel span per call (`mcp.tools/call`, attributes slug, tool, outcome) and a structured log
+  line, with no arguments.
+
+### 4.5 Discovery for clients
+
+What a client may use, it sees in `tools/list`. No harness auto-configures from a server listing
+today, so the portal shows, per token, **ready-made configurations to copy**:
+
+- Claude Code, as a CLI line and as `.mcp.json`:
+  `{"mcpServers":{"op-gateway":{"type":"http","url":"https://<gw>/mcp","headers":{"Authorization":"Bearer ${OP_GATEWAY_TOKEN}"}}}}`
+- Codex, as `config.toml`: `[mcp_servers.op-gateway]` with `url = "https://<gw>/mcp"` and
+  `bearer_token_env_var = "OP_GATEWAY_TOKEN"`.
+- VS Code, as `.vscode/mcp.json` with a `promptString` input (`password: true`) feeding the
+  header.
+- Cursor, as `.cursor/mcp.json` with `${env:OP_GATEWAY_TOKEN}`. Marked "unverified" in code
+  comments until checked against a real Cursor.
+
+The snippets never embed the token secret. They reference an environment variable or an input
+prompt, because the portal cannot show a token's secret after creation anyway. Variants per
+endpoint: the aggregate is the default; a dropdown offers single-server URLs. The snippets come
+from the frontend, built from the token DTO's effective server list and the gateway's public
+base URL.
+
+### 4.6 What step 1 deliberately does not do for discovery
+
+Two discovery formats exist and are left out:
+
+- an MCP-Registry-compatible sub-registry (`GET /v0.1/servers`);
+- a Server Card (`<mcp-url>/server-card`).
+
+Neither is consumed by Claude Code, Codex or Cursor today, and VS Code only reads its own
+gallery. They can be added later without changing anything here.
+
+## 5. The built-in web search server
+
+Kind `builtin_web_search`. Tools are `web_search` and `web_fetch`.
+
+### 5.1 Settings per instance
+
+| Setting | Values |
+|---|---|
+| `provider` | `searxng`, `brave` or `duckduckgo` (marked unreliable, see §5.5) |
+| `searxng_url` | base URL of the operator's SearXNG (JSON format must be enabled there) |
+| `searxng_auth_header` | optional header value for a protected SearXNG instance (`enc:`) |
+| `brave_api_key` | `enc:`; never returned by the API (only "set"/"not set") |
+| `filter_mode` | `allowlist` or `blocklist` |
+| `domains` | up to 200 entries; a bare host (`example.com`) matches the host and its subdomains, an optional path prefix (`example.com/docs`) narrows it; no scheme, no port, no other wildcards; lower-cased and IDNA-normalised on save; invalid entries refused `400 mcp.domain_invalid` |
+| `max_results` | default 8, range 1 to 20 |
+| `fetch_max_bytes` | default 5 MiB, range 64 KiB to 20 MiB (download cap) |
+| `calls_per_minute` | see §4.4 |
+
+- In `allowlist` mode an empty list means nothing is reachable. The portal warns about this.
+- In `blocklist` mode an empty list means every public site.
+- Changing the provider settings is validated with a test search (`POST …/test`), which the
+  portal offers; a failed test does not block saving.
+
+### 5.2 `web_search`
+
+- **Arguments:** `query` (string, 1 to 400 characters), `count` (optional, capped at
+  `max_results`), `freshness` (optional: `day`, `week`, `month`, `year`).
+- The provider is asked for more than `count` results (up to 2×, at most 20), because filtering
+  can drop some.
+- **Filtering:**
+  - In allowlist mode the provider query is narrowed where the provider supports it (Brave and
+    SearXNG accept `site:` operators; at most 10 domains are put in the query, more than that
+    leaves the query unchanged).
+  - Results are **always** post-filtered by the gateway against the lists, in both modes,
+    whatever the provider did.
+- **Result:** one text content block with a numbered list of title, URL and snippet (snippets
+  trimmed to 300 characters). No `structuredContent`.
+- Provider errors become a tool error (`provider_unavailable`, `provider_auth_failed`,
+  `provider_rate_limited`) with no provider body echoed.
+- Requests to the provider go through the gateway's normal outbound HTTP client with a 15 s
+  timeout. The provider URL itself is operator-set and therefore **exempt** from the public-
+  address rule of §5.4; it may well be a SearXNG on the mesh.
+
+### 5.3 `web_fetch`
+
+- **Arguments:** `url` (http or https, at most 2048 characters), `max_length` (characters
+  returned, default 10000, range 500 to 50000), `start_index` (default 0).
+- **Checks before every hop** (the first request and each redirect, at most 5 redirects):
+  1. scheme `http` or `https`;
+  2. the filter (allowlist or blocklist) on host and path;
+  3. the public-address rule (§5.4).
+  A refused hop is a tool error that names the reason (`blocked_by_filter`,
+  `address_not_public`, `too_many_redirects`), never the resolved address.
+- **Content:**
+  - `text/html` is converted to Markdown by a readability-style extraction of the main content,
+    implemented in-house on `golang.org/x/net/html` (already a dependency): headings, paragraphs,
+    lists, links, code and tables become Markdown; scripts, styles, navigation and forms are
+    dropped.
+  - `text/plain`, `text/markdown` and `application/json` are passed through.
+  - Anything else (PDF, images, binaries) is a tool error `unsupported_content_type` in step 1.
+  - Charset is decoded via the response header or meta tag (`golang.org/x/net/html/charset`).
+- **Paging:** the converted text is cut at `start_index` and `max_length`. When there is more,
+  the result ends with a line naming the next `start_index`. The converted page is not cached in
+  step 1.
+- **Request:** a fixed, honest User-Agent (`op-ai-gateway-web-fetch/<version>`), 20 s total
+  timeout, download capped at `fetch_max_bytes`, no cookies, no gateway credentials, no proxy
+  headers. `robots.txt` is not consulted, since this is a user-initiated fetch, as the reference
+  fetch server's default does for tool calls **(designer's call)**.
+- **Result:** one text block, starting with the final URL and title, then the content. Fetched
+  content is untrusted third-party text: the tool description says so, and no part of it is
+  interpreted by the gateway.
+
+### 5.4 The public-address rule
+
+Used by `web_fetch` and by `edit_image` URL inputs. A destination is allowed only if **every**
+address it resolves to is public. The dialer **connects to exactly the checked address**:
+resolve once, check, dial that IP with the original host as SNI and Host header. This defeats
+DNS rebinding.
+
+Refused:
+- loopback, unspecified, link-local, multicast and broadcast;
+- RFC 1918 and ULA (`fc00::/7`);
+- CGNAT `100.64.0.0/10`, which covers the NetBird mesh;
+- documentation and benchmark ranges, IPv4-mapped forms of all of these, and NAT64 to them;
+- the gateway's own listener addresses.
+
+Ports: any port is allowed on a public address **(designer's call)**.
+
+### 5.5 The DuckDuckGo provider (unreliable)
+
+A keyless provider that reads `https://html.duckduckgo.com/html/?q=…` and parses the result list.
+Added at the operator's request.
+
+- **Opt-in:** the portal marks it "no guarantee, may stop working at any time" and shows the note
+  on the instance and in the provider choice.
+- **Honest requests:** the same fixed User-Agent as `web_fetch`, no cookies kept between searches,
+  no browser impersonation, no proxy rotation, no CAPTCHA solving. A block or challenge page is
+  detected and becomes the tool error `provider_blocked`, never an empty result.
+- **Self-throttling** across the whole gateway: at most 1 search per 2 s and 20 per minute
+  (designer's call), queued up to 10 s, otherwise `provider_rate_limited`.
+- After a `provider_blocked`, the provider backs off for 10 minutes, during which calls fail fast
+  with `provider_blocked`. The instance's admin page shows the last block time.
+- **Narrowing:** `site:` operators in allowlist mode as for the other providers; `freshness` maps
+  to DuckDuckGo's `df` parameter (`d`, `w`, `m`, `y`).
+- **Parser:** the parser is covered by recorded fixture pages. A parse that finds no result
+  container at all is reported as `provider_unavailable`, not as "no results". This keeps a
+  layout change visible.
+- Whether DuckDuckGo's terms allow this use is for the operator to judge. The chapter says so.
+
+## 6. The built-in image server
+
+Kind `builtin_images`. Tools are `generate_image` and `edit_image`.
+
+### 6.1 Settings per instance
+
+| Setting | Values |
+|---|---|
+| `models` | the image models this instance may use (empty = every image model the caller may use) |
+| `default_model` | used when the call names none; must be in `models` when that is set |
+| `calls_per_minute` | see §4.4 |
+
+### 6.2 Running the image request as the caller
+
+The tool call becomes an ordinary gateway image request **as the calling token's principal**
+(designer's call):
+- The image built-in sends a loopback request to the gateway's own `/v1/images/generations` or
+  `/v1/images/edits` carrying **the caller's original bearer**. That is the same credential,
+  presented to the same gateway, never to a third party.
+- This works for user and service tokens alike. The chat's trusted loopback pair
+  (`X-OP-Internal-User`) names only users, and widening it would touch the auth boundary.
+- Only stateless helpers of `chat_runs_images.go` are reused (`imagePartsFrom`,
+  `imageMediaType`, `upstreamErrorCode`). `generateImageTurn` is bound to chat runs. RBAC on the model, routing, provisioning, usage
+(`billing_unit = image`), budgets, limits and energy apply unchanged. The usage row is
+marked through the existing session attribution: `session_source = "mcp"` and session id
+`mcp:<slug>`. The loopback request carries an internal marker the gateway accepts only from
+loopback, alongside the bearer. The builder fits it into `session_extract.go`; the activity
+filter gains the `mcp` value. Analytics can then tell MCP images apart (designer's call). A caller without
+access to an image model gets a tool error `model_not_allowed`; the model list never reveals
+models the caller may not use.
+
+### 6.3 `generate_image`
+
+- **Arguments:**
+  - `prompt` (1 to 4000 characters);
+  - `model` (optional; an enum of the models usable by this caller on this instance, built per
+    request);
+  - `size` (optional; passed through when the model's capabilities allow it);
+  - `n` (1 to 4, default 1);
+  - `output_format` (`png`, `jpeg` or `webp`, default `png`).
+- **Result:**
+  - one text block: model, count, and an **image id** per image;
+  - then one `image` content block per image (base64, `mimeType` from the upstream's reported
+    format, as the chat relay already does);
+  - no `structuredContent`, because Codex drops `content` when it is present.
+
+### 6.4 `edit_image`
+
+- **Arguments:** `prompt`; `image`; `mask` (optional, same forms as `image`); `model`; `size`;
+  `output_format`. `image` is one of:
+  - an **image id** from an earlier `generate_image`/`edit_image` result (`img_…`);
+  - a `data:` URL (png, jpeg or webp);
+  - an `https` URL, fetched under the public-address rule (§5.4), with a size cap equal to the
+    gateway's existing image-upload limit.
+- File paths are meaningless to a remote server and are not accepted. That is why image ids
+  exist: a harness model can chain generate → edit without moving bytes.
+- Models without edit support give a tool error `edit_not_supported`.
+- The result has the same shape as §6.3.
+
+### 6.5 Image ids
+
+- Results of both tools are kept as sealed blobs for **24 hours** **(designer's call)**. They use
+  the chat blob sealing, in a new table `mcp_images` (`id`, `principal`, `token_id`,
+  `created_at`, `expires_at`, `mime_type`, `bytes` sealed).
+- An id is usable only by the **same principal** (user or service). Another principal gets the
+  same error as an unknown id.
+- A sweeper deletes expired rows.
+- At most 200 live ids per principal; the oldest are evicted first.
+- Linking out to a gateway-hosted image URL (`resource_link`) is left out of step 1. It would need
+  an authenticated blob URL for external clients. Inline images plus ids cover both the harnesses
+  and the portal chat.
+
+## 7. Portal
+
+- **Admin → MCP servers** (visible with the admin scope while `mcp_enabled` is on):
+  - list instances, then create, edit, delete, enable or disable them;
+  - kind-specific settings forms (§5.1, §6.1), with the web-search test button;
+  - resource-group links;
+  - recent calls (§4.4).
+  - Deleting an instance removes its links, its token selections and its live image ids; the
+    call records keep the slug.
+- **Resource groups:** an "MCP servers" section (both-sided editing, §3.2).
+- **Tokens:**
+  - the MCP access setting (`none`, `all`, `selected` plus a picker of granted servers);
+  - the effective server list;
+  - a **Connect** panel with the client snippets (§4.5);
+  - recent MCP calls.
+- **System settings:** the `mcp_enabled` switch.
+- All new texts in DE and EN with typed parity; error codes get labels.
+
+## 8. API (portal)
+
+- `GET/POST /api/portal/mcp-servers`
+- `GET/PATCH/DELETE /api/portal/mcp-servers/{id}`
+- `POST /api/portal/mcp-servers/{id}/test` (web search only)
+- `PUT /api/portal/mcp-servers/{id}/resource-groups`
+- `PUT /api/portal/resource-groups/{id}/mcp-servers`
+- `GET /api/portal/resource-groups/{id}/mcp-server-candidates`
+- `GET /api/portal/mcp-servers/{id}/calls`
+- `GET /api/portal/tokens/{id}/mcp-calls`
+
+Token DTO gains `mcp_access`, `mcp_server_ids` and `mcp_effective_servers` (id, slug, name).
+Secrets in DTOs appear only as `*_set: true/false`. All of it goes into api-surface and openapi.
+
+## 9. Data model
+
+One migration (the next free number after 146; check the latest number on `main` before
+writing):
+
+- `mcp_servers` (§3.1);
+- `resource_group_mcp_servers` (both foreign keys cascade);
+- `api_tokens.mcp_access` (`none` by default for existing rows) and `token_mcp_servers`
+  (cascades with the token and the server);
+- `mcp_tool_calls` (§4.4);
+- `mcp_images` (§6.5);
+- the system setting `mcp_enabled`.
+
+Both SQL stores (sqlite and postgres) plus the MemoryStore. The postgres leg is mandatory in
+verification.
+
+## 10. Code structure and quality gates
+
+- A new package `internal/mcpgw`:
+  - the HTTP wrapper around the SDK server;
+  - the effective-set resolution;
+  - aggregation and naming;
+  - the call record;
+  - a `Builtin` interface (`Tools()`, `Call(ctx, principal, tool, args)`).
+- Sub-packages:
+  - `internal/mcpgw/websearch` (providers, filter, fetch, HTML→Markdown);
+  - `internal/mcpgw/images`;
+  - `internal/safefetch` for the public-address dialer, used by both. It is a separate leaf so
+    step 2 and others can reuse it.
+- The SDK may be imported only by `internal/mcpgw` (archtest allowlist).
+- `internal/gateway` mounts the routes and hands `mcpgw` the narrow interfaces it needs (token
+  check, grant lookup, image relay). `mcpgw` does not import `internal/gateway`.
+- New ADRs (next free numbers after 163):
+  - the MCP endpoint is protocol-terminating on the official SDK, aggregating with
+    `<slug>_<tool>`;
+  - per-token MCP access defaults to `none`, and the effective set is evaluated live;
+  - web fetch and image URL inputs reach only public addresses, pinned against rebinding;
+  - built-in image tools run as the caller's image request.
+- Docs:
+  - a new cross-cutting chapter `mcp-gateway.md`;
+  - glossary, data model, api-surface, openapi, config (system setting), security chapter
+    (threats and defences), licensing (new dependency), architecture tests.
+- **Real-client verification before the PR** (not only unit tests):
+  - Claude Code and Codex CLI against a local gateway, using the isolated-config stub pattern
+    already used in this repo;
+  - one client on 2026-07-28 and one forced to an initialize-era revision (the SDK client with
+    an older protocol version counts);
+  - list, call and a refused call on both, and a live list change on the 2026-07-28 client.
+- Unit tests:
+  - naming, the effective set, the filter (incl. IDNA, path prefixes, redirects), every refused
+    address class including rebinding (a resolver stub), HTML→Markdown fixtures, image id
+    ownership and expiry, the `none` default for existing tokens, and both spec eras through
+    the SDK.
+- The usual gates: golangci-lint per module, go test incl. postgres, archtest, frontend
+  build/lint/format/vitest, lint-docs, local Sonar branch findings.
+
+## 11. Failure behaviour
+
+- **Store error** while resolving the effective set: `500`, never "allow".
+- **Provider down:** a tool error; the MCP request itself succeeds, as the spec intends for tool
+  failures.
+- **Image backend unavailable:** a tool error with the same wording the chat uses for image-run
+  failures.
+- **Module switched off** mid-stream: the 60 s re-check ends open streams.
+- **Instance disabled or deleted** mid-stream: the next call is unknown-tool, and a list change
+  is signalled.
+- **Gateway restart:** no MCP session state exists (§4.2), so clients of every revision continue;
+  only open `subscriptions/listen` streams drop and are reopened by the client.
+
+## 12. The later steps (for orientation, not designed here)
+
+1. **This document.**
+2. **MCP servers in containers:**
+   - `kind = container`, backed by #506's container definitions with a workload type `mcp`;
+   - the stdio adapter;
+   - one instance per user for servers that know no users, with identity and per-user
+     credentials injected as environment;
+   - the gateway as authorization server minting a short-lived JWT per target server
+     (`aud` = that server, `sub` = gateway user, JWKS published), never passing the client's
+     token through;
+   - aggregation of resources and prompts;
+   - the SDK's client side towards the containers through the workload router.
+3. **Portal chat tool calling:** the tool loop runs entirely in the backend run executor and keeps
+   running with no browser connected; the frontend only displays.
+4. **OAuth 2.1 browser login** for MCP clients: protected-resource metadata, authorization-server
+   metadata, Client ID Metadata Documents, PKCE, refresh tokens.
+
+## 13. Approaches considered
+
+- **A. Official Go SDK, protocol-terminating gateway (chosen by the operator).** Spec fidelity
+  across five revisions, maintained upstream. The cost is one dependency and less control over
+  HTTP details; the gateway wraps it for auth and accounting.
+- **B. Own implementation of the needed protocol subset.** Full control and no dependency, but
+  much more code, every spec change to track, and interop risk carried alone.
+- **C. Transparent proxy with per-server endpoints only.** Dropped: it cannot aggregate, prefix,
+  filter per token or translate between spec eras, and could not later swap the client token for
+  a per-server JWT.
+- **Web search source:** a configurable provider (operator's choice), SearXNG and Brave first.
+  The provider is a pluggable interface; Tavily or a SERP API (SerpApi, Serper) are small
+  additions later. Google and Bing were checked and are not offered directly: the Bing Search
+  APIs were retired on 2025-08-11 (their successor returns no raw results), and Google's Custom
+  Search JSON API is closed to new customers and ends on 2027-01-01. DuckDuckGo has no official
+  web-results API. Google, Bing and DuckDuckGo remain usable as engines of the operator's SearXNG.
+  Scraping search engines' result pages was rejected as fragile and against their terms. An own
+  index for allowlisted domains and a vendor-account search are possible later providers.
+  DuckDuckGo's HTML result page was added at the operator's request as an explicitly unreliable,
+  keyless provider (§5.5). Google's result pages were checked and rejected: since January 2025
+  they require JavaScript, and Google's robots.txt disallows `/search`. Reaching them would need a
+  headless browser and evasion of bot detection, which this design refuses.
+  `web_fetch` is built in-house (operator agreed), so the filter and the public-address rule are
+  enforced where they matter.
+
+## 14. Left to the builder
+
+- Exact package-internal types, file layout inside `internal/mcpgw`, and how the SDK's handler is
+  composed with the gateway middleware.
+- The HTML→Markdown extraction heuristics, within the fixtures' expectations.
+- Exact JSON schemas of the tool inputs, keeping the names, ranges and enums above.
+- Portal layout details within the existing admin and token page patterns.
+- Error code names not fixed above follow the repo's `area.reason` convention.
