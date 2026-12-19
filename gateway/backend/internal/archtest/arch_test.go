@@ -124,8 +124,12 @@ var allowedDeps = map[string][]string{
 	"internal/logbuffer": {},
 	"internal/mail":      {},
 	// mcpgw is the MCP gateway core, the only importer of the MCP Go SDK
-	// (TestForbiddenEdges holds the confinement).
-	"internal/mcpgw":   {},
+	// (TestForbiddenEdges holds the confinement and keeps it below gateway
+	// and portal).
+	"internal/mcpgw": {
+		"internal/auth",
+		"internal/routing",
+	},
 	"internal/netbird": {},
 	"internal/ping":    {},
 	"internal/pricing": {},
@@ -409,6 +413,16 @@ func TestForbiddenEdges(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	t.Run("mcpgw does not import gateway or portal", func(t *testing.T) {
+		// internal/gateway mounts the MCP routes and hands mcpgw narrow
+		// interfaces (Directory, CallStore, Builtin); *portal.Service satisfies
+		// Directory without mcpgw naming it. An edge back would make the SDK
+		// package depend on the whole serving path.
+		forbid(t, []string{"internal/mcpgw"},
+			[]string{"internal/gateway", "internal/portal"},
+			"internal/mcpgw receives narrow interfaces from gateway and portal; it must not import them")
 	})
 
 	t.Run("safefetchtest has no production importer", func(t *testing.T) {

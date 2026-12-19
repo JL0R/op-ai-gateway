@@ -43,6 +43,7 @@ Gateway backend (`op-ai-gateway`):
 | `inference`, `usage`, `apierror`, `storeerr`, `theme`, `auth`, `benchaudio` import no internal package | leaf vocabulary/utility packages |
 | `benchaudio` imports the standard library alone | `internal/benchaudio` is data — the audio benchmark's bundled ASR clip and transcript (`go:embed`) and the reading of its WAV header; a third-party import would put a dependency into every gateway binary for a header parse. Its one importer is `internal/gateway` (the allowlisted edge `gateway → benchaudio`) |
 | `github.com/modelcontextprotocol/go-sdk` is imported only by `internal/mcpgw` | one package owns the MCP SDK, so a major bump or a swap touches one place and no other package grows a hidden dependency on its types |
+| `mcpgw` imports only `auth` and `routing` among internals; `mcpgw` ↛ `gateway`, `portal` | the MCP core receives narrow interfaces (`Directory`, `CallStore`, `Builtin`) from the gateway, which `*portal.Service` satisfies without `mcpgw` naming it; an edge back would tie the SDK package to the serving path ([MCP Gateway](mcp-gateway.md)) |
 | `safefetch` imports no internal package; `safefetchtest` has no production importer | `internal/safefetch` is the public-address HTTP client ([ADR-164](../09-architecture-decisions.md#adr-164--web-fetch-and-image-url-inputs-reach-only-public-addresses-pinned-against-rebinding)) and a leaf; `safefetchtest` relaxes its address rule to loopback for tests, so no shipped binary may link it |
 
 Server-agent (`op-ai-server-agent`):

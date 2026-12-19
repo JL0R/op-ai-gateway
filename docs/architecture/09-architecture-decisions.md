@@ -17826,3 +17826,42 @@ long-lived sessions refresh.
 **Rejected:** a default of `all` (silent exposure of tools to every pre-existing token), and a cached effective set
 (stale grants after a revocation).
 → [Security: MCP access per token](cross-cutting/security-auth-rbac.md#mcp-access-per-token).
+
+## ADR-166 — The MCP endpoint is protocol-terminating on the official SDK, aggregating with slug-prefixed tool names
+
+**Context:** The gateway offers MCP servers to clients that speak two incompatible protocol eras: the 2026-07-28
+stateless revision (per-request `_meta`, `subscriptions/listen`) and the initialize/session revisions from 2024-11-05
+to 2025-11-25. It must decide per call, from its own rights model, which servers a caller sees; it must account each
+call; and a caller should need one endpoint, not one per server.
+
+**Decision:** The endpoint terminates MCP on the official SDK and aggregates servers under tool names
+`<slug>_<tool>`:
+
+- **Protocol-terminating, not a proxy.** `internal/mcpgw` terminates MCP with the official Go SDK
+  (`github.com/modelcontextprotocol/go-sdk`, exact version pinned, the only importer by archtest). Authentication, the
+  module switch, the effective server set, the rate limit and the call record happen in the gateway around the SDK;
+  the SDK only speaks the protocol. Calls are dispatched to server implementations behind an interface (`Builtin`),
+  never forwarded as raw MCP traffic.
+- **One stateless handler for both eras.** The SDK accepts 2026-07-28 only with `StreamableHTTPOptions.Stateless`, a
+  per-handler switch. One stateless handler serves every revision: 2026-07-28 natively, initialize-era clients with
+  `initialize` answered without a session id and `405` on `GET`/`DELETE` (optional for a server in those revisions).
+  Each request gets its own `*mcp.Server` holding only its effective tools, so the SDK's own unknown-tool error
+  covers every name outside the set.
+- **Aggregation with `<slug>_<tool>`.** `/mcp` offers every effective server with tool names `<slug>_<tool>`
+  (`[A-Za-z0-9_.-]`, at most 128 characters; a longer one is left out and logged), sorted by slug and tool;
+  `/mcp/<slug>` offers one server unprefixed. A call splits at the first `_` and checks the slug against the current
+  effective set; any name outside it gets the same unknown-tool error.
+- **Targeted list changes on listen streams only.** A receiving middleware registers each `subscriptions/listen`
+  session with its principal and server ids; `NotifyChanged` sends `ServerSession.NotifyToolListChanged` to the
+  streams a change affects.
+
+**Consequence:** Every MCP use, external or in-process (`ListTools`/`CallTool`), passes one rights check, one rate
+limit and one call record. Initialize-era clients get no live `tools/list_changed`; they see a change on their next
+`tools/list`. No MCP session state exists, so a gateway restart costs clients nothing but their open listen streams.
+An SDK upgrade touches one package.
+**Rejected:** two handlers (stateful and stateless) behind a dispatcher, which would buy live list changes for old
+clients but must parse bodies ahead of the SDK and, since the SDK broadcasts old-era list changes to every session of
+a `Server`, needs one `Server` per session for targeted changes; offering the 2024-11-05 HTTP+SSE transport
+(superseded in March 2025, unused by current harnesses); and a transparent proxy that forwards MCP traffic (it could
+neither filter the tool list per token nor record calls without parsing the protocol anyway).
+→ [MCP Gateway](cross-cutting/mcp-gateway.md).

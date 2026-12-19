@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mcpgw
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// requestScope is what Handler resolved for one HTTP request before the SDK
+// sees it: the principal, the endpoint, the slug of a single-server endpoint,
+// and the servers the request may reach.
+type requestScope struct {
+	ctx       context.Context
+	principal Principal
+	endpoint  string
+	slug      string
+	servers   []routing.McpServer
+}
+
+type scopeKey struct{}
+
+// Handler serves /mcp (every effective server) and /mcp/<slug> (one server).
+// It expects a principal in the request context (WithPrincipal) and answers
+// 500 without one, 500 on a directory or module-switch read error, and 404
+// mcp.not_found while the module is off and for an unknown, disabled or
+// ungranted slug (one body for all of them). The rest is the SDK's stateless
+// Streamable HTTP handler: initialize-era clients get initialize answered
+// without a session id and 405 on GET and DELETE; 2026-07-28 clients get the
+// stateless protocol including subscriptions/listen.
+func (g *Gateway) Handler() http.Handler {
+	sdk := mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
+		Stateless:                  true,
+		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        g.o.MaxRequestBodyBytes,
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.serveHTTP(w, r, sdk)
+	})
+}
+
+func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, sdk http.Handler) {
+	ctx := r.Context()
+	p, ok := PrincipalFrom(ctx)
+	if !ok {
+		g.logger().ErrorContext(ctx, "mcp: request reached the handler without a principal")
+		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		return
+	}
+	endpoint, slug, ok := parseMCPPath(r.URL.Path)
+	if !ok {
+		writeNotFound(w)
+		return
+	}
+	enabled, err := g.o.Directory.McpModuleEnabled(ctx)
+	if err != nil {
+		g.logger().ErrorContext(ctx, "mcp: reading the module switch failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		return
+	}
+	if !enabled {
+		writeNotFound(w)
+		return
+	}
+	servers, err := g.effectiveServers(ctx, p)
+	if err != nil {
+		g.logger().ErrorContext(ctx, "mcp: resolving the effective server set failed", "error", err, "principal", p)
+		writeError(w, http.StatusInternalServerError, "mcp.internal_error", "internal error")
+		return
+	}
+	if endpoint == EndpointServer {
+		i := slices.IndexFunc(servers, func(s routing.McpServer) bool { return s.Slug == slug })
+		if i < 0 {
+			writeNotFound(w)
+			return
+		}
+		servers = servers[i : i+1]
+	}
+	scope := &requestScope{ctx: ctx, principal: p, endpoint: endpoint, slug: slug, servers: servers}
+	sdk.ServeHTTP(w, r.WithContext(context.WithValue(ctx, scopeKey{}, scope)))
+}
+
+// parseMCPPath maps /mcp to the aggregate endpoint and /mcp/<slug> to a single
+// server.
+func parseMCPPath(path string) (endpoint, slug string, ok bool) {
+	rest, found := strings.CutPrefix(path, "/mcp")
+	switch {
+	case !found:
+		return "", "", false
+	case rest == "" || rest == "/":
+		return EndpointAggregate, "", true
+	}
+	slug = strings.TrimSuffix(strings.TrimPrefix(rest, "/"), "/")
+	if !strings.HasPrefix(rest, "/") || slug == "" || strings.Contains(slug, "/") {
+		return "", "", false
+	}
+	return EndpointServer, slug, true
+}
+
+func writeNotFound(w http.ResponseWriter) {
+	writeError(w, http.StatusNotFound, "mcp.not_found", "MCP server not found")
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message}})
+}
+
+// serverFor builds the request's own *mcp.Server (the SDK calls it once per
+// HTTP request in stateless mode). It registers only the request's effective
+// tools, so the SDK's unknown-tool error covers every name outside the set,
+// and advertises tools with listChanged and nothing else.
+func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
+	scope, ok := r.Context().Value(scopeKey{}).(*requestScope)
+	if !ok {
+		return nil
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: ServerName, Version: g.o.Version}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
+	})
+	entries := g.catalog(r.Context(), scope.principal, scope.servers, scope.endpoint == EndpointAggregate)
+	byName := make(map[string]entry, len(entries))
+	for _, e := range entries {
+		byName[e.name] = e
+		srv.AddTool(&mcp.Tool{
+			Name:        e.name,
+			Title:       e.tool.Title,
+			Description: e.tool.Description,
+			InputSchema: e.schema,
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: e.tool.ReadOnly},
+		}, g.toolHandler(scope, e))
+	}
+	srv.AddReceivingMiddleware(g.callMiddleware(scope, byName), g.listenMiddleware(scope))
+	return srv
+}
+
+type callStateKey struct{}
+
+// callState carries the call in flight from the middleware to the tool
+// handler, which fills in the outcome.
+type callState struct {
+	call *toolCall
+}
+
+// toolHandler runs e's built-in for a tools/call the middleware admitted.
+func (g *Gateway) toolHandler(scope *requestScope, e entry) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		state, _ := ctx.Value(callStateKey{}).(*callState)
+		c := &toolCall{}
+		if state != nil {
+			c = state.call
+		}
+		res := g.run(ctx, scope.principal, e, req.Params.Arguments, c)
+		return toSDKResult(res), nil
+	}
+}
+
+// callMiddleware wraps tools/call: it names the call from the body (never the
+// mirrored Mcp-Method/Mcp-Name headers), applies the rate limit, opens the
+// span, and writes the log line and the call record. A name outside the
+// request's tools passes to the SDK for its unknown-tool error and is recorded
+// as refused/unknown_tool with no server id.
+func (g *Gateway) callMiddleware(scope *requestScope, byName map[string]entry) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			callReq, ok := req.(*mcp.CallToolRequest)
+			if method != "tools/call" || !ok || callReq.Params == nil {
+				return next(ctx, method, req)
+			}
+			name := callReq.Params.Name
+			c := &toolCall{principal: scope.principal, endpoint: scope.endpoint}
+			if info := callReq.ClientInfo(); info != nil {
+				c.clientName, c.clientVersion = info.Name, info.Version
+			}
+			e, known := byName[name]
+			if known {
+				c.serverID, c.slug, c.tool = e.srv.ID, e.srv.Slug, e.tool.Name
+			} else {
+				c.slug, c.tool = scope.slug, name
+				if scope.endpoint == EndpointAggregate {
+					if s, t, ok := SplitName(name); ok {
+						c.slug, c.tool = s, t
+					} else {
+						c.slug = ""
+					}
+				}
+			}
+			ctx = g.beginCall(ctx, scope.ctx, c)
+			defer g.finishCall(ctx, c)
+			if !known {
+				c.outcome, c.errorCode = OutcomeRefused, codeUnknownTool
+				return next(ctx, method, req)
+			}
+			if limited, ok := g.admit(e, scope.principal); !ok {
+				c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
+				return toSDKResult(limited), nil
+			}
+			res, err := next(context.WithValue(ctx, callStateKey{}, &callState{call: c}), method, req)
+			if err != nil && c.outcome == "" {
+				// The SDK refused the call before the handler ran (for example
+				// a header that does not mirror the body).
+				c.outcome, c.errorCode = OutcomeRefused, "invalid_request"
+			}
+			return res, err
+		}
+	}
+}
+
+// toSDKResult is the wire form of a Result. Structured is never serialised.
+func toSDKResult(r Result) *mcp.CallToolResult {
+	out := &mcp.CallToolResult{IsError: r.IsError, Content: make([]mcp.Content, 0, len(r.Content))}
+	for _, c := range r.Content {
+		switch c.Type {
+		case "image":
+			out.Content = append(out.Content, &mcp.ImageContent{Data: c.Data, MIMEType: c.MimeType})
+		case "resource":
+			out.Content = append(out.Content, &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
+				URI: c.URI, MIMEType: c.MimeType, Text: c.Text, Blob: c.Data,
+			}})
+		default:
+			out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
+		}
+	}
+	return out
+}

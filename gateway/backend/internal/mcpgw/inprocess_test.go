@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mcpgw
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"testing"
+)
+
+func namedToolNames(ts []NamedTool) []string {
+	out := make([]string, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, t.Name)
+	}
+	return out
+}
+
+func TestInProcessCallUsesCurrentEffectiveSet(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.builtin.tools = map[string][]Tool{"": {tool("web_search")}}
+	e.dir.set("tokA", server("srv_ws", "ws"))
+	p := e.principals["tokA"]
+	ctx := context.Background()
+
+	res, err := e.g.CallTool(ctx, p, EndpointChat, "ws_web_search", json.RawMessage(`{"query":"q"}`))
+	if err != nil || res.IsError || len(res.Content) != 1 || res.Content[0].Text != "ws/web_search" {
+		t.Fatalf("CallTool = %+v, %v; want the tool's answer", res, err)
+	}
+
+	e.dir.set("tokA")
+	res, err = e.g.CallTool(ctx, p, EndpointChat, "ws_web_search", nil)
+	if err != nil {
+		t.Fatalf("CallTool after the server left the set: %v", err)
+	}
+	if !res.IsError || res.ErrorCode != "unknown_tool" {
+		t.Fatalf("CallTool after the server left the set = %+v; want the unknown-tool result", res)
+	}
+	rows := e.calls.all()
+	if len(rows) != 2 {
+		t.Fatalf("%d records; want 2", len(rows))
+	}
+	if rows[0].Outcome != OutcomeOK || rows[0].Endpoint != EndpointChat || rows[0].ServerID != "srv_ws" {
+		t.Fatalf("first record %+v; want ok on chat for srv_ws", rows[0])
+	}
+	if rows[1].Outcome != OutcomeRefused || rows[1].ErrorCode != "unknown_tool" || rows[1].ServerID != "" {
+		t.Fatalf("second record %+v; want refused/unknown_tool with no server id", rows[1])
+	}
+
+	// A directory error is returned, never "allow".
+	e.dir.setErr(errors.New("store down"))
+	if _, err := e.g.CallTool(ctx, p, EndpointChat, "ws_web_search", nil); err == nil {
+		t.Fatal("CallTool with a directory error succeeded; want the error")
+	}
+}
+
+func TestInProcessRateLimitAndUpstreamError(t *testing.T) {
+	e := newTestEnv(t, func(o *Options) {
+		o.Settings = func(routing.McpServer) (int, string) { return 1, "required" }
+	})
+	e.builtin.tools = map[string][]Tool{"": {tool("boom"), tool("ok")}}
+	e.builtin.results = map[string]func() (Result, error){
+		"boom": func() (Result, error) { return Result{}, errors.New("provider down") },
+	}
+	e.dir.set("tokA", server("srv_ws", "ws"), server("srv_im", "im"))
+	p := e.principals["tokA"]
+	ctx := context.Background()
+
+	res, _ := e.g.CallTool(ctx, p, EndpointHostedResponses, "ws_boom", nil)
+	if !res.IsError || res.ErrorCode != "upstream_error" {
+		t.Fatalf("upstream failure = %+v; want the upstream_error tool error", res)
+	}
+	res, _ = e.g.CallTool(ctx, p, EndpointHostedResponses, "ws_ok", nil)
+	if !res.IsError || res.ErrorCode != "rate_limited" {
+		t.Fatalf("second call in the minute = %+v; want rate_limited", res)
+	}
+	res, _ = e.g.CallTool(ctx, p, EndpointHostedResponses, "im_ok", nil)
+	if res.IsError {
+		t.Fatalf("call on another server = %+v; want its own window", res)
+	}
+	rows := e.calls.all()
+	outcomes := []string{rows[0].Outcome, rows[1].Outcome, rows[2].Outcome}
+	if outcomes[0] != OutcomeUpstreamError || outcomes[1] != OutcomeRateLimited || outcomes[2] != OutcomeOK {
+		t.Fatalf("outcomes %v; want upstream_error, rate_limited, ok", outcomes)
+	}
+}
+
+func TestListToolsNilMeansNone(t *testing.T) {
+	e := newTestEnv(t, func(o *Options) {
+		o.Settings = func(srv routing.McpServer) (int, string) {
+			if srv.Slug == "aa" {
+				return 30, "auto"
+			}
+			return 30, "required"
+		}
+	})
+	e.dir.set("tokA", server("srv_b", "bb"), server("srv_a", "aa"))
+	p := e.principals["tokA"]
+	ctx := context.Background()
+
+	for _, ids := range [][]string{nil, {}} {
+		got, err := e.g.ListTools(ctx, p, ids)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("ListTools(%v) = %v, %v; want no tools", ids, namedToolNames(got), err)
+		}
+	}
+	all, err := e.g.ListTools(ctx, p, []string{AllServers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := namedToolNames(all); len(got) != 4 || got[0] != "aa_x" || got[3] != "bb_y" {
+		t.Fatalf("ListTools(all) = %v; want aa_x, aa_y, bb_x, bb_y", got)
+	}
+	if all[0].ServerID != "srv_a" || all[0].ServerSlug != "aa" || all[0].Approval != "auto" || all[0].Tool.Name != "x" {
+		t.Fatalf("first named tool = %+v", all[0])
+	}
+	if all[2].Approval != "required" {
+		t.Fatalf("bb approval = %q; want required", all[2].Approval)
+	}
+	onlyA, err := e.g.ListTools(ctx, p, []string{"srv_a", "srv_not_granted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := namedToolNames(onlyA); len(got) != 2 || got[0] != "aa_x" || got[1] != "aa_y" {
+		t.Fatalf("ListTools([srv_a]) = %v; want aa_x, aa_y", got)
+	}
+
+	e.dir.setErr(errors.New("store down"))
+	if _, err := e.g.ListTools(ctx, p, []string{AllServers}); err == nil {
+		t.Fatal("ListTools with a directory error succeeded; want the error")
+	}
+}
+
+func TestInProcessModuleOffDisablesEverything(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.dir.set("tokA", server("srv_ws", "ws"))
+	p := e.principals["tokA"]
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		off  bool
+		err  error
+	}{
+		{"switched off", true, nil},
+		{"unreadable", false, errors.New("settings unreadable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.dir.setModule(tc.off, tc.err)
+			before := len(e.calls.all())
+			if got, err := e.g.ListTools(ctx, p, []string{AllServers}); err != nil || len(got) != 0 {
+				t.Fatalf("ListTools with the module off = %v, %v; want empty", namedToolNames(got), err)
+			}
+			res, err := e.g.CallTool(ctx, p, EndpointChat, "ws_x", nil)
+			if err != nil || !res.IsError || res.ErrorCode != "unknown_tool" {
+				t.Fatalf("CallTool with the module off = %+v, %v; want the unknown-tool result", res, err)
+			}
+			rows := e.calls.all()
+			if len(rows) != before+1 || rows[len(rows)-1].Outcome != OutcomeRefused {
+				t.Fatalf("records %+v; want one refused record", rows[before:])
+			}
+		})
+	}
+
+	e.dir.setModule(false, nil)
+	if got, err := e.g.ListTools(ctx, p, []string{AllServers}); err != nil || len(got) != 2 {
+		t.Fatalf("ListTools with the module on again = %v, %v; want 2 tools", namedToolNames(got), err)
+	}
+	if res, err := e.g.CallTool(ctx, p, EndpointChat, "ws_x", nil); err != nil || res.IsError {
+		t.Fatalf("CallTool with the module on again = %+v, %v; want ok", res, err)
+	}
+}
+
+func TestPrincipalKeyAndContext(t *testing.T) {
+	u := Principal{Token: userToken("t1", "u1"), Bearer: "secret"}
+	if u.Key() != "user:u1" {
+		t.Fatalf("user key %q", u.Key())
+	}
+	s := Principal{Bearer: "secret"}
+	s.Token.Kind, s.Token.ServiceID = "service", "svc1"
+	if s.Key() != "service:svc1" {
+		t.Fatalf("service key %q", s.Key())
+	}
+	ctx := WithPrincipal(context.Background(), u)
+	got, ok := PrincipalFrom(ctx)
+	if !ok || got.Key() != "user:u1" {
+		t.Fatalf("PrincipalFrom = %+v, %v", got, ok)
+	}
+	if _, ok := PrincipalFrom(context.Background()); ok {
+		t.Fatal("PrincipalFrom on an empty context = ok")
+	}
+	if v := u.LogValue().String(); v == "" || strings.Contains(v, "secret") {
+		t.Fatalf("LogValue %q; want no bearer", v)
+	}
+}
+
+func TestToolErrorText(t *testing.T) {
+	r := ToolError("rate_limited", "")
+	if !r.IsError || r.ErrorCode != "rate_limited" || len(r.Content) != 1 || r.Content[0].Text != "rate_limited" {
+		t.Fatalf("ToolError without detail = %+v", r)
+	}
+	r = ToolError("invalid_url", "bad host")
+	if r.Content[0].Text != "invalid_url: bad host" || r.Content[0].Type != "text" {
+		t.Fatalf("ToolError with detail = %+v", r)
+	}
+}

@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+// Package mcpgw is the MCP gateway core and the only package that imports the
+// MCP Go SDK (archtest enforces the confinement). It terminates the MCP
+// protocol for /mcp (every effective server, tool names "<slug>_<tool>") and
+// /mcp/<slug> (one server, names unprefixed) on one stateless SDK handler that
+// serves both protocol eras, dispatches calls to the built-in servers, applies
+// the per-instance-and-principal rate limit, writes the call record, signals
+// tools/list_changed on 2026-07-28 listen streams, and offers the same tools
+// in-process to the portal chat and hosted web search.
+package mcpgw
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"op-ai-gateway/internal/routing"
+	"sort"
+	"time"
+)
+
+// Gateway is the MCP gateway core. Create it with New.
+type Gateway struct {
+	o       Options
+	limiter *rateLimiter
+	listens *listenRegistry
+	// log overrides slog.Default when set (tests).
+	log *slog.Logger
+}
+
+// New validates o and builds a Gateway.
+func New(o Options) (*Gateway, error) {
+	if o.Directory == nil {
+		return nil, errors.New("mcpgw: Options.Directory is required")
+	}
+	if o.Calls == nil {
+		return nil, errors.New("mcpgw: Options.Calls is required")
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	g := &Gateway{o: o, listens: newListenRegistry()}
+	g.limiter = newRateLimiter(g.now)
+	return g, nil
+}
+
+func (g *Gateway) now() time.Time { return g.o.Now() }
+
+func (g *Gateway) logger() *slog.Logger {
+	if g.log != nil {
+		return g.log
+	}
+	return slog.Default()
+}
+
+// settings is the server's calls-per-minute limit and approval setting.
+func (g *Gateway) settings(srv routing.McpServer) (int, string) {
+	if g.o.Settings == nil {
+		return defaultCallsPerMinute, ""
+	}
+	limit, approval := g.o.Settings(srv)
+	if limit <= 0 {
+		limit = defaultCallsPerMinute
+	}
+	return limit, approval
+}
+
+// effectiveServers is the principal's current effective set, enabled servers
+// only. A directory error is returned and never allows.
+func (g *Gateway) effectiveServers(ctx context.Context, p Principal) ([]routing.McpServer, error) {
+	servers, err := g.o.Directory.McpEffectiveServers(ctx, p.Token, p.FullGrant)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]routing.McpServer, 0, len(servers))
+	for _, srv := range servers {
+		if srv.Enabled {
+			out = append(out, srv)
+		}
+	}
+	return out, nil
+}
+
+// entry is one dispatchable tool: its exposed name, its server, and the
+// built-in that runs it.
+type entry struct {
+	name    string
+	srv     routing.McpServer
+	builtin Builtin
+	tool    Tool
+	schema  json.RawMessage
+}
+
+// catalog lists the tools of servers, named "<slug>_<tool>" when prefixed and
+// unprefixed otherwise, sorted by slug and then tool name. A server without a
+// built-in, or whose built-in fails to list, offers nothing; a tool whose name
+// breaks the spec's rule or whose input schema is not an object schema is left
+// out. Each omission is logged.
+func (g *Gateway) catalog(ctx context.Context, p Principal, servers []routing.McpServer, prefixed bool) []entry {
+	var out []entry
+	for _, srv := range servers {
+		b := g.o.Builtins[srv.Kind]
+		if b == nil {
+			g.logger().WarnContext(ctx, "mcp: no implementation for the server kind", "code", "mcp.server_kind_unavailable", "server_id", srv.ID, "kind", srv.Kind)
+			continue
+		}
+		tools, err := b.Tools(ctx, p, srv)
+		if err != nil {
+			g.logger().WarnContext(ctx, "mcp: listing a server's tools failed", "code", "mcp.tools_unavailable", "server_id", srv.ID, "error", err)
+			continue
+		}
+		for _, t := range tools {
+			name := t.Name
+			ok := validToolName(name)
+			if ok && prefixed {
+				name, ok = PrefixName(srv.Slug, t.Name)
+			}
+			if !ok {
+				g.logger().WarnContext(ctx, "mcp: tool left out, its name is too long or invalid", "code", "mcp.tool_name_too_long", "server_id", srv.ID, "server_slug", srv.Slug, "tool", truncateUTF8(t.Name, maxRecordedNameBytes))
+				continue
+			}
+			schema, ok := objectSchema(t.InputSchema)
+			if !ok {
+				g.logger().WarnContext(ctx, "mcp: tool left out, its input schema is not an object schema", "code", "mcp.tool_schema_invalid", "server_id", srv.ID, "tool", t.Name)
+				continue
+			}
+			out = append(out, entry{name: name, srv: srv, builtin: b, tool: t, schema: schema})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].srv.Slug != out[j].srv.Slug {
+			return out[i].srv.Slug < out[j].srv.Slug
+		}
+		return out[i].tool.Name < out[j].tool.Name
+	})
+	return out
+}
+
+// objectSchema checks that raw is a JSON object with "type":"object" (the SDK
+// refuses any other input schema); empty means the empty object schema.
+func objectSchema(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage(`{"type":"object"}`), true
+	}
+	var probe map[string]any
+	if err := json.Unmarshal(raw, &probe); err != nil || probe["type"] != "object" {
+		return nil, false
+	}
+	return raw, true
+}
+
+// admit applies the rate limit of e's server to p, or returns the
+// rate_limited tool error with a retry hint.
+func (g *Gateway) admit(e entry, p Principal) (Result, bool) {
+	limit, _ := g.settings(e.srv)
+	ok, retry := g.limiter.allow(e.srv.ID, p.Key(), limit)
+	if ok {
+		return Result{}, true
+	}
+	secs := int(math.Ceil(retry.Seconds()))
+	return ToolError(codeRateLimited, fmt.Sprintf("retry after %d s", secs)), false
+}
+
+// run calls the built-in and classifies the answer: ok, a tool error with its
+// code, or an upstream failure (the error is logged, never returned to the
+// caller).
+func (g *Gateway) run(ctx context.Context, p Principal, e entry, args json.RawMessage, c *toolCall) Result {
+	res, err := e.builtin.Call(WithPrincipal(ctx, p), p, e.srv, e.tool.Name, args)
+	switch {
+	case err != nil:
+		g.logger().WarnContext(ctx, "mcp: tool call failed upstream", "server_id", e.srv.ID, "tool", e.tool.Name, "error", err)
+		c.outcome, c.errorCode = OutcomeUpstreamError, codeUpstreamError
+		return ToolError(codeUpstreamError, "")
+	case res.IsError:
+		c.outcome, c.errorCode = OutcomeToolError, res.ErrorCode
+	default:
+		c.outcome = OutcomeOK
+	}
+	return res
+}
+
+// unknownTool is the in-process unknown-tool result; it never says whether a
+// server of that name exists.
+func unknownTool(name string) Result {
+	return ToolError(codeUnknownTool, truncateUTF8(name, maxRecordedNameBytes))
+}

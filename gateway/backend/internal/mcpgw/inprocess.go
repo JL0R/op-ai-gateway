@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package mcpgw
+
+import (
+	"context"
+	"encoding/json"
+	"op-ai-gateway/internal/routing"
+	"slices"
+)
+
+// ListTools is the in-process tool list for the portal chat and hosted web
+// search: the tools of the principal's effective servers among serverIDs,
+// named "<slug>_<tool>" and sorted by slug and tool name. nil or empty
+// serverIDs means no tools; a slice containing AllServers means every
+// effective server. With the MCP module off (or its switch unreadable) the
+// list is empty. A directory error is returned.
+func (g *Gateway) ListTools(ctx context.Context, p Principal, serverIDs []string) ([]NamedTool, error) {
+	if len(serverIDs) == 0 || !g.moduleOn(ctx) {
+		return []NamedTool{}, nil
+	}
+	servers, err := g.effectiveServers(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(serverIDs, AllServers) {
+		servers = slices.DeleteFunc(servers, func(s routing.McpServer) bool { return !slices.Contains(serverIDs, s.ID) })
+	}
+	entries := g.catalog(ctx, p, servers, true)
+	out := make([]NamedTool, 0, len(entries))
+	for _, e := range entries {
+		_, approval := g.settings(e.srv)
+		out = append(out, NamedTool{Name: e.name, ServerID: e.srv.ID, ServerSlug: e.srv.Slug, Approval: approval, Tool: e.tool})
+	}
+	return out, nil
+}
+
+// CallTool calls the tool name ("<slug>_<tool>") in-process, against the
+// principal's current effective set, with the rate limit and the call record
+// of the MCP endpoint, recorded under endpoint. A name outside the set, and
+// every call while the MCP module is off (or its switch unreadable), is
+// refused with the unknown-tool result. A directory error is returned and
+// never allows.
+func (g *Gateway) CallTool(ctx context.Context, p Principal, endpoint, name string, args json.RawMessage) (Result, error) {
+	c := &toolCall{principal: p, endpoint: endpoint, clientName: p.ClientName, clientVersion: p.ClientVersion}
+	if s, t, ok := SplitName(name); ok {
+		c.slug, c.tool = s, t
+	} else {
+		c.tool = name
+	}
+	if !g.moduleOn(ctx) {
+		return g.refuse(ctx, c, name), nil
+	}
+	servers, err := g.effectiveServers(ctx, p)
+	if err != nil {
+		return Result{}, err
+	}
+	i := slices.IndexFunc(servers, func(s routing.McpServer) bool { return s.Slug == c.slug })
+	if i < 0 {
+		return g.refuse(ctx, c, name), nil
+	}
+	entries := g.catalog(ctx, p, servers[i:i+1], true)
+	j := slices.IndexFunc(entries, func(e entry) bool { return e.name == name })
+	if j < 0 {
+		return g.refuse(ctx, c, name), nil
+	}
+	e := entries[j]
+	c.serverID = e.srv.ID
+	ctx = g.beginCall(ctx, nil, c)
+	defer g.finishCall(ctx, c)
+	if limited, ok := g.admit(e, p); !ok {
+		c.outcome, c.errorCode = OutcomeRateLimited, codeRateLimited
+		return limited, nil
+	}
+	return g.run(ctx, p, e, args, c), nil
+}
+
+// refuse records c as refused/unknown_tool (no server id) and returns the
+// unknown-tool result.
+func (g *Gateway) refuse(ctx context.Context, c *toolCall, name string) Result {
+	c.serverID = ""
+	c.outcome, c.errorCode = OutcomeRefused, codeUnknownTool
+	ctx = g.beginCall(ctx, nil, c)
+	g.finishCall(ctx, c)
+	return unknownTool(name)
+}
+
+// moduleOn reads the module switch for the in-process callers; a read error
+// counts as off (fail closed) and is logged.
+func (g *Gateway) moduleOn(ctx context.Context) bool {
+	enabled, err := g.o.Directory.McpModuleEnabled(ctx)
+	if err != nil {
+		g.logger().WarnContext(ctx, "mcp: reading the module switch failed; treating MCP as off", "error", err)
+		return false
+	}
+	return enabled
+}
+
+func serverIDs(servers []routing.McpServer) []string {
+	ids := make([]string, 0, len(servers))
+	for _, s := range servers {
+		ids = append(ids, s.ID)
+	}
+	return ids
+}
