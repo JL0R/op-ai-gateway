@@ -18116,7 +18116,9 @@ is that the token says which servers a client may use, for external harnesses an
 
 **Consequence:** Waiting costs nothing and survives restarts, and the chat stays editable while it waits. A
 token never reaches more through the chat than through `/mcp`. A continuation interrupted after the claim does
-not wait again: its unrun calls read `canceled`, and the user asks again with a new message.
+not wait again: on Stop or a chat delete its unrun calls read `canceled`; after a gateway restart they have
+neither a result nor `pending_approval`, so replay drops them and the turn shows as interrupted. Either way
+the user asks again with a new message.
 
 **Rejected:** holding the run open while waiting (slots and caps tied up for an unbounded time, and lost on
 restart), approval per tool (a long, changing list for the operator), approval per call only with no chat

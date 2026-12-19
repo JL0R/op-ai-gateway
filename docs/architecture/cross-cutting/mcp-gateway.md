@@ -1075,7 +1075,9 @@ model.
   the loop ends `canceled`. Every call of the last round still without a result (the one in flight,
   the ones not reached, or calls a continuation claimed and did not run yet) is answered with the tool
   error `canceled` (outcome `canceled`), so nothing is silently lost and the answer replays as it
-  reads. A deleted chat is not written back.
+  reads. A deleted chat is not written back. A gateway restart answers nothing: calls a continuation
+  claimed and had not run then have neither a result nor `pending_approval`, replay drops them
+  (a call without a result is left out) and the turn shows as interrupted.
 
 ### 16.3 Approval
 
