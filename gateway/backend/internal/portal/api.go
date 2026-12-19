@@ -403,16 +403,19 @@ type API interface {
 	DeleteMcpServer(context.Context, auth.Token, string) error
 	GetMcpServer(context.Context, auth.Token, string) (McpServerDTO, error)
 	ListMcpServers(context.Context, auth.Token) ([]McpServerDTO, error)
+	McpEffectiveServers(context.Context, auth.Token, bool) ([]routing.McpServer, error)
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
 	RequireMcpModule(context.Context) error
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
+	ServiceMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	SetMcpChangedHook(func(McpChange))
 	SetMcpProviderBlockedAt(func() time.Time)
 	SetMcpServerResourceGroups(context.Context, auth.Token, string, []string) error
 	SetResourceGroupMcpServers(context.Context, auth.Token, string, []string) error
+	TokenMcpCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
 	UpdateMcpServer(context.Context, auth.Token, string, McpServerRequest) (McpServerDTO, error)
 }
 

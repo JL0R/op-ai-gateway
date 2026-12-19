@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"errors"
+	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/store"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// The sentinels of a token's MCP access setting (400 on the wire).
+var (
+	// ErrTokenMcpServerNotGranted: a selected server is not in the set the
+	// token's principal is granted (unknown, disabled or not linked to one of
+	// its resource groups).
+	ErrTokenMcpServerNotGranted = errors.New("token.mcp_server_not_granted")
+	// ErrTokenMcpAccessInvalid: mcp_access is not none, all or selected.
+	ErrTokenMcpAccessInvalid = errors.New("token.mcp_access_invalid")
+)
+
+// McpEffectiveServers is the set of MCP servers principal (a token) may call
+// right now, sorted by slug, never nil on success. It is evaluated live on every
+// call, with no cache: the grant (resource-group links and provisioning), the
+// server's enabled flag and the token's selection are all read at call time.
+// fullGrant (the portal chat session, which holds no token record) returns the
+// whole granted set. Otherwise the token's mcp_access decides: none is empty,
+// all is the granted set, selected is the granted set intersected with the
+// stored selection. A store error is returned with a nil slice and never allows.
+func (s *Service) McpEffectiveServers(ctx context.Context, principal auth.Token, fullGrant bool) ([]routing.McpServer, error) {
+	switch {
+	case fullGrant:
+		return s.McpGrantedServers(ctx, principal)
+	case principal.EffectiveMcpAccess() == auth.McpAccessAll:
+		return s.McpGrantedServers(ctx, principal)
+	case principal.EffectiveMcpAccess() != auth.McpAccessSelected:
+		return []routing.McpServer{}, nil
+	}
+	granted, err := s.McpGrantedServers(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := s.tokens.TokenMcpServers(ctx, principal.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]routing.McpServer, 0, len(granted))
+	for _, srv := range granted {
+		if slices.Contains(selected, srv.ID) {
+			out = append(out, srv)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out, nil
+}
+
+// tokenMcpPrincipal is the auth principal of a stored token record: the owner
+// user or the service it acts as, carrying the token's id and access setting.
+func tokenMcpPrincipal(record store.TokenRecord) auth.Token {
+	p := userTokenPrincipal(auth.Token{UserID: record.UserID})
+	if record.Kind == store.TokenKindService {
+		p = serviceTokenPrincipal(record.ServiceID)
+	}
+	p.ID = record.ID
+	p.McpAccess = record.McpAccess
+	return p
+}
+
+// tokenMcpView renders the three DTO fields of a stored token. A store error
+// shows an empty effective set (fail closed) rather than failing the whole read.
+func (s *Service) tokenMcpView(ctx context.Context, record store.TokenRecord) (access string, ids []string, effective []McpServerRefDTO) {
+	p := tokenMcpPrincipal(record)
+	access = p.EffectiveMcpAccess()
+	ids = []string{}
+	effective = []McpServerRefDTO{}
+	if selected, err := s.tokens.TokenMcpServers(ctx, record.ID); err == nil {
+		ids = selected
+	}
+	servers, err := s.McpEffectiveServers(ctx, p, false)
+	if err != nil {
+		return access, ids, effective
+	}
+	for _, srv := range servers {
+		effective = append(effective, mcpServerRef(srv))
+	}
+	return access, ids, effective
+}
+
+// tokenMcpUpdate is a validated MCP access change; zero means nothing to write.
+type tokenMcpUpdate struct {
+	access     string   // the access value the record ends with
+	ids        []string // the selection to store; meaningful when setIDs
+	setIDs     bool
+	selChanged bool // access or selection differs from the stored one
+}
+
+// prepareTokenMcp validates a request's mcp_access / mcp_server_ids for the
+// token record (zero ID while creating) before anything is written. nil values
+// keep the stored ones. Every selected id must be in the set grantPrincipal is
+// granted: the store cannot reject an unknown id, so this is the only check.
+func (s *Service) prepareTokenMcp(ctx context.Context, record store.TokenRecord, accessReq *string, idsReq *[]string) (tokenMcpUpdate, error) {
+	upd := tokenMcpUpdate{access: tokenMcpPrincipal(record).EffectiveMcpAccess()}
+	before := upd.access
+	if accessReq != nil {
+		v := strings.TrimSpace(*accessReq)
+		if v != auth.McpAccessNone && v != auth.McpAccessAll && v != auth.McpAccessSelected {
+			return tokenMcpUpdate{}, ErrTokenMcpAccessInvalid
+		}
+		upd.access = v
+	}
+	if idsReq != nil {
+		ids := make([]string, 0, len(*idsReq))
+		for _, id := range *idsReq {
+			id = strings.TrimSpace(id)
+			if id != "" && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			granted, err := s.McpGrantedServers(ctx, tokenMcpPrincipal(record))
+			if err != nil {
+				return tokenMcpUpdate{}, err
+			}
+			for _, id := range ids {
+				if !slices.ContainsFunc(granted, func(g routing.McpServer) bool { return g.ID == id }) {
+					return tokenMcpUpdate{}, ErrTokenMcpServerNotGranted
+				}
+			}
+		}
+		sort.Strings(ids)
+		upd.ids, upd.setIDs = ids, true
+	}
+	upd.selChanged = upd.access != before
+	if upd.setIDs && record.ID != "" {
+		current, err := s.tokens.TokenMcpServers(ctx, record.ID)
+		if err != nil {
+			return tokenMcpUpdate{}, err
+		}
+		if !slices.Equal(current, upd.ids) {
+			upd.selChanged = true
+		}
+	} else if upd.setIDs {
+		upd.selChanged = upd.selChanged || len(upd.ids) > 0
+	}
+	return upd, nil
+}
+
+// commitTokenMcpSelection writes the validated selection of a token whose
+// metadata is already stored and tells the session layer what changed.
+func (s *Service) commitTokenMcpSelection(ctx context.Context, tokenID string, upd tokenMcpUpdate) error {
+	if upd.setIDs {
+		if err := s.tokens.ReplaceTokenMcpServers(ctx, tokenID, upd.ids); err != nil {
+			return err
+		}
+	}
+	if upd.selChanged {
+		s.mcpChange(McpChange{TokenIDs: []string{tokenID}})
+	}
+	return nil
+}
+
+// TokenMcpCalls lists the newest MCP calls made with one token, newest first.
+// It follows the token's view rights: the owner of a user token, and whoever
+// may read the service's tokens for a service token; anyone else gets
+// ErrTokenNotFound (no existence leak). limit defaults to 50, at most 200.
+func (s *Service) TokenMcpCalls(ctx context.Context, p auth.Token, tokenID string, limit int) ([]McpToolCallDTO, error) {
+	tokenID = strings.TrimSpace(tokenID)
+	if tokenID == "" || tokenID == ChatSessionTokenID {
+		return nil, ErrTokenNotFound
+	}
+	record, err := s.tokens.TokenByID(ctx, tokenID)
+	if err != nil {
+		return nil, ErrTokenNotFound
+	}
+	if record.Kind == store.TokenKindService {
+		if _, err := s.authorizeServiceTokens(ctx, p, record.ServiceID); err != nil {
+			if errors.Is(err, ErrServiceNotFound) || errors.Is(err, ErrServiceForbidden) {
+				return nil, ErrTokenNotFound
+			}
+			return nil, err
+		}
+	} else if record.UserID != p.UserID {
+		return nil, ErrTokenNotFound
+	}
+	switch {
+	case limit <= 0:
+		limit = mcpCallsDefaultLimit
+	case limit > mcpCallsMaxLimit:
+		limit = mcpCallsMaxLimit
+	}
+	calls, err := s.routes.McpToolCallsByToken(ctx, tokenID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]McpToolCallDTO, 0, len(calls))
+	for _, c := range calls {
+		out = append(out, McpToolCallDTO(c))
+	}
+	return out, nil
+}
+
+// ServiceMcpServers is the servers granted to the service itself, as references
+// (the service-token picker); gated like the service's tokens.
+func (s *Service) ServiceMcpServers(ctx context.Context, principal auth.Token, serviceID string) ([]McpServerRefDTO, error) {
+	svc, err := s.authorizeServiceTokens(ctx, principal, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.RequireMcpModule(ctx); err != nil {
+		return nil, err
+	}
+	granted, err := s.McpGrantedServers(ctx, serviceTokenPrincipal(svc.ID))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]McpServerRefDTO, 0, len(granted))
+	for _, srv := range granted {
+		out = append(out, mcpServerRef(srv))
+	}
+	return out, nil
+}

@@ -84,6 +84,8 @@ func (s *Server) handlePortalServiceItem(w http.ResponseWriter, r *http.Request)
 		s.handlePortalServiceTokenSingle(w, r, token, id, parts[2])
 	case len(parts) == 4 && parts[1] == "tokens" && parts[2] != "" && parts[3] == "rotate":
 		s.handlePortalServiceTokenRotate(w, r, token, id, parts[2])
+	case len(parts) == 2 && parts[1] == "mcp-servers":
+		s.handlePortalServiceMcpServers(w, r, token, id)
 	case len(parts) == 2 && parts[1] == "admin-groups":
 		s.handlePortalServiceAdminGroups(w, r, token, id)
 	case len(parts) >= 2 && parts[1] == "resource-groups":
@@ -346,6 +348,10 @@ var portalServiceErrRows = []errRow{
 	// service.token_create_failed.
 	{err: portal.ErrTokenVendorAccessInvalid, status: http.StatusBadRequest, code: "portal.token_vendor_access_invalid", msg: "token vendor access is invalid"},
 	{err: portal.ErrTokenVendorAccessConflict, status: http.StatusBadRequest, code: "portal.token_vendor_access_conflict", msg: "token vendor access names collide"},
+	// A service token's MCP access is validated like a user token's (see
+	// portalTokenErrRows), against the SERVICE's granted set.
+	{err: portal.ErrTokenMcpServerNotGranted, status: http.StatusBadRequest, code: "token.mcp_server_not_granted", msg: "a selected MCP server is not granted to the service"},
+	{err: portal.ErrTokenMcpAccessInvalid, status: http.StatusBadRequest, code: "token.mcp_access_invalid", msg: "mcp_access must be none, all or selected"},
 	{err: portal.ErrServiceNotFound, status: http.StatusNotFound, code: portal.CodeServiceNotFound, msg: msgServiceNotFound},
 	{err: portal.ErrTokenNotFound, status: http.StatusNotFound, code: "service.token_not_found", msg: "service token not found"},
 }
@@ -374,4 +380,20 @@ var portalServiceResourceGroupErrRows = []errRow{
 // a 500 service.resource_group_failed with a STATIC message, never err.Error().
 func writePortalServiceResourceGroupError(w http.ResponseWriter, err error) {
 	writeMappedError(w, err, portalServiceResourceGroupErrRows, http.StatusInternalServerError, "service.resource_group_failed", "service resource group request failed")
+}
+
+// handlePortalServiceMcpServers backs GET /api/portal/services/{id}/mcp-servers:
+// the MCP servers granted to the service itself, as references (the
+// service-token picker). Gated like the service's tokens; the module guard
+// answers after that gate.
+func (s *Server) handlePortalServiceMcpServers(w http.ResponseWriter, r *http.Request, token auth.Token, serviceID string) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	data, err := s.Portal.ServiceMcpServers(r.Context(), token, serviceID)
+	if err != nil {
+		writePortalServiceError(w, err, "service.mcp_servers_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
 }

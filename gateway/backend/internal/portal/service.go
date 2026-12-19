@@ -1443,16 +1443,22 @@ func NewCurrentUser(user store.User, totpMode string, elevated bool, elevatedUnt
 }
 
 type TokenDTO struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	SecretPrefix  string     `json:"secret_prefix"`
-	SecretHash    string     `json:"-"`
-	Status        string     `json:"status"`
-	Scopes        []string   `json:"scopes"`
-	ExpiresAt     *time.Time `json:"expires_at"`
-	LastUsedAt    *time.Time `json:"last_used_at"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ModelOverride string     `json:"model_override"`
+	// McpAccess, McpServerIDs and McpEffectiveServers are the token's MCP access:
+	// none (default), all or selected; the stored selection (kept even while it
+	// is not granted); and the servers the token may call right now.
+	McpAccess           string            `json:"mcp_access"`
+	McpServerIDs        []string          `json:"mcp_server_ids"`
+	McpEffectiveServers []McpServerRefDTO `json:"mcp_effective_servers"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	SecretPrefix        string            `json:"secret_prefix"`
+	SecretHash          string            `json:"-"`
+	Status              string            `json:"status"`
+	Scopes              []string          `json:"scopes"`
+	ExpiresAt           *time.Time        `json:"expires_at"`
+	LastUsedAt          *time.Time        `json:"last_used_at"`
+	CreatedAt           time.Time         `json:"created_at"`
+	ModelOverride       string            `json:"model_override"`
 	// ModelOverrideMap maps a requested model name -> the rule for it (takes
 	// precedence over ModelOverride, which is the catch-all). Empty = none. The
 	// wire shape of a row is the object {"to","offer","hide_target"}: the two
@@ -1577,6 +1583,9 @@ type TokenListResponse struct {
 }
 
 type CreateTokenRequest struct {
+	// McpAccess (none, all or selected) and McpServerIDs; absent keeps the default none.
+	McpAccess        *string                            `json:"mcp_access"`
+	McpServerIDs     *[]string                          `json:"mcp_server_ids"`
 	Name             string                             `json:"name"`
 	Scopes           []string                           `json:"scopes"`
 	ExpiresAt        *time.Time                         `json:"expires_at"`
@@ -1643,6 +1652,9 @@ type CreateTokenResponse struct {
 }
 
 type UpdateTokenRequest struct {
+	// McpAccess and McpServerIDs: nil keeps the stored value.
+	McpAccess        *string                             `json:"mcp_access"`
+	McpServerIDs     *[]string                           `json:"mcp_server_ids"`
 	Name             *string                             `json:"name,omitempty"`
 	Scopes           *[]string                           `json:"scopes,omitempty"`
 	Status           *string                             `json:"status,omitempty"`
@@ -2311,6 +2323,10 @@ func (s *Service) tokensForUser(ctx context.Context, userID string) (TokenListRe
 		VendorAccess:     chatVendorAccess,
 		IsChatSession:    true,
 		Deletable:        false,
+
+		McpAccess:           auth.McpAccessNone,
+		McpServerIDs:        []string{},
+		McpEffectiveServers: []McpServerRefDTO{},
 	}
 	out := make([]TokenDTO, 0, len(records)+1)
 	out = append(out, chat)
@@ -2367,6 +2383,10 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	}
 	serverOverride := s.validateServerOverride(ctx, owner, req.ServerOverride)
 	serverOverrideForce := req.ServerOverrideForceUnreachable && serverOverride != ""
+	mcpUpd, err := s.prepareTokenMcp(ctx, store.TokenRecord{UserID: owner.UserID}, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return CreateTokenResponse{}, err
+	}
 	now := s.clock().UTC()
 	secret, err := s.secretGenerator()
 	if err != nil {
@@ -2405,11 +2425,15 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 		ClaudeCodeUsageDisplay:       req.ClaudeCodeUsageDisplay,
 		SendUsageLimits:              req.SendUsageLimits,
 		CodexModelSwitchPrompt:       req.CodexModelSwitchPrompt,
+		McpAccess:                    mcpUpd.access,
 	}
 	if req.ClaudeCodeUsageDisplay {
 		secret = claudeCodeTokenSecret(secret)
 	}
 	if err := s.tokens.CreatePlainToken(ctx, record, secret); err != nil {
+		return CreateTokenResponse{}, err
+	}
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
 		return CreateTokenResponse{}, err
 	}
 	record.SecretPrefix = secretPrefix(secret)
@@ -2590,8 +2614,16 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 		record.UnknownModelRedirectBlocked = blocked
 		record.UnknownModelFallback = fallback
 	}
+	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
+	if err != nil {
+		return TokenDTO{}, err
+	}
+	record.McpAccess = mcpUpd.access
 	record.UpdatedAt = s.clock().UTC()
 	if err := s.tokens.UpdateTokenMetadata(ctx, record); err != nil {
+		return TokenDTO{}, err
+	}
+	if err := s.commitTokenMcpSelection(ctx, record.ID, mcpUpd); err != nil {
 		return TokenDTO{}, err
 	}
 	return s.tokenDTO(ctx, record), nil
@@ -6636,7 +6668,11 @@ func (s *Service) AuthorizeRunAsToken(ctx context.Context, principal auth.Token,
 // resolveProjectName — mirrors how ServiceName is resolved for a service
 // token at bearer-lookup time.
 func (s *Service) tokenDTO(ctx context.Context, record store.TokenRecord) TokenDTO {
+	mcpAccess, mcpIDs, mcpEffective := s.tokenMcpView(ctx, record)
 	return TokenDTO{
+		McpAccess:                      mcpAccess,
+		McpServerIDs:                   mcpIDs,
+		McpEffectiveServers:            mcpEffective,
 		ID:                             record.ID,
 		Name:                           record.Name,
 		SecretPrefix:                   record.SecretPrefix,

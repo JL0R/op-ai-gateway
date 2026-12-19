@@ -361,6 +361,22 @@ header on any path, only the status codes, `Retry-After`, `X-Should-Retry`, the 
 `x-codex-promo-message`. `codex_model_switch_prompt` counts only together with `send_usage_limits`. Claude Code needs the
 token format and `send_usage_limits`; Codex needs only the switch. Migration 112 switched `send_usage_limits` on for user tokens that already had the token format.
 
+#### MCP access per token
+
+Every user and service token carries `mcp_access`: `none` (the default, also for every token that existed before the
+column), `all` or `selected`, plus a stored selection of MCP server ids (`mcp_server_ids`). A token reaches no MCP
+server until its owner opts in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
+What a token may call is the **effective set**, evaluated live on every call with no cache: `none` is empty, `all` is
+the principal's granted set, `selected` is the granted set intersected with the selection. The granted set is the
+enabled servers linked into a resource group the principal is provisioned into (a user directly or through a group, a
+service only directly); system scope has no bypass. The token DTO returns the three fields `mcp_access`,
+`mcp_server_ids` and `mcp_effective_servers`; the selection is kept even while a server stops being granted, it simply
+stops counting. Saving a selection validates every id against the owner's (or the service's) granted set
+(`400 token.mcp_server_not_granted`; an unknown `mcp_access` is `400 token.mcp_access_invalid`), because the store
+does not reject an unknown id. A store error while evaluating fails closed (never an allow). A change to the access or
+the selection notifies the session layer for that token. The call records of one token are readable by whoever may see
+the token (`GET /api/portal/tokens/{id}/mcp-calls`, a foreign token is `404`).
+
 ## 5. Run-as token (`X-OP-Run-As-Token`)
 
 Portal chat runs as the logged-in **session** principal, but the operator may

@@ -5912,6 +5912,43 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/tokens/{id}/mcp-calls:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    get:
+      tags: [portal]
+      summary: Recent MCP calls made with a token
+      description: >
+        {data: [...]} of the same call records as GET
+        /api/portal/mcp-servers/{id}/calls, filtered to the token, newest
+        first. The owner of a user token (or whoever may read the service's
+        tokens for a service token) may read it; a foreign or unknown token is
+        404 portal.token_not_found. 400 mcp.limit_invalid for a limit that is
+        not a positive whole number; 409 mcp.module_disabled while the module is
+        off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/services/{id}/mcp-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: MCP servers granted to a service
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: the enabled instances linked
+        into a resource group the service is provisioned into, sorted by slug
+        (the service-token picker). Gated like the service's tokens
+        (404 service.not_found); 409 mcp.module_disabled while the module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/workload-containers:
     get:
       tags: [portal]

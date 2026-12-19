@@ -17805,3 +17805,24 @@ mesh) is configured through its own operator-set client, not through this one.
 **Rejected:** checking the name before the connection with the stock dialer (rebinding), and a global
 "allow private" switch (a production code path that would defeat the rule).
 → [Architecture tests](cross-cutting/architecture-tests.md).
+
+## ADR-165 — Per-token MCP access defaults to none, the effective set is evaluated live
+
+**Context:** MCP servers are granted to a principal through resource groups, but one principal holds several tokens
+(an editor plugin, a script, a service) and not every token should reach every tool. A token minted before MCP
+existed must not gain tools silently.
+
+**Decision:** Each user and service token has `mcp_access` (`none`, `all`, `selected`; default `none`, including for
+migrated tokens) and a stored server selection. The effective set is `none` -> empty, `all` -> the principal's granted
+set, `selected` -> granted intersected with the selection, computed live on every call by
+`Service.McpEffectiveServers`: no cache, so disabling a server, unlinking a group or changing the selection applies to
+the next call. A selection is validated against the granted set when saved (the store cannot reject an unknown id),
+but a stored entry that later stops being granted stays listed and simply does not count. Any store error returns an
+error and a nil set, never an allow. The portal chat session is the one full-grant caller.
+
+**Consequence:** A token can never exceed its principal's grant, and revocation takes effect immediately without a
+cache to invalidate. The price is a few store reads per evaluation; a change hook (`McpChange{TokenIDs}`) lets
+long-lived sessions refresh.
+**Rejected:** a default of `all` (silent exposure of tools to every pre-existing token), and a cached effective set
+(stale grants after a revocation).
+→ [Security: MCP access per token](cross-cutting/security-auth-rbac.md#mcp-access-per-token).

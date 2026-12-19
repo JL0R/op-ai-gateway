@@ -1890,6 +1890,18 @@ func (_d *APIWithTracing) MappingBenchmarks(ctx context.Context, t1 auth.Token, 
 	return _d.API.MappingBenchmarks(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) McpEffectiveServers(ctx context.Context, t1 auth.Token, b1 bool) (ma1 []routing.McpServer, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpEffectiveServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpEffectiveServers(ctx, t1, b1)
+}
+
 func (_d *APIWithTracing) McpGrantedServers(ctx context.Context, t1 auth.Token) (ma1 []routing.McpServer, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpGrantedServers")
 	defer span.End()
@@ -3206,6 +3218,18 @@ func (_d *APIWithTracing) ServiceAdminGroupCandidates(ctx context.Context, t1 au
 	return _d.API.ServiceAdminGroupCandidates(ctx, t1)
 }
 
+func (_d *APIWithTracing) ServiceMcpServers(ctx context.Context, t1 auth.Token, s1 string) (ma1 []McpServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServiceMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ServiceMcpServers(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) ServiceResourceGroups(ctx context.Context, t1 auth.Token, s1 string) (sa1 []ServiceResourceGroupDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ServiceResourceGroups")
 	defer span.End()
@@ -3891,6 +3915,18 @@ func (_d *APIWithTracing) TestVendorAccountConnection(ctx context.Context, t1 au
 		}
 	}()
 	return _d.API.TestVendorAccountConnection(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) TokenMcpCalls(ctx context.Context, t1 auth.Token, s1 string, i1 int) (ma1 []McpToolCallDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.TokenMcpCalls")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.TokenMcpCalls(ctx, t1, s1, i1)
 }
 
 func (_d *APIWithTracing) TransferOwnership(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {

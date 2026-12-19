@@ -234,3 +234,56 @@ func TestPortalMcpSecretNeedsEncryptionKey(t *testing.T) {
 		t.Fatalf("secret without a key = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestTokenMcpCallsRoute(t *testing.T) {
+	env := newMcpEndpointEnv(t)
+	var created portal.CreateTokenResponse
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, "/api/portal/tokens", map[string]any{"name": "mcp-tok", "scopes": []string{"gateway:use"}}, http.StatusCreated, &created)
+	if created.Token.McpAccess != "none" || len(created.Token.McpEffectiveServers) != 0 {
+		t.Fatalf("created token mcp = %q %v", created.Token.McpAccess, created.Token.McpEffectiveServers)
+	}
+	base := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	for i, id := range []string{"tc_1", "tc_2", "tc_3"} {
+		if err := env.srv.Routes.InsertMcpToolCall(context.Background(), routing.McpToolCall{
+			ID: id, At: base.Add(time.Duration(i) * time.Minute), ServerID: "mcp_x", ServerSlug: "web-one", Tool: "web_search", TokenID: created.Token.ID, Outcome: "ok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := "/api/portal/tokens/" + created.Token.ID + "/mcp-calls"
+	var calls struct {
+		Data []portal.McpToolCallDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, path, nil, http.StatusOK, &calls)
+	if len(calls.Data) != 3 || calls.Data[0].ID != "tc_3" {
+		t.Fatalf("calls = %+v, want 3 newest first", calls.Data)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, path+"?limit=2", nil, http.StatusOK, &calls)
+	if len(calls.Data) != 2 {
+		t.Fatalf("limit=2 returned %d", len(calls.Data))
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, path+"?limit=0", nil, http.StatusBadRequest, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, path, map[string]any{}, http.StatusMethodNotAllowed, nil)
+	// A foreign token and an unknown id are the same 404.
+	doGroupReq(t, env.srv, env.stranger, http.MethodGet, path, nil, http.StatusNotFound, nil)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/tokens/tok_missing/mcp-calls", nil, http.StatusNotFound, nil)
+	// Patching: bad access and an ungranted selection are 400 with their codes.
+	rec := doJSON(t, env.srv, env.owner, http.MethodPatch, "/api/portal/tokens/"+created.Token.ID, `{"mcp_access":"some"}`)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "token.mcp_access_invalid" {
+		t.Fatalf("bad access = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, env.srv, env.owner, http.MethodPatch, "/api/portal/tokens/"+created.Token.ID, `{"mcp_access":"selected","mcp_server_ids":["mcp_nope"]}`)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "token.mcp_server_not_granted" {
+		t.Fatalf("ungranted = %d %s", rec.Code, rec.Body.String())
+	}
+	// The service-token picker is gated like the service's tokens.
+	rec = doJSON(t, env.srv, env.stranger, http.MethodGet, "/api/portal/services/svc_missing/mcp-servers", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("picker of an unknown service = %d", rec.Code)
+	}
+	setMcpSwitch(t, env.settings, false)
+	rec = doJSON(t, env.srv, env.owner, http.MethodGet, path, "")
+	if rec.Code != http.StatusConflict || errorCode(t, rec) != "mcp.module_disabled" {
+		t.Fatalf("module off = %d %s", rec.Code, rec.Body.String())
+	}
+}

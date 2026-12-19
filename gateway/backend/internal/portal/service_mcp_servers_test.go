@@ -77,6 +77,7 @@ func newMcpFixture(t *testing.T) *mcpFixture {
 	f := newAccessFixture(t)
 	e := f.e
 	e.svc.cipher = newTestCipher(t)
+	e.svc.tokens = e.dir
 	setMcpModule(t, e.svc, true)
 	log := &mcpChangeLog{}
 	e.svc.SetMcpChangedHook(log.add)
