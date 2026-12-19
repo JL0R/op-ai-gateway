@@ -5,6 +5,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -22,6 +23,15 @@ import (
 type fakeMcpRoutes struct {
 	routing.Store
 	containers map[string]routing.WorkloadContainer
+	servers    map[string]routing.McpServer // by container id
+}
+
+func (f fakeMcpRoutes) McpServerByContainer(_ context.Context, containerID string) (routing.McpServer, error) {
+	srv, ok := f.servers[containerID]
+	if !ok {
+		return routing.McpServer{}, store.ErrNotFound
+	}
+	return srv, nil
 }
 
 func (f fakeMcpRoutes) WorkloadContainer(_ context.Context, id string) (routing.WorkloadContainer, error) {
@@ -68,7 +78,7 @@ func newMcpRouterAccessEnv(t *testing.T) (*Server, *fakeContainerPortal, *httpte
 		Routes: fakeMcpRoutes{containers: map[string]routing.WorkloadContainer{
 			"ctr_mcp":     {ID: "ctr_mcp", Slug: "mcp-one", ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp, StartupTimeoutSeconds: 30, Mode: routing.WorkloadModeOnDemand},
 			"ctr_generic": {ID: "ctr_generic", Slug: "app-two", ServerID: "srv_wl", Port: &port, WorkloadType: routing.WorkloadTypeGeneric},
-		}},
+		}, servers: map[string]routing.McpServer{}},
 		containerRouter: newContainerRouterClient(func(context.Context) (string, error) { return ca, nil }),
 	}
 	return s, fake, upstream, protos
@@ -108,6 +118,27 @@ func TestMcpRouterAccessResolvesTheContainerRouter(t *testing.T) {
 	s.Routes.(fakeMcpRoutes).containers["ctr_pinned"] = routing.WorkloadContainer{ID: "ctr_pinned", ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp, Mode: routing.WorkloadModePinned}
 	if pinned, err := access.Route(context.Background(), "ctr_pinned"); err != nil || !pinned.AlwaysOn {
 		t.Fatalf("pinned route: %+v %v", pinned, err)
+	}
+}
+
+// TestMcpRouterAccessPerUserIsNeverAlwaysOn: a per_user definition runs no
+// container of its own (the agent's protected() is false for it), so even
+// under force_running listing it can cold-start the lister's instance and
+// must keep the on-demand list cadence; a shared server under force_running
+// stays always-on.
+func TestMcpRouterAccessPerUserIsNeverAlwaysOn(t *testing.T) {
+	s, _, _, _ := newMcpRouterAccessEnv(t)
+	routes := s.Routes.(fakeMcpRoutes)
+	for id, identity := range map[string]string{"ctr_forced_shared": "none", "ctr_forced_per_user": "per_user"} {
+		routes.containers[id] = routing.WorkloadContainer{ID: id, ServerID: "srv_wl", WorkloadType: routing.WorkloadTypeMcp, Mode: routing.WorkloadModeManual, AdminState: routing.WorkloadAdminForceRunning}
+		routes.servers[id] = routing.McpServer{ID: "mcp_" + id, Kind: "container", ContainerID: id, Settings: json.RawMessage(`{"identity":"` + identity + `"}`)}
+	}
+	access := mcpRouterAccess{s: s}
+	if shared, err := access.Route(context.Background(), "ctr_forced_shared"); err != nil || !shared.AlwaysOn {
+		t.Fatalf("force-running shared route: %+v %v", shared, err)
+	}
+	if perUser, err := access.Route(context.Background(), "ctr_forced_per_user"); err != nil || perUser.AlwaysOn {
+		t.Fatalf("force-running per_user route: always on %v, err %v", perUser.AlwaysOn, err)
 	}
 }
 

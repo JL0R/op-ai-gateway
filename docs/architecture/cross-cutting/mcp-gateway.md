@@ -879,7 +879,8 @@ set, naming, rate limit, approval and the call record.
   cache, never from a `tools/list` on every request. A successful list is shown for 10 minutes and not
   refreshed meanwhile, so a router that fails in that time does not empty it. A stale or missing list is
   refreshed by the next request at most once per 10 minutes per `on_demand` server (a list can
-  cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts. A
+  cold-start it); a `pinned` or force-running container keeps only a 30 s floor between attempts,
+  except a `per_user` one, which runs only on-demand instances (a list can cold-start the lister's). A
   request never waits for the refresh of a server that has a last known list: that list is served,
   also while the refresh runs in the background, and a failed refresh leaves the server without tools
   until a later one succeeds. A server never reached contributes nothing; only the list calls
