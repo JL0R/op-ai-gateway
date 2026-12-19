@@ -420,3 +420,115 @@ func TestTokenMcpCallsStoreErrorIsNotNotFound(t *testing.T) {
 		t.Fatalf("calls read failure = %v", err)
 	}
 }
+
+// TestInferenceBearerCannotWidenMcpAccess: MCP access decides which servers
+// (per-user ones included, acting with the user's stored credentials) a token
+// reaches, so widening it is a management action. An inference-only bearer
+// can neither widen its own token, nor a sibling, nor mint a wider one, nor
+// set a hosted web search server; narrowing stays open to it. A portal
+// session (no token id) and an admin-scope bearer may widen.
+func TestInferenceBearerCannotWidenMcpAccess(t *testing.T) {
+	m := newMcpFixture(t)
+	a, b := m.grantTwo(t)
+	ws := m.create(t, "web", mcpconf.KindWebSearch, webSettings(""))
+	if err := m.s.routes.SetResourceGroupMcpServer(m.ctx, m.rgLinked.ID, ws.ID); err != nil {
+		t.Fatal(err)
+	}
+	session := token("usr_pdirect")
+	self := m.newUserToken(t, CreateTokenRequest{Name: "self"})
+	sibling := m.newUserToken(t, CreateTokenRequest{Name: "sibling", McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)})
+	bearer := auth.Token{ID: self.ID, UserID: "usr_pdirect", Scopes: []string{"gateway:use"}}
+
+	widen := []struct {
+		name string
+		id   string
+		req  UpdateTokenRequest
+	}{
+		{"self none to all", self.ID, UpdateTokenRequest{McpAccess: sp("all")}},
+		{"self none to selected", self.ID, UpdateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}},
+		{"self adds ids", self.ID, UpdateTokenRequest{McpServerIDs: ssp(a.ID)}},
+		{"self hosted web search", self.ID, UpdateTokenRequest{HostedWebSearchServerID: sp(ws.ID)}},
+		{"sibling selected to all", sibling.ID, UpdateTokenRequest{McpAccess: sp("all")}},
+		{"sibling adds an id", sibling.ID, UpdateTokenRequest{McpServerIDs: ssp(a.ID, b.ID)}},
+	}
+	for _, tc := range widen {
+		if _, err := m.s.UpdateToken(m.ctx, bearer, tc.id, tc.req); !errors.Is(err, ErrPrincipalForbidden) {
+			t.Errorf("%s: err = %v, want ErrPrincipalForbidden", tc.name, err)
+		}
+	}
+	for _, id := range []string{self.ID, sibling.ID} {
+		rec, _ := m.s.tokens.TokenByID(m.ctx, id)
+		want := map[string]string{self.ID: "", sibling.ID: "selected"}[id]
+		if rec.McpAccess != want && !(want == "" && rec.McpAccess == "none") || rec.HostedWebSearchServerID != "" {
+			t.Fatalf("a refused widening persisted on %s: %+v", id, rec)
+		}
+		if ids, _ := m.s.tokens.TokenMcpServers(m.ctx, id); id == sibling.ID && !slices.Equal(ids, []string{a.ID}) {
+			t.Fatalf("sibling selection = %v", ids)
+		}
+	}
+	for _, req := range []CreateTokenRequest{
+		{Name: "minted-all", Scopes: []string{"gateway:use"}, McpAccess: sp("all")},
+		{Name: "minted-sel", Scopes: []string{"gateway:use"}, McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)},
+		{Name: "minted-ws", Scopes: []string{"gateway:use"}, HostedWebSearchServerID: sp(ws.ID)},
+	} {
+		if _, err := m.s.CreateToken(m.ctx, bearer, req); !errors.Is(err, ErrPrincipalForbidden) {
+			t.Errorf("create %s: err = %v, want ErrPrincipalForbidden", req.Name, err)
+		}
+	}
+	// Writing the DTO back unchanged, narrowing and a plain create stay open.
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpAccess: sp("selected"), McpServerIDs: ssp(a.ID)}); err != nil {
+		t.Fatalf("unchanged write-back: %v", err)
+	}
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpServerIDs: ssp()}); err != nil {
+		t.Fatalf("narrowing the selection: %v", err)
+	}
+	if _, err := m.s.UpdateToken(m.ctx, bearer, sibling.ID, UpdateTokenRequest{McpAccess: sp("none")}); err != nil {
+		t.Fatalf("narrowing to none: %v", err)
+	}
+	if _, err := m.s.CreateToken(m.ctx, bearer, CreateTokenRequest{Name: "plain", Scopes: []string{"gateway:use"}, McpAccess: sp("none")}); err != nil {
+		t.Fatalf("plain create: %v", err)
+	}
+	// A session and an admin-scope bearer may widen.
+	if _, err := m.s.UpdateToken(m.ctx, session, self.ID, UpdateTokenRequest{McpAccess: sp("all"), HostedWebSearchServerID: sp(ws.ID)}); err != nil {
+		t.Fatalf("session widening: %v", err)
+	}
+	admin := auth.Token{ID: sibling.ID, UserID: "usr_pdirect", Scopes: []string{"gateway:use", "admin"}}
+	if _, err := m.s.UpdateToken(m.ctx, admin, sibling.ID, UpdateTokenRequest{McpAccess: sp("all")}); err != nil {
+		t.Fatalf("admin bearer widening: %v", err)
+	}
+	// An all token narrowed to selected stays open (selected is a subset).
+	if _, err := m.s.UpdateToken(m.ctx, bearer, self.ID, UpdateTokenRequest{McpAccess: sp("selected"), HostedWebSearchServerID: sp("")}); err != nil {
+		t.Fatalf("all to selected: %v", err)
+	}
+}
+
+// TestInferenceBearerCannotWidenServiceTokenMcpAccess: the same rule for
+// service tokens.
+func TestInferenceBearerCannotWidenServiceTokenMcpAccess(t *testing.T) {
+	m := newMcpFixture(t)
+	a, _ := m.grantTwo(t)
+	m.ensureService(t)
+	sys := m.f.system
+	resp, err := m.s.CreateServiceToken(m.ctx, sys, "svc_linked", CreateServiceTokenRequest{Name: "st"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer := sys
+	bearer.ID = "tok_sys_bearer"
+	bearer.Scopes = []string{"gateway:use", "system"}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("all")}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("update widening = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpServerIDs: ssp(a.ID)}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("update adding ids = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.CreateServiceToken(m.ctx, bearer, "svc_linked", CreateServiceTokenRequest{Name: "st2", McpAccess: sp("all")}); !errors.Is(err, ErrPrincipalForbidden) {
+		t.Fatalf("create widening = %v, want ErrPrincipalForbidden", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, sys, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("all")}); err != nil {
+		t.Fatalf("session widening: %v", err)
+	}
+	if _, err := m.s.UpdateServiceToken(m.ctx, bearer, "svc_linked", resp.Token.ID, UpdateServiceTokenRequest{McpAccess: sp("none")}); err != nil {
+		t.Fatalf("narrowing: %v", err)
+	}
+}

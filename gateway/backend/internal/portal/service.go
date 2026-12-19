@@ -2456,6 +2456,9 @@ func (s *Service) CreateToken(ctx context.Context, owner auth.Token, req CreateT
 	if err != nil {
 		return CreateTokenResponse{}, err
 	}
+	if err := requireMcpWidenRight(owner, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{UserID: owner.UserID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateTokenResponse{}, err
@@ -2696,6 +2699,9 @@ func (s *Service) UpdateToken(ctx context.Context, owner auth.Token, tokenID str
 	}
 	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
 	if err != nil {
+		return TokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(owner, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
 		return TokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access

@@ -162,7 +162,9 @@ call from the portal (`McpEffectiveServers`;
 - a server is **granted** to a principal through a resource group linked to the server that the
   principal is provisioned into; system scope has no bypass;
 - the token's `mcp_access` narrows the grant: `none` (the default) is empty, `all` is the granted
-  set, `selected` is the granted set intersected with the token's stored selection;
+  set, `selected` is the granted set intersected with the token's stored selection; widening it (or
+  adding to the selection) needs a portal session or an admin-scope bearer, never an inference-only
+  bearer (`403 portal.principal_forbidden`);
 - the portal chat session holds no token record and gets the full granted set
   (`Principal.FullGrant`);
 - only enabled servers count (`mcpgw` drops a disabled one again, defensively).

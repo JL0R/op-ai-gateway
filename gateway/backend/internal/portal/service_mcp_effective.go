@@ -105,6 +105,38 @@ type tokenMcpUpdate struct {
 	ids        []string // the selection to store; meaningful when setIDs
 	setIDs     bool
 	selChanged bool // access or selection differs from the stored one
+	// widens: the change lets the token reach more than it does now (none to
+	// selected or all, selected to all, or a server added to the selection).
+	// Only a management principal may widen (requireMcpWidenRight).
+	widens bool
+}
+
+// mcpAccessRank orders the access values by reach: selected is a subset of
+// all, none reaches nothing.
+func mcpAccessRank(access string) int {
+	switch access {
+	case auth.McpAccessAll:
+		return 2
+	case auth.McpAccessSelected:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// requireMcpWidenRight refuses a token write that widens the token's MCP reach
+// (upd.widens) or sets a new hosted web search server (hostedReq against the
+// stored hostedStored) unless the caller may manage token settings
+// (principalMayManageTokenSetting). MCP access decides which servers the
+// token reaches, per-user servers acting with the user's stored credentials
+// among them, so an inference-only bearer must not grant itself, a sibling
+// or a token it mints more than the owner chose; narrowing stays open.
+func requireMcpWidenRight(caller auth.Token, upd tokenMcpUpdate, hostedStored string, hostedReq *string) error {
+	hostedWidens := hostedReq != nil && strings.TrimSpace(*hostedReq) != "" && strings.TrimSpace(*hostedReq) != hostedStored
+	if (upd.widens || hostedWidens) && !principalMayManageTokenSetting(caller) {
+		return ErrPrincipalForbidden
+	}
+	return nil
 }
 
 // prepareTokenMcp validates a request's mcp_access / mcp_server_ids for the
@@ -139,6 +171,7 @@ func (s *Service) prepareTokenMcp(ctx context.Context, record store.TokenRecord,
 			}
 		}
 		fresh := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(stored, id) })
+		upd.widens = len(fresh) > 0
 		if len(fresh) > 0 {
 			granted, err := s.McpGrantedServers(ctx, tokenMcpPrincipal(record))
 			if err != nil {
@@ -154,6 +187,7 @@ func (s *Service) prepareTokenMcp(ctx context.Context, record store.TokenRecord,
 		upd.ids, upd.setIDs = ids, true
 	}
 	upd.selChanged = upd.access != before
+	upd.widens = upd.widens || mcpAccessRank(upd.access) > mcpAccessRank(before)
 	if upd.setIDs && record.ID != "" {
 		current, err := s.tokens.TokenMcpServers(ctx, record.ID)
 		if err != nil {

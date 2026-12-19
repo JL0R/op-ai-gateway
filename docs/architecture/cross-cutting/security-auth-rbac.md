@@ -365,7 +365,7 @@ token format and `send_usage_limits`; Codex needs only the switch. Migration 112
 
 Every user and service token carries `mcp_access`: `none` (the default, also for every token that existed before the
 column), `all` or `selected`, plus a stored selection of MCP server ids (`mcp_server_ids`). A token reaches no MCP
-server until its owner opts in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
+server until a management principal opts it in ([ADR-165](../09-architecture-decisions.md#adr-165--per-token-mcp-access-defaults-to-none-the-effective-set-is-evaluated-live)).
 What a token may call is the **effective set**, evaluated live on every call with no cache: `none` is empty, `all` is
 the principal's granted set, `selected` is the granted set intersected with the selection. The granted set is the
 enabled servers linked into a resource group the principal is provisioned into (a user directly or through a group, a
@@ -374,7 +374,13 @@ service only directly); system scope has no bypass. The token DTO returns the th
 stops counting. Saving a selection validates every id that is not already in the stored selection against the owner's (or the service's) granted set
 (`400 token.mcp_server_not_granted`; an unknown `mcp_access` is `400 token.mcp_access_invalid`), because the store
 does not reject an unknown id. A store error while evaluating fails closed (never an allow). A change to the access or
-the selection notifies the session layer for that token. The call records of one token are readable by whoever may see
+the selection notifies the session layer for that token. **Widening is a management action**, like
+`claude_effort_compatibility` (`principalMayManageTokenSetting`): `none` to `selected` or `all`, `selected` to `all`,
+adding a server to the selection, or setting a new `hosted_web_search_server_id` is refused with `403
+portal.principal_forbidden` unless the caller is a portal session (or the loopback) or an admin-scope bearer, on create and
+update of user and service tokens. Otherwise an inference-only bearer handed to a harness with `none` could PATCH
+itself, a sibling or a token it mints to `all` and reach every granted server, per-user ones acting with the user's
+stored credentials included. Narrowing and writing the token back unchanged stay open to every editor. The call records of one token are readable by whoever may see
 the token (`GET /api/portal/tokens/{id}/mcp-calls`, a foreign token is `404`).
 
 The token setting `hosted_web_search_server_id` (user and service tokens, empty = off) names the web search server the

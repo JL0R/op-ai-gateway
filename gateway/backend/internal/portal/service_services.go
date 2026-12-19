@@ -857,6 +857,9 @@ func (s *Service) CreateServiceToken(ctx context.Context, principal auth.Token, 
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
 	}
+	if err := requireMcpWidenRight(principal, mcpUpd, "", req.HostedWebSearchServerID); err != nil {
+		return CreateServiceTokenResponse{}, err
+	}
 	hostedWS, err := s.prepareHostedWebSearch(ctx, store.TokenRecord{Kind: store.TokenKindService, ServiceID: svc.ID}, req.HostedWebSearchServerID)
 	if err != nil {
 		return CreateServiceTokenResponse{}, err
@@ -1015,6 +1018,9 @@ func (s *Service) UpdateServiceToken(ctx context.Context, principal auth.Token, 
 	applyServiceTokenFlags(&record, req)
 	mcpUpd, err := s.prepareTokenMcp(ctx, record, req.McpAccess, req.McpServerIDs)
 	if err != nil {
+		return ServiceTokenDTO{}, err
+	}
+	if err := requireMcpWidenRight(principal, mcpUpd, record.HostedWebSearchServerID, req.HostedWebSearchServerID); err != nil {
 		return ServiceTokenDTO{}, err
 	}
 	record.McpAccess = mcpUpd.access
