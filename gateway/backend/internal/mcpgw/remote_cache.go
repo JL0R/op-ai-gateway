@@ -11,10 +11,13 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The list cache (spec §16.7). A container server's tools are listed from the
-// container and kept per server: a request reads the cache and never lists the
+// The list cache (spec §16.7). A container server's tools, prompts, resources
+// and resource templates are listed from the container together, in one
+// refresh, and kept per server under the same rules: a request reads the cache and never lists the
 // server for itself, so a cold start does not empty the list and an idle
 // on_demand server is not started by every client that lists.
 //
@@ -27,6 +30,9 @@ import (
 //     server that has a last known list: that list is served, also while the
 //     refresh runs. A failed refresh leaves the server without tools until a
 //     later one succeeds.
+//   - A prompt, resource or template list that cannot be made (the container
+//     does not offer the feature, or the call fails) keeps the previous one
+//     and never fails the refresh; only the tool list decides success.
 //   - A server never reached contributes no tools. Only a tools/list (and a
 //     call to that very server) waits for first lists, once for all of them
 //     with one overall deadline of remoteListWait, the refreshes running
@@ -38,11 +44,32 @@ import (
 //     found the list due (the template instance); every user sees that list.
 //     A service never starts it.
 
+// remoteLists is what one refresh of a container server brings: its tools and,
+// where it offers them, its prompts, resources and resource templates (in the
+// SDK's form, under the container's own names and URIs; the aggregate
+// endpoint prefixes them per request, never in the cache).
+type remoteLists struct {
+	tools     []Tool
+	prompts   []*mcp.Prompt
+	resources []*mcp.Resource
+	templates []*mcp.ResourceTemplate
+	// completions: the container offers completions (true when it does not say).
+	completions bool
+}
+
+func (l remoteLists) clone() remoteLists {
+	return remoteLists{
+		tools: slices.Clone(l.tools), prompts: slices.Clone(l.prompts),
+		resources: slices.Clone(l.resources), templates: slices.Clone(l.templates),
+		completions: l.completions,
+	}
+}
+
 // listEntry is one server's cached list. running is non-nil while a refresh
 // runs and is closed when it ends. alwaysOn is what the last route said about
 // the container (pinned: listing cannot cold-start it).
 type listEntry struct {
-	tools     []Tool
+	lists     remoteLists
 	fetched   time.Time
 	attempted time.Time
 	due       bool
@@ -67,19 +94,24 @@ func (c *listCache) entryLocked(serverID string) *listEntry {
 	return e
 }
 
-// tools is the list to show for serverID at now: the last successful list
-// while it is fresher than ttl, or while a refresh of it is running.
-func (c *listCache) tools(serverID string, now time.Time, ttl time.Duration) []Tool {
+// lists is the lists to show for serverID at now: the last successful ones
+// while they are fresher than ttl, or while a refresh of them is running.
+func (c *listCache) lists(serverID string, now time.Time, ttl time.Duration) remoteLists {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[serverID]
 	if e == nil || e.fetched.IsZero() {
-		return nil
+		return remoteLists{}
 	}
 	if now.Sub(e.fetched) < ttl || e.running != nil {
-		return slices.Clone(e.tools)
+		return e.lists.clone()
 	}
-	return nil
+	return remoteLists{}
+}
+
+// tools is the tool list of lists.
+func (c *listCache) tools(serverID string, now time.Time, ttl time.Duration) []Tool {
+	return c.lists(serverID, now, ttl).tools
 }
 
 // known reports whether serverID was ever listed.
@@ -151,14 +183,14 @@ type listAttempt struct {
 func (r *remote) refresh(ctx context.Context, p Principal, srv routing.McpServer, cs mcpconf.ContainerSettings, e *listEntry, previous listAttempt) {
 	ctx, cancel := context.WithTimeout(ctx, remoteListTimeout)
 	defer cancel()
-	tools, contacted, err := r.list(ctx, p, srv, cs)
+	lists, contacted, err := r.list(ctx, p, srv, cs, e.lists)
 	c := r.lists
 	c.mu.Lock()
 	changed := false
 	switch {
 	case err == nil:
-		changed = e.fetched.IsZero() || !reflect.DeepEqual(e.tools, tools)
-		e.tools, e.fetched = tools, r.g.now()
+		changed = e.fetched.IsZero() || !reflect.DeepEqual(e.lists.tools, lists.tools)
+		e.lists, e.fetched = lists, r.g.now()
 	case !contacted:
 		e.attempted = previous.at
 		e.due = e.due || previous.due

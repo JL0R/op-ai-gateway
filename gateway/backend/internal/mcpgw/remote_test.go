@@ -54,6 +54,22 @@ type fakeRouter struct {
 	// The tool "slow" signals slowStarted and answers once slowGate closes.
 	slowStarted chan struct{}
 	slowGate    chan struct{}
+	// onComplete answers completion/complete (nil: no values).
+	onComplete func(*mcp.CompleteParams) []string
+}
+
+func (f *fakeRouter) completion(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+	f.mu.Lock()
+	fn := f.onComplete
+	f.mu.Unlock()
+	res := &mcp.CompleteResult{}
+	if fn != nil {
+		res.Completion.Values = fn(req.Params)
+	}
+	if res.Completion.Values == nil {
+		res.Completion.Values = []string{}
+	}
+	return res, nil
 }
 
 func newFakeRouter(t *testing.T, tools ...string) *fakeRouter {
@@ -65,7 +81,7 @@ func newFakeRouter(t *testing.T, tools ...string) *fakeRouter {
 func newFakeRouterMode(t *testing.T, stateful bool, tools ...string) *fakeRouter {
 	t.Helper()
 	f := &fakeRouter{envs: map[string]map[string]string{}, stateful: stateful, slowStarted: make(chan struct{}, 8), slowGate: make(chan struct{})}
-	f.server = mcp.NewServer(&mcp.Implementation{Name: "fake-container", Version: "1"}, nil)
+	f.server = mcp.NewServer(&mcp.Implementation{Name: "fake-container", Version: "1"}, &mcp.ServerOptions{CompletionHandler: f.completion})
 	for _, name := range tools {
 		f.server.AddTool(&mcp.Tool{Name: name, Description: "remote " + name, InputSchema: json.RawMessage(`{"type":"object"}`)},
 			func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

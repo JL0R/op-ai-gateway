@@ -97,7 +97,9 @@ const maxPeekBytes = 64 << 10
 // peekListWait reads the JSON-RPC method of a POST (and the tool name of a
 // tools/call) without consuming the body, to decide which first lists of
 // container servers the request waits for: all for tools/list, the called
-// server for tools/call, none for anything else (initialize, ping,
+// server for tools/call, prompts/get, resources/read and completion/complete
+// (prompts/list, resources/list and resources/templates/list wait like
+// tools/list), none for anything else (initialize, ping,
 // notifications, other calls). A batch waits for the union of its members.
 func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
@@ -115,6 +117,11 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 		Method string `json:"method"`
 		Params struct {
 			Name string `json:"name"`
+			URI  string `json:"uri"`
+			Ref  struct {
+				Name string `json:"name"`
+				URI  string `json:"uri"`
+			} `json:"ref"`
 		} `json:"params"`
 	}
 	var msgs []message
@@ -130,8 +137,14 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 	var w listWait
 	for _, m := range msgs {
 		switch m.Method {
-		case "tools/list":
+		case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
 			w.all = true
+		case "prompts/get":
+			w.slug = peekSlug(endpoint, slug, m.Params.Name, "")
+		case "resources/read":
+			w.slug = peekSlug(endpoint, slug, "", m.Params.URI)
+		case "completion/complete":
+			w.slug = peekSlug(endpoint, slug, m.Params.Ref.Name, m.Params.Ref.URI)
 		case "tools/call":
 			switch {
 			case endpoint == EndpointServer:
@@ -144,6 +157,21 @@ func peekListWait(r *http.Request, endpoint, slug string) listWait {
 		}
 	}
 	return w
+}
+
+// peekSlug is the server a prompt name (aggregate: <slug>_<prompt>) or a
+// resource URI (aggregate: mcp+gw://<slug>/...) points at; the endpoint's own
+// server on a single-server endpoint.
+func peekSlug(endpoint, slug, promptName, uri string) string {
+	if endpoint == EndpointServer {
+		return slug
+	}
+	if promptName != "" {
+		s, _, _ := SplitName(promptName)
+		return s
+	}
+	s, _, _ := SplitResourceURI(uri)
+	return s
 }
 
 // parseMCPPath maps /mcp to the aggregate endpoint and /mcp/<slug> to a single
@@ -182,10 +210,12 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	if !ok {
 		return nil
 	}
-	srv := mcp.NewServer(&mcp.Implementation{Name: ServerName, Version: g.o.Version}, &mcp.ServerOptions{
-		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{ListChanged: true}},
-	})
 	entries := g.catalog(r.Context(), scope.principal, scope.servers, scope.endpoint == EndpointAggregate, scope.wait)
+	features := g.features(scope.principal, scope.servers)
+	srv := mcp.NewServer(&mcp.Implementation{Name: ServerName, Version: g.o.Version}, &mcp.ServerOptions{
+		Capabilities: features.capabilities(),
+	})
+	scope.register(g, srv, features)
 	byName := make(map[string]entry, len(entries))
 	for _, e := range entries {
 		byName[e.name] = e
@@ -200,7 +230,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 		}
 		srv.AddTool(t, g.toolHandler(scope, e))
 	}
-	srv.AddReceivingMiddleware(g.callMiddleware(scope, byName), g.listenMiddleware(scope))
+	srv.AddReceivingMiddleware(g.callMiddleware(scope, byName), g.listenMiddleware(scope), g.aggregateMiddleware(scope))
 	return srv
 }
 

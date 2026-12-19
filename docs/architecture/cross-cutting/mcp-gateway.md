@@ -109,8 +109,9 @@ of the SDK ([ADR-166](../09-architecture-decisions.md#adr-166--the-mcp-endpoint-
 - The old two-endpoint HTTP+SSE transport of 2024-11-05 is not offered; it was superseded in March
   2025 and current harnesses speak Streamable HTTP.
 - `initialize` and `server/discover` report the server info `op-ai-gateway-mcp` with the gateway's
-  version and the capability `tools` with `listChanged: true`, and nothing else (no prompts,
-  resources or logging).
+  version and the capability `tools` with `listChanged: true`. Prompts, resources and completions
+  are added only where a container server offers them ([§14.6](#146-prompts-resources-and-completions)),
+  never subscriptions; there is no logging.
 - For 2026-07-28 the SDK checks that the mirrored headers (`Mcp-Method`, `Mcp-Name`) match the body
   and refuses a mismatch (`-32020`) before dispatch. The gateway names and authorizes a call from
   the body only.
@@ -883,3 +884,46 @@ set, naming, rate limit, approval and the call record.
   sees that list; a service never starts it. A changed list is announced on the open listen streams.
   Remote tools pass the naming rule and the object-schema check of [§4](#4-aggregation-and-naming) like
   built-in ones (an omission is logged), and at most 1000 are taken from one server.
+
+### 14.6 Prompts, resources and completions
+
+Container servers' prompts, resources and resource templates are passed through; built-in servers
+offer none.
+
+- **Lists.** The same refresh that lists a container server's tools ([§14.5](#145-reaching-the-container),
+  the list cache) also lists its prompts, resources and resource templates, where the container
+  advertises the feature (or does not say), under the same TTL, throttle and first-list rules. A prompt,
+  resource or template list that fails keeps the previous one and never fails the refresh; at most 1000
+  items of each kind are taken. `prompts/list`, `resources/list` and `resources/templates/list` wait for
+  first lists exactly like `tools/list`; `prompts/get`, `resources/read` and `completion/complete` wait for
+  the first list of the server they address (the same peek of the request body as for `tools/call`). A
+  request never lists a container for itself.
+- **Names and URIs.** On `/mcp` a prompt is `<slug>_<prompt>` (`PrefixName`; one that cannot be named is
+  left out and logged). A resource URI becomes `mcp+gw://<slug>/<url.PathEscape(original)>`
+  (`PrefixResourceURI`, inverted by `SplitResourceURI`): `file:///a b` is
+  `mcp+gw://files/file:%2F%2F%2Fa%20b`. A resource template keeps its `{expressions}` and has only its
+  literal parts escaped, so a URI a client expands from it maps back to the container's own expansion.
+  `/mcp/<slug>` leaves names and URIs unchanged. Lists are ordered by slug, then name or URI.
+- **Get, read, complete.** A receiving middleware answers `prompts/get`, `resources/read` and
+  `completion/complete` itself, before the SDK looks the name up, so a prompt or URI that the cache does
+  not know yet (a cold cache, a URI matching a template) still reaches the container, which decides. The
+  call goes through the same pooled session and per-request authentication as a tool call (the caller's
+  JWT, the per-user instance); `resources/read` maps the URIs of the contents back to the exposed form.
+  `completion/complete` routes by the prefixed prompt name or resource URI of its `ref`. A slug outside
+  the request's set, and a `per_user` server for a service principal, are an unknown prompt (`-32602`) or
+  a resource not found, never a hint that the server exists. These calls are not rate limited and not
+  recorded as tool calls.
+- **Failures.** A container's own JSON-RPC error (an unknown prompt, a resource not found) passes
+  through with its code and message. The router's answers use the vocabulary of the table in
+  [§14.5](#145-reaching-the-container) as a JSON-RPC internal error (`-32603`) with the message
+  `container_unavailable: <reason>`; missing credentials give `credentials_missing: ...`; anything else
+  is `upstream_error` (logged).
+- **Capabilities.** `prompts` and `resources` (without `subscribe`, and without `listChanged`: the
+  gateway does not signal prompt or resource list changes) and `completions` are advertised when a
+  usable container server in the request's scope has cached prompts or resources (completions: when the
+  container advertised them). Capabilities are decided at `initialize`, which never waits for a list, so
+  a usable server that was **never listed** counts as possibly offering them: a connection made before
+  its first list advertises them, and the first `prompts/list` or `resources/list` (which waits) then
+  tells the truth. The next connection no longer advertises a feature a listed server lacks.
+- **Not offered.** Resource subscriptions. The gateway's client side advertises no sampling or
+  elicitation, so a container never asks for them.
