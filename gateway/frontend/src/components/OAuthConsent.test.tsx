@@ -22,8 +22,8 @@ const request = (over: Partial<OAuthConsentRequest> = {}): OAuthConsentRequest =
   redirect_host: 'client.example',
   resource: 'https://gw.example/mcp',
   parent_tokens: [
-    { id: 'tok1', name: 'Laptop', mcp_access: 'all' },
-    { id: 'tok2', name: 'CI', mcp_access: 'all', project_name: 'Build' },
+    { id: 'tok1', name: 'Laptop', mcp_access: 'all', covers_resource: true },
+    { id: 'tok2', name: 'CI', mcp_access: 'all', project_name: 'Build', covers_resource: true },
   ],
   expires_at: '2026-12-19T12:00:00Z',
   ...over,
@@ -105,7 +105,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
 
     it('preselects a single candidate', async () => {
       const { api, navigate } = setup(
-        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+        request({
+          parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all', covers_resource: true }],
+        }),
       );
       await screen.findByText(t.oauthConsentIntro('Acme Client'));
       fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
@@ -134,7 +136,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         throw new PortalApiError(400, 'oauth.parent_token_invalid', 'raw');
       });
       const { navigate } = setup(
-        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+        request({
+          parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all', covers_resource: true }],
+        }),
         decide,
       );
       await screen.findByText(t.oauthConsentIntro('Acme Client'));
@@ -144,7 +148,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
 
     it('says the tab can be closed while it hands over to the application', async () => {
-      setup(request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }));
+      setup(
+        request({
+          parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all', covers_resource: true }],
+        }),
+      );
       await screen.findByText(t.oauthConsentIntro('Acme Client'));
       fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
       expect(await screen.findByText(t.oauthConsentRedirecting)).toBeInTheDocument();
@@ -156,7 +164,9 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
         throw new PortalApiError(404, 'oauth.request_not_found', 'gone');
       });
       const { navigate } = setup(
-        request({ parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all' }] }),
+        request({
+          parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all', covers_resource: true }],
+        }),
         decide,
       );
       await screen.findByText(t.oauthConsentIntro('Acme Client'));
@@ -192,7 +202,11 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       // The request is fetched again and CI is no longer a candidate: the single one left is used.
       const api2 = {
         oauthConsentRequest: vi.fn(async () =>
-          request({ parent_tokens: [{ id: 'tok1', name: 'Laptop', mcp_access: 'all' }] }),
+          request({
+            parent_tokens: [
+              { id: 'tok1', name: 'Laptop', mcp_access: 'all', covers_resource: true },
+            ],
+          }),
         ),
         decideOAuthConsent: decide,
       };
@@ -205,6 +219,63 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       await waitFor(() =>
         expect(decide).toHaveBeenLastCalledWith('req1', { allow: true, parent_token_id: 'tok1' }),
       );
+    });
+
+    it('lists the covering tokens first and warns about a token that cannot use the server', async () => {
+      setup(
+        request({
+          server_slug: 'web',
+          server_name: 'Web Search',
+          parent_tokens: [
+            { id: 'tok2', name: 'CI', mcp_access: 'selected', covers_resource: false },
+            { id: 'tok1', name: 'Laptop', mcp_access: 'all', covers_resource: true },
+          ],
+        }),
+      );
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.mouseDown(screen.getByLabelText(t.oauthConsentParentLabel));
+      const options = within(await screen.findByRole('listbox')).getAllByRole('option');
+      expect(options.map((o) => o.textContent)).toEqual([
+        '—',
+        'Laptop',
+        `CI · ${t.oauthConsentNotCoveringMark}`,
+      ]);
+      fireEvent.click(options[2]);
+      expect(await screen.findByText(t.oauthConsentNotCovering('Web Search'))).toBeInTheDocument();
+      // Still a valid choice: the token's selection can change later, and the parent is read live.
+      expect(screen.getByRole('button', { name: t.oauthConsentAllow })).toBeEnabled();
+    });
+
+    it('warns when the token has no MCP server for the aggregate endpoint', async () => {
+      setup(
+        request({
+          parent_tokens: [
+            { id: 'tok1', name: 'Laptop', mcp_access: 'selected', covers_resource: false },
+          ],
+        }),
+      );
+      expect(await screen.findByText(t.oauthConsentNoServers)).toBeInTheDocument();
+    });
+
+    it('explains a switched-off MCP module in plain words', async () => {
+      setup(new PortalApiError(409, 'mcp.module_disabled', 'off'));
+      expect(await screen.findByText(t.oauthConsentModuleDisabled)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: t.oauthConsentAllow })).not.toBeInTheDocument();
+    });
+
+    it('explains a module switched off between loading and deciding', async () => {
+      const decide = vi.fn(async () => {
+        throw new PortalApiError(409, 'mcp.module_disabled', 'off');
+      });
+      setup(
+        request({
+          parent_tokens: [{ id: 'only', name: 'Only', mcp_access: 'all', covers_resource: true }],
+        }),
+        decide,
+      );
+      await screen.findByText(t.oauthConsentIntro('Acme Client'));
+      fireEvent.click(screen.getByRole('button', { name: t.oauthConsentAllow }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(t.oauthConsentModuleDisabled);
     });
 
     it('explains an expired or unknown request', async () => {

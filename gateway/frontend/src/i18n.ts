@@ -6356,6 +6356,13 @@ const de = {
   oauthConsentParentLabel: 'Token, von dem die Verbindung erbt',
   oauthConsentParentNote:
     'Die Verbindung übernimmt live die Rechte und Limits dieses Tokens. Wird das Token gelöscht, deaktiviert oder läuft es ab, endet die Verbindung.',
+  oauthConsentNotCoveringMark: 'kann den Server nicht nutzen',
+  oauthConsentNotCovering: (server: string) =>
+    `Dieses Token kann ${server} nicht nutzen: Die Verbindung antwortet mit 404, bis seine MCP-Auswahl den Server enthält.`,
+  oauthConsentNoServers:
+    'Dieses Token hat keinen MCP-Server: Die Verbindung antwortet mit 404, bis sein MCP-Zugriff einen enthält.',
+  oauthConsentModuleDisabled:
+    'MCP ist auf diesem Gateway ausgeschaltet, daher lässt sich gerade keine Anwendung verbinden. Versuch es erneut, sobald ein Administrator es eingeschaltet hat.',
   oauthConsentNoToken:
     'Du hast kein passendes Token. Es muss aktiv sein, den Scope gateway:use und MCP-Zugriff haben.',
   oauthConsentCreateToken: 'Token auf der Seite „API-Tokens“ anlegen',
@@ -12326,7 +12333,14 @@ const en: PortalMessages = {
   oauthConsentResourceAggregate: 'All MCP servers of your token',
   oauthConsentParentLabel: 'Token the connection inherits from',
   oauthConsentParentNote:
-    'The connection takes this token rights and limits live. If the token is deleted, disabled or expires, the connection ends.',
+    "The connection takes over this token's rights and limits live. If the token is deleted, disabled or expires, the connection ends.",
+  oauthConsentNotCoveringMark: 'cannot use the server',
+  oauthConsentNotCovering: (server: string) =>
+    `This token cannot use ${server}: the connection would answer 404 until the token's MCP selection includes it.`,
+  oauthConsentNoServers:
+    'This token has no MCP server: the connection would answer 404 until its MCP access includes one.',
+  oauthConsentModuleDisabled:
+    'MCP is switched off on this gateway, so no application can be connected right now. Try again once an administrator has switched it on.',
   oauthConsentNoToken:
     'You have no suitable token. It must be active, have the gateway:use scope and MCP access.',
   oauthConsentCreateToken: 'Create a token on the "API Tokens" page',
