@@ -1146,8 +1146,10 @@ They are public, CORS-open (`Access-Control-Allow-Origin: *`, preflight answered
 
 - `GET /.well-known/oauth-protected-resource` (RFC 9728) for `/mcp` (also served path-inserted, at
   `/.well-known/oauth-protected-resource/mcp`), and
-  `GET /.well-known/oauth-protected-resource/mcp/<slug>` for one server (`404 mcp.server_not_found`
-  for an unknown slug): `resource` (`<base>/mcp` or `<base>/mcp/<slug>`), `authorization_servers:
+  `GET /.well-known/oauth-protected-resource/mcp/<slug>` for one server, answered for any
+  well-formed slug without a lookup so the public metadata does not tell which servers exist (`404
+  mcp.server_not_found` only for a malformed one: a slash, `?`, `#`, `%`, or a resource over 2048
+  bytes): `resource` (`<base>/mcp` or `<base>/mcp/<slug>`), `authorization_servers:
   [<base>]`, `scopes_supported: ["mcp"]`, `bearer_methods_supported: ["header"]`.
 - `GET /.well-known/oauth-authorization-server` (RFC 8414): `issuer`, `authorization_endpoint`
   (`/oauth/authorize`), `token_endpoint` (`/oauth/token`), `registration_endpoint`

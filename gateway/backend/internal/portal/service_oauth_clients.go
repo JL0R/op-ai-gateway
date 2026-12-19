@@ -118,21 +118,22 @@ func (s *Service) SetOAuthFetchOptions(f func(safefetch.Options) safefetch.Optio
 }
 
 // OAuthProtectedResource answers the protected-resource metadata of /mcp (empty
-// slug) or of /mcp/<slug>. An unknown slug is ErrMcpServerNotFound.
-func (s *Service) OAuthProtectedResource(ctx context.Context, slug string) (OAuthProtectedResourceDTO, error) {
+// slug) or of /mcp/<slug>. Any well-formed slug is answered without a lookup,
+// so the public metadata cannot tell which servers exist (/mcp/<slug> answers
+// one 404 for an unknown, disabled and ungranted slug alike); a malformed one
+// (a slash, '?', '#' or '%', or a resource over 2048 bytes) is
+// ErrMcpServerNotFound.
+func (s *Service) OAuthProtectedResource(_ context.Context, slug string) (OAuthProtectedResourceDTO, error) {
 	base, err := s.mcpPublicBase()
 	if err != nil {
 		return OAuthProtectedResourceDTO{}, err
 	}
 	resource := base + "/mcp"
 	if slug != "" {
-		if _, err := s.routes.McpServerBySlug(ctx, slug); err != nil {
-			if errors.Is(err, storeerr.ErrNotFound) {
-				return OAuthProtectedResourceDTO{}, ErrMcpServerNotFound
-			}
-			return OAuthProtectedResourceDTO{}, err
-		}
 		resource += "/" + slug
+		if strings.ContainsAny(slug, "/?#%") || len(resource) > oauthResourceMax {
+			return OAuthProtectedResourceDTO{}, ErrMcpServerNotFound
+		}
 	}
 	return OAuthProtectedResourceDTO{
 		Resource:               resource,

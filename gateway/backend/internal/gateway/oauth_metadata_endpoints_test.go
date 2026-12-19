@@ -86,7 +86,13 @@ func TestProtectedResourceMetadata(t *testing.T) {
 	if got := decodeMap(t, rec); rec.Code != http.StatusOK || got["resource"] != "https://gw.example/mcp/files" {
 		t.Fatalf("per-slug = %d %v", rec.Code, got)
 	}
-	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp/nope", "/.well-known/oauth-protected-resource/mcp/", "/.well-known/oauth-protected-resource/mcp/files/x", "/.well-known/oauth-protected-resource/other"} {
+	// An unknown slug answers like a known one: the metadata must not tell
+	// which servers exist (an unknown /mcp/<slug> is a uniform 404 too).
+	rec = oauthGet(t, s, http.MethodGet, "/.well-known/oauth-protected-resource/mcp/nope", "", nil)
+	if got := decodeMap(t, rec); rec.Code != http.StatusOK || got["resource"] != "https://gw.example/mcp/nope" {
+		t.Fatalf("unknown slug = %d %v", rec.Code, got)
+	}
+	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp/", "/.well-known/oauth-protected-resource/mcp/a%3Fb", "/.well-known/oauth-protected-resource/mcp/" + strings.Repeat("s", 2100), "/.well-known/oauth-protected-resource/mcp/files/x", "/.well-known/oauth-protected-resource/other"} {
 		if rec := oauthGet(t, s, http.MethodGet, p, "", nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s = %d, want 404", p, rec.Code)
 		}
