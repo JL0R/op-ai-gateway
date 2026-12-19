@@ -17949,3 +17949,43 @@ rate limit and the call record), switching it per model or system-wide (the inst
 principal, and the cost lands on the token), and letting the client's domain list replace the instance's filter.
 → [MCP Gateway §11](cross-cutting/mcp-gateway.md#11-hosted-web-search-the-loop-codex), [§12](cross-cutting/mcp-gateway.md#12-hosted-web-search-claude-code-messages), [§13](cross-cutting/mcp-gateway.md#13-hosted-web-search-native-passthrough-rounds).
 
+
+## ADR-169 — Container MCP servers are reached through the router with a moved JWT header; per-user instances are keyed by credentials version
+
+**Context:** A container MCP server is a workload container the gateway calls as an MCP client. The agent's router
+already authenticates every request with the router token in `Authorization` and deletes that header before
+forwarding, so the container's own credential (the per-server JWT) needs another way through. Per-user servers need
+one container per user holding that user's credentials as environment, and those credentials must not be stored,
+logged or sent more often than necessary.
+
+**Decision:**
+
+- **A moved header.** The gateway sends the per-server JWT in `X-OP-MCP-Authorization`. For a container of
+  `workload_type` `mcp` the router moves it into `Authorization`; for every other container it deletes the header
+  and forwards no `Authorization`. The router token never reaches a container. The agent declares `workload_mcp`
+  (0.37.0) and the gateway refuses every container MCP server on an agent without it.
+- **Per-user instances in the runtime table.** An instance is a runtime entry `<id>-u-<key>` derived from the
+  definition (on_demand, never pinned), so admission, the idle stop, adoption, logs, stats and limits apply
+  unchanged, per instance. It is addressed `/c/<id>/u/<key>/…`; `<key>` is
+  `hex(sha256(container id | user id | credentials version | identity hash))[:24]`, so changing credentials or
+  identity yields a new instance and the old one idles out.
+- **Credentials only when asked.** An instance that does not exist and a request without `X-OP-Instance-Env` is
+  answered `409 instance_env_required`; the gateway retries once with the header (base64 JSON `{name: value}`). The
+  agent uses the header only to create the instance, keeps the values in memory as the instance's masked secrets,
+  and never logs, caches on disk or forwards them. An instance forgets its environment when it stops. Header names
+  never override the definition's own `env` or `secrets`.
+- **Bounded.** `max_instances` (default 20) per definition: at the limit the least recently used idle instance is
+  stopped, with none idle the call fails `503 instance_limit`. The instance table is owned by the runtime's single
+  owner goroutine, so concurrent first requests for one key create one instance.
+
+**Consequence:** Credentials cross the wire once per instance creation, not per call, and never touch the agent's
+disk; the price is a second request after an idle-out (the `409` round trip) and that an agent restart drops its
+instances (leftovers are swept as unknown containers). The router now consults the runtime for the container's
+`workload_type` on every request.
+
+**Rejected:** sending the credentials with every request (they would reach the agent's logs and traces far more
+often), caching them in the agent's sealed disk cache to survive restarts (a second store of user secrets for a
+convenience), listing instances in the workload document (the gateway would need every user's credentials in the
+document), and a separate JWT header namespace the container would have to read (containers speak plain
+`Authorization: Bearer`).
+→ [Workload Containers §4.5](cross-cutting/workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances).

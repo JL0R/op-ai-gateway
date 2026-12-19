@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -21,7 +22,23 @@ import (
 type ensurer interface {
 	Ensure(ctx context.Context, id string) (string, func(), error)
 	Open(id string) func()
+	EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error)
+	WorkloadType(id string) string
 }
+
+// Request headers the router handles itself: the JWT the gateway sends for an
+// MCP container (moved into Authorization for it, deleted for every other
+// container) and the environment of a per-user instance to create (base64 of
+// a JSON object; used only to create, never forwarded, logged or cached).
+const (
+	HeaderMCPAuthorization = "X-OP-MCP-Authorization"
+	HeaderInstanceEnv      = "X-OP-Instance-Env"
+)
+
+// maxInstanceEnvBytes bounds the decoded X-OP-Instance-Env document.
+const maxInstanceEnvBytes = 64 << 10
+
+const codeInstanceEnvRequired = "instance_env_required"
 
 // ReasonUpstreamUnreachable: the container accepted no connection although the
 // runtime reported it ready.
@@ -142,7 +159,30 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	// id stays as escaped in the URL; container ids are [a-z0-9-], so an id
 	// with escapes simply is not found.
-	addr, release, err := rt.rt.Ensure(req.Context(), id)
+	mcp := rt.rt.WorkloadType(id) == WorkloadTypeMCP
+	target := id
+	var addr string
+	var release func()
+	var err error
+	if key, instRest, isInst := splitInstance(rest); isInst && mcp {
+		if !ValidInstanceKey(key) {
+			writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+			return
+		}
+		env, ok := parseInstanceEnv(req.Header.Get(HeaderInstanceEnv))
+		if !ok {
+			writeCode(w, http.StatusBadRequest, "router.bad_instance_env", "")
+			return
+		}
+		if path, ok = unescapePath(instRest); !ok {
+			writeCode(w, http.StatusBadRequest, "router.bad_path", "")
+			return
+		}
+		rest, target = instRest, InstanceID(id, key)
+		addr, release, err = rt.rt.EnsureInstance(req.Context(), id, key, env)
+	} else {
+		addr, release, err = rt.rt.Ensure(req.Context(), id)
+	}
 	if err != nil {
 		rt.ensureError(w, req, err)
 		return
@@ -151,7 +191,7 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if isUpgrade(req) {
 		// Held for the whole upgraded connection: ServeHTTP returns only once
 		// the proxy has copied both ways to the end.
-		defer rt.rt.Open(id)()
+		defer rt.rt.Open(target)()
 	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -162,6 +202,13 @@ func (rt *router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			// exact one.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Header.Del("Authorization")
+			if mcp {
+				if v := pr.In.Header.Get(HeaderMCPAuthorization); v != "" {
+					pr.Out.Header.Set("Authorization", v)
+				}
+			}
+			pr.Out.Header.Del(HeaderMCPAuthorization)
+			pr.Out.Header.Del(HeaderInstanceEnv)
 			for _, h := range forwardedHeaders {
 				if v, ok := pr.In.Header[h]; ok {
 					pr.Out.Header[h] = append([]string(nil), v...)
@@ -204,6 +251,8 @@ func (rt *router) ensureError(w http.ResponseWriter, req *http.Request, err erro
 	switch {
 	case errors.Is(err, ErrNotFound):
 		writeCode(w, http.StatusNotFound, codeContainerNotFound, "")
+	case errors.Is(err, ErrInstanceEnvRequired):
+		writeCode(w, http.StatusConflict, codeInstanceEnvRequired, "")
 	case errors.Is(err, ErrStartTimeout):
 		writeCode(w, http.StatusServiceUnavailable, codeContainerUnavailable, ReasonStartTimeout)
 	case errors.As(err, &un):
@@ -226,6 +275,45 @@ func splitPath(p string) (id, rest string, ok bool) {
 		return "", "", false
 	}
 	return id, "/" + rest, true
+}
+
+// splitInstance recognizes the instance form "/u/<key>[/<rest>]" of the rest
+// of a container path: key as given (not yet validated) and the remaining
+// path "/<rest>".
+func splitInstance(rest string) (key, instRest string, ok bool) {
+	p, found := strings.CutPrefix(rest, "/u/")
+	if !found {
+		return "", "", false
+	}
+	key, tail, _ := strings.Cut(p, "/")
+	return key, "/" + tail, true
+}
+
+// parseInstanceEnv decodes an X-OP-Instance-Env value. An absent header is
+// (nil, true): the request brought no environment. A present one is a
+// non-nil map (empty for {}); false when it is not base64 of a JSON object of
+// string values with valid names, or is too large.
+func parseInstanceEnv(h string) (map[string]string, bool) {
+	if h == "" {
+		return nil, true
+	}
+	raw, err := base64.StdEncoding.DecodeString(h)
+	if err != nil || len(raw) > maxInstanceEnvBytes {
+		return nil, false
+	}
+	var env map[string]string
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, false
+	}
+	if env == nil {
+		env = map[string]string{}
+	}
+	for name := range env {
+		if !ValidInstanceEnvName(name) {
+			return nil, false
+		}
+	}
+	return env, true
 }
 
 func unescapePath(escaped string) (string, bool) {

@@ -374,8 +374,14 @@ func noop() { /* nothing to release */ }
 // caller must call release; until then the container is pinned against the
 // idle stop.
 func (r *Runtime) Ensure(ctx context.Context, id string) (string, func(), error) {
+	return r.await(ctx, id, func(w *waiter) { r.ensure(id, w) })
+}
+
+// await runs start (on the owner) for a new waiter on container id and waits
+// for its answer, as Ensure documents.
+func (r *Runtime) await(ctx context.Context, id string, start func(w *waiter)) (string, func(), error) {
 	w := &waiter{reply: make(chan ensureResult, 1)}
-	r.post(func() { r.ensure(id, w) })
+	r.post(func() { start(w) })
 	select {
 	case res := <-w.reply:
 		return res.addr, res.release, res.err
@@ -504,12 +510,16 @@ func (r *Runtime) apply(doc Document) {
 		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
 	}
 	for id, c := range r.ctrs {
+		if c.parent != "" {
+			continue // instances follow their definition (dropStaleInstances)
+		}
 		if !seen[id] {
 			c.removed = true
 			// Answer now, not after the stop: the id is gone.
 			r.failWaiters(c, ErrNotFound)
 		}
 	}
+	r.dropStaleInstances()
 	if !r.applied {
 		r.applied = true
 		r.armPeriodic()
@@ -568,7 +578,8 @@ func (r *Runtime) armPeriodic() {
 // ensure is Ensure on the owner.
 func (r *Runtime) ensure(id string, w *waiter) {
 	c := r.ctrs[id]
-	if c == nil || c.removed {
+	if c == nil || c.removed || c.spec.PerUser {
+		// A per_user definition is reached only through its instances.
 		w.reply <- ensureResult{release: noop, err: ErrNotFound}
 		return
 	}

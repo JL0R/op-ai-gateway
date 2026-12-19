@@ -683,7 +683,7 @@ import (
 // the docker kind probe); a workload router port equal to the configured
 // storage listener's port no longer binds or retries, it logs a rate-limited
 // warning instead. No agent.Features entry is added.
-const Version = "0.36.1"
+const Version = "0.37.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

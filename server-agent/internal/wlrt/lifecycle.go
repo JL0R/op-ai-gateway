@@ -77,6 +77,10 @@ type ctr struct {
 	statsID            string
 	statsBusy          bool
 
+	// parent and key mark a per-user instance (instances.go): parent is the
+	// definition's id, key the instance key. Both "" for a document container.
+	parent, key string
+
 	pins     int
 	lastUsed time.Time
 	waiters  []*waiter
@@ -95,7 +99,8 @@ type stopWhy struct {
 func (c *ctr) addr() string { return "127.0.0.1:" + strconv.Itoa(c.hostPort) }
 
 func (c *ctr) protected() bool {
-	return c.spec.Mode == modePinned || c.spec.AdminState == adminForceRun
+	// A per_user definition runs no container of its own: only instances do.
+	return (c.spec.Mode == modePinned || c.spec.AdminState == adminForceRun) && !c.spec.PerUser
 }
 
 func (c *ctr) startupTimeout() time.Duration {
@@ -255,6 +260,13 @@ func (r *Runtime) holdBlocked(c *ctr, b *blocked) {
 // other c drops a pending admission.
 func (r *Runtime) admitIfWanted(c *ctr) {
 	if !(c.protected() || len(c.waiters) > 0 || c.restart) {
+		if c.parent != "" {
+			// An instance nobody waits for (its caller left) is dropped.
+			c.removed, c.admitWait = true, false
+			r.cancel(&c.startupT)
+			r.reconcile(c)
+			return
+		}
 		if c.admitWait {
 			c.admitWait = false
 			r.cancel(&c.startupT)
@@ -514,6 +526,9 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 		return
 	}
 	c.busy = false
+	if c.parent != "" {
+		c.removed = true // an instance that stopped is gone: its environment is not kept
+	}
 	image := c.runningImage
 	c.dockerID, c.runningHash, c.runningImage, c.hostPort = "", "", "", 0
 	c.leftover = err != nil

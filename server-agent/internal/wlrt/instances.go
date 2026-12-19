@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package wlrt
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"sort"
+	"time"
+)
+
+// Per-user instances (spec: MCP gateway §16.2). A per_user MCP container is
+// not run itself: each user gets an instance of its definition, addressed as
+// /c/<id>/u/<key>/…, created on demand and never listed in the document. An
+// instance is an ordinary owner-side ctr under the id <id>-u-<key> (its
+// Docker container and network are therefore op-wl-<id>-u-<key>), so
+// admission, the idle stop, adoption, logs and stats treat it like any other
+// container. It differs in three ways: it is on_demand and never pinned or
+// protected; its environment comes from the request that creates it (held in
+// memory only, masked in its logs); and it vanishes from the table as soon as
+// it stops, so the next request meets "no instance" and must bring the
+// environment again.
+
+// WorkloadTypeMCP is the workload_type of a container MCP server.
+const WorkloadTypeMCP = "mcp"
+
+// ReasonInstanceLimit: a per_user container is at max_instances and no
+// instance is idle. ReasonInstanceStopping: the instance asked for is being
+// stopped (evicted or its spec changed); retry shortly.
+const (
+	ReasonInstanceLimit    = "instance_limit"
+	ReasonInstanceStopping = "instance_stopping"
+)
+
+// defaultMaxInstances applies when the document carries no max_instances.
+const defaultMaxInstances = 20
+
+// ErrInstanceEnvRequired: the per-user instance does not exist and the
+// request brought no environment to create it with.
+var ErrInstanceEnvRequired = errors.New("workload instance environment required")
+
+// instanceKeyRe is the shape of an instance key: 24 lower-case hex digits.
+var instanceKeyRe = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+// envNameRe is what an environment variable of an instance may be called.
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+
+// ValidInstanceKey reports whether key has the shape of an instance key.
+func ValidInstanceKey(key string) bool { return instanceKeyRe.MatchString(key) }
+
+// ValidInstanceEnvName reports whether name may be an instance variable.
+func ValidInstanceEnvName(name string) bool { return envNameRe.MatchString(name) }
+
+// InstanceID is the id of the instance key of container id.
+func InstanceID(id, key string) string { return id + "-u-" + key }
+
+// WorkloadType is the workload_type of container id ("" for an unknown id).
+func (r *Runtime) WorkloadType(id string) string {
+	t := ""
+	r.call(func() {
+		if c := r.ctrs[id]; c != nil && !c.removed && c.parent == "" {
+			t = c.spec.WorkloadType
+		}
+	})
+	return t
+}
+
+// EnsureInstance is Ensure for the per-user instance key of container id. env
+// (nil = the request carried none) is used only to create a missing instance:
+// an existing one ignores it, a missing one without it answers
+// ErrInstanceEnvRequired. The owner serializes the lookup and the creation,
+// so concurrent first requests for one key create one instance.
+func (r *Runtime) EnsureInstance(ctx context.Context, id, key string, env map[string]string) (string, func(), error) {
+	return r.await(ctx, InstanceID(id, key), func(w *waiter) { r.ensureInstance(id, key, env, w) })
+}
+
+// ensureInstance is EnsureInstance on the owner.
+func (r *Runtime) ensureInstance(id, key string, env map[string]string, w *waiter) {
+	iid := InstanceID(id, key)
+	if c := r.ctrs[iid]; c != nil {
+		if c.removed {
+			w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceStopping}}
+			return
+		}
+		r.ensure(iid, w) // the header is ignored for an existing instance
+		return
+	}
+	p := r.ctrs[id]
+	if p == nil || p.removed || p.parent != "" || !p.spec.PerUser {
+		w.reply <- ensureResult{release: noop, err: ErrNotFound}
+		return
+	}
+	if b := r.block(p); b != nil {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: b.unavailable}}
+		return
+	}
+	if p.spec.Port == nil || *p.spec.Port <= 0 {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonNoPort}}
+		return
+	}
+	if r.dockerErr != "" {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonDockerNotUsable}}
+		return
+	}
+	if env == nil {
+		w.reply <- ensureResult{release: noop, err: ErrInstanceEnvRequired}
+		return
+	}
+	if !r.makeRoom(p) {
+		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonInstanceLimit}}
+		return
+	}
+	spec := instanceSpec(p.spec, key, env)
+	c := &ctr{id: iid, parent: id, key: key, spec: spec, state: StateStopped, since: r.clk.Now(), lastUsed: r.clk.Now()}
+	r.ctrs[iid] = c
+	r.logs.configure(iid, spec.Secrets, spec.RegistryAuth)
+	r.ensure(iid, w)
+}
+
+// instanceSpec derives an instance's spec from its definition: on_demand,
+// never protected, and with env added as secrets (so they are masked in
+// logs and never printed). A name the definition already sets (env or
+// secret) keeps the definition's value: the header cannot override it.
+func instanceSpec(def ContainerSpec, key string, env map[string]string) ContainerSpec {
+	s := def
+	s.ID = InstanceID(def.ID, key)
+	s.Name = def.Name + "-u-" + key
+	s.Mode, s.AdminState, s.PerUser = modeOnDemand, "", false
+	s.Env = make(map[string]string, len(def.Env))
+	for k, v := range def.Env {
+		s.Env[k] = v
+	}
+	s.Secrets = make(map[string]string, len(def.Secrets)+len(env))
+	for k, v := range def.Secrets {
+		s.Secrets[k] = v
+	}
+	for k, v := range env {
+		if _, taken := def.Env[k]; taken {
+			continue
+		}
+		if _, taken := def.Secrets[k]; taken {
+			continue
+		}
+		s.Secrets[k] = v
+	}
+	return s
+}
+
+// instancesOf lists the live (not removed) instances of container id.
+func (r *Runtime) instancesOf(id string) []*ctr {
+	var out []*ctr
+	for _, c := range r.ctrs {
+		if c.parent == id && !c.removed {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// makeRoom reports whether a new instance of p fits under max_instances,
+// stopping the least recently used idle instance when p is at the limit.
+func (r *Runtime) makeRoom(p *ctr) bool {
+	limit := p.spec.MaxInstances
+	if limit <= 0 {
+		limit = defaultMaxInstances
+	}
+	live := r.instancesOf(p.id)
+	if len(live) < limit {
+		return true
+	}
+	var idle *ctr
+	for _, c := range live {
+		if c.state != StateRunning || c.busy || c.pins > 0 || len(c.waiters) > 0 {
+			continue
+		}
+		if idle == nil || c.lastUsed.Before(idle.lastUsed) || (c.lastUsed.Equal(idle.lastUsed) && c.id < idle.id) {
+			idle = c
+		}
+	}
+	if idle == nil {
+		return false
+	}
+	idle.removed = true
+	r.reconcile(idle) // stops it; the new instance waits in admission until it is down
+	return true
+}
+
+// dropStaleInstances removes the instances whose definition is gone, changed
+// (a new spec hash) or no longer per_user: they cannot keep a spec the
+// gateway no longer holds, and their environment is not kept to restart them.
+func (r *Runtime) dropStaleInstances() {
+	for _, id := range r.sortedIDs() {
+		c := r.ctrs[id]
+		if c == nil || c.parent == "" || c.removed {
+			continue
+		}
+		p := r.ctrs[c.parent]
+		if p == nil || p.removed || !p.spec.PerUser || p.spec.SpecHash != c.spec.SpecHash {
+			c.removed = true
+			r.failWaiters(c, ErrNotFound)
+		}
+	}
+}
+
+// instanceStatuses lists the live instances of each parent, by key.
+func (r *Runtime) instanceStatuses() map[string][]instanceStatus {
+	out := map[string][]instanceStatus{}
+	for _, c := range r.ctrs {
+		if c.parent == "" || c.removed {
+			continue
+		}
+		out[c.parent] = append(out[c.parent], instanceStatus{key: c.key, state: c.state, lastUsed: c.lastUsed})
+	}
+	for _, l := range out {
+		sort.Slice(l, func(i, j int) bool { return l[i].key < l[j].key })
+	}
+	return out
+}
+
+type instanceStatus struct {
+	key, state string
+	lastUsed   time.Time
+}

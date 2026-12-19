@@ -80,6 +80,11 @@ func (r *Runtime) admissionTimedOut(c *ctr) {
 	c.failKind = StateStartFailed
 	r.setState(c, StateStartFailed, ReasonAdmissionWait)
 	r.failWaiters(c, ErrStartTimeout)
+	if c.parent != "" {
+		c.removed = true
+		r.reconcile(c)
+		return
+	}
 	if c.protected() {
 		r.cancel(&c.backoffT)
 		c.backoffT = r.after(backoffDelayFor(c.failures), func() { c.backoffT = nil; r.backoffFire(c) })

@@ -6561,7 +6561,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 `storage_shared_packages` ([Storage Servers §16.4](storage-servers.md#164-the-target-pulls-verifies-and-installs)) and
 `storage_github` ([Storage Servers §11.1](storage-servers.md#111-github-releases)) and
 `install_dedup_hardlinks` ([Storage Servers §17](storage-servers.md#17-the-install-ledger)) and
-`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`
+`installed_verify` ([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)), all six `Since: "0.34.0"`, and `workload_role` ([Workload Servers §5](workload-servers.md#5-the-agent-opt-ins-and-host-detection)), `Since: "0.35.0"`, and `workload_docker` ([Workload Containers](workload-containers.md)), `Since: "0.36.0"`, and `workload_mcp`
+([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
@@ -6608,6 +6609,13 @@ document (`503 workload_config.agent_features_pending`) while the declaration is
 `agent_unsupported` for the containers of an older agent. The gateway declares nothing back
 ([Workload Containers §2](workload-containers.md#2-the-workload-document-and-its-delivery),
 [ADR-160](../09-architecture-decisions.md#adr-160--containers-run-in-a-separate-workload-runtime-built-on-the-runtime-managers-pattern)).
+
+The **agent's** `workload_mcp` says its workload router moves `X-OP-MCP-Authorization` into
+`Authorization` for `mcp` containers and serves per-user instances at `/c/<id>/u/<key>/` (created on
+demand from `X-OP-Instance-Env`, reported in the sample's container `instances`). It is declared
+**unconditionally**, like `workload_docker`; the gateway refuses every container MCP server on an agent
+without it (`mcp.agent_unsupported`), because even a shared `jwt` server needs the header move
+([ADR-169](../09-architecture-decisions.md#adr-169--container-mcp-servers-are-reached-through-the-router-with-a-moved-jwt-header-per-user-instances-are-keyed-by-credentials-version)).
 
 The **agent's** `runtime_installed_binaries` says it keeps an install ledger, reports the
 `installed_packages` delta and carries out installed-package deletes; it does **not** say that
@@ -7790,6 +7798,15 @@ container logs) and the settings `workload_docker_allowed_images`,
 `workload` block gained `containers` and `host_cpu_busy_nanos`. The gateway gained migration 146; an
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
+
+**`0.36.1` → `0.37.0` (MCP containers) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `workload_mcp` (declared unconditionally, constant `sinceWorkloadMCP`); the
+workload router gained the `X-OP-MCP-Authorization` move, per-user instances with
+`X-OP-Instance-Env`, the instance limit with least-recently-used eviction and the `409
+instance_env_required` answer; the document's container entries gained `workload_type`, `transport`,
+`per_user` and `max_instances`; the sample's container entries gained `instances`. An agent without the
+feature is sent nothing the gateway needs from it, so no upgrade order is needed
+([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)).
 
 **`0.36.0` → `0.36.1` (issues #515 and #516) is PATCH.** No `agent.Features` entry changed and no
 wire shape changed; what an operator and the gateway observe did. The workload Docker client

@@ -42,6 +42,13 @@ type ContainerSpec struct {
 	IdleTimeoutSeconds    int               `json:"idle_timeout_seconds"`
 	StartupTimeoutSeconds int               `json:"startup_timeout_seconds"`
 	SpecHash              string            `json:"spec_hash"`
+	// The MCP fields (workload_type "mcp" containers): the router moves the
+	// JWT header for them, and PerUser containers get instances on demand.
+	// The gateway hashes them into SpecHash.
+	WorkloadType string `json:"workload_type"`
+	Transport    string `json:"transport"`
+	PerUser      bool   `json:"per_user"`
+	MaxInstances int    `json:"max_instances"`
 }
 
 var digestRe = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)

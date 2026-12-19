@@ -399,7 +399,7 @@ owner goroutine but **leaves the containers running** for the next agent to adop
 
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
-restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos}` — and
+restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, instances?}` — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
@@ -421,13 +421,16 @@ document). It routes
   container's own deadline passes, or the container is refused. It **never commits a response
   early**: no heartbeat, no synthetic `200`, no deadline of its own.
 - The remainder of the path is forwarded byte-exact (escaping and query kept); the `Authorization`
-  header is removed and the gateway's `X-Forwarded-*` headers are passed on untouched. Responses
+  header is removed (for a container of `workload_type` `mcp` the gateway's per-server JWT, sent in
+  `X-OP-MCP-Authorization`, takes its place; [§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances))
+  and the gateway's `X-Forwarded-*` headers are passed on untouched. Responses
   stream unbuffered and WebSocket and other `Upgrade` requests pass through; an upgraded connection
   pins the container for its whole life and is closed when the router stops or the token rotates.
 - Its own answers carry the marker header **`X-OP-Router-Error: 1`** and a JSON body `{code,
   reason?}`: `404 container.not_found`, `503 container.unavailable` with `start_timeout`,
   `force_stopped`, `not_permitted`, `no_port`, `docker_not_usable`, `agent_offline` or
-  `upstream_unreachable`, `400 router.bad_path`. It drops **every `X-OP-*` header** of a container
+  `upstream_unreachable`, `400 router.bad_path`, and for per-user instances `409 instance_env_required`,
+  `503 container.unavailable` with `instance_limit` or `instance_stopping`, `400 router.bad_instance_env`. It drops **every `X-OP-*` header** of a container
   response, so a container cannot forge the marker.
 - `ReadHeaderTimeout` 10 s, `IdleTimeout` 60 s between kept-alive requests, 64 KiB of headers, no
   read or write timeout.
@@ -511,6 +514,44 @@ server's existing policy already opens (role and docker still required). It neve
 the grace an agent that never declared loses it on the next reconcile, and an agent known to lack
 `workload_docker` loses it at once. Without NetBird the operator's firewall must let the gateway
 reach the port.
+
+### 4.5 MCP containers: the moved JWT and per-user instances
+
+A container definition carries `workload_type` (`generic`, the default, or `mcp`), and for `mcp` also
+`transport`, `per_user` and `max_instances`; all four are part of `spec_hash`
+([MCP Gateway §16](mcp-gateway.md)). The router treats an `mcp` container differently in three ways:
+
+- **The moved JWT.** Request header **`X-OP-MCP-Authorization`** is moved into `Authorization` for the
+  container (the router token itself is still removed). For every other container the header is deleted
+  and no `Authorization` is forwarded. The router asks the runtime for the container's `workload_type`
+  on every request, so the answer follows the applied document.
+- **Per-user instances.** A `per_user` definition runs no container of its own; each user gets an
+  instance addressed `/c/<id>/u/<key>/<path…>`, with `<key>` 24 lower-case hex digits (any other key is
+  `404 container.not_found`; the `/u/` form is recognised only for an `mcp` container, so a generic
+  container keeps every path). The instance is an ordinary runtime entry named `<id>-u-<key>`: its
+  Docker container and network are `op-wl-<id>-u-<key>`, it is `on_demand` (never pinned, never
+  `force_running`), it uses the definition's image, limits and timeouts per instance, and admission
+  counts it like any container ([§3.5](#35-admission)). A request to the bare definition id of a
+  `per_user` container is `404`.
+- **The instance environment.** An instance is created only by a request that carries
+  **`X-OP-Instance-Env`**, base64 of a JSON object `{name: value}` (names `[A-Za-z_][A-Za-z0-9_]*`, at
+  most 128 characters, decoded size at most 64 KiB; otherwise `400 router.bad_instance_env`). A request
+  for an instance that does not exist and carries no header is answered `409 instance_env_required`;
+  the gateway then retries once with the header. An existing instance ignores the header. The values
+  become the instance's secrets: masked in its logs, never printed, **never forwarded to the container
+  as a header, never logged, never written to the agent's disk cache** (they live in the runtime's
+  memory only, and the instance table forgets them when the instance stops). A name the definition
+  already sets in `env` or `secrets` keeps the definition's value: the header cannot override it.
+  Concurrent first requests for one key create one instance.
+- **Limit and lifecycle.** At `max_instances` (default 20) the least recently used **idle** instance
+  (running, no in-flight request, no open connection, nobody waiting) is stopped to make room; with
+  none idle the request is `503 container.unavailable` / `instance_limit`. A request for an instance
+  that is being stopped is `503` / `instance_stopping`. An instance that idles out, crashes or fails to
+  start disappears; the next request meets "no instance" and brings the environment again. A change
+  of the definition's `spec_hash`, or its removal, removes its instances. After an agent restart the
+  adoption sweep removes leftover instance containers (they are not in the document).
+- **Status.** The sample's container entry gains `instances`, `[{key, state, last_used}]` in key
+  order, for a `per_user` container; a last-used time alone does not ring an immediate sample.
 
 ## 5. The container URL
 
