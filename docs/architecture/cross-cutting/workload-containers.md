@@ -539,6 +539,9 @@ A container definition carries `workload_type` (`generic`, the default, or `mcp`
   container (the router token itself is still removed). For every other container the header is deleted
   and no `Authorization` is forwarded. The router asks the runtime for the container's `workload_type`
   on every request, so the answer follows the applied document.
+  The JWT's keys reach a `jwt` container as `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`,
+  `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` in the entry's `env`, so a key rotation changes `spec_hash`
+  ([MCP Gateway §14.4](mcp-gateway.md#144-the-per-server-jwt)).
 - **Per-user instances.** A `per_user` definition runs no container of its own; each user gets an
   instance addressed `/c/<id>/u/<key>/<path…>`, with `<key>` 24 lower-case hex digits (any other key is
   `404 container.not_found`; the `/u/` form is recognised only for a **`per_user` `mcp`** container, so a

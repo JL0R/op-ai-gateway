@@ -401,3 +401,74 @@ func (m *MemoryStore) PruneExpiredMcpImages(_ context.Context, now time.Time) (i
 	}
 	return n, nil
 }
+
+// --- MCP signing keys (migration 150) ---
+
+// copyMcpSigningKey normalizes a key like the SQL round trip: UTC times and a
+// private copy of the rotation time.
+func copyMcpSigningKey(k McpSigningKey) McpSigningKey {
+	k.CreatedAt = k.CreatedAt.UTC()
+	if k.RotatedAt != nil {
+		t := k.RotatedAt.UTC()
+		k.RotatedAt = &t
+	}
+	return k
+}
+
+// McpSigningKeys lists the keys, oldest first (ties by kid).
+func (m *MemoryStore) McpSigningKeys(context.Context) ([]McpSigningKey, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]McpSigningKey, 0, len(m.mcpSigningKeys))
+	for _, k := range m.mcpSigningKeys {
+		out = append(out, copyMcpSigningKey(k))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].KID < out[j].KID
+	})
+	return out, nil
+}
+
+// InsertMcpSigningKey mirrors the SQL insert: a duplicate kid is ErrConflict.
+func (m *MemoryStore) InsertMcpSigningKey(_ context.Context, k McpSigningKey) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.mcpSigningKeys[k.KID]; ok {
+		return storeerr.ErrConflict
+	}
+	m.mcpSigningKeys[k.KID] = copyMcpSigningKey(k)
+	return nil
+}
+
+// MarkMcpSigningKeyRotated sets rotated_at once; an unknown kid is ErrNotFound.
+func (m *MemoryStore) MarkMcpSigningKeyRotated(_ context.Context, kid string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.mcpSigningKeys[kid]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	if k.RotatedAt == nil {
+		at = at.UTC()
+		k.RotatedAt = &at
+		m.mcpSigningKeys[kid] = k
+	}
+	return nil
+}
+
+// DeleteMcpSigningKeysRotatedBefore deletes the rotated keys older than t.
+func (m *MemoryStore) DeleteMcpSigningKeysRotatedBefore(_ context.Context, t time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for kid, k := range m.mcpSigningKeys {
+		if k.RotatedAt != nil && k.RotatedAt.Before(t) {
+			delete(m.mcpSigningKeys, kid)
+			n++
+		}
+	}
+	return n, nil
+}

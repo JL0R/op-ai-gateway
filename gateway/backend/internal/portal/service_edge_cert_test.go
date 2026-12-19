@@ -1622,6 +1622,11 @@ func TestEdgeProxyConfigCarriesTheStreamingAndHeaderRules(t *testing.T) {
 	if n := strings.Count(cfg, `proxy_set_header X-OP-MCP-Source "";`); n != 6 {
 		t.Fatalf("X-OP-MCP-Source blanked %d times, want 6", n)
 	}
+	// The JWKS has an exact location of its own and inherits the server-level
+	// (blanked) header set: a location of its own that set a header would drop it.
+	if !strings.Contains(cfg, "location = /.well-known/jwks.json { proxy_pass ") {
+		t.Fatalf("missing the JWKS location:\n%s", cfg)
+	}
 	for _, loc := range []string{"location = /mcp {", "location /mcp/ {"} {
 		i := strings.Index(cfg, loc)
 		if i < 0 {

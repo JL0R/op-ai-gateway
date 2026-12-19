@@ -1077,6 +1077,9 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 			}
 		},
 	})
+	// The MCP JWT issuer, audiences and the OAuth metadata need the fixed public
+	// base URL; the portal refuses a jwt container server while it is unset.
+	portalService.SetMcpPublicURL(cfg.PublicURL)
 	// Prime the outbound-app CA pool with the real internal CA bundle now
 	// that portalService exists (it started system-roots-only -- see
 	// newOutboundAppCAClient). Best-effort/fail-safe, same as the rotation
@@ -1149,9 +1152,13 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 	// on its own cadence (a no-op while the module is disabled, so this costs
 	// nothing until an operator turns it on).
 	cancelCerts := startCertReconcileLoop(portalService, time.Duration(cfg.CertReconcileIntervalSeconds)*time.Second, certReconcileTrigger)
+	// Daily check of the MCP signing key: rotate at 90 days, drop the keys whose
+	// 7-day overlap has ended.
+	cancelMcpKeys := startMcpKeyRotationLoop(portalService)
 	baseCleanup := b.Cleanup
 	cleanup := func() error {
 		cancelHealth()
+		cancelMcpKeys()
 		cancelNetbirdA()
 		cancelNetbirdB()
 		cancelCerts()

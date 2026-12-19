@@ -408,6 +408,16 @@ func (s *Service) applyMcpFields(ctx context.Context, c routing.WorkloadContaine
 		if cs.Identity == mcpconf.IdentityPerUser {
 			entry.PerUser, entry.MaxInstances = true, cs.MaxInstances
 		}
+		if cs.Identity == mcpconf.IdentityJWT {
+			// Fail closed: a jwt container without its OP_GATEWAY_* environment
+			// would run unable to verify a token, so an unreadable key or a
+			// missing public URL fails the document instead.
+			jwtEnv, err := s.mcpJWTEnv(ctx, srv)
+			if err != nil {
+				return err
+			}
+			maps.Copy(entry.Env, jwtEnv)
+		}
 	}
 	entry.SpecHash = workloadSpecHash(*entry)
 	return nil

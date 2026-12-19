@@ -131,6 +131,8 @@ type MemoryStore struct {
 	// table it has no user foreign key: a put does not check that the user exists
 	// and a user delete does not cascade (users live in portal.MemoryDirectory).
 	mcpUserCredentials map[mcpCredentialKey]McpUserCredentials
+	// mcpSigningKeys mirrors mcp_signing_keys (migration 150), keyed by kid.
+	mcpSigningKeys map[string]McpSigningKey
 	// workloadEnergy mirrors workload_container_energy (migration 146), keyed
 	// by container id and the bucket's UTC minute. No cascade: the history
 	// outlives the container and the server, like the table without an FK.
@@ -313,6 +315,7 @@ func NewMemoryStore() *MemoryStore {
 		resourceGroupMcpServers:        map[string]map[string]time.Time{},
 		mcpImages:                      map[string]McpImage{},
 		mcpUserCredentials:             map[mcpCredentialKey]McpUserCredentials{},
+		mcpSigningKeys:                 map[string]McpSigningKey{},
 		workloadEnergy:                 map[workloadEnergyKey]WorkloadEnergyBucket{},
 		mirrorSources:                  map[string]MirrorSource{},
 		mirrorProfiles:                 map[string]MirrorProfile{},

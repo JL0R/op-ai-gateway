@@ -85,6 +85,7 @@ var sharedErrorMap = []errRow{
 	{err: portal.ErrMcpContainerInUse, status: http.StatusBadRequest, code: "mcp.container_in_use", msg: "this container definition already runs another MCP server (one definition is one MCP server)"},
 	{err: portal.ErrMcpContainerImmutable, status: http.StatusBadRequest, code: "mcp.container_immutable", msg: "the container of an MCP server cannot be changed"},
 	{err: portal.ErrMcpIdentityTransportInvalid, status: http.StatusBadRequest, code: "mcp.identity_transport_invalid", msg: "identity jwt needs the http transport"},
+	{err: portal.ErrMcpPublicURLRequired, status: http.StatusConflict, code: "mcp.public_url_required", msg: "set OP_AI_GATEWAY_PUBLIC_URL to the gateway's public address before using JWT identity or OAuth"},
 	{err: portal.ErrMcpPerUserNotPinnable, status: http.StatusBadRequest, code: "mcp.per_user_not_pinnable", msg: "a per_user server cannot run on a pinned container definition"},
 	{err: portal.ErrMcpCredentialsInvalid, status: http.StatusBadRequest, code: "mcp.credentials_invalid", msg: "a credential field or value is invalid (at most 10 fields; names a-z, 0-9, underscore; env names [A-Z][A-Z0-9_]*, not OP_*, unique and not in the container's env or secrets; a value at most 4096 bytes without line breaks)"},
 	{err: portal.ErrMcpCredentialsMissing, status: http.StatusBadRequest, code: "credentials_missing", msg: "a required credential is not set; enter it under My MCP connections"},

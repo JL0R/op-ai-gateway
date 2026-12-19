@@ -225,6 +225,8 @@ done
 for f in nginx/locations.conf "$work/k8s-locations.conf"; do
   grep -q 'location /\.well-known/acme-challenge/' "$f" \
     || bad "$f: the ACME HTTP-01 challenge location is gone"
+  grep -q '^[[:space:]]*location = /\.well-known/jwks\.json { proxy_pass ' "$f" \
+    || bad "$f: the JWKS location is gone -- container MCP servers verify the gateway's JWTs against it"
   grep -q 'location = /api/agent/v1/stream' "$f" \
     || bad "$f: the agent WebSocket location is gone -- the agent transport depends on it"
   grep -q 'location = /api/portal/transcription-live ' "$f" \

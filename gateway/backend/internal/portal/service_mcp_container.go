@@ -328,5 +328,17 @@ func (s *Service) storedContainerMcpSettings(ctx context.Context, c routing.Work
 	if err := validateContainerMcpSettings(cs, c, names); err != nil {
 		return nil, err
 	}
+	// A server that becomes jwt needs the fixed public base URL for the issuer
+	// and audience; one that already is jwt keeps being editable without it.
+	if cs.Identity == mcpconf.IdentityJWT {
+		was := false
+		if current != nil {
+			prev, perr := containerSettingsOf(routing.McpServer{Settings: current})
+			was = perr == nil && prev.Identity == mcpconf.IdentityJWT
+		}
+		if _, err := s.mcpPublicBase(); err != nil && !was {
+			return nil, err
+		}
+	}
 	return stored, nil
 }

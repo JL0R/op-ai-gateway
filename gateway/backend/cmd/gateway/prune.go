@@ -201,3 +201,34 @@ func pruneMcpImagesOnce(ctx context.Context, p mcpPruner, now time.Time) {
 		log.Printf("mcp image prune: removed %d expired image ids", deleted)
 	}
 }
+
+// mcpKeyRotationInterval is how often the MCP signing key is checked for
+// rotation: daily (the key lives 90 days).
+const mcpKeyRotationInterval = 24 * time.Hour
+
+// mcpKeyRotator is the portal surface of the signing-key rotation loop.
+type mcpKeyRotator interface {
+	RotateMcpSigningKeyIfDue(ctx context.Context, now time.Time) error
+}
+
+// startMcpKeyRotationLoop launches the daily rotation check and returns its
+// cancel. It runs regardless of the module switch, like the MCP sweepers. A
+// package var so a test can observe the wiring.
+var startMcpKeyRotationLoop = func(r mcpKeyRotator) context.CancelFunc {
+	return startCancellable(func(ctx context.Context) {
+		runLoop(ctx, loopOpts{
+			// Immediate: a gateway restarted more often than daily must still check.
+			Immediate: true,
+			Interval:  func() time.Duration { return mcpKeyRotationInterval },
+			Pass:      func(ctx context.Context) { rotateMcpKeyOnce(ctx, r, time.Now().UTC()) },
+		})
+	})
+}
+
+// rotateMcpKeyOnce runs one rotation check; errors are logged and swallowed so
+// the loop keeps running.
+func rotateMcpKeyOnce(ctx context.Context, r mcpKeyRotator, now time.Time) {
+	if err := r.RotateMcpSigningKeyIfDue(ctx, now); err != nil {
+		log.Printf("mcp signing key rotation: %v", err)
+	}
+}

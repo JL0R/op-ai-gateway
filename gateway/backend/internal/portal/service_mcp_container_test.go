@@ -41,6 +41,7 @@ func newMcpContainerFixture(t *testing.T) *mcpContainerFixture {
 		t.Fatal(err)
 	}
 	s.agentFeatures = fakeAgentFeatures{wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadMcp}}
+	s.SetMcpPublicURL("https://gw.example/portal")
 	t.Cleanup(s.waitPolicySideEffects)
 	x := &mcpContainerFixture{mcpFixture: m, wl: wl, wlCM: wlCM, plain: m.f.aiCM, holder: token(wlCM.UserID), docChanges: &atomic.Int32{}}
 	s.SetWorkloadContainerDocumentChangedHook(func(string) { x.docChanges.Add(1) })
@@ -444,12 +445,19 @@ func TestDocumentCarriesMcpFields(t *testing.T) {
 		}
 		hashes[name] = e.SpecHash
 	}
-	// jwt and none are the same container spec: the hash stays.
+	// jwt carries the OP_GATEWAY_* environment and none does not, so the hash
+	// follows the identity (the container is recreated without the keys).
 	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, srv.ID, McpServerRequest{Settings: json.RawMessage(`{"identity":"none"}`)}); err != nil {
 		t.Fatal(err)
 	}
+	if e := mustDocEntry(t, x, c.ID); e.SpecHash == httpEntry.SpecHash || e.Env["OP_GATEWAY_ISSUER"] != "" {
+		t.Errorf("jwt -> none kept the jwt hash or env: %+v", e.Env)
+	}
+	if _, err := x.s.UpdateMcpServer(x.ctx, x.wlCM, srv.ID, McpServerRequest{Settings: json.RawMessage(`{"identity":"jwt"}`)}); err != nil {
+		t.Fatal(err)
+	}
 	if e := mustDocEntry(t, x, c.ID); e.SpecHash != httpEntry.SpecHash {
-		t.Error("jwt -> none changed the spec hash, recreating the container for nothing")
+		t.Error("none -> jwt did not return to the jwt hash")
 	}
 	// per_user flip, and a max_instances change under per_user.
 	step("per_user/20", `{"identity":"per_user"}`, "http", true, 20)

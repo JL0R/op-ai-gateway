@@ -1490,6 +1490,13 @@ one-way hashed (`SHA-256` for token/session secrets, bcrypt for passwords),
 never sealed for later retrieval, because the gateway never needs to read
 them back — only to compare a freshly hashed presented value.
 
+**The MCP signing key.** The ES256 private key the gateway signs the per-server JWTs of its
+container MCP servers with is sealed by the same envelope (`mcp_signing_keys.private_key`, capture
+cipher) and rotated every 90 days; the public half is published as a JWKS and the admin list route
+returns no key material ([MCP Gateway §14.4](mcp-gateway.md#144-the-per-server-jwt)). On a disk store
+without the capture key the first key cannot be created (`ErrKeyRequired`), so a `jwt` container is
+not emitted.
+
 ### 13.1 Chat binary payloads: a sealed store, ownership on read, a hardened serving URL
 
 A portal chat's binary payloads (generated and uploaded images, a speech reply's

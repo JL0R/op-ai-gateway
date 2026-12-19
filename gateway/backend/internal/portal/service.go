@@ -1188,6 +1188,11 @@ type Service struct {
 	// the DuckDuckGo provider was last blocked. Both are set after construction.
 	mcpChanged           func(McpChange)
 	mcpProviderBlockedAt func() time.Time
+	// mcpPublicURL is OP_AI_GATEWAY_PUBLIC_URL (SetMcpPublicURL); mcpKeysMu
+	// serializes the creation and rotation of the MCP signing keys
+	// (service_mcp_signing_keys.go).
+	mcpPublicURL string
+	mcpKeysMu    sync.Mutex
 	// vendorModelWrites serializes the two writers of an account's model rows (a
 	// discovery's replace and a prefix re-label) per account, so they cannot undo
 	// each other (see accountLocks).

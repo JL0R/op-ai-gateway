@@ -11,6 +11,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpjwt"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
@@ -401,21 +402,26 @@ type API interface {
 	VisionProbeMode(context.Context) string
 	VoiceRunHistory(context.Context, auth.Token, string, string) ([]ChatAPIMessage, error)
 	CreateMcpServer(context.Context, auth.Token, McpServerRequest) (McpServerDTO, error)
+	CurrentMcpSigningKey(context.Context) (mcpjwt.Key, error)
 	DeleteMcpServer(context.Context, auth.Token, string) error
 	GetMcpServer(context.Context, auth.Token, string) (McpServerDTO, error)
 	ListMcpServers(context.Context, auth.Token) ([]McpServerDTO, error)
+	ListMcpSigningKeys(context.Context, auth.Token) ([]McpSigningKeyDTO, error)
 	McpEffectiveServers(context.Context, auth.Token, bool) ([]routing.McpServer, error)
 	McpGrantedServers(context.Context, auth.Token) ([]routing.McpServer, error)
 	McpGrantedServer(context.Context, auth.Token, string) (routing.McpServer, error)
 	McpInstanceEnv(context.Context, auth.Token, routing.McpServer) (map[string]string, int, string, error)
+	McpJWKS(context.Context) ([]byte, error)
 	McpModuleEnabled(context.Context) (bool, error)
 	McpServerCalls(context.Context, auth.Token, string, int) ([]McpToolCallDTO, error)
+	McpUserIdentity(context.Context, string) (McpUserIdentityDTO, error)
 	McpWebSearchSettingsForTest(context.Context, auth.Token, string, json.RawMessage) (mcpconf.WebSearchSettings, error)
 	MyMcpConnections(context.Context, auth.Token) ([]McpConnectionDTO, error)
 	MyMcpServers(context.Context, auth.Token) ([]McpServerRefDTO, error)
 	OpenMcpBlob(int, []byte) ([]byte, error)
 	RequireMcpModule(context.Context) error
 	ResourceGroupMcpServerCandidates(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
+	RotateMcpSigningKey(context.Context, auth.Token) error
 	SealMcpBlob([]byte) (int, []byte)
 	ServiceMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
 	SetMcpChangedHook(func(McpChange))

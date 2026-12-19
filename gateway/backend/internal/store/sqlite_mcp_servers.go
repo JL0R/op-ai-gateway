@@ -312,3 +312,82 @@ func (s *SQLStore) DeleteMcpUserCredentials(ctx context.Context, userID, serverI
 	}
 	return nil
 }
+
+// McpSigningKeys lists every signing key, oldest first.
+func (s *SQLStore) McpSigningKeys(ctx context.Context) ([]routing.McpSigningKey, error) {
+	rows, err := s.query(ctx, `select kid, private_key, public_jwk, created_at, rotated_at
+		from mcp_signing_keys order by created_at, kid`)
+	if err != nil {
+		return nil, fmt.Errorf("list mcp signing keys: %w", err)
+	}
+	defer rows.Close()
+	out := []routing.McpSigningKey{}
+	for rows.Next() {
+		var k routing.McpSigningKey
+		var rotated sql.NullTime
+		if err := rows.Scan(&k.KID, &k.PrivateKey, &k.PublicJWK, &k.CreatedAt, &rotated); err != nil {
+			return nil, fmt.Errorf("scan mcp signing key: %w", err)
+		}
+		k.CreatedAt = k.CreatedAt.UTC()
+		if rotated.Valid {
+			t := rotated.Time.UTC()
+			k.RotatedAt = &t
+		}
+		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list mcp signing keys: %w", err)
+	}
+	return out, nil
+}
+
+// InsertMcpSigningKey stores a key; a duplicate kid is ErrConflict.
+func (s *SQLStore) InsertMcpSigningKey(ctx context.Context, k routing.McpSigningKey) error {
+	var rotated any
+	if k.RotatedAt != nil {
+		rotated = k.RotatedAt.UTC()
+	}
+	_, err := s.exec(ctx, `insert into mcp_signing_keys (kid, private_key, public_jwk, created_at, rotated_at)
+		values (?, ?, ?, ?, ?)`, k.KID, k.PrivateKey, k.PublicJWK, k.CreatedAt.UTC(), rotated)
+	if err != nil {
+		if s.dl.isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return fmt.Errorf("insert mcp signing key: %w", err)
+	}
+	return nil
+}
+
+// MarkMcpSigningKeyRotated sets rotated_at once. A kid that does not exist is
+// ErrNotFound; an already rotated key keeps its first time.
+func (s *SQLStore) MarkMcpSigningKeyRotated(ctx context.Context, kid string, at time.Time) error {
+	res, err := s.exec(ctx, `update mcp_signing_keys set rotated_at = ? where kid = ? and rotated_at is null`, at.UTC(), kid)
+	if err != nil {
+		return fmt.Errorf("rotate mcp signing key: %w", err)
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+		return nil
+	}
+	var one int
+	err = s.queryRow(ctx, `select 1 from mcp_signing_keys where kid = ?`, kid).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("rotate mcp signing key: %w", err)
+	}
+	return nil
+}
+
+// DeleteMcpSigningKeysRotatedBefore deletes the rotated keys older than t.
+func (s *SQLStore) DeleteMcpSigningKeysRotatedBefore(ctx context.Context, t time.Time) (int64, error) {
+	res, err := s.exec(ctx, `delete from mcp_signing_keys where rotated_at is not null and rotated_at < ?`, t.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("delete mcp signing keys: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete mcp signing keys: %w", err)
+	}
+	return n, nil
+}

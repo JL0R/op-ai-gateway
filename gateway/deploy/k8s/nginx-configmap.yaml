@@ -393,6 +393,9 @@ data:
     location /openai/    { client_max_body_size 0; proxy_pass http://op-gateway-backend:8080; }
     location /anthropic/ { client_max_body_size 0; proxy_pass http://op-gateway-backend:8080; }
     location /healthz    { proxy_pass http://op-gateway-backend:8080; }
+    # The gateway's JWKS (public keys container MCP servers verify its JWTs with);
+    # public and unauthenticated, the server-level header set is inherited.
+    location = /.well-known/jwks.json { proxy_pass http://op-gateway-backend:8080; }
     # Workload containers: /containers/<slug>/... is the gateway's proxy to a container's
     # HTTP port (a web UI, an API, its WebSockets and event streams). It is a WebSocket
     # location AND an upload location at once, so on top of the realtime block's upgrade

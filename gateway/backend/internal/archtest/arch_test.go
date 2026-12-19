@@ -108,6 +108,7 @@ var allowedDeps = map[string][]string{
 		"internal/mcpgw",
 		"internal/mcpgw/images",
 		"internal/mcpgw/websearch",
+		"internal/mcpjwt",
 		"internal/netbird",
 		"internal/ping",
 		"internal/portal",
@@ -167,6 +168,7 @@ var allowedDeps = map[string][]string{
 		"internal/capture",
 		"internal/certissue",
 		"internal/mcpconf",
+		"internal/mcpjwt",
 		"internal/netbird",
 		"internal/pricing",
 		"internal/provider",
@@ -187,6 +189,9 @@ var allowedDeps = map[string][]string{
 	// mcpconf is the shared vocabulary of MCP server instances (kinds, settings,
 	// domain filter, secret handling); a leaf (stdlib and x/net/idna only).
 	"internal/mcpconf": {},
+	// mcpjwt signs and verifies the ES256 JWTs of container MCP servers and builds
+	// the JWKS; a leaf (stdlib only). portal and gateway import it.
+	"internal/mcpjwt": {},
 	// safefetch is the public-address HTTP client (SSRF defence); a leaf, and
 	// safefetchtest is its test-only loopback seam (no production importer).
 	"internal/safefetch": {},

@@ -26,7 +26,7 @@ All backend variables are read through `internal/config/config.go`'s `Load()` (e
 | Variable | Type | Purpose | Default |
 |---|---|---|---|
 | `OP_AI_GATEWAY_ADDR` | string | Main HTTP listen address (`host:port`) | `127.0.0.1:8080` |
-| `OP_AI_GATEWAY_PUBLIC_URL` | string | External base URL used in generated links (e.g. bootstrap invite email) | `http://localhost:8080` |
+| `OP_AI_GATEWAY_PUBLIC_URL` | string | External base URL used in generated links (e.g. bootstrap invite email). Also the fixed `iss` and audience base of the per-server JWTs of container MCP servers: only its origin counts, and while it is unset or still the default a `jwt` container server (and the OAuth endpoints) is refused with `409 mcp.public_url_required` ([MCP Gateway §14.4](../cross-cutting/mcp-gateway.md#144-the-per-server-jwt)) | `http://localhost:8080` |
 | `OP_AI_GATEWAY_CONFIG` | string | Path to the optional JSON config file; unset → `gateway.json` next to the binary | `` (unset) |
 | `OP_AI_GATEWAY_LOG_LEVEL` | string | slog level for the runtime logger + portal Logs view initial level (`debug`/`info`/`warn`/`error`, case-insensitive; unknown → `info`) | `info` |
 | `OP_AI_GATEWAY_LOG_BUFFER_SIZE` | int | Capacity of the in-memory log ring backing the portal Logs view | `5000` |

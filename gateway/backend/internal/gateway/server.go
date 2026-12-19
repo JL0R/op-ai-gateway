@@ -1990,6 +1990,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(containerPathPrefix, s.handleContainerProxy)
 	// The MCP gateway: bearer-only, on the public mux alone (the agent mux has
 	// no route for it). handleMCP lifts the write deadlines itself.
+	// The JWKS the container MCP servers verify their JWTs with: public and
+	// unauthenticated by design (it holds public keys only).
+	s.mux.HandleFunc(pathJWKS, s.handleJWKS)
+	s.mux.HandleFunc(pathPortalMcpSigningKeys, s.handlePortalMcpSigningKeys)
+	s.mux.HandleFunc(pathPortalMcpSigningKeys+"/rotate", s.handlePortalMcpSigningKeysRotate)
 	s.mux.HandleFunc("/mcp", s.handleMCP)
 	s.mux.HandleFunc("/mcp/", s.handleMCP)
 	s.mux.HandleFunc("/api/portal/storage-servers", s.handlePortalStorageServers)

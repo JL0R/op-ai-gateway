@@ -460,3 +460,48 @@ func TestStartMcpPruneLoopsRunsFirstPassImmediately(t *testing.T) {
 	}
 	t.Fatal("first pass did not run before the interval elapsed")
 }
+
+type fakeMcpKeyRotator struct {
+	mu    sync.Mutex
+	nows  []time.Time
+	fails bool
+}
+
+func (f *fakeMcpKeyRotator) RotateMcpSigningKeyIfDue(_ context.Context, now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nows = append(f.nows, now)
+	if f.fails {
+		return errors.New("store down")
+	}
+	return nil
+}
+
+func TestMcpKeyRotationLoopRunsFirstPassAndStops(t *testing.T) {
+	if mcpKeyRotationInterval != 24*time.Hour {
+		t.Fatalf("interval = %v", mcpKeyRotationInterval)
+	}
+	r := &fakeMcpKeyRotator{}
+	cancel := startMcpKeyRotationLoop(r)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		n := len(r.nows)
+		r.mu.Unlock()
+		if n > 0 {
+			cancel()
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	t.Fatal("the rotation check did not run before the interval elapsed")
+}
+
+func TestRotateMcpKeyOnceSwallowsErrors(t *testing.T) {
+	r := &fakeMcpKeyRotator{fails: true}
+	rotateMcpKeyOnce(context.Background(), r, time.Now())
+	if len(r.nows) != 1 {
+		t.Fatalf("calls = %d", len(r.nows))
+	}
+}

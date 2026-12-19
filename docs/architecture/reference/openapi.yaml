@@ -6031,6 +6031,36 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-signing-keys:
+    get:
+      tags: [portal]
+      summary: MCP signing keys
+      description: >
+        {data: [{kid, created_at, rotated_at, active, published}]}, newest
+        first. The ES256 keys the gateway signs the per-server JWTs of its
+        container MCP servers with; never any key material. Admin scope only
+        (403 portal.principal_forbidden); 409 mcp.module_disabled while the
+        module is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/mcp-signing-keys/rotate:
+    post:
+      tags: [portal]
+      summary: Rotate the MCP signing key now
+      description: >
+        Stores a new active key and marks the old one rotated; the old key stays
+        in the JWKS for 7 days. Every server that hosts a jwt container gets a
+        workload document change (its OP_GATEWAY_JWKS environment changes, so the
+        container is recreated). 204. Admin scope only; 409 mcp.module_disabled
+        while the module is off.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Rotated }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
   /api/portal/tokens/{id}/mcp-calls:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -7938,6 +7968,17 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Healthz' }
+  /.well-known/jwks.json:
+    get:
+      tags: [health]
+      summary: The gateway's JWKS (per-server MCP JWT verification keys)
+      description: >
+        The public ES256 keys (the active one and those rotated less than 7 days
+        ago) container MCP servers verify the gateway-signed JWTs with. Public
+        mux only, unauthenticated, Cache-Control max-age=300.
+      security: []
+      responses:
+        '200': { description: 'A JWKS document {"keys": [...]}' }
   /.well-known/acme-challenge/{token}:
     get:
       tags: [health]

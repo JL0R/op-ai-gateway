@@ -442,7 +442,7 @@ apply unchanged. Nothing about an image is decided in the MCP layer.
 
 ## 10. Hosted web search: the token setting
 
-Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-149-migrations)):
+Hosted web search (step 1b, for local models) is switched on per token by `hosted_web_search_server_id` ([migration 148](../reference/data-model.md#4-migration-history-150-migrations)):
 the id of one built-in web search server, empty = off. It is stored without a foreign key and is independent of the
 token's `mcp_access`. Saving a changed value requires an enabled, granted server of kind `builtin_web_search`
 (`token.mcp_server_not_granted` / `token.hosted_web_search_kind_invalid`, both 400, on create and update of user and
@@ -750,3 +750,42 @@ value, and a decode error of the request is not echoed.
   `hex(sha256(email "\n" name "\n" groups))`; both feed the instance key. A required field without a
   value is `ErrMcpCredentialsMissing` (`credentials_missing`, the tool error that names the "My MCP
   connections" page). The result holds secrets and never reaches a log or a response.
+
+### 14.4 The per-server JWT
+
+A container server with `identity = jwt` receives an ES256 JWT on every call, minted by the gateway
+for that server ([ADR-171](../09-architecture-decisions.md#adr-171--es256-per-server-jwts-with-a-published-jwks-and-env-injected-keys)).
+The client's own credential (API token or OAuth token) never reaches the container.
+
+- **Base URL.** `iss` and the audiences are built on the origin of `OP_AI_GATEWAY_PUBLIC_URL`
+  (`mcpconf.PublicBaseURL`: empty, unparsable, not http(s) or the default `http://localhost:8080` all
+  mean "not configured"). While it is not configured, creating a `jwt` server, switching a server to
+  `jwt` and minting are refused with `409 mcp.public_url_required`; a server that already is `jwt`
+  stays editable, and the workload document fails to derive rather than emit its container without
+  the `OP_GATEWAY_*` environment.
+- **Keys.** One active ES256 (P-256) key in `mcp_signing_keys` ([migration
+  150](../reference/data-model.md#4-migration-history-150-migrations)); the PKCS#8 PEM is sealed
+  (`enc:`, [Security §13](security-auth-rbac.md#13-secrets-at-rest)), the public half is stored as JWK
+  JSON, and the key id is the RFC 7638 thumbprint. The first key is created when a `jwt` server first
+  needs one. The active key is replaced after 90 days by a daily check (`RotateMcpSigningKeyIfDue`,
+  also run at start) or at once by an admin (`POST /api/portal/mcp-signing-keys/rotate`); the new key is
+  stored before the old one is marked rotated. A rotated key stays in the JWKS for 7 days, then the
+  daily check deletes it.
+- **JWKS.** `GET /.well-known/jwks.json` on the public listener, unauthenticated, `Cache-Control:
+  max-age=300`: the active key and the keys rotated less than 7 days ago, in a fixed order. The edge
+  configurations carry an exact `location = /.well-known/jwks.json` for it
+  (`deploy/nginx/locations.conf`, the ConfigMap and the Certificates-page generator).
+  `GET /api/portal/mcp-signing-keys` (admin) lists kid, created, rotated, `active` and `published`,
+  never key material.
+- **Claims.** `iss` the base URL; `aud` `<base>/mcp/<slug>`; `sub` the user id or `service:<id>`;
+  `email`, `name` and `groups` (names) for users only; `project`; `token_id`; `client_id` when the
+  call came through OAuth; `iat`, `exp` = `iat` + 300 s and a random `jti`.
+- **Minting** (`MintMcpJWT(principal, server)`) is cached per `(principal key, token id, OAuth client
+  id, server id)`, every input that changes a claim except `iat`, `exp` and `jti`, until 60 s before
+  `exp`. Two tokens of one user, or one token through two OAuth clients, therefore never share a JWT.
+- **Environment.** Every `jwt` container gets `OP_GATEWAY_ISSUER`, `OP_GATEWAY_AUDIENCE`,
+  `OP_GATEWAY_JWKS_URL` and `OP_GATEWAY_JWKS` (the JWKS JSON, for containers that cannot reach the
+  gateway) in its workload document entry. The environment is part of `spec_hash`, so a rotation (and
+  the end of an overlap) changes the hash and the agent recreates the container; the 7-day overlap
+  keeps tokens valid across it. A rotation pushes the document for every server that hosts a `jwt`
+  container.

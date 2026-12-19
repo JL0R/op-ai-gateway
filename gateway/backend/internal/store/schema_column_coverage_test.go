@@ -239,7 +239,8 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 // TestMcpServerStoreConformance (distinct non-zero values, DeepEqual on the
 // read-back); token_mcp_servers and api_tokens.mcp_access through
 // TestSQLTokenMcpAccessAndServers. container_id and mcp_user_credentials
-// (migration 149) round-trip through TestMcpContainerServerStoreConformance.
+// (migration 149) round-trip through TestMcpContainerServerStoreConformance;
+// mcp_signing_keys (migration 150) through TestMcpSigningKeyStoreConformance.
 func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"mcp_servers": {
@@ -247,6 +248,9 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		},
 		"mcp_user_credentials": {
 			seeded: []string{"credential_values", "server_id", "updated_at", "user_id", "version"},
+		},
+		"mcp_signing_keys": {
+			seeded: []string{"created_at", "kid", "private_key", "public_jwk", "rotated_at"},
 		},
 		"resource_group_mcp_servers": {
 			seeded: []string{"created_at", "mcp_server_id", "resource_group_id"},

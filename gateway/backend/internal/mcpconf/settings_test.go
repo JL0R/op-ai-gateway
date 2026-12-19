@@ -207,3 +207,23 @@ func TestContainerSettingsDefaultsAndRules(t *testing.T) {
 		t.Errorf("no collision = %v", err)
 	}
 }
+
+func TestPublicBaseURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                              "",
+		"   ":                           "",
+		"http://localhost:8080":         "",
+		"http://localhost:8080/":        "",
+		"http://localhost:8080/portal":  "",
+		"not a url":                     "",
+		"ftp://gw.example":              "",
+		"https://gw.example/portal":     "https://gw.example",
+		"https://gw.example:8443/a/b?q": "https://gw.example:8443",
+		"http://localhost:9090":         "http://localhost:9090",
+	} {
+		got, ok := PublicBaseURL(raw)
+		if got != want || ok != (want != "") {
+			t.Errorf("PublicBaseURL(%q) = %q, %v; want %q", raw, got, ok, want)
+		}
+	}
+}

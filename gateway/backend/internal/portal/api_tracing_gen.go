@@ -15,6 +15,7 @@ import (
 	"io"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/mcpconf"
+	"op-ai-gateway/internal/mcpjwt"
 	"op-ai-gateway/internal/netbird"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
@@ -899,6 +900,18 @@ func (_d *APIWithTracing) CurrencyUsdPerEur(ctx context.Context) (f1 float64) {
 	return _d.API.CurrencyUsdPerEur(ctx)
 }
 
+func (_d *APIWithTracing) CurrentMcpSigningKey(ctx context.Context) (k1 mcpjwt.Key, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CurrentMcpSigningKey")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.CurrentMcpSigningKey(ctx)
+}
+
 func (_d *APIWithTracing) CurrentUser(ctx context.Context, t1 auth.Token) (c2 CurrentUser, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CurrentUser")
 	defer span.End()
@@ -1693,6 +1706,18 @@ func (_d *APIWithTracing) ListMcpServers(ctx context.Context, t1 auth.Token) (ma
 	return _d.API.ListMcpServers(ctx, t1)
 }
 
+func (_d *APIWithTracing) ListMcpSigningKeys(ctx context.Context, t1 auth.Token) (ma1 []McpSigningKeyDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListMcpSigningKeys")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ListMcpSigningKeys(ctx, t1)
+}
+
 func (_d *APIWithTracing) ListModelGroups(ctx context.Context, t1 auth.Token) (m1 ModelGroupsResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ListModelGroups")
 	defer span.End()
@@ -1939,6 +1964,18 @@ func (_d *APIWithTracing) McpInstanceEnv(ctx context.Context, t1 auth.Token, m1 
 	return _d.API.McpInstanceEnv(ctx, t1, m1)
 }
 
+func (_d *APIWithTracing) McpJWKS(ctx context.Context) (ba1 []byte, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpJWKS")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpJWKS(ctx)
+}
+
 func (_d *APIWithTracing) McpModuleEnabled(ctx context.Context) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpModuleEnabled")
 	defer span.End()
@@ -1961,6 +1998,18 @@ func (_d *APIWithTracing) McpServerCalls(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.McpServerCalls(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) McpUserIdentity(ctx context.Context, s1 string) (m1 McpUserIdentityDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.McpUserIdentity")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.McpUserIdentity(ctx, s1)
 }
 
 func (_d *APIWithTracing) McpWebSearchSettingsForTest(ctx context.Context, t1 auth.Token, s1 string, r1 json.RawMessage) (w1 mcpconf.WebSearchSettings, err error) {
@@ -3029,6 +3078,18 @@ func (_d *APIWithTracing) RotateCertificateCA(ctx context.Context, t1 auth.Token
 		}
 	}()
 	return _d.API.RotateCertificateCA(ctx, t1)
+}
+
+func (_d *APIWithTracing) RotateMcpSigningKey(ctx context.Context, t1 auth.Token) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RotateMcpSigningKey")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RotateMcpSigningKey(ctx, t1)
 }
 
 func (_d *APIWithTracing) RotateNetbirdToken(ctx context.Context, t1 auth.Token) (r1 RotateNetbirdTokenResult, err error) {

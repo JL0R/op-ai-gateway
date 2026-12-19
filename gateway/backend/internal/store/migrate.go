@@ -183,6 +183,7 @@ var migrations = []migration{
 	{version: 147, name: "mcp_gateway_core", up: migration147Up},
 	{version: 148, name: "token_hosted_web_search", up: migration148Up},
 	{version: 149, name: "mcp_container_servers", up: migration149Up},
+	{version: 150, name: "mcp_signing_keys", up: migration150Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6496,6 +6497,30 @@ func migration149Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			foreign key(server_id) references mcp_servers(id) on delete cascade
 		)`,
 		`create index if not exists idx_mcp_user_credentials_server on mcp_user_credentials(server_id)`,
+	}
+	for _, stmt := range stmts {
+		if err := execTx(ctx, tx, dl, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration150Up adds mcp_signing_keys, the ES256 keys the gateway signs the
+// per-server JWTs of its container MCP servers with. private_key is the sealed
+// (enc:) PKCS#8 PEM, public_jwk the public half as JWK JSON; rotated_at is null
+// for the active key. The table starts empty: the first key is created when a
+// jwt server first needs one. Re-runnable.
+func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	stmts := []string{
+		`create table if not exists mcp_signing_keys (
+			kid text primary key,
+			private_key text not null,
+			public_jwk text not null,
+			created_at ` + ts + ` not null,
+			rotated_at ` + ts + `
+		)`,
 	}
 	for _, stmt := range stmts {
 		if err := execTx(ctx, tx, dl, stmt); err != nil {

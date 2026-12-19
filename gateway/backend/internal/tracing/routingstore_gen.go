@@ -712,6 +712,18 @@ func (_d *RoutingStoreWithTracing) DeleteMcpServer(ctx context.Context, id strin
 	return _d.Store.DeleteMcpServer(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) DeleteMcpSigningKeysRotatedBefore(ctx context.Context, t time.Time) (i1 int64, err error) {
+	ctx, span := Start(ctx, "routing.Store.DeleteMcpSigningKeysRotatedBefore")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DeleteMcpSigningKeysRotatedBefore(ctx, t)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteMcpUserCredentials(ctx context.Context, userID string, serverID string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteMcpUserCredentials")
 	defer span.End()
@@ -1024,6 +1036,18 @@ func (_d *RoutingStoreWithTracing) InsertMcpImage(ctx context.Context, img _sour
 	return _d.Store.InsertMcpImage(ctx, img, maxPerPrincipal)
 }
 
+func (_d *RoutingStoreWithTracing) InsertMcpSigningKey(ctx context.Context, k _sourceRouting.McpSigningKey) (err error) {
+	ctx, span := Start(ctx, "routing.Store.InsertMcpSigningKey")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.InsertMcpSigningKey(ctx, k)
+}
+
 func (_d *RoutingStoreWithTracing) InsertMcpToolCall(ctx context.Context, c _sourceRouting.McpToolCall) (err error) {
 	ctx, span := Start(ctx, "routing.Store.InsertMcpToolCall")
 	defer span.End()
@@ -1168,6 +1192,18 @@ func (_d *RoutingStoreWithTracing) MappingsByServer(ctx context.Context, serverI
 	return _d.Store.MappingsByServer(ctx, serverID)
 }
 
+func (_d *RoutingStoreWithTracing) MarkMcpSigningKeyRotated(ctx context.Context, kid string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.MarkMcpSigningKeyRotated")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.MarkMcpSigningKeyRotated(ctx, kid, at)
+}
+
 func (_d *RoutingStoreWithTracing) MarkMirrorCacheDeleteProgress(ctx context.Context, id string, at time.Time) (err error) {
 	ctx, span := Start(ctx, "routing.Store.MarkMirrorCacheDeleteProgress")
 	defer span.End()
@@ -1250,6 +1286,18 @@ func (_d *RoutingStoreWithTracing) McpServers(ctx context.Context) (ma1 []_sourc
 		}
 	}()
 	return _d.Store.McpServers(ctx)
+}
+
+func (_d *RoutingStoreWithTracing) McpSigningKeys(ctx context.Context) (ma1 []_sourceRouting.McpSigningKey, err error) {
+	ctx, span := Start(ctx, "routing.Store.McpSigningKeys")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.McpSigningKeys(ctx)
 }
 
 func (_d *RoutingStoreWithTracing) McpToolCallsByServer(ctx context.Context, serverID string, limit int) (ma1 []_sourceRouting.McpToolCall, err error) {

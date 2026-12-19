@@ -38,6 +38,18 @@ type McpUserCredentials struct {
 	UpdatedAt time.Time
 }
 
+// McpSigningKey is one ES256 signing key of the per-server JWTs. PrivateKey is
+// the sealed (enc:) PKCS#8 PEM, PublicJWK the public half as JWK JSON (what the
+// JWKS publishes). RotatedAt is nil for the active key and the time it was
+// replaced otherwise.
+type McpSigningKey struct {
+	KID        string
+	PrivateKey string
+	PublicJWK  string
+	CreatedAt  time.Time
+	RotatedAt  *time.Time
+}
+
 // McpToolCall is one tools/call record: who called which tool on which server
 // and how it ended. It carries no arguments and no results.
 type McpToolCall struct {
@@ -124,6 +136,16 @@ type McpServerStore interface {
 	PutMcpUserCredentialsIf(ctx context.Context, c McpUserCredentials, expectedVersion int) (McpUserCredentials, error)
 	// DeleteMcpUserCredentials removes the row; a no-op when none exists.
 	DeleteMcpUserCredentials(ctx context.Context, userID, serverID string) error
+	// McpSigningKeys lists every signing key, oldest first (never nil).
+	McpSigningKeys(ctx context.Context) ([]McpSigningKey, error)
+	// InsertMcpSigningKey stores a key; a duplicate kid is ErrConflict.
+	InsertMcpSigningKey(ctx context.Context, k McpSigningKey) error
+	// MarkMcpSigningKeyRotated sets rotated_at on the key; an unknown kid is
+	// ErrNotFound. Marking a rotated key again keeps its first time.
+	MarkMcpSigningKeyRotated(ctx context.Context, kid string, at time.Time) error
+	// DeleteMcpSigningKeysRotatedBefore deletes the keys rotated before t and
+	// returns how many; the active key is never deleted.
+	DeleteMcpSigningKeysRotatedBefore(ctx context.Context, t time.Time) (int64, error)
 	// InsertMcpToolCall appends one call record.
 	InsertMcpToolCall(ctx context.Context, c McpToolCall) error
 	// McpToolCallsByServer lists the server's newest calls first, at most

@@ -362,3 +362,23 @@ func validHTTPURL(raw string) bool {
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
 }
+
+// unconfiguredPublicBaseURL is the OP_AI_GATEWAY_PUBLIC_URL default, which the
+// gateway treats as "not configured" (gateway.defaultPublicURL).
+const unconfiguredPublicBaseURL = "http://localhost:8080"
+
+// PublicBaseURL is the origin (scheme and host, no path) of the configured
+// public URL: the fixed base of the JWT issuer and audiences and of the OAuth
+// metadata. It is false while raw is empty, unparsable, not http(s), or the
+// unconfigured default.
+func PublicBaseURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	origin := u.Scheme + "://" + u.Host
+	if origin == unconfiguredPublicBaseURL {
+		return "", false
+	}
+	return origin, true
+}
