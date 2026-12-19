@@ -103,6 +103,9 @@ type ChatSummaryDTO struct {
 	Title     string    `json:"title"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// PendingApproval is true while the chat's last answer waits for the user
+	// to approve tool calls (the chat list's badge).
+	PendingApproval bool `json:"pending_approval"`
 }
 
 // ChatDTO is the full DTO returned by create/get/save: metadata plus the opaque
@@ -154,7 +157,7 @@ func (s *Service) ListChats(ctx context.Context, owner auth.Token) ([]ChatSummar
 	}
 	out := make([]ChatSummaryDTO, 0, len(summaries))
 	for _, c := range summaries {
-		out = append(out, ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt})
+		out = append(out, ChatSummaryDTO{ID: c.ID, Title: c.Title, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, PendingApproval: c.PendingApproval})
 	}
 	return out, nil
 }
@@ -174,13 +177,14 @@ func (s *Service) CreateChat(ctx context.Context, owner auth.Token, req CreateCh
 	}
 	now := s.clock().UTC()
 	chat := store.Chat{
-		ID:         "chat_" + compactRandomHex(16),
-		UserID:     owner.UserID,
-		Title:      title,
-		KeyVersion: keyVersion,
-		Blob:       blob,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:              "chat_" + compactRandomHex(16),
+		UserID:          owner.UserID,
+		Title:           title,
+		KeyVersion:      keyVersion,
+		Blob:            blob,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		PendingApproval: contentAwaitsApproval(content),
 	}
 	if err := s.chats.CreateChat(ctx, chat); err != nil {
 		return ChatDTO{}, err
@@ -254,13 +258,14 @@ func (s *Service) sealedChatUpdate(row store.ChatRow, title string, content json
 		return store.Chat{}, err
 	}
 	return store.Chat{
-		ID:         row.ID,
-		UserID:     row.UserID,
-		Title:      title,
-		KeyVersion: keyVersion,
-		Blob:       blob,
-		CreatedAt:  row.CreatedAt,
-		UpdatedAt:  s.clock().UTC(),
+		ID:              row.ID,
+		UserID:          row.UserID,
+		Title:           title,
+		KeyVersion:      keyVersion,
+		Blob:            blob,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       s.clock().UTC(),
+		PendingApproval: contentAwaitsApproval(content),
 	}, nil
 }
 
@@ -479,6 +484,18 @@ type ChatRunSettings struct {
 	// Transcription, on purpose: a field added later must not move an existing
 	// chat's serialized bytes.
 	VoiceChat json.RawMessage `json:"voice_chat,omitempty"`
+	// McpServerIDs are the MCP servers whose tools a text run offers the model
+	// (the chat's picker). Empty or absent means no tools. The run narrows them
+	// to the run principal's effective set (the owner's full grant, or the
+	// run-as token's MCP access) on every round, so an id that stopped being
+	// usable just drops out. Declared after VoiceChat and omitted when empty, so
+	// a chat without tools keeps its serialized bytes.
+	McpServerIDs []string `json:"mcp_server_ids,omitempty"`
+	// ToolsAlwaysAllow is the chat's "always allow": every tool call runs
+	// without asking, also on servers whose approval is required. Off by
+	// default; the user toggles it in the chat or with always_allow_chat on an
+	// approval answer.
+	ToolsAlwaysAllow bool `json:"tools_always_allow,omitempty"`
 }
 
 // ChatImageSettings are the image-generation knobs a portal "image" thread
@@ -730,6 +747,14 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 	// message count.
 	hadPriorMessages := len(doc.Messages) > 0
 
+	// A new turn answers every tool call the chat still waits for
+	// denied_by_user (stored as such) before the turn is added, so the model
+	// and the reader see the calls answered. Done before firstUnvetted is taken:
+	// the denied results land before the new user message.
+	if doc.Messages, err = answerPendingAsDenied(doc.Messages); err != nil {
+		return nil, ChatRunSettings{}, err
+	}
+
 	// firstUnvetted is the index of the first message this request supplied: the
 	// whole history for an edit/regenerate, only the new turn for an append. The
 	// messages before it are what the chat itself stored, and extractChatBlobs
@@ -742,7 +767,9 @@ func (s *Service) PrepareChatRun(ctx context.Context, owner auth.Token, chatID s
 		for i, m := range req.EditedHistory {
 			edited[i] = canonicalToolKeys(m)
 		}
-		doc.Messages = edited
+		if doc.Messages, err = answerPendingAsDenied(edited); err != nil {
+			return nil, ChatRunSettings{}, err
+		}
 		firstUnvetted = 0
 	} else if req.UserMessage != nil {
 		userMsg, err := json.Marshal(map[string]any{
@@ -995,20 +1022,8 @@ func emptyContent(content json.RawMessage) bool {
 // listing does not carry counts as not accepting images, so the history then
 // never carries one.
 func (s *Service) modelHasVision(ctx context.Context, owner auth.Token, settings ChatRunSettings) bool {
-	principal, model := owner, settings.Model
-	if id := strings.TrimSpace(settings.RunAsTokenID); id != "" {
-		runAs, err := s.AuthorizeRunAsToken(ctx, owner, id)
-		if err != nil {
-			return false
-		}
-		principal, model = runAs, runAsEffectiveModel(runAs, settings.Model)
-	}
-	for _, m := range s.Models(ctx, principal).Data {
-		if m.ID == model {
-			return m.Vision
-		}
-	}
-	return false
+	vision, _ := s.ChatModelSupport(ctx, owner, settings)
+	return vision
 }
 
 func mustJSONString(s string) string {
@@ -1763,6 +1778,11 @@ func (s *Service) CommitVoiceTurn(ctx context.Context, owner auth.Token, chatID,
 		return err
 	}
 	doc := parseChatDoc(content)
+	// A spoken turn is a new user message too: waiting tool calls are answered
+	// denied_by_user first, as PrepareChatRun does for a typed one.
+	if doc.Messages, err = answerPendingAsDenied(doc.Messages); err != nil {
+		return err
+	}
 	newTurnFrom := len(doc.Messages)
 	userMsg, err := json.Marshal(map[string]any{
 		"id":      "msg_" + compactRandomHex(8),

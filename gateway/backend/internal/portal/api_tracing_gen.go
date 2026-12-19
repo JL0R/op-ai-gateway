@@ -468,6 +468,36 @@ func (_d *APIWithTracing) ChatBlobBytes(ctx context.Context, t1 auth.Token, s1 s
 	return _d.API.ChatBlobBytes(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) ChatMcpServers(ctx context.Context, t1 auth.Token, s1 string) (ma1 []McpServerRefDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatMcpServers")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ChatMcpServers(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) ChatModelSupport(ctx context.Context, t1 auth.Token, c2 ChatRunSettings) (b1 bool, b2 bool) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatModelSupport")
+	defer span.End()
+	return _d.API.ChatModelSupport(ctx, t1, c2)
+}
+
+func (_d *APIWithTracing) ChatPendingApproval(ctx context.Context, t1 auth.Token, s1 string) (sa1 []string, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ChatPendingApproval")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ChatPendingApproval(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) CheckpointAssistant(ctx context.Context, t1 auth.Token, s1 string, a1 AssistantTurn) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.CheckpointAssistant")
 	defer span.End()
@@ -2367,6 +2397,18 @@ func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1
 	return _d.API.PollVendorAccountDeviceConnect(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) PrepareChatApprovalRun(ctx context.Context, t1 auth.Token, s1 string, c2 ChatApprovalRequest) (c3 ChatApprovalRun, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PrepareChatApprovalRun")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PrepareChatApprovalRun(ctx, t1, s1, c2)
+}
+
 func (_d *APIWithTracing) PrepareChatRun(ctx context.Context, t1 auth.Token, s1 string, p1 PrepareRunRequest) (ca1 []ChatAPIMessage, c2 ChatRunSettings, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PrepareChatRun")
 	defer span.End()
@@ -4069,6 +4111,18 @@ func (_d *APIWithTracing) TokenMcpCalls(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.TokenMcpCalls(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) ToolRoundsHistory(ctx context.Context, s1 string, ta1 []ToolRound, b1 bool) (ca1 []ChatAPIMessage, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ToolRoundsHistory")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ToolRoundsHistory(ctx, s1, ta1, b1)
 }
 
 func (_d *APIWithTracing) TransferOwnership(ctx context.Context, t1 auth.Token, s1 string, s2 string) (err error) {

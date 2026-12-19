@@ -25,6 +25,10 @@ type Chat struct {
 	Blob       []byte
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	// PendingApproval is true while the chat's last assistant message waits
+	// for the user to approve tool calls. Plaintext metadata for the list
+	// badge; the service derives it from the document on every write.
+	PendingApproval bool
 }
 
 // ChatBlob is one binary payload (an inline image today) that belongs to a chat
@@ -49,29 +53,31 @@ type ChatBlob struct {
 // ChatRow is the read DTO returned by ChatByID: the full row including Blob +
 // KeyVersion so the service can Open the sealed payload.
 type ChatRow struct {
-	ID         string
-	UserID     string
-	Title      string
-	KeyVersion int
-	Blob       []byte
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID              string
+	UserID          string
+	Title           string
+	KeyVersion      int
+	Blob            []byte
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	PendingApproval bool
 }
 
 // ChatSummary is the list DTO returned by ChatsByUser: plaintext metadata only,
 // NO blob (the list view never decrypts).
 type ChatSummary struct {
-	ID        string
-	Title     string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID              string
+	Title           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	PendingApproval bool
 }
 
 func (s *SQLiteStore) CreateChat(ctx context.Context, chat Chat) error {
 	_, err := s.exec(ctx, `
-		insert into chats (id, user_id, title, key_version, blob, created_at, updated_at)
-		values (?, ?, ?, ?, ?, ?, ?)`,
-		chat.ID, chat.UserID, chat.Title, chat.KeyVersion, chat.Blob, chat.CreatedAt, chat.UpdatedAt,
+		insert into chats (id, user_id, title, key_version, blob, created_at, updated_at, pending_approval)
+		values (?, ?, ?, ?, ?, ?, ?, ?)`,
+		chat.ID, chat.UserID, chat.Title, chat.KeyVersion, chat.Blob, chat.CreatedAt, chat.UpdatedAt, boolInt(chat.PendingApproval),
 	)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
@@ -96,8 +102,8 @@ func (s *SQLiteStore) UpdateChat(ctx context.Context, chat Chat) error {
 // drift from the standalone one.
 func (s *SQLiteStore) updateChatRow(ctx context.Context, ex execer, chat Chat) error {
 	res, err := s.execOn(ctx, ex, `
-		update chats set title = ?, key_version = ?, blob = ?, updated_at = ? where id = ?`,
-		chat.Title, chat.KeyVersion, chat.Blob, chat.UpdatedAt, chat.ID,
+		update chats set title = ?, key_version = ?, blob = ?, updated_at = ?, pending_approval = ? where id = ?`,
+		chat.Title, chat.KeyVersion, chat.Blob, chat.UpdatedAt, boolInt(chat.PendingApproval), chat.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update chat: %w", err)
@@ -179,16 +185,18 @@ func (s *SQLiteStore) SaveChatWithBlobs(ctx context.Context, chat Chat, blobs []
 
 func (s *SQLiteStore) ChatByID(ctx context.Context, id string) (ChatRow, error) {
 	row := s.queryRow(ctx, `
-		select id, user_id, title, key_version, blob, created_at, updated_at
+		select id, user_id, title, key_version, blob, created_at, updated_at, pending_approval
 		from chats where id = ?`, id)
 	var chat ChatRow
-	err := row.Scan(&chat.ID, &chat.UserID, &chat.Title, &chat.KeyVersion, &chat.Blob, &chat.CreatedAt, &chat.UpdatedAt)
+	var pending int
+	err := row.Scan(&chat.ID, &chat.UserID, &chat.Title, &chat.KeyVersion, &chat.Blob, &chat.CreatedAt, &chat.UpdatedAt, &pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChatRow{}, ErrNotFound
 	}
 	if err != nil {
 		return ChatRow{}, fmt.Errorf("scan chat: %w", err)
 	}
+	chat.PendingApproval = pending != 0
 	return chat, nil
 }
 
@@ -212,7 +220,7 @@ func (s *SQLiteStore) ChatOwner(ctx context.Context, chatID string) (string, err
 // updated first.
 func (s *SQLiteStore) ChatsByUser(ctx context.Context, userID string) ([]ChatSummary, error) {
 	rows, err := s.query(ctx, `
-		select id, title, created_at, updated_at
+		select id, title, created_at, updated_at, pending_approval
 		from chats where user_id = ? order by updated_at desc`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("chats by user: %w", err)
@@ -221,9 +229,11 @@ func (s *SQLiteStore) ChatsByUser(ctx context.Context, userID string) ([]ChatSum
 	out := make([]ChatSummary, 0)
 	for rows.Next() {
 		var c ChatSummary
-		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		var pending int
+		if err := rows.Scan(&c.ID, &c.Title, &c.CreatedAt, &c.UpdatedAt, &pending); err != nil {
 			return nil, fmt.Errorf("scan chat summary: %w", err)
 		}
+		c.PendingApproval = pending != 0
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {

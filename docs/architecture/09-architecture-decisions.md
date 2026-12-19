@@ -18082,3 +18082,35 @@ the old key at the switch (tokens it signed in the last five minutes would fail)
 names are reserved: an `mcp` definition may declare no `OP_` env or secret name (`400 container.env_invalid`),
 because the agent lets a secret win over env and would otherwise replace the gateway's trust anchor.
 
+
+## ADR-172 — Chat tool approval is set per server with a per-chat override; waiting is not a run
+
+**Context:** The portal chat runs MCP tools in the backend, with no browser needed. Some servers (a container
+running arbitrary code) should not act without the user saying yes, others (web search) should just run. The
+user may be away for minutes or days before answering, and runs are in-memory objects that hold a per-chat slot
+and count against a per-user cap.
+
+**Decision:**
+
+- **Approval per server, override per chat.** A server's `approval` (`auto` or `required`; a container server
+  defaults to `required`, every other kind to `auto`) is the operator's call. A chat's `tools_always_allow` (off by
+  default) lets every call run without asking, required servers included; the user sets it in the chat or with
+  `always_allow_chat` on an approval answer.
+- **Waiting ends the run.** A round with calls needing approval runs its `auto` calls, stores the round with
+  `pending_approval` in the chat document and ends the run with the terminal status `awaiting_approval`. No slot
+  is held, the per-user cap is untouched, a restart loses nothing, and `chats.pending_approval` (migration 151)
+  lets the chat list show a badge without opening the document.
+- **The answer is a new run.** `POST /api/portal/chats/{id}/approvals` claims the waiting ids in one document
+  write (under a per-chat lock, with the run reserved first) and starts a continuation run with the normal run
+  limits; denied calls get the tool error `denied_by_user`, a waiting call without a decision counts as denied.
+  A new user message answers every waiting call `denied_by_user`. Approvals do not expire.
+
+**Consequence:** Waiting costs nothing and survives restarts, and the chat stays editable while it waits. A
+continuation that is interrupted after the claim loses its allowed-but-unrun calls (they are no longer waiting, and
+replay leaves a call without a result out), and the always-allow switch lives in the client-submitted settings, so
+a client must carry it on its next send.
+
+**Rejected:** holding the run open while waiting (slots and caps tied up for an unbounded time, and lost on
+restart), approval per tool (a long, changing list for the operator), approval per call only with no chat
+override (unusable for a chat that calls a trusted container many times), and expiring approvals (no benefit
+once waiting is free).

@@ -240,7 +240,8 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 // read-back); token_mcp_servers and api_tokens.mcp_access through
 // TestSQLTokenMcpAccessAndServers. container_id and mcp_user_credentials
 // (migration 149) round-trip through TestMcpContainerServerStoreConformance;
-// mcp_signing_keys (migration 150) through TestMcpSigningKeyStoreConformance.
+// mcp_signing_keys (migration 150) through TestMcpSigningKeyStoreConformance;
+// chats.pending_approval (migration 151) through TestMigration151.
 func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"mcp_servers": {
@@ -278,6 +279,10 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 		}
 		if !slices.Contains(tableColumns(context.Background(), t, s, "api_tokens"), "hosted_web_search_server_id") {
 			t.Error("api_tokens.hosted_web_search_server_id missing (round-tripped by TestMigration148TokenHostedWebSearch)")
+		}
+		// chats is shared with the chat feature; only the tool-approval flag is pinned here.
+		if !slices.Contains(tableColumns(context.Background(), t, s, "chats"), "pending_approval") {
+			t.Error("chats.pending_approval missing (round-tripped by TestMigration151)")
 		}
 	})
 }

@@ -119,6 +119,10 @@ var sharedErrorMap = []errRow{
 	// already-active run identically -- 409 portal.chat_run_active -- so this
 	// is the row's single definition rather than one per mapper.
 	{err: ErrRunAlreadyActive, status: http.StatusConflict, code: "portal.chat_run_active", msg: "a run is already active for this chat"},
+	// An approval answer (POST /chats/{id}/approvals) for calls the chat's last
+	// answer is not waiting for: none waits, a named call does not, or another
+	// answer claimed them first.
+	{err: portal.ErrChatNoPendingApproval, status: http.StatusConflict, code: "chat.no_pending_approval", msg: "the chat is not waiting for an approval of these tool calls"},
 	{err: account.ErrUserNotFound, status: http.StatusNotFound, code: "admin.user_not_found", msg: "user not found"},
 	{err: portal.ErrLimitValidation, status: http.StatusBadRequest, code: "limit.validation_failed", msg: "limit configuration is invalid"},
 	// A rejected vendor cost limit: the vendor budget of a user or service and the

@@ -2124,7 +2124,10 @@ paths:
       under /api/portal/chats/{id}/runs… — see api-surface.md. The chat
       document's settings.audio (a speech thread) is a ChatAudioSettings
       (below), including the retention keep_last_audio of the audio answer
-      lifecycle (ADR-071); PUT is refused with 409 portal.chat_run_active while
+      lifecycle (ADR-071); settings.mcp_server_ids (the chat's MCP server
+      selection, empty means no tools) and settings.tools_always_allow drive the
+      backend tool loop (ADR-172), and the listing reports pending_approval
+      for a chat whose last tool round waits for an answer; PUT is refused with 409 portal.chat_run_active while
       a run is active for the chat. The audio of a stored answer is removed
       through the two audio sub-paths below, never by writing the document.
     parameters:
@@ -2218,6 +2221,68 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '405': { description: 'Any method other than POST (Allow: POST).' }
         '409': { $ref: '#/components/responses/ChatRunActive' }
+  /api/portal/chats/{id}/approvals:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Chat id, "chat_" + hex.' }
+    post:
+      tags: [portal]
+      summary: Answer a chat's waiting tool calls and start the continuation run
+      description: >
+        Body {decisions: [{call_id, allow}], always_allow_chat?: bool}. Every
+        call_id must be one of the chat's waiting tool calls (the last round
+        stored with pending_approval); a waiting call without a decision counts
+        as denied, and a denied call is answered with the tool error
+        denied_by_user. always_allow_chat sets the chat's tools_always_allow.
+        The answer claims the waiting calls in one document write (under a
+        per-chat lock, with the run reserved first) and starts a continuation
+        run under the normal run limits: 201 {run_id, chat_id, status, elapsed_ms}
+        like a run start, whose events stream from the run's SSE sub-path
+        (ADR-172). 409 chat.no_pending_approval when nothing is waiting or a
+        call_id is not waiting (also the loser of two concurrent answers); 409
+        portal.chat_run_active while a run is active for the chat; 429
+        portal.chat_run_limit at the per-user run cap; 404 portal.chat_not_found
+        for a missing chat or another owner's. See api-surface.md.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decisions]
+              properties:
+                decisions:
+                  type: array
+                  items:
+                    type: object
+                    required: [call_id, allow]
+                    properties:
+                      call_id: { type: string }
+                      allow: { type: boolean }
+                always_allow_chat: { type: boolean }
+      responses:
+        '201': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+        '429': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/chats/{id}/mcp-servers:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: 'Chat id, "chat_" + hex.' }
+    get:
+      tags: [portal]
+      summary: MCP servers a chat may use
+      description: >
+        {data: [{id, slug, name, kind, approval}]}: the servers the chat's tool
+        loop may offer, the effective set of the chat's run-as token when one is
+        set (an unusable token yields an empty list) or else the owner's granted
+        servers. An empty list while the MCP module is off. 404
+        portal.chat_not_found for a missing chat or another owner's.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/portal/chat-blobs/{id}:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string }, description: 'Blob id, "blob_" + 32 hex digits, as it appears in an image_url.url or audio_url.url of a stored chat transcript.' }

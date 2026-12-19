@@ -184,6 +184,7 @@ var migrations = []migration{
 	{version: 148, name: "token_hosted_web_search", up: migration148Up},
 	{version: 149, name: "mcp_container_servers", up: migration149Up},
 	{version: 150, name: "mcp_signing_keys", up: migration150Up},
+	{version: 151, name: "chat_pending_approval", up: migration151Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -6531,4 +6532,13 @@ func migration150Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		}
 	}
 	return nil
+}
+
+// migration151Up adds chats.pending_approval: 1 while the chat's last assistant
+// message waits for the user to approve tool calls (the chat list's badge), 0
+// otherwise and for every existing chat. The service derives it from the
+// document on every save, so it never needs the sealed blob to be opened for
+// the list. addColumnIfMissing keeps the migration re-runnable.
+func migration151Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "chats", "pending_approval integer not null default 0")
 }

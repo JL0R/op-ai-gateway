@@ -378,7 +378,10 @@ func TestEditedHistoryWithUiToolKeysStaysReplayable(t *testing.T) {
 			t.Fatalf("stored document keeps %s: %s", bad, doc)
 		}
 	}
-	if !strings.Contains(doc, `"server_slug":"web"`) || !strings.Contains(doc, `"pending_approval":["c9"]`) {
+	// The UI key is read as pending_approval, and the new message answers the
+	// waiting call as denied (ADR-172), so the key itself is gone.
+	if !strings.Contains(doc, `"server_slug":"web"`) || strings.Contains(doc, `"pending_approval"`) ||
+		!strings.Contains(doc, `"tool_call_id":"c9"`) || !strings.Contains(doc, ToolDeniedByUser) {
 		t.Fatalf("stored document: %s", doc)
 	}
 }

@@ -997,3 +997,90 @@ and `buildAPIHistory` in `service_chats.go`; the UI side is `chatDoc.ts`.
   history defensively. The status `awaiting_approval` is a new `ChatMessageStatus`. Title,
   first/last-user helpers, the empty-tail check and the image-attachment gate ignore tool messages, and
   the chat view does not render them as bubbles.
+
+## 16. Tool calling in the portal chat: the loop and approval
+
+The chat run executor runs the tool loop entirely in the backend, so it keeps going with no browser
+connected; the frontend only displays. Code: `gateway/backend/internal/gateway/chat_runs_tools.go`
+(the loop), `chat_approval_endpoints.go` (the approval answer and the server list),
+`portal/service_chats_approval.go` (claims, denials, the server list). [ADR-172](../09-architecture-decisions.md#adr-172--chat-tool-approval-is-set-per-server-with-a-per-chat-override-waiting-is-not-a-run) records the approval
+model.
+
+### 16.1 Which servers a chat uses
+
+- `settings.mcp_server_ids` is the chat's selection; empty or absent means **no tools**, and the run is
+  the plain text run (`ListTools` is not even asked). `settings.tools_always_allow` is the chat's
+  "always allow" (off by default). Both are omitted when unset, so a chat without tools keeps its bytes.
+- The run's principal (`chatPrincipal`) is the chat's run-as token when it has one (its `mcp_access`
+  applies: `none` offers nothing, `selected` its selection) and otherwise the owner with the full grant.
+  The selection is narrowed to that principal's effective set on every round
+  (`mcpgw.ListTools(principal, ids)`; the wildcard `*` is never passed), so a server that stopped being
+  granted drops out silently. A run-as token that no longer authorizes offers no tools.
+- `GET /api/portal/chats/{id}/mcp-servers` lists what the chat's picker may offer: the stored run-as
+  token's effective set, or the owner's full grant (`portal.ChatMcpServers`). It is empty, not an
+  error, while the module is off or the run-as token is unusable.
+- **Models without tool support.** When the run model's listing reports `tools: false`
+  (`portal.ChatModelSupport`, run-as aware; a model the listing does not carry counts as capable), a
+  selection is kept but ignored: the run is the plain text run and offers nothing. The picker is meant
+  to be disabled for such a model.
+
+### 16.2 The loop
+
+- Each round sends the history and the selection's tools as Chat Completions function tools
+  (`{type:"function", function:{name:"<slug>_<tool>", description, parameters}}`) to the gateway's own
+  `/v1/chat/completions`, as a plain run does, so every round is an ordinary usage row of the chat. The
+  streamed `tool_calls` deltas are assembled by index.
+- Calls get ids of the gateway's own (`call_<hex>`; an upstream's ids repeat across rounds) and run
+  **in process** through `mcpgw.CallTool` with endpoint `chat`: the `/mcp` grant checks against the
+  current effective set, the per-server rate limit and a call record. A name outside the offered set is
+  answered `unknown_tool` (outcome `refused`) without a call, arguments that are not a JSON object
+  `invalid_arguments`.
+- Results go back to the model as described in section 15 (text capped at 100 000 characters in the
+  live round, images by the model's vision), and the loop asks again until an answer has no calls.
+- **Limits:** at most 20 tool rounds and 50 tool calls per assistant answer. A call over the call limit
+  is answered `tool_call_limit`; at either limit the tools are withdrawn for a final round.
+- **Persistence:** every round is checkpointed into the chat document right after its calls are
+  answered, and the periodic checkpoint writes the rounds plus the text of the round in progress
+  (writes are serialized, so an older one never lands after a newer one). Runs stay in memory and
+  nothing resumes after a restart: a pending last turn with no active run shows as interrupted.
+- **Cancel and delete:** the tool calls run on the run's context. Stop or a chat delete cancels it,
+  the loop ends `canceled`, and a deleted chat is not written back.
+
+### 16.3 Approval
+
+- A call needs approval when its server's `approval` is `required` and the chat's
+  `tools_always_allow` is off (`needsApproval`). Built-in servers default to `auto`, container servers
+  to `required`.
+- **Waiting is not a run.** A round with such calls first runs its `auto` calls, then stores the round
+  with `pending_approval: [ids]`, and the run ends with the terminal status `awaiting_approval` (also
+  the message status). The run slot and the per-user count are released; the chat's
+  `chats.pending_approval` flag (the list's `pending_approval`, derived from the document on every
+  write) is set.
+- `POST /api/portal/chats/{id}/approvals` `{decisions:[{call_id, allow}], always_allow_chat?}` answers
+  them. Under a per-chat lock it checks that the last answer waits (409 `chat.no_pending_approval`
+  otherwise, also when a named id does not wait), reserves a run with the normal limits (409
+  `portal.chat_run_active`, 429 `portal.chat_run_limit`) and claims the ids in one document write
+  (the round loses `pending_approval`, its status turns `pending`; `always_allow_chat` stores
+  `tools_always_allow`). A waiting call without a decision counts as denied. Of two racing answers one
+  gets `201 {run_id, chat_id, status}`, the other 409 `chat.no_pending_approval`.
+- The **continuation run** runs the allowed calls, answers the denied ones with the tool error
+  `denied_by_user` (outcome `tool_error`), and continues the loop with the answer's earlier calls
+  counting towards the limits. Pending approvals do not expire.
+- A **new user message** (typed, edited history, or a spoken voice turn) answers every waiting call
+  `denied_by_user`, stored before the new turn.
+
+### 16.4 Run events
+
+The run stream (`/api/portal/chats/{id}/runs/{runId}/events`) carries two more events while a tool run
+is active:
+
+- `event: tool_call`, data `{"type":"tool_call","call":{"id","server_slug","tool","arguments"}}`, when
+  a round's calls are known;
+- `event: tool_result`, data `{"type":"tool_result","call_id","outcome","content"}`, with the result's
+  text cut to 2 000 characters (an image reads `[image]`).
+
+The run's text buffers hold the round in progress: they start empty every round, so `delta` events
+after a `tool_call` belong to the next round, and a snapshot carries the current round's text only.
+Tool events are not replayed by a snapshot; the document, checkpointed after every round, holds the
+calls and results. Calls answered in a continuation get a `tool_result` but no new `tool_call`. A run
+ending `awaiting_approval` sends `done` with that status and no content.

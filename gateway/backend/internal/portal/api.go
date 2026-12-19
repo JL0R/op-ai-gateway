@@ -125,6 +125,9 @@ type API interface {
 	CertificateCAView(context.Context) (CertificateCADTO, error)
 	CertificatesView(context.Context) ([]CertificateDTO, error)
 	ChatBlobBytes(context.Context, auth.Token, string) ([]byte, string, error)
+	ChatMcpServers(context.Context, auth.Token, string) ([]McpServerRefDTO, error)
+	ChatModelSupport(context.Context, auth.Token, ChatRunSettings) (bool, bool)
+	ChatPendingApproval(context.Context, auth.Token, string) ([]string, error)
 	CheckpointAssistant(context.Context, auth.Token, string, AssistantTurn) error
 	ClaudeAliasTarget(context.Context, auth.Token, string) (string, bool)
 	SetVendorAccountGroupMembers(context.Context, auth.Token, string, []string) (VendorAccountGroupDTO, error)
@@ -246,6 +249,7 @@ type API interface {
 	NetbirdPolicyContext(context.Context) NetbirdPolicyContextDTO
 	NetbirdTokenStatus(context.Context) (NetbirdTokenStatusDTO, error)
 	PollVendorAccountDeviceConnect(context.Context, auth.Token, string) (bool, error)
+	PrepareChatApprovalRun(context.Context, auth.Token, string, ChatApprovalRequest) (ChatApprovalRun, error)
 	PrepareChatRun(context.Context, auth.Token, string, PrepareRunRequest) ([]ChatAPIMessage, ChatRunSettings, error)
 	ProbeEdgeTLS(context.Context) (EdgeProbeDTO, error)
 	ProjectCandidates(context.Context, auth.Token, string) ([]UserRefDTO, []GroupRefDTO, error)
@@ -359,6 +363,7 @@ type API interface {
 	TOTPMode(context.Context) string
 	TestNetbird(context.Context, auth.Token, *NetbirdTestOverride) error
 	TestVendorAccountConnection(context.Context, auth.Token, string) (VendorConnectionCheck, error)
+	ToolRoundsHistory(context.Context, string, []ToolRound, bool) ([]ChatAPIMessage, error)
 	TransferOwnership(context.Context, auth.Token, string, string) error
 	TransferProject(context.Context, auth.Token, string, string) error
 	UpdateApplication(context.Context, auth.Token, string, UpdateApplicationRequest) (ApplicationDTO, error)
